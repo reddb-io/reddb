@@ -687,7 +687,8 @@ pub(super) fn execute_runtime_canonical_expr_node(
     node: &crate::storage::query::planner::CanonicalLogicalNode,
     expr: &QueryExpr,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     match expr {
         QueryExpr::Table(table) => {
             if runtime.is_rls_enabled(&table.table)

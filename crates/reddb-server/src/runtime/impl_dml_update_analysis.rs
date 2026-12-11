@@ -90,7 +90,7 @@ pub(super) fn try_resolve_update_entity_by_logical_id(
     table: &str,
     logical_id: EntityId,
 ) -> RedDBResult<Option<UnifiedEntity>> {
-    let store = runtime.inner.db.store();
+    let store = runtime.inner.db.snapshot().store();
 
     // Read-modify-write pre-image resolution.
     //

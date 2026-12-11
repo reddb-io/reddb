@@ -366,7 +366,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn table_all_projection_columns(&self, table: &str) -> RedDBResult<Vec<String>> {
-        if let Some(contract) = self.inner.db.collection_contract_arc(table) {
+        if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(table) {
             let columns: Vec<String> = contract
                 .declared_columns
                 .iter()
@@ -377,7 +377,7 @@ impl RedDBRuntime {
             }
         }
 
-        let records = scan_runtime_table_source_records_limited(&self.inner.db, table, Some(1))?;
+        let records = scan_runtime_table_source_records_limited(&self.inner.db.snapshot(), table, Some(1))?;
         Ok(records
             .first()
             .map(|record| {

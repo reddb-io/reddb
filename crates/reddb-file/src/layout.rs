@@ -27,6 +27,9 @@ pub const REBOOTSTRAP_READY_EXTENSION: &str = "rebootstrap.ready";
 pub const REBOOTSTRAP_INTENT_LOG_EXTENSION: &str = "rebootstrap.intent.jsonl";
 pub const REBOOTSTRAP_PREVIOUS_EXTENSION: &str = "rebootstrap.previous.rdb";
 pub const PRIMARY_REPLICA_ROOT_EXTENSION: &str = "primary-replica";
+pub const REPLICATION_TERM_FILE_NAME: &str = "replication.term.json";
+pub const ELECTION_LAST_VOTE_FILE_NAME: &str = "election.lastvote.json";
+pub const WITNESS_WATERMARK_FILE_NAME: &str = "witness.watermark.json";
 pub const LEGACY_LOGICAL_SLOTS_SUFFIX: &str = "logical.slots.json";
 pub const LEGACY_LOGICAL_SLOTS_TEMP_EXTENSION: &str = "logical.slots.tmp";
 pub const LEGACY_AUDIT_LOG_FILE_NAME: &str = ".audit.log";
@@ -746,6 +749,26 @@ pub fn rebootstrap_previous_path(data_path: &Path) -> PathBuf {
 
 pub fn primary_replica_root(data_path: &Path) -> PathBuf {
     data_path.with_extension(PRIMARY_REPLICA_ROOT_EXTENSION)
+}
+
+/// Durable term-fence file for a data node. Stored outside the `.rdb` file
+/// under `primary_replica_root` so an online rebootstrap snapshot restore can
+/// never roll back an adopted replication term.
+pub fn replication_term_path(data_path: &Path) -> PathBuf {
+    primary_replica_root(data_path).join(REPLICATION_TERM_FILE_NAME)
+}
+
+/// Durable last-vote file for a data node participating in supervisor elections.
+/// Stored alongside [`replication_term_path`] outside `.rdb` so snapshot
+/// replacement never forgets a granted vote.
+pub fn election_last_vote_path(data_path: &Path) -> PathBuf {
+    primary_replica_root(data_path).join(ELECTION_LAST_VOTE_FILE_NAME)
+}
+
+/// Durable monotonic commit-watermark sidecar for a witness node, placed beside
+/// its `last_vote_path`.
+pub fn witness_watermark_path(last_vote_path: &Path) -> PathBuf {
+    sibling_path(last_vote_path, WITNESS_WATERMARK_FILE_NAME)
 }
 
 pub fn legacy_logical_slots_path(data_path: &Path) -> PathBuf {

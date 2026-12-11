@@ -164,8 +164,10 @@ fn records(store: &UnifiedStore) -> RedDBResult<Vec<ForkRecord>> {
         .collect()
 }
 
-fn fork_path(parent: &Path, record: &ForkRecord) -> PathBuf {
-    parent.with_file_name(format!("fork-{}.rdb", record.identity))
+fn fork_path(parent: impl AsRef<Path>, record: &ForkRecord) -> PathBuf {
+    parent
+        .as_ref()
+        .with_file_name(format!("fork-{}.rdb", record.identity))
 }
 
 fn sync_directory(path: &Path) -> RedDBResult<()> {
@@ -200,8 +202,9 @@ impl ForkRecord {
 }
 
 impl RedDBRuntime {
-    fn fork_parent_path(&self) -> RedDBResult<&Path> {
-        let options = self.inner.db.options();
+    fn fork_parent_path(&self) -> RedDBResult<PathBuf> {
+        let db = self.db();
+        let options = db.options();
         if options.mode != crate::api::StorageMode::Persistent
             || options
                 .metadata
@@ -212,14 +215,13 @@ impl RedDBRuntime {
                 "store forks require an explicitly persistent database",
             ));
         }
-        self.inner
-            .db
-            .path()
+        db.path()
+            .map(Path::to_path_buf)
             .ok_or_else(|| failure("store forks require a persistent database"))
     }
 
     fn fork_options(&self, path: &Path) -> RedDBOptions {
-        let mut options = self.inner.db.options().clone();
+        let mut options = self.inner.db.snapshot().options().clone();
         options.data_path = Some(path.to_path_buf());
         options.read_only = false;
         options.create_if_missing = false;
@@ -235,7 +237,7 @@ impl RedDBRuntime {
 
     /// Each returned fork is a complete independent database, never an external manifest.
     pub fn list_store_forks(&self) -> RedDBResult<Vec<reddb_file::ForkInfo>> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let mut forks: Vec<_> = records(&store)?
             .into_iter()
@@ -243,7 +245,7 @@ impl RedDBRuntime {
             .map(|record| record.info())
             .collect();
         // Legacy listings are read-only compatibility; never publish a manifest.
-        if let Some(path) = self.inner.db.path() {
+        if let Some(path) = self.inner.db.snapshot().path() {
             forks.extend(
                 store
                     .operational_manifest_for_path(path)
@@ -258,14 +260,14 @@ impl RedDBRuntime {
     /// Also resolves detached/promoted destinations retained in the parent catalog.
     pub fn fork_store_path(&self, name: &str) -> RedDBResult<Option<PathBuf>> {
         let parent = self.fork_parent_path()?;
-        Ok(read_record(&self.inner.db.store(), &key(name)?)?
+        Ok(read_record(&self.inner.db.snapshot().store(), &key(name)?)?
             .filter(|record| {
                 matches!(
                     record.state,
                     ForkState::Ready | ForkState::Detached | ForkState::Promoted
                 )
             })
-            .map(|record| fork_path(parent, &record)))
+            .map(|record| fork_path(&parent, &record)))
     }
 
     pub fn fork_store(&self, name: &str) -> RedDBResult<reddb_file::ForkInfo> {
@@ -280,7 +282,7 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let key = key(name)?;
         let parent = self.fork_parent_path()?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         if self.current_xid().is_some() || UnifiedStore::deferred_store_wal_capture_active() {
             return Err(failure(
@@ -297,7 +299,7 @@ impl RedDBRuntime {
         if read_record(&store, &key)?.is_some_and(|record| {
             !matches!(record.state, ForkState::Detached | ForkState::Promoted)
         }) || store
-            .operational_manifest_for_path(parent)
+            .operational_manifest_for_path(&parent)
             .list_forks()
             .map_err(failure)?
             .iter()
@@ -313,7 +315,7 @@ impl RedDBRuntime {
             collections_total: store.list_collections().len() as u64,
             state: ForkState::Preparing,
         };
-        let destination = fork_path(parent, &record);
+        let destination = fork_path(&parent, &record);
         if destination.try_exists().map_err(failure)? {
             return Err(failure("fork destination already exists"));
         }
@@ -346,7 +348,7 @@ impl RedDBRuntime {
                 .map_err(failure)?
                 .map_err(failure)?;
         } else {
-            let mut source = std::fs::File::open(parent).map_err(failure)?;
+            let mut source = std::fs::File::open(&parent).map_err(failure)?;
             let mut buffer = vec![0; 1024 * 1024];
             loop {
                 let count = source.read(&mut buffer).map_err(failure)?;
@@ -419,7 +421,7 @@ impl RedDBRuntime {
                 "store forks cannot join an uncommitted transaction",
             ));
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let key = key(name)?;
         let Some(mut record) = read_record(&store, &key)? else {
@@ -463,7 +465,7 @@ impl RedDBRuntime {
                 "store forks cannot join an uncommitted transaction",
             ));
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let key = key(name)?;
         let Some(mut record) = read_record(&store, &key)? else {
@@ -499,7 +501,7 @@ impl RedDBRuntime {
 
     fn remove_owned_fork(&self, record: &ForkRecord) -> RedDBResult<()> {
         let path = fork_path(self.fork_parent_path()?, record);
-        let lock = if self.inner.embedded_single_file && self.inner.db.store().pager().is_none() {
+        let lock = if self.inner.embedded_single_file && self.inner.db.snapshot().store().pager().is_none() {
             Some(reddb_file::EmbeddedRdbWriterLock::acquire(&path).map_err(failure)?)
         } else {
             None
@@ -542,10 +544,10 @@ impl RedDBRuntime {
     }
 
     pub(super) fn recover_store_forks(&self) -> RedDBResult<()> {
-        if self.inner.db.options().read_only || self.inner.db.path().is_none() {
+        if self.inner.db.snapshot().options().read_only || self.inner.db.snapshot().path().is_none() {
             return Ok(());
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         for mut record in records(&store)? {
             match record.state {

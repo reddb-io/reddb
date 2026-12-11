@@ -373,9 +373,8 @@ pub fn refresh_from_runtime(rt: &RedDBRuntime) -> RedDBResult<RefreshOutcome> {
     let db = rt.db();
     let primary_addr = rt.config_string("grpc.advertise_addr", "");
     let primary_region = db.options().replication.region.clone();
-    let primary_lsn = db
-        .replication
-        .as_ref()
+    let primary_lsn = rt
+        .primary_replication()
         .map(|repl| repl.wal_buffer.current_lsn())
         .unwrap_or(0);
 

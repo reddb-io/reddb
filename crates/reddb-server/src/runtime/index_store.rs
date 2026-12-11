@@ -1101,6 +1101,11 @@ pub struct SortedIndexManager {
 }
 
 impl SortedIndexManager {
+    pub(crate) fn clear(&self) {
+        self.indices.write().clear();
+        self.composite.write().clear();
+    }
+
     pub fn new() -> Self {
         Self {
             indices: RwLock::new(HashMap::new()),
@@ -1965,6 +1970,21 @@ impl IndexStore {
             #[cfg(test)]
             mutation_hook: parking_lot::Mutex::new(None),
         }
+    }
+
+    pub(crate) fn clear_all(&self) {
+        let _guard = self.lifecycle_transition.lock();
+        self.uuid_columns.write().clear();
+        self.hash.clear();
+        self.bitmap.clear();
+        self.cron.write().clear();
+        self.sorted.clear();
+        self.paged_btrees.write().clear();
+        self.has_paged_btrees.store(false, Ordering::Release);
+        self.registry.write().clear();
+        self.non_queryable_collections.write().clear();
+        self.topology.write().clear();
+        self.collection_mutations.write().clear();
     }
 
     pub(super) fn bind_uuid_columns(&self, collection: &str, db: &crate::storage::RedDB) {

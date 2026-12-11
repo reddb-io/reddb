@@ -148,7 +148,7 @@ pub(super) fn execute_lateral_join(
         let right_rows = runtime.execute_query_expr(bound)?.result.records;
         let unmatched = right_rows.is_empty() && matches!(query.join_type, JoinType::LeftOuter);
         crate::runtime::materialization_limit::guard(
-            &runtime.inner.db,
+            &runtime.inner.db.snapshot(),
             "LATERAL join",
             output
                 .len()

@@ -267,13 +267,13 @@ impl RedDBRuntime {
         let statement = query_expr_name(&expr);
         let mut planner = QueryPlanner::with_stats_provider(Arc::new(
             crate::storage::query::planner::stats_provider::CatalogStatsProvider::from_db(
-                &self.inner.db,
+                &self.inner.db.snapshot(),
             ),
         ));
         let plan = planner.plan(expr.clone());
         let cardinality = CostEstimator::with_stats(Arc::new(
             crate::storage::query::planner::stats_provider::CatalogStatsProvider::from_db(
-                &self.inner.db,
+                &self.inner.db.snapshot(),
             ),
         ))
         .estimate_cardinality(&plan.optimized);
@@ -282,7 +282,7 @@ impl RedDBRuntime {
             QueryExpr::Table(t) => is_universal_query_source(&t.table),
             _ => false,
         };
-        let mut logical_plan = CanonicalPlanner::new(&self.inner.db).build(&plan.optimized);
+        let mut logical_plan = CanonicalPlanner::new(&self.inner.db.snapshot()).build(&plan.optimized);
         self.apply_runtime_index_explain_hint(&plan.optimized, &mut logical_plan.root);
 
         Ok(RuntimeQueryExplain {
@@ -326,8 +326,8 @@ impl RedDBRuntime {
         &self,
         table: &TableQuery,
     ) -> Option<(usize, usize)> {
-        let spec = self.inner.db.hypertables().get(&table.table)?;
-        let chunks = self.inner.db.hypertables().show_chunks(&table.table);
+        let spec = self.inner.db.snapshot().hypertables().get(&table.table)?;
+        let chunks = self.inner.db.snapshot().hypertables().show_chunks(&table.table);
         if chunks.is_empty() {
             return None;
         }
@@ -478,7 +478,7 @@ impl RedDBRuntime {
     /// minus the system collections the caller may not read. Decided on the
     /// request thread, before any fan-out.
     pub(crate) fn search_scope(&self, collections: Option<Vec<String>>) -> Option<Vec<String>> {
-        let mut scope = runtime_search_collections(&self.inner.db, collections);
+        let mut scope = runtime_search_collections(&self.inner.db.snapshot(), collections);
         if let Some(names) = scope.as_mut() {
             names.retain(|name| self.search_collection_visible(name.trim()));
         }
@@ -539,7 +539,7 @@ impl RedDBRuntime {
             collection,
             crate::catalog::CollectionModel::Vector,
         )?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let manager = store
             .get_collection(collection)
             .ok_or_else(|| RedDBError::NotFound(collection.to_string()))?;
@@ -599,7 +599,7 @@ impl RedDBRuntime {
             .map(|result| RuntimeIvfMatch {
                 entity_id: result.id,
                 distance: result.distance,
-                entity: self.inner.db.get(EntityId::new(result.id)),
+                entity: self.inner.db.snapshot().get(EntityId::new(result.id)),
             })
             .collect();
         matches.sort_by(|left, right| {
@@ -646,7 +646,7 @@ impl RedDBRuntime {
             });
         let result_limit = limit.unwrap_or(25).max(1);
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let fetch_limit = result_limit.saturating_mul(2).max(32);
 
         // Use the dedicated ContextIndex instead of _mm_index metadata
@@ -760,7 +760,7 @@ impl RedDBRuntime {
         let result_limit = limit.unwrap_or(25).max(1);
         let fetch_limit = result_limit.saturating_mul(2).max(32);
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
 
         // Use the dedicated ContextIndex field-value lookup instead of _mm_field_index metadata
         let hits = store.context_index().search_field(
@@ -861,7 +861,7 @@ impl RedDBRuntime {
         let snapshot = super::execution_context::capture_current_snapshot();
         let mut rls_cache = HashMap::new();
         let mut result = builder
-            .execute_filtered(&self.inner.db.store(), snapshot.as_ref(), |entity| {
+            .execute_filtered(&self.inner.db.snapshot().store(), snapshot.as_ref(), |entity| {
                 self.search_entity_allowed(
                     entity.kind.collection(),
                     entity,
@@ -948,14 +948,14 @@ impl RedDBRuntime {
             };
             let metadata = self
                 .inner
-                .db
+                .db.snapshot()
                 .store()
                 .get_metadata(collection, entity.id)
                 .unwrap_or_default();
             let metadata = crate::application::entity::metadata_to_json(&metadata);
             record.set("metadata", Value::Json(metadata.to_string().into_bytes()));
             return super::join_filter::evaluate_runtime_filter_with_db(
-                Some(&self.inner.db),
+                Some(&self.inner.db.snapshot()),
                 &record,
                 filter,
                 Some(collection),
@@ -963,7 +963,7 @@ impl RedDBRuntime {
             );
         }
         super::query_exec::evaluate_entity_filter_with_db(
-            Some(&self.inner.db),
+            Some(&self.inner.db.snapshot()),
             entity,
             filter,
             collection,
@@ -1016,7 +1016,7 @@ impl RedDBRuntime {
         let snap_ctx = crate::runtime::impl_core::capture_current_snapshot();
         let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let collection_scope = self.search_scope(input.collections);
         let allowed_collections: Option<BTreeSet<String>> =
             collection_scope.as_ref().map(|items| {
@@ -3807,20 +3807,20 @@ impl RedDBRuntime {
     }
 
     fn ensure_ask_audit_collection(&self) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _ = store.get_or_create_collection(ASK_AUDIT_COLLECTION);
         if self
             .inner
-            .db
+            .db.snapshot()
             .collection_contract(ASK_AUDIT_COLLECTION)
             .is_none()
         {
             self.inner
-                .db
+                .db.snapshot()
                 .save_collection_contract(ask_audit_collection_contract())
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             self.inner
-                .db
+                .db.snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -3875,7 +3875,7 @@ impl RedDBRuntime {
             );
         }
         self.inner
-            .db
+            .db.snapshot()
             .store()
             .insert_auto(
                 ASK_AUDIT_COLLECTION,
@@ -3897,9 +3897,9 @@ impl RedDBRuntime {
     }
 
     fn ask_primary_sync_endpoint(&self) -> Option<String> {
-        match &self.inner.db.options().replication.role {
+        match self.replication_role() {
             crate::replication::ReplicationRole::Replica { primary_addr } => {
-                Some(normalize_primary_sync_endpoint(primary_addr))
+                Some(normalize_primary_sync_endpoint(&primary_addr))
             }
             _ => None,
         }
@@ -3948,7 +3948,7 @@ impl RedDBRuntime {
             .saturating_mul(86_400)
             .saturating_mul(1_000_000_000);
         let cutoff = (now_nanos as i128).saturating_sub(retention_nanos);
-        let Some(manager) = self.inner.db.store().get_collection(ASK_AUDIT_COLLECTION) else {
+        let Some(manager) = self.inner.db.snapshot().store().get_collection(ASK_AUDIT_COLLECTION) else {
             return Ok(());
         };
         let expired = manager.query_all(|entity| {
@@ -3961,7 +3961,7 @@ impl RedDBRuntime {
         });
         for entity in expired {
             self.inner
-                .db
+                .db.snapshot()
                 .store()
                 .delete(ASK_AUDIT_COLLECTION, entity.id)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;

@@ -51,7 +51,7 @@ impl RedDBRuntime {
         query: &reddb_rql::ast::CreateMetricQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         super::metric_descriptor_catalog::create(
             store.as_ref(),
             &query.path,
@@ -83,7 +83,7 @@ impl RedDBRuntime {
         req: super::ranking_descriptor_catalog::CreateRankingRequest,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::create(store.as_ref(), &req)?;
         self.invalidate_result_cache();
         Ok(RuntimeQueryResult::ok_message(
@@ -100,7 +100,7 @@ impl RedDBRuntime {
     /// rows, so a declared capability is observable (the Analytics
     /// "prefer SELECT over admin verbs" rule).
     pub(crate) fn execute_show_rankings(&self, raw_query: &str) -> RedDBResult<RuntimeQueryResult> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let entries = super::ranking_descriptor_catalog::list(store.as_ref());
         let columns = vec![
             "name".to_string(),
@@ -144,7 +144,7 @@ impl RedDBRuntime {
         raw_query: &str,
         req: &reddb_rql::ast::RankOfQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::get(store.as_ref(), &req.ranking)
             .ok_or_else(|| {
                 RedDBError::Query(format!("ranking '{}' does not exist", req.ranking))
@@ -172,7 +172,7 @@ impl RedDBRuntime {
         raw_query: &str,
         req: &reddb_rql::ast::RankRangeQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::get(store.as_ref(), &req.ranking)
             .ok_or_else(|| {
                 RedDBError::Query(format!("ranking '{}' does not exist", req.ranking))
@@ -295,7 +295,7 @@ impl RedDBRuntime {
         raw_query: &str,
         req: &reddb_rql::ast::RankOfQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::get(store.as_ref(), &req.ranking)
             .ok_or_else(|| {
                 RedDBError::Query(format!("ranking '{}' does not exist", req.ranking))
@@ -376,7 +376,7 @@ impl RedDBRuntime {
         let sketch = super::score_sketch::ScoreSketch::from_scores(&scores);
         // Persist the refreshed sketch per (table, column).
         super::ranking_descriptor_catalog::save_sketch(
-            self.inner.db.store().as_ref(),
+            self.inner.db.snapshot().store().as_ref(),
             table,
             column,
             &sketch,
@@ -395,7 +395,7 @@ impl RedDBRuntime {
         query: &reddb_rql::ast::AlterMetricQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         super::metric_descriptor_catalog::update(
             store.as_ref(),
             &query.path,
@@ -417,7 +417,7 @@ impl RedDBRuntime {
         query: &reddb_rql::ast::CreateSloQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         super::slo_descriptor_catalog::create(
             store.as_ref(),
             &query.path,
@@ -439,10 +439,10 @@ impl RedDBRuntime {
         query: super::analytics_source_catalog::CreateAnalyticsSourceProfile,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let profile = super::analytics_source_catalog::create(
             store.as_ref(),
-            &self.inner.db.collection_contracts(),
+            &self.inner.db.snapshot().collection_contracts(),
             query,
         )?;
         self.invalidate_result_cache();

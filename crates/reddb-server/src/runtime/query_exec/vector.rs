@@ -18,7 +18,8 @@ pub(crate) fn execute_runtime_vector_query(
     runtime: &RedDBRuntime,
     query: &VectorQuery,
 ) -> RedDBResult<UnifiedResult> {
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     let started = std::time::Instant::now();
     let mut vector_stats = VectorQueryStats::default();
     let plan = CanonicalPlanner::new(db).build(&QueryExpr::Vector(query.clone()));
@@ -45,7 +46,8 @@ pub(crate) fn execute_runtime_canonical_vector_node(
     query: &VectorQuery,
     stats: &mut VectorQueryStats,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     let started = std::time::Instant::now();
     let input_rows;
     let records: RedDBResult<Vec<UnifiedRecord>> = match node.operator.as_str() {
@@ -130,7 +132,8 @@ pub(crate) fn runtime_vector_matches(
     vector: &[f32],
     stats: &mut VectorQueryStats,
 ) -> RedDBResult<Vec<SimilarResult>> {
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     validate_vector_query_shape(db, query, vector)?;
     let metric = runtime_vector_metric(db, query);
     let rls_enabled = runtime.is_rls_enabled(&query.collection);

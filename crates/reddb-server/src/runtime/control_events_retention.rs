@@ -85,7 +85,7 @@ impl RedDBRuntime {
     /// contract and receive its sweeper deletes through the WAL.
     pub(crate) fn apply_control_events_retention(&self) -> RedDBResult<Option<u64>> {
         let window = self.control_events_retention_ms();
-        let db = &self.inner.db;
+        let db = self.inner.db.snapshot();
         if db.is_replica_role()
             || db
                 .store()

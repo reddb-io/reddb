@@ -78,7 +78,7 @@ impl RedDBRuntime {
         let active_xid = self.current_xid();
         let conn_id = crate::runtime::impl_core::current_connection_id();
         let mut preimages = Vec::new();
-        let published = self.db().replication.is_some()
+        let published = self.primary_replication().is_some()
             && self
                 .db()
                 .collection_contract_arc(collection)

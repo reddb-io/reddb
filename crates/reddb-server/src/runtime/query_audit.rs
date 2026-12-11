@@ -98,7 +98,7 @@ pub struct QueryAuditEvent {
 }
 
 pub struct QueryAuditStream {
-    store: Arc<UnifiedStore>,
+    store: parking_lot::RwLock<Option<Arc<UnifiedStore>>>,
     config: parking_lot::RwLock<QueryAuditConfig>,
 }
 
@@ -108,14 +108,29 @@ impl QueryAuditStream {
             let _ = store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
         }
         Self {
-            store,
+            store: parking_lot::RwLock::new(Some(store)),
             config: parking_lot::RwLock::new(config),
         }
     }
 
+    /// Release the pinned store reference before a Windows database-file swap.
+    pub fn detach_store(&self) {
+        *self.store.write() = None;
+    }
+
+    /// Rebind to a freshly swapped [`UnifiedStore`] after online rebootstrap.
+    pub fn rebind_store(&self, store: Arc<UnifiedStore>) {
+        if self.config.read().enabled {
+            let _ = store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
+        }
+        *self.store.write() = Some(store);
+    }
+
     pub fn enable_infrastructure(&self) {
         self.config.write().enabled = true;
-        let _ = self.store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
+        if let Some(store) = self.store.read().clone() {
+            let _ = store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
+        }
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -135,7 +150,9 @@ impl QueryAuditStream {
         let mut cfg = self.config.write();
         cfg.enabled = true;
         cfg.rules.push(rule);
-        let _ = self.store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
+        if let Some(store) = self.store.read().clone() {
+            let _ = store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
+        }
     }
 
     pub fn emit(&self, event: QueryAuditEvent) {
@@ -145,7 +162,10 @@ impl QueryAuditStream {
         }
         drop(cfg);
 
-        let _ = self.store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
+        let Some(store) = self.store.read().clone() else {
+            return;
+        };
+        let _ = store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
         let ts_ms = now_unix_millis();
         let ts_ns = (ts_ms as i128)
             .saturating_mul(1_000_000)
@@ -197,6 +217,6 @@ impl QueryAuditStream {
                 schema: None,
             }),
         );
-        let _ = self.store.insert_auto(QUERY_AUDIT_COLLECTION, entity);
+        let _ = store.insert_auto(QUERY_AUDIT_COLLECTION, entity);
     }
 }

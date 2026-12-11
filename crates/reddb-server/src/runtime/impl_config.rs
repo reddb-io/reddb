@@ -267,7 +267,7 @@ impl RedDBRuntime {
             | ConfigCommand::History { collection, .. }
             | ConfigCommand::List { collection, .. }
             | ConfigCommand::Watch { collection, .. } => {
-                let snapshot = self.inner.db.catalog_model_snapshot();
+                let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
                 let Some(actual_model) = snapshot
                     .collections
                     .iter()
@@ -584,7 +584,7 @@ impl RedDBRuntime {
             None,
             &evidence,
         ) {
-            let _ = self.inner.db.store().delete(collection, id);
+            let _ = self.inner.db.snapshot().store().delete(collection, id);
             self.invalidate_result_cache();
             return Err(err);
         }
@@ -748,7 +748,7 @@ impl RedDBRuntime {
             None,
             &evidence,
         ) {
-            let _ = self.inner.db.store().delete(collection, id);
+            let _ = self.inner.db.snapshot().store().delete(collection, id);
             self.invalidate_result_cache();
             return Err(err);
         }
@@ -994,13 +994,13 @@ impl RedDBRuntime {
     }
 
     fn ensure_config_collection(&self, collection: &str) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if store.get_collection(collection).is_none() {
             store
                 .create_collection(collection)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
-        if let Some(contract) = self.inner.db.collection_contract(collection) {
+        if let Some(contract) = self.inner.db.snapshot().collection_contract(collection) {
             crate::runtime::ddl::polymorphic_resolver::ensure_model_match(
                 CollectionModel::Config,
                 contract.declared_model,
@@ -1009,7 +1009,7 @@ impl RedDBRuntime {
         }
         let now = current_unix_ms();
         self.inner
-            .db
+            .db.snapshot()
             .save_collection_contract(CollectionContract {
                 graph_contract: None,
                 name: collection.to_string(),
@@ -1096,7 +1096,7 @@ impl RedDBRuntime {
             return self.insert_vcs_state_version(collection, entity, previous);
         }
         self.inner
-            .db
+            .db.snapshot()
             .store()
             .insert(collection, entity)
             .map_err(|err| RedDBError::Internal(err.to_string()))
@@ -1143,7 +1143,7 @@ impl RedDBRuntime {
         include_superseded: bool,
         mut consume: impl FnMut(ConfigVersion),
     ) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(collection) else {
             return Ok(());
         };
@@ -1208,7 +1208,7 @@ impl RedDBRuntime {
         }
         versions.sort_by_key(|(version, _)| *version);
         let drop_count = versions.len() - CONFIG_HISTORY_LIMIT;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         for (_, id) in versions.into_iter().take(drop_count) {
             store
                 .delete(collection, id)

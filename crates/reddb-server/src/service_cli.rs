@@ -1966,8 +1966,12 @@ fn build_runtime_with_bootstrap(
     // applies hot-reloadable keys without restart.
     {
         let config_path = crate::runtime::config_overlay::config_file_path();
-        let store = runtime.db().store();
-        crate::runtime::config_watcher::ConfigWatcher::new(config_path, store).spawn();
+        let watcher_runtime = runtime.clone();
+        crate::runtime::config_watcher::ConfigWatcher::with_store_provider(
+            config_path,
+            move || watcher_runtime.db().store(),
+        )
+        .spawn();
     }
 
     // Phase 6 logging: merge red.config overrides onto the CLI-built

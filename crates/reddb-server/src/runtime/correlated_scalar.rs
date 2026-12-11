@@ -54,8 +54,8 @@ impl RedDBRuntime {
             return Ok(());
         }
         let (Some(outer_contract), Some(inner_contract)) = (
-            self.inner.db.collection_contract_arc(outer_table),
-            self.inner.db.collection_contract_arc(&inner.table),
+            self.inner.db.snapshot().collection_contract_arc(outer_table),
+            self.inner.db.snapshot().collection_contract_arc(&inner.table),
         ) else {
             return Ok(());
         };
@@ -209,7 +209,7 @@ impl RedDBRuntime {
         }
         let contract = self
             .inner
-            .db
+            .db.snapshot()
             .collection_contract_arc(&table.table)
             .ok_or_else(|| {
                 RedDBError::Query("correlated scalar SELECT requires a declared outer table".into())
@@ -268,7 +268,7 @@ impl RedDBRuntime {
             });
         }
         let index_store = Some(&self.inner.index_store);
-        let mut result = execute_runtime_table_query(&self.inner.db, &outer, index_store)?;
+        let mut result = execute_runtime_table_query(&self.inner.db.snapshot(), &outer, index_store)?;
         result.columns.truncate(table.select_items.len());
         let schema = Arc::new(
             result
@@ -293,7 +293,7 @@ impl RedDBRuntime {
                 super::query_budget::charge(1)?;
                 let bound = bind_outer_row(table, inner, &outer_row)?;
                 let inner_result =
-                    execute_runtime_table_query(&self.inner.db, &bound, index_store)?;
+                    execute_runtime_table_query(&self.inner.db.snapshot(), &bound, index_store)?;
                 let mut scalar = first_column_values(inner_result)?;
                 if scalar.len() > 1 {
                     return Err(RedDBError::Query(

@@ -36,7 +36,7 @@ impl RedDBRuntime {
         &self,
         replica_id: &str,
     ) -> RedDBResult<Option<reddb_file::ReplicaRelayLogManifest>> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let key = format!("replication.relay.{}", hex::encode(replica_id));
         if let Some(bytes) = crate::replication::metadata::read(&store, &key)
@@ -86,7 +86,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn validate_replica_relay_history(&self, replica_id: &str) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             return Ok(());
@@ -105,7 +105,8 @@ impl RedDBRuntime {
     }
 
     fn primary_replica_root(&self) -> Option<std::path::PathBuf> {
-        let data_path = self.inner.db.options().data_path.as_ref()?;
+        let db = self.db();
+        let data_path = db.options().data_path.as_ref()?;
         Some(crate::replication::primary::PrimaryReplication::primary_replica_root_for(data_path))
     }
 
@@ -127,7 +128,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<reddb_file::TimelineId> {
         let path = reddb_file::PrimaryReplicaFilePlan::new(root, reddb_file::TimelineId::initial())
             .timeline_history_path();
-        crate::replication::metadata::timeline(&self.inner.db.store(), &path)
+        crate::replication::metadata::timeline(&self.inner.db.snapshot().store(), &path)
             .map(|history| {
                 history
                     .current()
@@ -143,7 +144,7 @@ impl RedDBRuntime {
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             return Ok(None);
         };
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.flush()?;
         let checkpoint_lsn = self
@@ -151,7 +152,7 @@ impl RedDBRuntime {
             .max(self.replication_commit_lsn());
         let backup = reddb_file::BaseBackupPlan::new(plan.timeline, 0, checkpoint_lsn);
         let path = plan.basebackup_path(&backup);
-        if self.inner.db.replication.is_some() && path.try_exists()? {
+        if self.primary_replication().is_some() && path.try_exists()? {
             // Registering another replica changes local metadata without advancing the
             // logical WAL. Resume from the bytes already published for this frontier.
             let manifest = reddb_file::PrimaryReplicaBaseBackupManifest::read_from_path(&path)
@@ -251,12 +252,14 @@ impl RedDBRuntime {
     }
 
     pub fn replica_rebootstrap_staging_root(&self) -> Option<std::path::PathBuf> {
-        let data_path = self.inner.db.options().data_path.as_ref()?;
+        let db = self.db();
+        let data_path = db.options().data_path.as_ref()?;
         Some(reddb_file::layout::rebootstrap_staging_root(data_path))
     }
 
     pub fn replica_rebootstrap_pending_path(&self) -> Option<std::path::PathBuf> {
-        let data_path = self.inner.db.options().data_path.as_ref()?;
+        let db = self.db();
+        let data_path = db.options().data_path.as_ref()?;
         Some(reddb_file::layout::rebootstrap_pending_path(data_path))
     }
 
@@ -273,13 +276,12 @@ impl RedDBRuntime {
             return Ok(None);
         };
         let data_path = self
-            .inner
-            .db
+            .db()
             .options()
             .data_path
-            .as_ref()
+            .clone()
             .ok_or_else(|| RedDBError::Internal("replica data path unavailable".into()))?;
-        let intent_log_path = reddb_file::layout::rebootstrap_intent_log_path(data_path);
+        let intent_log_path = reddb_file::layout::rebootstrap_intent_log_path(&data_path);
         let intent_log = crate::telemetry::admin_intent_log::AdminIntentLog::open(intent_log_path)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         let replica_id = self.resolve_replica_id();
@@ -404,12 +406,16 @@ impl RedDBRuntime {
                         Some(&replica_id),
                         Some(snapshot_token),
                     )?;
-                let data_path =
-                    self.inner.db.options().data_path.as_ref().ok_or_else(|| {
+                let data_path = self
+                    .db()
+                    .options()
+                    .data_path
+                    .clone()
+                    .ok_or_else(|| {
                         RedDBError::Internal("replica data path unavailable".into())
                     })?;
                 reddb_file::write_rebootstrap_ready_marker(
-                    data_path,
+                    &data_path,
                     &reddb_file::ReplicaRebootstrapReadyMarker {
                         pending_path: pending_path.clone(),
                         checkpoint_lsn,
@@ -417,7 +423,7 @@ impl RedDBRuntime {
                     },
                 )
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                self.inner.db.store().set_config_tree(
+                self.inner.db.snapshot().store().set_config_tree(
                     "replication",
                     &crate::json!({
                         "state": "rebootstrap_ready",
@@ -453,7 +459,7 @@ impl RedDBRuntime {
     pub fn primary_replica_slot_catalog(
         &self,
     ) -> RedDBResult<Option<reddb_file::ReplicationSlotCatalog>> {
-        if let Some(primary) = self.inner.db.replication.as_ref() {
+        if let Some(primary) = self.primary_replication() {
             primary
                 .ensure_slot_metadata_durable()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -464,15 +470,15 @@ impl RedDBRuntime {
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
             }
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
-        if let Some(primary) = self.inner.db.replication.as_ref() {
+        if let Some(primary) = self.primary_replication() {
             primary
                 .ensure_slot_metadata_durable()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         if let Some(bytes) = crate::replication::metadata::read(
-            &self.inner.db.store(),
+            &self.inner.db.snapshot().store(),
             crate::replication::metadata::SLOTS,
         )
         .map_err(|err| RedDBError::Internal(err.to_string()))?
@@ -496,12 +502,11 @@ impl RedDBRuntime {
     }
 
     fn primary_replica_fork_lsns(&self) -> RedDBResult<Vec<u64>> {
-        let Some(data_path) = self.inner.db.options().data_path.as_ref() else {
+        let db = self.db();
+        let Some(data_path) = db.options().data_path.as_ref() else {
             return Ok(Vec::new());
         };
-        self.inner
-            .db
-            .store()
+        db.store()
             .operational_manifest_for_path(data_path)
             .list_forks()
             .map(|forks| forks.into_iter().map(|fork| fork.fork_lsn).collect())
@@ -560,7 +565,7 @@ impl RedDBRuntime {
         let Some(path) = self.primary_replica_timeline_history_path() else {
             return Ok(None);
         };
-        crate::replication::metadata::timeline(&self.inner.db.store(), &path)
+        crate::replication::metadata::timeline(&self.inner.db.snapshot().store(), &path)
             .map(Some)
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
@@ -615,7 +620,7 @@ impl RedDBRuntime {
             ),
             reddb_file::RejoinDecision::Reclone => ("reclone_required", 0, 0, 0),
         };
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if decision != reddb_file::RejoinDecision::AlreadyCurrent {
             store.try_set_config_tree("replication", &crate::json!({ "replayed_wal": "" }))?;
         }
@@ -668,7 +673,7 @@ impl RedDBRuntime {
                 removed_segments: Vec::new(),
             }));
         }
-        if let Some(repl) = self.inner.db.replication.as_ref() {
+        if let Some(repl) = self.primary_replication() {
             repl.clear_wal_append_cache();
         }
         Ok(Some(
@@ -685,7 +690,7 @@ impl RedDBRuntime {
         apply_errors_total: u64,
         divergence_total: u64,
     ) -> RedDBResult<Option<reddb_file::WalPruneResult>> {
-        let Some(repl) = self.inner.db.replication.as_ref() else {
+        let Some(repl) = self.primary_replication() else {
             return Ok(None);
         };
         repl.ack_replica_lsn_with_observability(
@@ -723,7 +728,7 @@ impl RedDBRuntime {
         apply_errors_total: u64,
         divergence_total: u64,
     ) -> RedDBResult<()> {
-        let Some(repl) = self.inner.db.replication.as_ref() else {
+        let Some(repl) = self.primary_replication() else {
             return Ok(());
         };
         repl.ack_replica_lsn_from_rpc(
@@ -758,7 +763,7 @@ impl RedDBRuntime {
         replica_id: &str,
         applied_lsn: u64,
     ) -> RedDBResult<reddb_file::TimelineHistory> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.validate_replica_relay_history(replica_id)?;
         self.record_verified_failover_timeline_promotion(replica_id, applied_lsn)
@@ -770,7 +775,7 @@ impl RedDBRuntime {
         replica_id: &str,
         applied_lsn: u64,
     ) -> RedDBResult<reddb_file::TimelineHistory> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let Some(history) = self.primary_replica_timeline_history()? else {
             return Ok(reddb_file::TimelineHistory::new(
@@ -819,7 +824,7 @@ impl RedDBRuntime {
             }
         }
         crate::replication::metadata::write(
-            &self.inner.db.store(),
+            &self.inner.db.snapshot().store(),
             crate::replication::metadata::TIMELINE,
             &promoted.encode(),
         )
@@ -855,7 +860,7 @@ impl RedDBRuntime {
         replay_wal: crate::storage::unified::DeferredStoreWalActions,
     ) -> RedDBResult<()> {
         assert!(cursor.is_some() || replay_wal.is_empty());
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             if let Some(cursor) = cursor {

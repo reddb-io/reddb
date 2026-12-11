@@ -188,7 +188,7 @@ impl RedDBRuntime {
         target: Option<&[String]>,
     ) -> RedDBResult<Option<EntityId>> {
         let indexes = self.conflict_unique_indexes(collection, target)?;
-        let Some(manager) = self.inner.db.store().get_collection(collection) else {
+        let Some(manager) = self.inner.db.snapshot().store().get_collection(collection) else {
             return Ok(None);
         };
         let check_entity = |entity: UnifiedEntity,
@@ -237,7 +237,7 @@ impl RedDBRuntime {
                     .hash_lookup(collection, &pocket, &key_bytes)
                 {
                     for candidate_id in candidates {
-                        let Some(entity) = self.inner.db.store().get(collection, candidate_id)
+                        let Some(entity) = self.inner.db.snapshot().store().get(collection, candidate_id)
                         else {
                             continue;
                         };
@@ -846,7 +846,7 @@ impl RedDBRuntime {
                     ));
                 }
                 crate::runtime::ai::local_embedding::preflight_local_embedding(
-                    &self.inner.db,
+                    &self.inner.db.snapshot(),
                     model_name,
                 )?;
             }
@@ -895,7 +895,7 @@ impl RedDBRuntime {
         }
 
         // Ensure the collection exists (auto-create on first insert).
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _ = store.get_or_create_collection(&query.table);
         let contract = self.db().collection_contract_arc(&query.table);
         let declared_model = contract.as_ref().map(|contract| contract.declared_model);
@@ -1483,17 +1483,17 @@ impl RedDBRuntime {
             // HYPERTABLE_PRUNE_CHUNKS answer real questions + lets the
             // retention daemon sweep expired chunks without scanning
             // every row.
-            if let Some(spec) = self.inner.db.hypertables().get(&query.table) {
+            if let Some(spec) = self.inner.db.snapshot().hypertables().get(&query.table) {
                 let time_col = &spec.time_column;
                 // Find the column's index in the INSERT column list.
                 if let Some(idx) = query.columns.iter().position(|c| c == time_col) {
                     for row in &effective_rows {
                         if let Some(Value::Integer(n) | Value::BigInt(n)) = row.get(idx) {
                             if *n >= 0 {
-                                let _ = self.inner.db.hypertables().route(&query.table, *n as u64);
+                                let _ = self.inner.db.snapshot().hypertables().route(&query.table, *n as u64);
                             }
                         } else if let Some(Value::UnsignedInteger(n)) = row.get(idx) {
-                            let _ = self.inner.db.hypertables().route(&query.table, *n);
+                            let _ = self.inner.db.snapshot().hypertables().route(&query.table, *n);
                         }
                     }
                 }
@@ -1711,14 +1711,14 @@ impl RedDBRuntime {
                             let label = find_column_value_string(&columns, &values, "label")?;
                             ensure_non_tree_structural_edge_label(&label)?;
                             let from_id = resolve_edge_endpoint_any(
-                                self.inner.db.store().as_ref(),
+                                self.inner.db.snapshot().store().as_ref(),
                                 &query.table,
                                 &columns,
                                 &values,
                                 &["from_rid", "from"],
                             )?;
                             let to_id = resolve_edge_endpoint_any(
-                                self.inner.db.store().as_ref(),
+                                self.inner.db.snapshot().store().as_ref(),
                                 &query.table,
                                 &columns,
                                 &values,
@@ -1753,7 +1753,7 @@ impl RedDBRuntime {
                 }
 
                 ensure_graph_insert_contract(self, &query.table)?;
-                let mut batch = self.inner.db.batch();
+                let mut batch = self.inner.db.snapshot().batch();
                 let mut graph_index_fields: Vec<Vec<(String, Value)>> =
                     Vec::with_capacity(prepared.len());
                 for item in prepared {
@@ -1817,13 +1817,13 @@ impl RedDBRuntime {
                 }
                 if query.returning.is_some() {
                     returning_field_snaps = graph_insert_returning_snapshots(
-                        self.inner.db.store().as_ref(),
+                        self.inner.db.snapshot().store().as_ref(),
                         &query.table,
                         &ids,
                     );
                 }
                 self.cdc_emit_insert_batch_no_cache_invalidate(&query.table, &ids, entity_kind)?;
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 entity_outputs.extend(ids.iter().map(|id| {
                     crate::application::entity::CreateEntityOutput {
                         id: *id,
@@ -2017,7 +2017,7 @@ impl RedDBRuntime {
 
         // Auto-embed pipeline: batch-embed fields across all inserted rows via AiBatchClient.
         if let Some((provider, model, connection, fields)) = resolved_auto_embed.as_ref() {
-            let store = self.inner.db.store();
+            let store = self.inner.db.snapshot().store();
             let is_local_provider = matches!(provider, crate::ai::AiProvider::Local);
             let (api_key, api_base) = connection
                 .as_ref()
@@ -2069,7 +2069,7 @@ impl RedDBRuntime {
                 // below correct without additional fan-out logic.
                 let embeddings = if is_local_provider {
                     let response = crate::runtime::ai::local_embedding::embed_local_with_db(
-                        &self.inner.db,
+                        &self.inner.db.snapshot(),
                         model,
                         batch_texts,
                     )?;
@@ -2398,7 +2398,7 @@ impl RedDBRuntime {
         let event_name_opt = find_column_value_opt_string(&columns, &values, "event_name");
         let payload_opt = find_column_value_opt_string(&columns, &values, "payload");
         if let Some(event_name) = event_name_opt.as_deref() {
-            let store_for_schema = self.inner.db.store();
+            let store_for_schema = self.inner.db.snapshot().store();
             if super::analytics_schema_registry::latest(store_for_schema.as_ref(), event_name)
                 .is_some()
             {
@@ -2493,7 +2493,7 @@ impl RedDBRuntime {
             )?)
         };
         let series_id = super::impl_timeseries::intern_timeseries_series(
-            self.inner.db.store().as_ref(),
+            self.inner.db.snapshot().store().as_ref(),
             collection,
             &metric,
             &tags,
@@ -2539,7 +2539,7 @@ impl RedDBRuntime {
         entity.set_xmin(writer_xid);
         self.stamp_vcs_creation(collection, &mut entity)?;
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let id = store
             .insert_auto(collection, entity)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -2556,7 +2556,7 @@ impl RedDBRuntime {
             )?;
         }
 
-        let _ = self.inner.db.hypertables().route(collection, timestamp_ns);
+        let _ = self.inner.db.snapshot().hypertables().route(collection, timestamp_ns);
 
         self.cdc_emit(
             crate::replication::cdc::ChangeOperation::Insert,
@@ -2593,7 +2593,7 @@ impl RedDBRuntime {
         // RLS / RETURNING work so the operator sees a clean 409-mapped
         // error instead of a partially-applied mutation surface.
         if crate::runtime::blockchain_kind::try_is_chain(
-            self.inner.db.store().as_ref(),
+            self.inner.db.snapshot().store().as_ref(),
             &query.table,
         )? {
             return Err(RedDBError::InvalidOperation(format!(
@@ -2919,7 +2919,7 @@ impl RedDBRuntime {
         post_image_policy: Option<Filter>,
     ) -> RedDBResult<(RuntimeQueryResult, Vec<EntityId>)> {
         self.enforce_claim_order_by_index_gate(query)?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let topology_lock = self
             .index_store_ref()
             .collection_topology_lock(&query.table);
@@ -3239,7 +3239,7 @@ impl RedDBRuntime {
         let mut admitted = Vec::with_capacity(ids.len());
         for id in ids {
             super::query_budget::charge(1)?;
-            if let Some(entity) = self.inner.db.store().try_get(table, id, usize::MAX)? {
+            if let Some(entity) = self.inner.db.snapshot().store().try_get(table, id, usize::MAX)? {
                 let key = (table.to_string(), entity.logical_id());
                 if locks.get(&key).is_none_or(|owner| *owner == conn_id) {
                     admitted.push(id);
@@ -3255,7 +3255,7 @@ impl RedDBRuntime {
         }
 
         let conn_id = current_connection_id();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let mut locks = self.inner.pending_claim_locks.write();
         for id in ids {
             let Some(entity) = store.get(table, *id) else {
@@ -3276,7 +3276,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<(RuntimeQueryResult, Vec<EntityId>)> {
         // Existing table/claim locks precede topology; per-row RMW locks
         // below follow it. Keep the same index set through persistence/flush.
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let manager = store.get_collection(&query.table);
         let mut touched_ids = Vec::new();
         let mut lock_entries = Vec::with_capacity(ids_to_update.len());
@@ -3331,7 +3331,7 @@ impl RedDBRuntime {
             };
             if let Some(filter) = effective_filter {
                 if !crate::runtime::query_exec::evaluate_entity_filter_result_with_db(
-                    Some(self.inner.db.as_ref()),
+                    Some(self.inner.db.snapshot().as_ref()),
                     &entity,
                     filter,
                     &query.table,
@@ -3638,7 +3638,7 @@ impl RedDBRuntime {
                 )));
             };
             let rhs = super::expr_eval::try_evaluate_runtime_expr_with_db(
-                Some(self.inner.db.as_ref()),
+                Some(self.inner.db.snapshot().as_ref()),
                 &assignment.expr,
                 record,
                 Some(query.table.as_str()),
@@ -3757,7 +3757,7 @@ impl RedDBRuntime {
         };
         if let Some(policy) = &compiled_plan.post_image_policy {
             if !super::query_exec::evaluate_entity_filter_result_with_db(
-                Some(&self.inner.db),
+                Some(&self.inner.db.snapshot()),
                 &applied.entity,
                 policy,
                 &query.table,
@@ -3790,7 +3790,7 @@ impl RedDBRuntime {
         // Issue #523 — blockchain collections are immutable; see
         // execute_update for the same gate.
         if crate::runtime::blockchain_kind::try_is_chain(
-            self.inner.db.store().as_ref(),
+            self.inner.db.snapshot().store().as_ref(),
             &query.table,
         )? {
             return Err(RedDBError::InvalidOperation(format!(

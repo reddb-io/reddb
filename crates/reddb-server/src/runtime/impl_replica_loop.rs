@@ -27,6 +27,7 @@ impl ReplicaReplayWatermark {
 struct ReplicaHealthWriter {
     pending: tokio::sync::watch::Sender<bool>,
     write_lock: std::sync::Arc<parking_lot::Mutex<()>>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl ReplicaHealthWriter {
@@ -34,7 +35,7 @@ impl ReplicaHealthWriter {
         let (pending, mut receiver) = tokio::sync::watch::channel(false);
         let write_lock = std::sync::Arc::new(parking_lot::Mutex::new(()));
         let worker_lock = write_lock.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             while receiver.changed().await.is_ok() {
                 let runtime = runtime.clone();
                 let write_lock = worker_lock.clone();
@@ -53,6 +54,7 @@ impl ReplicaHealthWriter {
         Self {
             pending,
             write_lock,
+            task,
         }
     }
 
@@ -69,6 +71,12 @@ impl ReplicaHealthWriter {
         // let an in-flight write finish before persisting a different state.
         self.pending.send_replace(false);
         let _finished = self.write_lock.lock();
+    }
+
+    async fn shutdown(self) {
+        self.pending.send_replace(false);
+        drop(self.pending);
+        let _ = self.task.await;
     }
 }
 
@@ -431,7 +439,7 @@ mod tests {
                 .expect("prepare durable replay progress");
             runtime
                 .inner
-                .db
+                .db.snapshot()
                 .store()
                 .publish_replica_control(None, &cursor)
                 .expect("replay cursor can publish while the health worker is blocked");
@@ -541,7 +549,7 @@ mod tests {
         runtime.persist_replication_health("connecting", "primary unavailable", None, None);
         runtime
             .inner
-            .db
+            .db.snapshot()
             .store()
             .set_config_tree("replication", &crate::json!({ "updated_at_unix_ms": 7 }));
 
@@ -589,7 +597,7 @@ mod tests {
     #[test]
     fn rejoin_startup_consumes_follow_wal_plan() {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-        runtime.inner.db.store().set_config_tree(
+        runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
                 "state": "rejoin_follow_wal",
@@ -611,7 +619,7 @@ mod tests {
     #[test]
     fn rejoin_startup_blocks_until_rewind_or_reclone_is_executed() {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-        runtime.inner.db.store().set_config_tree(
+        runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
                 "state": "rejoin_rewind_required",
@@ -634,7 +642,7 @@ mod tests {
     #[test]
     fn rejoin_startup_does_not_trust_last_applied_lsn_without_rewind_confirmation() {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-        runtime.inner.db.store().set_config_tree(
+        runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
                 "state": "rejoin_rewind_required",
@@ -662,7 +670,7 @@ mod tests {
     #[test]
     fn rejoin_startup_consumes_rewind_plan_after_confirmed_physical_rewind() {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-        runtime.inner.db.store().set_config_tree(
+        runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
                 "state": "rejoin_rewind_required",
@@ -687,7 +695,7 @@ mod tests {
     #[test]
     fn rejoin_startup_schedules_reclone_without_wal_apply() {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-        runtime.inner.db.store().set_config_tree(
+        runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
                 "state": "reclone_required",
@@ -786,9 +794,7 @@ mod tests {
         let runtime = RedDBRuntime::with_options(options).expect("primary runtime");
         runtime.write_gate().flow_control().configure_soft_target(2);
         runtime
-            .db()
-            .replication
-            .as_ref()
+            .primary_replication()
             .expect("primary replication")
             .register_replica("stalled-sync-replica".to_string());
 
@@ -877,7 +883,7 @@ mod tests {
 
 impl RedDBRuntime {
     pub(super) fn replica_replay_watermark(&self) -> RedDBResult<Option<ReplicaReplayWatermark>> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let saved = store.try_get_config("replication.replayed_wal")?;
         let Some(Value::Text(saved)) = saved else {
@@ -933,7 +939,7 @@ impl RedDBRuntime {
             return configured;
         }
         let generated = crate::crypto::uuid::Uuid::new_v4().to_string();
-        self.inner.db.store().set_config_tree(
+        self.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
                 "replica_id": generated.clone()
@@ -998,7 +1004,7 @@ impl RedDBRuntime {
         if let Some(oldest_available_lsn) = oldest_available_lsn {
             health["last_seen_oldest_lsn"] = crate::json!(oldest_available_lsn);
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if state == "healthy" {
             if let Err(error) = store.publish_replica_control(None, &health) {
                 tracing::warn!(%error, "failed to persist replica health");
@@ -1020,7 +1026,7 @@ impl RedDBRuntime {
         target_timeline: u64,
         rewind_to_lsn: u64,
     ) -> RedDBResult<()> {
-        self.inner.db.store().try_set_config_tree(
+        self.inner.db.snapshot().store().try_set_config_tree(
             "replication",
             &crate::json!({
                 "rejoin_rewind_confirmed_timeline": target_timeline,
@@ -1037,7 +1043,7 @@ impl RedDBRuntime {
         match self.config_string("replication.state", "").as_str() {
             "rejoin_follow_wal" => {
                 let start_lsn = self.config_u64("replication.rejoin_start_lsn", since_lsn);
-                self.inner.db.store().set_config_tree(
+                self.inner.db.snapshot().store().set_config_tree(
                     "replication",
                     &crate::json!({
                         "state": "rejoining",
@@ -1059,7 +1065,7 @@ impl RedDBRuntime {
                     && confirmed_timeline == target_timeline
                     && rewind_to_lsn > 0
                 {
-                    self.inner.db.store().set_config_tree(
+                    self.inner.db.snapshot().store().set_config_tree(
                         "replication",
                         &crate::json!({
                             "state": "rejoining",
@@ -1101,8 +1107,8 @@ impl RedDBRuntime {
         } else {
             format!("http://{primary_addr}")
         };
-        let poll_ms = self.inner.db.options().replication.poll_interval_ms;
-        let max_count = self.inner.db.options().replication.max_batch_size;
+        let poll_ms = self.inner.db.snapshot().options().replication.poll_interval_ms;
+        let max_count = self.inner.db.snapshot().options().replication.max_batch_size;
         let mut since_lsn = self.config_u64("replication.last_applied_lsn", 0);
         let force_reclone;
         match self.replica_rejoin_startup(since_lsn) {
@@ -1142,7 +1148,7 @@ impl RedDBRuntime {
                 return;
             }
             self.inner
-                .db
+                .db.snapshot()
                 .store()
                 .set_config_tree("replication", &crate::json!({ "replica_id": principal }));
             principal.to_string()
@@ -1256,11 +1262,15 @@ impl RedDBRuntime {
                 }
             };
             self.publish_replica_watermark(replayed_wal);
-            let applier = LogicalChangeApplier::with_watermark(
-                since_lsn,
-                replayed_wal.map_or(crate::replication::DEFAULT_REPLICATION_TERM, |applied| {
+            let starting_term = replayed_wal
+                .map_or(crate::replication::DEFAULT_REPLICATION_TERM, |applied| {
                     applied.term
-                }),
+                })
+                .max(self.current_replication_term());
+            let mut applier = LogicalChangeApplier::with_watermark_and_term_store(
+                since_lsn,
+                starting_term,
+                self.shared_term_store(),
                 self.inner.replica_apply_metrics.clone(),
             );
             // Register the replica and publish a healthy link state before
@@ -1354,7 +1364,7 @@ impl RedDBRuntime {
                         let current_lsn = Some(primary_lsn);
                         let oldest_available_lsn = chunk.oldest_available_lsn;
                         if !chunk.needs_rebootstrap && installed_snapshot_token.is_some() {
-                            if let Err(error) = self.inner.db.store().try_set_config_tree(
+                            if let Err(error) = self.inner.db.snapshot().store().try_set_config_tree(
                                 "replication",
                                 &crate::json!({
                                     "rebootstrap_snapshot_token": "",
@@ -1386,21 +1396,12 @@ impl RedDBRuntime {
                             active_stream = None;
                             let reason = chunk.invalidation_reason.as_deref().unwrap_or("unknown");
                             let catchup_mode = catchup_mode_from_wire(chunk.catchup.as_ref());
-                            if self.config_string("replication.state", "")
+                            self.inner.db.begin_rebootstrap();
+                            let staged_lsn = if self.config_string("replication.state", "")
                                 == "rebootstrap_ready"
                             {
-                                if !cancellable_sleep(
-                                    std::time::Duration::from_millis(poll_ms.max(250)),
-                                    &stopped,
-                                    &shutdown_notify,
-                                )
-                                .await
-                                {
-                                    break 'replay;
-                                }
-                                continue;
-                            }
-                            {
+                                Some(self.config_u64("replication.rebootstrap_checkpoint_lsn", 0))
+                            } else {
                                 match self
                                     .stage_primary_replica_rebootstrap_from_snapshot(
                                         &mut client,
@@ -1408,12 +1409,65 @@ impl RedDBRuntime {
                                     )
                                     .await
                                 {
-                                    Ok(Some(checkpoint_lsn)) => {
+                                    Ok(lsn) => lsn,
+                                    Err(err) => {
+                                        persist_health_with_catchup(
+                                            "rebootstrap_error",
+                                            &format!("failed to stage basebackup rebootstrap: {err}"),
+                                            current_lsn,
+                                            oldest_available_lsn,
+                                            Some(catchup_mode),
+                                        );
+                                        if !cancellable_sleep(
+                                            std::time::Duration::from_millis(poll_ms.max(250)),
+                                            &stopped,
+                                            &shutdown_notify,
+                                        )
+                                        .await
+                                        {
+                                            break 'replay;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            };
+                            if let Some(checkpoint_lsn) = staged_lsn {
+                                health_writer.discard_pending();
+                                let rt_swap = self.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    rt_swap.complete_online_rebootstrap(checkpoint_lsn)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(outcome)) => {
+                                        since_lsn = outcome.checkpoint_lsn;
+                                        installed_snapshot_token = outcome.snapshot_token;
+                                        replayed_wal = None;
+                                        pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
+                                        applier = LogicalChangeApplier::with_watermark_and_term_store(
+                                            since_lsn,
+                                            self.current_replication_term(),
+                                            self.shared_term_store(),
+                                            self.inner.replica_apply_metrics.clone(),
+                                        );
+                                        persist_health_with_catchup(
+                                            "healthy",
+                                            "",
+                                            current_lsn,
+                                            oldest_available_lsn,
+                                            Some(catchup_mode),
+                                        );
+                                        continue;
+                                    }
+                                    Ok(Err(err)) => {
                                         persist_health_with_catchup(
                                             "rebootstrap_ready",
-                                            &rebootstrap_ready_message(
-                                                catchup_mode,
-                                                checkpoint_lsn,
+                                            &format!(
+                                                "{} (online swap deferred: {err})",
+                                                rebootstrap_ready_message(
+                                                    catchup_mode,
+                                                    checkpoint_lsn,
+                                                )
                                             ),
                                             current_lsn,
                                             oldest_available_lsn,
@@ -1430,11 +1484,10 @@ impl RedDBRuntime {
                                         }
                                         continue;
                                     }
-                                    Ok(None) => {}
                                     Err(err) => {
                                         persist_health_with_catchup(
-                                            "rebootstrap_error",
-                                            &format!("failed to stage basebackup rebootstrap: {err}"),
+                                            "rebootstrap_ready",
+                                            &format!("online swap task failed: {err}"),
                                             current_lsn,
                                             oldest_available_lsn,
                                             Some(catchup_mode),
@@ -1476,21 +1529,12 @@ impl RedDBRuntime {
                                 .unwrap_or(false)
                         {
                             active_stream = None;
-                            if self.config_string("replication.state", "")
+                            self.inner.db.begin_rebootstrap();
+                            let staged_lsn = if self.config_string("replication.state", "")
                                 == "rebootstrap_ready"
                             {
-                                if !cancellable_sleep(
-                                    std::time::Duration::from_millis(poll_ms.max(250)),
-                                    &stopped,
-                                    &shutdown_notify,
-                                )
-                                .await
-                                {
-                                    break 'replay;
-                                }
-                                continue;
-                            }
-                            {
+                                Some(self.config_u64("replication.rebootstrap_checkpoint_lsn", 0))
+                            } else {
                                 match self
                                     .stage_primary_replica_rebootstrap_from_snapshot(
                                         &mut client,
@@ -1498,11 +1542,59 @@ impl RedDBRuntime {
                                     )
                                     .await
                                 {
-                                    Ok(Some(checkpoint_lsn)) => {
+                                    Ok(lsn) => lsn,
+                                    Err(err) => {
+                                        persist_health(
+                                            "rebootstrap_error",
+                                            &format!("failed to stage basebackup rebootstrap: {err}"),
+                                            current_lsn,
+                                            oldest_available_lsn,
+                                        );
+                                        if !cancellable_sleep(
+                                            std::time::Duration::from_millis(poll_ms.max(250)),
+                                            &stopped,
+                                            &shutdown_notify,
+                                        )
+                                        .await
+                                        {
+                                            break 'replay;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            };
+                            if let Some(checkpoint_lsn) = staged_lsn {
+                                health_writer.discard_pending();
+                                let rt_swap = self.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    rt_swap.complete_online_rebootstrap(checkpoint_lsn)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(outcome)) => {
+                                        since_lsn = outcome.checkpoint_lsn;
+                                        installed_snapshot_token = outcome.snapshot_token;
+                                        replayed_wal = None;
+                                        pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
+                                        applier = LogicalChangeApplier::with_watermark_and_term_store(
+                                            since_lsn,
+                                            self.current_replication_term(),
+                                            self.shared_term_store(),
+                                            self.inner.replica_apply_metrics.clone(),
+                                        );
+                                        persist_health(
+                                            "healthy",
+                                            "",
+                                            current_lsn,
+                                            oldest_available_lsn,
+                                        );
+                                        continue;
+                                    }
+                                    Ok(Err(err)) => {
                                         persist_health(
                                             "rebootstrap_ready",
                                             &format!(
-                                                "basebackup staged at checkpoint_lsn={checkpoint_lsn}; restart or store swap required"
+                                                "basebackup staged at checkpoint_lsn={checkpoint_lsn}; online swap deferred: {err}"
                                             ),
                                             current_lsn,
                                             oldest_available_lsn,
@@ -1518,11 +1610,10 @@ impl RedDBRuntime {
                                         }
                                         continue;
                                     }
-                                    Ok(None) => {}
                                     Err(err) => {
                                         persist_health(
-                                            "rebootstrap_error",
-                                            &format!("failed to stage basebackup rebootstrap: {err}"),
+                                            "rebootstrap_ready",
+                                            &format!("online swap task failed: {err}"),
                                             current_lsn,
                                             oldest_available_lsn,
                                         );
@@ -1632,7 +1723,7 @@ impl RedDBRuntime {
                                 let combine_publications = chunk.records.len() == 1
                                     && change.operation == ChangeOperation::Insert
                                     && change.lsn > since_lsn
-                                    && self.inner.db.store().config().embedded_wal_path.is_some();
+                                    && self.inner.db.snapshot().store().config().embedded_wal_path.is_some();
                                 let mut publish_progress = |actions: DeferredStoreWalActions| {
                                     let result = Self::replica_cursor_config(
                                         change.lsn,
@@ -1655,7 +1746,7 @@ impl RedDBRuntime {
                                     &mut publish_progress as &mut ReplicaProgressPublisher<'_>,
                                 );
                                 match applier.apply_fenced_with_progress(
-                                    self.inner.db.as_ref(),
+                                    self.inner.db.snapshot().as_ref(),
                                     &change,
                                     ApplyMode::Replica,
                                     range_authority.as_ref(),
@@ -1914,6 +2005,7 @@ impl RedDBRuntime {
                     }
                 }
             }
+            health_writer.shutdown().await;
         });
     }
 }

@@ -2,7 +2,8 @@ use super::*;
 
 impl RedDBRuntime {
     pub fn serverless_file_plan(&self) -> Option<reddb_file::ServerlessFilePlan> {
-        let data_path = self.inner.db.options().data_path.as_ref()?;
+        let db = self.db();
+        let data_path = db.options().data_path.as_ref()?;
         let generation = self
             .primary_logical_head_lsn()
             .max(self.replication_commit_lsn())
@@ -29,12 +30,12 @@ impl RedDBRuntime {
     }
 
     fn serverless_collection_snapshot_bytes(&self, collection: &str) -> RedDBResult<Vec<u8>> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let pending_vault_versions = store.pending_vault_versions.read();
         let source = self
             .inner
-            .db
+            .db.snapshot()
             .store()
             .get_collection(collection)
             .ok_or_else(|| {
@@ -77,7 +78,7 @@ impl RedDBRuntime {
         let Some(base_plan) = self.serverless_file_plan() else {
             return Ok(None);
         };
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.flush()?;
         let next_generation = match base_plan.read_current_pointer_verified() {
@@ -102,7 +103,7 @@ impl RedDBRuntime {
         )
         .with_cache_policy(base_plan.cache_policy);
         let mut extent_index = reddb_file::ServerlessExtentIndex::new(plan.generation);
-        let mut collections = self.inner.db.store().list_collections();
+        let mut collections = self.inner.db.snapshot().store().list_collections();
         collections.sort();
         collections.dedup();
         if collections.is_empty() {
@@ -111,7 +112,7 @@ impl RedDBRuntime {
         let mut collection_data = Vec::new();
         for collection in collections {
             let payload = if collection == "__database__" {
-                self.inner.db.store().to_binary_dump_bytes()
+                self.inner.db.snapshot().store().to_binary_dump_bytes()
             } else {
                 self.serverless_collection_snapshot_bytes(&collection)?
             };

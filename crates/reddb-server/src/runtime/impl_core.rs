@@ -485,7 +485,7 @@ impl RedDBRuntime {
                 "insert" | "update" | "delete" | "commit"
             ) || (query_result.statement_type == "create" && commit_lsn.is_some())
             {
-                let lsn = if self.inner.db.replication.is_some() {
+                let lsn = if self.primary_replication().is_some() {
                     commit_lsn
                 } else if self.current_xid().is_none() {
                     Some(self.cdc_current_lsn())
@@ -613,47 +613,58 @@ impl RedDBRuntime {
         timeout: std::time::Duration,
     ) -> RedDBResult<Result<(), crate::replication::logical::BookmarkWaitError>> {
         use super::impl_replica_loop::ReplicaReplayWatermark;
-        use crate::replication::{logical::BookmarkWaitError, ReplicationRole};
+        use crate::replication::logical::BookmarkWaitError;
 
-        let replica = matches!(
-            self.inner.db.options().replication.role,
-            ReplicationRole::Replica { .. }
-        );
-        let eval_watermark =
-            |applied: Option<ReplicaReplayWatermark>| -> Option<Result<(), BookmarkWaitError>> {
-                let applied = applied?;
-                if applied.term == bookmark.term() {
-                    if bookmark.commit_lsn() < applied.first_lsn {
-                        return Some(Err(BookmarkWaitError::BeforeVerifiedReplay {
-                            target_lsn: bookmark.commit_lsn(),
-                            first_lsn: applied.first_lsn,
-                            term: applied.term,
-                        }));
-                    }
-                    if applied.last_lsn >= bookmark.commit_lsn() {
-                        return Some(Ok(()));
-                    }
-                }
-                // A primary cannot change term without restarting. A replica
-                // can still catch up to a newer term while this call waits.
-                if applied.term > bookmark.term() || (!replica && applied.term != bookmark.term()) {
-                    return Some(Err(BookmarkWaitError::TermMismatch {
-                        target_term: bookmark.term(),
-                        applied_term: applied.term,
+        if self.is_rebootstrapping() {
+            return Err(RedDBError::InvalidOperation(
+                crate::replication::swap_db::RebootstrapInProgress.to_string(),
+            ));
+        }
+
+        let eval_watermark = |applied: Option<ReplicaReplayWatermark>,
+                              is_replica: bool|
+         -> Option<Result<(), BookmarkWaitError>> {
+            let applied = applied?;
+            if applied.term == bookmark.term() {
+                if bookmark.commit_lsn() < applied.first_lsn {
+                    return Some(Err(BookmarkWaitError::BeforeVerifiedReplay {
+                        target_lsn: bookmark.commit_lsn(),
+                        first_lsn: applied.first_lsn,
+                        term: applied.term,
                     }));
                 }
-                None
-            };
+                if applied.last_lsn >= bookmark.commit_lsn() {
+                    return Some(Ok(()));
+                }
+            }
+            if applied.term > bookmark.term() || (!is_replica && applied.term != bookmark.term()) {
+                return Some(Err(BookmarkWaitError::TermMismatch {
+                    target_term: bookmark.term(),
+                    applied_term: applied.term,
+                }));
+            }
+            None
+        };
 
         let deadline = std::time::Instant::now() + timeout;
-        if !replica {
-            loop {
+        let (signal_lock, signal_cvar) = &*self.inner.replica_watermark_signal;
+        // Fast-path + condvar wait: avoids 5ms polling jitter, avoids acquiring
+        // `vault_publication_lock`, and reacts dynamically to hot promotion /
+        // demotion and online SwapDb rebootstrap.
+        loop {
+            if self.is_rebootstrapping() {
+                return Err(RedDBError::InvalidOperation(
+                    crate::replication::swap_db::RebootstrapInProgress.to_string(),
+                ));
+            }
+            let replica = self.is_replica();
+            if !replica {
                 let applied = Some(ReplicaReplayWatermark {
                     term: self.current_replication_term(),
                     first_lsn: 0,
                     last_lsn: self.replication_commit_lsn(),
                 });
-                if let Some(outcome) = eval_watermark(applied) {
+                if let Some(outcome) = eval_watermark(applied, false) {
                     return Ok(outcome);
                 }
                 let now = std::time::Instant::now();
@@ -665,14 +676,10 @@ impl RedDBRuntime {
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+                continue;
             }
-        }
 
-        let store = self.inner.db.store();
-        let (signal_lock, signal_cvar) = &*self.inner.replica_watermark_signal;
-        // Fast-path + condvar wait: avoids 5ms polling jitter, avoids acquiring
-        // `vault_publication_lock`, and avoids JSON parsing per wait tick.
-        loop {
+            let store = self.db().store();
             let cached = *signal_lock.lock();
             let applied = match cached {
                 Some(wm) => Some(wm),
@@ -687,7 +694,7 @@ impl RedDBRuntime {
                     }
                 }
             };
-            if let Some(outcome) = eval_watermark(applied) {
+            if let Some(outcome) = eval_watermark(applied, true) {
                 return Ok(outcome);
             }
             let now = std::time::Instant::now();
@@ -701,7 +708,15 @@ impl RedDBRuntime {
             let mut guard = signal_lock.lock();
             // Re-check under the signal lock before parking so a concurrent
             // `publish_replica_watermark` notification cannot be missed.
-            if let Some(outcome) = eval_watermark(*guard) {
+            if self.is_rebootstrapping() {
+                return Err(RedDBError::InvalidOperation(
+                    crate::replication::swap_db::RebootstrapInProgress.to_string(),
+                ));
+            }
+            if !self.is_replica() {
+                continue;
+            }
+            if let Some(outcome) = eval_watermark(*guard, true) {
                 return Ok(outcome);
             }
             // Cap each wait slice at 50ms so even synthetic tests that mutate
@@ -1339,7 +1354,7 @@ impl RedDBRuntime {
                     Err(err) => Err(err),
                     Ok(()) => {
                         self.check_config_write_privilege(key)?;
-                        let store = self.inner.db.store();
+                        let store = self.inner.db.snapshot().store();
                         let json_val = match value {
                             Value::Text(s) => crate::serde_json::Value::String(s.to_string()),
                             Value::Integer(n) => crate::serde_json::Value::Number(*n as f64),
@@ -1509,7 +1524,7 @@ impl RedDBRuntime {
                 {
                     return Ok(self.show_login_settings(query, mode, prefix, as_json));
                 }
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let all_collections = store.list_collections();
                 if !all_collections.contains(&"red.config".to_string()) {
                     if as_json {
@@ -1680,7 +1695,7 @@ impl RedDBRuntime {
                 let (kind, msg) = match ctl {
                     TxnControl::Begin(requested_isolation)
                     | TxnControl::BeginReadOnly(requested_isolation) => {
-                        let store = self.inner.db.store();
+                        let store = self.inner.db.snapshot().store();
                         let _publication = store.vault_publication_lock.lock();
                         if self.inner.transaction_state.in_transaction(conn_id) {
                             return Err(RedDBError::Query("transaction already active".into()));
@@ -1702,7 +1717,7 @@ impl RedDBRuntime {
                             .read()
                             .get(&conn_id)
                             .is_some_and(|writes| !writes.is_empty());
-                        let store = self.inner.db.store();
+                        let store = self.inner.db.snapshot().store();
                         let has_graph_contracts = self
                             .db()
                             .collection_contracts()
@@ -1916,7 +1931,7 @@ impl RedDBRuntime {
             // once we have a proper mutating-function dispatch path; for now the
             // DDL just establishes the catalog entry so clients don't error.
             QueryExpr::CreateSchema(ref q) => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let key = format!("schema.{}", q.name);
                 if store.get_config(&key).is_some() {
                     if q.if_not_exists {
@@ -1939,7 +1954,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DropSchema(ref q) => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let key = format!("schema.{}", q.name);
                 let existed = store.get_config(&key).is_some();
                 if !existed && !q.if_exists {
@@ -1962,7 +1977,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::CreateSequence(ref q) => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let base = format!("sequence.{}", q.name);
                 let start_key = format!("{base}.start");
                 let incr_key = format!("{base}.increment");
@@ -2005,7 +2020,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DropSequence(ref q) => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let base = format!("sequence.{}", q.name);
                 let existed = store.get_config(&format!("{base}.start")).is_some();
                 if !existed && !q.if_exists {
@@ -2080,7 +2095,7 @@ impl RedDBRuntime {
                             refresh_every_ms: q.refresh_every_ms,
                             retention_duration_ms: q.retention_duration_ms,
                         };
-                    let store = self.inner.db.store();
+                    let store = self.inner.db.snapshot().store();
                     crate::runtime::continuous_materialized_view::persist_descriptor(
                         store.as_ref(),
                         &descriptor,
@@ -2124,7 +2139,7 @@ impl RedDBRuntime {
                     // Issue #593 slice 9a — remove any persisted
                     // catalog row. Idempotent: a no-op when the view
                     // was never materialized (no row was ever written).
-                    let store = self.inner.db.store();
+                    let store = self.inner.db.snapshot().store();
                     crate::runtime::continuous_materialized_view::remove_by_name(
                         store.as_ref(),
                         &q.name,
@@ -2193,7 +2208,7 @@ impl RedDBRuntime {
                         let entities =
                             view_records_to_entities(&q.name, &inner_result.result.records);
                         let row_count = entities.len() as u64;
-                        let store = self.inner.db.store();
+                        let store = self.inner.db.snapshot().store();
                         let serialized_records = match store.refresh_collection(&q.name, entities) {
                             Ok(records) => records,
                             Err(err) => {
@@ -2220,7 +2235,7 @@ impl RedDBRuntime {
                         // replicas deterministically replay the same
                         // backing-collection contents via
                         // `LogicalChangeApplier::apply_record`.
-                        if self.inner.db.replication.is_some() {
+                        if self.primary_replication().is_some() {
                             let lsn = self.inner.cdc.emit(
                                 crate::replication::cdc::ChangeOperation::Refresh,
                                 &q.name,
@@ -2452,7 +2467,7 @@ impl RedDBRuntime {
                 use crate::storage::import::{CsvConfig, CsvImporter};
                 self.check_copy_from_privilege(&q.table)?;
                 confine_copy_from_path(&q.path)?;
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let cfg = CsvConfig {
                     collection: q.table.clone(),
                     has_header: q.has_header,
@@ -2491,7 +2506,7 @@ impl RedDBRuntime {
             // iterates every collection in the store.
             QueryExpr::MaintenanceCommand(ref cmd) => {
                 use reddb_rql::ast::MaintenanceCommand as Mc;
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let (kind, msg) = match cmd {
                     Mc::Analyze { target } => {
                         let targets: Vec<String> = match target {
@@ -2570,13 +2585,13 @@ impl RedDBRuntime {
                                         )));
                                     }
                                 }
-                            } else if self.inner.db.path().is_some() {
+                            } else if self.inner.db.snapshot().path().is_some() {
                                 for t in &targets {
                                     if let Some(mgr) = store.get_collection(t) {
                                         mgr.compact_resident_tombstones(true);
                                     }
                                 }
-                                if !self.inner.db.compact_embedded_snapshot()? {
+                                if !self.inner.db.snapshot().compact_embedded_snapshot()? {
                                     self.checkpoint()?;
                                 }
                                 (true, 0)
@@ -2863,15 +2878,15 @@ impl RedDBRuntime {
         // just this contract instead of observing every row in every collection
         // for a point command. Keep the snapshot fallback for undeclared legacy
         // collections and orphaned contracts, preserving their inference rules.
-        if let Some(contract) = self.inner.db.collection_contract_arc(name) {
-            if self.inner.db.store().get_collection(name).is_some() {
+        if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(name) {
+            if self.inner.db.snapshot().store().get_collection(name).is_some() {
                 return polymorphic_resolver::ensure_model_match(
                     expected_model,
                     contract.declared_model,
                 );
             }
         }
-        let snapshot = self.inner.db.catalog_model_snapshot();
+        let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
         let Some(actual_model) = snapshot
             .collections
             .iter()
@@ -3299,7 +3314,7 @@ impl RedDBRuntime {
             }
             current.columns.clear();
             let result = execute_runtime_table_query(
-                &self.inner.db,
+                &self.inner.db.snapshot(),
                 &current,
                 Some(&self.inner.index_store),
             )?;
@@ -3574,7 +3589,7 @@ impl RedDBRuntime {
         let query = self.authorize_relational_select_expr(query, frame)?;
         let result = match query {
             QueryExpr::Table(table) => {
-                execute_runtime_table_query(&self.inner.db, &table, Some(&self.inner.index_store))?
+                execute_runtime_table_query(&self.inner.db.snapshot(), &table, Some(&self.inner.index_store))?
             }
             QueryExpr::Join(join) => execute_runtime_join_query(self, &join)?,
             other => {

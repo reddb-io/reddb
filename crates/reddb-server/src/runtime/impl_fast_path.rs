@@ -557,7 +557,7 @@ impl RedDBRuntime {
             || self.inner.foreign_tables.is_foreign_table(&tq.table)
             || self.is_rls_enabled(&tq.table)
             || self.vcs_is_versioned(&tq.table).unwrap_or(true)
-            || self.inner.db.collection_has_timed_visibility(&tq.table)
+            || self.inner.db.snapshot().collection_has_timed_visibility(&tq.table)
         {
             return None;
         }
@@ -614,7 +614,7 @@ impl RedDBRuntime {
             return None;
         }
 
-        let contract = self.inner.db.collection_contract_arc(&tq.table)?;
+        let contract = self.inner.db.snapshot().collection_contract_arc(&tq.table)?;
         if contract.declared_model != crate::catalog::CollectionModel::Table
             || contract.declared_columns.is_empty()
             || contract
@@ -624,7 +624,7 @@ impl RedDBRuntime {
         {
             return None;
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(&tq.table) else {
             return Some(Err(()));
         };
@@ -727,7 +727,7 @@ impl RedDBRuntime {
         raw_param: &Value,
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
         if self.is_rls_enabled(&plan.table)
-            || self.inner.db.collection_has_timed_visibility(&plan.table)
+            || self.inner.db.snapshot().collection_has_timed_visibility(&plan.table)
         {
             return None;
         }
@@ -738,7 +738,7 @@ impl RedDBRuntime {
         let coerced = coerce_point_param(raw_param, plan.filter_col_type)?;
         let key = encode_stack_hash_key(coerced.as_ref())?;
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let manager = store.get_collection(&plan.table)?;
         if manager.has_backing() {
             return None;
@@ -799,7 +799,7 @@ impl RedDBRuntime {
                 else {
                     return Err(());
                 };
-                if !visible || !self.inner.db.entity_visible_at_read(&plan.table, entity) {
+                if !visible || !self.inner.db.snapshot().entity_visible_at_read(&plan.table, entity) {
                     return Ok(None);
                 }
                 let Some(row) = entity.data.as_row() else {
@@ -892,7 +892,7 @@ impl RedDBRuntime {
             return None;
         }
         if self.is_rls_enabled(&plan.table)
-            || self.inner.db.collection_has_timed_visibility(&plan.table)
+            || self.inner.db.snapshot().collection_has_timed_visibility(&plan.table)
         {
             return None;
         }
@@ -910,7 +910,7 @@ impl RedDBRuntime {
             }
             _ => return None,
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let manager = store.get_collection(&plan.table)?;
         if manager.has_backing() {
             return None;
@@ -964,7 +964,7 @@ impl RedDBRuntime {
                 fallback = true;
                 return;
             };
-            if !visible || !self.inner.db.entity_visible_at_read(&plan.table, entity) {
+            if !visible || !self.inner.db.snapshot().entity_visible_at_read(&plan.table, entity) {
                 return;
             }
             let Some(row) = entity.data.as_row() else {
@@ -1134,7 +1134,7 @@ impl RedDBRuntime {
             || self.inner.foreign_tables.is_foreign_table(&tq.table)
             || self.is_rls_enabled(&tq.table)
             || self.vcs_is_versioned(&tq.table).unwrap_or(true)
-            || self.inner.db.collection_has_timed_visibility(&tq.table)
+            || self.inner.db.snapshot().collection_has_timed_visibility(&tq.table)
         {
             return None;
         }
@@ -1309,7 +1309,7 @@ impl RedDBRuntime {
             return None;
         }
 
-        let contract = self.inner.db.collection_contract_arc(&tq.table)?;
+        let contract = self.inner.db.snapshot().collection_contract_arc(&tq.table)?;
         if contract.declared_model != crate::catalog::CollectionModel::Table
             || contract.declared_columns.is_empty()
             || contract
@@ -1319,7 +1319,7 @@ impl RedDBRuntime {
         {
             return None;
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(&tq.table) else {
             return Some(Err(()));
         };
@@ -1457,7 +1457,7 @@ impl RedDBRuntime {
         params: &[Value],
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
         if self.is_rls_enabled(&plan.table)
-            || self.inner.db.collection_has_timed_visibility(&plan.table)
+            || self.inner.db.snapshot().collection_has_timed_visibility(&plan.table)
         {
             return None;
         }
@@ -1469,7 +1469,7 @@ impl RedDBRuntime {
         let lo_val = coerce_range_param(&params[plan.lo_param_idx], plan.range_col_type)?;
         let hi_val = coerce_range_param(&params[plan.hi_param_idx], plan.range_col_type)?;
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let manager = store.get_collection(&plan.table)?;
         if manager.has_backing() {
             return None;
@@ -1582,7 +1582,7 @@ impl RedDBRuntime {
                             fallback = true;
                             return;
                         };
-                        if !visible || !self.inner.db.entity_visible_at_read(&plan.table, entity) {
+                        if !visible || !self.inner.db.snapshot().entity_visible_at_read(&plan.table, entity) {
                             return;
                         }
                         let Some(row) = entity.data.as_row() else {
@@ -1760,7 +1760,7 @@ impl RedDBRuntime {
                         fallback = true;
                         return;
                     };
-                    if !visible || !self.inner.db.entity_visible_at_read(&plan.table, entity) {
+                    if !visible || !self.inner.db.snapshot().entity_visible_at_read(&plan.table, entity) {
                         return;
                     }
                     let Some(row) = entity.data.as_row() else {
@@ -1949,14 +1949,14 @@ impl RedDBRuntime {
         // `execute_query` guarantees no scope override / no
         // transaction context is active. MVCC visibility is still
         // honoured against the current snapshot.
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let entity = store
             .get(
                 table_name,
                 crate::storage::unified::EntityId::new(entity_id),
             )
             .filter(entity_visible_under_current_snapshot)
-            .filter(|entity| self.inner.db.entity_visible_at_read(table_name, entity));
+            .filter(|entity| self.inner.db.snapshot().entity_visible_at_read(table_name, entity));
 
         let count = if entity.is_some() { 1u64 } else { 0 };
 
@@ -2021,7 +2021,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn clear_table_planner_stats(&self, table: &str) {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         crate::storage::query::planner::stats_catalog::clear_table_stats(store.as_ref(), table);
         self.invalidate_plan_cache();
     }

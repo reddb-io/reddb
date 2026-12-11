@@ -5,10 +5,7 @@ impl RedDBRuntime {
     /// replica's state on this primary. Returns empty vec on
     /// non-primary instances or when no replicas are registered yet.
     pub fn primary_replica_snapshots(&self) -> Vec<crate::replication::primary::ReplicaState> {
-        self.inner
-            .db
-            .replication
-            .as_ref()
+        self.primary_replication()
             .map(|repl| repl.replica_snapshots())
             .unwrap_or_default()
     }
@@ -17,10 +14,7 @@ impl RedDBRuntime {
     /// the reference point for per-replica lag. `0` on non-primary
     /// instances or before the logical spool has any records.
     pub fn primary_logical_head_lsn(&self) -> u64 {
-        self.inner
-            .db
-            .replication
-            .as_ref()
+        self.primary_replication()
             .map(|repl| repl.current_logical_lsn())
             .unwrap_or(0)
     }
@@ -29,10 +23,7 @@ impl RedDBRuntime {
     /// process start. The primary operator alert signal; always `0` on a
     /// non-primary instance.
     pub fn replication_full_resync_count(&self) -> u64 {
-        self.inner
-            .db
-            .replication
-            .as_ref()
+        self.primary_replication()
             .map(|repl| repl.full_resync_count())
             .unwrap_or(0)
     }
@@ -40,10 +31,7 @@ impl RedDBRuntime {
     /// Issue #839 — count of pulls served as a partial (incremental)
     /// resync since process start. Always `0` on a non-primary instance.
     pub fn replication_partial_resync_count(&self) -> u64 {
-        self.inner
-            .db
-            .replication
-            .as_ref()
+        self.primary_replication()
             .map(|repl| repl.partial_resync_count())
             .unwrap_or(0)
     }
@@ -80,10 +68,7 @@ impl RedDBRuntime {
     pub fn enforce_primary_replica_retention_limits(
         &self,
     ) -> Vec<(String, reddb_file::ReplicationSlotInvalidationCause)> {
-        self.inner
-            .db
-            .replication
-            .as_ref()
+        self.primary_replication()
             .map(|repl| repl.enforce_retention_limits(crate::utils::now_unix_millis() as u128))
             .unwrap_or_default()
     }
@@ -111,7 +96,7 @@ impl RedDBRuntime {
         if !flow.is_enabled() {
             return false;
         }
-        let Some(repl) = self.inner.db.replication.as_ref() else {
+        let Some(repl) = self.primary_replication() else {
             return false;
         };
         let primary_lsn = repl.current_logical_lsn();
@@ -204,10 +189,7 @@ impl RedDBRuntime {
     /// replica's durable LSN as known to the commit waiter. Empty
     /// vec on non-primary instances or when no replica has acked.
     pub fn commit_waiter_snapshot(&self) -> Vec<(String, u64)> {
-        self.inner
-            .db
-            .replication
-            .as_ref()
+        self.primary_replication()
             .map(|repl| repl.commit_waiter.snapshot())
             .unwrap_or_default()
     }
@@ -215,10 +197,7 @@ impl RedDBRuntime {
     /// PLAN.md Phase 11.4 — `(reached, timed_out, not_required, last_micros)`
     /// counters for /metrics. Always-zero on non-primary instances.
     pub fn commit_waiter_metrics_snapshot(&self) -> (u64, u64, u64, u64) {
-        self.inner
-            .db
-            .replication
-            .as_ref()
+        self.primary_replication()
             .map(|repl| repl.commit_waiter.metrics_snapshot())
             .unwrap_or((0, 0, 0, 0))
     }
@@ -233,10 +212,7 @@ impl RedDBRuntime {
             | reddb_file::ReplicationDurability::RemoteApply { quorum }
                 if quorum > 0 =>
             {
-                self.inner
-                    .db
-                    .replication
-                    .as_ref()
+                self.primary_replication()
                     .map(|repl| repl.commit_waiter.commit_watermark(u32::from(quorum)))
                     .unwrap_or(0)
             }
@@ -245,10 +221,7 @@ impl RedDBRuntime {
                 crate::replication::CommitPolicy::Quorum
             ) =>
             {
-                self.inner
-                    .db
-                    .quorum
-                    .as_ref()
+                self.quorum_coordinator()
                     .map(|q| q.commit_watermark())
                     .unwrap_or(0)
             }
@@ -270,7 +243,7 @@ impl RedDBRuntime {
         count: u32,
         timeout: std::time::Duration,
     ) -> crate::replication::AwaitOutcome {
-        match &self.inner.db.replication {
+        match self.primary_replication() {
             Some(repl) => repl.commit_waiter.await_acks(target_lsn, count, timeout),
             None => {
                 // No replication configured: policy must be `Local`.
@@ -312,7 +285,12 @@ impl RedDBRuntime {
             return Ok(crate::replication::AwaitOutcome::NotRequired);
         }
         if matches!(policy, crate::replication::CommitPolicy::Quorum) {
-            return match self.inner.db.wait_for_replication_quorum(post_lsn) {
+            return match self
+                .inner
+                .db
+                .snapshot()
+                .wait_for_replication_quorum(post_lsn)
+            {
                 Ok(()) => Ok(crate::replication::AwaitOutcome::Reached(0)),
                 Err(err) => {
                     tracing::warn!(
@@ -428,10 +406,14 @@ impl RedDBRuntime {
             CommitPolicy::AckN(n) if n > u32::from(u16::MAX) => Err(RedDBError::InvalidConfig(
                 "ack_n exceeds the supported replica quorum size".into(),
             )),
-            _ if self.inner.db.replication.is_none() => Err(RedDBError::InvalidConfig(
+            _ if self.primary_replication().is_none() => Err(RedDBError::InvalidConfig(
                 "synchronous commit policy requires a replication primary".into(),
             )),
-            CommitPolicy::Quorum if self.inner.db.options().replication.quorum.is_async() => {
+            CommitPolicy::Quorum
+                if self
+                    .quorum_coordinator()
+                    .map_or(true, |q| q.config().is_async()) =>
+            {
                 Err(RedDBError::InvalidConfig(
                     "quorum commit policy requires a synchronous quorum configuration".into(),
                 ))

@@ -376,7 +376,7 @@ impl RedDBRuntime {
                 return b;
             }
         }
-        match self.inner.db.store().get_config(key) {
+        match self.inner.db.snapshot().store().get_config(key) {
             Some(Value::Boolean(value)) => value,
             Some(Value::Text(value)) => matches!(value.as_ref(), "true" | "TRUE" | "True" | "1"),
             Some(Value::Integer(value)) => value != 0,
@@ -400,7 +400,7 @@ impl RedDBRuntime {
                 return value;
             }
         }
-        match self.inner.db.store().get_config(key) {
+        match self.inner.db.snapshot().store().get_config(key) {
             Some(Value::Integer(value)) => value as u64,
             Some(Value::UnsignedInteger(value)) => value,
             Some(Value::Text(value)) => value.parse::<u64>().unwrap_or(default),
@@ -414,7 +414,7 @@ impl RedDBRuntime {
                 return value;
             }
         }
-        match self.inner.db.store().get_config(key) {
+        match self.inner.db.snapshot().store().get_config(key) {
             Some(Value::Float(value)) => value,
             Some(Value::Integer(value)) => value as f64,
             Some(Value::UnsignedInteger(value)) => value as f64,
@@ -427,7 +427,7 @@ impl RedDBRuntime {
         if let Some(raw) = self.inner.env_config_overrides.get(key) {
             return raw.clone();
         }
-        match self.inner.db.store().get_config(key) {
+        match self.inner.db.snapshot().store().get_config(key) {
             Some(Value::Text(value)) => value.to_string(),
             _ => default.to_string(),
         }

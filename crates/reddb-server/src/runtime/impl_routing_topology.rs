@@ -28,10 +28,7 @@ impl RedDBRuntime {
 
     pub(crate) fn client_topology(&self, protocol: &str, auth: &AuthResult) -> Topology {
         let db = self.db();
-        let is_replica = matches!(
-            db.options().replication.role,
-            ReplicationRole::Replica { .. }
-        );
+        let is_replica = self.is_replica();
         let endpoints = if is_replica {
             self.inner.routing_primary_endpoints.read().clone()
         } else {
@@ -41,7 +38,8 @@ impl RedDBRuntime {
             addr: endpoints.get(protocol).cloned().unwrap_or_default(),
             region: db.options().replication.region.clone(),
         };
-        let Some(replication) = db.replication.as_ref().filter(|_| !is_replica) else {
+        let primary_repl = self.primary_replication();
+        let Some(replication) = primary_repl.as_ref().filter(|_| !is_replica) else {
             return Topology {
                 epoch: 0,
                 primary,
@@ -74,8 +72,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn register_routing_endpoints(&self, replica_id: &str, endpoints: RoutingEndpoints) {
-        let db = self.db();
-        let Some(replication) = db.replication.as_ref() else {
+        let Some(replication) = self.primary_replication() else {
             return;
         };
         let mut addresses = replication
@@ -123,9 +120,7 @@ mod tests {
             .store()
             .set_config_tree("routing", &crate::json::Value::Object(configuration));
         runtime
-            .db()
-            .replication
-            .as_ref()
+            .primary_replication()
             .expect("replication")
             .register_replica("replica-id".to_string());
         runtime.register_routing_endpoints("replica-id", endpoints.clone());

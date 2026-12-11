@@ -127,7 +127,7 @@ impl RedDBRuntime {
         self.check_write(super::write_gate::WriteKind::Maintenance)?;
         let contract = self
             .inner
-            .db
+            .db.snapshot()
             .collection_contract_arc(collection)
             .ok_or_else(|| RedDBError::NotFound(format!("collection '{collection}'")))?;
         if !matches!(
@@ -148,13 +148,13 @@ impl RedDBRuntime {
     /// Persist a derived projection for a bounded scalar time-series collection.
     /// Returns the number of newly sealed per-series blocks.
     pub fn seal_timeseries_blocks(&self, collection: &str) -> RedDBResult<usize> {
-        if self.inner.db.options().mode != crate::StorageMode::Persistent
-            || self.inner.db.options().read_only
+        if self.inner.db.snapshot().options().mode != crate::StorageMode::Persistent
+            || self.inner.db.snapshot().options().read_only
             || self.vcs_is_versioned(collection)?
         {
             return Ok(0);
         }
-        let Some(contract) = self.inner.db.collection_contract_arc(collection) else {
+        let Some(contract) = self.inner.db.snapshot().collection_contract_arc(collection) else {
             return Ok(0);
         };
         if !matches!(
@@ -217,7 +217,7 @@ impl RedDBRuntime {
         for bytes in document.as_bytes().chunks(ARCHIVE_PAGE_BYTES) {
             let page = self
                 .inner
-                .db
+                .db.snapshot()
                 .write_column_block_page(bytes)
                 .map_err(|error| {
                     RedDBError::Internal(format!("write sealed time-series page: {error}"))
@@ -303,7 +303,7 @@ impl RedDBRuntime {
             let length = (location.size - bytes.len()).min(ARCHIVE_PAGE_BYTES) as u32;
             bytes.extend(
                 self.inner
-                    .db
+                    .db.snapshot()
                     .read_column_block_page(PageLocation::new(page, 0, length))
                     .ok()??,
             );
@@ -382,7 +382,7 @@ impl RedDBRuntime {
         visit: &mut impl FnMut(&TimeSeriesData),
     ) -> RedDBResult<bool> {
         if manager.count() > MAX_HYBRID_ROWS
-            || self.inner.db.options().mode != crate::StorageMode::Persistent
+            || self.inner.db.snapshot().options().mode != crate::StorageMode::Persistent
             || self.vcs_is_versioned(collection)?
         {
             return Ok(false);

@@ -26,7 +26,7 @@ impl RedDBRuntime {
         &self,
         collection: &str,
     ) -> RedDBResult<Option<crate::runtime::blockchain_kind::ChainTipFull>> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if !super::blockchain_kind::try_is_chain(&store, collection)? {
             return Ok(None);
         }
@@ -55,7 +55,7 @@ impl RedDBRuntime {
         &self,
         collection: &str,
     ) -> RedDBResult<Option<crate::runtime::blockchain_kind::VerifyChainOutcome>> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(outcome) = super::blockchain_kind::try_verify_chain_outcome(&store, collection)?
         else {
             return Ok(None);
@@ -77,7 +77,7 @@ impl RedDBRuntime {
     }
 
     pub fn try_clear_chain_integrity_flag(&self, collection: &str) -> RedDBResult<bool> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if !super::blockchain_kind::try_is_chain(&store, collection)? {
             return Ok(false);
         }
@@ -94,7 +94,7 @@ impl RedDBRuntime {
             return Ok(*broken);
         }
         let persisted = super::blockchain_kind::try_is_integrity_broken_persisted(
-            &self.inner.db.store(),
+            &self.inner.db.snapshot().store(),
             collection,
         )?
         .unwrap_or(false);
@@ -129,7 +129,7 @@ impl RedDBRuntime {
             .load(Ordering::Relaxed)
             == 0
         {
-            let ranges = crate::runtime::integrity_tombstone::load_ranges(&self.inner.db.store())?;
+            let ranges = crate::runtime::integrity_tombstone::load_ranges(&self.inner.db.snapshot().store())?;
             let present = !ranges.is_empty();
             *guard = ranges;
             self.inner
@@ -175,7 +175,7 @@ impl RedDBRuntime {
         self.inner
             .integrity_tombstones_state
             .store(2, Ordering::Relaxed);
-        crate::runtime::integrity_tombstone::persist_ranges(&self.inner.db.store(), &guard)?;
+        crate::runtime::integrity_tombstone::persist_ranges(&self.inner.db.snapshot().store(), &guard)?;
         Ok(())
     }
 

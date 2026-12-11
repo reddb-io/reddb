@@ -378,6 +378,13 @@ impl LogicalWalSpool {
             .expect("invariant: spool writer initialized above"))
     }
 
+    /// Release the cached append handle (e.g. during primary demotion or before
+    /// file renames on Windows).
+    pub fn close_writer(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.writer = None;
+    }
+
     pub fn append(&self, lsn: u64, data: &[u8]) -> io::Result<()> {
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -724,6 +731,7 @@ pub struct PrimaryReplication {
     pub(crate) routing_endpoints: RwLock<BTreeMap<String, reddb_wire::routing::RoutingEndpoints>>,
     wal_appended: (Mutex<u64>, Condvar),
     wal_published: tokio::sync::Notify,
+    demoted: std::sync::atomic::AtomicBool,
     // Serving a replica must make progress while every query worker waits for its ACK.
     pub(crate) wal_read_admission: crate::transport::execution_admission::ExecutionAdmission,
     metadata_store: Option<Arc<crate::storage::unified::UnifiedStore>>,
@@ -957,6 +965,7 @@ impl PrimaryReplication {
             routing_endpoints: RwLock::new(BTreeMap::new()),
             wal_appended: (Mutex::new(current_lsn), Condvar::new()),
             wal_published: tokio::sync::Notify::new(),
+            demoted: std::sync::atomic::AtomicBool::new(false),
             wal_read_admission: crate::transport::execution_admission::ExecutionAdmission::for_host(
             ),
             metadata_store: None,
@@ -1180,13 +1189,42 @@ impl PrimaryReplication {
         Ok(())
     }
 
+    /// True once [`Self::shutdown`] has been invoked (e.g. during hot primary
+    /// demotion). Open binary WAL streams and commit waiters observe this and
+    /// terminate immediately instead of sleeping until their await timeout.
+    pub fn is_demoted(&self) -> bool {
+        self.demoted.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Gracefully fence and tear down this primary replication instance so all
+    /// open `StreamWalRecords` streams and synchronous commit waiters abort in
+    /// sub-millisecond time and all open WAL file handles are released.
+    pub fn shutdown(&self) {
+        self.demoted
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.flush_dirty_slots();
+        if let Ok(mut cache) = self.wal_append_cache.lock() {
+            cache.clear();
+        }
+        if let Some(spool) = &self.logical_wal_spool {
+            spool.close_writer();
+        }
+        if let Ok(mut pinned) = self.pinned_snapshots.lock() {
+            pinned.clear();
+        }
+        self.commit_waiter.cancel_all();
+        let (_lock, cvar) = &self.wal_appended;
+        cvar.notify_all();
+        self.wal_published.notify_waiters();
+    }
+
     pub(crate) async fn await_logical_lsn_after(&self, since_lsn: u64, timeout: Duration) {
         let wait = async {
             loop {
                 // notify_waiters also wakes Notified futures created before the
                 // notification but not yet polled. Subscribe before checking the head.
                 let published = self.wal_published.notified();
-                if self.current_logical_lsn() > since_lsn {
+                if self.is_demoted() || self.current_logical_lsn() > since_lsn {
                     return;
                 }
                 published.await;

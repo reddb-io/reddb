@@ -343,8 +343,8 @@ impl crate::RedDBRuntime {
     }
 
     fn checkpoint_when_due(&self, growth_bytes: u64, by_volume: bool) -> RedDBResult<()> {
-        let store = self.inner.db.store();
-        if self.inner.db.options().read_only
+        let store = self.inner.db.snapshot().store();
+        if self.inner.db.snapshot().options().read_only
             || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
             || !store.is_paged()
             || store.vault_publication_lock.is_owned_by_current_thread()

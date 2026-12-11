@@ -1,0 +1,285 @@
+//! End-to-end tests over real gRPC TCP sockets for zero-restart hot failover
+//! (`Replica -> Primary` / `Primary -> Replica`) and zero-restart online
+//! `SwapDb` rebootstrap.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use reddb_server::auth::{AuthConfig, AuthStore};
+use reddb_server::replication::ReplicationConfig;
+use reddb_server::{
+    GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime, StorageDeployPreset,
+};
+use reddb_types::Value;
+
+async fn wait_for_port(port: u16) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("gRPC server did not come up on port {port}");
+}
+
+fn spawn_grpc(runtime: RedDBRuntime) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    let auth = Arc::new(AuthStore::new(AuthConfig {
+        enabled: false,
+        ..AuthConfig::default()
+    }));
+    let server = RedDBGrpcServer::with_options(
+        runtime,
+        GrpcServerOptions {
+            bind_addr: format!("127.0.0.1:{port}"),
+            tls: None,
+        },
+        auth,
+    );
+    let task = tokio::spawn(async move {
+        let _ = server.serve_on(listener).await;
+    });
+    (port, task)
+}
+
+async fn wait_until_count(runtime: &RedDBRuntime, sql: &str, expected: usize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(res) = runtime.execute_query(sql) {
+            if res.result.records.len() == expected {
+                return;
+            }
+        }
+        if Instant::now() >= deadline {
+            let actual = runtime
+                .execute_query(sql)
+                .map(|r| r.result.records.len())
+                .unwrap_or(0);
+            panic!("timed out waiting for {expected} rows on `{sql}`, got {actual}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path_a = dir.path().join("node_a.rdb");
+    let path_b = dir.path().join("node_b.rdb");
+
+    let node_a = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path_a)
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+            .expect("profile a")
+            .with_replication(ReplicationConfig::primary()),
+    )
+    .expect("boot primary A");
+    let (port_a, task_a) = spawn_grpc(node_a.clone());
+    wait_for_port(port_a).await;
+
+    let mut rep_b_cfg = ReplicationConfig::replica(format!("http://127.0.0.1:{port_a}"));
+    rep_b_cfg.poll_interval_ms = 20;
+    let node_b_path = path_b.clone();
+    let node_b = tokio::task::spawn_blocking(move || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&node_b_path)
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+                .expect("profile b")
+                .with_replication(rep_b_cfg),
+        )
+        .expect("boot replica B")
+    })
+    .await
+    .expect("join replica B boot");
+    // Mount gRPC on Node B BEFORE promotion — proving the exact same live gRPC
+    // listener serves StreamWalRecords/AckReplicaLsn immediately after hot-promote!
+    let (port_b, task_b) = spawn_grpc(node_b.clone());
+    wait_for_port(port_b).await;
+
+    node_a
+        .execute_query("CREATE TABLE failover_items (id INT PRIMARY KEY, phase TEXT)")
+        .expect("create table on A");
+    for i in 1..=10 {
+        node_a
+            .execute_query(&format!(
+                "INSERT INTO failover_items (id, phase) VALUES ({i}, 'before')"
+            ))
+            .expect("insert before failover");
+    }
+
+    // Wait for B to catch up to A via live gRPC WAL stream.
+    wait_until_count(
+        &node_b,
+        "SELECT id FROM failover_items",
+        10,
+        Duration::from_secs(10),
+    )
+    .await;
+    let b_applied = match node_b
+        .db()
+        .store()
+        .get_config("replication.last_applied_lsn")
+    {
+        Some(Value::UnsignedInteger(v)) => v,
+        Some(Value::Integer(v)) => v as u64,
+        other => panic!("unexpected applied lsn: {other:?}"),
+    };
+    assert!(b_applied >= 10);
+
+    // 1) Hot-promote Replica B to Primary at term=2 WITHOUT restarting B or its gRPC server!
+    let promoted = node_b
+        .promote_to_primary_in_process("node-b", 2, b_applied)
+        .expect("hot promote B");
+    assert_eq!(promoted.term, 2);
+    assert_eq!(promoted.timeline, reddb_file::TimelineId(2));
+    assert!(!node_b.is_replica());
+
+    // 2) Hot-demote old Primary A to Replica following B at term=2 WITHOUT restarting A!
+    let demoted = node_a
+        .demote_to_replica_in_process(format!("http://127.0.0.1:{port_b}"), 2)
+        .expect("hot demote A");
+    assert_eq!(demoted.term, 2);
+    assert!(node_a.is_replica());
+    assert!(
+        node_a
+            .execute_query("INSERT INTO failover_items (id, phase) VALUES (999, 'fenced')")
+            .is_err(),
+        "demoted ex-primary must reject writes immediately"
+    );
+
+    // 3) Write 10 new rows on promoted Primary B (term=2, timeline=2).
+    for i in 11..=20 {
+        node_b
+            .execute_query(&format!(
+                "INSERT INTO failover_items (id, phase) VALUES ({i}, 'after')"
+            ))
+            .expect("insert on promoted primary B");
+    }
+
+    // 4) Old Primary A (now Replica following B) automatically receives all 10 new rows!
+    wait_until_count(
+        &node_a,
+        "SELECT id FROM failover_items",
+        20,
+        Duration::from_secs(10),
+    )
+    .await;
+    let after_rows = node_a
+        .execute_query("SELECT id FROM failover_items WHERE phase = 'after'")
+        .expect("query phase=after on demoted A");
+    assert_eq!(after_rows.result.records.len(), 10);
+    assert_eq!(node_a.current_replication_term(), 2);
+
+    task_a.abort();
+    task_b.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let primary_path = dir.path().join("primary.rdb");
+    let replica_path = dir.path().join("replica.rdb");
+
+    let mut primary_cfg = ReplicationConfig::primary();
+    primary_cfg.slot_retention_max_lag_lsn = 5;
+    let primary = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&primary_path)
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+            .expect("primary profile")
+            .with_replication(primary_cfg),
+    )
+    .expect("boot primary");
+    let (primary_port, primary_task) = spawn_grpc(primary.clone());
+    wait_for_port(primary_port).await;
+
+    let mut replica_cfg = ReplicationConfig::replica(format!("http://127.0.0.1:{primary_port}"));
+    replica_cfg.poll_interval_ms = 20;
+    let replica_boot_path = replica_path.clone();
+    let replica = tokio::task::spawn_blocking(move || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&replica_boot_path)
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+                .expect("replica profile")
+                .with_replication(replica_cfg),
+        )
+        .expect("boot replica")
+    })
+    .await
+    .expect("join replica boot");
+
+    primary
+        .execute_query("CREATE TABLE swap_items (id INT PRIMARY KEY, batch TEXT)")
+        .expect("create table");
+    primary
+        .execute_query("INSERT INTO swap_items (id, batch) VALUES (1, 'initial')")
+        .expect("insert 1");
+    wait_until_count(
+        &replica,
+        "SELECT id FROM swap_items",
+        1,
+        Duration::from_secs(10),
+    )
+    .await;
+
+    // Pause replica briefly by demoting/re-pointing to an unreachable port so
+    // it falls behind the primary's 5-LSN retention horizon, then advance primary.
+    replica
+        .demote_to_replica_in_process("http://127.0.0.1:1".into(), 1)
+        .expect("park replica briefly");
+
+    for i in 2..=20 {
+        primary
+            .execute_query(&format!(
+                "INSERT INTO swap_items (id, batch) VALUES ({i}, 'missed-gap')"
+            ))
+            .expect("insert gap row");
+    }
+    // Force retention enforcement & WAL prune past the replica's old LSN.
+    let repl = primary.primary_replication().expect("primary repl");
+    let head = repl.current_logical_lsn();
+    repl.prune_retained_wal_through(head)
+        .expect("prune primary wal past lagging slot");
+
+    // Re-point the EXACT SAME live replica runtime back to primary (ZERO restart!).
+    replica
+        .demote_to_replica_in_process(format!("http://127.0.0.1:{primary_port}"), 1)
+        .expect("reconnect replica to primary");
+
+    // Replica must automatically detect slot invalidation / WAL gap, download
+    // chunked basebackup, execute online SwapDb cutover, and converge to all 20 rows!
+    wait_until_count(
+        &replica,
+        "SELECT id FROM swap_items",
+        20,
+        Duration::from_secs(20),
+    )
+    .await;
+
+    // Now write 5 MORE rows after the online swap to prove WAL streaming resumed seamlessly!
+    for i in 21..=25 {
+        primary
+            .execute_query(&format!(
+                "INSERT INTO swap_items (id, batch) VALUES ({i}, 'post-swap')"
+            ))
+            .expect("insert post-swap row");
+    }
+    wait_until_count(
+        &replica,
+        "SELECT id FROM swap_items",
+        25,
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(!replica.is_rebootstrapping());
+    let post = replica
+        .execute_query("SELECT id FROM swap_items WHERE batch = 'post-swap'")
+        .expect("post-swap rows visible");
+    assert_eq!(post.result.records.len(), 5);
+
+    primary_task.abort();
+}

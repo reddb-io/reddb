@@ -33,6 +33,10 @@ struct State {
     /// Replicas absent from this map are treated as having durable
     /// LSN 0 (haven't acked anything yet).
     durable_lsn: HashMap<String, u64>,
+    /// Set by `cancel_all` when the owning primary is demoted/shut down so
+    /// blocked sync commit waiters abort immediately instead of hanging until
+    /// their full timeout expires.
+    cancelled: bool,
 }
 
 /// Outcome counters for /metrics. PLAN.md Phase 11.4 — operators
@@ -111,6 +115,15 @@ impl CommitWaiter {
         }
     }
 
+    /// Cancel all active and future waits (called on primary demotion or
+    /// shutdown so synchronous commit callers fail fast as `CommitUncertain`
+    /// instead of hanging until timeout).
+    pub fn cancel_all(&self) {
+        let mut state = self.state.lock().expect("commit waiter mutex");
+        state.cancelled = true;
+        self.cond.notify_all();
+    }
+
     /// Snapshot of the current durable-LSN map. Useful for
     /// observability and tests; doesn't unblock waiters.
     pub fn snapshot(&self) -> Vec<(String, u64)> {
@@ -161,6 +174,11 @@ impl CommitWaiter {
                 let observed = count_at_or_past(&state.durable_lsn, target_lsn);
                 return AwaitOutcome::Reached(observed);
             }
+            if state.cancelled {
+                self.record_outcome_metrics(false, started);
+                let observed = count_at_or_past(&state.durable_lsn, target_lsn);
+                return AwaitOutcome::TimedOut { observed, required };
+            }
             let now = Instant::now();
             if now >= deadline {
                 self.record_outcome_metrics(false, started);
@@ -187,6 +205,9 @@ impl CommitWaiter {
         loop {
             if is_satisfied() {
                 return true;
+            }
+            if state.cancelled {
+                return false;
             }
             let Some(limit) = timeout else {
                 state = self.cond.wait(state).expect("commit waiter condvar");

@@ -91,7 +91,7 @@ pub(crate) fn entity_passes_rls_action(
         return false;
     };
     crate::runtime::query_exec::evaluate_entity_filter_with_db(
-        Some(&runtime.inner.db),
+        Some(&runtime.inner.db.snapshot()),
         entity,
         &filter,
         collection,
@@ -204,7 +204,7 @@ pub(crate) fn node_passes_rls(
         return false;
     };
     crate::runtime::query_exec::evaluate_entity_filter_with_db(
-        Some(&runtime.inner.db),
+        Some(&runtime.inner.db.snapshot()),
         entity,
         filter,
         collection,
@@ -245,7 +245,7 @@ pub(crate) fn edge_passes_rls(
         return false;
     };
     crate::runtime::query_exec::evaluate_entity_filter_with_db(
-        Some(&runtime.inner.db),
+        Some(&runtime.inner.db.snapshot()),
         entity,
         filter,
         collection,

@@ -204,7 +204,7 @@ impl RedDBRuntime {
         kind: &str,
         reject_legacy_hex: bool,
     ) -> RedDBResult<Vec<ProbabilisticStateEntry>> {
-        let Some(manager) = self.inner.db.store().get_collection("red.config") else {
+        let Some(manager) = self.inner.db.snapshot().store().get_collection("red.config") else {
             return Ok(Vec::new());
         };
         let mut latest: std::collections::HashMap<String, (u64, Option<Value>)> =
@@ -279,7 +279,7 @@ impl RedDBRuntime {
     }
 
     fn probabilistic_raw_encoding_marker(&self) -> RedDBResult<bool> {
-        let Some(manager) = self.inner.db.store().get_collection("red.config") else {
+        let Some(manager) = self.inner.db.snapshot().store().get_collection("red.config") else {
             return Ok(false);
         };
         let mut latest: Option<(u64, bool)> = None;
@@ -449,14 +449,14 @@ impl RedDBRuntime {
         operands: Vec<Vec<u8>>,
     ) -> RedDBResult<()> {
         self.inner
-            .db
+            .db.snapshot()
             .store()
             .append_probabilistic_delta_record(kind, operation, name, operands)
             .map_err(|err| RedDBError::Internal(format!("append probabilistic WAL delta: {err}")))
     }
 
     fn apply_replayed_probabilistic_deltas(&self) -> RedDBResult<()> {
-        let deltas = self.inner.db.store().take_replayed_probabilistic_deltas();
+        let deltas = self.inner.db.snapshot().store().take_replayed_probabilistic_deltas();
         // A later snapshot or drop replaces all prior state for that object.
         // Ignore earlier deltas: its persisted base may already reflect the
         // later operation, and sketch increments are not idempotent.
@@ -705,7 +705,7 @@ impl RedDBRuntime {
     }
 
     fn compact_config_key(&self, key: &str) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection("red.config") else {
             return Ok(());
         };
@@ -725,7 +725,7 @@ impl RedDBRuntime {
     }
 
     fn insert_config_value(&self, key: &str, value: Value) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _ = store.get_or_create_collection("red.config");
         let entity = UnifiedEntity::new(
             EntityId::new(0),
@@ -757,12 +757,12 @@ impl RedDBRuntime {
         name: &str,
         model: crate::catalog::CollectionModel,
     ) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         store
             .create_collection(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.inner
-            .db
+            .db.snapshot()
             .save_collection_contract(probabilistic_collection_contract(name, model))
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
@@ -772,7 +772,7 @@ impl RedDBRuntime {
             );
         }
         self.inner
-            .db
+            .db.snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.invalidate_result_cache();
@@ -780,18 +780,18 @@ impl RedDBRuntime {
     }
 
     fn drop_probabilistic_catalog_entry(&self, name: &str) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if store.get_collection(name).is_some() {
             store
                 .drop_collection(name)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         self.inner
-            .db
+            .db.snapshot()
             .remove_collection_contract(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.inner
-            .db
+            .db.snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.invalidate_result_cache();
@@ -814,7 +814,7 @@ impl RedDBRuntime {
 
         let Some(actual_model) = self
             .inner
-            .db
+            .db.snapshot()
             .collection_contract(&query.table)
             .map(|contract| contract.declared_model)
         else {
@@ -883,7 +883,7 @@ impl RedDBRuntime {
         }
         // A runtime checkpoint takes this fence before serializing snapshots;
         // keep mutations and their WAL records within the same boundary.
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = is_mutation.then(|| store.vault_publication_lock.lock());
         if let ProbabilisticCommand::CreateHll { name, .. }
         | ProbabilisticCommand::CreateSketch { name, .. }
@@ -1731,7 +1731,7 @@ fn probabilistic_select_row_visible(
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
     reddb_rql::sql_lowering::effective_table_filter(query).is_none_or(|filter| {
         super::join_filter::evaluate_runtime_filter_with_db(
-            Some(&runtime.inner.db),
+            Some(&runtime.inner.db.snapshot()),
             record,
             &filter,
             Some(table_name),

@@ -583,7 +583,7 @@ impl StatementExecutionFrame {
         let visible_collections = match (runtime.inner.auth_store.read().clone(), identity.as_ref())
         {
             (Some(store), Some((principal, role))) => Some(scope_visible_collections(
-                &runtime.inner.db,
+                &runtime.inner.db.snapshot(),
                 &store,
                 effective_scope.as_deref(),
                 *role,
@@ -634,7 +634,7 @@ impl StatementExecutionFrame {
             _sql_time: SqlTimeGuard(SQL_TIME_MS.with(|time| time.replace(Some(self.sql_time_ms)))),
             _tx_local_guard: TxLocalTenantGuard::install(self.tx_local_tenant.clone()),
             _config_snapshot_guard: ConfigSnapshotGuard::install(
-                Arc::clone(&runtime.inner.db),
+                runtime.inner.db.snapshot(),
                 runtime.inner.auth_store.read().clone(),
             ),
             _secret_store_guard: SecretStoreGuard::install(runtime),
@@ -1207,7 +1207,7 @@ impl RedDBRuntime {
         );
         let visible_collections = match (self.inner.auth_store.read().clone(), identity.as_ref()) {
             (Some(store), Some((principal, role))) => Some(scope_visible_collections(
-                &self.inner.db,
+                &self.inner.db.snapshot(),
                 &store,
                 tenant.as_deref(),
                 *role,

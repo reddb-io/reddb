@@ -398,7 +398,7 @@ impl RedDBRuntime {
         let published = deletions.publish(self, || {
             updates.prepare()?;
             self.inner
-                .db
+                .db.snapshot()
                 .store()
                 .append_deferred_store_wal_actions(actions)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -621,7 +621,7 @@ impl RedDBRuntime {
     pub(crate) fn chunk_checkpoints_for(&self, collection: &str, rows: usize) -> ChunkCheckpoints {
         let allowed = self
             .inner
-            .db
+            .db.snapshot()
             .store()
             .chunks_checkpoint_by_volume(collection, rows);
         ChunkCheckpoints(CHUNKS_CHECKPOINT_BY_VOLUME.with(|slot| slot.replace(allowed)))
@@ -661,7 +661,7 @@ impl RedDBRuntime {
         let published = deletions.publish(self, || {
             updates.prepare()?;
             self.inner
-                .db
+                .db.snapshot()
                 .store()
                 .append_deferred_store_wal_actions(actions)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -809,7 +809,7 @@ impl RedDBRuntime {
         for (collection, logical_id) in written {
             rows.entry(collection).or_default().insert(logical_id);
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let mut versions = WrittenRowVersions::new();
         for (collection, rows) in rows {
             let Some(manager) = store.get_collection(collection) else {
@@ -893,7 +893,7 @@ impl RedDBRuntime {
             .unwrap_or_default();
 
         let mut serializable_write_set = std::collections::HashSet::new();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         // Resolve what was written first, so that the other versions of every
         // written row come from one walk of its collection.
         let versioned_updates = versioned_updates
@@ -1018,7 +1018,7 @@ impl RedDBRuntime {
             return Ok(());
         }
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(crate::runtime::impl_queue::QUEUE_META_COLLECTION)
         else {
             return Ok(());
@@ -1071,7 +1071,7 @@ impl RedDBRuntime {
             .cloned()
             .unwrap_or_default();
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         for (collection, old_id, new_id, xid, _previous_xmax) in versioned_updates {
             if let Some(manager) = store.get_collection(&collection) {
@@ -1117,7 +1117,7 @@ impl RedDBRuntime {
         let Some(pending) = self.inner.pending_queue_dedup.write().remove(&conn_id) else {
             return;
         };
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         for (_queue, _dedup_key, metadata_id) in pending {
             let _ = store.delete(
                 crate::runtime::impl_queue::QUEUE_META_COLLECTION,
@@ -1165,7 +1165,7 @@ impl RedDBRuntime {
         _topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
     ) -> RedDBResult<()> {
         let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(collection);
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let epoch = store
             .get(collection, new_id)
@@ -1218,7 +1218,7 @@ impl RedDBRuntime {
             return;
         }
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         for (collection, id, _xid, _previous_xmax, _epoch) in pending {
             if let Some(manager) = store.get_collection(&collection) {
                 manager.remove_metadata_expiry(id);
@@ -1227,7 +1227,7 @@ impl RedDBRuntime {
             self.invalidate_result_cache_for_table(&collection);
             // Primary CDC identities are allocated before the durable outbox
             // captures their restart frontier.
-            if self.inner.db.replication.is_none() {
+            if self.primary_replication().is_none() {
                 self.inner.cdc.emit(
                     crate::replication::cdc::ChangeOperation::Delete,
                     &collection,
@@ -1249,7 +1249,7 @@ impl RedDBRuntime {
             return;
         };
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         for (collection, id, xid, previous_xmax, epoch) in pending {
             let Some(manager) = store.get_collection(&collection) else {
@@ -1356,7 +1356,7 @@ impl RedDBRuntime {
         let Some(xid) = self.current_xid() else {
             return;
         };
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(collection) else {
             return;
         };
@@ -1374,7 +1374,7 @@ impl RedDBRuntime {
     ///
     /// Returns the number of tuples whose `xmax` was wiped back to 0.
     pub(crate) fn revive_tombstones_since(&self, conn_id: u64, stamper_xid: u64) -> usize {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let mut guard = self.inner.pending_tombstones.write();
         let Some(pending) = guard.get_mut(&conn_id) else {

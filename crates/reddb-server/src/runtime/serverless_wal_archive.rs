@@ -1262,7 +1262,7 @@ impl RedDBRuntime {
     pub(crate) fn stage_serverless_generation(&self) -> RedDBResult<StagedGeneration> {
         let data_path = self
             .inner
-            .db
+            .db.snapshot()
             .path()
             .ok_or_else(|| {
                 RedDBError::InvalidOperation("serverless generations need a local data path".into())
@@ -1273,7 +1273,7 @@ impl RedDBRuntime {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let wal_path = store.commit_wal_path().ok_or_else(|| {
             RedDBError::InvalidOperation("serverless generations need the commit WAL".into())
         })?;
@@ -1376,7 +1376,7 @@ impl RedDBRuntime {
     /// excludes reads through a second handle while the writer holds it).
     fn copy_main_data_file(&self, source: &Path, target: &Path) -> RedDBResult<()> {
         use reddb_file::VfsFile;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if let Some(pager) = store.pager() {
             pager
                 .with_file(|file| -> std::io::Result<()> {

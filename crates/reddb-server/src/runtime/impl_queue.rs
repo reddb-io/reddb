@@ -114,7 +114,7 @@ impl RedwireWaitProbe {
             runtime
                 .check_query_privilege(&expr)
                 .map_err(RedDBError::Query)?;
-            let store = runtime.inner.db.store();
+            let store = runtime.inner.db.snapshot().store();
             ensure_queue_exists(store.as_ref(), &self.queue)?;
             let config = load_queue_config(store.as_ref(), &self.queue);
             resolve_read_group(store.as_ref(), &self.queue, group, &self.consumer, &config)
@@ -143,7 +143,7 @@ impl RedwireWaitProbe {
                 true,
             )?;
             let next_available_at_ns = if delivered.is_empty() {
-                earliest_future_available_at(&runtime.inner.db.store(), &self.queue)
+                earliest_future_available_at(&runtime.inner.db.snapshot().store(), &self.queue)
             } else {
                 None
             };
@@ -383,7 +383,7 @@ impl RedDBRuntime {
             let _read_guard = read_lock.lock();
             // The fallback must also exclude prepared concurrent READs
             // between candidate selection and reservation.
-            let store = runtime.inner.db.store();
+            let store = runtime.inner.db.snapshot().store();
             let _publication = store.vault_publication_lock.lock();
             let (lifecycle, _ps, txn) = runtime_lifecycle(runtime, queue);
             lifecycle
@@ -465,7 +465,7 @@ impl RedDBRuntime {
             // queue at-or-just-after the message becomes due. A
             // `Timeout` from the capped park is not the final answer; we
             // loop and re-probe before deciding the user budget is up.
-            let park_deadline = match earliest_future_available_at(&self.inner.db.store(), queue) {
+            let park_deadline = match earliest_future_available_at(&self.inner.db.snapshot().store(), queue) {
                 Some(at_ns) => {
                     let now_ns = now_ns();
                     if at_ns <= now_ns {
@@ -771,7 +771,7 @@ impl RedDBRuntime {
     fn enqueue_event_payload_inner(&self, queue: &str, payload: Value) -> RedDBResult<EntityId> {
         let _event_snapshot = super::delete_publication::event_context(self)
             .map(super::execution_context::CurrentSnapshotGuard::install);
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         // Auto-create the queue if it does not exist yet.
         if store.get_collection(queue).is_none() {
             crate::runtime::impl_ddl::ensure_event_target_queue_pub(self, queue)?;
@@ -848,7 +848,7 @@ impl RedDBRuntime {
         }
         .emit_global();
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if store.get_collection(&dlq_name).is_none() {
             crate::runtime::impl_ddl::ensure_event_target_queue_pub(self, &dlq_name)?;
         }
@@ -925,7 +925,7 @@ impl RedDBRuntime {
             ));
         }
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let exists = store.get_collection(&query.name).is_some();
         if exists {
             if query.if_not_exists {
@@ -947,11 +947,11 @@ impl RedDBRuntime {
         super::queue_storage_index::prepare_queue(self, &query.name)?;
         if let Some(ttl_ms) = query.ttl_ms {
             self.inner
-                .db
+                .db.snapshot()
                 .set_collection_default_ttl_ms(&query.name, ttl_ms);
         }
         self.inner
-            .db
+            .db.snapshot()
             .save_collection_contract(queue_collection_contract(
                 &query.name,
                 query.priority,
@@ -982,7 +982,7 @@ impl RedDBRuntime {
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
                 super::queue_storage_index::prepare_queue(self, dlq)?;
                 self.inner
-                    .db
+                    .db.snapshot()
                     .save_collection_contract(queue_collection_contract(dlq, false, None))
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
             }
@@ -990,7 +990,7 @@ impl RedDBRuntime {
 
         self.invalidate_result_cache();
         self.inner
-            .db
+            .db.snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         // Issue #120 — feed the queue into the schema-vocabulary so
@@ -1041,7 +1041,7 @@ impl RedDBRuntime {
         query: &AlterQueueQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         ensure_queue_exists(store.as_ref(), &query.name)?;
 
         let mut config = load_queue_config(store.as_ref(), &query.name);
@@ -1102,7 +1102,7 @@ impl RedDBRuntime {
 
         self.invalidate_result_cache();
         self.inner
-            .db
+            .db.snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
 
@@ -1119,7 +1119,7 @@ impl RedDBRuntime {
         query: &DropQueueQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(&query.name)?;
         if super::impl_ddl::is_system_schema_name(&query.name) {
@@ -1140,7 +1140,7 @@ impl RedDBRuntime {
         }
         let actual = crate::runtime::ddl::polymorphic_resolver::resolve(
             &query.name,
-            &self.inner.db.catalog_model_snapshot(),
+            &self.inner.db.snapshot().catalog_model_snapshot(),
         )?;
         crate::runtime::ddl::polymorphic_resolver::ensure_model_match(
             crate::catalog::CollectionModel::Queue,
@@ -1150,15 +1150,15 @@ impl RedDBRuntime {
         store
             .drop_collection(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.inner.db.clear_collection_default_ttl_ms(&query.name);
+        self.inner.db.snapshot().clear_collection_default_ttl_ms(&query.name);
         self.inner
-            .db
+            .db.snapshot()
             .remove_collection_contract(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         remove_queue_metadata(store.as_ref(), &query.name);
         self.invalidate_result_cache();
         self.inner
-            .db
+            .db.snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         // Issue #120 — invalidate the schema-vocabulary entry.
@@ -1230,7 +1230,7 @@ impl RedDBRuntime {
                 available,
                 dedup_key,
             } => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 let config = load_queue_config(store.as_ref(), queue);
                 if key.is_some() && config.priority {
@@ -1426,7 +1426,7 @@ impl RedDBRuntime {
                 })
             }
             QueueCommand::Pop { queue, side, count } => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 let (lifecycle, _ps, txn) = runtime_lifecycle(self, queue);
                 let popped = lifecycle
@@ -1462,7 +1462,7 @@ impl RedDBRuntime {
                 })
             }
             QueueCommand::Peek { queue, count } => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 let (lifecycle, _ps, txn) = runtime_lifecycle(self, queue);
                 let messages = lifecycle.peek(queue, *count, &txn);
@@ -1492,7 +1492,7 @@ impl RedDBRuntime {
                 })
             }
             QueueCommand::Len { queue } => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 let count =
                     load_queue_message_views_with_runtime(Some(self), store.as_ref(), queue)?.len()
@@ -1515,7 +1515,7 @@ impl RedDBRuntime {
                 })
             }
             QueueCommand::Purge { queue } => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 let (lifecycle, _ps, txn) = runtime_lifecycle(self, queue);
                 let count = lifecycle.purge(queue, &txn).map_err(map_qse)?;
@@ -1530,7 +1530,7 @@ impl RedDBRuntime {
                 ))
             }
             QueueCommand::GroupCreate { queue, group } => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 if queue_group_exists(store.as_ref(), queue, group)? {
                     return Ok(RuntimeQueryResult::ok_message(
@@ -1558,7 +1558,7 @@ impl RedDBRuntime {
                 count,
                 wait_ms,
             } => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 // Slice B of PRD #718: reject `WAIT` issued inside an
                 // explicit transaction, and reject `WAIT > cap` before
@@ -1653,7 +1653,7 @@ impl RedDBRuntime {
                 })
             }
             QueueCommand::Pending { queue, group } => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 require_queue_group(store.as_ref(), queue, group)?;
                 let mut pending = load_pending_entries(store.as_ref(), queue, Some(group), None)?;
@@ -1709,7 +1709,7 @@ impl RedDBRuntime {
                 consumer,
                 min_idle_ms,
             } => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 require_queue_group(store.as_ref(), queue, group)?;
                 let (lifecycle, _ps, txn) = runtime_lifecycle(self, queue);
@@ -1763,7 +1763,7 @@ impl RedDBRuntime {
                 message_id,
                 delivery_id,
             } => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 let (group_owned, message_entity) = resolve_ack_nack_handle(
                     store.as_ref(),
@@ -1807,7 +1807,7 @@ impl RedDBRuntime {
                         "QUEUE ACK BATCH requires 1 to 256 messages".to_string(),
                     ));
                 }
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let _publication = store.vault_publication_lock.lock();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 require_queue_group(store.as_ref(), queue, group)?;
@@ -1838,7 +1838,7 @@ impl RedDBRuntime {
                 ))
             }
             QueueCommand::Extend { queue, delivery_id } => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 let config = load_queue_config(store.as_ref(), queue);
                 let (lifecycle, pending_store, txn) = runtime_lifecycle(self, queue);
@@ -1869,7 +1869,7 @@ impl RedDBRuntime {
                 delivery_id,
                 delay_ms,
             } => {
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 let config = load_queue_config(store.as_ref(), queue);
                 // Issue #723: a per-failure DELAY override is a write
@@ -2024,7 +2024,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &QueueSelectQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         ensure_queue_exists(store.as_ref(), &query.queue)?;
         let config = load_queue_config(store.as_ref(), &query.queue);
         let dlq = queue_is_dead_letter_target(store.as_ref(), &query.queue);
@@ -2083,7 +2083,7 @@ impl RedDBRuntime {
                 "QUEUE MOVE source and destination must be different".to_string(),
             ));
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         ensure_queue_exists(store.as_ref(), source)?;
         ensure_queue_exists(store.as_ref(), destination)?;
         let source_config = load_queue_config(store.as_ref(), source);
@@ -2286,7 +2286,7 @@ impl RedDBRuntime {
         validate_queue_claim_shape(query)?;
 
         let queue = query.table.as_str();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         ensure_queue_exists(store.as_ref(), queue)?;
 
         // A queue-shaped CLAIM maps onto WORK-mode delivery: each message is
@@ -2968,7 +2968,7 @@ fn queue_capacity_reached_by_scan(
             }
             if policy.as_ref().is_none_or(|filter| {
                 super::query_exec::evaluate_entity_filter_with_db(
-                    Some(&runtime.inner.db),
+                    Some(&runtime.inner.db.snapshot()),
                     entity,
                     filter,
                     queue,
@@ -3026,7 +3026,7 @@ pub(super) fn load_queue_message_views_with_runtime(
             }
             if let (Some(filter), Some(rt)) = (rls_filter.as_ref(), runtime) {
                 if !crate::runtime::query_exec::evaluate_entity_filter_with_db(
-                    Some(&rt.inner.db),
+                    Some(&rt.inner.db.snapshot()),
                     entity,
                     filter,
                     queue,

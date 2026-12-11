@@ -10,9 +10,18 @@ pub(super) struct RuntimeBackgroundTasks {
     stopped: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
     workers: parking_lot::Mutex<Vec<JoinHandle<()>>>,
+    shutdown_hooks: parking_lot::Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
 impl RuntimeBackgroundTasks {
+    pub(super) fn register_shutdown_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        if self.stopped.load(Ordering::Acquire) {
+            hook();
+            return;
+        }
+        self.shutdown_hooks.lock().push(Box::new(hook));
+    }
+
     pub(super) fn spawn(
         &self,
         builder: Builder,
@@ -40,6 +49,13 @@ impl RuntimeBackgroundTasks {
     pub(super) fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
+        let hooks = {
+            let mut hooks = self.shutdown_hooks.lock();
+            hooks.drain(..).collect::<Vec<_>>()
+        };
+        for hook in hooks {
+            hook();
+        }
         let workers = {
             let mut workers = self.workers.lock();
             for worker in workers.iter() {

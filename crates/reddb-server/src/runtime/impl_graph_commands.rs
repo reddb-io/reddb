@@ -891,7 +891,7 @@ impl RedDBRuntime {
                     *center_lon,
                     *radius_km,
                 );
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let entities = scan_collection_with_candidates(&store, collection, &h3_candidates);
 
                 let mut hits: Vec<(u64, f64)> = Vec::new();
@@ -961,7 +961,7 @@ impl RedDBRuntime {
                 let h3_candidates = self.h3_bbox_candidate_ids(
                     collection, column, *min_lat, *min_lon, *max_lat, *max_lon,
                 );
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let entities = scan_collection_with_candidates(&store, collection, &h3_candidates);
 
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
@@ -1017,7 +1017,7 @@ impl RedDBRuntime {
                     ));
                 }
                 let h3_candidates = self.h3_polygon_candidate_ids(collection, column, vertices);
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let entities = scan_collection_with_candidates(&store, collection, &h3_candidates);
 
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
@@ -1072,7 +1072,7 @@ impl RedDBRuntime {
                 // results stay byte-identical (PRD #1574 slice 3).
                 let h3_candidates =
                     self.h3_nearest_candidate_ids(collection, column, *lat, *lon, *k);
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let entities = scan_collection_with_candidates(&store, collection, &h3_candidates);
 
                 let mut hits: Vec<(u64, f64)> = Vec::new();
@@ -1444,7 +1444,7 @@ impl RedDBRuntime {
 
         let is_document_collection =
             self.inner
-                .db
+                .db.snapshot()
                 .collection_contract(collection)
                 .is_some_and(|contract| {
                     contract.declared_model == crate::catalog::CollectionModel::Document
@@ -1471,7 +1471,7 @@ impl RedDBRuntime {
             return None;
         }
         let (entity_count, geo_count) = if scanned_entities.is_empty() {
-            let store = self.inner.db.store();
+            let store = self.inner.db.snapshot().store();
             let entities = scan_collection_with_candidates(&store, collection, &None);
             let geo_count = entities
                 .iter()
@@ -1622,7 +1622,7 @@ impl RedDBRuntime {
         // Bound the expansion so an index holding fewer than K points cannot
         // loop forever; past the cap the exact full scan takes over.
         const MAX_RING: u32 = 64;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         for r in 0..=MAX_RING {
             let cells = crate::geo::h3::grid_disk(center, r);
             let Some(ids) = self.h3_cell_candidate_ids(collection, column, &cells) else {

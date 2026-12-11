@@ -26,6 +26,13 @@ impl ProbabilisticStore {
             replayed_names: Mutex::new(BTreeSet::new()),
         }
     }
+
+    pub(crate) fn clear(&self) {
+        self.hlls.write().clear();
+        self.sketches.write().clear();
+        self.filters.write().clear();
+        self.replayed_names.lock().clear();
+    }
 }
 
 impl Default for ProbabilisticStore {

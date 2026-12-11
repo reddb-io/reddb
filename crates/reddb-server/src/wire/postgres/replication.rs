@@ -175,7 +175,7 @@ pub(super) fn database<'a>(
     if !may_stream(runtime, auth) {
         return Err(("42501", "permission denied to start logical replication"));
     }
-    if runtime.db().replication.is_none() {
+    if runtime.primary_replication().is_none() {
         return Err(("55000", "logical replication requires a RedDB primary"));
     }
     Ok(Some(
@@ -270,8 +270,8 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
                 runtime.execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
             })?;
             Ok::<_, crate::RedDBError>(
-                db.replication
-                    .as_ref()
+                runtime
+                    .primary_replication()
                     .expect("primary")
                     .current_logical_lsn(),
             )
@@ -298,10 +298,8 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
         } else if !may_stream(runtime, auth) {
             send_error(stream, "42501", "permission denied to identify publisher").await?;
         } else {
-            let db = runtime.db();
-            let primary = db
-                .replication
-                .as_ref()
+            let primary = runtime
+                .primary_replication()
                 .expect("replication startup checked the primary");
             match super::server::run_runtime_blocking(|| primary.pg_identify_system()) {
                 Ok((system, timeline, head)) => {
@@ -370,8 +368,9 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
             send_error(stream, "42602", "invalid replication slot name").await?;
             return Ok(true);
         }
-        let db = runtime.db();
-        let primary = db.replication.as_ref().expect("startup checked primary");
+        let primary = runtime
+            .primary_replication()
+            .expect("startup checked primary");
         let create = first.eq_ignore_ascii_case("CREATE_REPLICATION_SLOT");
         let result = if create {
             let options = words[4.min(words.len())..].join(" ").to_ascii_lowercase();

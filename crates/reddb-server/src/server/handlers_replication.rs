@@ -44,7 +44,7 @@ impl RedDBServer {
             "failover_profile".to_string(),
             JsonValue::Object(profile_json),
         );
-        match &db.options().replication.role {
+        match self.runtime.replication_role() {
             crate::replication::ReplicationRole::Standalone => {
                 object.insert(
                     "role".to_string(),
@@ -74,7 +74,7 @@ impl RedDBServer {
                     "partial_resync_count".to_string(),
                     JsonValue::Number(self.runtime.replication_partial_resync_count() as f64),
                 );
-                if let Some(ref primary) = db.replication {
+                if let Some(primary) = self.runtime.primary_replication() {
                     let wal_lsn = primary
                         .logical_wal_spool
                         .as_ref()
@@ -406,7 +406,12 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("reddb_handlers_replication_{name}_{suffix}.rdb"))
+        let dir = std::env::temp_dir().join(format!(
+            "reddb_handlers_replication_{name}_{}_{suffix}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("db.rdb")
     }
 
     fn cleanup_data_path(data_path: &Path) {
@@ -420,6 +425,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(
             crate::replication::primary::PrimaryReplication::primary_replica_root_for(data_path),
         );
+        if let Some(parent) = data_path.parent() {
+            if parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("reddb_handlers_replication_"))
+            {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
     }
 
     fn replica_waiting_for_rejoin_rewind() -> RedDBRuntime {
@@ -477,8 +491,7 @@ mod tests {
                 .with_replication(ReplicationConfig::primary().with_slot_retention_max_lag_lsn(3)),
         )
         .expect("runtime");
-        let db = runtime.db();
-        let primary = db.replication.as_ref().expect("primary replication");
+        let primary = runtime.primary_replication().expect("primary replication");
         primary.register_replica("slow".to_string());
         let spool = primary
             .logical_wal_spool
@@ -612,9 +625,7 @@ mod tests {
         )
         .expect("runtime");
         runtime
-            .db()
-            .replication
-            .as_ref()
+            .primary_replication()
             .expect("primary replication")
             .register_replica("test-replica".to_string());
 
@@ -643,8 +654,7 @@ mod tests {
             RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
         )
         .expect("runtime");
-        let db = runtime.db();
-        let primary = db.replication.as_ref().expect("primary replication");
+        let primary = runtime.primary_replication().expect("primary replication");
         primary.register_replica("r1".to_string());
         // Advance the primary head to LSN 5, tell it the replica was sent
         // through 5 but has only acked through 2 — a 3-record offset lag.

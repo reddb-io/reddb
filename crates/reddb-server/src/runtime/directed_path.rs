@@ -111,7 +111,7 @@ impl RedDBRuntime {
                 .map(String::from)
                 .to_vec(),
         );
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(graph) else {
             return Ok(result);
         };

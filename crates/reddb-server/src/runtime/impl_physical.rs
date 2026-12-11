@@ -92,17 +92,17 @@ fn metrics_rollup_collection_for_retention(raw_collection: &str, target: &str) -
 impl RedDBRuntime {
     pub fn create_export(&self, name: impl Into<String>) -> RedDBResult<ExportDescriptor> {
         self.inner
-            .db
+            .db.snapshot()
             .create_named_export(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
 
     pub fn graph_projections(&self) -> RedDBResult<Vec<PhysicalGraphProjection>> {
-        Ok(self.inner.db.declared_graph_projections())
+        Ok(self.inner.db.snapshot().declared_graph_projections())
     }
 
     pub fn operational_graph_projections(&self) -> Vec<PhysicalGraphProjection> {
-        self.inner.db.operational_graph_projections()
+        self.inner.db.snapshot().operational_graph_projections()
     }
 
     pub fn graph_projection_named(&self, name: &str) -> RedDBResult<RuntimeGraphProjection> {
@@ -145,7 +145,7 @@ impl RedDBRuntime {
         source: Option<String>,
     ) -> RedDBResult<PhysicalGraphProjection> {
         self.inner
-            .db
+            .db.snapshot()
             .save_graph_projection(
                 name,
                 projection.node_labels.unwrap_or_default(),
@@ -158,7 +158,7 @@ impl RedDBRuntime {
 
     pub fn materialize_graph_projection(&self, name: &str) -> RedDBResult<PhysicalGraphProjection> {
         self.inner
-            .db
+            .db.snapshot()
             .materialize_graph_projection(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()))
@@ -169,7 +169,7 @@ impl RedDBRuntime {
         name: &str,
     ) -> RedDBResult<PhysicalGraphProjection> {
         self.inner
-            .db
+            .db.snapshot()
             .mark_graph_projection_materializing(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()))
@@ -177,7 +177,7 @@ impl RedDBRuntime {
 
     pub fn fail_graph_projection(&self, name: &str) -> RedDBResult<PhysicalGraphProjection> {
         self.inner
-            .db
+            .db.snapshot()
             .fail_graph_projection(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()))
@@ -185,18 +185,18 @@ impl RedDBRuntime {
 
     pub fn mark_graph_projection_stale(&self, name: &str) -> RedDBResult<PhysicalGraphProjection> {
         self.inner
-            .db
+            .db.snapshot()
             .mark_graph_projection_stale(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()))
     }
 
     pub fn analytics_jobs(&self) -> RedDBResult<Vec<PhysicalAnalyticsJob>> {
-        Ok(self.inner.db.declared_analytics_jobs())
+        Ok(self.inner.db.snapshot().declared_analytics_jobs())
     }
 
     pub fn operational_analytics_jobs(&self) -> Vec<PhysicalAnalyticsJob> {
-        self.inner.db.operational_analytics_jobs()
+        self.inner.db.snapshot().operational_analytics_jobs()
     }
 
     pub fn save_analytics_job(
@@ -206,7 +206,7 @@ impl RedDBRuntime {
         metadata: std::collections::BTreeMap<String, String>,
     ) -> RedDBResult<PhysicalAnalyticsJob> {
         self.inner
-            .db
+            .db.snapshot()
             .save_analytics_job(kind, projection_name, metadata)
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
@@ -240,7 +240,7 @@ impl RedDBRuntime {
             }
         }
         self.inner
-            .db
+            .db.snapshot()
             .start_analytics_job(kind, projection_name, metadata)
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
@@ -274,7 +274,7 @@ impl RedDBRuntime {
             }
         }
         self.inner
-            .db
+            .db.snapshot()
             .queue_analytics_job(kind, projection_name, metadata)
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
@@ -286,7 +286,7 @@ impl RedDBRuntime {
         metadata: std::collections::BTreeMap<String, String>,
     ) -> RedDBResult<PhysicalAnalyticsJob> {
         self.inner
-            .db
+            .db.snapshot()
             .fail_analytics_job(kind, projection_name, metadata)
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
@@ -298,7 +298,7 @@ impl RedDBRuntime {
         metadata: std::collections::BTreeMap<String, String>,
     ) -> RedDBResult<PhysicalAnalyticsJob> {
         self.inner
-            .db
+            .db.snapshot()
             .mark_analytics_job_stale(kind, projection_name, metadata)
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
@@ -310,7 +310,7 @@ impl RedDBRuntime {
         metadata: std::collections::BTreeMap<String, String>,
     ) -> RedDBResult<PhysicalAnalyticsJob> {
         self.inner
-            .db
+            .db.snapshot()
             .record_analytics_job(kind, projection_name, metadata)
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
@@ -344,7 +344,7 @@ impl RedDBRuntime {
             }
         }
         self.inner
-            .db
+            .db.snapshot()
             .record_analytics_job(kind, projection_name, metadata)
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
@@ -366,7 +366,7 @@ impl RedDBRuntime {
         self.sweep_retention_tick(crate::runtime::retention_sweeper::DEFAULT_SWEEPER_BATCH);
         self.sweep_individual_ttl_tick(crate::runtime::retention_sweeper::DEFAULT_SWEEPER_BATCH);
         self.inner
-            .db
+            .db.snapshot()
             .enforce_retention_policy()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.enforce_metrics_raw_retention()?;
@@ -380,11 +380,11 @@ impl RedDBRuntime {
             .unwrap_or_default()
             .as_nanos()
             .min(u128::from(u64::MAX)) as u64;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
 
         for contract in self
             .inner
-            .db
+            .db.snapshot()
             .collection_contracts()
             .into_iter()
             .filter(|contract| contract.declared_model == crate::catalog::CollectionModel::Metrics)
@@ -440,7 +440,7 @@ impl RedDBRuntime {
             return Ok(());
         }
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         for policy in policies {
             let rollup_collection =
                 metrics_rollup_collection_for_retention(&contract.name, &policy.target);
@@ -524,11 +524,11 @@ impl RedDBRuntime {
     }
 
     pub fn indexes(&self) -> Vec<crate::PhysicalIndexState> {
-        self.inner.db.operational_indexes()
+        self.inner.db.snapshot().operational_indexes()
     }
 
     pub fn declared_indexes(&self) -> Vec<crate::PhysicalIndexState> {
-        self.inner.db.declared_indexes()
+        self.inner.db.snapshot().declared_indexes()
     }
 
     pub fn declared_indexes_for_collection(
@@ -536,7 +536,7 @@ impl RedDBRuntime {
         collection: &str,
     ) -> Vec<crate::PhysicalIndexState> {
         self.inner
-            .db
+            .db.snapshot()
             .declared_indexes()
             .into_iter()
             .filter(|index| index.collection.as_deref() == Some(collection))
@@ -544,26 +544,26 @@ impl RedDBRuntime {
     }
 
     pub fn index_statuses(&self) -> Vec<crate::catalog::CatalogIndexStatus> {
-        self.inner.db.index_statuses()
+        self.inner.db.snapshot().index_statuses()
     }
 
     pub fn graph_projection_statuses(&self) -> Vec<crate::catalog::CatalogGraphProjectionStatus> {
         self.inner
-            .db
+            .db.snapshot()
             .catalog_model_snapshot()
             .graph_projection_statuses
     }
 
     pub fn analytics_job_statuses(&self) -> Vec<crate::catalog::CatalogAnalyticsJobStatus> {
         self.inner
-            .db
+            .db.snapshot()
             .catalog_model_snapshot()
             .analytics_job_statuses
     }
 
     pub fn indexes_for_collection(&self, collection: &str) -> Vec<crate::PhysicalIndexState> {
         self.inner
-            .db
+            .db.snapshot()
             .operational_indexes()
             .into_iter()
             .filter(|index| index.collection.as_deref() == Some(collection))
@@ -580,7 +580,7 @@ impl RedDBRuntime {
         self.close_runtime_index_gate(name);
         let result = self
             .inner
-            .db
+            .db.snapshot()
             .set_index_enabled(name, enabled)
             .map_err(|err| RedDBError::Internal(err.to_string()))?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()));
@@ -593,7 +593,7 @@ impl RedDBRuntime {
         self.close_runtime_index_gate(name);
         let result = self
             .inner
-            .db
+            .db.snapshot()
             .mark_index_building(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()));
@@ -606,7 +606,7 @@ impl RedDBRuntime {
         self.close_runtime_index_gate(name);
         let result = self
             .inner
-            .db
+            .db.snapshot()
             .fail_index(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()));
@@ -619,7 +619,7 @@ impl RedDBRuntime {
         self.close_runtime_index_gate(name);
         let result = self
             .inner
-            .db
+            .db.snapshot()
             .mark_index_stale(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()));
@@ -632,7 +632,7 @@ impl RedDBRuntime {
         self.close_runtime_index_gate(name);
         let result = self
             .inner
-            .db
+            .db.snapshot()
             .mark_index_ready(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()));
@@ -659,7 +659,7 @@ impl RedDBRuntime {
         self.close_runtime_index_gate(name);
         let result = self
             .inner
-            .db
+            .db.snapshot()
             .warmup_index(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()));
@@ -693,7 +693,7 @@ impl RedDBRuntime {
         self.invalidate_result_cache();
         let result = self
             .inner
-            .db
+            .db.snapshot()
             .rebuild_index_registry(collection)
             .map_err(|err| RedDBError::Internal(err.to_string()));
         self.refresh_runtime_index_queryability();

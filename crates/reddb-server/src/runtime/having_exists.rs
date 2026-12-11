@@ -63,7 +63,7 @@ impl RedDBRuntime {
         let index_store = Some(&self.inner.index_store);
         if !has_exists {
             return execute_runtime_table_query_with_exists(
-                &self.inner.db,
+                &self.inner.db.snapshot(),
                 &table,
                 index_store,
                 arena,
@@ -119,7 +119,7 @@ impl RedDBRuntime {
             self.having_exists_matches(&inner)
         };
         execute_runtime_table_query_with_exists(
-            &self.inner.db,
+            &self.inner.db.snapshot(),
             &table,
             index_store,
             arena,
@@ -155,13 +155,13 @@ impl RedDBRuntime {
         .expect("invariant: WHERE EXISTS has a bound subquery");
         let mut ids = Vec::new();
         scan_runtime_table_source_records_matching(
-            &self.inner.db,
+            &self.inner.db.snapshot(),
             &table.table,
             0,
             usize::MAX,
             |record| {
                 if super::join_filter::evaluate_runtime_filter_with_exists(
-                    Some(&self.inner.db),
+                    Some(&self.inner.db.snapshot()),
                     record,
                     &filter,
                     Some(&table.table),
@@ -198,11 +198,11 @@ impl RedDBRuntime {
             rhs: Expr::lit(Value::Boolean(true)),
         });
         let table = &inner.table;
-        let db = &self.inner.db;
+        let db = self.inner.db.snapshot();
         let offset = inner.offset.unwrap_or(0);
         let matches = |record: &UnifiedRecord| match &filter {
             Some(filter) => evaluate_runtime_filter_result_with_db(
-                Some(db),
+                Some(&db),
                 record,
                 filter,
                 Some(table),
@@ -221,7 +221,7 @@ impl RedDBRuntime {
         let retained = super::retention_filter::retained_rows(contract.as_deref());
         let tombstones = self.integrity_tombstone_ranges()?;
         let records = scan_runtime_table_source_records_matching(
-            db,
+            &db,
             table,
             usize::try_from(offset).unwrap_or(usize::MAX),
             1,
@@ -499,12 +499,12 @@ impl<'a> RowExists<'a> {
             if inner.limit != Some(0) && !plan.rows.contains_key(&inner.table) {
                 // Materialize the statement snapshot before acquiring target row locks.
                 // Each bound inner predicate below still includes its own SELECT policies.
-                let db = &runtime.inner.db;
+                let db = runtime.inner.db.snapshot();
                 let contract = db.collection_contract_arc(&inner.table);
                 let retained = super::retention_filter::retained_rows(contract.as_deref());
                 let tombstones = runtime.integrity_tombstone_ranges()?;
                 let rows = scan_runtime_table_source_records_matching(
-                    db,
+                    &db,
                     &inner.table,
                     0,
                     usize::MAX,
@@ -559,7 +559,7 @@ impl<'a> RowExists<'a> {
             super::query_budget::charge(1)?;
             if let Some(filter) = &predicate {
                 if !evaluate_runtime_filter_result_with_db(
-                    Some(&self.runtime.inner.db),
+                    Some(&self.runtime.inner.db.snapshot()),
                     record,
                     filter,
                     Some(&inner.table),
@@ -588,7 +588,7 @@ impl Relation {
             name: query.alias.as_ref().unwrap_or(&query.table).clone(),
             columns: runtime
                 .inner
-                .db
+                .db.snapshot()
                 .collection_contract_arc(&query.table)
                 .map(|contract| {
                     contract
