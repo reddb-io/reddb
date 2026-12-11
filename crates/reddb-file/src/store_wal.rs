@@ -37,24 +37,116 @@ pub enum StoreWalActionFrame {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreWalActionFrameRef<'a> {
+    CreateCollection {
+        name: &'a str,
+    },
+    DropCollection {
+        name: &'a str,
+    },
+    UpsertEntityRecord {
+        collection: &'a str,
+        record: &'a [u8],
+    },
+    DeleteEntityRecord {
+        collection: &'a str,
+        entity_id: u64,
+    },
+    BulkUpsertEntityRecords {
+        collection: &'a str,
+        records: &'a [Vec<u8>],
+    },
+    RefreshCollection {
+        collection: &'a str,
+        records: &'a [Vec<u8>],
+    },
+    SetAuxMetadata {
+        bytes: &'a [u8],
+    },
+}
+
 pub fn encode_store_wal_action_frame(frame: &StoreWalActionFrame) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
+    let borrowed = match frame {
+        StoreWalActionFrame::CreateCollection { name } => {
+            StoreWalActionFrameRef::CreateCollection { name }
+        }
+        StoreWalActionFrame::DropCollection { name } => {
+            StoreWalActionFrameRef::DropCollection { name }
+        }
+        StoreWalActionFrame::UpsertEntityRecord { collection, record } => {
+            StoreWalActionFrameRef::UpsertEntityRecord { collection, record }
+        }
+        StoreWalActionFrame::DeleteEntityRecord {
+            collection,
+            entity_id,
+        } => StoreWalActionFrameRef::DeleteEntityRecord {
+            collection,
+            entity_id: *entity_id,
+        },
+        StoreWalActionFrame::BulkUpsertEntityRecords {
+            collection,
+            records,
+        } => StoreWalActionFrameRef::BulkUpsertEntityRecords {
+            collection,
+            records,
+        },
+        StoreWalActionFrame::RefreshCollection {
+            collection,
+            records,
+        } => StoreWalActionFrameRef::RefreshCollection {
+            collection,
+            records,
+        },
+        StoreWalActionFrame::SetAuxMetadata { bytes } => {
+            StoreWalActionFrameRef::SetAuxMetadata { bytes }
+        }
+    };
+    encode_store_wal_action_frame_ref(&borrowed)
+}
+
+pub fn encode_store_wal_action_frame_ref(
+    frame: &StoreWalActionFrameRef<'_>,
+) -> io::Result<Vec<u8>> {
+    let exact_len = match frame {
+        StoreWalActionFrameRef::CreateCollection { name }
+        | StoreWalActionFrameRef::DropCollection { name } => 2 + 4 + name.len(),
+        StoreWalActionFrameRef::UpsertEntityRecord { collection, record } => {
+            2 + 4 + collection.len() + 4 + record.len()
+        }
+        StoreWalActionFrameRef::DeleteEntityRecord { collection, .. } => {
+            2 + 4 + collection.len() + 8
+        }
+        StoreWalActionFrameRef::BulkUpsertEntityRecords {
+            collection,
+            records,
+        }
+        | StoreWalActionFrameRef::RefreshCollection {
+            collection,
+            records,
+        } => {
+            let payload_sum: usize = records.iter().map(|r| 4 + r.len()).sum();
+            2 + 4 + collection.len() + 4 + payload_sum
+        }
+        StoreWalActionFrameRef::SetAuxMetadata { bytes } => 2 + 4 + bytes.len(),
+    };
+    let mut out = Vec::with_capacity(exact_len);
     out.push(STORE_WAL_ACTION_VERSION);
     match frame {
-        StoreWalActionFrame::CreateCollection { name } => {
+        StoreWalActionFrameRef::CreateCollection { name } => {
             out.push(1);
             write_string(&mut out, name)?;
         }
-        StoreWalActionFrame::DropCollection { name } => {
+        StoreWalActionFrameRef::DropCollection { name } => {
             out.push(2);
             write_string(&mut out, name)?;
         }
-        StoreWalActionFrame::UpsertEntityRecord { collection, record } => {
+        StoreWalActionFrameRef::UpsertEntityRecord { collection, record } => {
             out.push(3);
             write_string(&mut out, collection)?;
             write_bytes(&mut out, record)?;
         }
-        StoreWalActionFrame::DeleteEntityRecord {
+        StoreWalActionFrameRef::DeleteEntityRecord {
             collection,
             entity_id,
         } => {
@@ -62,7 +154,7 @@ pub fn encode_store_wal_action_frame(frame: &StoreWalActionFrame) -> io::Result<
             write_string(&mut out, collection)?;
             out.extend_from_slice(&entity_id.to_le_bytes());
         }
-        StoreWalActionFrame::BulkUpsertEntityRecords {
+        StoreWalActionFrameRef::BulkUpsertEntityRecords {
             collection,
             records,
         } => {
@@ -70,7 +162,7 @@ pub fn encode_store_wal_action_frame(frame: &StoreWalActionFrame) -> io::Result<
             write_string(&mut out, collection)?;
             write_record_list(&mut out, records)?;
         }
-        StoreWalActionFrame::RefreshCollection {
+        StoreWalActionFrameRef::RefreshCollection {
             collection,
             records,
         } => {
@@ -78,12 +170,31 @@ pub fn encode_store_wal_action_frame(frame: &StoreWalActionFrame) -> io::Result<
             write_string(&mut out, collection)?;
             write_record_list(&mut out, records)?;
         }
-        StoreWalActionFrame::SetAuxMetadata { bytes } => {
+        StoreWalActionFrameRef::SetAuxMetadata { bytes } => {
             out.push(7);
             write_bytes(&mut out, bytes)?;
         }
     }
     Ok(out)
+}
+
+/// Fast O(1) peek of the number of entity records inside an upsert action frame.
+/// Returns `None` for non-upsert actions or malformed headers.
+pub fn store_wal_entity_record_count(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 2 || bytes[0] != STORE_WAL_ACTION_VERSION {
+        return None;
+    }
+    match bytes[1] {
+        3 => Some(1),
+        5 => {
+            let mut pos = 2usize;
+            let name_len = read_u32(bytes, &mut pos).ok()? as usize;
+            pos = pos.checked_add(name_len)?;
+            let count = read_u32(bytes, &mut pos).ok()? as usize;
+            Some(count)
+        }
+        _ => Some(0),
+    }
 }
 
 /// Visit borrowed entity records and their byte offsets within an upsert action.

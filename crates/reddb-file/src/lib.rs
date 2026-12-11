@@ -454,8 +454,10 @@ pub use spill::{
     SPILL_FILE_HEADER_LEN, SPILL_FILE_MAGIC, SPILL_FILE_VERSION_V1, SPILL_FILE_VERSION_V2,
 };
 pub use store_wal::{
-    decode_store_wal_action_frame, encode_store_wal_action_frame, visit_store_wal_entity_records,
-    StoreWalActionFrame, STORE_WAL_ACTION_VERSION,
+    decode_store_wal_action_frame, encode_store_wal_action_frame,
+    encode_store_wal_action_frame_ref, store_wal_entity_record_count,
+    visit_store_wal_entity_records, StoreWalActionFrame, StoreWalActionFrameRef,
+    STORE_WAL_ACTION_VERSION,
 };
 pub use table_def::{decode_table_def, encode_table_def, TABLE_DEF_MAGIC};
 pub use transaction_wal::{

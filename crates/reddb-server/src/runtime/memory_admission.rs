@@ -462,6 +462,45 @@ impl crate::RedDBRuntime {
     }
 }
 
+pub(crate) fn estimate_columnar_rows_growth(schema: &[String], rows: &[Vec<Value>]) -> u64 {
+    let kind_slot = schema.iter().position(|s| s == "kind");
+    let queue_slot = schema.iter().position(|s| s == "queue");
+    let dedup_slot = schema.iter().position(|s| s == "dedup_key");
+    let key_slot = schema.iter().position(|s| s == "key");
+    let base_per_row = entity_base_bytes()
+        .saturating_add((schema.len() as u64).saturating_mul(std::mem::size_of::<Value>() as u64));
+    let mut total = 0u64;
+    for row in rows {
+        let mut row_bytes = base_per_row;
+        if kind_slot.is_some() || queue_slot.is_some() || dedup_slot.is_some() {
+            row_bytes = row_bytes.saturating_add(
+                crate::storage::unified::memory_size::queue_dedup_growth_bytes(
+                    kind_slot.and_then(|i| row.get(i)),
+                    queue_slot.and_then(|i| row.get(i)),
+                    dedup_slot.and_then(|i| row.get(i)),
+                ) as u64,
+            );
+        }
+        if let Some(i) = key_slot {
+            row_bytes = row_bytes.saturating_add(
+                crate::storage::unified::memory_size::key_lookup_growth_bytes(row.get(i)) as u64,
+            );
+        }
+        for val in row {
+            row_bytes =
+                row_bytes
+                    .saturating_add(
+                        crate::storage::unified::memory_size::value_heap_bytes(val) as u64
+                    )
+                    .saturating_add(
+                        crate::storage::unified::memory_size::zone_growth_bytes(val) as u64
+                    );
+        }
+        total = total.saturating_add(row_bytes);
+    }
+    total
+}
+
 pub(crate) fn estimate_row_growth(fields: &[(String, Value)]) -> u64 {
     let field = |name: &str| {
         fields

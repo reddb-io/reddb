@@ -1175,24 +1175,36 @@ fn checkpoint_file_with_options(
     force_publish: bool,
     target_wal_region_bytes: Option<u64>,
 ) -> RdbFileResult<EmbeddedRdbOpen> {
-    let (open, published) = EmbeddedRdbArtifact::open_inner_selected(file, path, true)?;
+    // When `force_publish` is true (e.g. VACUUM FULL compaction passes), we
+    // always publish the new snapshot without comparing byte-for-byte against
+    // the previous snapshot — avoid reading & CRC-verifying the old snapshot.
+    let (open, published) = EmbeddedRdbArtifact::open_inner_selected(file, path, !force_publish)?;
     let snapshot_checksum = crc32(snapshot);
-    let unchanged = open.manifest.wal_live_bytes == 0
+    let unchanged = !force_publish
+        && open.manifest.wal_live_bytes == 0
         && open.manifest.snapshot_checksum == snapshot_checksum
         && published.as_deref().unwrap_or_default() == snapshot;
     drop(published);
-    let wal_scan = match wal_region_start_checked(&open)? {
-        Some(wal_start) => scan_wal_with_file(file, &open, wal_start)?,
-        None => WalScan {
-            next_sequence: 1,
-            ..WalScan::default()
-        },
-    };
     let wal_region_bytes = match target_wal_region_bytes {
         Some(target) => target.max(WAL_REGION_BYTES),
         None => grow_wal_region_bytes(open.manifest.wal_region_bytes, min_wal_bytes)?,
     };
-    let checkpoint_boundary = if wal_region_bytes < open.manifest.wal_region_bytes {
+    let shrinking_wal = wal_region_bytes < open.manifest.wal_region_bytes;
+    let wal_scan = if force_publish && shrinking_wal {
+        WalScan {
+            next_sequence: 1,
+            ..WalScan::default()
+        }
+    } else {
+        match wal_region_start_checked(&open)? {
+            Some(wal_start) => scan_wal_with_file(file, &open, wal_start)?,
+            None => WalScan {
+                next_sequence: 1,
+                ..WalScan::default()
+            },
+        }
+    };
+    let checkpoint_boundary = if shrinking_wal {
         // Shrinking an empty WAL region resets the ring cursor to the start of the region.
         open.manifest.wal_region_offset
     } else {
@@ -1210,7 +1222,7 @@ fn checkpoint_file_with_options(
         return Ok(open);
     }
     let snapshot_offset = next_snapshot_offset(file, &open, wal_region_bytes, snapshot)?;
-    let manifest = EmbeddedRdbManifest {
+    let mut manifest = EmbeddedRdbManifest {
         wal_region_bytes,
         wal_recovery_boundary: checkpoint_boundary,
         wal_live_bytes: 0,
@@ -1222,6 +1234,7 @@ fn checkpoint_file_with_options(
     };
     let manifest_bytes = encode_manifest(manifest);
     let manifest_checksum = trailer_checksum(&manifest_bytes);
+    manifest.checksum = manifest_checksum;
 
     // The image may land in a hole below a live snapshot, so only ever
     // extend here: shrinking before publish would cut a live image.
@@ -1251,7 +1264,7 @@ fn checkpoint_file_with_options(
     } else {
         0
     };
-    let next_superblock = EmbeddedRdbSuperblock {
+    let mut next_superblock = EmbeddedRdbSuperblock {
         copy_index: next_copy_index,
         generation: open.selected_superblock.generation.saturating_add(1),
         manifest_offset: next_manifest_offset,
@@ -1266,7 +1279,9 @@ fn checkpoint_file_with_options(
         checksum: 0,
         ..open.selected_superblock
     };
-    write_superblock_copy(file, &next_superblock)?;
+    let superblock_bytes = encode_superblock(next_superblock)?;
+    next_superblock.checksum = trailer_checksum(&superblock_bytes);
+    write_at(file, superblock_offset(next_copy_index)?, &superblock_bytes)?;
     crash_inject("snapshot_after_superblock_write");
     file.sync_all()?;
 
@@ -1280,7 +1295,11 @@ fn checkpoint_file_with_options(
         file.set_len(retained_end)?;
         file.sync_all()?;
     }
-    EmbeddedRdbArtifact::open_inner_with_file(file, path, true)
+    Ok(EmbeddedRdbOpen {
+        path: path.to_path_buf(),
+        selected_superblock: next_superblock,
+        manifest,
+    })
 }
 
 struct PublishedAppend {

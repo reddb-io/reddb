@@ -849,3 +849,727 @@ fn serverless_leader_in_thread_insert_durability_survives_cold_reopen() {
         Some(&Value::text("updated-25"))
     );
 }
+
+// ── Wave 5A helpers (PGWire framing) ─────────────────────────────────────────
+
+async fn pg_write_startup(stream: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncWriteExt;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&196_608u32.to_be_bytes()); // v3.0
+    payload.extend_from_slice(b"user\0postgres\0database\0reddb\0\0");
+    let total_len = (payload.len() + 4) as u32;
+    let mut frame = Vec::with_capacity(payload.len() + 4);
+    frame.extend_from_slice(&total_len.to_be_bytes());
+    frame.extend_from_slice(&payload);
+    stream.write_all(&frame).await.expect("write startup");
+    stream.flush().await.expect("flush startup");
+}
+
+async fn pg_write_frame(stream: &mut tokio::net::TcpStream, tag: u8, body: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+    let len = (body.len() + 4) as u32;
+    let mut buf = Vec::with_capacity(1 + 4 + body.len());
+    buf.push(tag);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(body);
+    stream.write_all(&buf).await.expect("write pg frame");
+}
+
+async fn pg_read_frame(stream: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+    let mut header = [0u8; 5];
+    stream
+        .read_exact(&mut header)
+        .await
+        .expect("read pg frame header");
+    let tag = header[0];
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    let mut body = vec![0u8; len.saturating_sub(4)];
+    if !body.is_empty() {
+        stream
+            .read_exact(&mut body)
+            .await
+            .expect("read pg frame body");
+    }
+    (tag, body)
+}
+
+async fn pg_read_until_ready(stream: &mut tokio::net::TcpStream) -> Vec<(u8, Vec<u8>)> {
+    let mut frames = Vec::new();
+    loop {
+        let frame = pg_read_frame(stream).await;
+        let done = frame.0 == b'Z';
+        frames.push(frame);
+        if done {
+            return frames;
+        }
+    }
+}
+
+async fn pg_send_query_raw(stream: &mut tokio::net::TcpStream, sql: &str) {
+    use tokio::io::AsyncWriteExt;
+    let mut body = sql.as_bytes().to_vec();
+    body.push(0);
+    pg_write_frame(stream, b'Q', &body).await;
+    stream.flush().await.expect("flush query");
+}
+
+/// Wave 5A Pillar A: Direct columnar PGWire `COPY ... FROM STDIN` (`FORMAT text`
+/// and `FORMAT csv, HEADER true`) must:
+/// - land rows in shared-Arc columnar layout (`row.named.is_none()`),
+/// - populate PK + secondary HASH + secondary BTREE indexes cleanly,
+/// - reject intra-batch AND existing-row duplicate PKs atomically (0 rows),
+/// - roll back atomically on `CopyFail` (0 rows),
+/// - seamlessly fall back for `CHECK` / `DEFAULT` / subset column lists,
+/// - survive cold reopen from V4 WAL.
+#[test]
+fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
+    use reddb_server::wire::postgres::{start_pg_wire_listener, PgWireConfig};
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("wave5a_copy.rdb");
+    let opts = RedDBOptions::persistent(&db_path)
+        .with_storage_profile(StorageDeployPreset::Serverless.selection())
+        .expect("serverless profile")
+        .with_durability_mode(DurabilityMode::WalDurableGrouped)
+        .with_auto_checkpoint(0);
+
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    tokio_rt.block_on(async {
+        let rt = Arc::new(RedDBRuntime::with_options(opts.clone()).expect("open serverless"));
+        rt.execute_query(
+            "CREATE TABLE orders (\
+                id BIGINT PRIMARY KEY, \
+                org_id BIGINT NOT NULL, \
+                amount DOUBLE PRECISION NOT NULL, \
+                active BOOLEAN NOT NULL, \
+                note TEXT\
+             )",
+        )
+        .expect("create orders");
+        rt.execute_query("CREATE INDEX idx_orders_org ON orders (org_id) USING HASH")
+            .expect("hash index");
+        rt.execute_query("CREATE INDEX idx_orders_amount ON orders (amount) USING BTREE")
+            .expect("btree index");
+
+        // Table with CHECK + DEFAULT for fallback path testing.
+        rt.execute_query(
+            "CREATE TABLE checked_items (\
+                id BIGINT PRIMARY KEY, \
+                tier TEXT DEFAULT 'free', \
+                qty BIGINT CHECK (qty > 0)\
+             )",
+        )
+        .expect("create checked_items");
+
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind probe");
+        let addr = probe.local_addr().expect("local addr");
+        drop(probe);
+
+        let cfg = PgWireConfig {
+            bind_addr: addr.to_string(),
+            ..PgWireConfig::default()
+        };
+        let rt_srv = Arc::clone(&rt);
+        let server_task = tokio::spawn(async move {
+            let _ = start_pg_wire_listener(cfg, rt_srv).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect pgwire");
+        pg_write_startup(&mut stream).await;
+        pg_read_until_ready(&mut stream).await;
+
+        // 1. FORMAT text direct columnar COPY (500 rows with escapes, NULL, booleans).
+        pg_send_query_raw(
+            &mut stream,
+            "COPY orders (id, org_id, amount, active, note) FROM STDIN WITH (FORMAT text)",
+        )
+        .await;
+        assert_eq!(pg_read_frame(&mut stream).await.0, b'G');
+        let mut text_payload = String::new();
+        for i in 1..=500i64 {
+            let note = if i % 10 == 0 {
+                "\\N".to_string()
+            } else {
+                format!("line\\t{i}\\nwide-payload-{}", "x".repeat(40))
+            };
+            let active = if i % 2 == 0 { "t" } else { "f" };
+            text_payload.push_str(&format!(
+                "{i}\t{}\t{:.2}\t{active}\t{note}\n",
+                (i % 25) + 1,
+                i as f64 * 1.5
+            ));
+        }
+        pg_write_frame(&mut stream, b'd', text_payload.as_bytes()).await;
+        pg_write_frame(&mut stream, b'c', b"").await;
+        stream.flush().await.expect("flush copy text");
+        let frames = pg_read_until_ready(&mut stream).await;
+        assert!(
+            frames
+                .iter()
+                .any(|(t, b)| *t == b'C' && b.as_slice() == b"COPY 500\0"),
+            "expected COPY 500, got {:?}",
+            frames.iter().map(|(t, b)| (*t as char, String::from_utf8_lossy(b).into_owned())).collect::<Vec<_>>()
+        );
+
+        // Verify columnar layout (`row.named == None && row.schema.is_some()`).
+        let orders_mgr = rt
+            .db()
+            .store()
+            .get_collection("orders")
+            .expect("orders manager");
+        let mut checked_columnar = 0usize;
+        orders_mgr.for_each_entity(|e| {
+            if let EntityData::Row(row) = &e.data {
+                assert!(
+                    row.named.is_none() && row.schema.is_some(),
+                    "direct columnar COPY must store shared-Arc columnar rows without per-row HashMap"
+                );
+                checked_columnar += 1;
+            }
+            true
+        });
+        assert_eq!(checked_columnar, 500);
+
+        // 2. FORMAT csv, HEADER true (200 more rows, quoted commas & escaped quotes).
+        pg_send_query_raw(
+            &mut stream,
+            "COPY orders (id, org_id, amount, active, note) FROM STDIN WITH (FORMAT csv, HEADER true)",
+        )
+        .await;
+        assert_eq!(pg_read_frame(&mut stream).await.0, b'G');
+        let mut csv_payload = String::from("id,org_id,amount,active,note\n");
+        for i in 501..=700i64 {
+            csv_payload.push_str(&format!(
+                "{i},{},{:.2},true,\"comma, \"\"quoted\"\" {i}\"\n",
+                (i % 25) + 1,
+                i as f64 * 1.5
+            ));
+        }
+        pg_write_frame(&mut stream, b'd', csv_payload.as_bytes()).await;
+        pg_write_frame(&mut stream, b'c', b"").await;
+        stream.flush().await.expect("flush copy csv");
+        let frames = pg_read_until_ready(&mut stream).await;
+        assert!(
+            frames
+                .iter()
+                .any(|(t, b)| *t == b'C' && b.as_slice() == b"COPY 200\0"),
+            "expected COPY 200"
+        );
+
+        // 3. Intra-batch duplicate PK must fail atomically (0 rows added).
+        pg_send_query_raw(
+            &mut stream,
+            "COPY orders (id, org_id, amount, active, note) FROM STDIN WITH (FORMAT text)",
+        )
+        .await;
+        assert_eq!(pg_read_frame(&mut stream).await.0, b'G');
+        pg_write_frame(
+            &mut stream,
+            b'd',
+            b"9001\t1\t10.0\tt\tok\n9001\t2\t20.0\tf\tdup\n",
+        )
+        .await;
+        pg_write_frame(&mut stream, b'c', b"").await;
+        stream.flush().await.expect("flush dup batch");
+        let frames = pg_read_until_ready(&mut stream).await;
+        assert!(
+            frames.iter().any(|(t, _)| *t == b'E'),
+            "intra-batch duplicate PK must return ErrorResponse"
+        );
+
+        // 4. Existing-row duplicate PK must fail atomically (0 rows added).
+        pg_send_query_raw(
+            &mut stream,
+            "COPY orders (id, org_id, amount, active, note) FROM STDIN WITH (FORMAT text)",
+        )
+        .await;
+        assert_eq!(pg_read_frame(&mut stream).await.0, b'G');
+        pg_write_frame(
+            &mut stream,
+            b'd',
+            b"9002\t1\t10.0\tt\tnew\n42\t1\t10.0\tt\texisting-dup\n",
+        )
+        .await;
+        pg_write_frame(&mut stream, b'c', b"").await;
+        stream.flush().await.expect("flush existing dup");
+        let frames = pg_read_until_ready(&mut stream).await;
+        assert!(
+            frames.iter().any(|(t, _)| *t == b'E'),
+            "duplicate against existing PK must return ErrorResponse"
+        );
+
+        // 5. CopyFail rolls back atomically (0 rows added).
+        pg_send_query_raw(
+            &mut stream,
+            "COPY orders (id, org_id, amount, active, note) FROM STDIN WITH (FORMAT text)",
+        )
+        .await;
+        assert_eq!(pg_read_frame(&mut stream).await.0, b'G');
+        pg_write_frame(&mut stream, b'd', b"9999\t1\t10.0\tt\taborted\n").await;
+        pg_write_frame(&mut stream, b'f', b"client abort\0").await;
+        stream.flush().await.expect("flush copyfail");
+        let frames = pg_read_until_ready(&mut stream).await;
+        assert!(
+            frames.iter().any(|(t, _)| *t == b'E'),
+            "CopyFail must return ErrorResponse"
+        );
+
+        // 6. Fallback path: subset columns + DEFAULT + CHECK constraint.
+        pg_send_query_raw(
+            &mut stream,
+            "COPY checked_items (id, qty) FROM STDIN WITH (FORMAT text)",
+        )
+        .await;
+        assert_eq!(pg_read_frame(&mut stream).await.0, b'G');
+        pg_write_frame(&mut stream, b'd', b"1\t5\n2\t10\n").await;
+        pg_write_frame(&mut stream, b'c', b"").await;
+        stream.flush().await.expect("flush checked copy");
+        let frames = pg_read_until_ready(&mut stream).await;
+        assert!(
+            frames
+                .iter()
+                .any(|(t, b)| *t == b'C' && b.as_slice() == b"COPY 2\0"),
+            "fallback COPY with DEFAULT+CHECK must succeed"
+        );
+
+        // CHECK violation on fallback path must reject.
+        pg_send_query_raw(
+            &mut stream,
+            "COPY checked_items (id, qty) FROM STDIN WITH (FORMAT text)",
+        )
+        .await;
+        assert_eq!(pg_read_frame(&mut stream).await.0, b'G');
+        pg_write_frame(&mut stream, b'd', b"3\t0\n").await;
+        pg_write_frame(&mut stream, b'c', b"").await;
+        stream.flush().await.expect("flush bad check");
+        let frames = pg_read_until_ready(&mut stream).await;
+        assert!(
+            frames.iter().any(|(t, _)| *t == b'E'),
+            "CHECK constraint violation in COPY must fail"
+        );
+
+        // Verify live indexed queries (PK, HASH, BTREE) and exact row count.
+        let count = rt
+            .execute_query("SELECT COUNT(*) AS n FROM orders")
+            .expect("count orders");
+        assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(700)));
+        let by_pk = rt
+            .execute_query("SELECT note, active FROM orders WHERE id = 505")
+            .expect("pk lookup");
+        assert_eq!(
+            by_pk.result.records[0].get("note"),
+            Some(&Value::text("comma, \"quoted\" 505"))
+        );
+        assert_eq!(
+            by_pk.result.records[0].get("active"),
+            Some(&Value::Boolean(true))
+        );
+        let null_note = rt
+            .execute_query("SELECT note FROM orders WHERE id = 10")
+            .expect("null lookup");
+        assert_eq!(null_note.result.records[0].get("note"), Some(&Value::Null));
+        let by_hash = rt
+            .execute_query("SELECT COUNT(*) AS n FROM orders WHERE org_id = 5")
+            .expect("hash lookup");
+        assert_eq!(by_hash.result.records[0].get("n"), Some(&Value::Integer(28)));
+        let by_btree = rt
+            .execute_query("SELECT id FROM orders WHERE amount BETWEEN 15.0 AND 22.5 ORDER BY id ASC")
+            .expect("btree range");
+        assert_eq!(by_btree.result.records.len(), 6); // ids 10..=15
+        let fallback_row = rt
+            .execute_query("SELECT tier, qty FROM checked_items WHERE id = 1")
+            .expect("fallback row");
+        assert_eq!(
+            fallback_row.result.records[0].get("tier"),
+            Some(&Value::text("free"))
+        );
+        assert_eq!(
+            fallback_row.result.records[0].get("qty"),
+            Some(&Value::BigInt(5))
+        );
+
+        server_task.abort();
+        drop(stream);
+        drop(rt);
+    });
+
+    // Cold reopen from V4 WAL must recover all 700 orders + 2 checked_items + indexes.
+    let reopened = RedDBRuntime::with_options(opts).expect("cold reopen after COPY");
+    let count = reopened
+        .execute_query("SELECT COUNT(*) AS n FROM orders")
+        .expect("reopen count");
+    assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(700)));
+    let by_pk = reopened
+        .execute_query("SELECT note FROM orders WHERE id = 1")
+        .expect("reopen pk");
+    assert!(matches!(
+        by_pk.result.records[0].get("note"),
+        Some(Value::Text(s)) if s.starts_with("line\t1\nwide-payload-")
+    ));
+    let checked_count = reopened
+        .execute_query("SELECT COUNT(*) AS n FROM checked_items")
+        .expect("reopen checked");
+    assert_eq!(
+        checked_count.result.records[0].get("n"),
+        Some(&Value::Integer(2))
+    );
+}
+
+/// Wave 5A Pillar B: Bulk `DELETE` (2,000 of 2,500 rows) via in-place growing
+/// `set_xmax_batch_growing` + batched `index_entity_delete_batch` + single CDC
+/// batch must:
+/// - leave zero phantom index entries across PK, secondary HASH, and BTREE,
+/// - invalidate stale result-cache entries,
+/// - physically shrink the `.rdb` file on `VACUUM FULL` in BOTH `Serverless`
+///   and `Embedded` profiles, and survive cold reopen with exact remaining rows.
+#[test]
+fn wave5a_bulk_delete_in_place_xmax_batched_indexes_and_vacuum_full_shrink() {
+    for (label, preset) in [
+        ("serverless", StorageDeployPreset::Serverless),
+        ("embedded", StorageDeployPreset::Embedded),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join(format!("wave5a_del_{label}.rdb"));
+        let opts = RedDBOptions::persistent(&db_path)
+            .with_storage_profile(preset.selection())
+            .expect("profile")
+            .with_durability_mode(DurabilityMode::WalDurableGrouped)
+            .with_auto_checkpoint(0);
+
+        {
+            let rt = RedDBRuntime::with_options(opts.clone()).expect("open db");
+            rt.execute_query(
+                "CREATE TABLE logs (\
+                    id BIGINT PRIMARY KEY, \
+                    bucket BIGINT NOT NULL, \
+                    tag TEXT NOT NULL, \
+                    payload TEXT NOT NULL\
+                 )",
+            )
+            .expect("create logs");
+            rt.execute_query("CREATE INDEX idx_logs_bucket ON logs (bucket) USING BTREE")
+                .expect("btree idx");
+            rt.execute_query("CREATE INDEX idx_logs_tag ON logs (tag) USING HASH")
+                .expect("hash idx");
+
+            let pad = "P".repeat(256);
+            for chunk in 0..5i64 {
+                let mut sql = String::from("INSERT INTO logs (id, bucket, tag, payload) VALUES ");
+                for j in 1..=500i64 {
+                    let id = chunk * 500 + j;
+                    if j > 1 {
+                        sql.push_str(", ");
+                    }
+                    sql.push_str(&format!("({id}, {id}, 'tag-{id}', '{pad}-{id}')"));
+                }
+                rt.execute_query(&sql).expect("seed chunk");
+            }
+
+            // Warm result cache BEFORE bulk delete so we verify invalidation.
+            let before_cnt = rt
+                .execute_query("SELECT COUNT(*) AS n FROM logs")
+                .expect("warm count");
+            assert_eq!(
+                before_cnt.result.records[0].get("n"),
+                Some(&Value::Integer(2500))
+            );
+            rt.flush().expect("checkpoint full file");
+            let size_before = std::fs::metadata(&db_path).expect("meta before").len();
+
+            // Bulk DELETE 80% (2,000 rows).
+            let del = rt
+                .execute_query("DELETE FROM logs WHERE id <= 2000")
+                .expect("bulk delete 2000 rows");
+            assert_eq!(del.affected_rows, 2000, "{label}: expected 2000 deleted");
+
+            // Result cache must NOT serve stale 2500.
+            let after_cnt = rt
+                .execute_query("SELECT COUNT(*) AS n FROM logs")
+                .expect("count after delete");
+            assert_eq!(
+                after_cnt.result.records[0].get("n"),
+                Some(&Value::Integer(500)),
+                "{label}: stale count after bulk delete"
+            );
+
+            // Zero phantom hits on PK, HASH, and BTREE indexes.
+            assert!(
+                rt.execute_query("SELECT id FROM logs WHERE id = 42")
+                    .expect("pk deleted")
+                    .result
+                    .records
+                    .is_empty(),
+                "{label}: phantom PK hit"
+            );
+            assert!(
+                rt.execute_query("SELECT id FROM logs WHERE tag = 'tag-42'")
+                    .expect("hash deleted")
+                    .result
+                    .records
+                    .is_empty(),
+                "{label}: phantom HASH hit"
+            );
+            assert!(
+                rt.execute_query("SELECT id FROM logs WHERE bucket BETWEEN 1 AND 2000")
+                    .expect("btree deleted")
+                    .result
+                    .records
+                    .is_empty(),
+                "{label}: phantom BTREE hit"
+            );
+
+            // Live rows remain reachable through all 3 indexes.
+            assert_eq!(
+                rt.execute_query("SELECT id FROM logs WHERE id = 2001")
+                    .expect("pk live")
+                    .result
+                    .records
+                    .len(),
+                1
+            );
+            assert_eq!(
+                rt.execute_query("SELECT id FROM logs WHERE tag = 'tag-2500'")
+                    .expect("hash live")
+                    .result
+                    .records
+                    .len(),
+                1
+            );
+            assert_eq!(
+                rt.execute_query("SELECT id FROM logs WHERE bucket BETWEEN 2491 AND 2500")
+                    .expect("btree live")
+                    .result
+                    .records
+                    .len(),
+                10
+            );
+
+            // VACUUM FULL must physically shrink the file.
+            rt.execute_query("VACUUM FULL").expect("vacuum full");
+            let size_after = std::fs::metadata(&db_path).expect("meta after").len();
+            assert!(
+                size_after < size_before,
+                "{label}: expected VACUUM FULL shrink ({size_after} < {size_before})"
+            );
+        }
+
+        // Cold reopen after VACUUM FULL preserves exact 500 live rows & index lookups.
+        let reopened = RedDBRuntime::with_options(opts).expect("reopen after vacuum");
+        let cnt = reopened
+            .execute_query("SELECT COUNT(*) AS n FROM logs")
+            .expect("reopen count");
+        assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(500)));
+        assert_eq!(
+            reopened
+                .execute_query("SELECT id FROM logs WHERE bucket = 2499")
+                .expect("reopen btree")
+                .result
+                .records
+                .len(),
+            1
+        );
+    }
+}
+
+/// Wave 5A Pillar C:
+/// - Warm plan cache on single-row Simple Query `INSERT` preserves negative
+///   literals, NULLs, floats, and multi-byte UTF-8 after escaped apostrophes.
+/// - Real PGWire Extended Query 3-param `UPDATE t SET val = $1, tag = $2 WHERE id = $3`
+///   succeeds cleanly without double-`block_in_place`.
+/// - `LockManager` fast-intent (`IS`/`IX`) fences properly against concurrent
+///   `Exclusive` DDL and keeps `stats()` consistent (`active_locks == 0`).
+/// - Concurrent `INSERT` vs `DROP TABLE` never deadlocks on `vault_publication_lock`
+///   ↔ `topology_lock` lock inversion.
+#[test]
+fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_order() {
+    use reddb_server::runtime::lock_manager::{LockManager, LockMode, LockResult};
+    use reddb_server::wire::postgres::{start_pg_wire_listener, PgWireConfig};
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    // 1. Warm plan cache on single-row Simple Query INSERT.
+    let rt = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt"));
+    rt.execute_query(
+        "CREATE TABLE kv_items (id BIGINT PRIMARY KEY, delta BIGINT, ratio DOUBLE PRECISION, label TEXT)",
+    )
+    .expect("create kv_items");
+    rt.execute_query(
+        "INSERT INTO kv_items (id, delta, ratio, label) VALUES (1, -42, 1.25, 'cold')",
+    )
+    .expect("cold insert");
+    rt.execute_query(
+        "INSERT INTO kv_items (id, delta, ratio, label) VALUES (2, -999, -0.5, 'O''Brien — café 🚀')",
+    )
+    .expect("warm insert #1");
+    rt.execute_query("INSERT INTO kv_items (id, delta, ratio, label) VALUES (3, 7, 3.5, NULL)")
+        .expect("warm insert #2");
+
+    let rows = rt
+        .execute_query("SELECT id, delta, ratio, label FROM kv_items ORDER BY id ASC")
+        .expect("select kv_items");
+    assert_eq!(rows.result.records.len(), 3);
+    assert_eq!(
+        rows.result.records[0].get("delta"),
+        Some(&Value::BigInt(-42))
+    );
+    assert_eq!(
+        rows.result.records[1].get("delta"),
+        Some(&Value::BigInt(-999))
+    );
+    assert_eq!(
+        rows.result.records[1].get("label"),
+        Some(&Value::text("O'Brien — café 🚀"))
+    );
+    assert_eq!(rows.result.records[2].get("label"), Some(&Value::Null));
+
+    // 2. PGWire Extended Query 3-param UPDATE (Parse + Bind + Execute + Sync).
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    tokio_rt.block_on(async {
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind probe");
+        let addr = probe.local_addr().expect("local addr");
+        drop(probe);
+
+        let cfg = PgWireConfig {
+            bind_addr: addr.to_string(),
+            ..PgWireConfig::default()
+        };
+        let rt_srv = Arc::clone(&rt);
+        let server_task = tokio::spawn(async move {
+            let _ = start_pg_wire_listener(cfg, rt_srv).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect pgwire");
+        pg_write_startup(&mut stream).await;
+        pg_read_until_ready(&mut stream).await;
+
+        // Parse named statement "upd3" with 3 params ($1, $2, $3).
+        let mut parse_body = Vec::new();
+        parse_body.extend_from_slice(b"upd3\0");
+        parse_body.extend_from_slice(b"UPDATE kv_items SET delta = $1, label = $2 WHERE id = $3\0");
+        parse_body.extend_from_slice(&0u16.to_be_bytes());
+        pg_write_frame(&mut stream, b'P', &parse_body).await;
+
+        // Bind ("-77", "pgwire-3p", "2").
+        let mut bind_body = Vec::new();
+        bind_body.push(0); // unnamed portal
+        bind_body.extend_from_slice(b"upd3\0");
+        bind_body.extend_from_slice(&0u16.to_be_bytes()); // text param formats
+        bind_body.extend_from_slice(&3u16.to_be_bytes()); // 3 params
+        for p in [b"-77".as_slice(), b"pgwire-3p".as_slice(), b"2".as_slice()] {
+            bind_body.extend_from_slice(&(p.len() as i32).to_be_bytes());
+            bind_body.extend_from_slice(p);
+        }
+        bind_body.extend_from_slice(&0u16.to_be_bytes()); // text result formats
+        pg_write_frame(&mut stream, b'B', &bind_body).await;
+
+        // Execute + Sync.
+        let mut exec_body = Vec::new();
+        exec_body.push(0); // unnamed portal
+        exec_body.extend_from_slice(&0u32.to_be_bytes());
+        pg_write_frame(&mut stream, b'E', &exec_body).await;
+        pg_write_frame(&mut stream, b'S', b"").await;
+        stream.flush().await.expect("flush extended update");
+
+        let frames = pg_read_until_ready(&mut stream).await;
+        assert!(
+            frames
+                .iter()
+                .any(|(t, b)| *t == b'C' && b.as_slice() == b"UPDATE 1\0"),
+            "expected UPDATE 1 from 3-param extended query, got {:?}",
+            frames
+                .iter()
+                .map(|(t, b)| (*t as char, String::from_utf8_lossy(b).into_owned()))
+                .collect::<Vec<_>>()
+        );
+        server_task.abort();
+    });
+
+    let updated = rt
+        .execute_query("SELECT delta, label FROM kv_items WHERE id = 2")
+        .expect("verify extended update");
+    assert_eq!(
+        updated.result.records[0].get("delta"),
+        Some(&Value::BigInt(-77))
+    );
+    assert_eq!(
+        updated.result.records[0].get("label"),
+        Some(&Value::text("pgwire-3p"))
+    );
+
+    // 3. LockManager fast-intent exclusivity vs DDL Exclusive + stats() accounting.
+    let lm = Arc::new(LockManager::with_defaults());
+    let fast1 = lm.try_acquire_fast_intent(2).expect("fast intent #1");
+    let fast2 = lm.try_acquire_fast_intent(2).expect("fast intent #2");
+    assert_eq!(lm.stats().active_locks, 4);
+    drop(fast1);
+    drop(fast2);
+    assert_eq!(lm.stats().active_locks, 0);
+    assert_eq!(lm.stats().requests, 4);
+    assert_eq!(lm.stats().granted, 4);
+
+    assert_eq!(
+        lm.acquire(100, b"table:items", LockMode::Exclusive),
+        LockResult::Granted
+    );
+    assert!(
+        lm.try_acquire_fast_intent(2).is_none(),
+        "fast intent must fall back while an Exclusive lock is held"
+    );
+    assert!(lm.release(100, b"table:items"));
+    assert!(lm.holds_lock(100, b"table:items").is_none());
+    let active_before = lm.stats().active_locks;
+    let fast3 = lm
+        .try_acquire_fast_intent(2)
+        .expect("fast intent resumes after Exclusive release");
+    assert_eq!(lm.stats().active_locks, active_before + 2);
+    drop(fast3);
+    assert_eq!(lm.stats().active_locks, active_before);
+    assert_eq!(lm.stats().requests, 7);
+    assert_eq!(lm.stats().granted, 7);
+
+    // 4. Concurrent INSERT vs DROP TABLE must never AB-BA deadlock.
+    for round in 0..8 {
+        let tbl = format!("drop_race_{round}");
+        rt.execute_query(&format!(
+            "CREATE TABLE {tbl} (id BIGINT PRIMARY KEY, v TEXT)"
+        ))
+        .expect("create drop_race");
+        let rt_w = Arc::clone(&rt);
+        let rt_d = Arc::clone(&rt);
+        let tbl_w = tbl.clone();
+        let tbl_d = tbl.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 1..=20 {
+                let _ = rt_w
+                    .execute_query(&format!("INSERT INTO {tbl_w} (id, v) VALUES ({i}, 'v{i}')"));
+            }
+        });
+        let dropper = std::thread::spawn(move || {
+            let _ = rt_d.execute_query(&format!("DROP TABLE IF EXISTS {tbl_d}"));
+        });
+        writer.join().expect("writer finished without deadlock");
+        dropper.join().expect("dropper finished without deadlock");
+    }
+}

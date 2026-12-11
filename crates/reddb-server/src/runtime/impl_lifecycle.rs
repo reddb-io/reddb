@@ -910,8 +910,8 @@ impl RedDBRuntime {
         {
             let sys = SystemInfo::collect();
             let store = runtime.inner.db.store();
-            let _ = store.with_batched_config_seed(|| {
-                store.with_boot_system_info_update(|| {
+            let _ = store.with_boot_system_info_update(|| {
+                store.with_batched_config_seed(|| {
                     store.set_config_tree(
                         "system",
                         &crate::serde_json::json!({
@@ -927,8 +927,7 @@ impl RedDBRuntime {
                                 .unwrap_or_default()
                                 .as_millis() as u64
                         }),
-                    )
-                });
+                    );
 
                 // Seed defaults on first boot (only if red.config is empty or missing defaults)
                 if store
@@ -1100,6 +1099,7 @@ impl RedDBRuntime {
                     store.as_ref(),
                     &overlay_path,
                 );
+                })
             });
 
             // Phase 5 — Lehman-Yao runtime flag. Read the Tier A

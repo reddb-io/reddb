@@ -325,10 +325,7 @@ impl<'a> InsertNormalizer<'a> {
             return Ok(None);
         }
         let resolved_columns = resolved_contract_columns(contract)?;
-        let declared_names = resolved_columns
-            .iter()
-            .map(|c| c.name.clone())
-            .collect();
+        let declared_names = resolved_columns.iter().map(|c| c.name.clone()).collect();
         let generated_names = contract
             .declared_columns
             .iter()
@@ -344,6 +341,40 @@ impl<'a> InsertNormalizer<'a> {
             now_ms,
             default_time_ms,
         }))
+    }
+
+    /// Fast columnar in-place normalization for uniform batches (e.g. PGWire
+    /// `COPY ... FROM STDIN`). Returns `Ok(true)` when the schema matches
+    /// declared columns 1:1 with no managed timestamps, generated columns, or
+    /// contract expressions, normalizing every `Value` in place with zero
+    /// `HashMap`/`Vec`/`String` allocations. Returns `Ok(false)` to signal the
+    /// caller to fall back to the named-field path.
+    pub fn normalize_columnar_batch(
+        &self,
+        schema: &[String],
+        rows: &mut [Vec<Value>],
+    ) -> ContractResult<bool> {
+        if self.contract.timestamps_enabled
+            || !self.generated_names.is_empty()
+            || has_contract_expressions(self.contract)
+            || schema.len() != self.resolved_columns.len()
+            || !schema
+                .iter()
+                .zip(&self.resolved_columns)
+                .all(|(name, col)| name == &col.name)
+        {
+            return Ok(false);
+        }
+        for row in rows.iter_mut() {
+            if row.len() != self.resolved_columns.len() {
+                return Ok(false);
+            }
+            for (slot, column) in row.iter_mut().zip(&self.resolved_columns) {
+                let raw = std::mem::replace(slot, Value::Null);
+                *slot = normalize_contract_value(self.collection, column, raw)?;
+            }
+        }
+        Ok(true)
     }
 
     pub fn normalize(
@@ -384,7 +415,10 @@ impl<'a> InsertNormalizer<'a> {
             return Ok(fields);
         }
 
-        if matches!(self.contract.schema_mode, crate::catalog::SchemaMode::Strict) {
+        if matches!(
+            self.contract.schema_mode,
+            crate::catalog::SchemaMode::Strict
+        ) {
             let unknown_fields: Vec<&str> = fields
                 .iter()
                 .filter(|(name, _)| !self.declared_names.contains(name.as_str()))

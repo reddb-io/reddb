@@ -301,6 +301,20 @@ impl InlineIndexKey {
     }
 
     #[inline]
+    fn from_slice(key: &[u8]) -> Self {
+        if key.len() <= 22 {
+            let mut bytes = [0u8; 22];
+            bytes[..key.len()].copy_from_slice(key);
+            Self::Inline {
+                len: key.len() as u8,
+                bytes,
+            }
+        } else {
+            Self::Heap(key.to_vec().into_boxed_slice())
+        }
+    }
+
+    #[inline]
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
@@ -360,6 +374,43 @@ impl HashIndex {
             key_count: 0,
             entry_memory_bytes: 0,
         }
+    }
+
+    /// Pre-reserve capacity for a batch insert to avoid repeated rehashes.
+    pub fn reserve(&mut self, additional: usize) {
+        if self.paged.is_none() {
+            self.entries.reserve(additional);
+        }
+    }
+
+    /// Insert a key → entity mapping from a borrowed slice (zero heap allocation
+    /// for keys ≤ 22 bytes such as integers, bigints, floats, UUIDs, short text).
+    pub fn insert_slice(&mut self, key: &[u8], entity_id: EntityId) -> Result<(), HashIndexError> {
+        if self.paged.is_some() {
+            return Ok(());
+        }
+        let key_bytes = key.len();
+        if let Some(entry) = self.entries.get_mut(key) {
+            if self.unique && !entry.is_empty() {
+                return Err(HashIndexError::DuplicateKey);
+            }
+            if !entry.contains(&entity_id) {
+                if entry.is_empty() {
+                    self.entry_memory_bytes += key_bytes + 48;
+                }
+                self.entry_memory_bytes += std::mem::size_of::<EntityId>();
+                entry.push(entity_id);
+                self.key_count += 1;
+            }
+            return Ok(());
+        }
+        self.entry_memory_bytes += key_bytes + 48 + std::mem::size_of::<EntityId>();
+        self.entries.insert(
+            InlineIndexKey::from_slice(key),
+            CompactPostings::One(entity_id),
+        );
+        self.key_count += 1;
+        Ok(())
     }
 
     /// Insert a key → entity mapping.
@@ -528,22 +579,39 @@ pub struct HashIndexManager {
     /// Collection → index name → backing; borrowed probes allocate no names.
     indices: RwLock<HashMap<String, HashMap<String, HashIndex>>>,
     candidate_admission: OnceLock<Arc<dyn HashCandidateAdmission>>,
+    /// Fast atomic flag tracking whether any paged hash index has ever been
+    /// installed, letting hot insert/delete paths skip `indices.read()` scans.
+    has_paged: std::sync::atomic::AtomicBool,
 }
 
 impl HashIndexManager {
     pub(crate) fn merge_prepared_indexes(&self, prepared: Self) {
+        let prepared_has_paged = prepared
+            .has_paged
+            .load(std::sync::atomic::Ordering::Acquire);
         let mut live = self.indices.write();
         for (table, indexes) in prepared.indices.into_inner() {
             live.entry(table).or_default().extend(indexes);
+        }
+        if prepared_has_paged {
+            self.has_paged
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
     /// Publish a fully built collection under the runtime topology fence.
     /// Moving the backing preserves the old indexes if preparation fails.
     pub(crate) fn replace_collection_from(&self, collection: &str, prepared: Self) {
+        let prepared_has_paged = prepared
+            .has_paged
+            .load(std::sync::atomic::Ordering::Acquire);
         let mut indices = self.indices.write();
         indices.remove(collection);
         indices.extend(prepared.indices.into_inner());
+        if prepared_has_paged {
+            self.has_paged
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Create a new manager
@@ -551,6 +619,7 @@ impl HashIndexManager {
         Self {
             indices: RwLock::new(HashMap::new()),
             candidate_admission: OnceLock::new(),
+            has_paged: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -599,6 +668,42 @@ impl HashIndexManager {
         }
     }
 
+    /// Insert a batch of `(key, entity_id)` entries into one named index under
+    /// a single write-lock acquisition.
+    pub fn with_index_mut<R>(
+        &self,
+        collection: &str,
+        index_name: &str,
+        f: impl FnOnce(&mut HashIndex) -> Result<R, HashIndexError>,
+    ) -> Result<R, HashIndexError> {
+        let mut indices = self.indices.write();
+        if let Some(index) = indices
+            .get_mut(collection)
+            .and_then(|indexes| indexes.get_mut(index_name))
+        {
+            f(index)
+        } else {
+            Err(HashIndexError::MissingIndex {
+                collection: collection.to_string(),
+                name: index_name.to_string(),
+            })
+        }
+    }
+
+    /// Borrow a named index under a single read-lock acquisition.
+    pub fn with_index<R>(
+        &self,
+        collection: &str,
+        index_name: &str,
+        f: impl FnOnce(Option<&HashIndex>) -> R,
+    ) -> R {
+        let indices = self.indices.read();
+        let index = indices
+            .get(collection)
+            .and_then(|indexes| indexes.get(index_name));
+        f(index)
+    }
+
     pub(crate) fn install_paged(
         &self,
         collection: &str,
@@ -612,14 +717,33 @@ impl HashIndexManager {
             .entry(collection.into())
             .or_default()
             .insert(name.into(), index);
+        self.has_paged
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn has_paged_providers(&self) -> bool {
+        self.has_paged.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn paged_providers(&self, collection: Option<&str>) -> Vec<Arc<dyn PagedHashIndex>> {
-        self.indices
-            .read()
-            .iter()
-            .filter(|(name, _)| collection.is_none_or(|wanted| wanted == name.as_str()))
-            .flat_map(|(_, indexes)| indexes.values())
+        if !self.has_paged.load(std::sync::atomic::Ordering::Acquire) {
+            return Vec::new();
+        }
+        let indices = self.indices.read();
+        if let Some(wanted) = collection {
+            return indices
+                .get(wanted)
+                .map(|indexes| {
+                    indexes
+                        .values()
+                        .filter_map(|index| index.paged.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        indices
+            .values()
+            .flat_map(|indexes| indexes.values())
             .filter_map(|index| index.paged.clone())
             .collect()
     }

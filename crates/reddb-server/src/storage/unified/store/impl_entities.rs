@@ -182,6 +182,33 @@ impl UnifiedStore {
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
+
+        let needs_btree = !skip_btree
+            && !Self::deferred_store_wal_capture_active()
+            && self.pager.is_some()
+            && !self.immutable_paged_base()?;
+
+        if !needs_btree {
+            let serialize_one = |entity: &UnifiedEntity| {
+                let metadata = manager.get_metadata(entity.id);
+                Self::serialize_entity_record(entity, metadata.as_ref(), fv)
+            };
+            let records: Vec<Vec<u8>> = if entities.len() >= 512 {
+                use rayon::prelude::*;
+                entities.par_iter().map(serialize_one).collect()
+            } else {
+                entities.iter().map(serialize_one).collect()
+            };
+            self.finish_paged_write_for_projection(
+                [StoreWalAction::BulkUpsertEntityRecords {
+                    collection: collection.to_string(),
+                    records,
+                }],
+                skip_btree,
+            )?;
+            return Ok(());
+        }
+
         let mut serialized: Vec<(Vec<u8>, Vec<u8>)> = entities
             .iter()
             .map(|entity| {
@@ -195,19 +222,7 @@ impl UnifiedStore {
         // u64 IDs encoded as big-endian — lex order = numeric order.
         serialized.sort_by(|a, b| a.0.cmp(&b.0));
 
-        if !skip_btree
-            && !Self::deferred_store_wal_capture_active()
-            && !self.immutable_paged_base()?
-        {
-            let Some(pager) = &self.pager else {
-                let records: Vec<Vec<u8>> =
-                    serialized.into_iter().map(|(_id, record)| record).collect();
-                self.finish_paged_write([StoreWalAction::BulkUpsertEntityRecords {
-                    collection: collection.to_string(),
-                    records,
-                }])?;
-                return Ok(());
-            };
+        if let Some(pager) = &self.pager {
             let mut btree_indices = self.btree_indices.write();
             let btree = btree_indices
                 .entry(collection.to_string())
@@ -226,15 +241,7 @@ impl UnifiedStore {
                 self.mark_paged_registry_dirty();
             }
         }
-        // One WAL action covering the whole bulk. Previously each entity
-        // produced its own `UpsertEntityRecord` action, which then became
-        // its own `WalRecord::PageWrite` triple inside
-        // `StoreCommitCoordinator::append_actions` — N WAL records per
-        // bulk. The batched variant is one WAL record per bulk.
-        //
-        // WAL is emitted even in the `skip_btree` variant — recovery
-        // replay reapplies the upsert to the B-tree, so durability
-        // is unchanged.
+        // One WAL action covering the whole bulk.
         let records: Vec<Vec<u8>> = serialized.into_iter().map(|(_id, record)| record).collect();
         self.finish_paged_write_for_projection(
             [StoreWalAction::BulkUpsertEntityRecords {
@@ -928,15 +935,13 @@ impl UnifiedStore {
         }
         let t_assign_ids = t0.elapsed();
 
-        // Capture graph node labels before entities are moved into the segment manager
-        let graph_labels: Vec<Option<(String, EntityId)>> = entities
+        // Capture graph node labels only when GraphNode entities are present
+        // (zero allocation for TableRow batches).
+        let graph_labels: Vec<(String, EntityId)> = entities
             .iter()
-            .map(|e| {
-                if let EntityKind::GraphNode(ref node) = e.kind {
-                    Some((node.label.clone(), e.id))
-                } else {
-                    None
-                }
+            .filter_map(|e| match &e.kind {
+                EntityKind::GraphNode(node) => Some((node.label.clone(), e.id)),
+                _ => None,
             })
             .collect();
 
@@ -945,20 +950,52 @@ impl UnifiedStore {
         let t0 = std::time::Instant::now();
         let ids = manager.bulk_insert(entities)?;
         let t_manager = t0.elapsed();
-        for id in &ids {
-            self.register_entity_id(*id);
+        if let Some(&max_id) = ids.iter().max() {
+            self.register_entity_id(max_id);
         }
 
+        // Compute `immutable_base` and `skip_btree` BEFORE serializing so
+        // WAL-only batches (`serverless` with tree proofs and `embedded`) skip
+        // allocating 25k temporary 8-byte key `Vec<u8>`s.
+        let skip_btree_requested = matches!(
+            std::env::var("REDDB_BULK_SKIP_PERSIST_UNSAFE")
+                .ok()
+                .as_deref(),
+            Some("1") | Some("true") | Some("on")
+        );
+        let skip_btree = skip_btree_requested && self.pager.is_none();
+        if skip_btree_requested && !skip_btree {
+            static IGNORED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            IGNORED.get_or_init(|| {
+                tracing::warn!(
+                    "REDDB_BULK_SKIP_PERSIST_UNSAFE set but durable pager is \
+                     active — flag ignored; bulk inserts will be persisted normally"
+                );
+            });
+        } else if skip_btree {
+            static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            WARNED.get_or_init(|| {
+                tracing::warn!(
+                    "REDDB_BULK_SKIP_PERSIST_UNSAFE set (ephemeral/no-pager mode) — \
+                     bulk inserts NOT durable; data will be lost on restart"
+                );
+            });
+        }
+        let immutable_base = self.immutable_paged_base()?;
+        let needs_btree = !skip_btree
+            && !Self::deferred_store_wal_capture_active()
+            && !immutable_base
+            && self.pager.is_some();
+
         // Serialize for B-tree and WAL from the installed segment rows.
-        // `serialize_entity_record` is pure; with `n >= 1024` the
-        // rayon dispatch cost is amortised and the 16-core serialize
-        // fan-out becomes the biggest single win on insert_bulk. For
-        // smaller batches, stay serial — micro-batches pay more in
-        // work-stealing overhead than they save.
+        // `serialize_entity_record` is pure; with `n >= 512` the rayon
+        // fan-out amortises dispatch overhead across cores.
         let t0 = std::time::Instant::now();
-        let serialized: Option<Vec<(Vec<u8>, Vec<u8>)>> =
-            if self.pager.is_some() || self.config.embedded_wal_path.is_some() {
-                let fv = self.format_version();
+        let mut serialized_btree: Option<Vec<(Vec<u8>, Vec<u8>)>> = None;
+        let mut serialized_wal_only: Option<Vec<Vec<u8>>> = None;
+        if self.pager.is_some() || self.config.embedded_wal_path.is_some() {
+            let fv = self.format_version();
+            if needs_btree {
                 let serial_map = |id: &EntityId| {
                     manager
                         .get_with(*id, |entity| {
@@ -969,74 +1006,41 @@ impl UnifiedStore {
                         })
                         .expect("bulk-inserted entity must remain in the fenced segment")
                 };
-                // Gate chosen to match the bench's `BULK_BATCH_SIZE=1000`.
-                // Rayon's dispatch overhead is ~30µs/batch — on a 15-col
-                // row serializing for ~40µs the break-even is around
-                // 200-300 rows on a 16-core host. Keep a safety margin
-                // at 512.
                 if ids.len() >= 512 {
                     use rayon::prelude::*;
-                    Some(ids.par_iter().map(serial_map).collect())
+                    serialized_btree = Some(ids.par_iter().map(serial_map).collect());
                 } else {
-                    Some(ids.iter().map(serial_map).collect())
+                    serialized_btree = Some(ids.iter().map(serial_map).collect());
                 }
             } else {
-                None
-            };
+                let serial_map = |id: &EntityId| {
+                    manager
+                        .get_with(*id, |entity| {
+                            Self::serialize_entity_record(entity, None, fv)
+                        })
+                        .expect("bulk-inserted entity must remain in the fenced segment")
+                };
+                if ids.len() >= 512 {
+                    use rayon::prelude::*;
+                    serialized_wal_only = Some(ids.par_iter().map(serial_map).collect());
+                } else {
+                    serialized_wal_only = Some(ids.iter().map(serial_map).collect());
+                }
+            }
+        }
         let t_serialize = t0.elapsed();
 
         // Update graph label index for bulk-inserted GraphNode entities
-        for (label, entity_id) in graph_labels.iter().flatten() {
+        for (label, entity_id) in &graph_labels {
             self.update_graph_label_index(collection, label, *entity_id);
         }
 
-        // REDDB_BULK_SKIP_PERSIST_UNSAFE=1 skips the persistent B-tree index
-        // during bulk ingest.
-        //
-        // UNSAFE: for ephemeral benchmark containers ONLY.
-        // This flag is silently ignored when a pager (durable storage) is active.
-        // In persistent mode, bulk inserts ALWAYS write to the B-tree so the data
-        // survives a cold restart without any manual rebuild step.
-        //
-        // The flag is only honoured when self.pager is None (in-memory / ephemeral).
-        let skip_btree_requested = matches!(
-            std::env::var("REDDB_BULK_SKIP_PERSIST_UNSAFE")
-                .ok()
-                .as_deref(),
-            Some("1") | Some("true") | Some("on")
-        );
-        // Honour the flag only when there is no durable pager.
-        // If a pager exists we are in persistent mode → always persist.
-        let skip_btree = skip_btree_requested && self.pager.is_none();
-        if skip_btree_requested && !skip_btree {
-            // Flag was set but we ignored it because we have a real pager.
-            static IGNORED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-            IGNORED.get_or_init(|| {
-                tracing::warn!(
-                    "REDDB_BULK_SKIP_PERSIST_UNSAFE set but durable pager is \
-                     active — flag ignored; bulk inserts will be persisted normally"
-                );
-            });
-        } else if skip_btree {
-            // Ephemeral mode and flag is active — warn once.
-            static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-            WARNED.get_or_init(|| {
-                tracing::warn!(
-                    "REDDB_BULK_SKIP_PERSIST_UNSAFE set (ephemeral/no-pager mode) — \
-                     bulk inserts NOT durable; data will be lost on restart"
-                );
-            });
-        }
-
         // Batch B-tree write from pre-serialized data.
-        // Uses sorted bulk insert: walks to a leaf once, appends many entries,
-        // writes each leaf exactly once per batch — O(N) instead of O(N²).
         let mut t_btree_lock = std::time::Duration::ZERO;
         let mut t_btree_insert = std::time::Duration::ZERO;
         let mut t_flush = std::time::Duration::ZERO;
-        let immutable_base = self.immutable_paged_base()?;
-        if !skip_btree && !Self::deferred_store_wal_capture_active() && !immutable_base {
-            if let (Some(pager), Some(batch)) = (&self.pager, serialized.as_ref()) {
+        if needs_btree {
+            if let (Some(pager), Some(batch)) = (&self.pager, serialized_btree.as_ref()) {
                 let t0 = std::time::Instant::now();
                 let mut btree_indices = self.btree_indices.write();
                 let btree = btree_indices
@@ -1058,21 +1062,22 @@ impl UnifiedStore {
             }
         }
 
-        // Fold 25k per-entity `UpsertEntityRecord` actions into one
-        // `BulkUpsertEntityRecords` — same on-disk semantics (replay
-        // applies each record by id), one `WalRecord::PageWrite`
-        // instead of N, and `record.clone()` drops out because we
-        // consume `serialized`.
-        let actions = serialized
-            .map(|batch| {
-                let records: Vec<Vec<u8>> =
-                    batch.into_iter().map(|(_key, record)| record).collect();
-                vec![StoreWalAction::BulkUpsertEntityRecords {
-                    collection: collection.to_string(),
-                    records,
-                }]
-            })
-            .unwrap_or_default();
+        // Fold N per-entity `UpsertEntityRecord` actions into one
+        // `BulkUpsertEntityRecords`.
+        let actions = if let Some(records) = serialized_wal_only {
+            vec![StoreWalAction::BulkUpsertEntityRecords {
+                collection: collection.to_string(),
+                records,
+            }]
+        } else if let Some(batch) = serialized_btree {
+            let records: Vec<Vec<u8>> = batch.into_iter().map(|(_key, record)| record).collect();
+            vec![StoreWalAction::BulkUpsertEntityRecords {
+                collection: collection.to_string(),
+                records,
+            }]
+        } else {
+            Vec::new()
+        };
         // A batch that skipped the published tree reaches it through the next
         // checkpoint, which projects each row from its exact WAL image. The
         // tree is skipped whenever the base is immutable, not only under

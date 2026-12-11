@@ -168,29 +168,58 @@ pub(super) fn peek_top_level_as_of_with_table(
 }
 
 pub(super) fn query_has_volatile_builtin(sql: &str) -> bool {
-    // Lowercase the bytes up to the first null/newline into a small
-    // stack buffer for cheap contains() checks. Most SQL fits in the
-    // buffer; longer queries fall back to owned lowercase.
-    const VOLATILE_TOKENS: &[&str] = &[
-        "pg_advisory_lock",
-        "pg_try_advisory_lock",
-        "pg_advisory_unlock",
-        "random()",
+    // Zero-allocation ASCII case-insensitive substring scan (replaces
+    // full-SQL `to_ascii_lowercase()` heap allocation on every statement).
+    const VOLATILE_TOKENS: &[&[u8]] = &[
+        b"pg_advisory_lock",
+        b"pg_try_advisory_lock",
+        b"pg_advisory_unlock",
+        b"random()",
         // `$config.<path>` / `$secret.<path>` resolve mutable runtime config /
         // vault state at execution time (#1370). A cached result would serve a
         // stale value after a later `SET CONFIG` / `SET SECRET`, so treat any
         // query referencing them as volatile (never result-cache it).
-        "$config",
-        "$secret",
-        "$red.secret",
-        "$kv",
-        // NOW() / CURRENT_TIMESTAMP / CURRENT_DATE intentionally
-        // omitted for now — they ARE volatile but today's tests rely
-        // on caching them. Revisit once a tighter volatility story
-        // lands.
+        b"$config",
+        b"$secret",
+        b"$red.secret",
+        b"$kv",
     ];
-    let lowered = sql.to_ascii_lowercase();
-    VOLATILE_TOKENS.iter().any(|t| lowered.contains(t))
+    let bytes = sql.as_bytes();
+    let has_dollar = bytes.contains(&b'$');
+    let has_paren = bytes.contains(&b'(');
+    let has_underscore = bytes.contains(&b'_');
+    if !has_dollar && !has_paren && !has_underscore {
+        return false;
+    }
+    let contains_ascii_ci = |needle: &[u8]| -> bool {
+        if needle.len() > bytes.len() {
+            return false;
+        }
+        let first = needle[0];
+        let mut i = 0;
+        let limit = bytes.len() - needle.len();
+        while i <= limit {
+            if bytes[i].to_ascii_lowercase() == first
+                && bytes[i + 1..i + needle.len()]
+                    .iter()
+                    .zip(&needle[1..])
+                    .all(|(a, b)| a.to_ascii_lowercase() == *b)
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    };
+    VOLATILE_TOKENS.iter().any(|needle| {
+        if needle[0] == b'$' {
+            has_dollar && contains_ascii_ci(needle)
+        } else if needle[0] == b'r' {
+            has_paren && contains_ascii_ci(needle)
+        } else {
+            has_underscore && contains_ascii_ci(needle)
+        }
+    })
 }
 
 pub(super) fn query_is_ask_statement(sql: &str) -> bool {

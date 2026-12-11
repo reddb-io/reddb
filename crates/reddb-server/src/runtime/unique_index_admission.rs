@@ -20,10 +20,17 @@ fn matches_target(index: &RegisteredIndex, target: Option<&[String]>) -> bool {
 }
 
 fn duplicate_key_error(index: &RegisteredIndex, collection: &str) -> RedDBError {
-    RedDBError::Query(format!(
-        "duplicate key violates unique index '{}' on collection '{}'",
-        index.name, collection
-    ))
+    if index.name.starts_with("__pk_idx_") {
+        RedDBError::Query(format!(
+            "duplicate key violates primary key index '{}' on collection '{}'",
+            index.name, collection
+        ))
+    } else {
+        RedDBError::Query(format!(
+            "duplicate key violates unique index '{}' on collection '{}'",
+            index.name, collection
+        ))
+    }
 }
 
 impl RedDBRuntime {
@@ -265,14 +272,145 @@ impl RedDBRuntime {
         collection: &str,
         rows: &[super::mutation::MutationRow],
     ) -> RedDBResult<()> {
-        for index in self.index_store_ref().unique_indexes(collection) {
+        let unique_indexes = self.index_store_ref().unique_indexes(collection);
+        if unique_indexes.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        let store = self.db().store();
+        let manager = store.get_collection(collection);
+        let is_versioned = self.vcs_is_versioned(collection)?;
+        let has_existing = is_versioned
+            || manager
+                .as_ref()
+                .is_some_and(|m| m.count() > 0 || m.has_backing());
+        for index in unique_indexes {
             let mut proposed = HashSet::with_capacity(rows.len());
             for row in rows {
                 let Some(key) = self.index_key(&index, &row.fields) else {
                     continue;
                 };
-                if self.unique_key_conflict(&index, &key, None)?.is_some() || !proposed.insert(key)
-                {
+                if has_existing && self.unique_key_conflict(&index, &key, None)?.is_some() {
+                    return Err(duplicate_key_error(&index, collection));
+                }
+                if !proposed.insert(key) {
+                    return Err(duplicate_key_error(&index, collection));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Direct columnar unique-index admission for uniform table batches
+    /// (PGWire `COPY ... FROM STDIN` and columnar bulk `INSERT`). Hoists all
+    /// metadata/VCS/lock checks out of the row loop, skips existing-row probes
+    /// when the table is empty, and uses a zero-alloc `HashSet<i64>` for
+    /// single-column integer/bigint unique keys.
+    pub(crate) fn enforce_unique_columnar_rows(
+        &self,
+        collection: &str,
+        schema: &[String],
+        rows: &[Vec<Value>],
+    ) -> RedDBResult<()> {
+        let unique_indexes = self.index_store_ref().unique_indexes(collection);
+        if unique_indexes.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        let store = self.db().store();
+        let manager = store.get_collection(collection);
+        let is_versioned = self.vcs_is_versioned(collection)?;
+        let has_existing = is_versioned
+            || manager
+                .as_ref()
+                .is_some_and(|m| m.count() > 0 || m.has_backing());
+        let has_uuid = self.index_store_ref().has_uuid_columns(collection);
+
+        for index in unique_indexes {
+            let single_slot = if !has_uuid && index.columns.len() == 1 {
+                schema.iter().position(|col| col == &index.columns[0])
+            } else {
+                None
+            };
+            if let (Some(slot), false) = (single_slot, is_versioned) {
+                let pocket = index.hash_lookup_name();
+                // Single read-lock probe across the whole batch when existing rows exist.
+                if has_existing {
+                    let mut conflict_keys: Vec<Vec<u8>> = Vec::new();
+                    self.index_store_ref()
+                        .hash
+                        .with_index(collection, &pocket, |opt_idx| {
+                            if let Some(hash_idx) = opt_idx {
+                                let mut stack = [0u8; 16];
+                                for row in rows {
+                                    let Some(val) = row.get(slot) else {
+                                        continue;
+                                    };
+                                    if matches!(val, Value::Null) {
+                                        continue;
+                                    }
+                                    let key =
+                                        super::index_store::value_to_bytes_cow(val, &mut stack);
+                                    if hash_idx.contains_key(&key) {
+                                        conflict_keys.push(key.into_owned());
+                                    }
+                                }
+                            }
+                        });
+                    for key in conflict_keys {
+                        if self.unique_key_conflict(&index, &key, None)?.is_some() {
+                            return Err(duplicate_key_error(&index, collection));
+                        }
+                    }
+                }
+                if rows.len() > 1 {
+                    let mut seen_i64: Option<HashSet<i64>> =
+                        Some(HashSet::with_capacity(rows.len()));
+                    let mut seen_bytes: HashSet<Vec<u8>> = HashSet::new();
+                    let mut stack = [0u8; 16];
+                    for row in rows {
+                        let Some(val) = row.get(slot) else {
+                            continue;
+                        };
+                        if matches!(val, Value::Null) {
+                            continue;
+                        }
+                        if let Some(ref mut set_i64) = seen_i64 {
+                            match *val {
+                                Value::BigInt(n) | Value::Integer(n) => {
+                                    if !set_i64.insert(n) {
+                                        return Err(duplicate_key_error(&index, collection));
+                                    }
+                                    continue;
+                                }
+                                _ => {
+                                    seen_bytes.reserve(set_i64.len() + rows.len());
+                                    for &n in set_i64.iter() {
+                                        seen_bytes.insert(n.to_le_bytes().to_vec());
+                                    }
+                                    seen_i64 = None;
+                                }
+                            }
+                        }
+                        let key = super::index_store::value_to_bytes_cow(val, &mut stack);
+                        if !seen_bytes.insert(key.into_owned()) {
+                            return Err(duplicate_key_error(&index, collection));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // General fallback (composite / UUID / VCS-versioned / body-path unique index).
+            let mut proposed = HashSet::with_capacity(rows.len());
+            for row in rows {
+                let fields: Vec<(String, Value)> =
+                    schema.iter().cloned().zip(row.iter().cloned()).collect();
+                let Some(key) = self.index_key(&index, &fields) else {
+                    continue;
+                };
+                if has_existing && self.unique_key_conflict(&index, &key, None)?.is_some() {
+                    return Err(duplicate_key_error(&index, collection));
+                }
+                if !proposed.insert(key) {
                     return Err(duplicate_key_error(&index, collection));
                 }
             }
@@ -287,12 +425,30 @@ impl RedDBRuntime {
         collection: &str,
         rows: &[(EntityId, Vec<(String, Value)>)],
     ) -> RedDBResult<()> {
-        for index in self.index_store_ref().unique_indexes(collection) {
+        let unique_indexes = self.index_store_ref().unique_indexes(collection);
+        if unique_indexes.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        let store = self.db().store();
+        for index in unique_indexes {
             let mut proposed = HashSet::with_capacity(rows.len());
             for (previous, fields) in rows {
                 let Some(key) = self.index_key(&index, fields) else {
                     continue;
                 };
+                // A row that keeps its exact existing key cannot newly violate
+                // its unique constraint due to a pre-existing legacy duplicate.
+                let previous_key =
+                    store
+                        .try_get(collection, *previous, usize::MAX)?
+                        .and_then(|entity| {
+                            let prev_fields =
+                                crate::application::ports::entity_row_fields_snapshot(&entity);
+                            self.index_key(&index, &prev_fields)
+                        });
+                if previous_key.as_deref() == Some(key.as_slice()) {
+                    continue;
+                }
                 if self
                     .unique_key_conflict(&index, &key, Some(*previous))?
                     .is_some()

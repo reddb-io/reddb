@@ -1,8 +1,9 @@
 use crate::query::parameters::bind_available_parameters;
 use reddb_rql::ast::{
-    DeleteQuery, Expr, FusionStrategy, GraphPattern, GraphQuery, HybridQuery, JoinQuery,
-    NodePattern, NodeSelector, OrderByClause, PathQuery, Projection, PropertyFilter, QueryExpr,
-    SelectItem, TableQuery, TableSource, UnaryOp, UpdateQuery, VectorQuery, VectorSource,
+    DeleteQuery, Expr, FusionStrategy, GraphPattern, GraphQuery, HybridQuery, InsertQuery,
+    JoinQuery, NodePattern, NodeSelector, OrderByClause, PathQuery, Projection, PropertyFilter,
+    QueryExpr, SelectItem, TableQuery, TableSource, UnaryOp, UpdateQuery, VectorQuery,
+    VectorSource,
 };
 use reddb_rql::sql_lowering::{
     expr_to_filter, filter_to_expr, projection_from_literal, PARAMETER_PROJECTION_PREFIX,
@@ -78,6 +79,9 @@ fn parameterize_query_expr_inner(expr: &QueryExpr, next_index: &mut usize) -> Op
             query, next_index,
         )?)),
         QueryExpr::Hybrid(query) => Some(QueryExpr::Hybrid(parameterize_hybrid_query(
+            query, next_index,
+        )?)),
+        QueryExpr::Insert(query) => Some(QueryExpr::Insert(parameterize_insert_query(
             query, next_index,
         )?)),
         QueryExpr::Update(query) => Some(QueryExpr::Update(parameterize_update_query(
@@ -384,10 +388,111 @@ fn bind_query_expr_inner(expr: &QueryExpr, binds: &[Value]) -> Option<QueryExpr>
         QueryExpr::Path(query) => Some(QueryExpr::Path(bind_path_query(query, binds)?)),
         QueryExpr::Vector(query) => Some(QueryExpr::Vector(bind_vector_query(query, binds)?)),
         QueryExpr::Hybrid(query) => Some(QueryExpr::Hybrid(bind_hybrid_query(query, binds)?)),
+        QueryExpr::Insert(query) => Some(QueryExpr::Insert(bind_insert_query(query, binds)?)),
         QueryExpr::Update(query) => Some(QueryExpr::Update(bind_update_query(query, binds)?)),
         QueryExpr::Delete(query) => Some(QueryExpr::Delete(bind_delete_query(query, binds)?)),
         _ => None,
     }
+}
+
+fn parameterize_insert_query(query: &InsertQuery, next_index: &mut usize) -> Option<InsertQuery> {
+    // Only parameterize single-row INSERTs without extra literal-bearing
+    // clauses (SELECT source, ON CONFLICT, RETURNING, TTL, EXPIRES AT,
+    // METADATA, AUTO_EMBED) so lexical literal order matches
+    // `normalize_and_extract` 1:1.
+    if query.source.is_some()
+        || query.on_conflict.is_some()
+        || query.returning.is_some()
+        || query.ttl_ms.is_some()
+        || query.expires_at_ms.is_some()
+        || !query.with_metadata.is_empty()
+        || query.auto_embed.is_some()
+        || query.values.len() > 1
+        || query.value_exprs.len() > 1
+    {
+        return None;
+    }
+    let parameterized_row: Vec<Expr> = if let Some(expr_row) = query.value_exprs.first() {
+        if expr_row.is_empty() {
+            return None;
+        }
+        expr_row
+            .iter()
+            .map(|expr| parameterize_expr(expr, next_index))
+            .collect()
+    } else if let Some(val_row) = query.values.first() {
+        if val_row.is_empty() {
+            return None;
+        }
+        val_row
+            .iter()
+            .map(|val| {
+                parameterize_expr(
+                    &Expr::Literal {
+                        value: val.clone(),
+                        span: Default::default(),
+                    },
+                    next_index,
+                )
+            })
+            .collect()
+    } else {
+        return None;
+    };
+    Some(InsertQuery {
+        table: query.table.clone(),
+        entity_type: query.entity_type,
+        columns: query.columns.clone(),
+        value_exprs: vec![parameterized_row],
+        values: Vec::new(),
+        source: None,
+        on_conflict: None,
+        returning: None,
+        ttl_ms: None,
+        expires_at_ms: None,
+        with_metadata: Vec::new(),
+        auto_embed: None,
+        suppress_events: query.suppress_events,
+    })
+}
+
+fn bind_insert_query(query: &InsertQuery, binds: &[Value]) -> Option<InsertQuery> {
+    let expr_row = query.value_exprs.first()?;
+    let mut bound_exprs = Vec::with_capacity(expr_row.len());
+    let mut all_literals = true;
+    for expr in expr_row {
+        let bound = bind_expr(expr, binds)?;
+        if !matches!(bound, Expr::Literal { .. }) {
+            all_literals = false;
+        }
+        bound_exprs.push(bound);
+    }
+    let values = if all_literals {
+        vec![bound_exprs
+            .iter()
+            .map(|expr| match expr {
+                Expr::Literal { value, .. } => value.clone(),
+                _ => unreachable!(),
+            })
+            .collect()]
+    } else {
+        Vec::new()
+    };
+    Some(InsertQuery {
+        table: query.table.clone(),
+        entity_type: query.entity_type,
+        columns: query.columns.clone(),
+        value_exprs: vec![bound_exprs],
+        values,
+        source: None,
+        on_conflict: None,
+        returning: None,
+        ttl_ms: None,
+        expires_at_ms: None,
+        with_metadata: Vec::new(),
+        auto_embed: None,
+        suppress_events: query.suppress_events,
+    })
 }
 
 fn parameterize_update_query(query: &UpdateQuery, next_index: &mut usize) -> Option<UpdateQuery> {

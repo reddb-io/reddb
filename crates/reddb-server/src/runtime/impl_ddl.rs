@@ -699,14 +699,16 @@ impl RedDBRuntime {
         query: &DropTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        if is_system_schema_name(&query.name) {
+            return Err(RedDBError::Query("system schema is read-only".to_string()));
+        }
+        // Canonical lock order across DDL and DML: topology_lock -> vault_publication_lock.
+        let topology_lock = self.inner.index_store.collection_topology_lock(&query.name);
+        let _topology_guard = topology_lock.write();
         let store = self.inner.db.store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(&query.name)?;
         self.refuse_referenced_table_ddl(&query.name)?;
-
-        if is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
-        }
 
         let exists = store.get_collection(&query.name).is_some();
         if !exists {
@@ -738,8 +740,6 @@ impl RedDBRuntime {
             final_count,
         )?;
 
-        let topology_lock = self.inner.index_store.collection_topology_lock(&query.name);
-        let _topology_guard = topology_lock.write();
         let orphaned_indices: Vec<String> = self
             .inner
             .index_store

@@ -1398,6 +1398,39 @@ impl SegmentManager {
         Ok(())
     }
 
+    /// Stamp `xmax` (or `branch_xmax`) in place on all growing-segment entities
+    /// in `ids` under a single growing write lock, avoiding per-row locks,
+    /// zone rescans, and value re-indexing. Entities living in sealed or
+    /// disk-backed segments return `None` in the corresponding slot so the
+    /// caller can apply the standard `update` fallback for those rows.
+    pub fn set_xmax_batch_growing(
+        &self,
+        ids: &[EntityId],
+        stamp: u64,
+        branch_epoch: Option<u64>,
+    ) -> Vec<Option<UnifiedEntity>> {
+        let mut results = vec![None; ids.len()];
+        if ids.is_empty() {
+            return results;
+        }
+        if let Some(growing_arc) = self.growing.read().as_ref() {
+            let mut growing = growing_arc.write();
+            if growing.state().is_writable() {
+                let mut touched = false;
+                for (idx, &id) in ids.iter().enumerate() {
+                    if let Some(postimage) = growing.set_xmax_in_place(id, stamp, branch_epoch) {
+                        results[idx] = Some(postimage);
+                        touched = true;
+                    }
+                }
+                if touched {
+                    growing.finish_xmax_batch();
+                }
+            }
+        }
+        results
+    }
+
     /// Update an entity
     pub fn update(&self, entity: UnifiedEntity) -> Result<(), SegmentError> {
         self.materialize_backing_entity(entity.id)?;
@@ -1940,6 +1973,16 @@ impl SegmentManager {
 
     pub fn remove_metadata_expiry(&self, entity_id: EntityId) {
         self.metadata_expiry.write().replace(entity_id, None);
+    }
+
+    pub fn remove_metadata_expiry_batch(&self, entity_ids: &[EntityId]) {
+        if entity_ids.is_empty() || self.metadata_expiry.read().scheduled_count() == 0 {
+            return;
+        }
+        let mut expiry = self.metadata_expiry.write();
+        for &id in entity_ids {
+            expiry.replace(id, None);
+        }
     }
 
     /// Rebuild the volatile deadline projection while recovery is already

@@ -47,14 +47,16 @@ impl RedDBRuntime {
         };
 
         let mut logical_ids = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(entity) = store.try_get(collection, *id, usize::MAX)? {
+        for &id in ids {
+            if let Some(logical_id) = manager.get_with(id, |entity| entity.logical_id()) {
+                logical_ids.push(logical_id);
+            } else if let Some(entity) = store.try_get(collection, id, usize::MAX)? {
                 logical_ids.push(entity.logical_id());
             }
         }
-        let _row_reservations = self.reserve_table_rows(collection, logical_ids, false, false)?;
         let row_locks =
-            super::delete_publication::lock_delete_rows(self, collection, &manager, ids)?;
+            super::delete_publication::lock_delete_rows(self, collection, &logical_ids)?;
+        let _row_reservations = self.reserve_table_rows(collection, logical_ids, false, false)?;
         // Lock order remains topology, row RMW, then store publication.
         let _publication = store.vault_publication_lock.lock();
         let active_xid = self.current_xid();
@@ -222,18 +224,31 @@ impl RedDBRuntime {
                 // With event capture, visibility and index removal wait for
                 // the outer WAL append. Failure there restores the preimages.
                 publication.finish_autocommit()?;
-                for id in tombstoned_ids {
-                    changes.push((
-                        id,
-                        self.cdc_emit_with_identity(
-                            crate::replication::cdc::ChangeOperation::Delete,
-                            collection,
-                            id.raw(),
-                            "entity",
-                            None,
-                            old_keys.remove(&id),
-                        )?,
-                    ));
+                if old_keys.is_empty() && !tombstoned_ids.is_empty() {
+                    self.invalidate_result_cache_for_table(collection);
+                    let lsns = self.cdc_emit_batch_no_cache_invalidate(
+                        crate::replication::cdc::ChangeOperation::Delete,
+                        collection,
+                        &tombstoned_ids,
+                        "entity",
+                    )?;
+                    for (id, lsn) in tombstoned_ids.into_iter().zip(lsns) {
+                        changes.push((id, lsn));
+                    }
+                } else {
+                    for id in tombstoned_ids {
+                        changes.push((
+                            id,
+                            self.cdc_emit_with_identity(
+                                crate::replication::cdc::ChangeOperation::Delete,
+                                collection,
+                                id.raw(),
+                                "entity",
+                                None,
+                                old_keys.remove(&id),
+                            )?,
+                        ));
+                    }
                 }
             }
         }
@@ -328,7 +343,11 @@ impl RedDBRuntime {
         }
 
         let store = self.db().store();
-        if applied.iter().any(|item| item.context_index_dirty) {
+        if store
+            .context_index()
+            .is_collection_enabled(&applied[0].collection)
+            && applied.iter().any(|item| item.context_index_dirty)
+        {
             store.context_index().index_entities(
                 &applied[0].collection,
                 applied

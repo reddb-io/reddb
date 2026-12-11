@@ -86,6 +86,16 @@ impl CheckpointWalBatch {
         if self.incomplete {
             return Ok(());
         }
+        if let Some(record_count) = reddb_file::store_wal_entity_record_count(action) {
+            if record_count == 0 {
+                return Ok(());
+            }
+            if self.rows.len().saturating_add(record_count) > ROW_REFERENCES_MAX {
+                self.rows.clear();
+                self.incomplete = true;
+                return Ok(());
+            }
+        }
         let batch = self;
         reddb_file::visit_store_wal_entity_records(action, |collection, offset, record| {
             if batch.incomplete {

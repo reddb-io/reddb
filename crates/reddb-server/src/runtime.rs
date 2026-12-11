@@ -1816,6 +1816,7 @@ mod impl_timeseries;
 mod impl_tree;
 mod impl_vcs;
 mod index_store;
+pub(crate) use index_store::value_to_bytes_cow;
 mod paged_btree_index;
 mod paged_count;
 mod paged_hash_index;

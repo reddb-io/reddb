@@ -12,7 +12,6 @@ use super::server::{
     PgAuthContext,
 };
 use super::types::value_to_pg_wire_bytes;
-use crate::application::entity::{CreateRowInput, CreateRowsBatchInput};
 use crate::runtime::RedDBRuntime;
 use reddb_rql::ast::{InsertEntityType, InsertQuery, QueryExpr};
 use reddb_rql::{Lexer, Token};
@@ -486,11 +485,14 @@ pub(super) async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Convert a single parsed COPY cell directly into the column's declared
-/// `Value` type when possible so batch ingestion skips intermediate `String`
-/// allocations and SQL coercion for hot numeric/boolean columns.
-fn coerce_copy_cell(raw: String, target_type: Option<DataType>) -> Result<Value, String> {
+/// `Value` type from a borrowed `&str` / `Cow<str>` slice so numeric, boolean,
+/// and NULL cells incur ZERO intermediate `String` allocations.
+fn coerce_copy_cell(
+    raw: std::borrow::Cow<'_, str>,
+    target_type: Option<DataType>,
+) -> Result<Value, String> {
     let Some(dt) = target_type else {
-        return Ok(Value::text(raw));
+        return Ok(Value::text(raw.into_owned()));
     };
     match dt {
         DataType::BigInt => raw
@@ -513,20 +515,38 @@ fn coerce_copy_cell(raw: String, target_type: Option<DataType>) -> Result<Value,
             .parse::<f64>()
             .map(Value::Float)
             .map_err(|_| format!("invalid input syntax for type double precision: {raw:?}")),
-        DataType::Boolean => match raw.trim().to_ascii_lowercase().as_str() {
-            "t" | "true" | "y" | "yes" | "on" | "1" => Ok(Value::Boolean(true)),
-            "f" | "false" | "n" | "no" | "off" | "0" => Ok(Value::Boolean(false)),
-            _ => Err(format!("invalid input syntax for type boolean: {raw:?}")),
-        },
-        DataType::Text => Ok(Value::text(raw)),
-        _ => Ok(Value::text(raw)),
+        DataType::Boolean => {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("t")
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("y")
+                || trimmed.eq_ignore_ascii_case("yes")
+                || trimmed.eq_ignore_ascii_case("on")
+                || trimmed == "1"
+            {
+                Ok(Value::Boolean(true))
+            } else if trimmed.eq_ignore_ascii_case("f")
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("n")
+                || trimmed.eq_ignore_ascii_case("no")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed == "0"
+            {
+                Ok(Value::Boolean(false))
+            } else {
+                Err(format!("invalid input syntax for type boolean: {raw:?}"))
+            }
+        }
+        DataType::Text => Ok(Value::text(raw.into_owned())),
+        _ => Ok(Value::text(raw.into_owned())),
     }
 }
 
-/// Unescape a single PostgreSQL `FORMAT text` field.
-fn unescape_pg_text_field(raw: &str) -> Result<String, &'static str> {
+/// Unescape a single PostgreSQL `FORMAT text` field. Borrows directly when no
+/// backslash is present (zero heap allocation for numeric/bool/plain-text cells).
+fn unescape_pg_text_field(raw: &str) -> Result<std::borrow::Cow<'_, str>, &'static str> {
     if !raw.as_bytes().contains(&b'\\') {
-        return Ok(raw.to_string());
+        return Ok(std::borrow::Cow::Borrowed(raw));
     }
     let bytes = raw.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -605,26 +625,29 @@ fn unescape_pg_text_field(raw: &str) -> Result<String, &'static str> {
             }
         }
     }
-    String::from_utf8(out).map_err(|_| "COPY text escape produced invalid UTF-8")
+    String::from_utf8(out)
+        .map(std::borrow::Cow::Owned)
+        .map_err(|_| "COPY text escape produced invalid UTF-8")
 }
 
 /// Incremental streaming decoder for `COPY ... FROM STDIN` (`text` and `csv`).
+/// Decodes cells directly into columnar `Vec<Value>` rows sharing one
+/// `Arc<Vec<String>>` schema — zero per-row `CreateRowInput` or column-name
+/// `String` clones.
 struct StreamingCopyDecoder {
     options: CopyOptions,
-    column_names: Vec<String>,
+    column_names: std::sync::Arc<Vec<String>>,
     column_types: Vec<Option<DataType>>,
-    table: String,
     carry: Vec<u8>,
     header_pending: bool,
     eof_marker_seen: bool,
     total_bytes: usize,
-    rows: Vec<CreateRowInput>,
+    rows: Vec<Vec<Value>>,
 }
 
 impl StreamingCopyDecoder {
     fn new(
-        table: String,
-        column_names: Vec<String>,
+        column_names: std::sync::Arc<Vec<String>>,
         column_types: Vec<Option<DataType>>,
         options: CopyOptions,
     ) -> Self {
@@ -633,7 +656,6 @@ impl StreamingCopyDecoder {
             options,
             column_names,
             column_types,
-            table,
             carry: Vec::new(),
             header_pending,
             eof_marker_seen: false,
@@ -660,51 +682,16 @@ impl StreamingCopyDecoder {
         }
     }
 
-    fn finish(mut self) -> Result<Vec<CreateRowInput>, (&'static str, String)> {
+    fn finish(
+        mut self,
+    ) -> Result<(std::sync::Arc<Vec<String>>, Vec<Vec<Value>>), (&'static str, String)> {
         if !self.eof_marker_seen && !self.carry.is_empty() {
             match self.options.format {
                 CopyFormat::Text => self.drain_text_lines(true)?,
                 CopyFormat::Csv => self.drain_csv_records(true)?,
             }
         }
-        Ok(self.rows)
-    }
-
-    fn push_parsed_fields(
-        &mut self,
-        values: Vec<Option<String>>,
-    ) -> Result<(), (&'static str, String)> {
-        if values.len() < self.column_names.len() {
-            return Err(("22P04", "missing data for a COPY column".into()));
-        }
-        if values.len() > self.column_names.len() {
-            return Err(("22P04", "extra data after last expected column".into()));
-        }
-        if self.header_pending {
-            self.header_pending = false;
-            return Ok(());
-        }
-        let mut fields = Vec::with_capacity(self.column_names.len());
-        for ((name, target_type), cell) in self
-            .column_names
-            .iter()
-            .zip(self.column_types.iter().copied())
-            .zip(values)
-        {
-            let val = match cell {
-                None => Value::Null,
-                Some(raw) => coerce_copy_cell(raw, target_type).map_err(|msg| ("22P02", msg))?,
-            };
-            fields.push((name.clone(), val));
-        }
-        self.rows.push(CreateRowInput {
-            collection: self.table.clone(),
-            fields,
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
-        });
-        Ok(())
+        Ok((self.column_names, self.rows))
     }
 
     fn drain_text_lines(&mut self, eof: bool) -> Result<(), (&'static str, String)> {
@@ -746,7 +733,13 @@ impl StreamingCopyDecoder {
 
             let line = std::str::from_utf8(line_bytes)
                 .map_err(|_| ("22021", "COPY data is not UTF-8".into()))?;
-            let mut parsed = Vec::with_capacity(expected_cols);
+            let skip_header = self.header_pending;
+            let mut row = if skip_header {
+                Vec::new()
+            } else {
+                Vec::with_capacity(expected_cols)
+            };
+            let mut col_idx = 0usize;
             // Split on unescaped `delim` bytes so custom delimiters escaped with
             // `\` (e.g. `azul\|verde` under `DELIMITER '|'`) stay inside a
             // single field while `azul\\|verde` splits cleanly after `\\`.
@@ -754,14 +747,22 @@ impl StreamingCopyDecoder {
             let mut idx = 0usize;
             while idx <= line_bytes.len() {
                 if idx == line_bytes.len() || line_bytes[idx] == delim {
-                    let raw_field = &line[field_start..idx];
-                    if raw_field == self.options.null_string {
-                        parsed.push(None);
-                    } else {
-                        let unescaped = unescape_pg_text_field(raw_field)
-                            .map_err(|msg| ("22P04", msg.to_string()))?;
-                        parsed.push(Some(unescaped));
+                    if col_idx >= expected_cols {
+                        return Err(("22P04", "extra data after last expected column".into()));
                     }
+                    let raw_field = &line[field_start..idx];
+                    if !skip_header {
+                        if raw_field == self.options.null_string {
+                            row.push(Value::Null);
+                        } else {
+                            let unescaped = unescape_pg_text_field(raw_field)
+                                .map_err(|msg| ("22P04", msg.to_string()))?;
+                            let val = coerce_copy_cell(unescaped, self.column_types[col_idx])
+                                .map_err(|msg| ("22P02", msg))?;
+                            row.push(val);
+                        }
+                    }
+                    col_idx += 1;
                     idx += 1;
                     field_start = idx;
                 } else if line_bytes[idx] == b'\\' {
@@ -772,8 +773,15 @@ impl StreamingCopyDecoder {
                     idx += 1;
                 }
             }
+            if col_idx < expected_cols {
+                return Err(("22P04", "missing data for a COPY column".into()));
+            }
             consumed += advance;
-            self.push_parsed_fields(parsed)?;
+            if skip_header {
+                self.header_pending = false;
+            } else {
+                self.rows.push(row);
+            }
         }
 
         if consumed > 0 {
@@ -788,6 +796,7 @@ impl StreamingCopyDecoder {
         let escape = self.options.escape;
         let expected_cols = self.column_names.len();
         let mut consumed = 0usize;
+        let mut quoted_buf: Vec<u8> = Vec::new();
 
         while consumed < self.carry.len() {
             let slice = &self.carry[consumed..];
@@ -824,13 +833,19 @@ impl StreamingCopyDecoder {
 
             // Try to parse one complete CSV record starting at `slice[0]`.
             let mut pos = 0usize;
-            let mut fields: Vec<Option<String>> = Vec::with_capacity(expected_cols);
+            let skip_header = self.header_pending;
+            let mut row: Vec<Value> = if skip_header {
+                Vec::new()
+            } else {
+                Vec::with_capacity(expected_cols)
+            };
+            let mut col_idx = 0usize;
             let mut record_complete = false;
 
             loop {
                 if pos < slice.len() && slice[pos] == quote {
                     pos += 1;
-                    let mut buf: Vec<u8> = Vec::new();
+                    quoted_buf.clear();
                     let mut closed = false;
                     while pos < slice.len() {
                         let b = slice[pos];
@@ -847,7 +862,7 @@ impl StreamingCopyDecoder {
                                     }
                                 }
                                 if slice[pos + 1] == quote {
-                                    buf.push(quote);
+                                    quoted_buf.push(quote);
                                     pos += 2;
                                     continue;
                                 }
@@ -855,7 +870,7 @@ impl StreamingCopyDecoder {
                                 closed = true;
                                 break;
                             }
-                            buf.push(b);
+                            quoted_buf.push(b);
                             pos += 1;
                         } else {
                             if b == escape {
@@ -873,10 +888,10 @@ impl StreamingCopyDecoder {
                                 // only escapes QUOTE or ESCAPE itself; before any
                                 // other byte the ESCAPE character stays literal.
                                 if next == quote || next == escape {
-                                    buf.push(next);
+                                    quoted_buf.push(next);
                                     pos += 2;
                                 } else {
-                                    buf.push(b);
+                                    quoted_buf.push(b);
                                     pos += 1;
                                 }
                                 continue;
@@ -886,7 +901,7 @@ impl StreamingCopyDecoder {
                                 closed = true;
                                 break;
                             }
-                            buf.push(b);
+                            quoted_buf.push(b);
                             pos += 1;
                         }
                     }
@@ -896,9 +911,20 @@ impl StreamingCopyDecoder {
                         }
                         break;
                     }
-                    let text = String::from_utf8(buf)
+                    let text = std::str::from_utf8(&quoted_buf)
                         .map_err(|_| ("22021", "COPY data is not UTF-8".into()))?;
-                    fields.push(Some(text));
+                    if col_idx >= expected_cols {
+                        return Err(("22P04", "extra data after last expected column".into()));
+                    }
+                    if !skip_header {
+                        let val = coerce_copy_cell(
+                            std::borrow::Cow::Borrowed(text),
+                            self.column_types[col_idx],
+                        )
+                        .map_err(|msg| ("22P02", msg))?;
+                        row.push(val);
+                    }
+                    col_idx += 1;
 
                     if pos >= slice.len() {
                         if eof {
@@ -952,11 +978,22 @@ impl StreamingCopyDecoder {
                     }
                     let text = std::str::from_utf8(&slice[start..pos])
                         .map_err(|_| ("22021", "COPY data is not UTF-8".into()))?;
-                    if text == self.options.null_string {
-                        fields.push(None);
-                    } else {
-                        fields.push(Some(text.to_string()));
+                    if col_idx >= expected_cols {
+                        return Err(("22P04", "extra data after last expected column".into()));
                     }
+                    if !skip_header {
+                        if text == self.options.null_string {
+                            row.push(Value::Null);
+                        } else {
+                            let val = coerce_copy_cell(
+                                std::borrow::Cow::Borrowed(text),
+                                self.column_types[col_idx],
+                            )
+                            .map_err(|msg| ("22P02", msg))?;
+                            row.push(val);
+                        }
+                    }
+                    col_idx += 1;
                     if pos >= slice.len() {
                         record_complete = true;
                         break;
@@ -994,8 +1031,15 @@ impl StreamingCopyDecoder {
             if !record_complete {
                 break;
             }
+            if col_idx < expected_cols {
+                return Err(("22P04", "missing data for a COPY column".into()));
+            }
             consumed += pos;
-            self.push_parsed_fields(fields)?;
+            if skip_header {
+                self.header_pending = false;
+            } else {
+                self.rows.push(row);
+            }
         }
 
         if consumed > 0 {
@@ -1104,7 +1148,8 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
     write_frame(stream, &BackendMessage::CopyIn(count)).await?;
     stream.flush().await?;
 
-    let mut decoder = StreamingCopyDecoder::new(table.clone(), column_names, column_types, options);
+    let mut decoder =
+        StreamingCopyDecoder::new(std::sync::Arc::new(column_names), column_types, options);
     let mut stream_error: Option<(&'static str, String)> = None;
 
     loop {
@@ -1141,21 +1186,18 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
         return send_error(stream, sqlstate, &message).await;
     }
 
-    let rows = match decoder.finish() {
-        Ok(rows) => rows,
+    let (column_names, rows) = match decoder.finish() {
+        Ok(pair) => pair,
         Err((sqlstate, message)) => return send_error(stream, sqlstate, &message).await,
     };
 
     let inserted = if rows.is_empty() {
         0
     } else {
-        let batch = CreateRowsBatchInput {
-            collection: table,
-            rows,
-            suppress_events: false,
-        };
         let result = run_runtime_blocking(|| {
-            execute_with_pg_auth_context(auth, || runtime.create_rows_batch_count(batch))
+            execute_with_pg_auth_context(auth, || {
+                runtime.create_rows_batch_columnar_count(table, column_names, rows, false)
+            })
         });
         match result {
             Ok(n) => n,
@@ -1292,17 +1334,13 @@ mod tests {
         cols: &[(&str, Option<DataType>)],
         options: CopyOptions,
     ) -> Result<Vec<Vec<Value>>, (&'static str, String)> {
-        let names = cols.iter().map(|(n, _)| (*n).to_string()).collect();
+        let names = std::sync::Arc::new(cols.iter().map(|(n, _)| (*n).to_string()).collect());
         let types = cols.iter().map(|(_, t)| *t).collect();
-        let mut dec = StreamingCopyDecoder::new("t".into(), names, types, options);
+        let mut dec = StreamingCopyDecoder::new(names, types, options);
         for chunk in chunks {
             dec.push_chunk(chunk)?;
         }
-        Ok(dec
-            .finish()?
-            .into_iter()
-            .map(|r| r.fields.into_iter().map(|(_, v)| v).collect())
-            .collect())
+        Ok(dec.finish()?.1)
     }
 
     #[test]
