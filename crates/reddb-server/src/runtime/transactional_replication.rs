@@ -161,6 +161,47 @@ impl RedDBRuntime {
         self.stage_logical_record(record, false)
     }
 
+    /// Stage or publish a batch of logical replication records in a single
+    /// outbox commit and a single `.redwal` / `LogicalWalSpool` durability
+    /// barrier instead of paying N per-row outbox + WAL syncs.
+    pub(super) fn stage_or_publish_logical_records(
+        &self,
+        mut records: Vec<ChangeRecord>,
+    ) -> RedDBResult<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        if records.len() == 1 {
+            return self.stage_or_publish_logical_record(records.pop().unwrap());
+        }
+        for record in &mut records {
+            self.capture_publication(record);
+        }
+        if let Some(xid) = self
+            .current_xid()
+            .filter(|_| UnifiedStore::deferred_store_wal_capture_active())
+        {
+            let mut pending = self.inner.pending_logical_records.lock();
+            let entry = pending.entry(current_connection_id()).or_default();
+            for record in records {
+                entry.push(xid, record)?;
+            }
+            return Ok(());
+        }
+        if self.inner.db.replication.is_none() {
+            return Ok(());
+        }
+        let store = self.inner.db.store();
+        let _storage = store.vault_publication_lock.lock();
+        let _publication = self.inner.logical_publication.lock();
+        self.persist_logical_outbox(records, 0, DeferredStoreWalActions::default())?;
+        self.recover_transactional_replication().map_err(|error| {
+            RedDBError::Internal(format!(
+                "commit is locally durable; replication publication is pending: {error}"
+            ))
+        })
+    }
+
     pub(super) fn stage_keyed_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
         let defer = COMMIT_RECEIPTS.with(|frames| {
             frames.borrow().last().is_some_and(|(owner, _, defer)| {
@@ -396,6 +437,7 @@ impl RedDBRuntime {
                 "transaction exceeds replication transport limit; ROLLBACK is required".into(),
             ));
         }
+        let last = records.last().expect("nonempty outbox").lsn;
         let payload = crate::serde_json::to_string(&payloads)
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         let mut outbox = UnifiedEntity::new(
@@ -414,6 +456,7 @@ impl RedDBRuntime {
                             "cdc_lsn".into(),
                             reddb_types::Value::UnsignedInteger(self.inner.cdc.current_lsn()),
                         ),
+                        ("last_lsn".into(), reddb_types::Value::UnsignedInteger(last)),
                     ]
                     .into_iter()
                     .collect(),
@@ -424,13 +467,47 @@ impl RedDBRuntime {
         outbox.set_xmin(outbox_xid);
         let action =
             StoreWalAction::upsert_entity(OUTBOX_COLLECTION, &outbox, None, store.format_version());
+        // Coalesce retirement of already-published outbox frontier rows into
+        // the SAME `.rdb` WAL write so steady-state commits do not pay an
+        // extra synchronous `store.delete(OUTBOX_COLLECTION, previous)` fsync.
+        let mut retired_deletes = Vec::new();
+        if let Some(primary) = &self.inner.db.replication {
+            let published_head = primary.current_logical_lsn();
+            if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
+                let _ = manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
+                    if !self.snapshot_manager().is_active(entity.xmin) {
+                        if let EntityData::Row(row) = &entity.data {
+                            let is_outbox =
+                                row.get_field("key").and_then(|v| v.as_text()) == Some(OUTBOX_KEY);
+                            let old_last_lsn = row.get_field("last_lsn").and_then(|v| match v {
+                                reddb_types::Value::UnsignedInteger(v) => Some(*v),
+                                _ => None,
+                            });
+                            if is_outbox
+                                && old_last_lsn.is_some_and(|old_lsn| old_lsn <= published_head)
+                            {
+                                retired_deletes.push(StoreWalAction::DeleteEntityRecord {
+                                    collection: OUTBOX_COLLECTION.into(),
+                                    entity_id: entity.id.raw(),
+                                });
+                            }
+                        }
+                    }
+                    true
+                });
+            }
+        }
         // The caller holds the checkpoint fence. Install the outbox privately,
-        // then persist it together with the transaction's data in one batch.
+        // then persist it together with the transaction's data and any
+        // already-published outbox retirements in one atomic WAL batch.
         store.get_or_create_collection(OUTBOX_COLLECTION);
         store
             .apply_replayed_action(&action, true)
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         actions.push(action);
+        for delete_action in &retired_deletes {
+            actions.push(delete_action.clone());
+        }
         replication_crash_point("before_wal");
         if let Err(error) = store.append_deferred_store_wal_actions(actions) {
             store
@@ -444,7 +521,11 @@ impl RedDBRuntime {
                 .map_err(|undo| RedDBError::Internal(undo.to_string()))?;
             return Err(RedDBError::Internal(error.to_string()));
         }
-        let last = records.last().expect("nonempty outbox").lsn;
+        // Apply retired outbox deletes in memory only after the atomic WAL
+        // batch containing the replacement frontier has succeeded.
+        for delete_action in &retired_deletes {
+            let _ = store.apply_replayed_action(delete_action, true);
+        }
         self.inner
             .logical_allocated_lsn
             .store(last, Ordering::Release);

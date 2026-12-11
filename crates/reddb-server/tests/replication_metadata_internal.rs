@@ -41,9 +41,12 @@ fn control_records_survive_process_exit_and_repeated_cold_boot_in_every_durabili
         let runtime = RedDBRuntime::with_options(options(Path::new(&path), &mode)).expect("child");
         runtime
             .ack_primary_replica_lsn_and_prune("replica-a", 42, 40, 0, 0)
-            .expect("persist ACK");
+            .expect("persist peer slot ACK");
         runtime
-            .record_failover_timeline_promotion("replica-a", 40)
+            .ack_primary_replica_lsn_and_prune("replica-promoted", 42, 40, 0, 0)
+            .expect("persist promoted candidate slot ACK");
+        runtime
+            .record_failover_timeline_promotion("replica-promoted", 40)
             .expect("promote");
         runtime
             .record_replica_relay_batch("replica-a", &[(1, b"record".to_vec())], 1)
@@ -67,6 +70,13 @@ fn control_records_survive_process_exit_and_repeated_cold_boot_in_every_durabili
                 .primary_replica_slot_catalog()
                 .expect("slots")
                 .expect("catalog");
+            assert!(
+                !catalog
+                    .slots
+                    .iter()
+                    .any(|slot| slot.replica_id == "replica-promoted"),
+                "promoted candidate must retire its own upstream slot"
+            );
             let slot = catalog
                 .slots
                 .iter()

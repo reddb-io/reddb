@@ -619,45 +619,76 @@ impl RedDBRuntime {
             self.inner.db.options().replication.role,
             ReplicationRole::Replica { .. }
         );
-        let replica_store = replica.then(|| self.inner.db.store());
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let applied = if let Some(store) = &replica_store {
-                // A long durable commit must not make the bookmark wait
-                // block past the caller's deadline.
-                if let Some(_publication) = store.vault_publication_lock.try_lock() {
-                    self.replica_replay_watermark()?
-                } else {
-                    None
-                }
-            } else {
-                Some(ReplicaReplayWatermark {
-                    term: self.current_replication_term(),
-                    first_lsn: 0,
-                    last_lsn: self.replication_commit_lsn(),
-                })
-            };
-            if let Some(applied) = applied {
+        let eval_watermark =
+            |applied: Option<ReplicaReplayWatermark>| -> Option<Result<(), BookmarkWaitError>> {
+                let applied = applied?;
                 if applied.term == bookmark.term() {
                     if bookmark.commit_lsn() < applied.first_lsn {
-                        return Ok(Err(BookmarkWaitError::BeforeVerifiedReplay {
+                        return Some(Err(BookmarkWaitError::BeforeVerifiedReplay {
                             target_lsn: bookmark.commit_lsn(),
                             first_lsn: applied.first_lsn,
                             term: applied.term,
                         }));
                     }
                     if applied.last_lsn >= bookmark.commit_lsn() {
-                        return Ok(Ok(()));
+                        return Some(Ok(()));
                     }
                 }
                 // A primary cannot change term without restarting. A replica
                 // can still catch up to a newer term while this call waits.
                 if applied.term > bookmark.term() || (!replica && applied.term != bookmark.term()) {
-                    return Ok(Err(BookmarkWaitError::TermMismatch {
+                    return Some(Err(BookmarkWaitError::TermMismatch {
                         target_term: bookmark.term(),
                         applied_term: applied.term,
                     }));
                 }
+                None
+            };
+
+        let deadline = std::time::Instant::now() + timeout;
+        if !replica {
+            loop {
+                let applied = Some(ReplicaReplayWatermark {
+                    term: self.current_replication_term(),
+                    first_lsn: 0,
+                    last_lsn: self.replication_commit_lsn(),
+                });
+                if let Some(outcome) = eval_watermark(applied) {
+                    return Ok(outcome);
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Ok(Err(BookmarkWaitError::Timeout {
+                        target_lsn: bookmark.commit_lsn(),
+                        applied_lsn: applied.map_or(0, |applied| applied.last_lsn),
+                    }));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+            }
+        }
+
+        let store = self.inner.db.store();
+        let (signal_lock, signal_cvar) = &*self.inner.replica_watermark_signal;
+        // Fast-path + condvar wait: avoids 5ms polling jitter, avoids acquiring
+        // `vault_publication_lock`, and avoids JSON parsing per wait tick.
+        loop {
+            let cached = *signal_lock.lock();
+            let applied = match cached {
+                Some(wm) => Some(wm),
+                None => {
+                    // Populate lazily from durable config (e.g. immediately
+                    // after boot or in tests that seed `replayed_wal` directly).
+                    // Never block past `deadline` behind a long durable commit.
+                    if let Some(_publication) = store.vault_publication_lock.try_lock() {
+                        self.replica_replay_watermark()?
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(outcome) = eval_watermark(applied) {
+                return Ok(outcome);
             }
             let now = std::time::Instant::now();
             if now >= deadline {
@@ -667,7 +698,19 @@ impl RedDBRuntime {
                 }));
             }
             let remaining = deadline.saturating_duration_since(now);
-            std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+            let mut guard = signal_lock.lock();
+            // Re-check under the signal lock before parking so a concurrent
+            // `publish_replica_watermark` notification cannot be missed.
+            if let Some(outcome) = eval_watermark(*guard) {
+                return Ok(outcome);
+            }
+            // Cap each wait slice at 50ms so even synthetic tests that mutate
+            // `red.config` directly without `publish_replica_watermark` still
+            // observe progress while real replicas wake in microseconds.
+            signal_cvar.wait_for(
+                &mut guard,
+                remaining.min(std::time::Duration::from_millis(50)),
+            );
         }
     }
 

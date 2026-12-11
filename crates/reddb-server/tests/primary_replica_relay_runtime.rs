@@ -311,3 +311,100 @@ fn replica_relay_runtime_crash_child() -> ExitCode {
     let _ = runtime.record_replica_relay_batch("replica-a", &[(2, b"second".to_vec())], 2);
     ExitCode::from(1)
 }
+
+#[test]
+fn replica_relay_records_and_validates_on_promoted_timeline_ge_2() {
+    let data_path = primary_replica_file::temp_data_path("replica_relay_timeline_2");
+    let runtime =
+        RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
+    runtime
+        .record_failover_timeline_promotion("old-primary", 10)
+        .expect("promote timeline to 2");
+
+    runtime
+        .record_replica_relay_batch("replica-tl2", &[(11, b"tl2-rec-1".to_vec())], 11)
+        .expect("record relay batch on timeline 2");
+    runtime
+        .record_replica_relay_batch("replica-tl2", &[(12, b"tl2-rec-2".to_vec())], 12)
+        .expect("record second relay batch on timeline 2");
+
+    let manifest = runtime
+        .replica_relay_manifest("replica-tl2")
+        .expect("read manifest")
+        .expect("manifest present");
+    assert_eq!(manifest.timeline, reddb_file::TimelineId(2));
+    assert_eq!(manifest.applied_lsn, 12);
+    assert_eq!(manifest.segments.len(), 2);
+
+    // Promotion on timeline 2 must validate the timeline-2 relay segments cleanly.
+    let history = runtime
+        .record_failover_timeline_promotion("replica-tl2", 12)
+        .expect("promote timeline 2 -> 3");
+    assert_eq!(history.current(), Some(reddb_file::TimelineId(3)));
+
+    drop(runtime);
+    primary_replica_file::cleanup(&data_path);
+}
+
+#[test]
+fn replica_relay_prunes_oldest_applied_segments_above_cap() {
+    let data_path = primary_replica_file::temp_data_path("replica_relay_bounded_pruning");
+    let runtime =
+        RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
+    // SAFETY: unique process-local cap test; restored before exit.
+    unsafe {
+        std::env::set_var("RED_REPLICA_RELAY_MAX_SEGMENTS", "3");
+    }
+    let mut created_paths = Vec::new();
+    let relay_dir = runtime
+        .primary_replica_file_plan()
+        .expect("file plan")
+        .relay_dir("replica-cap");
+    for lsn in 1..=8u64 {
+        runtime
+            .record_replica_relay_batch(
+                "replica-cap",
+                &[(lsn, format!("rec-{lsn}").into_bytes())],
+                lsn,
+            )
+            .expect("record relay batch");
+        created_paths
+            .push(relay_dir.join(reddb_file::layout::relay_segment_relative_path(lsn, lsn)));
+    }
+    unsafe {
+        std::env::remove_var("RED_REPLICA_RELAY_MAX_SEGMENTS");
+    }
+
+    let manifest = runtime
+        .replica_relay_manifest("replica-cap")
+        .expect("read manifest")
+        .expect("manifest present");
+    assert_eq!(
+        manifest.segments.len(),
+        3,
+        "manifest must be capped to RED_REPLICA_RELAY_MAX_SEGMENTS"
+    );
+    assert_eq!(manifest.segments[0].start_lsn, 6);
+    assert_eq!(manifest.segments[2].end_lsn, 8);
+    assert_eq!(manifest.applied_lsn, 8);
+    for (idx, path) in created_paths.iter().enumerate() {
+        let lsn = idx + 1;
+        if lsn <= 5 {
+            assert!(
+                !path.exists(),
+                "pruned relay segment for lsn {lsn} should be deleted from disk"
+            );
+        } else {
+            assert!(
+                path.exists(),
+                "retained relay segment for lsn {lsn} must remain on disk"
+            );
+        }
+    }
+    manifest
+        .validate_segments(&relay_dir)
+        .expect("retained segments must validate cleanly");
+
+    drop(runtime);
+    primary_replica_file::cleanup(&data_path);
+}

@@ -8,6 +8,7 @@ use std::thread::{Builder, JoinHandle};
 #[derive(Default)]
 pub(super) struct RuntimeBackgroundTasks {
     stopped: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
     workers: parking_lot::Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -17,18 +18,28 @@ impl RuntimeBackgroundTasks {
         builder: Builder,
         work: impl FnOnce(Arc<AtomicBool>) + Send + 'static,
     ) {
+        self.spawn_cancellable(builder, move |stopped, _notify| work(stopped));
+    }
+
+    pub(super) fn spawn_cancellable(
+        &self,
+        builder: Builder,
+        work: impl FnOnce(Arc<AtomicBool>, Arc<tokio::sync::Notify>) + Send + 'static,
+    ) {
         let mut workers = self.workers.lock();
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
         let stopped = Arc::clone(&self.stopped);
-        if let Ok(worker) = builder.spawn(move || work(stopped)) {
+        let notify = Arc::clone(&self.shutdown_notify);
+        if let Ok(worker) = builder.spawn(move || work(stopped, notify)) {
             workers.push(worker);
         }
     }
 
     pub(super) fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
         let workers = {
             let mut workers = self.workers.lock();
             for worker in workers.iter() {

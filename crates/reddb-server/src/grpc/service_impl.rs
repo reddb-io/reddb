@@ -96,11 +96,33 @@ fn attach_basebackup_snapshot_fields(
 }
 
 fn replication_snapshot_token_lsn(token: &str) -> Option<u64> {
-    let mut parts = token.split(':');
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("snapshot"), Some(_replica_id), Some(lsn), Some(_bytes)) => lsn.parse().ok(),
-        _ => None,
+    let rest = token.strip_prefix("snapshot:")?;
+    // Standard 5-field format: snapshot:<replica_id>:<lsn>:<bytes>:<uuid>
+    // Legacy 4-field format:   snapshot:<replica_id>:<lsn>:<bytes>
+    // Parse from the right so replica_id may legally contain ':' (e.g. host:port).
+    let mut rparts = rest.rsplitn(4, ':');
+    let last = rparts.next()?;
+    let second_last = rparts.next()?;
+    let third_last = rparts.next()?;
+    if let Some(replica_id) = rparts.next() {
+        if !replica_id.is_empty()
+            && !last.is_empty()
+            && !last.bytes().all(|b| b.is_ascii_digit())
+            && second_last.parse::<u64>().is_ok()
+        {
+            if let Ok(lsn) = third_last.parse::<u64>() {
+                return Some(lsn);
+            }
+        }
     }
+    let mut rparts3 = rest.rsplitn(3, ':');
+    let bytes = rparts3.next()?;
+    let lsn = rparts3.next()?;
+    let replica_id = rparts3.next()?;
+    if !replica_id.is_empty() && bytes.parse::<u64>().is_ok() {
+        return lsn.parse().ok();
+    }
+    None
 }
 
 fn file_catchup_mode_to_wire(
@@ -402,12 +424,38 @@ async fn prepare_wal_pull(
     })
 }
 
+fn try_read_wal_records_from_ram(
+    primary: &crate::replication::primary::PrimaryReplication,
+    since_lsn: u64,
+    max_count: usize,
+    max_payload_bytes: usize,
+) -> Option<Vec<(u64, Arc<[u8]>)>> {
+    if primary.logical_wal_spool.is_none() {
+        return Some(primary.wal_buffer.read_since_shared_bounded(
+            since_lsn,
+            max_count,
+            max_payload_bytes,
+        ));
+    }
+    if primary.wal_buffer.current_lsn() < primary.current_logical_lsn() {
+        return None;
+    }
+    primary
+        .wal_buffer
+        .read_since_shared_bounded_if_covered(since_lsn, max_count, max_payload_bytes)
+}
+
 fn read_wal_records_bounded(
     primary: &crate::replication::primary::PrimaryReplication,
     since_lsn: u64,
     max_count: usize,
     max_payload_bytes: usize,
 ) -> Result<Vec<(u64, Arc<[u8]>)>, Status> {
+    if let Some(records) =
+        try_read_wal_records_from_ram(primary, since_lsn, max_count, max_payload_bytes)
+    {
+        return Ok(records);
+    }
     if let Some(spool) = &primary.logical_wal_spool {
         return spool
             .read_since_bounded(since_lsn, max_count, max_payload_bytes)
@@ -422,6 +470,25 @@ fn read_wal_records_bounded(
     Ok(primary
         .wal_buffer
         .read_since_shared_bounded(since_lsn, max_count, max_payload_bytes))
+}
+
+async fn read_wal_records_fast_or_blocking(
+    runtime: &RedDBRuntime,
+    primary: &Arc<crate::replication::primary::PrimaryReplication>,
+    since_lsn: u64,
+    max_count: usize,
+    max_payload_bytes: usize,
+) -> Result<Vec<(u64, Arc<[u8]>)>, Status> {
+    if let Some(records) =
+        try_read_wal_records_from_ram(primary, since_lsn, max_count, max_payload_bytes)
+    {
+        return Ok(records);
+    }
+    let primary_for_read = Arc::clone(primary);
+    grpc_spawn_blocking_admitted(runtime, &primary.wal_read_admission, move || {
+        read_wal_records_bounded(&primary_for_read, since_lsn, max_count, max_payload_bytes)
+    })
+    .await?
 }
 
 fn grpc_wal_record(lsn: u64, data: Arc<[u8]>) -> GrpcWalStreamRecord {
@@ -3309,6 +3376,10 @@ impl RedDb for GrpcRuntime {
 
         let max_count = usize::try_from(request.max_count)
             .map_err(|_| Status::invalid_argument("max_count is too large"))?;
+        let await_data = request.await_data;
+        let await_timeout =
+            std::time::Duration::from_millis(request.await_timeout_ms.clamp(1, 30_000));
+        let open_term = request.term;
         let open = reddb_wire::replication::WalStreamOpen {
             since_lsn: request.since_lsn,
             max_count,
@@ -3316,8 +3387,8 @@ impl RedDb for GrpcRuntime {
             installed_snapshot_token: request
                 .installed_snapshot_token
                 .filter(|token| !token.is_empty()),
-            term: request.term,
-            await_data: request.await_data,
+            term: open_term,
+            await_data,
             await_timeout_ms: request.await_timeout_ms,
         };
         let routing_endpoints = validated_routing_endpoints(request.routing_endpoints);
@@ -3326,7 +3397,7 @@ impl RedDb for GrpcRuntime {
         let primary_endpoints: std::collections::HashMap<String, String> =
             self.runtime.routing_endpoints().into_iter().collect();
         let catchup = grpc_wal_catchup(prepared.catchup.as_ref());
-        let metadata_probe = GrpcWalStreamChunk {
+        let mut metadata_probe = GrpcWalStreamChunk {
             version: WAL_STREAM_VERSION,
             records: Vec::new(),
             current_lsn: prepared.current_lsn,
@@ -3347,31 +3418,31 @@ impl RedDb for GrpcRuntime {
         let primary = prepared.primary;
         let replica_id = prepared.replica_id;
         let mut since_lsn = prepared.since_lsn;
-        let mut remaining_count = prepared.max_count;
+        let batch_max_count = prepared.max_count;
+        let mut remaining_count = batch_max_count;
         let max_payload_bytes = max_chunk_bytes.saturating_sub(metadata_bytes);
-        let primary_for_read = Arc::clone(&primary);
         let first_records = if metadata_probe.needs_rebootstrap {
             Vec::new()
         } else {
-            grpc_spawn_blocking_admitted(&self.runtime, &primary.wal_read_admission, move || {
-                read_wal_records_bounded(
-                    &primary_for_read,
-                    since_lsn,
-                    remaining_count,
-                    max_payload_bytes,
-                )
-            })
-            .await??
+            read_wal_records_fast_or_blocking(
+                &self.runtime,
+                &primary,
+                since_lsn,
+                remaining_count,
+                max_payload_bytes,
+            )
+            .await?
         };
         let mut pending = std::collections::VecDeque::from(first_records);
         let first_chunk = take_wal_stream_chunk(&metadata_probe, &mut pending, max_chunk_bytes)?;
         let runtime = self.runtime.clone();
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
         tokio::spawn(async move {
             let mut next_chunk = first_chunk;
             loop {
                 let sent_count = next_chunk.records.len();
                 let max_sent_lsn = next_chunk.records.last().map(|record| record.lsn);
+                let is_rebootstrap = next_chunk.needs_rebootstrap;
                 let Ok(permit) = tx.reserve().await else {
                     return;
                 };
@@ -3379,39 +3450,118 @@ impl RedDb for GrpcRuntime {
                 if let (Some(replica_id), Some(lsn)) = (&replica_id, max_sent_lsn) {
                     primary.note_replica_pull(replica_id, lsn);
                 }
-                if sent_count == 0 {
+                if sent_count == 0 || is_rebootstrap {
                     return;
                 }
                 since_lsn = max_sent_lsn.unwrap_or(since_lsn);
                 remaining_count = remaining_count.saturating_sub(sent_count);
                 if remaining_count == 0 {
-                    return;
+                    if !await_data {
+                        return;
+                    }
+                    remaining_count = batch_max_count;
                 }
                 if pending.is_empty() {
-                    let primary_for_read = Arc::clone(&primary);
-                    pending = match grpc_spawn_blocking_admitted(
+                    let fetched = match read_wal_records_fast_or_blocking(
                         &runtime,
-                        &primary.wal_read_admission,
-                        move || {
-                            read_wal_records_bounded(
-                                &primary_for_read,
-                                since_lsn,
-                                remaining_count,
-                                max_payload_bytes,
-                            )
-                        },
+                        &primary,
+                        since_lsn,
+                        remaining_count,
+                        max_payload_bytes,
                     )
                     .await
                     {
-                        Ok(Ok(records)) => std::collections::VecDeque::from(records),
-                        Ok(Err(error)) | Err(error) => {
+                        Ok(records) => records,
+                        Err(error) => {
                             let _ = tx.send(Err(error)).await;
                             return;
                         }
                     };
-                }
-                if pending.is_empty() {
-                    return;
+                    pending = std::collections::VecDeque::from(fetched);
+                    if pending.is_empty() {
+                        if !await_data {
+                            return;
+                        }
+                        tokio::select! {
+                            _ = tx.closed() => return,
+                            _ = primary.await_logical_lsn_after(since_lsn, await_timeout) => {}
+                        }
+                        if tx.is_closed() {
+                            return;
+                        }
+                        if runtime.current_replication_term() != open_term {
+                            let _ = tx
+                                .send(Err(Status::failed_precondition(format!(
+                                    "replication stream term {open_term} no longer matches primary term {}",
+                                    runtime.current_replication_term()
+                                ))))
+                                .await;
+                            return;
+                        }
+                        let current_lsn = primary.current_logical_lsn();
+                        let oldest_available_lsn = primary
+                            .logical_wal_spool
+                            .as_ref()
+                            .and_then(|spool| spool.oldest_lsn().ok().flatten())
+                            .or_else(|| primary.wal_buffer.oldest_lsn());
+                        metadata_probe.current_lsn = current_lsn;
+                        metadata_probe.oldest_available_lsn = oldest_available_lsn;
+                        metadata_probe.partial_resync_count = primary.partial_resync_count();
+                        if let Some(id) = &replica_id {
+                            if let Some(cause) =
+                                primary.slot_rebootstrap_reason(id, since_lsn, oldest_available_lsn)
+                            {
+                                primary.set_replica_rebootstrapping(id, true);
+                                let available_from_lsn =
+                                    oldest_available_lsn.unwrap_or(current_lsn);
+                                let catchup = runtime
+                                    .primary_replica_catchup_mode(available_from_lsn, since_lsn)
+                                    .ok()
+                                    .flatten()
+                                    .map(|mode| reddb_wire::replication::CatchupModeReply {
+                                        mode: file_catchup_mode_to_wire(mode),
+                                        available_from_lsn: Some(available_from_lsn),
+                                        replica_lsn: Some(since_lsn),
+                                        reason: Some(cause.as_str().to_string()),
+                                    });
+                                metadata_probe.needs_rebootstrap = true;
+                                metadata_probe.invalidation_reason =
+                                    Some(cause.as_str().to_string());
+                                metadata_probe.catchup = grpc_wal_catchup(catchup.as_ref());
+                                next_chunk = metadata_probe.clone();
+                                continue;
+                            }
+                        }
+                        if current_lsn <= since_lsn {
+                            return;
+                        }
+                        let fetched = match read_wal_records_fast_or_blocking(
+                            &runtime,
+                            &primary,
+                            since_lsn,
+                            remaining_count,
+                            max_payload_bytes,
+                        )
+                        .await
+                        {
+                            Ok(records) => records,
+                            Err(error) => {
+                                let _ = tx.send(Err(error)).await;
+                                return;
+                            }
+                        };
+                        pending = std::collections::VecDeque::from(fetched);
+                        if pending.is_empty() {
+                            return;
+                        }
+                    } else {
+                        metadata_probe.current_lsn = primary.current_logical_lsn();
+                        metadata_probe.oldest_available_lsn = primary
+                            .logical_wal_spool
+                            .as_ref()
+                            .and_then(|spool| spool.oldest_lsn().ok().flatten())
+                            .or_else(|| primary.wal_buffer.oldest_lsn());
+                    }
                 }
                 next_chunk =
                     match take_wal_stream_chunk(&metadata_probe, &mut pending, max_chunk_bytes) {
@@ -3550,30 +3700,17 @@ impl RedDb for GrpcRuntime {
                 .or_else(|| repl.wal_buffer.oldest_lsn());
         }
 
-        // Fan-out reads share ref-counted payloads: the in-memory buffer
-        // path hands back `Arc<[u8]>` clones (no per-replica byte copy,
-        // issue #832); the spool path wraps each freshly-read record in an
-        // `Arc` so both branches feed the same encoding loop.
-        let primary_for_read = Arc::clone(repl);
-        let records =
-            grpc_spawn_blocking_admitted(&self.runtime, &repl.wal_read_admission, move || {
-                if let Some(spool) = &primary_for_read.logical_wal_spool {
-                    spool
-                        .read_since(since_lsn, max_count)
-                        .map(|records| {
-                            records
-                                .into_iter()
-                                .map(|(lsn, data)| (lsn, Arc::from(data.into_boxed_slice())))
-                                .collect()
-                        })
-                        .map_err(|err| crate::grpc::control_support::internal_status(&err))
-                } else {
-                    Ok(primary_for_read
-                        .wal_buffer
-                        .read_since_shared(since_lsn, max_count))
-                }
-            })
-            .await??;
+        // Fan-out reads share ref-counted payloads: caught-up replicas read
+        // straight from the in-memory WAL buffer without disk I/O (issue #832),
+        // falling back to the durable spool only when lagging beyond RAM.
+        let records = read_wal_records_fast_or_blocking(
+            &self.runtime,
+            repl,
+            since_lsn,
+            max_count,
+            usize::MAX,
+        )
+        .await?;
         let mut entries = Vec::with_capacity(records.len());
         let mut max_sent_lsn = since_lsn;
         // JSON hex doubles each payload; reserve envelope/protobuf/routing
@@ -3642,7 +3779,7 @@ impl RedDb for GrpcRuntime {
             None
         };
         let db = self.runtime.db();
-        db.replication.as_ref().ok_or_else(|| {
+        let primary = db.replication.clone().ok_or_else(|| {
             Status::failed_precondition("this instance is not a replication primary")
         })?;
 
@@ -3664,15 +3801,20 @@ impl RedDb for GrpcRuntime {
         let apply_errors_total = ack.apply_errors_total;
         let divergence_total = ack.divergence_total;
 
-        self.runtime
-            .ack_primary_replica_lsn_and_prune(
-                &effective_replica_id,
-                applied_lsn,
-                durable_lsn,
-                apply_errors_total,
-                divergence_total,
-            )
-            .map_err(to_status)?;
+        let runtime = self.runtime.clone();
+        let replica_id_for_ack = effective_replica_id.clone();
+        grpc_spawn_blocking_admitted(&self.runtime, &primary.wal_read_admission, move || {
+            runtime
+                .ack_primary_replica_lsn_from_rpc(
+                    &replica_id_for_ack,
+                    applied_lsn,
+                    durable_lsn,
+                    apply_errors_total,
+                    divergence_total,
+                )
+                .map_err(to_status)
+        })
+        .await??;
 
         let reply = reddb_wire::replication::WalStreamAckReply::from_ack(
             &reddb_wire::replication::WalStreamAck {
@@ -3714,136 +3856,233 @@ impl RedDb for GrpcRuntime {
             snapshot_metadata_string(request.metadata(), "x-reddb-snapshot-token")?;
         let resumed_snapshot_transfer = requested_snapshot_token.is_some();
         let db = self.runtime.db();
-
-        let repl = db.replication.as_ref().ok_or_else(|| {
+        let repl = db.replication.clone().ok_or_else(|| {
             Status::failed_precondition("this instance is not a replication primary")
         })?;
-        // Pin a replication slot for this replica at bootstrap start so the WAL
-        // frontier it needs is retained until catch-up finishes (issue #830 —
-        // kills the initial-sync-vs-retention race that produces stalled_gap).
-        let slot_restart_lsn = repl.register_replica(replica_id.clone());
+        let runtime = self.runtime.clone();
+        let admission = repl.wal_read_admission.clone();
+        let payload = grpc_spawn_blocking_admitted(&self.runtime, &admission, move || {
+            use std::io::{Read, Seek, SeekFrom};
 
-        // Keep the native image and its logical cursor on one publication
-        // boundary. The pager owns the lifetime file lock; a second handle
-        // cannot read that live file on Windows.
-        let store = db.store();
-        let publication = store.vault_publication_lock.lock();
-        let snapshot = self
-            .runtime
-            .capture_serverless_snapshot()
-            .map_err(to_status)?;
+            // Pin a replication slot for this replica at bootstrap start so the WAL
+            // frontier it needs is retained until catch-up finishes (issue #830 —
+            // kills the initial-sync-vs-retention race that produces stalled_gap).
+            let slot_restart_lsn = repl.register_replica(replica_id.clone());
 
-        let snapshot_lsn = repl
-            .logical_wal_spool
-            .as_ref()
-            .map(|spool| spool.current_lsn())
-            .unwrap_or_else(|| repl.wal_buffer.current_lsn());
-        let basebackup_chunk_bytes = snapshot_max_bytes.unwrap_or(4 * 1024 * 1024).max(1);
-        let resumed_basebackup_lsn = requested_snapshot_token
-            .as_deref()
-            .and_then(replication_snapshot_token_lsn);
-        let basebackup_manifest = if let Some(checkpoint_lsn) = resumed_basebackup_lsn {
-            if let Some(plan) = self.runtime.primary_replica_file_plan() {
-                let backup = reddb_file::BaseBackupPlan::new(
-                    reddb_file::TimelineId::initial(),
-                    0,
-                    checkpoint_lsn,
-                );
-                Some(
-                    reddb_file::PrimaryReplicaBaseBackupManifest::read_from_path(
-                        plan.basebackup_path(&backup),
-                    )
+            let basebackup_chunk_bytes = snapshot_max_bytes.unwrap_or(4 * 1024 * 1024).max(1);
+            let resumed_basebackup_lsn = requested_snapshot_token
+                .as_deref()
+                .and_then(replication_snapshot_token_lsn);
+            let file_plan = runtime.primary_replica_file_plan();
+
+            // Fast path for resumed chunked transfers: serve directly from the
+            // pinned snapshot file without taking `vault_publication_lock`,
+            // re-capturing the live DB, or failing if the live DB shrank.
+            let pinned_chunk = match (requested_snapshot_token.as_deref(), snapshot_max_bytes) {
+                (Some(token), Some(max_bytes)) => repl
+                    .read_pinned_snapshot_chunk(token, &replica_id, snapshot_offset, max_bytes)
                     .map_err(|err| {
-                        Status::failed_precondition(format!(
-                            "snapshot token basebackup is not available: {err}"
-                        ))
+                        if err.kind() == std::io::ErrorKind::InvalidInput {
+                            Status::invalid_argument(err.to_string())
+                        } else {
+                            crate::grpc::control_support::internal_status(&err)
+                        }
                     })?,
-                )
-            } else {
-                None
-            }
-        } else {
-            self.runtime
-                .create_primary_replica_basebackup(basebackup_chunk_bytes)
-                .map_err(to_status)?
-        };
+                _ => None,
+            };
 
-        let mut chunk =
-            reddb_wire::replication::BaseBackupChunk::new(replica_id.clone(), slot_restart_lsn);
-        chunk.snapshot_lsn = Some(snapshot_lsn);
-        if let Some(manifest) = &basebackup_manifest {
-            if let Some(plan) = self.runtime.primary_replica_file_plan() {
-                attach_basebackup_snapshot_fields(
-                    &mut chunk,
-                    manifest,
-                    &plan.basebackup_dir(),
-                    snapshot_offset,
-                )?;
-            }
-        }
-        if let Some(path) = db.path() {
-            let bytes = std::fs::read(snapshot.path())
-                .map_err(|e| crate::grpc::control_support::internal_status(&e))?;
-            // A resumable snapshot token is keyed to the replica, the pinned
-            // snapshot LSN, and the total size so a resuming caller is matched
-            // to the same byte stream it started.
-            let token_lsn = basebackup_manifest
-                .as_ref()
-                .map(|manifest| manifest.checkpoint_lsn)
-                .unwrap_or(snapshot_lsn);
-            let snapshot_token = requested_snapshot_token.unwrap_or_else(|| {
-                format!(
-                    "snapshot:{replica_id}:{token_lsn}:{}:{}",
-                    bytes.len(),
-                    crate::crypto::uuid::Uuid::new_v4()
-                )
-            });
-            if let Some(manifest) = &basebackup_manifest {
-                repl.record_replica_rebootstrap_snapshot(
-                    &replica_id,
-                    &snapshot_token,
-                    manifest.timeline,
-                    manifest.checkpoint_lsn,
-                    resumed_snapshot_transfer,
-                )
-                .map_err(|error| Status::failed_precondition(error.to_string()))?;
-            }
-            chunk.snapshot_token = Some(snapshot_token);
-            chunk.snapshot_total_bytes = Some(bytes.len() as u64);
-            chunk.snapshot_path = Some(path.display().to_string());
-
-            if let Some(max_bytes) = snapshot_max_bytes {
-                // Chunked, resumable transfer: serve [offset, offset+max_bytes)
-                // and tell the caller where to resume from next.
-                let max_bytes = max_bytes.max(1);
-                if snapshot_offset > bytes.len() {
-                    return Err(Status::invalid_argument(
-                        "x-reddb-snapshot-offset is beyond snapshot size",
-                    ));
+            if let Some((chunk_bytes, total_bytes, snapshot_lsn)) = pinned_chunk {
+                let basebackup_manifest = match (resumed_basebackup_lsn, &file_plan) {
+                    (Some(checkpoint_lsn), Some(plan)) => {
+                        let backup =
+                            reddb_file::BaseBackupPlan::new(plan.timeline, 0, checkpoint_lsn);
+                        Some(
+                            reddb_file::PrimaryReplicaBaseBackupManifest::read_from_path(
+                                plan.basebackup_path(&backup),
+                            )
+                            .map_err(|err| {
+                                Status::failed_precondition(format!(
+                                    "snapshot token basebackup is not available: {err}"
+                                ))
+                            })?,
+                        )
+                    }
+                    _ => None,
+                };
+                let mut chunk = reddb_wire::replication::BaseBackupChunk::new(
+                    replica_id.clone(),
+                    slot_restart_lsn,
+                );
+                chunk.snapshot_lsn = Some(snapshot_lsn);
+                if let (Some(manifest), Some(plan)) = (&basebackup_manifest, &file_plan) {
+                    attach_basebackup_snapshot_fields(
+                        &mut chunk,
+                        manifest,
+                        &plan.basebackup_dir(),
+                        snapshot_offset,
+                    )?;
                 }
-                let next_offset = snapshot_offset.saturating_add(max_bytes).min(bytes.len());
-                chunk.snapshot_offset = snapshot_offset as u64;
-                chunk.snapshot_chunk = Some(bytes[snapshot_offset..next_offset].to_vec());
-                chunk.next_snapshot_offset = Some(next_offset as u64);
-                chunk.snapshot_complete = next_offset == bytes.len();
-            } else {
-                // Legacy whole-snapshot envelope (plus sidecars) for callers
-                // that do not opt into chunked transfer.
-                chunk.snapshot_hex = Some(bytes);
-                chunk.snapshot_offset = 0;
-                chunk.next_snapshot_offset = chunk.snapshot_total_bytes;
-                chunk.snapshot_complete = true;
-
-                chunk.metadata_binary = read_snapshot_sidecar(
-                    &crate::physical::PhysicalMetadataFile::metadata_binary_path_for(path),
-                )?;
-                chunk.metadata_json = read_snapshot_sidecar(
-                    &crate::physical::PhysicalMetadataFile::metadata_path_for(path),
-                )?;
+                if let Some(path) = db.path() {
+                    let snapshot_token = requested_snapshot_token
+                        .expect("invariant: pinned chunk requires requested token");
+                    if let Some(manifest) = &basebackup_manifest {
+                        repl.record_replica_rebootstrap_snapshot(
+                            &replica_id,
+                            &snapshot_token,
+                            manifest.timeline,
+                            manifest.checkpoint_lsn,
+                            resumed_snapshot_transfer,
+                        )
+                        .map_err(|error| Status::failed_precondition(error.to_string()))?;
+                    }
+                    let next_offset =
+                        (snapshot_offset as u64).saturating_add(chunk_bytes.len() as u64);
+                    chunk.snapshot_token = Some(snapshot_token);
+                    chunk.snapshot_total_bytes = Some(total_bytes);
+                    chunk.snapshot_path = Some(path.display().to_string());
+                    chunk.snapshot_offset = snapshot_offset as u64;
+                    chunk.snapshot_chunk = Some(chunk_bytes);
+                    chunk.next_snapshot_offset = Some(next_offset);
+                    chunk.snapshot_complete = next_offset == total_bytes;
+                }
+                return Ok::<Vec<u8>, Status>(chunk.encode_json());
             }
-        }
-        drop(publication);
-        let payload = chunk.encode_json();
+
+            // Keep the native image and its logical cursor on one publication
+            // boundary. The pager owns the lifetime file lock; a second handle
+            // cannot read that live file on Windows.
+            let store = db.store();
+            let publication = store.vault_publication_lock.lock();
+            let snapshot = runtime.capture_serverless_snapshot().map_err(to_status)?;
+
+            let snapshot_lsn = repl
+                .logical_wal_spool
+                .as_ref()
+                .map(|spool| spool.current_lsn())
+                .unwrap_or_else(|| repl.wal_buffer.current_lsn());
+            let basebackup_manifest = if let Some(checkpoint_lsn) = resumed_basebackup_lsn {
+                if let Some(plan) = runtime.primary_replica_file_plan() {
+                    let backup = reddb_file::BaseBackupPlan::new(plan.timeline, 0, checkpoint_lsn);
+                    Some(
+                        reddb_file::PrimaryReplicaBaseBackupManifest::read_from_path(
+                            plan.basebackup_path(&backup),
+                        )
+                        .map_err(|err| {
+                            Status::failed_precondition(format!(
+                                "snapshot token basebackup is not available: {err}"
+                            ))
+                        })?,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                runtime
+                    .create_primary_replica_basebackup(basebackup_chunk_bytes)
+                    .map_err(to_status)?
+            };
+
+            let mut chunk =
+                reddb_wire::replication::BaseBackupChunk::new(replica_id.clone(), slot_restart_lsn);
+            chunk.snapshot_lsn = Some(snapshot_lsn);
+            if let Some(manifest) = &basebackup_manifest {
+                if let Some(plan) = runtime.primary_replica_file_plan() {
+                    attach_basebackup_snapshot_fields(
+                        &mut chunk,
+                        manifest,
+                        &plan.basebackup_dir(),
+                        snapshot_offset,
+                    )?;
+                }
+            }
+            let mut pin_after_release: Option<(String, u64)> = None;
+            if let Some(path) = db.path() {
+                let total_bytes = std::fs::metadata(snapshot.path())
+                    .map_err(|e| crate::grpc::control_support::internal_status(&e))?
+                    .len();
+                let token_lsn = basebackup_manifest
+                    .as_ref()
+                    .map(|manifest| manifest.checkpoint_lsn)
+                    .unwrap_or(snapshot_lsn);
+                let snapshot_token = requested_snapshot_token.unwrap_or_else(|| {
+                    format!(
+                        "snapshot:{replica_id}:{token_lsn}:{total_bytes}:{}",
+                        crate::crypto::uuid::Uuid::new_v4()
+                    )
+                });
+                if let Some(manifest) = &basebackup_manifest {
+                    repl.record_replica_rebootstrap_snapshot(
+                        &replica_id,
+                        &snapshot_token,
+                        manifest.timeline,
+                        manifest.checkpoint_lsn,
+                        resumed_snapshot_transfer,
+                    )
+                    .map_err(|error| Status::failed_precondition(error.to_string()))?;
+                }
+                chunk.snapshot_token = Some(snapshot_token.clone());
+                chunk.snapshot_total_bytes = Some(total_bytes);
+                chunk.snapshot_path = Some(path.display().to_string());
+
+                if let Some(max_bytes) = snapshot_max_bytes {
+                    let max_bytes = max_bytes.max(1);
+                    let offset_u64 = snapshot_offset as u64;
+                    if offset_u64 > total_bytes {
+                        return Err(Status::invalid_argument(
+                            "x-reddb-snapshot-offset is beyond snapshot size",
+                        ));
+                    }
+                    let next_offset = offset_u64.saturating_add(max_bytes as u64).min(total_bytes);
+                    let read_len = usize::try_from(next_offset - offset_u64)
+                        .map_err(|_| Status::invalid_argument("snapshot chunk length overflow"))?;
+                    let mut buf = vec![0u8; read_len];
+                    if read_len > 0 {
+                        let mut file = std::fs::File::open(snapshot.path())
+                            .map_err(|e| crate::grpc::control_support::internal_status(&e))?;
+                        file.seek(SeekFrom::Start(offset_u64))
+                            .map_err(|e| crate::grpc::control_support::internal_status(&e))?;
+                        file.read_exact(&mut buf)
+                            .map_err(|e| crate::grpc::control_support::internal_status(&e))?;
+                    }
+                    chunk.snapshot_offset = offset_u64;
+                    chunk.snapshot_chunk = Some(buf);
+                    chunk.next_snapshot_offset = Some(next_offset);
+                    chunk.snapshot_complete = next_offset == total_bytes;
+                    let has_more_basebackup_chunks = basebackup_manifest
+                        .as_ref()
+                        .is_some_and(|manifest| manifest.chunks.len() > 1);
+                    if !chunk.snapshot_complete || has_more_basebackup_chunks {
+                        pin_after_release = Some((snapshot_token, total_bytes));
+                    }
+                } else {
+                    let bytes = std::fs::read(snapshot.path())
+                        .map_err(|e| crate::grpc::control_support::internal_status(&e))?;
+                    chunk.snapshot_hex = Some(bytes);
+                    chunk.snapshot_offset = 0;
+                    chunk.next_snapshot_offset = chunk.snapshot_total_bytes;
+                    chunk.snapshot_complete = true;
+
+                    chunk.metadata_binary = read_snapshot_sidecar(
+                        &crate::physical::PhysicalMetadataFile::metadata_binary_path_for(path),
+                    )?;
+                    chunk.metadata_json = read_snapshot_sidecar(
+                        &crate::physical::PhysicalMetadataFile::metadata_path_for(path),
+                    )?;
+                }
+            }
+            drop(publication);
+            if let Some((token, total_bytes)) = pin_after_release {
+                repl.pin_replication_snapshot(
+                    token,
+                    replica_id,
+                    snapshot_lsn,
+                    total_bytes,
+                    snapshot,
+                );
+            }
+            Ok(chunk.encode_json())
+        })
+        .await??;
         Ok(Response::new(PayloadReply {
             ok: true,
             payload: String::from_utf8(payload).unwrap_or_else(|_| "{}".to_string()),
@@ -4611,6 +4850,178 @@ mod tests {
         let record = grpc_wal_record(1, payload);
 
         assert_eq!(record.data.as_ptr(), payload_ptr);
+    }
+
+    #[test]
+    fn replication_snapshot_token_lsn_handles_colons_in_replica_id() {
+        assert_eq!(
+            replication_snapshot_token_lsn(
+                "snapshot:10.0.0.1:55055:42:16384:550e8400-e29b-41d4-a716-446655440000"
+            ),
+            Some(42)
+        );
+        assert_eq!(
+            replication_snapshot_token_lsn(
+                "snapshot:[::1]:55055:9001:4096:550e8400-e29b-41d4-a716-446655440000"
+            ),
+            Some(9001)
+        );
+        assert_eq!(
+            replication_snapshot_token_lsn("snapshot:10.0.0.1:55055:77:1024"),
+            Some(77)
+        );
+        assert_eq!(
+            replication_snapshot_token_lsn(
+                "snapshot:r1:12:512:550e8400-e29b-41d4-a716-446655440000"
+            ),
+            Some(12)
+        );
+        assert_eq!(replication_snapshot_token_lsn("not-a-snapshot:1:2:3"), None);
+        assert_eq!(replication_snapshot_token_lsn("snapshot::42:1024"), None);
+    }
+
+    #[tokio::test]
+    async fn persistent_binary_wal_stream_delivers_multiple_batches_without_reopening() {
+        let service = grpc_primary_with_wal(&[(1, vec![0x11; 32])]);
+        let primary = service
+            .runtime
+            .db()
+            .replication
+            .clone()
+            .expect("primary replication");
+        let mut request = wal_stream_request(4096);
+        request.await_data = true;
+        request.await_timeout_ms = 5_000;
+
+        let response = RedDb::stream_wal_records(&service, Request::new(request))
+            .await
+            .expect("open persistent WAL stream");
+        let mut stream = response.into_inner();
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("first chunk timely")
+            .expect("first chunk present")
+            .expect("first chunk ok");
+        assert_eq!(first.records.len(), 1);
+        assert_eq!(first.records[0].lsn, 1);
+
+        // Append two more batches while the same gRPC stream stays open.
+        primary.append_logical_record(2, vec![0x22; 32]);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("second chunk timely")
+            .expect("second chunk present")
+            .expect("second chunk ok");
+        assert_eq!(second.records.len(), 1);
+        assert_eq!(second.records[0].lsn, 2);
+
+        primary.append_logical_record(3, vec![0x33; 32]);
+        let third = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("third chunk timely")
+            .expect("third chunk present")
+            .expect("third chunk ok");
+        assert_eq!(third.records.len(), 1);
+        assert_eq!(third.records[0].lsn, 3);
+
+        // Only the initial open counted as a partial resync, not every live batch.
+        assert_eq!(primary.partial_resync_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn chunked_replication_snapshot_pins_bytes_across_shrink_and_promoted_timeline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_path = dir.path().join("snap_pin.rdb");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&data_path)
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("primary runtime");
+        runtime
+            .execute_query("CREATE TABLE items (id INT, body TEXT)")
+            .expect("create table");
+        let big = "x".repeat(400);
+        for i in 1..=20 {
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO items (id, body) VALUES ({i}, '{big}')"
+                ))
+                .expect("insert");
+        }
+        // Promote timeline to 2 and reopen as the promoted primary on timeline 2,
+        // matching real failover boot (`new_with_store` aligns `slot_timeline` to 2).
+        runtime
+            .record_failover_timeline_promotion("replica-promoter", 20)
+            .expect("promote timeline to 2");
+        drop(runtime);
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&data_path)
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("reopen promoted primary runtime on timeline 2");
+        let history = runtime
+            .primary_replica_timeline_history()
+            .expect("timeline history")
+            .expect("history present");
+        assert_eq!(history.current(), Some(reddb_file::TimelineId(2)));
+
+        let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
+        let replica_id = "10.0.0.1:55055";
+        let mut req1 = Request::new(Empty {});
+        req1.metadata_mut()
+            .insert("x-reddb-replica-id", replica_id.parse().unwrap());
+        req1.metadata_mut()
+            .insert("x-reddb-snapshot-max-bytes", "2048".parse().unwrap());
+        req1.metadata_mut()
+            .insert("x-reddb-snapshot-offset", "0".parse().unwrap());
+        let resp1 = RedDb::replication_snapshot(&service, req1)
+            .await
+            .expect("chunk 1");
+        let chunk1 = reddb_wire::replication::BaseBackupChunk::decode_json(
+            resp1.into_inner().payload.as_bytes(),
+        )
+        .expect("decode chunk 1");
+        let token = chunk1.snapshot_token.clone().expect("snapshot token");
+        let total_bytes = chunk1.snapshot_total_bytes.expect("total bytes");
+        assert!(total_bytes > 2048, "snapshot must span multiple chunks");
+        assert!(!chunk1.snapshot_complete);
+        let next_offset = chunk1.next_snapshot_offset.expect("next offset");
+
+        // Mutate and shrink the live DB before requesting chunk 2.
+        runtime
+            .execute_query("DELETE FROM items WHERE id > 1")
+            .expect("delete rows");
+        runtime.checkpoint().expect("checkpoint after shrink");
+
+        let mut req2 = Request::new(Empty {});
+        req2.metadata_mut()
+            .insert("x-reddb-replica-id", replica_id.parse().unwrap());
+        req2.metadata_mut()
+            .insert("x-reddb-snapshot-max-bytes", "2048".parse().unwrap());
+        req2.metadata_mut().insert(
+            "x-reddb-snapshot-offset",
+            next_offset.to_string().parse().unwrap(),
+        );
+        req2.metadata_mut()
+            .insert("x-reddb-snapshot-token", token.parse().unwrap());
+        let resp2 = RedDb::replication_snapshot(&service, req2)
+            .await
+            .expect("resumed chunk 2 must succeed on timeline 2 and pinned snapshot");
+        let chunk2 = reddb_wire::replication::BaseBackupChunk::decode_json(
+            resp2.into_inner().payload.as_bytes(),
+        )
+        .expect("decode chunk 2");
+        assert_eq!(chunk2.snapshot_total_bytes, Some(total_bytes));
+        assert_eq!(chunk2.snapshot_offset, next_offset);
+        assert!(chunk2
+            .snapshot_chunk
+            .as_ref()
+            .is_some_and(|b| !b.is_empty()));
+        assert!(
+            chunk2.basebackup_manifest.is_some(),
+            "resumed chunk on timeline 2 must still resolve its basebackup manifest"
+        );
     }
 
     fn ask_runtime_result(answer_tokens_json: Option<&str>) -> RuntimeQueryResult {

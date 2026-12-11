@@ -1515,6 +1515,13 @@ struct RuntimeInner {
     /// drops and restores. Surfaced as `reddb_replication_reconnects_total`
     /// and in the red-ui replica status read model.
     replica_link_metrics: Arc<crate::replication::reconnect::ReplicaLinkMetrics>,
+    /// Event-driven causal replay watermark signal: updated and notified right
+    /// after every durable replica cursor commit so `wait_for_causal_replay`
+    /// wakes in microseconds without 5ms polling or `vault_publication_lock`.
+    replica_watermark_signal: Arc<(
+        parking_lot::Mutex<Option<impl_replica_loop::ReplicaReplayWatermark>>,
+        parking_lot::Condvar,
+    )>,
     /// PLAN.md Phase 4.4 — per-caller QPS quotas. Disabled (no-op)
     /// when `RED_MAX_QPS_PER_CALLER` is unset.
     quota_bucket: crate::runtime::quota_bucket::QuotaBucket,

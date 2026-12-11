@@ -4,9 +4,9 @@
 //! owns runtime policy: appending after writes, syncing acknowledged records,
 //! serving replica pulls, and pruning once slots make records removable.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -45,20 +45,46 @@ pub struct WalBuffer {
     records: RwLock<VecDeque<(u64, Arc<[u8]>)>>,
     /// Current write LSN.
     current_lsn: RwLock<u64>,
+    /// Maximum record count retained when bounded appends are used.
+    max_size: usize,
+    /// True while all appended LSNs are non-decreasing (enables O(log N) lookup).
+    monotonic: std::sync::atomic::AtomicBool,
 }
 
 impl WalBuffer {
     pub fn new(max_size: usize) -> Self {
         Self {
-            records: RwLock::new(VecDeque::with_capacity(max_size)),
+            records: RwLock::new(VecDeque::new()),
             current_lsn: RwLock::new(0),
+            max_size: max_size.max(1),
+            monotonic: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
     /// Append a WAL record. Called by the storage engine after each write.
     pub fn append(&self, lsn: u64, data: Vec<u8>) {
+        self.append_inner(lsn, data, false);
+    }
+
+    /// Append a WAL record while capping the in-memory ring to `max_size`.
+    /// Used when a durable `LogicalWalSpool` backs full history on disk so
+    /// primary RAM stays bounded under continuous writes.
+    pub fn append_bounded(&self, lsn: u64, data: Vec<u8>) {
+        self.append_inner(lsn, data, true);
+    }
+
+    fn append_inner(&self, lsn: u64, data: Vec<u8>, bounded: bool) {
         let mut records = self.records.write().unwrap_or_else(|e| e.into_inner());
+        if records.back().is_some_and(|(last_lsn, _)| lsn < *last_lsn) {
+            self.monotonic
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
         records.push_back((lsn, Arc::from(data.into_boxed_slice())));
+        if bounded {
+            while records.len() > self.max_size {
+                records.pop_front();
+            }
+        }
 
         let mut current = self.current_lsn.write().unwrap_or_else(|e| e.into_inner());
         *current = (*current).max(lsn);
@@ -82,6 +108,10 @@ impl WalBuffer {
     /// duplicated per replica (issue #832).
     pub fn read_since_shared(&self, since_lsn: u64, max_count: usize) -> Vec<(u64, Arc<[u8]>)> {
         let records = self.records.read().unwrap_or_else(|e| e.into_inner());
+        if self.monotonic.load(std::sync::atomic::Ordering::Acquire) {
+            let start = records.partition_point(|(lsn, _)| *lsn <= since_lsn);
+            return records.range(start..).take(max_count).cloned().collect();
+        }
         records
             .iter()
             .filter(|(lsn, _)| *lsn > since_lsn)
@@ -100,21 +130,84 @@ impl WalBuffer {
         max_payload_bytes: usize,
     ) -> Vec<(u64, Arc<[u8]>)> {
         let records = self.records.read().unwrap_or_else(|e| e.into_inner());
+        Self::collect_bounded_locked(
+            &records,
+            self.monotonic.load(std::sync::atomic::Ordering::Acquire),
+            since_lsn,
+            max_count,
+            max_payload_bytes,
+        )
+    }
+
+    /// Serve caught-up replicas directly from RAM when the in-memory ring
+    /// covers every record strictly after `since_lsn`. Returns `None` when the
+    /// caller must fall back to the durable disk spool (for example after a
+    /// primary restart or for a lagging replica evicted from the ring).
+    pub fn read_since_shared_bounded_if_covered(
+        &self,
+        since_lsn: u64,
+        max_count: usize,
+        max_payload_bytes: usize,
+    ) -> Option<Vec<(u64, Arc<[u8]>)>> {
+        let records = self.records.read().unwrap_or_else(|e| e.into_inner());
+        let current = *self.current_lsn.read().unwrap_or_else(|e| e.into_inner());
+        if records.is_empty() {
+            return (current <= since_lsn).then(Vec::new);
+        }
+        let oldest = records.front().map(|(lsn, _)| *lsn)?;
+        if oldest > since_lsn.saturating_add(1) {
+            return None;
+        }
+        Some(Self::collect_bounded_locked(
+            &records,
+            self.monotonic.load(std::sync::atomic::Ordering::Acquire),
+            since_lsn,
+            max_count,
+            max_payload_bytes,
+        ))
+    }
+
+    fn collect_bounded_locked(
+        records: &VecDeque<(u64, Arc<[u8]>)>,
+        monotonic: bool,
+        since_lsn: u64,
+        max_count: usize,
+        max_payload_bytes: usize,
+    ) -> Vec<(u64, Arc<[u8]>)> {
         let mut payload_bytes = 0usize;
+        let mut include = |(_, data): &&(u64, Arc<[u8]>)| {
+            let next_payload_bytes = payload_bytes.saturating_add(data.len());
+            let keep = payload_bytes == 0 || next_payload_bytes <= max_payload_bytes;
+            if keep {
+                payload_bytes = next_payload_bytes;
+            }
+            keep
+        };
+        if monotonic {
+            let start = records.partition_point(|(lsn, _)| *lsn <= since_lsn);
+            return records
+                .range(start..)
+                .take(max_count)
+                .take_while(|entry| include(entry))
+                .cloned()
+                .collect();
+        }
         records
             .iter()
             .filter(|(lsn, _)| *lsn > since_lsn)
             .take(max_count)
-            .take_while(|(_, data)| {
-                let next_payload_bytes = payload_bytes.saturating_add(data.len());
-                let include = payload_bytes == 0 || next_payload_bytes <= max_payload_bytes;
-                if include {
-                    payload_bytes = next_payload_bytes;
-                }
-                include
-            })
+            .take_while(|entry| include(entry))
             .cloned()
             .collect()
+    }
+
+    /// Number of records currently cached in RAM.
+    pub fn len(&self) -> usize {
+        self.records.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Current LSN.
@@ -190,6 +283,10 @@ struct LogicalWalSpoolState {
     /// Total records appended/recovered, used to space checkpoints
     /// `SEEK_INDEX_INTERVAL` records apart.
     record_count: u64,
+    /// Cached append handle so steady-state writes avoid repeated OS
+    /// open/close calls. Cleared before `prune_through` rewrites the file so
+    /// Windows renames never encounter an open-handle sharing violation.
+    writer: Option<File>,
 }
 
 impl LogicalWalSpoolState {
@@ -262,8 +359,23 @@ impl LogicalWalSpool {
                 seek_index,
                 write_offset,
                 record_count,
+                writer: None,
             }),
         })
+    }
+
+    fn ensure_writer<'a>(
+        path: &Path,
+        state: &'a mut LogicalWalSpoolState,
+    ) -> io::Result<&'a mut File> {
+        if state.writer.is_none() {
+            let file = OpenOptions::new().create(true).append(true).open(path)?;
+            state.writer = Some(file);
+        }
+        Ok(state
+            .writer
+            .as_mut()
+            .expect("invariant: spool writer initialized above"))
     }
 
     pub fn append(&self, lsn: u64, data: &[u8]) -> io::Result<()> {
@@ -272,6 +384,88 @@ impl LogicalWalSpool {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         self.append_with_timestamp(lsn, timestamp_ms, data)
+    }
+
+    /// Append a batch of logical WAL records with a single `write_all` and a
+    /// single `sync_all` barrier, skipping any LSN already present in the spool.
+    pub fn append_batch(&self, records: &[(u64, &[u8])]) -> io::Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut encoded = Vec::with_capacity(records.len());
+        let mut total_bytes = 0usize;
+        for &(lsn, data) in records {
+            let (term, ownership_epoch) = authority_from_payload(data);
+            let frame =
+                reddb_file::encode_logical_wal_v3(term, ownership_epoch, lsn, timestamp_ms, data)?;
+            total_bytes = total_bytes.saturating_add(frame.len());
+            encoded.push((lsn, frame));
+        }
+
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending: Vec<(u64, usize)> = Vec::with_capacity(encoded.len());
+        let mut joined = Vec::with_capacity(total_bytes);
+        let mut single_frame: Option<(u64, Vec<u8>)> = None;
+        for (lsn, frame) in encoded {
+            if lsn <= state.current_lsn {
+                continue;
+            }
+            if pending.is_empty() && single_frame.is_none() {
+                single_frame = Some((lsn, frame));
+            } else {
+                if let Some((first_lsn, first_frame)) = single_frame.take() {
+                    pending.push((first_lsn, first_frame.len()));
+                    joined.extend_from_slice(&first_frame);
+                }
+                pending.push((lsn, frame.len()));
+                joined.extend_from_slice(&frame);
+            }
+        }
+
+        if let Some((lsn, frame)) = single_frame {
+            let write_result = {
+                let file = Self::ensure_writer(&self.path, &mut state)?;
+                file.write_all(&frame).and_then(|()| file.sync_all())
+            };
+            if let Err(err) = write_result {
+                state.writer = None;
+                return Err(err);
+            }
+            state.current_lsn = state.current_lsn.max(lsn);
+            let record_start = state.write_offset;
+            let ordinal = state.record_count;
+            state.note_record(ordinal, lsn, record_start);
+            state.write_offset = record_start + frame.len() as u64;
+            state.record_count = ordinal + 1;
+            return Ok(());
+        }
+
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        let write_result = {
+            let file = Self::ensure_writer(&self.path, &mut state)?;
+            file.write_all(&joined).and_then(|()| file.sync_all())
+        };
+        if let Err(err) = write_result {
+            state.writer = None;
+            return Err(err);
+        }
+
+        for (lsn, frame_len) in pending {
+            state.current_lsn = state.current_lsn.max(lsn);
+            let record_start = state.write_offset;
+            let ordinal = state.record_count;
+            state.note_record(ordinal, lsn, record_start);
+            state.write_offset = record_start + frame_len as u64;
+            state.record_count = ordinal + 1;
+        }
+        Ok(())
     }
 
     /// Append a record with an explicit framing timestamp. Used in
@@ -312,17 +506,18 @@ impl LogicalWalSpool {
         let frame =
             reddb_file::encode_logical_wal_v3(term, ownership_epoch, lsn, timestamp_ms, data)?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-
-        file.write_all(&frame)?;
-        // PLAN.md Phase 2 mandates `sync_all` for logical WAL durability.
-        // `flush()` only drains the std::io userspace buffer; without
-        // `sync_all` the kernel page cache may still be dirty when an
-        // acknowledged write supposedly committed.
-        file.sync_all()?;
+        let write_result = {
+            let file = Self::ensure_writer(&self.path, &mut state)?;
+            // PLAN.md Phase 2 mandates `sync_all` for logical WAL durability.
+            // `flush()` only drains the std::io userspace buffer; without
+            // `sync_all` the kernel page cache may still be dirty when an
+            // acknowledged write supposedly committed.
+            file.write_all(&frame).and_then(|()| file.sync_all())
+        };
+        if let Err(err) = write_result {
+            state.writer = None;
+            return Err(err);
+        }
 
         state.current_lsn = state.current_lsn.max(lsn);
         // The record we just wrote starts at the prior end-of-file.
@@ -409,6 +604,9 @@ impl LogicalWalSpool {
 
     pub fn prune_through(&self, upto_lsn: u64) -> io::Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Drop any cached append handle before renaming over `self.path`
+        // (required on Windows to avoid sharing violations).
+        state.writer = None;
         let previous_lsn = state.current_lsn;
         let mut retained: Vec<_> = reddb_file::read_and_repair_logical_wal_entries(&self.path)?
             .into_iter()
@@ -506,6 +704,18 @@ impl ReplicationProgress {
     }
 }
 
+const PINNED_SNAPSHOT_TTL: Duration = Duration::from_secs(600);
+const PINNED_SNAPSHOT_MAX_ENTRIES: usize = 8;
+
+struct PinnedReplicationSnapshot {
+    _snapshot: reddb_file::ServerlessWriterLeaseTempFile,
+    path: PathBuf,
+    total_bytes: u64,
+    snapshot_lsn: u64,
+    replica_id: String,
+    created_at: Instant,
+}
+
 /// Primary replication manager.
 pub struct PrimaryReplication {
     pub wal_buffer: Arc<WalBuffer>,
@@ -521,8 +731,15 @@ pub struct PrimaryReplication {
     slot_path: Option<PathBuf>,
     slot_catalog_path: Option<PathBuf>,
     primary_replica_file_plan: Option<reddb_file::PrimaryReplicaFilePlan>,
+    wal_append_cache: Arc<Mutex<reddb_file::PrimaryWalAppendCache>>,
+    pinned_snapshots: Mutex<HashMap<String, Arc<PinnedReplicationSnapshot>>>,
     primary_replica_wal_lock: Mutex<()>,
     slots: RwLock<BTreeMap<String, ReplicationSlot>>,
+    slots_dirty: std::sync::atomic::AtomicBool,
+    slots_last_persisted_lsn: std::sync::atomic::AtomicU64,
+    slots_last_persisted_unix_ms: std::sync::atomic::AtomicU64,
+    last_pruned_wal_segment: std::sync::atomic::AtomicU64,
+    last_spool_pruned_lsn: std::sync::atomic::AtomicU64,
     pg_slots: parking_lot::Mutex<pg_slots::PgSlots>,
     slot_timeline: reddb_file::TimelineId,
     slot_retention_max_lag_lsn: u64,
@@ -728,8 +945,13 @@ impl PrimaryReplication {
             .as_ref()
             .map(|spool| spool.current_lsn())
             .unwrap_or(0);
+        let wal_buffer_capacity = if logical_wal_spool.is_some() {
+            16_384
+        } else {
+            100_000
+        };
         Self {
-            wal_buffer: Arc::new(WalBuffer::new(100_000)),
+            wal_buffer: Arc::new(WalBuffer::new(wal_buffer_capacity)),
             logical_wal_spool,
             replicas: RwLock::new(Vec::new()),
             routing_endpoints: RwLock::new(BTreeMap::new()),
@@ -742,9 +964,18 @@ impl PrimaryReplication {
             slot_path,
             slot_catalog_path,
             primary_replica_file_plan,
+            wal_append_cache: Arc::new(Mutex::new(reddb_file::PrimaryWalAppendCache::new())),
+            pinned_snapshots: Mutex::new(HashMap::new()),
             primary_replica_wal_lock: Mutex::new(()),
             pg_slots: Default::default(),
             slots: RwLock::new(slots),
+            slots_dirty: std::sync::atomic::AtomicBool::new(false),
+            slots_last_persisted_lsn: std::sync::atomic::AtomicU64::new(0),
+            slots_last_persisted_unix_ms: std::sync::atomic::AtomicU64::new(
+                u64::try_from(now_ms).unwrap_or(u64::MAX),
+            ),
+            last_pruned_wal_segment: std::sync::atomic::AtomicU64::new(0),
+            last_spool_pruned_lsn: std::sync::atomic::AtomicU64::new(0),
             // Legacy JSON cannot encode a timeline. Native catalogs are
             // rebound to authoritative history by new_with_store instead.
             slot_timeline: reddb_file::TimelineId::initial(),
@@ -878,26 +1109,65 @@ impl PrimaryReplication {
             .primary_replica_wal_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(plan) = &self.primary_replica_file_plan {
+        let plan_with_cache = if let Some(plan) = &self.primary_replica_file_plan {
             let timeline = self
                 .current_timeline(&plan.root)
                 .map_err(io::Error::other)?;
-            let plan = reddb_file::PrimaryReplicaFilePlan::new(plan.root.clone(), timeline);
-            let entries: Vec<_> = records
-                .iter()
-                .map(|(lsn, bytes)| (*lsn, bytes.as_slice()))
-                .collect();
-            plan.append_wal_records(&entries)
-                .map_err(io::Error::other)?;
-        }
-        for (lsn, encoded) in records {
-            if let Some(spool) = &self.logical_wal_spool {
-                if spool.current_lsn() < *lsn {
-                    spool.append(*lsn, encoded)?;
-                }
+            Some(
+                reddb_file::PrimaryReplicaFilePlan::new(plan.root.clone(), timeline)
+                    .with_append_cache(Arc::clone(&self.wal_append_cache)),
+            )
+        } else {
+            None
+        };
+        let entries: Vec<(u64, &[u8])> = records
+            .iter()
+            .map(|(lsn, bytes)| (*lsn, bytes.as_slice()))
+            .collect();
+        let spool_entries: Option<(&LogicalWalSpool, Vec<(u64, &[u8])>)> =
+            self.logical_wal_spool.as_deref().and_then(|spool| {
+                let spool_lsn = spool.current_lsn();
+                let to_spool: Vec<(u64, &[u8])> = entries
+                    .iter()
+                    .copied()
+                    .filter(|(lsn, _)| *lsn > spool_lsn)
+                    .collect();
+                (!to_spool.is_empty()).then_some((spool, to_spool))
+            });
+        // Overlap the two independent durable projection flushes (WAL segments
+        // and `LogicalWalSpool`) concurrently so NVMe/OS barriers run in
+        // parallel without weakening either durability contract.
+        match (plan_with_cache, spool_entries) {
+            (Some(plan), Some((spool, to_spool))) => {
+                let (seg_res, spool_res) = std::thread::scope(|scope| {
+                    let spool_handle = scope.spawn(|| spool.append_batch(&to_spool));
+                    let seg_res = plan.append_wal_records(&entries).map_err(io::Error::other);
+                    let spool_res = spool_handle.join().unwrap_or_else(|_| {
+                        Err(io::Error::other("logical WAL spool thread panicked"))
+                    });
+                    (seg_res, spool_res)
+                });
+                seg_res?;
+                spool_res?;
             }
+            (Some(plan), None) => {
+                plan.append_wal_records(&entries)
+                    .map_err(io::Error::other)?;
+            }
+            (None, Some((spool, to_spool))) => {
+                spool.append_batch(&to_spool)?;
+            }
+            (None, None) => {}
+        }
+        let bounded = self.logical_wal_spool.is_some();
+        for (lsn, encoded) in records {
             if self.wal_buffer.current_lsn() < *lsn {
-                self.wal_buffer.append(*lsn, std::mem::take(encoded));
+                if bounded {
+                    self.wal_buffer
+                        .append_bounded(*lsn, std::mem::take(encoded));
+                } else {
+                    self.wal_buffer.append(*lsn, std::mem::take(encoded));
+                }
             }
         }
         let (lock, cvar) = &self.wal_appended;
@@ -1127,8 +1397,49 @@ impl PrimaryReplication {
         apply_error_count: u64,
         divergence_count: u64,
     ) {
+        self.ack_replica_lsn_inner(
+            id,
+            applied_lsn,
+            durable_lsn,
+            apply_error_count,
+            divergence_count,
+            true,
+        );
+    }
+
+    /// Hot-path gRPC replica ACK: wakes synchronous commit waiters immediately
+    /// without blocking behind `vault_publication_lock`, and amortizes durable
+    /// slot-catalog writes across ACKs while remaining crash-safe (the on-disk
+    /// `restart_lsn` is always a conservative lower bound, flushed before any
+    /// WAL pruning).
+    pub(crate) fn ack_replica_lsn_from_rpc(
+        &self,
+        id: &str,
+        applied_lsn: u64,
+        durable_lsn: u64,
+        apply_error_count: u64,
+        divergence_count: u64,
+    ) {
+        self.ack_replica_lsn_inner(
+            id,
+            applied_lsn,
+            durable_lsn,
+            apply_error_count,
+            divergence_count,
+            false,
+        );
+    }
+
+    fn ack_replica_lsn_inner(
+        &self,
+        id: &str,
+        applied_lsn: u64,
+        durable_lsn: u64,
+        apply_error_count: u64,
+        divergence_count: u64,
+        persist_immediately: bool,
+    ) {
         let now_ms = crate::utils::now_unix_millis() as u128;
-        self.advance_slot(id, applied_lsn, durable_lsn, now_ms);
         let mut replicas = self.replicas.write().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = replicas.iter_mut().find(|r| r.id == id) {
             r.last_acked_lsn = r.last_acked_lsn.max(applied_lsn);
@@ -1137,11 +1448,12 @@ impl PrimaryReplication {
             r.divergence_count = r.divergence_count.max(divergence_count);
             r.last_seen_at_unix_ms = now_ms;
         }
-        // Drop the write lock before signaling so a waiter that
-        // wakes immediately can read replica state without
-        // contending against us.
+        // Drop the write lock and notify synchronous commit waiters BEFORE
+        // persisting slot metadata so `ack_n` / `quorum` writers do not wait
+        // behind `vault_publication_lock` + slot catalog fsync.
         drop(replicas);
         self.commit_waiter.record_replica_ack(id, durable_lsn);
+        self.advance_slot(id, applied_lsn, durable_lsn, now_ms, persist_immediately);
     }
 
     /// PLAN.md Phase 11.4 — primary records the LSN it last sent to a
@@ -1150,11 +1462,233 @@ impl PrimaryReplication {
     /// from apply-side delay.
     pub fn note_replica_pull(&self, id: &str, last_sent_lsn: u64) {
         let now_ms = crate::utils::now_unix_millis() as u128;
-        self.touch_slot(id, now_ms);
+        self.touch_slot_in_memory(id, now_ms);
         let mut replicas = self.replicas.write().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = replicas.iter_mut().find(|r| r.id == id) {
             r.last_sent_lsn = r.last_sent_lsn.max(last_sent_lsn);
             r.last_seen_at_unix_ms = now_ms;
+        }
+    }
+
+    pub(crate) fn clear_wal_append_cache(&self) {
+        let _guard = self
+            .primary_replica_wal_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Ok(mut cache) = self.wal_append_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    pub(crate) fn pin_replication_snapshot(
+        &self,
+        token: String,
+        replica_id: String,
+        snapshot_lsn: u64,
+        total_bytes: u64,
+        snapshot: reddb_file::ServerlessWriterLeaseTempFile,
+    ) {
+        let mut cache = self
+            .pinned_snapshots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
+        cache.retain(|_, entry| now.duration_since(entry.created_at) < PINNED_SNAPSHOT_TTL);
+        while cache.len() >= PINNED_SNAPSHOT_MAX_ENTRIES {
+            let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.created_at)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            cache.remove(&oldest_key);
+        }
+        let path = snapshot.path().to_path_buf();
+        cache.insert(
+            token,
+            Arc::new(PinnedReplicationSnapshot {
+                _snapshot: snapshot,
+                path,
+                total_bytes,
+                snapshot_lsn,
+                replica_id,
+                created_at: now,
+            }),
+        );
+    }
+
+    /// Read a byte range from a previously pinned chunked snapshot without
+    /// re-capturing or locking the live database. Returns `Ok(None)` if the
+    /// token is not cached (e.g. after a primary restart or TTL expiry).
+    pub(crate) fn read_pinned_snapshot_chunk(
+        &self,
+        token: &str,
+        replica_id: &str,
+        offset: usize,
+        max_bytes: usize,
+    ) -> io::Result<Option<(Vec<u8>, u64, u64)>> {
+        let entry = {
+            let mut cache = self
+                .pinned_snapshots
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let now = Instant::now();
+            cache.retain(|_, entry| now.duration_since(entry.created_at) < PINNED_SNAPSHOT_TTL);
+            cache
+                .get(token)
+                .filter(|entry| entry.replica_id == replica_id)
+                .cloned()
+        };
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let offset_u64 = offset as u64;
+        if offset_u64 > entry.total_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "x-reddb-snapshot-offset is beyond snapshot size",
+            ));
+        }
+        let next_offset = offset_u64
+            .saturating_add(max_bytes.max(1) as u64)
+            .min(entry.total_bytes);
+        let read_len = usize::try_from(next_offset - offset_u64).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot chunk length overflow",
+            )
+        })?;
+        let mut buf = vec![0u8; read_len];
+        if read_len > 0 {
+            let mut file = File::open(&entry.path)?;
+            file.seek(SeekFrom::Start(offset_u64))?;
+            file.read_exact(&mut buf)?;
+        }
+        Ok(Some((buf, entry.total_bytes, entry.snapshot_lsn)))
+    }
+
+    pub(crate) fn has_dirty_slots(&self) -> bool {
+        self.slots_dirty.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn flush_dirty_slots(&self) {
+        if !self.slots_dirty.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let _publication = self
+            .metadata_store
+            .as_ref()
+            .map(|store| store.vault_publication_lock.lock());
+        let slots = self.slots.read().unwrap_or_else(|e| e.into_inner());
+        if !self.slots_dirty.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        self.persist_slots_locked(&slots);
+    }
+
+    pub(crate) fn should_check_wal_segment_prune(
+        &self,
+        current_lsn: u64,
+        segment_bytes: u64,
+    ) -> bool {
+        let current_segment = current_lsn / segment_bytes.max(1);
+        let prev = self
+            .last_pruned_wal_segment
+            .load(std::sync::atomic::Ordering::Acquire);
+        if current_segment <= prev {
+            return false;
+        }
+        self.last_pruned_wal_segment
+            .store(current_segment, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    pub(crate) fn spool_prune_candidate(&self) -> bool {
+        let Some(spool) = &self.logical_wal_spool else {
+            return false;
+        };
+        let Some(floor) = self.retention_floor_lsn() else {
+            return false;
+        };
+        let keep_tail = std::env::var("RED_PRIMARY_WAL_PRUNE_KEEP_TAIL")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1_024);
+        let stride = std::env::var("RED_PRIMARY_WAL_PRUNE_STRIDE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2_048)
+            .max(1);
+        let target = floor.saturating_sub(keep_tail);
+        if target == 0 {
+            return false;
+        }
+        let prev_pruned = self
+            .last_spool_pruned_lsn
+            .load(std::sync::atomic::Ordering::Acquire);
+        if target <= prev_pruned {
+            return false;
+        }
+        let Ok(Some(oldest)) = spool.oldest_lsn() else {
+            return false;
+        };
+        target >= oldest.saturating_add(stride)
+    }
+
+    /// Bounded automatic pruning of `logical_wal_spool` + `wal_buffer` once
+    /// every active replica slot, pg slot, and fork has safely moved past a
+    /// stride + safety tail. Controlled optionally by
+    /// `RED_PRIMARY_WAL_PRUNE_KEEP_TAIL` (default 1024) and
+    /// `RED_PRIMARY_WAL_PRUNE_STRIDE` (default 2048).
+    pub(crate) fn maybe_prune_logical_wal_spool(
+        &self,
+        fork_lsns: &[u64],
+    ) -> io::Result<Option<u64>> {
+        let Some(spool) = &self.logical_wal_spool else {
+            return Ok(None);
+        };
+        let Some(mut floor) = self.retention_floor_lsn() else {
+            return Ok(None);
+        };
+        if let Some(&min_fork) = fork_lsns.iter().min() {
+            floor = floor.min(min_fork);
+        }
+        let keep_tail = std::env::var("RED_PRIMARY_WAL_PRUNE_KEEP_TAIL")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1_024);
+        let stride = std::env::var("RED_PRIMARY_WAL_PRUNE_STRIDE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2_048)
+            .max(1);
+        let target = floor.saturating_sub(keep_tail);
+        if target == 0 {
+            return Ok(None);
+        }
+        let Some(oldest) = spool.oldest_lsn()? else {
+            return Ok(None);
+        };
+        if target < oldest.saturating_add(stride) {
+            return Ok(None);
+        }
+        let prev_pruned = self
+            .last_spool_pruned_lsn
+            .load(std::sync::atomic::Ordering::Acquire);
+        if target <= prev_pruned {
+            return Ok(None);
+        }
+        // Persist any buffered slot advances BEFORE pruning WAL so restart
+        // recovery never sees a slot floor older than the pruned spool.
+        self.flush_dirty_slots();
+        let pruned = self.prune_retained_wal_through(target)?;
+        if pruned > 0 {
+            self.last_spool_pruned_lsn
+                .store(pruned, std::sync::atomic::Ordering::Release);
+            Ok(Some(pruned))
+        } else {
+            Ok(None)
         }
     }
 
@@ -1286,7 +1820,64 @@ impl PrimaryReplication {
         restart_lsn
     }
 
-    fn advance_slot(&self, id: &str, confirmed_lsn: u64, restart_lsn: u64, now_ms: u128) {
+    fn advance_slot(
+        &self,
+        id: &str,
+        confirmed_lsn: u64,
+        restart_lsn: u64,
+        now_ms: u128,
+        persist_immediately: bool,
+    ) {
+        const SLOT_PERSIST_STRIDE_LSN: u64 = 256;
+        const SLOT_PERSIST_INTERVAL_MS: u64 = 1_000;
+
+        let now_u64 = u64::try_from(now_ms).unwrap_or(u64::MAX);
+        if !persist_immediately {
+            let mut need_persist = false;
+            {
+                let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
+                let existed = slots.contains_key(id);
+                let slot = slots.entry(id.to_string()).or_insert_with(|| {
+                    let mut slot = ReplicationSlot::new(id.to_string(), self.slot_timeline, 0);
+                    slot.last_seen_at_unix_ms = now_ms;
+                    slot
+                });
+                if slot.invalidation_reason.is_some() {
+                    return;
+                }
+                let prev_restart = slot.restart_lsn;
+                let prev_confirmed = slot.confirmed_write_lsn;
+                slot.confirmed_write_lsn = slot.confirmed_lsn().max(confirmed_lsn).max(restart_lsn);
+                slot.restart_lsn = slot.restart_lsn.max(restart_lsn);
+                slot.confirmed_flush_lsn = slot.confirmed_flush_lsn.max(slot.restart_lsn);
+                slot.confirmed_apply_lsn = slot.confirmed_apply_lsn.max(slot.restart_lsn);
+                slot.last_seen_at_unix_ms = now_ms;
+                let advanced = !existed
+                    || slot.restart_lsn > prev_restart
+                    || slot.confirmed_write_lsn > prev_confirmed;
+                if advanced {
+                    self.slots_dirty
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    let last_lsn = self
+                        .slots_last_persisted_lsn
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    let last_ms = self
+                        .slots_last_persisted_unix_ms
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if !existed
+                        || slot.restart_lsn.saturating_sub(last_lsn) >= SLOT_PERSIST_STRIDE_LSN
+                        || now_u64.saturating_sub(last_ms) >= SLOT_PERSIST_INTERVAL_MS
+                    {
+                        need_persist = true;
+                    }
+                }
+            }
+            if need_persist {
+                self.flush_dirty_slots();
+            }
+            return;
+        }
+
         let _publication = self
             .metadata_store
             .as_ref()
@@ -1306,6 +1897,15 @@ impl PrimaryReplication {
         slot.confirmed_apply_lsn = slot.confirmed_apply_lsn.max(slot.restart_lsn);
         slot.last_seen_at_unix_ms = now_ms;
         self.persist_slots_locked(&slots);
+    }
+
+    fn touch_slot_in_memory(&self, id: &str, now_ms: u128) {
+        let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = slots.get_mut(id) {
+            if slot.invalidation_reason.is_none() {
+                slot.last_seen_at_unix_ms = now_ms;
+            }
+        }
     }
 
     pub fn touch_slot(&self, id: &str, now_ms: u128) {
@@ -1607,6 +2207,12 @@ impl PrimaryReplication {
     }
 
     fn persist_slots_locked(&self, slots: &BTreeMap<String, ReplicationSlot>) {
+        let max_restart = slots
+            .values()
+            .map(|slot| slot.restart_lsn)
+            .max()
+            .unwrap_or(0);
+        let now_u64 = crate::utils::now_unix_millis();
         if let Some(store) = &self.metadata_store {
             let result = slots::slot_catalog_from_map(slots, self.slot_timeline)
                 .and_then(|catalog| catalog.encode())
@@ -1622,6 +2228,12 @@ impl PrimaryReplication {
                     "failed to persist replication slots inside database");
             } else {
                 *last_error = None;
+                self.slots_dirty
+                    .store(false, std::sync::atomic::Ordering::Release);
+                self.slots_last_persisted_lsn
+                    .store(max_restart, std::sync::atomic::Ordering::Release);
+                self.slots_last_persisted_unix_ms
+                    .store(now_u64, std::sync::atomic::Ordering::Release);
             }
             return;
         }
@@ -1644,6 +2256,13 @@ impl PrimaryReplication {
                 error = %err,
                 "failed to persist binary replication slot catalog"
             );
+        } else {
+            self.slots_dirty
+                .store(false, std::sync::atomic::Ordering::Release);
+            self.slots_last_persisted_lsn
+                .store(max_restart, std::sync::atomic::Ordering::Release);
+            self.slots_last_persisted_unix_ms
+                .store(now_u64, std::sync::atomic::Ordering::Release);
         }
     }
 

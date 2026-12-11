@@ -1,4 +1,124 @@
 use super::*;
+use std::io::{Seek, SeekFrom};
+
+struct OpenPrimaryWalSegment {
+    path: PathBuf,
+    timeline: TimelineId,
+    segment_index: u64,
+    last_lsn: Option<u64>,
+    next_sequence: u64,
+    previous_frame_crc: u32,
+    file_len: u64,
+    file: File,
+}
+
+/// Per-primary open-file cache for O(batch) append-only v2 `.redwal` segments.
+/// Owned by the primary runtime so file handles are released immediately on drop
+/// and before segment pruning (required for Windows file deletion semantics).
+#[derive(Default)]
+pub struct PrimaryWalAppendCache {
+    active: Option<OpenPrimaryWalSegment>,
+}
+
+impl PrimaryWalAppendCache {
+    pub fn new() -> Self {
+        Self { active: None }
+    }
+
+    pub fn clear(&mut self) {
+        self.active = None;
+    }
+}
+
+fn encode_v2_header(timeline: TimelineId, segment_index: u64, start_lsn: u64) -> Vec<u8> {
+    let mut header = Vec::with_capacity(PRIMARY_WAL_V2_HEADER_BYTES);
+    header.extend_from_slice(PRIMARY_WAL_SEGMENT_MAGIC);
+    put_u16(&mut header, PRIMARY_WAL_SEGMENT_APPEND_VERSION);
+    put_u64(&mut header, timeline.0);
+    put_u64(&mut header, segment_index);
+    put_u64(&mut header, start_lsn);
+    let header_crc = crc32(&header);
+    put_u32(&mut header, header_crc);
+    header
+}
+
+fn parse_v2_header(bytes: &[u8]) -> RdbFileResult<(TimelineId, u64, u64)> {
+    if bytes.len() < PRIMARY_WAL_V2_HEADER_BYTES {
+        return Err(RdbFileError::InvalidOperation(
+            "primary-replica v2 wal segment header is too short".into(),
+        ));
+    }
+    let payload_end = PRIMARY_WAL_V2_HEADER_BYTES - CHECKSUM_LEN;
+    let stored_crc = u32::from_le_bytes(
+        bytes[payload_end..PRIMARY_WAL_V2_HEADER_BYTES]
+            .try_into()
+            .unwrap(),
+    );
+    let computed_crc = crc32(&bytes[..payload_end]);
+    if stored_crc != computed_crc {
+        return Err(RdbFileError::InvalidOperation(format!(
+            "primary-replica v2 wal header checksum mismatch: stored {stored_crc:#010x}, computed {computed_crc:#010x}"
+        )));
+    }
+    let mut cursor = 0usize;
+    expect_magic(
+        bytes,
+        &mut cursor,
+        payload_end,
+        PRIMARY_WAL_SEGMENT_MAGIC,
+        "wal segment",
+    )?;
+    let version = take_u16(bytes, &mut cursor, payload_end)?;
+    if version != PRIMARY_WAL_SEGMENT_APPEND_VERSION {
+        return Err(RdbFileError::InvalidOperation(format!(
+            "expected primary-replica wal v2, found version {version}"
+        )));
+    }
+    let timeline = TimelineId(take_u64(bytes, &mut cursor, payload_end)?);
+    let segment_index = take_u64(bytes, &mut cursor, payload_end)?;
+    let start_lsn = take_u64(bytes, &mut cursor, payload_end)?;
+    Ok((timeline, segment_index, start_lsn))
+}
+
+fn scan_v2_segment_prefix(
+    bytes: &[u8],
+    allow_torn_tail: bool,
+) -> RdbFileResult<(PrimaryReplicaWalSegment, u32, usize)> {
+    let (timeline, segment_index, start_lsn) = parse_v2_header(bytes)?;
+    let mut cursor = PRIMARY_WAL_V2_HEADER_BYTES;
+    let mut records = Vec::new();
+    let mut previous_frame_crc = 0u32;
+    while cursor < bytes.len() {
+        let record_start = cursor;
+        match decode_wal_record(bytes, &mut cursor, bytes.len(), previous_frame_crc) {
+            Ok(record) => {
+                previous_frame_crc = crc32(&bytes[record_start..cursor]);
+                records.push(record);
+            }
+            Err(_) if allow_torn_tail => {
+                cursor = record_start;
+                break;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let end_lsn = match records.last() {
+        Some(last) => last
+            .lsn
+            .checked_add(1)
+            .ok_or_else(|| RdbFileError::InvalidOperation("wal record lsn overflow".into()))?,
+        None => start_lsn,
+    };
+    let segment = PrimaryReplicaWalSegment {
+        timeline,
+        segment_index,
+        start_lsn,
+        end_lsn,
+        records,
+    };
+    validate_segment(&segment)?;
+    Ok((segment, previous_frame_crc, cursor))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicaCatchupMode {
@@ -74,14 +194,14 @@ impl PrimaryReplicaWalRecord {
 }
 
 impl PrimaryReplicaFilePlan {
-    pub const WAL_APPEND_BATCH_LIMIT: usize = 8;
+    pub const WAL_APPEND_BATCH_LIMIT: usize = 512;
 
     pub fn append_wal_record(&self, lsn: u64, payload: &[u8]) -> RdbFileResult<PathBuf> {
         self.append_wal_records(&[(lsn, payload)])?;
         Ok(self.wal_segment_path(lsn))
     }
 
-    /// Publish in input order, replacing a segment once per group of at most eight.
+    /// Publish in input order using O(batch) append-only v2 segments.
     /// Already durable prefixes are verified on retry.
     pub fn append_wal_records(&self, records: &[(u64, &[u8])]) -> RdbFileResult<()> {
         for chunk in records.chunks(Self::WAL_APPEND_BATCH_LIMIT) {
@@ -98,32 +218,11 @@ impl PrimaryReplicaFilePlan {
         let first = group[0].0;
         let segment_index = self.wal_segment_index(first);
         let segment_end = self.wal_segment_end_lsn(segment_index);
+        let start_lsn = self.wal_segment_start_lsn(segment_index);
         let path = self.wal_segment_path(first);
-        let mut segment = match PrimaryReplicaWalSegment::read_from_path(&path) {
-            Ok(segment) => segment,
-            Err(RdbFileError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                PrimaryReplicaWalSegment::new(
-                    self.timeline,
-                    segment_index,
-                    self.wal_segment_start_lsn(segment_index),
-                )
-            }
-            Err(err) => return Err(err),
-        };
-        if segment.timeline != self.timeline {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "wal segment timeline {} does not match file plan timeline {}",
-                segment.timeline.0, self.timeline.0
-            )));
-        }
-        if segment.segment_index != segment_index {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "wal segment index {} does not match path index {}",
-                segment.segment_index, segment_index
-            )));
-        }
-        let original_len = segment.records.len();
-        for &(lsn, payload) in group {
+
+        // Validate LSN bounds up front.
+        for &(lsn, _) in group {
             let end = lsn
                 .checked_add(1)
                 .ok_or_else(|| RdbFileError::InvalidOperation("wal record lsn overflow".into()))?;
@@ -132,27 +231,229 @@ impl PrimaryReplicaFilePlan {
                     "wal record lsn range {lsn}..{end} crosses segment boundary {segment_end}"
                 )));
             }
-            if let Ok(index) = segment
-                .records
-                .binary_search_by_key(&lsn, |record| record.lsn)
-            {
-                if segment.records[index].payload == payload {
-                    continue;
+        }
+
+        // Hot path: append directly to an already-open v2 segment when every LSN
+        // in `group` strictly advances past the cached durable frontier.
+        if let Some(cache) = &self.append_cache {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(open) = guard.active.as_mut() {
+                let path_matches = open.path == path
+                    && open.timeline == self.timeline
+                    && open.segment_index == segment_index;
+                let strictly_newer = path_matches
+                    && group
+                        .iter()
+                        .all(|&(lsn, _)| open.last_lsn.map_or(lsn >= start_lsn, |last| lsn > last));
+                if strictly_newer {
+                    let mut encoded = Vec::with_capacity(
+                        group
+                            .iter()
+                            .map(|(_, p)| WAL_RECORD_HEADER_BYTES + p.len())
+                            .sum(),
+                    );
+                    let mut seq = open.next_sequence;
+                    let mut prev_crc = open.previous_frame_crc;
+                    let mut last_lsn = open.last_lsn;
+                    for &(lsn, payload) in group {
+                        if let Some(prev) = last_lsn {
+                            if lsn <= prev {
+                                return Err(RdbFileError::InvalidOperation(format!(
+                                    "wal record lsn {lsn} is before segment end {}",
+                                    prev + 1
+                                )));
+                            }
+                        }
+                        let rec = PrimaryReplicaWalRecord::new(seq, lsn, payload);
+                        let frame = encode_wal_record(&rec, prev_crc)?;
+                        prev_crc = crc32(&frame);
+                        encoded.extend_from_slice(&frame);
+                        seq = seq.saturating_add(1);
+                        last_lsn = Some(lsn);
+                    }
+                    open.file.seek(SeekFrom::Start(open.file_len))?;
+                    open.file.write_all(&encoded)?;
+                    open.file.sync_data()?;
+                    open.file_len = open.file_len.saturating_add(encoded.len() as u64);
+                    open.next_sequence = seq;
+                    open.previous_frame_crc = prev_crc;
+                    open.last_lsn = last_lsn;
+                    return Ok(());
                 }
-                return Err(RdbFileError::InvalidOperation(format!(
-                    "wal record lsn {lsn} already exists with a different payload"
-                )));
             }
-            let sequence = segment
-                .records
-                .last()
-                .map_or(0, |record| record.sequence.saturating_add(1));
-            segment.push(PrimaryReplicaWalRecord::new(sequence, lsn, payload))?;
+            // Drop any stale handle before opening/creating below.
+            guard.active = None;
         }
-        if original_len < segment.records.len() {
-            segment.write_to_path(&path)?;
+
+        // Slow/cold path: segment creation, first open after restart, legacy v1
+        // upgrade/compat, or idempotent replay / conflict verification.
+        match fs::read(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Brand new segment: create atomically in v2 append-only format.
+                let mut out = encode_v2_header(self.timeline, segment_index, start_lsn);
+                let mut seq = 0u64;
+                let mut prev_crc = 0u32;
+                let mut last_lsn = None;
+                let mut seen: Vec<(u64, &[u8])> = Vec::with_capacity(group.len());
+                for &(lsn, payload) in group {
+                    if let Some((_, existing)) = seen.iter().find(|&&(prev, _)| prev == lsn) {
+                        if *existing == payload {
+                            continue;
+                        }
+                        return Err(RdbFileError::InvalidOperation(format!(
+                            "wal record lsn {lsn} already exists with a different payload"
+                        )));
+                    }
+                    if let Some(prev) = last_lsn {
+                        if lsn <= prev {
+                            return Err(RdbFileError::InvalidOperation(format!(
+                                "wal record lsn {lsn} is before segment end {}",
+                                prev + 1
+                            )));
+                        }
+                    }
+                    let rec = PrimaryReplicaWalRecord::new(seq, lsn, payload);
+                    let frame = encode_wal_record(&rec, prev_crc)?;
+                    prev_crc = crc32(&frame);
+                    out.extend_from_slice(&frame);
+                    seq = seq.saturating_add(1);
+                    last_lsn = Some(lsn);
+                    seen.push((lsn, payload));
+                }
+                write_bytes_atomically(&path, &out)?;
+                if let Some(cache) = &self.append_cache {
+                    if let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) {
+                        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.active = Some(OpenPrimaryWalSegment {
+                            path,
+                            timeline: self.timeline,
+                            segment_index,
+                            last_lsn,
+                            next_sequence: seq,
+                            previous_frame_crc: prev_crc,
+                            file_len: out.len() as u64,
+                            file,
+                        });
+                    }
+                }
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+            Ok(existing_bytes) => {
+                let version = if existing_bytes.len() >= 10
+                    && &existing_bytes[..8] == PRIMARY_WAL_SEGMENT_MAGIC
+                {
+                    u16::from_le_bytes(existing_bytes[8..10].try_into().unwrap())
+                } else {
+                    PRIMARY_REPLICA_ARTIFACT_VERSION
+                };
+                if version == PRIMARY_WAL_SEGMENT_APPEND_VERSION {
+                    let (mut segment, mut prev_crc, valid_len) =
+                        scan_v2_segment_prefix(&existing_bytes, true)?;
+                    if segment.timeline != self.timeline {
+                        return Err(RdbFileError::InvalidOperation(format!(
+                            "wal segment timeline {} does not match file plan timeline {}",
+                            segment.timeline.0, self.timeline.0
+                        )));
+                    }
+                    if segment.segment_index != segment_index {
+                        return Err(RdbFileError::InvalidOperation(format!(
+                            "wal segment index {} does not match path index {}",
+                            segment.segment_index, segment_index
+                        )));
+                    }
+                    let mut to_append = Vec::new();
+                    let mut seq = segment
+                        .records
+                        .last()
+                        .map_or(0, |record| record.sequence.saturating_add(1));
+                    for &(lsn, payload) in group {
+                        if let Ok(index) = segment
+                            .records
+                            .binary_search_by_key(&lsn, |record| record.lsn)
+                        {
+                            if segment.records[index].payload == payload {
+                                continue;
+                            }
+                            return Err(RdbFileError::InvalidOperation(format!(
+                                "wal record lsn {lsn} already exists with a different payload"
+                            )));
+                        }
+                        let rec = PrimaryReplicaWalRecord::new(seq, lsn, payload);
+                        segment.push(rec.clone())?;
+                        let frame = encode_wal_record(&rec, prev_crc)?;
+                        prev_crc = crc32(&frame);
+                        to_append.extend_from_slice(&frame);
+                        seq = seq.saturating_add(1);
+                    }
+                    let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+                    if valid_len < existing_bytes.len() {
+                        file.set_len(valid_len as u64)?;
+                    }
+                    if !to_append.is_empty() {
+                        file.seek(SeekFrom::Start(valid_len as u64))?;
+                        file.write_all(&to_append)?;
+                        file.sync_data()?;
+                    } else if valid_len < existing_bytes.len() {
+                        file.sync_data()?;
+                    }
+                    let new_len = (valid_len + to_append.len()) as u64;
+                    let last_lsn = segment.records.last().map(|r| r.lsn);
+                    if let Some(cache) = &self.append_cache {
+                        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.active = Some(OpenPrimaryWalSegment {
+                            path,
+                            timeline: self.timeline,
+                            segment_index,
+                            last_lsn,
+                            next_sequence: seq,
+                            previous_frame_crc: prev_crc,
+                            file_len: new_len,
+                            file,
+                        });
+                    }
+                    Ok(())
+                } else {
+                    // Legacy v1 segment on disk: preserve existing atomic rewrite compatibility.
+                    let mut segment = PrimaryReplicaWalSegment::decode(&existing_bytes)?;
+                    if segment.timeline != self.timeline {
+                        return Err(RdbFileError::InvalidOperation(format!(
+                            "wal segment timeline {} does not match file plan timeline {}",
+                            segment.timeline.0, self.timeline.0
+                        )));
+                    }
+                    if segment.segment_index != segment_index {
+                        return Err(RdbFileError::InvalidOperation(format!(
+                            "wal segment index {} does not match path index {}",
+                            segment.segment_index, segment_index
+                        )));
+                    }
+                    let original_len = segment.records.len();
+                    for &(lsn, payload) in group {
+                        if let Ok(index) = segment
+                            .records
+                            .binary_search_by_key(&lsn, |record| record.lsn)
+                        {
+                            if segment.records[index].payload == payload {
+                                continue;
+                            }
+                            return Err(RdbFileError::InvalidOperation(format!(
+                                "wal record lsn {lsn} already exists with a different payload"
+                            )));
+                        }
+                        let sequence = segment
+                            .records
+                            .last()
+                            .map_or(0, |record| record.sequence.saturating_add(1));
+                        segment.push(PrimaryReplicaWalRecord::new(sequence, lsn, payload))?;
+                    }
+                    if original_len < segment.records.len() {
+                        segment.write_to_path(&path)?;
+                    }
+                    Ok(())
+                }
+            }
         }
-        Ok(())
     }
 
     pub fn catchup_mode(&self, available_from_lsn: u64, replica_lsn: u64) -> ReplicaCatchupMode {
@@ -297,6 +598,18 @@ impl PrimaryReplicaFilePlan {
         current_lsn: u64,
     ) -> RdbFileResult<WalPruneResult> {
         let plan = self.plan_wal_retention_with_fork_lsns(slots, fork_lsns, current_lsn)?;
+        if !plan.removable_segments.is_empty() {
+            if let Some(cache) = &self.append_cache {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .active
+                    .as_ref()
+                    .is_some_and(|open| plan.removable_segments.iter().any(|p| p == &open.path))
+                {
+                    guard.active = None;
+                }
+            }
+        }
         let mut removed_segments = Vec::new();
         for path in &plan.removable_segments {
             fs::remove_file(path)?;
@@ -460,6 +773,13 @@ impl PrimaryReplicaWalSegment {
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
+        if bytes.len() >= 10 && &bytes[..8] == PRIMARY_WAL_SEGMENT_MAGIC {
+            let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+            if version == PRIMARY_WAL_SEGMENT_APPEND_VERSION {
+                let (segment, _, _) = scan_v2_segment_prefix(bytes, false)?;
+                return Ok(segment);
+            }
+        }
         verify_checksum(bytes, "primary-replica wal segment")?;
         let payload_end = bytes.len() - CHECKSUM_LEN;
         let mut cursor = 0usize;
@@ -676,6 +996,109 @@ mod tests {
             retention.removable_segments[1],
             plan.wal_segment_path(plan.segment_bytes)
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn v2_append_only_redwal_roundtrips_batches_idempotently_and_truncates_torn_tail() {
+        let root = temp_root("v2_append_only");
+        let cache = std::sync::Arc::new(std::sync::Mutex::new(PrimaryWalAppendCache::new()));
+        let plan = PrimaryReplicaFilePlan::new(&root, TimelineId(1))
+            .with_segment_bytes(4_096)
+            .with_append_cache(std::sync::Arc::clone(&cache));
+
+        // Append a large batch (> legacy 8-record chunk limit) + single incremental appends.
+        let batch_owned: Vec<(u64, Vec<u8>)> = (1..=64u64)
+            .map(|lsn| (lsn, format!("batch-payload-{lsn}").into_bytes()))
+            .collect();
+        let batch_refs: Vec<(u64, &[u8])> = batch_owned
+            .iter()
+            .map(|(lsn, bytes)| (*lsn, bytes.as_slice()))
+            .collect();
+        let path = plan.wal_segment_path(1);
+        plan.append_wal_records(&batch_refs)
+            .expect("append 64-record batch");
+        for lsn in 65..=80u64 {
+            plan.append_wal_record(lsn, format!("single-payload-{lsn}").as_bytes())
+                .expect("append incremental record");
+        }
+
+        // Idempotent retry of already-appended records must succeed without duplicating.
+        plan.append_wal_records(&batch_refs[..10])
+            .expect("idempotent prefix retry");
+        // Conflicting payload at an existing LSN must fail closed.
+        let conflict = plan.append_wal_record(10, b"tampered-payload");
+        assert!(
+            conflict.is_err(),
+            "conflicting payload at existing LSN must fail"
+        );
+
+        // Verify v2 magic/version header and full decode.
+        let raw = fs::read(&path).expect("read v2 redwal bytes");
+        assert_eq!(&raw[..8], PRIMARY_WAL_SEGMENT_MAGIC);
+        assert_eq!(
+            u16::from_le_bytes(raw[8..10].try_into().unwrap()),
+            PRIMARY_WAL_SEGMENT_APPEND_VERSION
+        );
+        let decoded = PrimaryReplicaWalSegment::read_from_path(&path).expect("decode v2 segment");
+        assert_eq!(decoded.records.len(), 80);
+        assert_eq!(decoded.records[0].lsn, 1);
+        assert_eq!(decoded.records[79].lsn, 80);
+        assert_eq!(decoded.records[79].payload, b"single-payload-80");
+
+        // Simulate a crash leaving a torn trailing frame, reopen with a cold cache,
+        // and verify torn tail is truncated cleanly while subsequent appends succeed.
+        cache.lock().unwrap().clear();
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]).unwrap();
+            f.sync_all().unwrap();
+        }
+        assert!(
+            PrimaryReplicaWalSegment::read_from_path(&path).is_err(),
+            "strict read must reject a torn tail before recovery"
+        );
+        plan.append_wal_record(81, b"post-crash-81")
+            .expect("cold reopen must truncate torn tail and append record 81");
+        let recovered =
+            PrimaryReplicaWalSegment::read_from_path(&path).expect("decode recovered v2 segment");
+        assert_eq!(recovered.records.len(), 81);
+        assert_eq!(recovered.records[80].lsn, 81);
+        assert_eq!(recovered.records[80].payload, b"post-crash-81");
+
+        // Drop cached handle before cleanup (Windows handle safety).
+        cache.lock().unwrap().clear();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn v1_legacy_redwal_remains_decodable_and_appendable() {
+        let root = temp_root("v1_compat");
+        let plan = PrimaryReplicaFilePlan::new(&root, TimelineId(1)).with_segment_bytes(4_096);
+        let path = plan.wal_segment_path(1);
+        let mut legacy = PrimaryReplicaWalSegment::new(TimelineId(1), 0, 0);
+        legacy
+            .push(PrimaryReplicaWalRecord::new(
+                1,
+                1,
+                b"legacy-v1-rec".to_vec(),
+            ))
+            .expect("push v1 record");
+        legacy.write_to_path(&path).expect("write v1 segment");
+
+        let raw = fs::read(&path).expect("read v1 bytes");
+        assert_eq!(
+            u16::from_le_bytes(raw[8..10].try_into().unwrap()),
+            PRIMARY_REPLICA_ARTIFACT_VERSION
+        );
+        // Appending on top of an existing v1 segment upgrades/preserves records cleanly.
+        plan.append_wal_record(2, b"new-rec-2")
+            .expect("append on top of v1 segment");
+        let decoded = PrimaryReplicaWalSegment::read_from_path(&path).expect("decode upgraded");
+        assert_eq!(decoded.records.len(), 2);
+        assert_eq!(decoded.records[0].payload, b"legacy-v1-rec");
+        assert_eq!(decoded.records[1].payload, b"new-rec-2");
 
         let _ = fs::remove_dir_all(root);
     }

@@ -398,10 +398,10 @@ pub use primary_replica::{
     promote_rebootstrap_pending_database, read_rebootstrap_ready_marker,
     write_rebootstrap_ready_marker, BaseBackupChunkRef, BaseBackupPlan,
     PrimaryReplicaBaseBackupManifest, PrimaryReplicaFilePlan, PrimaryReplicaWalRecord,
-    PrimaryReplicaWalSegment, PromotionCandidate, RejoinDecision, RelayLogSegmentRef, ReplicaAck,
-    ReplicaCatchupMode, ReplicaRebootstrapReadyMarker, ReplicaRelayLogManifest,
-    ReplicaRelayLogRecord, ReplicaRelayLogSegment, ReplicationDurability, ReplicationSlot,
-    ReplicationSlotCatalog, ReplicationSlotInvalidationCause, TimelineHistory,
+    PrimaryReplicaWalSegment, PrimaryWalAppendCache, PromotionCandidate, RejoinDecision,
+    RelayLogSegmentRef, ReplicaAck, ReplicaCatchupMode, ReplicaRebootstrapReadyMarker,
+    ReplicaRelayLogManifest, ReplicaRelayLogRecord, ReplicaRelayLogSegment, ReplicationDurability,
+    ReplicationSlot, ReplicationSlotCatalog, ReplicationSlotInvalidationCause, TimelineHistory,
     TimelineHistoryEntry, TimelineId, WalPruneResult, WalRetentionPlan, WalRetentionPolicy,
 };
 pub use profile::{FileArtifactKind, FileProfile};
