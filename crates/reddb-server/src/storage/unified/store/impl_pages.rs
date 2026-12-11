@@ -665,11 +665,8 @@ impl UnifiedStore {
         let Some(pager) = &self.pager else {
             return Ok(false);
         };
-        let header = pager
-            .header()
-            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
         Ok(
-            header.required_capabilities & reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS
+            pager.required_capabilities() & reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS
                 != 0,
         )
     }

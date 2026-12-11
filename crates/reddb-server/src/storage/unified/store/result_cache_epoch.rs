@@ -473,6 +473,19 @@ impl UnifiedStore {
         &self,
         actions: &mut Vec<StoreWalAction>,
     ) -> Result<Option<ResultCacheEpochGuard>, StoreError> {
+        let mut extra = Vec::new();
+        let guard = self.append_result_cache_epoch_action_for(actions, &mut extra)?;
+        actions.extend(extra);
+        Ok(guard)
+    }
+
+    /// Borrowing variant that avoids cloning large `actions` slices (e.g.
+    /// 25k-row `BulkUpsertEntityRecords`) in embedded/grouped WAL commits.
+    pub(super) fn append_result_cache_epoch_action_for(
+        &self,
+        actions: &[StoreWalAction],
+        out: &mut Vec<StoreWalAction>,
+    ) -> Result<Option<ResultCacheEpochGuard>, StoreError> {
         let state = &self.result_cache_epoch;
         let epoch = state.epoch.load(Ordering::SeqCst);
         if BOOT_SYSTEM_INFO_UPDATE.with(Cell::get)
@@ -516,7 +529,7 @@ impl UnifiedStore {
         entity.data = Self::result_cache_epoch_data(next, fenced);
         let action =
             StoreWalAction::upsert_entity(CACHE_COLLECTION, &entity, None, self.format_version());
-        if self.immutable_paged_base().unwrap_or(false) {
+        if self.pager.is_none() || self.immutable_paged_base().unwrap_or(false) {
             if let Some(manager) = self.get_collection(CACHE_COLLECTION) {
                 manager.update(entity)?;
             } else {
@@ -566,7 +579,7 @@ impl UnifiedStore {
             history.pop_front();
         }
         state.epoch.store(next, Ordering::SeqCst);
-        actions.push(action);
+        out.push(action);
         drop(history);
         #[cfg(test)]
         let hook = state.on_pending.lock().clone();

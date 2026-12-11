@@ -26,7 +26,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::runtime::lock_manager::{LockManager, LockMode, LockResult, TxnId};
+use crate::runtime::lock_manager::{FastIntentGuard, LockManager, LockMode, LockResult, TxnId};
 
 /// Hierarchical resources the runtime locks on. The byte-key encoding
 /// prefixes each level with a discriminator so `Collection("global")`
@@ -120,6 +120,7 @@ pub struct LockerGuard {
     manager: Arc<LockManager>,
     txn_id: TxnId,
     held: Vec<Held>,
+    fast_intent: Option<FastIntentGuard>,
 }
 
 impl LockerGuard {
@@ -130,7 +131,20 @@ impl LockerGuard {
             manager,
             txn_id: fresh_txn_id(),
             held: Vec::with_capacity(2),
+            fast_intent: None,
         }
+    }
+
+    /// Zero-allocation fast path for mutually-compatible statement intent locks
+    /// (`IS`/`IX`) when no DDL / Exclusive / Shared lock is active.
+    pub fn try_fast_intent(manager: Arc<LockManager>, count: u64) -> Option<Self> {
+        let fast = manager.try_acquire_fast_intent(count)?;
+        Some(Self {
+            manager,
+            txn_id: 0,
+            held: Vec::new(),
+            fast_intent: Some(fast),
+        })
     }
 
     /// Acquire a lock on `resource` with `mode`. Records the
@@ -191,6 +205,9 @@ impl LockerGuard {
 
 impl Drop for LockerGuard {
     fn drop(&mut self) {
+        if self.fast_intent.take().is_some() {
+            return;
+        }
         // Release in reverse acquire order. The per-resource release
         // is already robust against the lock not existing (manager
         // returns false), so we can just drain.

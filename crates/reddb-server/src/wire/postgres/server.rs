@@ -903,11 +903,12 @@ where
             FrontendMessage::Sync => {
                 discard_until_sync = false;
                 let status = transaction_status();
-                if status == TransactionStatus::Idle {
-                    for portal in std::mem::take(&mut portals).into_values() {
+                if status == TransactionStatus::Idle && !portals.is_empty() {
+                    let drained: Vec<_> = portals.drain().map(|(_, p)| p.prepared_id).collect();
+                    for prepared_id in drained {
                         release_prepared_if_unreferenced(
                             &prepared_registry,
-                            portal.prepared_id,
+                            prepared_id,
                             &prepared,
                             &portals,
                         );
@@ -1596,6 +1597,10 @@ fn execute_pg_query_result(
     // bindings when the compiled plan can satisfy the query directly with
     // identical MVCC/DDL/auth/RLS guards.
     if matches!(params.len(), 1 | 3)
+        && sql
+            .trim_start()
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("select"))
         && transaction_status() != TransactionStatus::Failed
         && locking_select(sql).is_none()
         && pg_scalar_select_param_index(sql).is_none()
@@ -2177,6 +2182,27 @@ fn pg_insert_columns(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
     {
         return None;
     }
+    // Fast skip before instantiating Lexer: `INSERT INTO table (col1, ...) VALUES`
+    // has a `(` before any `VALUES` keyword and never needs positional expansion.
+    let rest = sql[6..].trim_start();
+    if let Some(after_into) = rest
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("into"))
+        .map(|_| rest[4..].trim_start())
+    {
+        // Advance past an unquoted table identifier and whitespace.
+        if let Some(first_byte) = after_into.as_bytes().first() {
+            if first_byte.is_ascii_alphabetic() || *first_byte == b'_' {
+                let id_end = after_into
+                    .bytes()
+                    .position(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'.'))
+                    .unwrap_or(after_into.len());
+                if after_into[id_end..].trim_start().starts_with('(') {
+                    return None;
+                }
+            }
+        }
+    }
     let mut tokens = Lexer::new(sql);
     if tokens.next_token().ok()?.token != Token::Insert
         || tokens.next_token().ok()?.token != Token::Into
@@ -2506,9 +2532,25 @@ where
         return Ok(());
     }
 
-    let expanded = pg_insert_columns(runtime, sql)
-        .or_else(|| pg_declared_table_star(runtime, sql))
-        .or_else(|| pg_qualified_wildcards(runtime, sql));
+    let first_word = sql
+        .split(|c: char| c.is_ascii_whitespace() || c == '(' || c == ';')
+        .next()
+        .unwrap_or("");
+    let is_plain_dml = first_word.eq_ignore_ascii_case("INSERT")
+        || first_word.eq_ignore_ascii_case("UPDATE")
+        || first_word.eq_ignore_ascii_case("DELETE");
+
+    let expanded = if is_plain_dml {
+        if first_word.eq_ignore_ascii_case("INSERT") {
+            pg_insert_columns(runtime, sql)
+        } else {
+            None
+        }
+    } else {
+        pg_insert_columns(runtime, sql)
+            .or_else(|| pg_declared_table_star(runtime, sql))
+            .or_else(|| pg_qualified_wildcards(runtime, sql))
+    };
     let sql = expanded.as_deref().unwrap_or(sql);
     if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
         match result {
@@ -2520,6 +2562,26 @@ where
                     &crate::api::client_facing_message(&error),
                 )
                 .await?
+            }
+        }
+        return Ok(());
+    }
+    if is_plain_dml {
+        let query_result = run_runtime_blocking(|| {
+            execute_with_pg_auth_context(auth_context, || {
+                runtime
+                    .execute_query(sql)
+                    .and_then(|result| runtime.own_query_result(result))
+            })
+        });
+        match query_result {
+            Ok(result) => {
+                emit_success_result(stream, (runtime, auth_context), &result).await?;
+            }
+            Err(err) => {
+                let message = err.to_string();
+                let sqlstate = classify_sqlstate(&message);
+                send_error(stream, sqlstate, &crate::api::client_facing_message(&err)).await?;
             }
         }
         return Ok(());

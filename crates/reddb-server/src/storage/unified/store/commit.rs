@@ -2542,9 +2542,15 @@ impl UnifiedStore {
             return Ok(());
         }
         let _publication = self.vault_publication_lock.lock();
-        let mut actions = actions.to_vec();
-        let epoch_guard = self.append_result_cache_epoch_action(&mut actions)?;
-        let payloads: Vec<Vec<u8>> = actions.iter().map(StoreWalAction::encode).collect();
+        let mut extra_actions = Vec::new();
+        let epoch_guard = self.append_result_cache_epoch_action_for(actions, &mut extra_actions)?;
+        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(actions.len() + extra_actions.len());
+        for action in actions {
+            payloads.push(action.encode());
+        }
+        for action in &extra_actions {
+            payloads.push(action.encode());
+        }
         let encoded_len = crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
             .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
         let result = match self.append_embedded_payloads(path, &payloads) {
@@ -2657,9 +2663,15 @@ impl UnifiedStore {
             .embedded_commit_session
             .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
         let _publication = self.vault_publication_lock.lock();
-        let mut actions = actions.to_vec();
-        let epoch_guard = self.append_result_cache_epoch_action(&mut actions)?;
-        let payloads: Vec<Vec<u8>> = actions.iter().map(StoreWalAction::encode).collect();
+        let mut extra_actions = Vec::new();
+        let epoch_guard = self.append_result_cache_epoch_action_for(actions, &mut extra_actions)?;
+        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(actions.len() + extra_actions.len());
+        for action in actions {
+            payloads.push(action.encode());
+        }
+        for action in &extra_actions {
+            payloads.push(action.encode());
+        }
         let options = self.config.group_commit;
         session
             .enqueue(

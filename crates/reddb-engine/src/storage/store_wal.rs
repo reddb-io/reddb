@@ -67,49 +67,49 @@ impl StoreWalAction {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        reddb_file::encode_store_wal_action_frame(&self.to_frame())
-            .expect("encode store wal action frame")
-    }
-
-    fn to_frame(&self) -> reddb_file::StoreWalActionFrame {
-        match self {
-            Self::CreateCollection { name } => reddb_file::StoreWalActionFrame::CreateCollection {
-                name: Self::canonical_name(name),
-            },
-            Self::DropCollection { name } => reddb_file::StoreWalActionFrame::DropCollection {
-                name: Self::canonical_name(name),
+        use super::system_collection_names::canonical_or_self as canonical;
+        let frame = match self {
+            Self::CreateCollection { name } => {
+                reddb_file::StoreWalActionFrameRef::CreateCollection {
+                    name: canonical(name),
+                }
+            }
+            Self::DropCollection { name } => reddb_file::StoreWalActionFrameRef::DropCollection {
+                name: canonical(name),
             },
             Self::UpsertEntityRecord { collection, record } => {
-                reddb_file::StoreWalActionFrame::UpsertEntityRecord {
-                    collection: Self::canonical_name(collection),
-                    record: record.clone(),
+                reddb_file::StoreWalActionFrameRef::UpsertEntityRecord {
+                    collection: canonical(collection),
+                    record,
                 }
             }
             Self::DeleteEntityRecord {
                 collection,
                 entity_id,
-            } => reddb_file::StoreWalActionFrame::DeleteEntityRecord {
-                collection: Self::canonical_name(collection),
+            } => reddb_file::StoreWalActionFrameRef::DeleteEntityRecord {
+                collection: canonical(collection),
                 entity_id: *entity_id,
             },
             Self::BulkUpsertEntityRecords {
                 collection,
                 records,
-            } => reddb_file::StoreWalActionFrame::BulkUpsertEntityRecords {
-                collection: Self::canonical_name(collection),
-                records: records.clone(),
+            } => reddb_file::StoreWalActionFrameRef::BulkUpsertEntityRecords {
+                collection: canonical(collection),
+                records,
             },
             Self::RefreshCollection {
                 collection,
                 records,
-            } => reddb_file::StoreWalActionFrame::RefreshCollection {
-                collection: Self::canonical_name(collection),
-                records: records.clone(),
+            } => reddb_file::StoreWalActionFrameRef::RefreshCollection {
+                collection: canonical(collection),
+                records,
             },
-            Self::SetAuxMetadata { bytes } => reddb_file::StoreWalActionFrame::SetAuxMetadata {
-                bytes: bytes.clone(),
-            },
-        }
+            Self::SetAuxMetadata { bytes } => {
+                reddb_file::StoreWalActionFrameRef::SetAuxMetadata { bytes }
+            }
+        };
+        reddb_file::encode_store_wal_action_frame_ref(&frame)
+            .expect("encode store wal action frame")
     }
 
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {

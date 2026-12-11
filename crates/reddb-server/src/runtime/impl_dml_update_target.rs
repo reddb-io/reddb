@@ -105,7 +105,7 @@ pub(super) fn ensure_update_target_contract(
     collection: &str,
     target: UpdateTarget,
 ) -> RedDBResult<()> {
-    let Some(contract) = runtime.db().collection_contract(collection) else {
+    let Some(contract) = runtime.db().collection_contract_arc(collection) else {
         return Ok(());
     };
     if update_target_contract_is_advisory(&contract)
@@ -173,7 +173,7 @@ pub(super) fn ensure_graph_insert_contract(
     collection: &str,
 ) -> RedDBResult<()> {
     let db = runtime.db();
-    if let Some(contract) = db.collection_contract(collection) {
+    if let Some(contract) = db.collection_contract_arc(collection) {
         let advisory_implicit_dynamic = matches!(
             (&contract.origin, &contract.schema_mode),
             (

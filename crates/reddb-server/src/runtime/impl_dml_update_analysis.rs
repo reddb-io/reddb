@@ -150,7 +150,7 @@ pub(super) fn update_cdc_item_kind(
 
     match runtime
         .db()
-        .collection_contract(collection)
+        .collection_contract_arc(collection)
         .map(|contract| contract.declared_model)
     {
         Some(crate::catalog::CollectionModel::Document) => "document",

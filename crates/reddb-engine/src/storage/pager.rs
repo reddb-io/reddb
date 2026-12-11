@@ -319,6 +319,9 @@ pub struct Pager<F: VfsFile, W: WalBarrier> {
     evacuate_to_tail: std::sync::atomic::AtomicBool,
     /// Database header
     header: RwLock<DatabaseHeader>,
+    /// Lock-free mirror of `header.required_capabilities` updated whenever the
+    /// header is loaded or fenced, avoiding RwLock+clone on every write.
+    required_capabilities_cache: std::sync::atomic::AtomicU64,
     /// Serialize read-select-write sequences for the superblock pair.
     superblock_publication: Mutex<()>,
     /// Configuration
@@ -398,6 +401,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             allocation_fence_pending: std::sync::atomic::AtomicBool::new(false),
             evacuate_to_tail: std::sync::atomic::AtomicBool::new(false),
             header: RwLock::new(DatabaseHeader::default()),
+            required_capabilities_cache: std::sync::atomic::AtomicU64::new(0),
             superblock_publication: Mutex::new(()),
             config,
             header_dirty: Mutex::new(false),
@@ -415,6 +419,13 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
 
     pub fn wal_barrier(&self) -> &W {
         &self.wal
+    }
+
+    /// Lock-free read of `header.required_capabilities`.
+    #[inline]
+    pub fn required_capabilities(&self) -> u64 {
+        self.required_capabilities_cache
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Hold across an entire ownership publication, not just individual
@@ -726,6 +737,8 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             header.version = version;
             if version >= reddb_file::PAGE_REQUIRED_CAPABILITIES_FILE_VERSION {
                 header.required_capabilities = required_capabilities;
+                self.required_capabilities_cache
+                    .store(required_capabilities, std::sync::atomic::Ordering::Release);
             }
             Ok(())
         })();
@@ -828,6 +841,8 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             let mut header = self.header_write()?;
             header.version = version;
             header.required_capabilities = required;
+            self.required_capabilities_cache
+                .store(required, std::sync::atomic::Ordering::Release);
             Ok(())
         })();
         if result.is_err() {
@@ -876,8 +891,11 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         let freelist_head = decoded_header.freelist_head;
 
         {
+            let cached_caps = decoded_header.required_capabilities;
             let mut header = self.header_write()?;
             *header = decoded_header;
+            self.required_capabilities_cache
+                .store(cached_caps, std::sync::atomic::Ordering::Release);
         }
 
         // Initialize freelist

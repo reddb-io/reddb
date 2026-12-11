@@ -1130,21 +1130,57 @@ impl SortedIndexManager {
         value: &Value,
         entity_id: EntityId,
     ) {
+        self.with_index_mut(collection, column, |index| {
+            Self::delete_from_index(index, value, entity_id);
+        });
+    }
+
+    /// Borrow a single sorted index under one write-lock acquisition for
+    /// batched inserts or deletes (turning N write locks + 2N String allocs
+    /// into 1). Returns `false` if the sorted index does not exist.
+    pub(crate) fn with_index_mut(
+        &self,
+        collection: &str,
+        column: &str,
+        f: impl FnOnce(&mut SortedColumnIndex),
+    ) -> bool {
         let mut indices = write_unpoisoned(&self.indices);
         let k = (collection.to_string(), column.to_string());
         if let Some(index) = indices.get_mut(&k) {
-            let Some(key) = value_to_sorted_key(value) else {
-                return;
-            };
-            if let Some(bucket) = index.entries.get_mut(&key) {
-                let before = bucket.len();
-                bucket.retain(|id| *id != entity_id);
-                index.entry_memory_bytes -=
-                    (before - bucket.len()) * std::mem::size_of::<EntityId>();
-                if bucket.is_empty() {
-                    index.entry_memory_bytes -= btree_entry_bytes(std::iter::once(&key), 0);
-                    index.entries.remove(&key);
-                }
+            f(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_into_index(
+        index: &mut SortedColumnIndex,
+        value: &Value,
+        entity_id: EntityId,
+    ) {
+        if let CanonicalizedValue::Exact(key) = classify_sorted_value(value) {
+            index.insert(key, entity_id);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn delete_from_index(
+        index: &mut SortedColumnIndex,
+        value: &Value,
+        entity_id: EntityId,
+    ) {
+        let Some(key) = value_to_sorted_key(value) else {
+            return;
+        };
+        if let Some(bucket) = index.entries.get_mut(&key) {
+            let before = bucket.len();
+            bucket.retain(|id| *id != entity_id);
+            index.entry_memory_bytes -= (before - bucket.len()) * std::mem::size_of::<EntityId>();
+            if bucket.is_empty() {
+                index.entry_memory_bytes -= btree_entry_bytes(std::iter::once(&key), 0);
+                index.entries.remove(&key);
             }
         }
     }
@@ -1288,6 +1324,7 @@ pub struct IndexStore {
     cron: RwLock<HashMap<(String, String), CronIndex>>,
     pub sorted: SortedIndexManager,
     pub(super) paged_btrees: RwLock<PagedBtreeProviders>,
+    pub(super) has_paged_btrees: std::sync::atomic::AtomicBool,
     /// Registry of all created indices: (collection, index_name) → metadata
     registry: RwLock<HashMap<(String, String), RegisteredIndex>>,
     /// Collections whose physical candidate artifacts are not authoritative.
@@ -1493,6 +1530,7 @@ impl IndexStore {
             cron: RwLock::default(),
             sorted: SortedIndexManager::new(),
             paged_btrees: RwLock::new(HashMap::new()),
+            has_paged_btrees: std::sync::atomic::AtomicBool::new(false),
             registry: RwLock::new(HashMap::new()),
             non_queryable_collections: RwLock::new(HashSet::new()),
             lifecycle_transition: Mutex::new(()),
@@ -1749,6 +1787,8 @@ impl IndexStore {
         let mut paged = self.paged_btrees.write();
         paged.retain(|(table, _), _| table != collection);
         paged.extend(prepared.paged_btrees.into_inner());
+        self.has_paged_btrees
+            .store(!paged.is_empty(), Ordering::Release);
         registry.retain(|(table, _), _| table != collection);
         registry.extend(prepared.registry.into_inner());
     }
@@ -1784,6 +1824,10 @@ impl IndexStore {
         )
     }
 
+    pub(crate) fn has_uuid_columns(&self, collection: &str) -> bool {
+        self.uuid_columns.read().contains_key(collection)
+    }
+
     pub(crate) fn needs_auto_id_index(
         &self,
         collection: &str,
@@ -1792,6 +1836,21 @@ impl IndexStore {
     ) -> bool {
         enabled
             && fields.iter().any(|(name, _)| name == "id")
+            && !self.registry.read().values().any(|index| {
+                index.collection == collection
+                    && index.columns.len() == 1
+                    && index.columns[0] == "id"
+            })
+    }
+
+    pub(crate) fn needs_auto_id_index_for_schema(
+        &self,
+        collection: &str,
+        schema: &[String],
+        enabled: bool,
+    ) -> bool {
+        enabled
+            && schema.iter().any(|name| name == "id")
             && !self.registry.read().values().any(|index| {
                 index.collection == collection
                     && index.columns.len() == 1
@@ -1826,12 +1885,11 @@ impl IndexStore {
     }
 
     fn index_is_paged(&self, index: &RegisteredIndex) -> bool {
-        self.hash.is_paged(&index.collection, &index.name)
-            || self
-                .paged_btrees
-                .read()
-                .keys()
-                .any(|(collection, name)| collection == &index.collection && name == &index.name)
+        (self.hash.has_paged_providers() && self.hash.is_paged(&index.collection, &index.name))
+            || (self.has_paged_btrees.load(Ordering::Acquire)
+                && self.paged_btrees.read().keys().any(|(collection, name)| {
+                    collection == &index.collection && name == &index.name
+                }))
     }
 
     /// Estimate resident index growth before row mutation, without cloning
@@ -1874,6 +1932,78 @@ impl IndexStore {
             }
             for fields in rows.clone() {
                 growth = growth.saturating_add(estimate_registered_index_growth(index, fields));
+            }
+        }
+        growth
+    }
+
+    /// Direct columnar mirror of `estimate_insert_growth` avoiding per-row
+    /// named-field scanning when inserting uniform table batches.
+    pub(crate) fn estimate_columnar_insert_growth(
+        &self,
+        collection: &str,
+        schema: &[String],
+        rows: &[Vec<Value>],
+        auto_index_id: bool,
+    ) -> u64 {
+        if rows.is_empty() {
+            return 0;
+        }
+        let registry = self.registry.read();
+        let indexes: Vec<&RegisteredIndex> = registry
+            .values()
+            .filter(|index| index.collection == collection)
+            .collect();
+        let id_slot = schema.iter().position(|name| name == "id");
+        let needs_auto_id = auto_index_id
+            && id_slot.is_some()
+            && !indexes
+                .iter()
+                .any(|index| index.columns.len() == 1 && index.columns[0] == "id");
+        let mut growth = 0u64;
+        if needs_auto_id {
+            growth = std::mem::size_of::<crate::storage::unified::hash_index::HashIndex>() as u64;
+            if let Some(slot) = id_slot {
+                for row in rows {
+                    if let Some(value) = row.get(slot) {
+                        growth = growth.saturating_add(estimate_index_entry_bytes(value));
+                    }
+                }
+            }
+        }
+        for index in indexes {
+            if self.index_is_paged(index) && !matches!(index.method, IndexMethodKind::BTree) {
+                continue;
+            }
+            let slots: Vec<Option<usize>> = index
+                .columns
+                .iter()
+                .map(|col| schema.iter().position(|s| s == col))
+                .collect();
+            let multiplier: u64 = match index.method {
+                IndexMethodKind::BTree if index.columns.len() == 1 => 2,
+                _ => 1,
+            };
+            if slots.len() == 1 {
+                if let Some(slot) = slots[0] {
+                    for row in rows {
+                        if let Some(value) = row.get(slot) {
+                            growth = growth.saturating_add(
+                                estimate_index_entry_bytes(value).saturating_mul(multiplier),
+                            );
+                        }
+                    }
+                }
+            } else {
+                for row in rows {
+                    let mut entry = 0u64;
+                    for slot in slots.iter().flatten() {
+                        if let Some(value) = row.get(*slot) {
+                            entry = entry.saturating_add(estimate_index_entry_bytes(value));
+                        }
+                    }
+                    growth = growth.saturating_add(entry.saturating_mul(multiplier));
+                }
             }
         }
         growth
@@ -2381,10 +2511,12 @@ impl IndexStore {
             }
             return Ok(());
         }
-        for (entity_id, fields) in rows {
-            self.paged_btree_overlay_insert(collection, *entity_id, fields)?;
-            self.hash
-                .paged_overlay_insert(collection, *entity_id, fields);
+        if self.has_paged_btrees.load(Ordering::Acquire) || self.hash.has_paged_providers() {
+            for (entity_id, fields) in rows {
+                self.paged_btree_overlay_insert(collection, *entity_id, fields)?;
+                self.hash
+                    .paged_overlay_insert(collection, *entity_id, fields);
+            }
         }
         let registry = self.registry.read();
 
@@ -2398,13 +2530,6 @@ impl IndexStore {
             return Ok(());
         }
 
-        // For each index, walk rows × fields but `break` as soon as
-        // the matching column is found — every field name appears
-        // at most once per row, so we average O(ncols/2) iterations
-        // per (row, index) instead of O(ncols). Beats the
-        // HashMap-pre-build shape when indexes < cols (the common
-        // OLTP schema), because the inner `break` keeps string
-        // compares short and amortised.
         for idx in &relevant {
             if self.index_is_paged(idx) {
                 continue;
@@ -2418,13 +2543,17 @@ impl IndexStore {
 
             // Composite HASH / UNIQUE BTREE keys span several columns.
             if let Some(pocket) = idx.composite_key_pocket() {
-                for (entity_id, fields) in rows {
-                    if let Some(key) = hash_index_key(&idx.columns, fields) {
-                        self.hash
-                            .insert(collection, &pocket, key, *entity_id)
-                            .map_err(|err| err.to_string())?;
-                    }
-                }
+                self.hash
+                    .with_index_mut(collection, &pocket, |hash_index| {
+                        hash_index.reserve(rows.len());
+                        for (entity_id, fields) in rows {
+                            if let Some(key) = hash_index_key(&idx.columns, fields) {
+                                hash_index.insert(key, *entity_id)?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .map_err(|err| err.to_string())?;
                 continue;
             }
             if composite_btree {
@@ -2432,51 +2561,446 @@ impl IndexStore {
             }
 
             let col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
-            // Hoist the "{name}_hash" auxiliary index name out of
-            // the per-row inner loop for BTree indexes. Previously
-            // every row paid a fresh `format!()` allocation.
-            let btree_hash_name =
-                matches!(idx.method, IndexMethodKind::BTree).then(|| format!("{}_hash", idx.name));
-            for (entity_id, fields) in rows {
-                if let Some(value) = index_field_value(fields, col) {
-                    let key = || value_to_bytes(value.as_ref());
-                    match idx.method {
-                        IndexMethodKind::Cron => {
-                            self.update_cron_postings(idx, *entity_id, value.as_ref(), true)?
-                        }
-                        IndexMethodKind::Hash => {
-                            // A NULL never equals another NULL: no unique key.
-                            if idx.unique && matches!(value.as_ref(), Value::Null) {
-                                continue;
+            match idx.method {
+                IndexMethodKind::Hash => {
+                    self.hash
+                        .with_index_mut(collection, &idx.name, |hash_index| {
+                            hash_index.reserve(rows.len());
+                            let mut stack = [0u8; 16];
+                            for (entity_id, fields) in rows {
+                                if let Some(value) = index_field_value(fields, col) {
+                                    if idx.unique && matches!(value.as_ref(), Value::Null) {
+                                        continue;
+                                    }
+                                    let key = value_to_bytes_cow(value.as_ref(), &mut stack);
+                                    hash_index.insert_slice(&key, *entity_id)?;
+                                }
                             }
-                            self.hash
-                                .insert(collection, &idx.name, key(), *entity_id)
-                                .map_err(|err| err.to_string())?;
-                        }
-                        IndexMethodKind::Bitmap => {
-                            self.bitmap
-                                .insert(collection, col, *entity_id, &key())
-                                .map_err(|err| err.to_string())?;
-                        }
-                        IndexMethodKind::BTree => {
-                            if !self.sorted.has_index(collection, col) {
-                                return Err(format!(
-                                    "sorted index for collection '{collection}' column '{col}' was not found"
-                                ));
+                            Ok(())
+                        })
+                        .map_err(|err| err.to_string())?;
+                }
+                IndexMethodKind::BTree => {
+                    let found = self.sorted.with_index_mut(collection, col, |sorted_index| {
+                        for (entity_id, fields) in rows {
+                            if let Some(value) = index_field_value(fields, col) {
+                                SortedIndexManager::insert_into_index(
+                                    sorted_index,
+                                    value.as_ref(),
+                                    *entity_id,
+                                );
                             }
-                            self.sorted
-                                .insert_one(collection, col, value.as_ref(), *entity_id);
-                            let hash_name = btree_hash_name.as_deref().unwrap_or("");
-                            self.hash
-                                .insert(collection, hash_name, key(), *entity_id)
-                                .map_err(|err| err.to_string())?;
                         }
-                        IndexMethodKind::H3 { resolution } => {
-                            if let Some(cell) = h3_cell_value(value.as_ref(), resolution) {
-                                self.sorted.insert_one(collection, col, &cell, *entity_id);
+                    });
+                    if !found {
+                        // Match previous behavior: only fail if at least one row carries the column.
+                        if rows
+                            .iter()
+                            .any(|(_, fields)| index_field_value(fields, col).is_some())
+                        {
+                            return Err(format!(
+                                "sorted index for collection '{collection}' column '{col}' was not found"
+                            ));
+                        }
+                        continue;
+                    }
+                    let hash_name = format!("{}_hash", idx.name);
+                    self.hash
+                        .with_index_mut(collection, &hash_name, |hash_index| {
+                            hash_index.reserve(rows.len());
+                            let mut stack = [0u8; 16];
+                            for (entity_id, fields) in rows {
+                                if let Some(value) = index_field_value(fields, col) {
+                                    let key = value_to_bytes_cow(value.as_ref(), &mut stack);
+                                    hash_index.insert_slice(&key, *entity_id)?;
+                                }
                             }
+                            Ok(())
+                        })
+                        .map_err(|err| err.to_string())?;
+                }
+                IndexMethodKind::Cron => {
+                    for (entity_id, fields) in rows {
+                        if let Some(value) = index_field_value(fields, col) {
+                            self.update_cron_postings(idx, *entity_id, value.as_ref(), true)?;
                         }
                     }
+                }
+                IndexMethodKind::Bitmap => {
+                    let mut stack = [0u8; 16];
+                    for (entity_id, fields) in rows {
+                        if let Some(value) = index_field_value(fields, col) {
+                            let key = value_to_bytes_cow(value.as_ref(), &mut stack);
+                            self.bitmap
+                                .insert(collection, col, *entity_id, &key)
+                                .map_err(|err| err.to_string())?;
+                        }
+                    }
+                }
+                IndexMethodKind::H3 { resolution } => {
+                    self.sorted.with_index_mut(collection, col, |sorted_index| {
+                        for (entity_id, fields) in rows {
+                            if let Some(value) = index_field_value(fields, col) {
+                                if let Some(cell) = h3_cell_value(value.as_ref(), resolution) {
+                                    SortedIndexManager::insert_into_index(
+                                        sorted_index,
+                                        &cell,
+                                        *entity_id,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Direct columnar batch index insertion for uniform-schema table batches
+    /// (PGWire `COPY ... FROM STDIN` and columnar bulk `INSERT`). Resolves each
+    /// indexed column's slot once in `O(ncols)`, acquires one write lock per
+    /// index, and avoids per-row `Vec<(String, Value)>` snapshots or heap key
+    /// allocations for numeric/UUID/short-text values.
+    pub fn index_entity_insert_columnar_batch(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
+        schema: &[String],
+        rows: &[Vec<Value>],
+    ) -> Result<(), String> {
+        if ids.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        debug_assert_eq!(ids.len(), rows.len());
+        let has_legacy_uuid = self
+            .uuid_columns
+            .read()
+            .get(collection)
+            .is_some_and(|names| {
+                let uuid_slots: Vec<usize> = schema
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, col)| names.iter().any(|n| n == *col))
+                    .map(|(i, _)| i)
+                    .collect();
+                !uuid_slots.is_empty()
+                    && rows.iter().any(|vals| {
+                        uuid_slots
+                            .iter()
+                            .any(|&slot| matches!(vals.get(slot), Some(Value::Text(_))))
+                    })
+            });
+        let has_paged =
+            self.has_paged_btrees.load(Ordering::Acquire) || self.hash.has_paged_providers();
+        if has_legacy_uuid || has_paged {
+            let materialized: Vec<(EntityId, Vec<(String, Value)>)> = ids
+                .iter()
+                .zip(rows.iter())
+                .map(|(&id, vals)| {
+                    (
+                        id,
+                        schema.iter().cloned().zip(vals.iter().cloned()).collect(),
+                    )
+                })
+                .collect();
+            return self.index_entity_insert_batch(collection, &materialized);
+        }
+
+        let registry = self.registry.read();
+        let relevant: Vec<&RegisteredIndex> = registry
+            .values()
+            .filter(|idx| idx.collection == collection)
+            .collect();
+        if relevant.is_empty() {
+            return Ok(());
+        }
+
+        // Fall back to named-field helper only for rare composite/body-path indexes.
+        let needs_named_fallback = |idx: &RegisteredIndex| -> bool {
+            idx.columns.len() > 1
+                || idx
+                    .columns
+                    .first()
+                    .is_some_and(|col| col.contains('.') || !schema.iter().any(|s| s == col))
+        };
+
+        for idx in &relevant {
+            if self.index_is_paged(idx) {
+                continue;
+            }
+            if needs_named_fallback(idx) {
+                let materialized: Vec<(EntityId, Vec<(String, Value)>)> = ids
+                    .iter()
+                    .zip(rows.iter())
+                    .map(|(&id, vals)| {
+                        (
+                            id,
+                            schema.iter().cloned().zip(vals.iter().cloned()).collect(),
+                        )
+                    })
+                    .collect();
+                drop(registry);
+                return self.index_entity_insert_batch(collection, &materialized);
+            }
+        }
+
+        for idx in &relevant {
+            if self.index_is_paged(idx) {
+                continue;
+            }
+            let col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
+            let Some(col_idx) = schema.iter().position(|s| s == col) else {
+                continue;
+            };
+            match idx.method {
+                IndexMethodKind::Hash => {
+                    self.hash
+                        .with_index_mut(collection, &idx.name, |hash_index| {
+                            hash_index.reserve(ids.len());
+                            let mut stack = [0u8; 16];
+                            for (&entity_id, vals) in ids.iter().zip(rows.iter()) {
+                                if let Some(value) = vals.get(col_idx) {
+                                    if idx.unique && matches!(value, Value::Null) {
+                                        continue;
+                                    }
+                                    let key = value_to_bytes_cow(value, &mut stack);
+                                    hash_index.insert_slice(&key, entity_id)?;
+                                }
+                            }
+                            Ok(())
+                        })
+                        .map_err(|err| err.to_string())?;
+                }
+                IndexMethodKind::BTree => {
+                    let found = self.sorted.with_index_mut(collection, col, |sorted_index| {
+                        for (&entity_id, vals) in ids.iter().zip(rows.iter()) {
+                            if let Some(value) = vals.get(col_idx) {
+                                SortedIndexManager::insert_into_index(
+                                    sorted_index,
+                                    value,
+                                    entity_id,
+                                );
+                            }
+                        }
+                    });
+                    if !found {
+                        return Err(format!(
+                            "sorted index for collection '{collection}' column '{col}' was not found"
+                        ));
+                    }
+                    let hash_name = format!("{}_hash", idx.name);
+                    self.hash
+                        .with_index_mut(collection, &hash_name, |hash_index| {
+                            hash_index.reserve(ids.len());
+                            let mut stack = [0u8; 16];
+                            for (&entity_id, vals) in ids.iter().zip(rows.iter()) {
+                                if let Some(value) = vals.get(col_idx) {
+                                    let key = value_to_bytes_cow(value, &mut stack);
+                                    hash_index.insert_slice(&key, entity_id)?;
+                                }
+                            }
+                            Ok(())
+                        })
+                        .map_err(|err| err.to_string())?;
+                }
+                IndexMethodKind::Cron => {
+                    for (&entity_id, vals) in ids.iter().zip(rows.iter()) {
+                        if let Some(value) = vals.get(col_idx) {
+                            self.update_cron_postings(idx, entity_id, value, true)?;
+                        }
+                    }
+                }
+                IndexMethodKind::Bitmap => {
+                    let mut stack = [0u8; 16];
+                    for (&entity_id, vals) in ids.iter().zip(rows.iter()) {
+                        if let Some(value) = vals.get(col_idx) {
+                            let key = value_to_bytes_cow(value, &mut stack);
+                            self.bitmap
+                                .insert(collection, col, entity_id, &key)
+                                .map_err(|err| err.to_string())?;
+                        }
+                    }
+                }
+                IndexMethodKind::H3 { resolution } => {
+                    self.sorted.with_index_mut(collection, col, |sorted_index| {
+                        for (&entity_id, vals) in ids.iter().zip(rows.iter()) {
+                            if let Some(value) = vals.get(col_idx) {
+                                if let Some(cell) = h3_cell_value(value, resolution) {
+                                    SortedIndexManager::insert_into_index(
+                                        sorted_index,
+                                        &cell,
+                                        entity_id,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Batched secondary-index removal for bulk `DELETE` over preimage entities.
+    /// Acquires one write lock per index and borrows columnar values directly
+    /// from each `UnifiedEntity` without allocating `Vec<(String, Value)>` per row.
+    pub fn index_entity_delete_batch(
+        &self,
+        collection: &str,
+        entities: &[crate::storage::UnifiedEntity],
+    ) -> Result<(), String> {
+        if entities.is_empty() {
+            return Ok(());
+        }
+        let has_uuid = self.uuid_columns.read().contains_key(collection);
+        let has_paged =
+            self.has_paged_btrees.load(Ordering::Acquire) || self.hash.has_paged_providers();
+        if has_uuid || has_paged {
+            for entity in entities {
+                let fields = crate::application::ports::entity_row_fields_snapshot(entity);
+                self.index_entity_delete(collection, entity.id, &fields)?;
+            }
+            return Ok(());
+        }
+        let registry = self.registry.read();
+        let relevant: Vec<&RegisteredIndex> = registry
+            .values()
+            .filter(|idx| idx.collection == collection)
+            .collect();
+        if relevant.is_empty() {
+            return Ok(());
+        }
+
+        // Fast direct lookup of a single-column value on a `UnifiedEntity`
+        // without cloning `Vec<(String, Value)>`.
+        fn entity_col_value<'e>(
+            entity: &'e crate::storage::UnifiedEntity,
+            col: &str,
+            cached_schema: &mut Option<(*const Vec<String>, Option<usize>)>,
+        ) -> Option<&'e Value> {
+            let row = entity.data.as_row()?;
+            if let Some(schema) = &row.schema {
+                let ptr = std::sync::Arc::as_ptr(schema);
+                let slot = if let Some((prev_ptr, prev_slot)) = *cached_schema {
+                    if prev_ptr == ptr {
+                        prev_slot
+                    } else {
+                        let found = schema.iter().position(|s| s == col);
+                        *cached_schema = Some((ptr, found));
+                        found
+                    }
+                } else {
+                    let found = schema.iter().position(|s| s == col);
+                    *cached_schema = Some((ptr, found));
+                    found
+                };
+                if let Some(i) = slot {
+                    if let Some(v) = row.columns.get(i) {
+                        return Some(v);
+                    }
+                }
+            }
+            row.get_field(col)
+        }
+
+        for idx in &relevant {
+            if self.index_is_paged(idx) {
+                continue;
+            }
+            let composite_btree =
+                matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
+            let has_composite_pocket = idx.composite_key_pocket().is_some();
+            let single_col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
+            if composite_btree || has_composite_pocket || single_col.contains('.') {
+                drop(registry);
+                for entity in entities {
+                    let fields = crate::application::ports::entity_row_fields_snapshot(entity);
+                    self.index_entity_delete(collection, entity.id, &fields)?;
+                }
+                return Ok(());
+            }
+        }
+
+        for idx in &relevant {
+            if self.index_is_paged(idx) {
+                continue;
+            }
+            let col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
+            let mut cached_schema: Option<(*const Vec<String>, Option<usize>)> = None;
+            match idx.method {
+                IndexMethodKind::Hash => {
+                    let _ = self
+                        .hash
+                        .with_index_mut(collection, &idx.name, |hash_index| {
+                            let mut stack = [0u8; 16];
+                            for entity in entities {
+                                if let Some(value) =
+                                    entity_col_value(entity, col, &mut cached_schema)
+                                {
+                                    let key = value_to_bytes_cow(value, &mut stack);
+                                    hash_index.remove(&key, entity.id);
+                                }
+                            }
+                            Ok(())
+                        });
+                }
+                IndexMethodKind::BTree => {
+                    self.sorted.with_index_mut(collection, col, |sorted_index| {
+                        for entity in entities {
+                            if let Some(value) = entity_col_value(entity, col, &mut cached_schema) {
+                                SortedIndexManager::delete_from_index(
+                                    sorted_index,
+                                    value,
+                                    entity.id,
+                                );
+                            }
+                        }
+                    });
+                    let hash_name = format!("{}_hash", idx.name);
+                    let _ = self
+                        .hash
+                        .with_index_mut(collection, &hash_name, |hash_index| {
+                            let mut stack = [0u8; 16];
+                            for entity in entities {
+                                if let Some(value) =
+                                    entity_col_value(entity, col, &mut cached_schema)
+                                {
+                                    let key = value_to_bytes_cow(value, &mut stack);
+                                    hash_index.remove(&key, entity.id);
+                                }
+                            }
+                            Ok(())
+                        });
+                }
+                IndexMethodKind::Cron => {
+                    for entity in entities {
+                        if let Some(value) = entity_col_value(entity, col, &mut cached_schema) {
+                            self.update_cron_postings(idx, entity.id, value, false)?;
+                        }
+                    }
+                }
+                IndexMethodKind::Bitmap => {
+                    for entity in entities {
+                        if entity_col_value(entity, col, &mut cached_schema).is_some() {
+                            let _ = self.bitmap.remove(collection, col, entity.id);
+                        }
+                    }
+                }
+                IndexMethodKind::H3 { resolution } => {
+                    self.sorted.with_index_mut(collection, col, |sorted_index| {
+                        for entity in entities {
+                            if let Some(value) = entity_col_value(entity, col, &mut cached_schema) {
+                                if let Some(cell) = h3_cell_value(value, resolution) {
+                                    SortedIndexManager::delete_from_index(
+                                        sorted_index,
+                                        &cell,
+                                        entity.id,
+                                    );
+                                }
+                            }
+                        }
+                    });
                 }
             }
         }
@@ -3203,6 +3727,33 @@ pub(super) fn legacy_index_uuid(names: &[String], column: &str, value: &Value) -
         return None;
     }
     reddb_types::coerce::coerce(text, reddb_types::DataType::Uuid, None).ok()
+}
+
+pub(crate) fn value_to_bytes_cow<'a>(
+    value: &'a Value,
+    stack: &'a mut [u8; 16],
+) -> std::borrow::Cow<'a, [u8]> {
+    match value {
+        Value::Text(s) => std::borrow::Cow::Borrowed(s.as_bytes()),
+        Value::Uuid(bytes) => std::borrow::Cow::Borrowed(bytes.as_slice()),
+        Value::Integer(n) | Value::BigInt(n) => {
+            stack[..8].copy_from_slice(&n.to_le_bytes());
+            std::borrow::Cow::Borrowed(&stack[..8])
+        }
+        Value::UnsignedInteger(n) => {
+            stack[..8].copy_from_slice(&n.to_le_bytes());
+            std::borrow::Cow::Borrowed(&stack[..8])
+        }
+        Value::Float(n) => {
+            stack[..8].copy_from_slice(&n.to_le_bytes());
+            std::borrow::Cow::Borrowed(&stack[..8])
+        }
+        Value::Boolean(b) => {
+            stack[0] = *b as u8;
+            std::borrow::Cow::Borrowed(&stack[..1])
+        }
+        _ => std::borrow::Cow::Owned(format!("{:?}", value).into_bytes()),
+    }
 }
 
 pub(crate) fn value_to_bytes(value: &Value) -> Vec<u8> {

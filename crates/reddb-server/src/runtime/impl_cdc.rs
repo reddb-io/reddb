@@ -111,16 +111,31 @@ impl RedDBRuntime {
         ids: &[EntityId],
         entity_kind: &str,
     ) -> RedDBResult<Vec<u64>> {
+        self.cdc_emit_batch_no_cache_invalidate(
+            crate::replication::cdc::ChangeOperation::Insert,
+            collection,
+            ids,
+            entity_kind,
+        )
+    }
+
+    pub(crate) fn cdc_emit_batch_no_cache_invalidate(
+        &self,
+        operation: crate::replication::cdc::ChangeOperation,
+        collection: &str,
+        ids: &[EntityId],
+        entity_kind: &str,
+    ) -> RedDBResult<Vec<u64>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
 
         // Without logical replication, CDC only needs the in-memory event
         // ring. Reserve all LSNs and push the batch under one mutex instead
-        // of taking the ring lock once per inserted row.
+        // of taking the ring lock once per row.
         if self.inner.db.replication.is_none() {
             return Ok(self.inner.cdc.emit_batch_same_collection(
-                crate::replication::cdc::ChangeOperation::Insert,
+                operation,
                 collection,
                 entity_kind,
                 ids.iter().map(|id| id.raw()),
@@ -131,12 +146,7 @@ impl RedDBRuntime {
         // serialized entity bytes, so keep the existing per-row path.
         ids.iter()
             .map(|id| {
-                self.cdc_emit_no_cache_invalidate(
-                    crate::replication::cdc::ChangeOperation::Insert,
-                    collection,
-                    id.raw(),
-                    entity_kind,
-                )
+                self.cdc_emit_no_cache_invalidate(operation, collection, id.raw(), entity_kind)
             })
             .collect()
     }

@@ -777,27 +777,22 @@ impl StatementExecutionFrame {
 
         // ── Plan cache: reuse only exact-query ASTs ──
         //
-        // DML statements (INSERT/UPDATE/DELETE) almost always have unique literal
-        // values, so caching them burns CPU on eviction bookkeeping (Vec::remove(0)
-        // shifts the entire LRU list) with zero hit rate. Skip the cache entirely
-        // Plan cache applies to statements whose shape can be
-        // normalised + rebound (`UPDATE t SET x=? WHERE _entity_id=?`
-        // reuses the same plan across thousands of varying literals).
-        // INSERT is still bypassed — its shape changes per column set
-        // and bulk paths don't go through here anyway.
+        // Plan cache applies to SELECT, UPDATE, DELETE, and single-row INSERT
+        // statements whose shape can be normalized + rebound across varying
+        // literals. Multi-row bulk INSERTs (> 2 KiB) bypass the plan cache so
+        // large VALUES payloads don't churn the LRU or burn normalization time.
         let first_word = query
-            .trim()
+            .trim_start()
             .split_ascii_whitespace()
             .next()
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        let is_insert = first_word == "INSERT";
+            .unwrap_or("");
+        let is_bulk_insert = first_word.eq_ignore_ascii_case("INSERT") && query.len() > 2048;
         // #1370 — volatile queries ($config / $secret resolve mutable runtime
         // state at execution time) must bypass the plan cache too. A cached
         // optimized plan drops the live `$config` resolution, so a later
         // `SET CONFIG` would be ignored and the query would serve a stale value.
         // Re-parse fresh every time so the resolver runs against current state.
-        let bypass_plan_cache = is_insert || self.has_volatile_plan;
+        let bypass_plan_cache = is_bulk_insert || self.has_volatile_plan;
 
         // Fused normalize+extract: one byte-scan produces both the
         // cache_key AND the literal bindings. Saves a second Lexer
@@ -1000,6 +995,23 @@ impl StatementExecutionFrame {
         let Some((global_mode, coll_mode)) = intent_lock_modes_for(expr) else {
             return Ok(None);
         };
+        let needs_catalog_exclusive = coll_mode == LockMode::Exclusive
+            || matches!(expr, QueryExpr::CreateIndex(q) if q.concurrently);
+        if !needs_catalog_exclusive
+            && matches!(
+                global_mode,
+                LockMode::IntentShared | LockMode::IntentExclusive
+            )
+            && matches!(
+                coll_mode,
+                LockMode::IntentShared | LockMode::IntentExclusive
+            )
+        {
+            if let Some(guard) = LockerGuard::try_fast_intent(runtime.inner.lock_manager.clone(), 2)
+            {
+                return Ok(Some(guard));
+            }
+        }
         // A failed acquire (timeout, deadlock) used to be discarded and the
         // statement ran unlocked (#2376). Fail it instead; the client retries.
         let acquire = |guard: &mut LockerGuard, resource: Resource, mode: LockMode| {
@@ -1015,9 +1027,7 @@ impl StatementExecutionFrame {
         // shared catalog state the collection lock does not cover: the
         // system collections, the physical metadata and a full-store
         // `persist()`. Serialise all DDL on the catalog (#2376).
-        if coll_mode == LockMode::Exclusive
-            || matches!(expr, QueryExpr::CreateIndex(q) if q.concurrently)
-        {
+        if needs_catalog_exclusive {
             acquire(&mut guard, Resource::Catalog, LockMode::Exclusive)?;
         }
         for collection in collections_referenced(expr) {

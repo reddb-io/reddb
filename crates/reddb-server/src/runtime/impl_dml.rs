@@ -3277,15 +3277,23 @@ impl RedDBRuntime {
         // Existing table/claim locks precede topology; per-row RMW locks
         // below follow it. Keep the same index set through persistence/flush.
         let store = self.inner.db.store();
+        let manager = store.get_collection(&query.table);
         let mut touched_ids = Vec::new();
-        let mut lock_entries = Vec::new();
+        let mut lock_entries = Vec::with_capacity(ids_to_update.len());
 
         for id in ids_to_update {
             super::query_budget::charge(1)?;
-            let Some(candidate) = store.try_get(&query.table, *id, usize::MAX)? else {
-                continue;
+            let logical_id = if let Some(lid) = manager
+                .as_ref()
+                .and_then(|mgr| mgr.get_with(*id, |entity| entity.logical_id()))
+            {
+                lid
+            } else {
+                let Some(candidate) = store.try_get(&query.table, *id, usize::MAX)? else {
+                    continue;
+                };
+                candidate.logical_id()
             };
-            let logical_id = candidate.logical_id();
             let lock_key = super::RmwLockTable::row_key(logical_id);
             let rmw_lock = self.inner.rmw_locks.lock_for(&query.table, &lock_key);
             lock_entries.push((lock_key, logical_id, rmw_lock));

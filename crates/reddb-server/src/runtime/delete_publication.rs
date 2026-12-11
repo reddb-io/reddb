@@ -105,15 +105,12 @@ pub(super) fn order_target_ids(
 pub(super) fn lock_delete_rows(
     runtime: &RedDBRuntime,
     collection: &str,
-    manager: &crate::storage::SegmentManager,
-    ids: &[EntityId],
+    logical_ids: &[EntityId],
 ) -> RedDBResult<DeleteRowLocks> {
-    let mut keys = Vec::with_capacity(ids.len());
-    for &id in ids {
+    let mut keys = Vec::with_capacity(logical_ids.len());
+    for &logical_id in logical_ids {
         super::query_budget::charge(1)?;
-        if let Some(entity) = manager.try_get(id, usize::MAX)? {
-            keys.push(super::RmwLockTable::row_key(entity.logical_id()));
-        }
+        keys.push(super::RmwLockTable::row_key(logical_id));
     }
     keys.sort_unstable();
     keys.dedup();
@@ -206,6 +203,73 @@ impl DeletePublication {
         let _publication = store.vault_publication_lock.lock();
         self.branch_epoch = self.runtime.vcs_writer_epoch(&self.collection)?;
         let mut postimages = Vec::with_capacity(self.preimages.len());
+
+        // Fast batch path for uncontested resident growing-segment deletes:
+        // verify predecessor invariants in one read pass, then stamp `xmax` in
+        // place under a single growing-segment write lock (avoiding N clones,
+        // N lock acquires, N column-zone rescans, and N index snapshot diffs).
+        let can_fast_stamp = !self.preimages.is_empty()
+            && self.preimages.iter().all(|original| {
+                let xmax = self
+                    .branch_epoch
+                    .map_or(original.xmax, |epoch| original.branch_xmax(epoch));
+                xmax == 0
+            });
+        #[cfg(test)]
+        let can_fast_stamp = can_fast_stamp
+            && self
+                .runtime
+                .index_store_ref()
+                .mutation_hook
+                .lock()
+                .is_none();
+
+        if can_fast_stamp {
+            let ids: Vec<EntityId> = self.preimages.iter().map(|e| e.id).collect();
+            let stamped = self
+                .manager
+                .set_xmax_batch_growing(&ids, self.stamp, self.branch_epoch);
+            for (original, maybe_postimage) in self.preimages.iter().zip(stamped) {
+                if let Some(entity) = maybe_postimage {
+                    self.published += 1;
+                    postimages.push(entity);
+                    continue;
+                }
+                let mut entity = self
+                    .manager
+                    .try_get(original.id, usize::MAX)?
+                    .ok_or_else(|| RedDBError::NotFound(original.id.to_string()))?;
+                let xmax = self
+                    .branch_epoch
+                    .map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
+                if self.autocommit_xid.is_some() {
+                    self.runtime.check_autocommit_predecessor(
+                        &self.collection,
+                        entity.logical_id(),
+                        xmax,
+                    )?;
+                }
+                if !self.runtime.xid_is_committed(xmax) {
+                    if xmax != 0 && xmax != self.stamp {
+                        self.runtime
+                            .snapshot_manager()
+                            .record_contested_predecessor(entity.id, self.branch_epoch, xmax);
+                    }
+                    if let Some(epoch) = self.branch_epoch {
+                        entity.set_branch_xmax(epoch, self.stamp);
+                    } else {
+                        entity.set_xmax(self.stamp);
+                    }
+                }
+                self.manager
+                    .update(entity.clone())
+                    .map_err(|e| RedDBError::Internal(e.to_string()))?;
+                self.published += 1;
+                postimages.push(entity);
+            }
+            return Ok(postimages);
+        }
+
         for original in &self.preimages {
             let mut entity = self
                 .manager
@@ -350,20 +414,21 @@ impl DeletePublication {
         );
         // Durable visibility is irreversible even if a later index repair fails.
         self.finished = true;
-        let mut failure = None;
-        for original in &self.preimages {
-            self.manager.remove_metadata_expiry(original.id);
-            let fields = crate::application::ports::entity_row_fields_snapshot(original);
-            if !fields.is_empty() {
-                if let Err(error) = self.runtime.index_store_ref().index_entity_delete(
-                    &self.collection,
-                    original.id,
-                    &fields,
-                ) {
-                    failure.get_or_insert(RedDBError::Internal(error));
-                }
+        let ids: Vec<EntityId> = self.preimages.iter().map(|e| e.id).collect();
+        self.manager.remove_metadata_expiry_batch(&ids);
+        let failure = self
+            .runtime
+            .index_store_ref()
+            .index_entity_delete_batch(&self.collection, &self.preimages)
+            .err()
+            .map(RedDBError::Internal);
+        if store
+            .context_index()
+            .is_collection_enabled(&self.collection)
+        {
+            for id in &ids {
+                store.context_index().remove_entity(*id);
             }
-            store.context_index().remove_entity(original.id);
         }
         failure.map_or(Ok(()), Err)
     }

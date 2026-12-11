@@ -1116,6 +1116,54 @@ impl GrowingSegment {
         Ok(())
     }
 
+    /// Stamp `xmax` (or `branch_xmax`) on an existing growing-segment entity in
+    /// place without cloning columns, recomputing column zones, or rebuilding
+    /// value/unique/graph indexes (none of which depend on `xmax`).
+    /// Caller MUST call `finish_xmax_batch()` after stamping a batch.
+    pub fn set_xmax_in_place(
+        &mut self,
+        id: EntityId,
+        stamp: u64,
+        branch_epoch: Option<u64>,
+    ) -> Option<UnifiedEntity> {
+        if !self.state.is_writable() || self.deleted.contains_key(&id) {
+            return None;
+        }
+        let slot: &mut UnifiedEntity = if self.use_flat {
+            let raw = id.raw();
+            if raw >= self.base_entity_id {
+                let idx = (raw - self.base_entity_id) as usize;
+                if let Some(s) = self.flat_entities.get_mut(idx).filter(|s| s.id == id) {
+                    s
+                } else {
+                    self.entities.get_mut(&id)?
+                }
+            } else {
+                self.entities.get_mut(&id)?
+            }
+        } else {
+            self.entities.get_mut(&id)?
+        };
+        let old_included = RowCount::includes(slot);
+        if let Some(epoch) = branch_epoch {
+            slot.set_branch_xmax(epoch, stamp);
+        } else {
+            slot.set_xmax(stamp);
+        }
+        if !self.row_count.unavailable {
+            self.row_count.rows -= u64::from(old_included);
+            self.row_count.add(slot);
+        }
+        let postimage = slot.clone();
+        self.mark_checkpoint_entity_dirty(id);
+        Some(postimage)
+    }
+
+    pub fn finish_xmax_batch(&mut self) {
+        self.publish_count();
+        self.last_write_at = current_unix_secs();
+    }
+
     /// Preserve the first removal order, including repeated flat deletes.
     fn record_tombstone(&mut self, id: EntityId) -> bool {
         self.mark_checkpoint_entity_dirty(id);

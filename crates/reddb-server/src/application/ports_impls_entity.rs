@@ -2973,6 +2973,77 @@ impl RuntimeEntityPort for RedDBRuntime {
 }
 
 impl RedDBRuntime {
+    /// Direct columnar batch insert for PGWire `COPY ... FROM STDIN`.
+    /// Normalizes and validates uniqueness directly over `Vec<Vec<Value>>` +
+    /// shared `Arc<Vec<String>>` when no per-row features (TTL, VCS, tenant
+    /// discriminator, RLS, sync moderation, generated/CHECK expressions) need
+    /// named-field materialization; falls back cleanly to
+    /// `create_rows_batch_internal` otherwise.
+    pub(crate) fn create_rows_batch_columnar_count(
+        &self,
+        collection: String,
+        column_names: std::sync::Arc<Vec<String>>,
+        mut rows: Vec<Vec<reddb_types::Value>>,
+        suppress_events: bool,
+    ) -> RedDBResult<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let needs_named_fallback = self.tenant_column(&collection).is_some()
+            || (crate::runtime::execution_context::current_auth_identity().is_some()
+                && crate::runtime::rls_injection::rls_is_enabled(self, &collection))
+            || self
+                .collection_moderate_policy(&collection)
+                .is_some_and(|p| p.sync_gate)
+            || self.vcs_is_versioned(&collection)?;
+        if !needs_named_fallback {
+            let branch_store = self.db().store();
+            let _branch_publication = self
+                .needs_constraint_publication(&collection)
+                .then(|| branch_store.vault_publication_lock.lock());
+            let constraint_lock =
+                crate::application::collection_contract_enforcer::row_constraint_lock(
+                    self,
+                    &collection,
+                );
+            let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+            self.check_batch_size(rows.len())?;
+            self.check_db_size()?;
+            let db = self.db();
+            let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
+            contract.ensure_model(crate::catalog::CollectionModel::Table)?;
+            if contract.normalize_and_check_columnar_batch(&column_names, &mut rows)? {
+                let engine = {
+                    let e = self.mutation_engine();
+                    if suppress_events {
+                        e.with_suppress_events()
+                    } else {
+                        e
+                    }
+                };
+                let result = engine.apply_columnar(collection, column_names, rows)?;
+                return Ok(result.ids.len());
+            }
+        }
+        // Fallback: materialize `CreateRowInput` for tables with TTL/VCS/RLS/
+        // tenant/moderation/generated/CHECK/subset columns.
+        let inputs = rows
+            .into_iter()
+            .map(|values| CreateRowInput {
+                collection: collection.clone(),
+                fields: column_names.iter().cloned().zip(values).collect(),
+                metadata: Vec::new(),
+                node_links: Vec::new(),
+                vector_links: Vec::new(),
+            })
+            .collect();
+        self.create_rows_batch_count(CreateRowsBatchInput {
+            collection,
+            rows: inputs,
+            suppress_events,
+        })
+    }
+
     /// Insert a batch of table rows with full contract normalization and
     /// uniqueness validation without re-fetching every persisted `UnifiedEntity`
     /// back from storage when the caller has no `RETURNING` or auto-embed consumer.

@@ -1657,6 +1657,9 @@ impl IndexStore {
         entity_id: EntityId,
         fields: &[(String, Value)],
     ) -> Result<(), String> {
+        if !self.has_paged_btrees.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let providers: Vec<_> = self
             .paged_btrees
             .read()
@@ -1676,6 +1679,9 @@ impl IndexStore {
         entity_id: EntityId,
         fields: &[(String, Value)],
     ) -> Result<(), String> {
+        if !self.has_paged_btrees.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let providers: Vec<_> = self
             .paged_btrees
             .read()
@@ -1696,6 +1702,9 @@ impl IndexStore {
         old_fields: &[(String, Value)],
         new_fields: &[(String, Value)],
     ) -> Result<(), String> {
+        if !self.has_paged_btrees.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let providers: Vec<_> = self
             .paged_btrees
             .read()
@@ -2029,6 +2038,7 @@ impl RedDBRuntime {
                 generation: AtomicU64::new(0),
             }),
         );
+        prepared.has_paged_btrees.store(true, Ordering::Release);
         Ok(())
     }
 }
