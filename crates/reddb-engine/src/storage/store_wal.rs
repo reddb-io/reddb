@@ -43,6 +43,20 @@ pub enum StoreWalAction {
     SetAuxMetadata {
         bytes: Vec<u8>,
     },
+    /// Compact MVCC bulk tombstone stamp: records only `(stamp, branch_epoch, entity_ids)`
+    /// instead of re-serializing full row payloads on bulk `DELETE`.
+    BulkStampXmax {
+        collection: String,
+        stamp: u64,
+        branch_epoch: Option<u64>,
+        entity_ids: Vec<u64>,
+    },
+    /// Compact physical bulk delete: one WAL action carrying N deleted entity IDs
+    /// (used by `VACUUM` physical tombstone reclamation instead of N single frames).
+    BulkDeleteEntityRecords {
+        collection: String,
+        entity_ids: Vec<u64>,
+    },
 }
 
 impl StoreWalAction {
@@ -107,6 +121,24 @@ impl StoreWalAction {
             Self::SetAuxMetadata { bytes } => {
                 reddb_file::StoreWalActionFrameRef::SetAuxMetadata { bytes }
             }
+            Self::BulkStampXmax {
+                collection,
+                stamp,
+                branch_epoch,
+                entity_ids,
+            } => reddb_file::StoreWalActionFrameRef::BulkStampXmax {
+                collection: canonical(collection),
+                stamp: *stamp,
+                branch_epoch: *branch_epoch,
+                entity_ids,
+            },
+            Self::BulkDeleteEntityRecords {
+                collection,
+                entity_ids,
+            } => reddb_file::StoreWalActionFrameRef::BulkDeleteEntityRecords {
+                collection: canonical(collection),
+                entity_ids,
+            },
         };
         reddb_file::encode_store_wal_action_frame_ref(&frame)
             .expect("encode store wal action frame")
@@ -152,6 +184,24 @@ impl StoreWalAction {
             reddb_file::StoreWalActionFrame::SetAuxMetadata { bytes } => {
                 Ok(Self::SetAuxMetadata { bytes })
             }
+            reddb_file::StoreWalActionFrame::BulkStampXmax {
+                collection,
+                stamp,
+                branch_epoch,
+                entity_ids,
+            } => Ok(Self::BulkStampXmax {
+                collection: super::system_collection_names::canonical_owned(collection),
+                stamp,
+                branch_epoch,
+                entity_ids,
+            }),
+            reddb_file::StoreWalActionFrame::BulkDeleteEntityRecords {
+                collection,
+                entity_ids,
+            } => Ok(Self::BulkDeleteEntityRecords {
+                collection: super::system_collection_names::canonical_owned(collection),
+                entity_ids,
+            }),
         }
     }
 }
@@ -179,6 +229,27 @@ pub trait StoreReplayTarget {
         collection: &str,
         records: &[Vec<u8>],
     ) -> Result<(), super::error::StoreError>;
+    fn bulk_stamp_xmax(
+        &self,
+        _collection: &str,
+        _stamp: u64,
+        _branch_epoch: Option<u64>,
+        _entity_ids: &[u64],
+    ) -> Result<(), super::error::StoreError> {
+        Err(super::error::StoreError::Serialization(
+            "bulk xmax stamp WAL actions are unsupported by this replay target".to_string(),
+        ))
+    }
+    fn bulk_delete(
+        &self,
+        collection: &str,
+        entity_ids: &[u64],
+    ) -> Result<(), super::error::StoreError> {
+        for &entity_id in entity_ids {
+            self.delete(collection, super::entity::EntityId::new(entity_id))?;
+        }
+        Ok(())
+    }
 }
 
 /// Apply the existing native action semantics. Hosts retain publication and
@@ -216,5 +287,15 @@ pub fn apply_replayed_action(
             collection,
             records,
         } => target.refresh(collection, records),
+        StoreWalAction::BulkStampXmax {
+            collection,
+            stamp,
+            branch_epoch,
+            entity_ids,
+        } => target.bulk_stamp_xmax(collection, *stamp, *branch_epoch, entity_ids),
+        StoreWalAction::BulkDeleteEntityRecords {
+            collection,
+            entity_ids,
+        } => target.bulk_delete(collection, entity_ids),
     }
 }

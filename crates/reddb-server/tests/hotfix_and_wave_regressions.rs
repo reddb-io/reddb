@@ -1202,9 +1202,11 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
         );
 
         server_task.abort();
+        let _ = server_task.await;
         drop(stream);
         drop(rt);
     });
+    drop(tokio_rt);
 
     // Cold reopen from V4 WAL must recover all 700 orders + 2 checked_items + indexes.
     let reopened = RedDBRuntime::with_options(opts).expect("cold reopen after COPY");
@@ -2008,4 +2010,723 @@ fn wave5b_growing_segment_homogeneous_kind_vacuum_compact_and_cdc_overflow() {
     assert_eq!(polled[305].entity_id, 14);
     assert_eq!(polled[306].entity_kind, "kv");
     assert_eq!(polled[306].kv.as_ref().map(|k| k.key.as_str()), Some("k1"));
+}
+
+/// Wave 6 #1: Embedded single-file `COPY ... FROM STDIN` (TEXT > 1 MiB overflow
+/// recovery with `resident_covers_actions = true` + DROP/recreate + quoted/escaped
+/// CSV with header), zero-clone bulk `DELETE` (`BulkStampXmax`) surviving cold
+/// reopen BEFORE `VACUUM FULL`, and `VACUUM FULL` (`BulkDeleteEntityRecords` +
+/// metadata-mirror compact) shrinking cleanly and surviving cold reopen.
+#[test]
+fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
+    use reddb_server::wire::postgres::{start_pg_wire_listener, PgWireConfig};
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("wave6_embedded_copy.rdb");
+    let opts = RedDBOptions::persistent(&db_path)
+        .with_storage_profile(StorageDeployPreset::Embedded.selection())
+        .expect("embedded profile")
+        .with_durability_mode(DurabilityMode::WalDurableGrouped)
+        .with_auto_checkpoint(0);
+
+    {
+        let rt = Arc::new(RedDBRuntime::with_options(opts.clone()).expect("open embedded"));
+        rt.execute_query(
+            "CREATE TABLE items (\
+                id BIGINT PRIMARY KEY, \
+                org_id BIGINT NOT NULL, \
+                status TEXT NOT NULL, \
+                score DOUBLE PRECISION NOT NULL, \
+                note TEXT NOT NULL\
+             )",
+        )
+        .expect("create items");
+        rt.execute_query("CREATE INDEX idx_items_org_score ON items (org_id, score)")
+            .expect("create composite btree");
+
+        let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        tokio_rt.block_on(async {
+            let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind probe");
+            let addr = probe.local_addr().expect("local addr");
+            drop(probe);
+
+            let cfg = PgWireConfig {
+                bind_addr: addr.to_string(),
+                ..PgWireConfig::default()
+            };
+            let rt_srv = Arc::clone(&rt);
+            let server_task = tokio::spawn(async move {
+                let _ = start_pg_wire_listener(cfg, rt_srv).await;
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+            let mut stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connect pgwire");
+            pg_write_startup(&mut stream).await;
+            pg_read_until_ready(&mut stream).await;
+
+            // 1. COPY TEXT 10,000 rows (> 1 MiB -> triggers embedded WAL overflow).
+            pg_send_query_raw(
+                &mut stream,
+                "COPY items (id, org_id, status, score, note) FROM STDIN WITH (FORMAT text)",
+            )
+            .await;
+            let (tag, _) = pg_read_frame(&mut stream).await;
+            assert_eq!(tag, b'G', "expected CopyInResponse for TEXT");
+            let pad = "x".repeat(96);
+            let mut text_buf = String::with_capacity(1_400_000);
+            for i in 1..=10_000i64 {
+                text_buf.push_str(&format!(
+                    "{i}\t{}\tactive\t{:.1}\t{pad}-{i}\n",
+                    (i % 25) + 1,
+                    (i % 100) as f64 + 0.5
+                ));
+            }
+            for chunk in text_buf.as_bytes().chunks(32 * 1024) {
+                pg_write_frame(&mut stream, b'd', chunk).await;
+            }
+            pg_write_frame(&mut stream, b'c', b"").await;
+            stream.flush().await.expect("flush copy text");
+            let frames = pg_read_until_ready(&mut stream).await;
+            assert!(
+                frames
+                    .iter()
+                    .any(|(t, b)| *t == b'C' && b.as_slice() == b"COPY 10000\0"),
+                "expected COPY 10000 TEXT"
+            );
+
+            // 2. DROP + recreate + COPY CSV with HEADER, quoted fast-path & escaped quotes.
+            pg_send_query_raw(&mut stream, "DROP TABLE items").await;
+            pg_read_until_ready(&mut stream).await;
+            pg_send_query_raw(
+                &mut stream,
+                "CREATE TABLE items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, status TEXT NOT NULL, score DOUBLE PRECISION NOT NULL, note TEXT NOT NULL)",
+            )
+            .await;
+            pg_read_until_ready(&mut stream).await;
+            pg_send_query_raw(
+                &mut stream,
+                "CREATE INDEX idx_items_org_score ON items (org_id, score)",
+            )
+            .await;
+            pg_read_until_ready(&mut stream).await;
+
+            pg_send_query_raw(
+                &mut stream,
+                "COPY items (id, org_id, status, score, note) FROM STDIN WITH (FORMAT csv, HEADER true)",
+            )
+            .await;
+            let (tag, _) = pg_read_frame(&mut stream).await;
+            assert_eq!(tag, b'G', "expected CopyInResponse for CSV");
+            let mut csv_buf = String::from("id,org_id,status,score,note\n");
+            for i in 1..=10_000i64 {
+                if i == 7 {
+                    csv_buf.push_str("7,8,\"open\",7.5,\"escaped \"\"quote\"\", comma\"\n");
+                } else {
+                    csv_buf.push_str(&format!(
+                        "{i},{},\"open\",{:.1},\"note-{pad}-{i}\"\n",
+                        (i % 25) + 1,
+                        (i % 100) as f64 + 0.5
+                    ));
+                }
+            }
+            for chunk in csv_buf.as_bytes().chunks(32 * 1024) {
+                pg_write_frame(&mut stream, b'd', chunk).await;
+            }
+            pg_write_frame(&mut stream, b'c', b"").await;
+            stream.flush().await.expect("flush copy csv");
+            let frames = pg_read_until_ready(&mut stream).await;
+            assert!(
+                frames
+                    .iter()
+                    .any(|(t, b)| *t == b'C' && b.as_slice() == b"COPY 10000\0"),
+                "expected COPY 10000 CSV"
+            );
+            server_task.abort();
+            let _ = server_task.await;
+        });
+        drop(tokio_rt);
+
+        let escaped = rt
+            .execute_query("SELECT note FROM items WHERE id = 7")
+            .expect("select escaped csv row");
+        assert_eq!(
+            escaped.result.records[0].get("note"),
+            Some(&Value::text("escaped \"quote\", comma"))
+        );
+
+        // 3. Zero-clone bulk DELETE > 8192 rows via BulkStampXmax (NO VACUUM yet).
+        rt.execute_query("DELETE FROM items WHERE id > 1000")
+            .expect("bulk delete 9000 rows");
+        let after_del = rt
+            .execute_query("SELECT COUNT(*) AS n FROM items")
+            .expect("count after bulk delete");
+        assert_eq!(
+            after_del.result.records[0].get("n"),
+            Some(&Value::Integer(1000))
+        );
+        // Composite BTree index must see zero deleted rows.
+        let comp_check = rt
+            .execute_query("SELECT COUNT(*) AS n FROM items WHERE org_id = 1 AND score >= 0.0")
+            .expect("composite index after delete");
+        assert_eq!(
+            comp_check.result.records[0].get("n"),
+            Some(&Value::Integer(40))
+        );
+    }
+
+    // 4. Cold reopen BEFORE VACUUM FULL: BulkStampXmax WAL must replay cleanly!
+    let size_before_vacuum = std::fs::metadata(&db_path).expect("meta before vac").len();
+    {
+        let rt = RedDBRuntime::with_options(opts.clone()).expect("reopen before vacuum");
+        let cnt = rt
+            .execute_query("SELECT COUNT(*) AS n FROM items")
+            .expect("count after reopen");
+        assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(1000)));
+        let escaped = rt
+            .execute_query("SELECT note FROM items WHERE id = 7")
+            .expect("escaped row survives reopen");
+        assert_eq!(
+            escaped.result.records[0].get("note"),
+            Some(&Value::text("escaped \"quote\", comma"))
+        );
+        rt.execute_query("VACUUM FULL")
+            .expect("vacuum full embedded");
+    }
+
+    // 5. Cold reopen AFTER VACUUM FULL: shrunk cleanly & exact rows intact!
+    let size_after_vacuum = std::fs::metadata(&db_path).expect("meta after vac").len();
+    assert!(
+        size_after_vacuum < size_before_vacuum,
+        "embedded VACUUM FULL must shrink file: before={size_before_vacuum}, after={size_after_vacuum}"
+    );
+    let reopened = RedDBRuntime::with_options(opts).expect("reopen after vacuum");
+    let cnt = reopened
+        .execute_query("SELECT COUNT(*) AS n FROM items")
+        .expect("count after vacuum reopen");
+    assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(1000)));
+}
+
+/// Wave 6 #2: Non-empty table `COPY` hoisted unique-key check, monotonic `i64`
+/// vs out-of-order intra-batch duplicate rejection, and composite BTree
+/// indexing directly inside `index_entity_insert_columnar_batch`.
+#[test]
+fn wave6_copy_non_empty_unique_and_composite_btree_checks() {
+    use reddb_server::wire::postgres::{start_pg_wire_listener, PgWireConfig};
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    let rt = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt"));
+    rt.execute_query(
+        "CREATE TABLE ledger (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL)",
+    )
+    .expect("create ledger");
+    rt.execute_query("CREATE INDEX idx_ledger_org_score ON ledger (org_id, score)")
+        .expect("create composite index");
+
+    let vals: Vec<String> = (1..=500i64)
+        .map(|i| format!("({i}, {}, {:.1})", (i % 10) + 1, i as f64))
+        .collect();
+    rt.execute_query(&format!(
+        "INSERT INTO ledger (id, org_id, score) VALUES {}",
+        vals.join(", ")
+    ))
+    .expect("seed 500");
+
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    tokio_rt.block_on(async {
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind probe");
+        let addr = probe.local_addr().expect("local addr");
+        drop(probe);
+
+        let cfg = PgWireConfig {
+            bind_addr: addr.to_string(),
+            ..PgWireConfig::default()
+        };
+        let rt_srv = Arc::clone(&rt);
+        let server_task = tokio::spawn(async move {
+            let _ = start_pg_wire_listener(cfg, rt_srv).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect pgwire");
+        pg_write_startup(&mut stream).await;
+        pg_read_until_ready(&mut stream).await;
+
+        // 1. Non-empty COPY with disjoint monotonic PKs (501..=1000) succeeds.
+        pg_send_query_raw(
+            &mut stream,
+            "COPY ledger (id, org_id, score) FROM STDIN WITH (FORMAT text)",
+        )
+        .await;
+        assert_eq!(pg_read_frame(&mut stream).await.0, b'G');
+        let mut buf = String::new();
+        for i in 501..=1000i64 {
+            buf.push_str(&format!("{i}\t{}\t{:.1}\n", (i % 10) + 1, i as f64));
+        }
+        pg_write_frame(&mut stream, b'd', buf.as_bytes()).await;
+        pg_write_frame(&mut stream, b'c', b"").await;
+        stream.flush().await.expect("flush copy 1");
+        let frames = pg_read_until_ready(&mut stream).await;
+        assert!(
+            frames
+                .iter()
+                .any(|(t, b)| *t == b'C' && b.as_slice() == b"COPY 500\0"),
+            "non-empty disjoint COPY must succeed"
+        );
+
+        // 2. Non-empty COPY colliding with existing PK (id = 42) must fail.
+        pg_send_query_raw(
+            &mut stream,
+            "COPY ledger (id, org_id, score) FROM STDIN WITH (FORMAT text)",
+        )
+        .await;
+        assert_eq!(pg_read_frame(&mut stream).await.0, b'G');
+        pg_write_frame(&mut stream, b'd', b"1001\t1\t1.0\n42\t2\t2.0\n").await;
+        pg_write_frame(&mut stream, b'c', b"").await;
+        stream.flush().await.expect("flush copy 2");
+        let frames = pg_read_until_ready(&mut stream).await;
+        assert!(
+            frames.iter().any(|(t, _)| *t == b'E'),
+            "existing PK collision in non-empty COPY must fail"
+        );
+
+        // 3. Out-of-order intra-batch duplicate PK must fail cleanly.
+        pg_send_query_raw(
+            &mut stream,
+            "COPY ledger (id, org_id, score) FROM STDIN WITH (FORMAT text)",
+        )
+        .await;
+        assert_eq!(pg_read_frame(&mut stream).await.0, b'G');
+        pg_write_frame(
+            &mut stream,
+            b'd',
+            b"1005\t1\t1.0\n1002\t2\t2.0\n1005\t3\t3.0\n",
+        )
+        .await;
+        pg_write_frame(&mut stream, b'c', b"").await;
+        stream.flush().await.expect("flush copy 3");
+        let frames = pg_read_until_ready(&mut stream).await;
+        assert!(
+            frames.iter().any(|(t, _)| *t == b'E'),
+            "out-of-order intra-batch duplicate PK must fail"
+        );
+        server_task.abort();
+    });
+
+    let total = rt
+        .execute_query("SELECT COUNT(*) AS n FROM ledger")
+        .expect("count ledger");
+    assert_eq!(
+        total.result.records[0].get("n"),
+        Some(&Value::Integer(1000))
+    );
+    // Composite BTree must return rows from BOTH the initial INSERT and the COPY.
+    let comp = rt
+        .execute_query("SELECT COUNT(*) AS n FROM ledger WHERE org_id = 1 AND score >= 400.0 AND score <= 600.0")
+        .expect("composite range query");
+    assert_eq!(comp.result.records[0].get("n"), Some(&Value::Integer(21)));
+}
+
+/// Wave 6 #3: Serverless (paged) bulk `DELETE > 8192` (`TableExclusive` RMW +
+/// `reserve_table_bulk_write` mutual exclusion vs `SELECT ... FOR UPDATE`,
+/// `BulkStampXmax` crash-reopen BEFORE `VACUUM FULL`, `VACUUM FULL` #1 shrink
+/// with `free_already_retired_pages` + `superblock_slots_synced` + single-pass
+/// stats, and clean no-op `VACUUM FULL` #2).
+#[test]
+fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("wave6_paged.rdb");
+    let opts = RedDBOptions::persistent(&db_path)
+        .with_storage_profile(StorageDeployPreset::Serverless.selection())
+        .expect("serverless profile")
+        .with_durability_mode(DurabilityMode::WalDurableGrouped)
+        .with_auto_checkpoint(0);
+
+    {
+        use reddb_server::wire::postgres::{start_pg_wire_listener, PgWireConfig};
+        use tokio::io::AsyncWriteExt;
+
+        let rt = std::sync::Arc::new(RedDBRuntime::with_options(opts.clone()).expect("open paged"));
+        rt.execute_query(
+            "CREATE TABLE events (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, payload TEXT NOT NULL)",
+        )
+        .expect("create events");
+        rt.execute_query("CREATE INDEX idx_events_org_score ON events (org_id, score)")
+            .expect("create composite btree");
+
+        let pad = "Z".repeat(120);
+        for chunk in 0..18i64 {
+            let mut sql = String::from("INSERT INTO events (id, org_id, score, payload) VALUES ");
+            for j in 1..=500i64 {
+                let id = chunk * 500 + j;
+                if j > 1 {
+                    sql.push_str(", ");
+                }
+                sql.push_str(&format!(
+                    "({id}, {}, {:.1}, '{pad}-{id}')",
+                    (id % 20) + 1,
+                    (id % 100) as f64 + 0.5
+                ));
+            }
+            rt.execute_query(&sql).expect("seed chunk");
+        }
+        rt.flush().expect("checkpoint seeded paged file");
+
+        // Verify reserve_table_bulk_write blocks while a PGWire session holds SELECT * ... FOR UPDATE.
+        let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        tokio_rt.block_on(async {
+            let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind probe");
+            let addr = probe.local_addr().expect("local addr");
+            drop(probe);
+
+            let cfg = PgWireConfig {
+                bind_addr: addr.to_string(),
+                ..PgWireConfig::default()
+            };
+            let rt_srv = std::sync::Arc::clone(&rt);
+            let server_task = tokio::spawn(async move {
+                let _ = start_pg_wire_listener(cfg, rt_srv).await;
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+            let mut stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connect pgwire");
+            pg_write_startup(&mut stream).await;
+            pg_read_until_ready(&mut stream).await;
+
+            pg_send_query_raw(&mut stream, "BEGIN").await;
+            pg_read_until_ready(&mut stream).await;
+            pg_send_query_raw(
+                &mut stream,
+                "SELECT * FROM events WHERE id = 500 FOR UPDATE",
+            )
+            .await;
+            let frames = pg_read_until_ready(&mut stream).await;
+            assert!(
+                !frames.iter().any(|(t, _)| *t == b'E'),
+                "FOR UPDATE must succeed, got {:?}",
+                frames
+                    .iter()
+                    .map(|(t, b)| (*t as char, String::from_utf8_lossy(b).into_owned()))
+                    .collect::<Vec<_>>()
+            );
+
+            let rt_deleter = std::sync::Arc::clone(&rt);
+            let del_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let del_done_d = std::sync::Arc::clone(&del_done);
+            let deleter = std::thread::spawn(move || {
+                rt_deleter
+                    .execute_query("DELETE FROM events WHERE id > 500")
+                    .expect("bulk delete 8500 rows");
+                del_done_d.store(true, std::sync::atomic::Ordering::Release);
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            assert!(
+                !del_done.load(std::sync::atomic::Ordering::Acquire),
+                "bulk DELETE must wait for active SELECT * FOR UPDATE reservation"
+            );
+
+            pg_send_query_raw(&mut stream, "ROLLBACK").await;
+            pg_read_until_ready(&mut stream).await;
+            let _ = stream.shutdown().await;
+            deleter.join().expect("deleter joined");
+            assert!(del_done.load(std::sync::atomic::Ordering::Acquire));
+
+            server_task.abort();
+            let _ = server_task.await;
+        });
+        drop(tokio_rt);
+    }
+
+    // Reopen BEFORE VACUUM FULL: BulkStampXmax must replay all 8,500 tombstones!
+    let size_before = std::fs::metadata(&db_path).expect("meta before").len();
+    {
+        let rt = RedDBRuntime::with_options(opts.clone()).expect("reopen before vac");
+        let cnt = rt
+            .execute_query("SELECT COUNT(*) AS n FROM events")
+            .expect("count after reopen");
+        assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(500)));
+
+        // VACUUM FULL #1 shrinks physical file & leaves database cleanly packed.
+        rt.execute_query("VACUUM FULL").expect("vacuum full #1");
+        let size_after_1 = std::fs::metadata(&db_path).expect("meta after #1").len();
+        assert!(
+            size_after_1 < size_before,
+            "paged VACUUM FULL #1 must shrink file: before={size_before}, after={size_after_1}"
+        );
+
+        // VACUUM FULL #2 (clean no-op) must keep exact rows & file size.
+        rt.execute_query("VACUUM FULL").expect("vacuum full #2");
+        let size_after_2 = std::fs::metadata(&db_path).expect("meta after #2").len();
+        assert_eq!(
+            size_after_2, size_after_1,
+            "no-op VACUUM FULL #2 must not grow or rewrite packed file"
+        );
+        // `red.query.stats_catalog` must never record self-referential stats
+        // about itself or `red.cache.blob_l2` (which would cause an infinite
+        // stats <-> result-cache-epoch rewrite loop on every VACUUM FULL).
+        if let Some(stats_mgr) = rt.db().store().get_collection("red.query.stats_catalog") {
+            let self_rows = stats_mgr.query_all(|e| {
+                e.data
+                    .as_row()
+                    .and_then(|r| r.get_field("table"))
+                    .is_some_and(|v| {
+                        matches!(
+                            v,
+                            Value::Text(s)
+                                if s.as_ref() == "red.query.stats_catalog"
+                                    || s.as_ref() == "red.cache.blob_l2"
+                        )
+                    })
+            });
+            assert!(
+                self_rows.is_empty(),
+                "stats_catalog must not persist self-referential or blob_l2 stats rows"
+            );
+        }
+
+        // Mutating after a clean VACUUM FULL MUST invalidate the clean flag so
+        // subsequent bloat + VACUUM FULL #3 compacts normally instead of skipping.
+        let pad2 = "Q".repeat(200);
+        for chunk in 0..4i64 {
+            let mut sql = String::from("INSERT INTO events (id, org_id, score, payload) VALUES ");
+            for j in 1..=250i64 {
+                let id = 20_000 + chunk * 250 + j;
+                if j > 1 {
+                    sql.push_str(", ");
+                }
+                sql.push_str(&format!("({id}, 1, 1.0, '{pad2}-{id}')"));
+            }
+            rt.execute_query(&sql).expect("re-bloat chunk");
+        }
+        rt.flush().expect("checkpoint re-bloat");
+        let size_rebloated = std::fs::metadata(&db_path).expect("meta rebloat").len();
+        assert!(size_rebloated > size_after_2);
+        rt.execute_query("DELETE FROM events WHERE id >= 20000")
+            .expect("delete re-bloat");
+        rt.execute_query("VACUUM FULL").expect("vacuum full #3");
+        let size_after_3 = std::fs::metadata(&db_path).expect("meta after #3").len();
+        assert!(
+            size_after_3 < size_rebloated,
+            "VACUUM FULL #3 after new writes must still shrink: rebloated={size_rebloated}, after={size_after_3}"
+        );
+    }
+
+    let reopened = RedDBRuntime::with_options(opts).expect("reopen after vac #2");
+    let cnt = reopened
+        .execute_query("SELECT COUNT(*) AS n FROM events")
+        .expect("count after vac #2");
+    assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(500)));
+    let comp = reopened
+        .execute_query("SELECT COUNT(*) AS n FROM events WHERE org_id = 1 AND score >= 0.0")
+        .expect("composite check after reopen");
+    assert_eq!(comp.result.records[0].get("n"), Some(&Value::Integer(25)));
+}
+
+/// Wave 6 #4: `ContextIndex` lock-free fast gate + `StoreBlobCacheL2::has_namespace`
+/// synopsis invalidation consistency across writes and cold reopen.
+#[test]
+fn wave6_context_index_fast_gate_and_blob_l2_synopsis() {
+    use reddb_server::storage::cache::blob::{BlobCache, BlobCacheConfig, BlobCachePut};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("wave6_cache_ctx.rdb");
+    let opts = RedDBOptions::persistent(&db_path)
+        .with_storage_profile(StorageDeployPreset::Embedded.selection())
+        .expect("embedded profile");
+
+    {
+        let rt = RedDBRuntime::with_options(opts.clone()).expect("open");
+        let store = rt.db().store();
+        let ctx = store.context_index();
+        assert!(!ctx.is_collection_enabled("docs"));
+        ctx.set_collection_enabled("docs", true);
+        assert!(ctx.is_collection_enabled("docs"));
+        let ent = UnifiedEntity::table_row(
+            EntityId::new(100),
+            "docs",
+            1,
+            vec![Value::text("hello world rust")],
+        );
+        ctx.index_entity("docs", &ent);
+        ctx.remove_entity(EntityId::new(100));
+
+        let cache = BlobCache::open_with_internal_l2(
+            BlobCacheConfig::default(),
+            std::sync::Arc::clone(&store),
+        )
+        .expect("open internal l2 blob cache");
+        assert!(!cache.invalidate_namespace("ns_alpha"));
+        cache
+            .put("ns_alpha", "k1", BlobCachePut::new(b"payload-1".to_vec()))
+            .expect("put alpha");
+        assert_eq!(
+            cache.get("ns_alpha", "k1").map(|h| h.value().to_vec()),
+            Some(b"payload-1".to_vec())
+        );
+        assert!(cache.invalidate_namespace("ns_alpha"));
+        assert!(cache.get("ns_alpha", "k1").is_none());
+
+        cache
+            .put("ns_persist", "k2", BlobCachePut::new(b"payload-2".to_vec()))
+            .expect("put persist");
+        assert_eq!(
+            cache.get("ns_persist", "k2").map(|h| h.value().to_vec()),
+            Some(b"payload-2".to_vec())
+        );
+    }
+
+    // Reopen and verify L2 synopsis rebuilds accurately from persisted rows.
+    let reopened = RedDBRuntime::with_options(opts).expect("reopen");
+    let cache = BlobCache::open_with_internal_l2(BlobCacheConfig::default(), reopened.db().store())
+        .expect("reopen internal l2");
+    assert_eq!(
+        cache.get("ns_persist", "k2").map(|h| h.value().to_vec()),
+        Some(b"payload-2".to_vec())
+    );
+    assert!(!cache.invalidate_namespace("ns_alpha"));
+    assert!(cache.invalidate_namespace("ns_persist"));
+    assert!(cache.get("ns_persist", "k2").is_none());
+}
+
+/// Wave 6 #5 (Bug regression): Disk-resident / paged unique `HashIndex` MUST
+/// still reject duplicate primary keys on BOTH single-row `INSERT` AND
+/// `COPY ... FROM STDIN` (catching the bug where `HashIndex::contains_key`
+/// only inspected in-memory `entries` and skipped `paged` keys).
+#[test]
+fn wave6_paged_unique_index_catches_duplicates_in_single_row_and_copy() {
+    use reddb_server::wire::postgres::{start_pg_wire_listener, PgWireConfig};
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("wave6_paged_unique.rdb");
+    let opts = RedDBOptions::persistent(&db_path)
+        .with_storage_profile(StorageDeployPreset::Serverless.selection())
+        .expect("serverless profile")
+        .with_durability_mode(DurabilityMode::WalDurableGrouped)
+        .with_memory_budget(32 * 1024 * 1024)
+        .with_auto_checkpoint(0);
+
+    {
+        let rt = RedDBRuntime::with_options(opts.clone()).expect("open paged bounded");
+        rt.execute_query("CREATE TABLE accounts (id BIGINT PRIMARY KEY, name TEXT NOT NULL)")
+            .expect("create accounts");
+        let vals: Vec<String> = (1..=300i64).map(|i| format!("({i}, 'user-{i}')")).collect();
+        rt.execute_query(&format!(
+            "INSERT INTO accounts (id, name) VALUES {}",
+            vals.join(", ")
+        ))
+        .expect("seed accounts");
+        rt.flush()
+            .expect("checkpoint to paged btree + paged hash index");
+    }
+
+    // Reopen cold under bounded residency so PK lookups hit the paged index.
+    let rt = Arc::new(RedDBRuntime::with_options(opts).expect("reopen paged bounded"));
+
+    // 1. Single-row INSERT colliding with paged PK must fail cleanly.
+    let dup_single = rt.execute_query("INSERT INTO accounts (id, name) VALUES (42, 'dup')");
+    assert!(
+        dup_single.is_err(),
+        "single-row INSERT must reject duplicate against paged unique index"
+    );
+
+    // 2. Single-row INSERT with fresh PK must succeed.
+    rt.execute_query("INSERT INTO accounts (id, name) VALUES (301, 'fresh')")
+        .expect("fresh single-row INSERT must succeed");
+
+    // 3. PGWire COPY colliding with paged PK must fail cleanly.
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    tokio_rt.block_on(async {
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind probe");
+        let addr = probe.local_addr().expect("local addr");
+        drop(probe);
+
+        let cfg = PgWireConfig {
+            bind_addr: addr.to_string(),
+            ..PgWireConfig::default()
+        };
+        let rt_srv = Arc::clone(&rt);
+        let server_task = tokio::spawn(async move {
+            let _ = start_pg_wire_listener(cfg, rt_srv).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect pgwire");
+        pg_write_startup(&mut stream).await;
+        pg_read_until_ready(&mut stream).await;
+
+        pg_send_query_raw(
+            &mut stream,
+            "COPY accounts (id, name) FROM STDIN WITH (FORMAT text)",
+        )
+        .await;
+        assert_eq!(pg_read_frame(&mut stream).await.0, b'G');
+        pg_write_frame(&mut stream, b'd', b"400\tok\n42\tdup-in-copy\n").await;
+        pg_write_frame(&mut stream, b'c', b"").await;
+        stream.flush().await.expect("flush dup copy");
+        let frames = pg_read_until_ready(&mut stream).await;
+        assert!(
+            frames.iter().any(|(t, _)| *t == b'E'),
+            "COPY must reject duplicate against paged unique index"
+        );
+
+        // Fresh disjoint COPY succeeds.
+        pg_send_query_raw(
+            &mut stream,
+            "COPY accounts (id, name) FROM STDIN WITH (FORMAT text)",
+        )
+        .await;
+        assert_eq!(pg_read_frame(&mut stream).await.0, b'G');
+        pg_write_frame(&mut stream, b'd', b"401\tok1\n402\tok2\n").await;
+        pg_write_frame(&mut stream, b'c', b"").await;
+        stream.flush().await.expect("flush fresh copy");
+        let frames = pg_read_until_ready(&mut stream).await;
+        assert!(
+            frames
+                .iter()
+                .any(|(t, b)| *t == b'C' && b.as_slice() == b"COPY 2\0"),
+            "fresh disjoint COPY on paged unique index must succeed"
+        );
+        server_task.abort();
+    });
+
+    let cnt = rt
+        .execute_query("SELECT COUNT(*) AS n FROM accounts")
+        .expect("count accounts");
+    assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(303)));
 }

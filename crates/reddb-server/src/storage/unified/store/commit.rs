@@ -114,6 +114,25 @@ impl reddb_engine::storage::store_wal::StoreReplayTarget for NativeReplayTarget<
         self.store
             .apply_replayed_delete(collection, id, self.update_btrees)
     }
+    fn bulk_stamp_xmax(
+        &self,
+        collection: &str,
+        stamp: u64,
+        branch_epoch: Option<u64>,
+        entity_ids: &[u64],
+    ) -> Result<(), StoreError> {
+        self.store.apply_replayed_bulk_stamp_xmax(
+            collection,
+            stamp,
+            branch_epoch,
+            entity_ids,
+            self.update_btrees,
+        )
+    }
+    fn bulk_delete(&self, collection: &str, entity_ids: &[u64]) -> Result<(), StoreError> {
+        self.store
+            .apply_replayed_bulk_delete(collection, entity_ids, self.update_btrees)
+    }
     fn refresh(&self, collection: &str, records: &[Vec<u8>]) -> Result<(), StoreError> {
         self.store
             .apply_replayed_refresh_collection(collection, records, self.update_btrees)
@@ -1093,6 +1112,75 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
+    /// Drain and fsync the append queue directly on the calling thread when no
+    /// background flush is active, avoiding OS thread wakeups and group-commit
+    /// window delays on checkpoint / ownership barriers. Caller must hold a
+    /// read lease on `self.queue.epoch`.
+    fn flush_queue_inline(&self, target: u64, generation: u64) -> io::Result<()> {
+        let (state_lock, cond) = &*self.state;
+        loop {
+            let mut state = state_lock.lock();
+            if let Some(error) = state.last_error.clone() {
+                return Err(io::Error::other(error));
+            }
+            if state.durable_lsn >= target
+                || generation != self.wal_generation.load(Ordering::Acquire)
+            {
+                return Ok(());
+            }
+            if state.flushing {
+                cond.wait(&mut state);
+                continue;
+            }
+            state.flushing = true;
+            drop(state);
+
+            let batches = self.queue.drain_sorted();
+            let sync_result = {
+                let mut wal = self.wal.lock();
+                let mut write_err: Option<io::Error> = None;
+                for (_lsn, bytes) in batches {
+                    if let Err(e) = wal.append_bytes(&bytes) {
+                        write_err = Some(e);
+                        break;
+                    }
+                }
+                match write_err {
+                    Some(e) => Err(e),
+                    None => wal.sync().map(|_| {
+                        self.fsync_count.fetch_add(1, Ordering::Relaxed);
+                        wal.durable_lsn()
+                    }),
+                }
+            };
+
+            let more_pending = self.queue.has_pending();
+            let mut guard = state_lock.lock();
+            guard.flushing = false;
+            match sync_result {
+                Ok(durable_lsn) => {
+                    guard.durable_lsn = guard.durable_lsn.max(durable_lsn);
+                    if !more_pending {
+                        guard.pending_statements = 0;
+                        guard.pending_wal_bytes = 0;
+                        guard.first_pending_at = None;
+                    }
+                    guard.last_error = None;
+                    cond.notify_all();
+                    if guard.durable_lsn >= target {
+                        return Ok(());
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("WAL failed; reopen required: {err}");
+                    guard.last_error = Some(msg.clone());
+                    cond.notify_all();
+                    return Err(io::Error::other(msg));
+                }
+            }
+        }
+    }
+
     /// Make every queued reservation and page image durable. A WAL that was
     /// reset since they were queued had already made them durable: an epoch is
     /// finished, durably, before its log can be released.
@@ -1106,16 +1194,7 @@ impl StoreCommitCoordinator {
             } else {
                 self.check_write_error()?;
                 let _epoch = self.queue.epoch.read_recursive();
-                let (state_lock, cond) = &*self.state;
-                let mut state = state_lock.lock();
-                while state.durable_lsn < target
-                    && generation == self.wal_generation.load(Ordering::Acquire)
-                {
-                    if let Some(error) = state.last_error.clone() {
-                        return Err(io::Error::other(error));
-                    }
-                    cond.wait(&mut state);
-                }
+                self.flush_queue_inline(target, generation)?;
             }
         }
         let mut deferred = self.deferred_ownership.lock();
@@ -1127,7 +1206,7 @@ impl StoreCommitCoordinator {
 
     fn append_durable_ownership_bytes(&self, bytes: Vec<u8>) -> io::Result<()> {
         self.check_write_error()?;
-        let _epoch = self.queue.epoch.read();
+        let _epoch = self.queue.epoch.read_recursive();
         // Set before writing: a failed or uncertain append must never allow
         // checkpoint truncation to discard the ownership journal.
         let prev_ownership_state = self.ownership_wal_state.swap(2, Ordering::AcqRel);
@@ -1154,22 +1233,15 @@ impl StoreCommitCoordinator {
             }
         }
         self.ownership_bytes.fetch_add(length, Ordering::Relaxed);
-        let (state_lock, cond) = &*self.state;
-        let mut state = state_lock.lock();
-        state.pending_target_lsn = state.pending_target_lsn.max(target);
-        state.pending_statements = state.pending_statements.saturating_add(1);
-        state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(length);
-        state.first_pending_at.get_or_insert_with(Instant::now);
-        cond.notify_all();
-        loop {
-            if let Some(error) = state.last_error.clone() {
-                return Err(io::Error::other(error));
-            }
-            if state.durable_lsn >= target {
-                return Ok(());
-            }
-            cond.wait(&mut state);
+        {
+            let (state_lock, _) = &*self.state;
+            let mut state = state_lock.lock();
+            state.pending_target_lsn = state.pending_target_lsn.max(target);
+            state.pending_statements = state.pending_statements.saturating_add(1);
+            state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(length);
+            state.first_pending_at.get_or_insert_with(Instant::now);
         }
+        self.flush_queue_inline(target, generation)
     }
 
     pub(crate) fn force_sync(&self) -> io::Result<()> {
@@ -2473,6 +2545,7 @@ impl UnifiedStore {
         if self.is_read_only() {
             return Ok(());
         }
+        self.full_compact_clean.store(false, Ordering::Release);
         self.ensure_pager_writeback_available()?;
         let actions: Vec<StoreWalAction> = actions.into_iter().collect();
         if deferred_store_wal_capture_active() {
@@ -2481,7 +2554,7 @@ impl UnifiedStore {
             return Ok(());
         }
         if self.config.embedded_wal_path.is_some() {
-            return self.append_embedded_store_wal_actions(&actions);
+            return self.append_embedded_store_wal_actions_with_resident(&actions, true);
         }
         let _publication = self.vault_publication_lock.lock();
         let mut actions = actions;
@@ -2535,6 +2608,14 @@ impl UnifiedStore {
         &self,
         actions: &[StoreWalAction],
     ) -> Result<(), StoreError> {
+        self.append_embedded_store_wal_actions_with_resident(actions, false)
+    }
+
+    fn append_embedded_store_wal_actions_with_resident(
+        &self,
+        actions: &[StoreWalAction],
+        resident_covers_actions: bool,
+    ) -> Result<(), StoreError> {
         let Some(path) = self.config.embedded_wal_path.as_deref() else {
             return Ok(());
         };
@@ -2558,7 +2639,13 @@ impl UnifiedStore {
             Err(crate::api::RedDBError::InvalidOperation(msg))
                 if msg.contains("embedded wal region full") =>
             {
-                self.recover_full_embedded_wal(path, &payloads, encoded_len)
+                self.recover_full_embedded_wal_inner(
+                    path,
+                    &payloads,
+                    encoded_len,
+                    resident_covers_actions,
+                    false,
+                )
             }
             Err(err) => Err(StoreError::Io(std::io::Error::other(err.to_string()))),
         };
@@ -2570,21 +2657,34 @@ impl UnifiedStore {
         result
     }
 
+    #[cfg(test)]
     fn recover_full_embedded_wal(
         &self,
         path: &Path,
         payloads: &[Vec<u8>],
         encoded_len: u64,
     ) -> Result<(), StoreError> {
+        self.recover_full_embedded_wal_inner(path, payloads, encoded_len, false, true)
+    }
+
+    fn recover_full_embedded_wal_inner(
+        &self,
+        path: &Path,
+        payloads: &[Vec<u8>],
+        encoded_len: u64,
+        resident_covers_actions: bool,
+        retry_before_checkpoint: bool,
+    ) -> Result<(), StoreError> {
         let _vault_guard = self.vault_publication_lock.lock();
-        // The failed append preceded this lock: another writer may already
-        // have reclaimed space. Retry through the same FIFO coordinator so
-        // stale full results cannot each serialize another complete snapshot.
-        match self.append_embedded_payloads(path, payloads) {
-            Ok(_) => return Ok(()),
-            Err(crate::api::RedDBError::InvalidOperation(message))
-                if message.contains("embedded wal region full") => {}
-            Err(error) => return Err(StoreError::Io(std::io::Error::other(error.to_string()))),
+        // When invoked outside the caller's publication lock, another writer
+        // may already have reclaimed space; retry before checkpointing.
+        if retry_before_checkpoint {
+            match self.append_embedded_payloads(path, payloads) {
+                Ok(_) => return Ok(()),
+                Err(crate::api::RedDBError::InvalidOperation(message))
+                    if message.contains("embedded wal region full") => {}
+                Err(error) => return Err(StoreError::Io(std::io::Error::other(error.to_string()))),
+            }
         }
         // A checkpoint can fail after publishing its image. Preserve the
         // session failure fence through errors and unwinding, just as append's
@@ -2604,7 +2704,16 @@ impl UnifiedStore {
         ));
         let started = Instant::now();
         let snapshot = self.to_binary_dump_bytes();
-        let capacity = encoded_len.max((snapshot.len() as u64).min(EMBEDDED_WAL_HEADROOM_LIMIT));
+        // When `resident_covers_actions` is true, every row in the overflowing
+        // autocommit batch (and any updated result-cache epoch marker) is
+        // already materialized inside `snapshot`. Publishing the snapshot IS
+        // the atomic durability barrier, so we do not need to re-append the
+        // multi-MiB WAL payload or bloat `wal_region_bytes` to `encoded_len`!
+        let capacity = if resident_covers_actions {
+            (snapshot.len() as u64).min(EMBEDDED_WAL_HEADROOM_LIMIT)
+        } else {
+            encoded_len.max((snapshot.len() as u64).min(EMBEDDED_WAL_HEADROOM_LIMIT))
+        };
         let checkpoint = crate::storage::EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(
             path, &snapshot, capacity,
         )
@@ -2614,9 +2723,13 @@ impl UnifiedStore {
             target: "reddb::embedded_checkpoint",
             snapshot_bytes = snapshot.len(),
             wal_region_bytes = checkpoint.manifest.wal_region_bytes,
+            resident_covers_actions,
             elapsed_us = started.elapsed().as_micros() as u64,
             "embedded WAL overflow checkpoint"
         );
+        if resident_covers_actions {
+            return Ok(());
+        }
         self.append_embedded_payloads(path, payloads)
             .map(|_| ())
             .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))
@@ -2957,6 +3070,82 @@ impl UnifiedStore {
                 }
             }
         })
+    }
+
+    fn apply_replayed_bulk_stamp_xmax(
+        &self,
+        collection: &str,
+        stamp: u64,
+        branch_epoch: Option<u64>,
+        entity_ids: &[u64],
+        update_btrees: bool,
+    ) -> Result<(), StoreError> {
+        let collection = Self::canonical_collection(collection);
+        let stamped_ids = self.resident.apply_replayed_bulk_stamp_xmax(
+            collection,
+            stamp,
+            branch_epoch,
+            entity_ids,
+        )?;
+        let immutable = self.immutable_paged_base()?;
+        if !stamped_ids.is_empty() && update_btrees && !immutable {
+            if let (Some(pager), Some(manager)) = (&self.pager, self.get_collection(collection)) {
+                let fv = self.format_version();
+                let mut serialized = Vec::with_capacity(stamped_ids.len());
+                for &id in &stamped_ids {
+                    if let Some(record) = manager.get_with(id, |entity| {
+                        let metadata = manager.get_metadata(id);
+                        Self::serialize_entity_record(entity, metadata.as_ref(), fv)
+                    }) {
+                        serialized.push((id.raw().to_be_bytes().to_vec(), record));
+                    }
+                }
+                serialized.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                if !serialized.is_empty() {
+                    let mut btree_indices = self.btree_indices.write();
+                    let btree = btree_indices
+                        .entry(collection.to_string())
+                        .or_insert_with(|| Arc::new(BTree::new(Arc::clone(pager))));
+                    let root_before = btree.root_page_id();
+                    btree.upsert_batch_sorted(&serialized).map_err(|err| {
+                        StoreError::Io(io::Error::other(format!(
+                            "replay bulk xmax btree error: {err}"
+                        )))
+                    })?;
+                    if root_before != btree.root_page_id() {
+                        self.mark_paged_registry_dirty();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_replayed_bulk_delete(
+        &self,
+        collection: &str,
+        entity_ids: &[u64],
+        update_btrees: bool,
+    ) -> Result<(), StoreError> {
+        let collection = Self::canonical_collection(collection);
+        let immutable = self.immutable_paged_base()?;
+        let deleted_ids = self
+            .resident
+            .apply_replayed_bulk_delete(collection, entity_ids)?;
+        if !deleted_ids.is_empty() && self.pager.is_some() && update_btrees && !immutable {
+            let btree_indices = self.btree_indices.read();
+            if let Some(btree) = btree_indices.get(collection) {
+                let root_before = btree.root_page_id();
+                for id in &deleted_ids {
+                    let key = id.raw().to_be_bytes();
+                    let _ = btree.delete(&key);
+                }
+                if root_before != btree.root_page_id() {
+                    self.mark_paged_registry_dirty();
+                }
+            }
+        }
+        Ok(())
     }
 }
 

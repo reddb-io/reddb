@@ -568,6 +568,22 @@ impl RedDBRuntime {
         entities: &[UnifiedEntity],
     ) -> RedDBResult<()> {
         let store = self.db().store();
+        if entities.len() > 1
+            && (store.config().embedded_wal_path.is_some()
+                || entities.len() > reddb_engine::storage::segment::CHECKPOINT_MUTATIONS_MAX
+                || store.pager().is_none())
+        {
+            let stamp = entities[0].xmax;
+            if stamp != 0
+                && entities
+                    .iter()
+                    .all(|e| e.xmax == stamp && e.branch_version().is_none())
+            {
+                let ids: Vec<EntityId> = entities.iter().map(|e| e.id).collect();
+                store.persist_bulk_stamp_xmax(collection, stamp, None, &ids)?;
+                return Ok(());
+            }
+        }
         let size = super::impl_dml::UPDATE_APPLY_CHUNK_SIZE;
         let capture = (entities.len() > size && !UnifiedStore::deferred_store_wal_capture_active())
             .then(|| DmlWalCapture::begin(self, false));

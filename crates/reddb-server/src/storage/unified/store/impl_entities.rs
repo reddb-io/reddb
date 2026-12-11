@@ -254,6 +254,35 @@ impl UnifiedStore {
         Ok(())
     }
 
+    /// Persist a compact MVCC bulk tombstone stamp (`BulkStampXmax`) carrying
+    /// only `(stamp, branch_epoch, entity_ids)` instead of full row payloads.
+    pub(crate) fn persist_bulk_stamp_xmax(
+        &self,
+        collection: &str,
+        stamp: u64,
+        branch_epoch: Option<u64>,
+        entity_ids: &[EntityId],
+    ) -> Result<(), StoreError> {
+        let collection = Self::canonical_collection(collection);
+        if entity_ids.is_empty() {
+            return Ok(());
+        }
+        if self.is_read_only() || (self.pager.is_none() && self.config.embedded_wal_path.is_none())
+        {
+            return Ok(());
+        }
+        let ids: Vec<u64> = entity_ids.iter().map(|id| id.raw()).collect();
+        self.finish_paged_write_for_projection(
+            [StoreWalAction::BulkStampXmax {
+                collection: collection.to_string(),
+                stamp,
+                branch_epoch,
+                entity_ids: ids,
+            }],
+            false,
+        )
+    }
+
     /// Insert a label→entity_id mapping into the graph label index.
     pub(crate) fn update_graph_label_index(
         &self,
@@ -1013,18 +1042,44 @@ impl UnifiedStore {
                     serialized_btree = Some(ids.iter().map(serial_map).collect());
                 }
             } else {
-                let serial_map = |id: &EntityId| {
-                    manager
-                        .get_with(*id, |entity| {
-                            Self::serialize_entity_record(entity, None, fv)
-                        })
-                        .expect("bulk-inserted entity must remain in the fenced segment")
-                };
-                if ids.len() >= 8_192 {
-                    use rayon::prelude::*;
-                    serialized_wal_only = Some(ids.par_iter().map(serial_map).collect());
+                // Lock-free contiguous-slice fast path: acquire the growing
+                // segment read lock ONCE instead of 2*N cross-core RwLock
+                // bounces across Rayon worker threads.
+                let fast_wal = manager.with_growing_read(|seg| {
+                    let slice = seg.flat_slice_for_contiguous_ids(&ids)?;
+                    if slice.len() >= 8_192 {
+                        use rayon::prelude::*;
+                        Some(
+                            slice
+                                .par_iter()
+                                .map(|entity| Self::serialize_entity_record(entity, None, fv))
+                                .collect::<Vec<Vec<u8>>>(),
+                        )
+                    } else {
+                        Some(
+                            slice
+                                .iter()
+                                .map(|entity| Self::serialize_entity_record(entity, None, fv))
+                                .collect::<Vec<Vec<u8>>>(),
+                        )
+                    }
+                });
+                if let Some(Some(records)) = fast_wal {
+                    serialized_wal_only = Some(records);
                 } else {
-                    serialized_wal_only = Some(ids.iter().map(serial_map).collect());
+                    let serial_map = |id: &EntityId| {
+                        manager
+                            .get_with(*id, |entity| {
+                                Self::serialize_entity_record(entity, None, fv)
+                            })
+                            .expect("bulk-inserted entity must remain in the fenced segment")
+                    };
+                    if ids.len() >= 8_192 {
+                        use rayon::prelude::*;
+                        serialized_wal_only = Some(ids.par_iter().map(serial_map).collect());
+                    } else {
+                        serialized_wal_only = Some(ids.iter().map(serial_map).collect());
+                    }
                 }
             }
         }
@@ -1183,17 +1238,14 @@ impl UnifiedStore {
         let before = paged_btree.as_ref().map(|_| manager.checkpoint_revisions());
         let unversioned = entity.xmin == 0 && entity.xmax == 0;
 
-        let id = manager.insert(entity)?;
-        let serialized_record = if persist_record {
-            Some(
-                manager
-                    .get_with(id, |entity| {
-                        Self::serialize_entity_record(entity, None, self.format_version())
-                    })
-                    .ok_or(StoreError::EntityNotFound(id))?,
-            )
+        let format_version = self.format_version();
+        let (id, serialized_record) = if persist_record {
+            let (id, rec) = manager.insert_and_map(entity, |stored| {
+                Self::serialize_entity_record(stored, None, format_version)
+            })?;
+            (id, Some(rec))
         } else {
-            None
+            (manager.insert(entity)?, None)
         };
         // `register_entity_id` already advances the atomic counter on
         // the allocation path above (`self.next_entity_id()`), so the
@@ -1844,13 +1896,17 @@ impl UnifiedStore {
         if registry_dirty {
             self.mark_paged_registry_dirty();
         }
-        let actions = deleted_ids
-            .iter()
-            .map(|id| StoreWalAction::DeleteEntityRecord {
+        let actions = if deleted_ids.len() == 1 {
+            vec![StoreWalAction::DeleteEntityRecord {
                 collection: collection.to_string(),
-                entity_id: id.raw(),
-            })
-            .collect::<Vec<_>>();
+                entity_id: deleted_ids[0].raw(),
+            }]
+        } else {
+            vec![StoreWalAction::BulkDeleteEntityRecords {
+                collection: collection.to_string(),
+                entity_ids: deleted_ids.iter().map(|id| id.raw()).collect(),
+            }]
+        };
         self.finish_paged_write(actions)?;
         if self.config.resident_memory_bytes_max.is_some()
             && self.commit.is_some()

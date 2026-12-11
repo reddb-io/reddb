@@ -358,7 +358,7 @@ fn publish_paged_metadata(pager: &Pager, meta_data: &[u8]) -> Result<(), PagerEr
     let _ownership = pager.lock_ownership_mutations();
     let retired = switch_paged_catalog(pager, meta_data, Vec::new(), &[])?;
     if !retired.is_empty() {
-        pager.free_retired_pages(&retired)?;
+        pager.free_already_retired_pages(&retired)?;
         pager.sync()?;
     }
     Ok(())
@@ -1138,11 +1138,11 @@ impl UnifiedStore {
         });
         if !reclaim.is_empty() {
             pager
-                .free_retired_pages(&reclaim)
+                .free_already_retired_pages(&reclaim)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         }
         pager
-            .complete_deferred_publication(&retained_pages, &released_pages)
+            .complete_deferred_publication_already_retired(&retained_pages, &released_pages)
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         #[cfg(test)]
         if retires_trees
@@ -1663,6 +1663,7 @@ impl UnifiedStore {
             retired_btrees: parking_lot::Mutex::new(Vec::new()),
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
+            full_compact_clean: std::sync::atomic::AtomicBool::new(false),
             detached_native_blob_pages: parking_lot::Mutex::new(Default::default()),
             commit: None,
             replayed_turbo_inserts: parking_lot::Mutex::new(HashMap::new()),
@@ -1894,6 +1895,7 @@ impl UnifiedStore {
             retired_btrees: parking_lot::Mutex::new(Vec::new()),
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
+            full_compact_clean: std::sync::atomic::AtomicBool::new(false),
             detached_native_blob_pages: parking_lot::Mutex::new(Default::default()),
             commit,
             replayed_turbo_inserts: parking_lot::Mutex::new(HashMap::new()),
@@ -3005,6 +3007,32 @@ impl UnifiedStore {
                 .lock()
                 .iter()
                 .any(|entry| !entry.published);
+        if target.is_none()
+            && !need_entry_persist
+            && self.full_compact_clean.load(Ordering::Acquire)
+        {
+            if let Some(pager) = &self.pager {
+                let no_retired = self.retired_btrees.lock().is_empty();
+                let no_deferred = pager
+                    .deferred_reclamation_pages()
+                    .map(|(pending, published)| pending.is_empty() && published.is_empty())
+                    .unwrap_or(false);
+                let free_pages = pager
+                    .free_page_count()
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                let page_count = pager
+                    .page_count()
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                let tightly_packed = free_pages <= 4 || free_pages.saturating_mul(4) < page_count;
+                if no_retired
+                    && no_deferred
+                    && tightly_packed
+                    && self.all_collections_match_checkpoint()
+                {
+                    return Ok(0);
+                }
+            }
+        }
         if need_entry_persist {
             self.persist()?;
         }
@@ -3199,7 +3227,34 @@ impl UnifiedStore {
         let final_pages = pager
             .page_count()
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        if target.is_none() {
+            let final_free = pager.free_page_count().unwrap_or(u32::MAX);
+            let tightly_packed = final_free <= 4 || final_free.saturating_mul(4) < final_pages;
+            let clean = tightly_packed
+                && self.retired_btrees.lock().is_empty()
+                && pager
+                    .deferred_reclamation_pages()
+                    .map(|(pending, published)| pending.is_empty() && published.is_empty())
+                    .unwrap_or(false)
+                && self.all_collections_match_checkpoint();
+            self.full_compact_clean.store(clean, Ordering::Release);
+        } else {
+            self.full_compact_clean.store(false, Ordering::Release);
+        }
         Ok(pages_at_entry.saturating_sub(final_pages))
+    }
+
+    fn all_collections_match_checkpoint(&self) -> bool {
+        let collections = self.resident.collections.read();
+        let previous_versions = self.checkpoint_versions.read();
+        if collections.len() != previous_versions.len() {
+            return false;
+        }
+        collections.iter().all(|(name, manager)| {
+            previous_versions
+                .get(name)
+                .is_some_and(|prev| prev.segments == manager.checkpoint_revisions())
+        })
     }
 
     fn has_collection_pages_at_or_above(&self, min_page: u32) -> bool {
@@ -3253,6 +3308,9 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         if self.is_read_only() {
             return Ok(());
+        }
+        if matches!(repack_scope, RepackScope::None | RepackScope::Collection(_)) {
+            self.full_compact_clean.store(false, Ordering::Release);
         }
         self.ensure_pager_writeback_available()?;
         let _vault_guard = self.vault_publication_lock.lock();

@@ -3294,8 +3294,12 @@ impl RedDBRuntime {
                 };
                 candidate.logical_id()
             };
-            let lock_key = super::RmwLockTable::row_key(logical_id);
-            let rmw_lock = self.inner.rmw_locks.lock_for(&query.table, &lock_key);
+            let rmw_lock = self.inner.rmw_locks.lock_row(&query.table, logical_id);
+            let lock_key = if ids_to_update.len() > 1 {
+                super::RmwLockTable::row_key(logical_id)
+            } else {
+                String::new()
+            };
             lock_entries.push((lock_key, logical_id, rmw_lock));
         }
 
@@ -3305,8 +3309,10 @@ impl RedDBRuntime {
             false,
             false,
         )?;
-        lock_entries.sort_by(|left, right| left.0.cmp(&right.0));
-        lock_entries.dedup_by(|left, right| left.0 == right.0);
+        if lock_entries.len() > 1 {
+            lock_entries.sort_by(|left, right| left.0.cmp(&right.0));
+            lock_entries.dedup_by(|left, right| left.0 == right.0);
+        }
         let _rmw_guards: Vec<_> = lock_entries.iter().map(|entry| entry.2.lock()).collect();
 
         let mut applied_chunk = Vec::new();

@@ -5,8 +5,17 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
+struct RowReservationState {
+    owners: HashMap<(std::sync::Arc<str>, EntityId), Vec<(Owner, bool)>>,
+    /// Bulk autocommit writers (`> 256` rows) register a single table-level
+    /// entry instead of inserting tens of thousands of per-row `Vec` entries.
+    table_writers: HashMap<std::sync::Arc<str>, Vec<Owner>>,
+    locking_read_count: usize,
+}
+
+#[derive(Default)]
 pub(super) struct RowReservations {
-    owners: Mutex<HashMap<(std::sync::Arc<str>, EntityId), Vec<(Owner, bool)>>>,
+    state: Mutex<RowReservationState>,
     changed: Condvar,
 }
 
@@ -20,18 +29,45 @@ pub(super) struct StatementRows<'a> {
     locks: &'a RowReservations,
     owner: Owner,
     transient: Vec<(std::sync::Arc<str>, EntityId)>,
+    transient_table: Option<std::sync::Arc<str>>,
 }
 
 impl Drop for StatementRows<'_> {
     fn drop(&mut self) {
+        if let Some(table) = self.transient_table.take() {
+            let mut state = self.locks.state.lock();
+            if let Some(held) = state.table_writers.get_mut(&table) {
+                held.retain(|owner| owner != &self.owner);
+                if held.is_empty() {
+                    state.table_writers.remove(&table);
+                }
+            }
+            self.locks.changed.notify_all();
+            return;
+        }
         if !self.transient.is_empty() {
-            let mut owners = self.locks.owners.lock();
+            let mut state = self.locks.state.lock();
             for key in &self.transient {
-                if let Some(held) = owners.get_mut(key) {
+                let mut removed_locking = 0usize;
+                let mut remove_key = false;
+                if let Some(held) = state.owners.get_mut(key) {
+                    let before = held.len();
+                    let locking_count = held
+                        .iter()
+                        .filter(|(owner, locked)| owner == &self.owner && *locked)
+                        .count();
                     held.retain(|(owner, _)| owner != &self.owner);
-                    if held.is_empty() {
-                        owners.remove(key);
+                    if before != held.len() {
+                        removed_locking = locking_count;
                     }
+                    remove_key = held.is_empty();
+                }
+                if removed_locking > 0 {
+                    state.locking_read_count =
+                        state.locking_read_count.saturating_sub(removed_locking);
+                }
+                if remove_key {
+                    state.owners.remove(key);
                 }
             }
             self.locks.changed.notify_all();
@@ -41,14 +77,22 @@ impl Drop for StatementRows<'_> {
 
 impl RowReservations {
     pub(super) fn release(&self, conn: u64, since: u64) {
-        let mut owners = self.owners.lock();
+        let mut state = self.state.lock();
         let mut released = false;
-        owners.retain(|_,held| {
+        let mut removed_locking = 0usize;
+        state.owners.retain(|_, held| {
             let before = held.len();
-            held.retain(|(owner,_)| !matches!(owner, Owner::Transaction {connection,xid} if *connection == conn && *xid >= since));
+            held.retain(|(owner, locked)| {
+                let drop_it = matches!(owner, Owner::Transaction {connection,xid} if *connection == conn && *xid >= since);
+                if drop_it && *locked {
+                    removed_locking += 1;
+                }
+                !drop_it
+            });
             released |= before != held.len();
             !held.is_empty()
         });
+        state.locking_read_count = state.locking_read_count.saturating_sub(removed_locking);
         if released {
             self.changed.notify_all();
         }
@@ -56,6 +100,45 @@ impl RowReservations {
 }
 
 impl RedDBRuntime {
+    /// Table-level non-locking writer reservation for bulk autocommit deletes
+    /// (`> 256` rows): avoids 20,000 per-row `HashMap` + `Vec` allocations while
+    /// preserving full mutual exclusion with `SELECT FOR UPDATE` / `NOWAIT`.
+    pub(super) fn reserve_table_bulk_write(&self, table: &str) -> RedDBResult<StatementRows<'_>> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        debug_assert!(self.current_xid().is_none());
+        let owner = Owner::Statement(NEXT.fetch_add(1, Ordering::Relaxed));
+        let table = std::sync::Arc::<str>::from(table);
+        let locks = &self.inner.row_reservations;
+        let mut state = locks.state.lock();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let busy = state.locking_read_count > 0
+                && state
+                    .owners
+                    .iter()
+                    .any(|((t, _), held)| *t == table && held.iter().any(|(_, locked)| *locked));
+            if !busy {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(RedDBError::Query("could not obtain row lock".into()));
+            }
+            locks.changed.wait_until(&mut state, deadline);
+        }
+        state
+            .table_writers
+            .entry(table.clone())
+            .or_default()
+            .push(owner);
+        Ok(StatementRows {
+            locks,
+            owner,
+            transient: Vec::new(),
+            transient_table: Some(table),
+        })
+    }
+
     pub(super) fn reserve_table_rows(
         &self,
         table: &str,
@@ -75,24 +158,32 @@ impl RedDBRuntime {
         let table = std::sync::Arc::<str>::from(table);
         let keys: Vec<_> = ids.into_iter().map(|id| (table.clone(), id)).collect();
         let locks = &self.inner.row_reservations;
-        let mut owners = locks.owners.lock();
+        let mut state = locks.state.lock();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let busy = keys.iter().filter_map(|key| owners.get(key)).flatten().any(|(other,locked)| {
+            let row_busy = keys.iter().filter_map(|key| state.owners.get(key)).flatten().any(|(other,locked)| {
                 (locking_read || *locked) && !matches!((owner,*other),(Owner::Transaction {connection:a,..},Owner::Transaction {connection:b,..}) if a==b)
             });
-            if !busy {
+            let table_busy = locking_read
+                && state
+                    .table_writers
+                    .get(&table)
+                    .is_some_and(|writers| !writers.is_empty());
+            if !row_busy && !table_busy {
                 break;
             }
             if nowait || Instant::now() >= deadline {
                 return Err(RedDBError::Query("could not obtain row lock".into()));
             }
-            locks.changed.wait_until(&mut owners, deadline);
+            locks.changed.wait_until(&mut state, deadline);
         }
         for key in &keys {
-            let held = owners.entry(key.clone()).or_default();
+            let held = state.owners.entry(key.clone()).or_default();
             if !held.contains(&(owner, locking_read)) {
                 held.push((owner, locking_read));
+                if locking_read {
+                    state.locking_read_count += 1;
+                }
             }
         }
         Ok(StatementRows {
@@ -103,6 +194,7 @@ impl RedDBRuntime {
             } else {
                 vec![]
             },
+            transient_table: None,
         })
     }
 }

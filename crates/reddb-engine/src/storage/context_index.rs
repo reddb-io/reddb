@@ -20,6 +20,7 @@
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::RwLock;
 
@@ -88,6 +89,11 @@ pub struct ContextIndex {
     /// Writes to collections absent from this set are no-ops — OLTP tables
     /// skip tokenisation + 3-way RwLock write storm entirely.
     enabled_collections: RwLock<HashSet<String>>,
+    /// Lock-free fast gate: false until at least one collection opts in.
+    has_enabled: AtomicBool,
+    /// Lock-free fast gate: false while `reverse` is empty so `remove_entity`
+    /// skips acquiring `reverse.write()` on every OLTP delete/update.
+    has_indexed: AtomicBool,
 }
 
 impl ContextIndex {
@@ -99,6 +105,8 @@ impl ContextIndex {
             reverse: RwLock::new(HashMap::new()),
             indexed: RwLock::new(HashSet::new()),
             enabled_collections: RwLock::new(HashSet::new()),
+            has_enabled: AtomicBool::new(false),
+            has_indexed: AtomicBool::new(false),
         }
     }
 
@@ -111,10 +119,15 @@ impl ContextIndex {
         } else {
             set.remove(collection);
         }
+        self.has_enabled.store(!set.is_empty(), Ordering::Release);
     }
 
     /// Whether writes to this collection should land in the index.
+    #[inline]
     pub fn is_collection_enabled(&self, collection: &str) -> bool {
+        if !self.has_enabled.load(Ordering::Acquire) {
+            return false;
+        }
         self.enabled_collections.read().contains(collection)
     }
 
@@ -234,6 +247,9 @@ impl ContextIndex {
             for (entity_id, keys, _, _) in &prepared {
                 reverse.insert(*entity_id, keys.clone());
             }
+            if !reverse.is_empty() {
+                self.has_indexed.store(true, Ordering::Release);
+            }
         }
 
         {
@@ -246,9 +262,16 @@ impl ContextIndex {
 
     /// Remove all postings for an entity. O(k) where k = entity's token count.
     pub fn remove_entity(&self, entity_id: EntityId) {
+        if !self.has_indexed.load(Ordering::Acquire) {
+            return;
+        }
         let keys = {
             let mut reverse = self.reverse.write();
-            reverse.remove(&entity_id.raw())
+            let removed = reverse.remove(&entity_id.raw());
+            if reverse.is_empty() {
+                self.has_indexed.store(false, Ordering::Release);
+            }
+            removed
         };
 
         let Some(keys) = keys else {

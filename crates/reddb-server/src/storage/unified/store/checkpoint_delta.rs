@@ -913,6 +913,14 @@ impl UnifiedStore {
                         collection,
                         entity_id,
                     } => removed.push((collection, EntityId::new(entity_id))),
+                    StoreWalAction::BulkDeleteEntityRecords {
+                        collection,
+                        entity_ids,
+                    } => {
+                        for entity_id in entity_ids {
+                            removed.push((collection.clone(), EntityId::new(entity_id)));
+                        }
+                    }
                     _ => {}
                 }
             }

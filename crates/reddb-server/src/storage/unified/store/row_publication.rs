@@ -499,18 +499,34 @@ impl UnifiedStore {
                 if transients.contains(&id) {
                     continue;
                 }
+                if let Some(update) = update {
+                    let current = self
+                        .get_collection(collection)
+                        .and_then(|mgr| mgr.get_with(id, |e| (e.xmin, e.xmax, e.logical_id())));
+                    let (cur_xmin, cur_xmax, cur_logical) = match current {
+                        Some(tuple) => tuple,
+                        None => {
+                            let fetched = self
+                                .try_get(collection, id, usize::MAX)?
+                                .ok_or(StoreError::EntityNotFound(id))?;
+                            (fetched.xmin, fetched.xmax, fetched.logical_id())
+                        }
+                    };
+                    if cur_xmin != update.previous.xmin
+                        || cur_xmax != update.previous_xmax
+                        || cur_logical != update.previous.logical_id()
+                    {
+                        return Err(StoreError::Io(std::io::Error::other(
+                            "serialization conflict: row changed before grouped update publication",
+                        )));
+                    }
+                    let metadata = self.try_get_metadata(collection, id, usize::MAX)?;
+                    before.push((collection.clone(), id, update.previous.clone(), metadata));
+                    continue;
+                }
                 let entity = self
                     .try_get(collection, id, usize::MAX)?
                     .ok_or(StoreError::EntityNotFound(id))?;
-                if update.is_some_and(|update| {
-                    entity.xmin != update.previous.xmin
-                        || entity.xmax != update.previous_xmax
-                        || entity.logical_id() != update.previous.logical_id()
-                }) {
-                    return Err(StoreError::Io(std::io::Error::other(
-                        "serialization conflict: row changed before grouped update publication",
-                    )));
-                }
                 let metadata = self.try_get_metadata(collection, id, usize::MAX)?;
                 before.push((collection.clone(), id, entity, metadata));
             }

@@ -955,38 +955,73 @@ pub const METRIC_RESULT_CACHE_EVICT_TOTAL: &str = "result_cache_evict_total";
 pub(crate) const ASK_ANSWER_CACHE_NAMESPACE: &str = "runtime.ask_answer_cache";
 const RMW_LOCK_SHARDS: usize = 64;
 
-type RmwLockShard = parking_lot::Mutex<HashMap<String, std::sync::Weak<RmwRowLock>>>;
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RmwKey {
+    Row { collection: Arc<str>, id: u64 },
+    Named { collection: Arc<str>, key: String },
+}
+
+type RmwLockShard = parking_lot::Mutex<HashMap<RmwKey, std::sync::Weak<RmwRowLock>>>;
 
 struct RmwLockTable {
     shards: Vec<Arc<RmwLockShard>>,
+    /// Per-collection shared/exclusive lock: row-level locks acquire
+    /// `read_recursive` (never blocking each other), while uncaptured bulk
+    /// table deletes (`> 256` rows) acquire `write` in O(1) without allocating
+    /// tens of thousands of per-row lock entries.
+    table_locks: parking_lot::RwLock<HashMap<Arc<str>, Arc<parking_lot::RwLock<()>>>>,
 }
 
 struct RmwRowLock {
+    table_lock: Arc<parking_lot::RwLock<()>>,
     mutex: Arc<parking_lot::Mutex<()>>,
     counter_waiters: std::sync::OnceLock<Box<kv_counter_queue::Waiters>>,
     shard: std::sync::Weak<RmwLockShard>,
-    key: String,
+    key: RmwKey,
+}
+
+struct RmwRowLockGuard<'a> {
+    // Drop row mutex before releasing the shared table read guard.
+    _guard: parking_lot::MutexGuard<'a, ()>,
+    _table_guard: parking_lot::RwLockReadGuard<'a, ()>,
 }
 
 struct OwnedRmwRowLockGuard {
-    // Unlock before dropping the identity owner and removing its weak entry.
+    // Unlock row mutex before releasing the table read guard and weak shard entry.
     _guard: parking_lot::ArcMutexGuard<parking_lot::RawMutex, ()>,
+    _table_guard: parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
     _owner: Arc<RmwRowLock>,
 }
 
+pub(super) struct OwnedRmwTableWriteGuard {
+    _guard: parking_lot::ArcRwLockWriteGuard<parking_lot::RawRwLock, ()>,
+}
+
 impl RmwRowLock {
-    fn lock(&self) -> parking_lot::MutexGuard<'_, ()> {
-        self.mutex.lock()
+    fn lock(&self) -> RmwRowLockGuard<'_> {
+        let table_guard = self.table_lock.read_recursive();
+        let guard = self.mutex.lock();
+        RmwRowLockGuard {
+            _guard: guard,
+            _table_guard: table_guard,
+        }
     }
 
-    fn try_lock(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
-        self.mutex.try_lock()
+    fn try_lock(&self) -> Option<RmwRowLockGuard<'_>> {
+        let table_guard = self.table_lock.try_read_recursive()?;
+        let guard = self.mutex.try_lock()?;
+        Some(RmwRowLockGuard {
+            _guard: guard,
+            _table_guard: table_guard,
+        })
     }
 
     fn lock_owned(self: Arc<Self>) -> OwnedRmwRowLockGuard {
+        let table_guard = self.table_lock.read_arc_recursive();
         let guard = self.mutex.lock_arc();
         OwnedRmwRowLockGuard {
             _guard: guard,
+            _table_guard: table_guard,
             _owner: self,
         }
     }
@@ -1018,21 +1053,48 @@ impl RmwLockTable {
         let shards = (0..RMW_LOCK_SHARDS)
             .map(|_| Arc::new(parking_lot::Mutex::new(HashMap::new())))
             .collect();
-        Self { shards }
+        Self {
+            shards,
+            table_locks: parking_lot::RwLock::new(HashMap::new()),
+        }
     }
 
-    fn lock_for(&self, collection: &str, key: &str) -> Arc<RmwRowLock> {
+    fn table_entry(&self, collection: &str) -> (Arc<str>, Arc<parking_lot::RwLock<()>>) {
+        if let Some((col, lock)) = self.table_locks.read().get_key_value(collection) {
+            return (Arc::clone(col), Arc::clone(lock));
+        }
+        let mut tables = self.table_locks.write();
+        if let Some((col, lock)) = tables.get_key_value(collection) {
+            return (Arc::clone(col), Arc::clone(lock));
+        }
+        let col: Arc<str> = Arc::from(collection);
+        let lock = Arc::new(parking_lot::RwLock::new(()));
+        tables.insert(Arc::clone(&col), Arc::clone(&lock));
+        (col, lock)
+    }
+
+    fn lock_table_exclusive(&self, collection: &str) -> OwnedRmwTableWriteGuard {
+        let (_, lock) = self.table_entry(collection);
+        OwnedRmwTableWriteGuard {
+            _guard: lock.write_arc(),
+        }
+    }
+
+    fn lock_with_key(
+        &self,
+        map_key: RmwKey,
+        table_lock: Arc<parking_lot::RwLock<()>>,
+    ) -> Arc<RmwRowLock> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        collection.hash(&mut hasher);
-        key.hash(&mut hasher);
+        map_key.hash(&mut hasher);
         let shard_idx = (hasher.finish() as usize) % self.shards.len();
-        let map_key = format!("{collection}\u{1f}{key}");
         let mut shard = self.shards[shard_idx].lock();
         if let Some(lock) = shard.get(&map_key).and_then(std::sync::Weak::upgrade) {
             return lock;
         }
         let lock = Arc::new(RmwRowLock {
+            table_lock,
             mutex: Arc::new(parking_lot::Mutex::new(())),
             counter_waiters: Default::default(),
             shard: Arc::downgrade(&self.shards[shard_idx]),
@@ -1040,6 +1102,33 @@ impl RmwLockTable {
         });
         shard.insert(map_key, Arc::downgrade(&lock));
         lock
+    }
+
+    fn lock_row(&self, collection: &str, logical_id: crate::storage::EntityId) -> Arc<RmwRowLock> {
+        let (col, table_lock) = self.table_entry(collection);
+        self.lock_with_key(
+            RmwKey::Row {
+                collection: col,
+                id: logical_id.raw(),
+            },
+            table_lock,
+        )
+    }
+
+    fn lock_for(&self, collection: &str, key: &str) -> Arc<RmwRowLock> {
+        if let Some(rest) = key.strip_prefix("row:") {
+            if let Ok(id) = rest.parse::<u64>() {
+                return self.lock_row(collection, crate::storage::EntityId::new(id));
+            }
+        }
+        let (col, table_lock) = self.table_entry(collection);
+        self.lock_with_key(
+            RmwKey::Named {
+                collection: col,
+                key: key.to_string(),
+            },
+            table_lock,
+        )
     }
 }
 

@@ -239,6 +239,8 @@ impl CanonicalCatalogPlan {
             A::UpsertEntityRecord { collection, .. }
             | A::DeleteEntityRecord { collection, .. }
             | A::BulkUpsertEntityRecords { collection, .. }
+            | A::BulkStampXmax { collection, .. }
+            | A::BulkDeleteEntityRecords { collection, .. }
             | A::RefreshCollection { collection, .. } => collection,
             A::SetAuxMetadata { .. } => {
                 return Err("auxiliary WAL requires independent catalog recovery".into())

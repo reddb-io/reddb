@@ -103,6 +103,16 @@ fn actions() -> Vec<StoreWalAction> {
         StoreWalAction::SetAuxMetadata {
             bytes: vec![0, 1, 255],
         },
+        StoreWalAction::BulkStampXmax {
+            collection: "data".into(),
+            stamp: 42,
+            branch_epoch: Some(3),
+            entity_ids: vec![1, 2],
+        },
+        StoreWalAction::BulkDeleteEntityRecords {
+            collection: "data".into(),
+            entity_ids: vec![7, 8],
+        },
     ]
 }
 
@@ -130,6 +140,16 @@ fn canonical_action_frames() {
         },
         StoreWalActionFrame::SetAuxMetadata {
             bytes: vec![0, 1, 255],
+        },
+        StoreWalActionFrame::BulkStampXmax {
+            collection: "data".into(),
+            stamp: 42,
+            branch_epoch: Some(3),
+            entity_ids: vec![1, 2],
+        },
+        StoreWalActionFrame::BulkDeleteEntityRecords {
+            collection: "data".into(),
+            entity_ids: vec![7, 8],
         },
     ];
     for (action, expected) in actions().into_iter().zip(expected) {

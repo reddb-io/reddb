@@ -397,6 +397,10 @@ pub struct UnifiedStore {
     /// Epoch in the durable catalog and the epoch being published, if any.
     ownership_catalog_epoch: AtomicU64,
     ownership_active_epoch: AtomicU64,
+    /// True after a whole-database `VACUUM FULL` finishes with zero free pages
+    /// and zero retired/deferred pages; cleared by any subsequent non-compact
+    /// checkpoint or reopen so repeat no-op `VACUUM FULL` calls return early.
+    full_compact_clean: std::sync::atomic::AtomicBool,
     /// Detached artifact pages stay unavailable until native metadata is durable.
     detached_native_blob_pages: parking_lot::Mutex<std::collections::BTreeSet<u32>>,
     /// Logical store WAL / grouped durability coordinator for paged mode.

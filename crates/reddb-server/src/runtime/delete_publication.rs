@@ -18,7 +18,12 @@ pub(super) fn pending_lock_keys(runtime: &RedDBRuntime, collection: &str) -> Vec
                 pending.collection == collection
                     && Arc::ptr_eq(&pending.runtime.inner, &runtime.inner)
             })
-            .flat_map(|pending| pending.row_locks.iter().map(|(key, _)| key.clone()))
+            .flat_map(|pending| match &pending.row_locks {
+                DeleteLocks::PerRow(locks) => {
+                    locks.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>()
+                }
+                DeleteLocks::TableExclusive(_) => Vec::new(),
+            })
             .collect()
     })
 }
@@ -26,6 +31,15 @@ pub(super) fn pending_lock_keys(runtime: &RedDBRuntime, collection: &str) -> Vec
 use std::rc::Rc;
 
 pub(super) type DeleteRowLocks = Vec<(String, Rc<super::OwnedRmwRowLockGuard>)>;
+
+pub(super) enum DeleteLocks {
+    PerRow(DeleteRowLocks),
+    TableExclusive(super::OwnedRmwTableWriteGuard),
+}
+
+pub(super) fn is_captured() -> bool {
+    DEFERRED_DELETES.with(|slot| slot.borrow().is_some())
+}
 
 pub(super) fn event_writer(runtime: &RedDBRuntime) -> Option<u64> {
     DEFERRED_DELETES.with(|slot| {
@@ -127,8 +141,10 @@ pub(super) fn lock_delete_rows(
                         && Arc::ptr_eq(&pending.runtime.inner, &runtime.inner)
                 })
             {
-                for (held, guard) in &pending.row_locks {
-                    map.entry(held.clone()).or_insert_with(|| Rc::clone(guard));
+                if let DeleteLocks::PerRow(locks) = &pending.row_locks {
+                    for (held, guard) in locks {
+                        map.entry(held.clone()).or_insert_with(|| Rc::clone(guard));
+                    }
                 }
             }
             map
@@ -156,7 +172,7 @@ pub(super) struct DeletePublication {
     manager: Arc<crate::storage::SegmentManager>,
     preimages: Vec<UnifiedEntity>,
     _reservations: Vec<Rc<OwnedMemoryReservation>>,
-    row_locks: DeleteRowLocks,
+    row_locks: DeleteLocks,
     autocommit_xid: Option<u64>,
     stamp: u64,
     branch_epoch: Option<u64>,
@@ -174,7 +190,7 @@ impl DeletePublication {
         preimages: Vec<UnifiedEntity>,
         reservations: Vec<Rc<OwnedMemoryReservation>>,
         active_xid: Option<u64>,
-        row_locks: DeleteRowLocks,
+        row_locks: DeleteLocks,
     ) -> Self {
         // Before the transaction opens: a reader of the collection scans for
         // as long as one it cannot see is open.
