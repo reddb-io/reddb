@@ -2572,103 +2572,129 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_document(&self, input: CreateDocumentInput) -> RedDBResult<CreateEntityOutput> {
-        let _indexed_mutation = self
-            .index_store_ref()
-            .begin_indexed_mutation(&input.collection);
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
-        let db = self.db();
-        let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
-        contract.ensure_model(crate::catalog::CollectionModel::Document)?;
+        loop {
+            let constraint_lock =
+                crate::application::collection_contract_enforcer::row_constraint_lock(
+                    self,
+                    &input.collection,
+                );
+            let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+            let _indexed_mutation = self
+                .index_store_ref()
+                .begin_indexed_mutation(&input.collection);
+            if constraint_lock.is_none()
+                && self.index_store_ref().has_unique_index(&input.collection)
+            {
+                drop(_indexed_mutation);
+                continue;
+            }
+            return (|| -> RedDBResult<CreateEntityOutput> {
+                self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+                self.check_collection_privilege(
+                    reddb_rql::ast::PolicyAction::Insert,
+                    &input.collection,
+                )?;
+                let db = self.db();
+                let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
+                contract.ensure_model(crate::catalog::CollectionModel::Document)?;
 
-        if let JsonValue::Object(ref map) = input.body {
-            crate::reserved_fields::ensure_no_reserved_public_item_fields(
-                map.keys().map(String::as_str),
-                &format!("document '{}'", input.collection),
-            )?;
+                if let JsonValue::Object(ref map) = input.body {
+                    crate::reserved_fields::ensure_no_reserved_public_item_fields(
+                        map.keys().map(String::as_str),
+                        &format!("document '{}'", input.collection),
+                    )?;
+                }
+
+                // Serialize the full body for the "body" field. Behind the
+                // `storage.binary_document_body` flag (PRD-1398) this is the native binary
+                // container; otherwise plain JSON. Reads decode either form to JSON.
+                let mut fields: Vec<(String, reddb_types::Value)> = vec![(
+                    "body".to_string(),
+                    reddb_types::Value::Json(
+                        crate::json::to_vec(&input.body)
+                            .map_err(|err| crate::RedDBError::Query(err.to_string()))?,
+                    ),
+                )];
+                crate::runtime::mutation::enforce_tenant_fields(
+                    self,
+                    &input.collection,
+                    &mut fields,
+                )?;
+                let (field_names, field_values) =
+                    crate::runtime::impl_dml_support::pairwise_columns_values(&fields);
+                let scoped_body = crate::runtime::impl_dml_support::find_document_body_json(
+                    &field_names,
+                    &field_values,
+                )?;
+                let body_bytes = crate::document_body::serialize_document_body(
+                    &scoped_body,
+                    self.binary_document_body_enabled(),
+                )?;
+                if let Some((_, body)) = fields.iter_mut().find(|(name, _)| name == "body") {
+                    *body = reddb_types::Value::Json(body_bytes);
+                }
+                let mut row = crate::storage::RowData::new(Vec::new());
+                row.named = Some(fields.iter().cloned().collect());
+                let candidate = crate::storage::UnifiedEntity::new(
+                    crate::storage::EntityId::new(0),
+                    crate::storage::EntityKind::TableRow {
+                        table: std::sync::Arc::from(input.collection.as_str()),
+                        row_id: 0,
+                    },
+                    crate::storage::EntityData::Row(row),
+                );
+                ensure_insert_entity_rls(self, &input.collection, &candidate)?;
+                self.enforce_unique_fields(&input.collection, &fields)?;
+
+                let mut metadata = input.metadata;
+                contract.apply_default_ttl(&mut metadata);
+                let columns: Vec<(&str, reddb_types::Value)> = fields
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.clone()))
+                    .collect();
+                let mut builder = db.row(&input.collection, columns);
+
+                for (key, value) in metadata {
+                    builder = builder.metadata(key, value);
+                }
+
+                for node in input.node_links {
+                    builder = builder.link_to_node(node);
+                }
+
+                for vector in input.vector_links {
+                    builder = builder.link_to_vector(vector);
+                }
+
+                let create = || -> RedDBResult<crate::storage::EntityId> {
+                    Ok(builder.save_with_mvcc(
+                        self.current_xid().or_else(|| self.graph_insert_xid()),
+                        self.vcs_writer_epoch(&input.collection)?,
+                    )?)
+                };
+                let id = if self.vcs_is_versioned(&input.collection)?
+                    || self.needs_constraint_publication(&input.collection)
+                {
+                    self.with_versioned_graph_insert(create)?
+                } else {
+                    create()?
+                };
+                self.index_store_ref()
+                    .index_entity_insert(&input.collection, id, &fields)
+                    .map_err(crate::RedDBError::Internal)?;
+                refresh_context_index(&db, &input.collection, id)?;
+                self.cdc_emit(
+                    crate::replication::cdc::ChangeOperation::Insert,
+                    &input.collection,
+                    id.raw(),
+                    "document",
+                )?;
+                Ok(CreateEntityOutput {
+                    id,
+                    entity: db.store().get(&input.collection, id),
+                })
+            })();
         }
-
-        // Serialize the full body for the "body" field. Behind the
-        // `storage.binary_document_body` flag (PRD-1398) this is the native binary
-        // container; otherwise plain JSON. Reads decode either form to JSON.
-        let mut fields: Vec<(String, reddb_types::Value)> = vec![(
-            "body".to_string(),
-            reddb_types::Value::Json(
-                crate::json::to_vec(&input.body)
-                    .map_err(|err| crate::RedDBError::Query(err.to_string()))?,
-            ),
-        )];
-        crate::runtime::mutation::enforce_tenant_fields(self, &input.collection, &mut fields)?;
-        let (field_names, field_values) =
-            crate::runtime::impl_dml_support::pairwise_columns_values(&fields);
-        let scoped_body =
-            crate::runtime::impl_dml_support::find_document_body_json(&field_names, &field_values)?;
-        let body_bytes = crate::document_body::serialize_document_body(
-            &scoped_body,
-            self.binary_document_body_enabled(),
-        )?;
-        if let Some((_, body)) = fields.iter_mut().find(|(name, _)| name == "body") {
-            *body = reddb_types::Value::Json(body_bytes);
-        }
-        let mut row = crate::storage::RowData::new(Vec::new());
-        row.named = Some(fields.iter().cloned().collect());
-        let candidate = crate::storage::UnifiedEntity::new(
-            crate::storage::EntityId::new(0),
-            crate::storage::EntityKind::TableRow {
-                table: std::sync::Arc::from(input.collection.as_str()),
-                row_id: 0,
-            },
-            crate::storage::EntityData::Row(row),
-        );
-        ensure_insert_entity_rls(self, &input.collection, &candidate)?;
-
-        let mut metadata = input.metadata;
-        contract.apply_default_ttl(&mut metadata);
-        let columns: Vec<(&str, reddb_types::Value)> = fields
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.clone()))
-            .collect();
-        let mut builder = db.row(&input.collection, columns);
-
-        for (key, value) in metadata {
-            builder = builder.metadata(key, value);
-        }
-
-        for node in input.node_links {
-            builder = builder.link_to_node(node);
-        }
-
-        for vector in input.vector_links {
-            builder = builder.link_to_vector(vector);
-        }
-
-        let create = || -> RedDBResult<crate::storage::EntityId> {
-            Ok(builder.save_with_mvcc(
-                self.current_xid().or_else(|| self.graph_insert_xid()),
-                self.vcs_writer_epoch(&input.collection)?,
-            )?)
-        };
-        let id = if self.vcs_is_versioned(&input.collection)?
-            || self.needs_constraint_publication(&input.collection)
-        {
-            self.with_versioned_graph_insert(create)?
-        } else {
-            create()?
-        };
-        self.index_store_ref()
-            .index_entity_insert(&input.collection, id, &fields)
-            .map_err(crate::RedDBError::Internal)?;
-        refresh_context_index(&db, &input.collection, id)?;
-        self.cdc_emit(
-            crate::replication::cdc::ChangeOperation::Insert,
-            &input.collection,
-            id.raw(),
-            "document",
-        )?;
-        Ok(CreateEntityOutput {
-            id,
-            entity: db.store().get(&input.collection, id),
-        })
     }
 
     fn create_kv(&self, input: CreateKvInput) -> RedDBResult<CreateEntityOutput> {

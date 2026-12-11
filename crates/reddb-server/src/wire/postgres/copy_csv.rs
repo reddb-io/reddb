@@ -747,13 +747,29 @@ impl StreamingCopyDecoder {
             let line = std::str::from_utf8(line_bytes)
                 .map_err(|_| ("22021", "COPY data is not UTF-8".into()))?;
             let mut parsed = Vec::with_capacity(expected_cols);
-            for raw_field in line.split(delim as char) {
-                if raw_field == self.options.null_string {
-                    parsed.push(None);
+            // Split on unescaped `delim` bytes so custom delimiters escaped with
+            // `\` (e.g. `azul\|verde` under `DELIMITER '|'`) stay inside a
+            // single field while `azul\\|verde` splits cleanly after `\\`.
+            let mut field_start = 0usize;
+            let mut idx = 0usize;
+            while idx <= line_bytes.len() {
+                if idx == line_bytes.len() || line_bytes[idx] == delim {
+                    let raw_field = &line[field_start..idx];
+                    if raw_field == self.options.null_string {
+                        parsed.push(None);
+                    } else {
+                        let unescaped = unescape_pg_text_field(raw_field)
+                            .map_err(|msg| ("22P04", msg.to_string()))?;
+                        parsed.push(Some(unescaped));
+                    }
+                    idx += 1;
+                    field_start = idx;
+                } else if line_bytes[idx] == b'\\' {
+                    // Skip the backslash and its escaped byte so an escaped
+                    // delimiter never terminates the field prematurely.
+                    idx = (idx + 2).min(line_bytes.len());
                 } else {
-                    let unescaped = unescape_pg_text_field(raw_field)
-                        .map_err(|msg| ("22P04", msg.to_string()))?;
-                    parsed.push(Some(unescaped));
+                    idx += 1;
                 }
             }
             consumed += advance;
@@ -852,8 +868,17 @@ impl StreamingCopyDecoder {
                                     }
                                     break;
                                 }
-                                buf.push(slice[pos + 1]);
-                                pos += 2;
+                                let next = slice[pos + 1];
+                                // Per PostgreSQL 18 `copyfromparse.c`, CSV ESCAPE
+                                // only escapes QUOTE or ESCAPE itself; before any
+                                // other byte the ESCAPE character stays literal.
+                                if next == quote || next == escape {
+                                    buf.push(next);
+                                    pos += 2;
+                                } else {
+                                    buf.push(b);
+                                    pos += 1;
+                                }
                                 continue;
                             }
                             if b == quote {
@@ -1148,7 +1173,7 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
     .await
 }
 
-fn escape_pg_text_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+fn escape_pg_text_bytes(bytes: &[u8], delimiter: u8, out: &mut Vec<u8>) {
     for &b in bytes {
         match b {
             b'\\' => out.extend_from_slice(b"\\\\"),
@@ -1158,6 +1183,10 @@ fn escape_pg_text_bytes(bytes: &[u8], out: &mut Vec<u8>) {
             0x08 => out.extend_from_slice(b"\\b"),
             0x0C => out.extend_from_slice(b"\\f"),
             0x0B => out.extend_from_slice(b"\\v"),
+            c if c == delimiter => {
+                out.push(b'\\');
+                out.push(c);
+            }
             _ => out.push(b),
         }
     }
@@ -1236,7 +1265,7 @@ async fn export<S: AsyncWrite + Unpin>(
                 }
                 CopyFormat::Text => {
                     if let Some(bytes) = row.get(name).and_then(value_to_pg_wire_bytes) {
-                        escape_pg_text_bytes(&bytes, &mut line);
+                        escape_pg_text_bytes(&bytes, options.delimiter, &mut line);
                     } else {
                         line.extend_from_slice(options.null_string.as_bytes());
                     }
@@ -1528,6 +1557,206 @@ mod tests {
         assert_eq!(
             res.result.records[2].get("label"),
             Some(&Value::text("gamma,3"))
+        );
+    }
+
+    #[test]
+    fn csv_custom_escape_preserves_literal_escape_before_non_quote_chars() {
+        let cols = [
+            ("id", Some(DataType::Integer)),
+            ("val", Some(DataType::Text)),
+        ];
+        let mut opts = CopyOptions::defaults_for(CopyFormat::Csv);
+        opts.escape = b'!';
+        let rows = decode_with(
+            &[b"1,\"literal!x\"\n2,\"a!\"b\"\n3,\"a!!b\"\n4,\"tail!!\"\n"],
+            &cols,
+            opts,
+        )
+        .expect("PG 18 CSV ESCAPE semantics");
+        assert_eq!(rows[0], vec![Value::Integer(1), Value::text("literal!x")]);
+        assert_eq!(rows[1], vec![Value::Integer(2), Value::text("a\"b")]);
+        assert_eq!(rows[2], vec![Value::Integer(3), Value::text("a!b")]);
+        assert_eq!(rows[3], vec![Value::Integer(4), Value::text("tail!")]);
+    }
+
+    #[test]
+    fn text_custom_delimiter_escapes_on_export_and_splits_unescaped_on_import() {
+        let cols = [
+            ("id", Some(DataType::Integer)),
+            ("label", Some(DataType::Text)),
+            ("extra", Some(DataType::Text)),
+        ];
+        let mut opts = CopyOptions::defaults_for(CopyFormat::Text);
+        opts.delimiter = b'|';
+
+        // Export must escape `|` as `\|` and `\` as `\\`.
+        let mut escaped = Vec::new();
+        escape_pg_text_bytes(b"azul|verde", b'|', &mut escaped);
+        assert_eq!(escaped, b"azul\\|verde");
+        escaped.clear();
+        escape_pg_text_bytes(b"azul\\", b'|', &mut escaped);
+        assert_eq!(escaped, b"azul\\\\");
+
+        // Import must keep `azul\|verde` in a single column and split `azul\\|verde` into two.
+        let rows = decode_with(
+            &[b"1|azul\\|verde|ok\n2|azul\\\\|verde\n3|\\N|tail\\|end\n"],
+            &cols,
+            opts,
+        )
+        .expect("PG 18 text custom DELIMITER semantics");
+        assert_eq!(
+            rows[0],
+            vec![
+                Value::Integer(1),
+                Value::text("azul|verde"),
+                Value::text("ok")
+            ]
+        );
+        assert_eq!(
+            rows[1],
+            vec![
+                Value::Integer(2),
+                Value::text("azul\\"),
+                Value::text("verde")
+            ]
+        );
+        assert_eq!(
+            rows[2],
+            vec![Value::Integer(3), Value::Null, Value::text("tail|end")]
+        );
+    }
+
+    #[tokio::test]
+    async fn pgwire_copy_round_trip_custom_text_delimiter_and_csv_escape() {
+        let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
+        rt.execute_query("CREATE TABLE items (id BIGINT PRIMARY KEY, status TEXT, note TEXT)")
+            .expect("create table");
+        rt.execute_query(
+            "INSERT INTO items (id, status, note) VALUES \
+             (1, 'azul|verde', 'literal!x'), \
+             (2, 'back\\slash', 'quote\"and!bang'), \
+             (3, 'plain', NULL)",
+        )
+        .expect("seed rows");
+
+        // 1. Export TEXT with DELIMITER '|' and re-import into a copy table.
+        rt.execute_query(
+            "CREATE TABLE items_text_rt (id BIGINT PRIMARY KEY, status TEXT, note TEXT)",
+        )
+        .expect("create text copy table");
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let rt_clone = std::sync::Arc::clone(&rt);
+        let export_task = tokio::spawn(async move {
+            handle(
+                &mut server,
+                &rt_clone,
+                None,
+                "COPY (SELECT id, status, note FROM items ORDER BY id ASC) TO STDOUT WITH (FORMAT text, DELIMITER '|')",
+            )
+            .await
+        });
+        assert_eq!(read_backend_tag_and_body(&mut client).await.0, b'H');
+        let mut wire_payload = Vec::new();
+        loop {
+            let (tag, body) = read_backend_tag_and_body(&mut client).await;
+            match tag {
+                b'd' => wire_payload.extend_from_slice(&body),
+                b'c' => break,
+                other => panic!("unexpected tag {other}"),
+            }
+        }
+        let (tag, body) = read_backend_tag_and_body(&mut client).await;
+        assert_eq!(tag, b'C');
+        assert_eq!(&body, b"COPY 3\0");
+        assert!(export_task.await.unwrap().unwrap());
+        assert!(
+            String::from_utf8_lossy(&wire_payload).contains("azul\\|verde"),
+            "TEXT export with DELIMITER '|' must escape '|' as '\\|': {:?}",
+            String::from_utf8_lossy(&wire_payload)
+        );
+
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let rt_clone = std::sync::Arc::clone(&rt);
+        let import_task = tokio::spawn(async move {
+            handle(
+                &mut server,
+                &rt_clone,
+                None,
+                "COPY items_text_rt (id, status, note) FROM STDIN WITH (FORMAT text, DELIMITER '|')",
+            )
+            .await
+        });
+        assert_eq!(read_backend_tag_and_body(&mut client).await.0, b'G');
+        write_client_frame(&mut client, b'd', &wire_payload).await;
+        write_client_frame(&mut client, b'c', b"").await;
+        let (tag, body) = read_backend_tag_and_body(&mut client).await;
+        assert_eq!(tag, b'C');
+        assert_eq!(&body, b"COPY 3\0");
+        assert!(import_task.await.unwrap().unwrap());
+
+        let got = rt
+            .execute_query("SELECT id, status, note FROM items_text_rt ORDER BY id ASC")
+            .expect("select round-trip text");
+        assert_eq!(got.result.records.len(), 3);
+        assert_eq!(
+            got.result.records[0].get("status"),
+            Some(&Value::text("azul|verde"))
+        );
+        assert_eq!(
+            got.result.records[0].get("note"),
+            Some(&Value::text("literal!x"))
+        );
+        assert_eq!(
+            got.result.records[1].get("status"),
+            Some(&Value::text("back\\slash"))
+        );
+        assert_eq!(
+            got.result.records[1].get("note"),
+            Some(&Value::text("quote\"and!bang"))
+        );
+        assert_eq!(got.result.records[2].get("note"), Some(&Value::Null));
+
+        // 2. Import CSV with ESCAPE '!' containing quoted `"literal!x"` and `"quote!"and!!bang"`.
+        rt.execute_query(
+            "CREATE TABLE items_csv_rt (id BIGINT PRIMARY KEY, status TEXT, note TEXT)",
+        )
+        .expect("create csv copy table");
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let rt_clone = std::sync::Arc::clone(&rt);
+        let csv_task = tokio::spawn(async move {
+            handle(
+                &mut server,
+                &rt_clone,
+                None,
+                "COPY items_csv_rt (id, status, note) FROM STDIN WITH (FORMAT csv, QUOTE '\"', ESCAPE '!')",
+            )
+            .await
+        });
+        assert_eq!(read_backend_tag_and_body(&mut client).await.0, b'G');
+        write_client_frame(
+            &mut client,
+            b'd',
+            b"1,\"ok\",\"literal!x\"\n2,\"ok\",\"quote!\"and!!bang\"\n",
+        )
+        .await;
+        write_client_frame(&mut client, b'c', b"").await;
+        let (tag, body) = read_backend_tag_and_body(&mut client).await;
+        assert_eq!(tag, b'C');
+        assert_eq!(&body, b"COPY 2\0");
+        assert!(csv_task.await.unwrap().unwrap());
+
+        let got_csv = rt
+            .execute_query("SELECT id, note FROM items_csv_rt ORDER BY id ASC")
+            .expect("select round-trip csv");
+        assert_eq!(got_csv.result.records.len(), 2);
+        assert_eq!(
+            got_csv.result.records[0].get("note"),
+            Some(&Value::text("literal!x"))
+        );
+        assert_eq!(
+            got_csv.result.records[1].get("note"),
+            Some(&Value::text("quote\"and!bang"))
         );
     }
 }

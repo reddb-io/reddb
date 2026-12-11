@@ -253,6 +253,11 @@ impl CdcBuffer {
         }
     }
 
+    /// Configured maximum number of events retained in the ring buffer.
+    pub fn max_size(&self) -> usize {
+        self.max_size
+    }
+
     /// Emit a change event into the buffer. `changed_columns`
     /// defaults to `None` for backwards compatibility; call sites
     /// that have a damage vector available should use

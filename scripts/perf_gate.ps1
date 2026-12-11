@@ -42,16 +42,21 @@ try {
     Write-Host "=== RedDB Performance & Space Truth Gate ===" -ForegroundColor Cyan
     Write-Host "Workspace: $repoRoot"
 
-    # Stage 1: Anti-gaming truth integration suite
+    # Stage 1: Anti-gaming truth + regression integration suites
     if (-not $SkipTruthSuite) {
         Write-Host ""
-        Write-Host "[Stage 1/3] Running anti-gaming truth suite (--release)..." -ForegroundColor Yellow
+        Write-Host "[Stage 1/3] Running anti-gaming truth & regression suites (--release)..." -ForegroundColor Yellow
         cargo test -p reddb-io-server --test perf_and_space_truth --release -- --test-threads=1 --nocapture
         if ($LASTEXITCODE -ne 0) {
             Write-Error "Truth suite failed with exit code $LASTEXITCODE"
             exit $LASTEXITCODE
         }
-        Write-Host "[Stage 1/3] Truth suite PASSED." -ForegroundColor Green
+        cargo test -p reddb-io-server --test hotfix_and_wave_regressions --release -- --test-threads=1 --nocapture
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Regression suite failed with exit code $LASTEXITCODE"
+            exit $LASTEXITCODE
+        }
+        Write-Host "[Stage 1/3] Truth & regression suites PASSED." -ForegroundColor Green
     }
 
     # Stage 2: Hot-path release benchmark with JSON export
@@ -128,7 +133,11 @@ try {
         $k = $m.Key
         $bVal = $baseline.structural.$k
         $cVal = $current.structural.$k
-        if ($null -eq $bVal -or $null -eq $cVal) { continue }
+        if ($null -eq $bVal -or $null -eq $cVal) {
+            $hardFailures.Add("missing structural metric '$k' ($($m.Label))")
+            Write-Host ("{0,-38} {1,14} {2,14} {3,10} {4}" -f $m.Label, "MISSING", "MISSING", "n/a", "FAIL (missing)") -ForegroundColor Red
+            continue
+        }
         $bNum = [double]$bVal
         $cNum = [double]$cVal
         $pct = if ($bNum -ne 0) { (($cNum - $bNum) / $bNum) * 100.0 } else { 0.0 }
@@ -175,7 +184,11 @@ try {
         $k = $m.Key
         $bVal = $baseline.latency.$k
         $cVal = $current.latency.$k
-        if ($null -eq $bVal -or $null -eq $cVal) { continue }
+        if ($null -eq $bVal -or $null -eq $cVal) {
+            $hardFailures.Add("missing latency metric '$k' ($($m.Label))")
+            Write-Host ("{0,-38} {1,14} {2,14} {3,10} {4}" -f $m.Label, "MISSING", "MISSING", "n/a", "FAIL (missing)") -ForegroundColor Red
+            continue
+        }
         $bNum = [double]$bVal
         $cNum = [double]$cVal
         $pct = if ($bNum -ne 0) { (($cNum - $bNum) / $bNum) * 100.0 } else { 0.0 }
@@ -205,7 +218,11 @@ try {
         $k = $m.Key
         $bVal = $baseline.throughput.$k
         $cVal = $current.throughput.$k
-        if ($null -eq $bVal -or $null -eq $cVal) { continue }
+        if ($null -eq $bVal -or $null -eq $cVal) {
+            $hardFailures.Add("missing throughput metric '$k' ($($m.Label))")
+            Write-Host ("{0,-38} {1,14} {2,14} {3,10} {4}" -f $m.Label, "MISSING", "MISSING", "n/a", "FAIL (missing)") -ForegroundColor Red
+            continue
+        }
         $bNum = [double]$bVal
         $cNum = [double]$cVal
         $pct = if ($bNum -ne 0) { (($cNum - $bNum) / $bNum) * 100.0 } else { 0.0 }

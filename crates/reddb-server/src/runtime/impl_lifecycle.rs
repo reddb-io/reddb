@@ -434,12 +434,19 @@ impl RedDBRuntime {
                 probabilistic: super::probabilistic_store::ProbabilisticStore::new(),
                 index_store: super::index_store::IndexStore::new(),
                 cdc: crate::replication::cdc::CdcBuffer::new(
-                    match options.storage_profile.deploy_profile {
-                        crate::storage::DeployProfile::Embedded
-                        | crate::storage::DeployProfile::Serverless => 4_096,
-                        crate::storage::DeployProfile::PrimaryReplica
-                        | crate::storage::DeployProfile::Cluster => 100_000,
-                    },
+                    options
+                        .cdc_buffer_capacity
+                        .or_else(|| {
+                            std::env::var("REDDB_CDC_BUFFER_CAPACITY")
+                                .ok()
+                                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(match options.storage_profile.deploy_profile {
+                            crate::storage::DeployProfile::Embedded
+                            | crate::storage::DeployProfile::Serverless => 16_384,
+                            crate::storage::DeployProfile::PrimaryReplica
+                            | crate::storage::DeployProfile::Cluster => 100_000,
+                        }),
                 ),
                 checkpoint_projection_stats: super::CheckpointProjectionStats::default(),
                 scrub_state: parking_lot::Mutex::new(super::ScrubRuntimeState::default()),

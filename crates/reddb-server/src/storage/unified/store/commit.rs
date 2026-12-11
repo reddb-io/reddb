@@ -2502,13 +2502,14 @@ impl UnifiedStore {
             }
             DurabilityMode::WalDurableGrouped | DurabilityMode::Async => {
                 if let Some(commit) = &self.commit {
-                    if track {
-                        references = commit
-                            .append_checkpoint_actions(&actions)
-                            .map_err(StoreError::Io)?;
-                    } else {
-                        commit.append_actions(&actions).map_err(StoreError::Io)?;
-                    }
+                    // `_publication` (`vault_publication_lock`) is already held
+                    // here, so no sibling writer can enter the queue to coalesce
+                    // during a group-commit window. Pass `ready = true` so
+                    // `WalDurableGrouped` flushes directly on the caller thread
+                    // without two OS thread wakeups (`Async` ignores `ready`).
+                    references = commit
+                        .append_ready_actions(&actions, track)
+                        .map_err(StoreError::Io)?;
                     Ok(())
                 } else {
                     self.flush_paged_state()

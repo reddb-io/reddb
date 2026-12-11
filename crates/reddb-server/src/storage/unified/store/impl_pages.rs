@@ -12,6 +12,14 @@ pub(super) const CHECKPOINT_PHASES_REPORTED_FROM_MS: u64 = 200;
 pub(super) mod paced_primary;
 use paced_primary::PreparedPrimary;
 
+#[derive(Clone, Copy)]
+enum RepackScope<'a> {
+    None,
+    All,
+    Collection(&'a str),
+    HighPagesAtOrAbove(u32),
+}
+
 fn restore_published_tree(
     pager: &Arc<Pager>,
     root: u32,
@@ -875,9 +883,14 @@ impl UnifiedStore {
         // deferred pages below, or those freed nodes would belong to nobody.
         let mut proofs = reddb_file::page_proof::CatalogProofs::new();
         if publishes_proofs {
-            for tree in live
-                .values()
-                .chain(keys.values().flat_map(PublishedKeyIndex::trees))
+            let mut ordered_live: Vec<(&String, &Arc<BTree>)> = live.iter().collect();
+            ordered_live.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            let mut ordered_keys: Vec<(&String, &PublishedKeyIndex)> = keys.iter().collect();
+            ordered_keys.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            for tree in ordered_live
+                .into_iter()
+                .map(|(_, tree)| tree)
+                .chain(ordered_keys.into_iter().flat_map(|(_, idx)| idx.trees()))
                 .chain(
                     retired
                         .iter()
@@ -3004,8 +3017,18 @@ impl UnifiedStore {
 
         // Two-epoch retirement: a retired tree published on checkpoint N has its
         // pages freed into the freelist on checkpoint N+1 once no live superblock
-        // can still reference the old root.
-        if !self.retired_btrees.lock().is_empty() {
+        // can still reference the old root. Drain both `retired_btrees` and any
+        // pending/published deferred reclamation pages so no stale low pages
+        // stay pinned across compaction passes.
+        for _ in 0..2 {
+            let has_retired = !self.retired_btrees.lock().is_empty();
+            let has_deferred = pager
+                .deferred_reclamation_pages()
+                .map(|(pending, published)| !pending.is_empty() || !published.is_empty())
+                .unwrap_or(false);
+            if !has_retired && !has_deferred {
+                break;
+            }
             let _ = pager.sort_in_memory_freelist_lowest_first();
             self.persist()?;
         }
@@ -3016,11 +3039,10 @@ impl UnifiedStore {
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         }
 
-        let repack_spec = target.unwrap_or("*");
         let pages_at_loop_start = pager
             .page_count()
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-        for pass in 0..3u8 {
+        for pass in 0..5u8 {
             let had_free_before = pager
                 .has_free_pages()
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
@@ -3035,17 +3057,44 @@ impl UnifiedStore {
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
             let allocatable_before = pages_before
                 .saturating_sub(reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE);
+            let frontier = pages_before
+                .saturating_sub(free_before)
+                .max(reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE);
+
+            // On pass >= 2 (tail-only relocation), if no movable collection
+            // owns any page at or above the compact frontier, further passes
+            // cannot lower `page_count` (only immovable metadata remains).
+            if pass >= 2 && target.is_none() && !self.has_collection_pages_at_or_above(frontier) {
+                break;
+            }
 
             // When fewer than half of the allocatable pages are free on pass 0
             // (e.g. a clean reopened DB or a fragmented DB with < 50% free),
             // allocating into low free holes creates a 2-cycle where pass 1
             // must reuse the same high slots. Evacuating pass 0 to the tail
-            // (never on pass >= 1) frees 100% of low slots so pass 1 packs
-            // every live tree at the front and truncates cleanly.
-            let evacuate_pass = pass == 0
-                && allocatable_before > 0
-                && free_before.saturating_mul(2) < allocatable_before;
+            // (never on a fresh store with <= 4 allocatable pages where pass 0
+            // already packs tightly at the front) frees 100% of low slots so
+            // pass 1 packs live trees at the front.
+            //
+            // Similarly, if a straddling tail collection still leaves a small
+            // gap after pass 2, pass 3 evacuates ONLY the collections owning
+            // pages >= `frontier` to the tail (opening `S + M` free slots
+            // strictly below `frontier`), and pass 4 packs them straight down
+            // so the entire tail truncates to 0 holes.
+            let tail_evacuate_pass = pass == 3 && target.is_none();
+            let evacuate_pass = (pass == 0
+                && allocatable_before > 4
+                && free_before.saturating_mul(2) < allocatable_before)
+                || tail_evacuate_pass;
             let _evacuate_guard = evacuate_pass.then(|| pager.evacuate_to_tail_guard());
+
+            let pass_scope = if pass >= 2 && target.is_none() {
+                RepackScope::HighPagesAtOrAbove(frontier)
+            } else if let Some(collection) = target {
+                RepackScope::Collection(collection)
+            } else {
+                RepackScope::All
+            };
 
             // Order in-memory free pages lowest-first so repacked live trees and
             // the new catalog manifest relocate into the lowest free slots,
@@ -3053,14 +3102,22 @@ impl UnifiedStore {
             if !evacuate_pass {
                 let _ = pager.sort_in_memory_freelist_lowest_first();
             }
-            self.persist_checkpoint(
+            self.persist_checkpoint_scoped(
                 false,
                 None,
                 super::checkpoint_delta::ReaderDeferral::Never,
-                Some(repack_spec),
+                pass_scope,
                 &HashMap::new(),
             )?;
-            if !self.retired_btrees.lock().is_empty() {
+            for _ in 0..2 {
+                let has_retired = !self.retired_btrees.lock().is_empty();
+                let has_deferred = pager
+                    .deferred_reclamation_pages()
+                    .map(|(pending, published)| !pending.is_empty() || !published.is_empty())
+                    .unwrap_or(false);
+                if !has_retired && !has_deferred {
+                    break;
+                }
                 if !evacuate_pass {
                     let _ = pager.sort_in_memory_freelist_lowest_first();
                 }
@@ -3071,9 +3128,9 @@ impl UnifiedStore {
                 .consolidate_and_truncate_free_pages()
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
 
-            // If the catalog manifest root itself ended up pinned at the very
-            // tail of the file while lower free pages exist, one lightweight
-            // persist relocates only the 16 KiB manifest page downward and
+            // If the catalog manifest root (or its short overflow chain) ended
+            // up pinned at the tail of the file while lower free pages exist,
+            // one lightweight persist relocates the manifest downward and
             // unlocks the contiguous tail for truncation.
             if !evacuate_pass {
                 let page_count = pager
@@ -3085,11 +3142,14 @@ impl UnifiedStore {
                 let has_free_now = pager
                     .has_free_pages()
                     .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-                if has_free_now && manifest_page + 1 == page_count {
+                if has_free_now
+                    && manifest_page >= reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE
+                    && manifest_page.saturating_add(4) >= page_count
+                {
                     let _ = pager.sort_in_memory_freelist_lowest_first();
                     self.persist()?;
                     let _ = pager
-                        .truncate_trailing_free_pages()
+                        .consolidate_and_truncate_free_pages()
                         .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
                 }
             }
@@ -3103,16 +3163,34 @@ impl UnifiedStore {
             let free_after = pager
                 .free_page_count()
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-            // Never stop right after an evacuation pass (the next pass packs
-            // the tail back down). Otherwise stop once no free pages remain,
-            // once the file shrank to/below loop start with < 25% free holes,
-            // or once a relocation pass stops reducing the page count.
+            let allocatable_after =
+                pages_after.saturating_sub(reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE);
+            let live_after = allocatable_after.saturating_sub(free_after);
+
+            // After pass 0 evacuation, if almost no free holes opened (<= 2
+            // pages, or fewer free holes than live pages with < 12.5% free),
+            // stop immediately: the file is already packed at the front (e.g. a
+            // fresh store whose first flush filled pass 0) and another full
+            // repack would only spill live pages past the tail.
+            // Never stop early on pass 3 (`tail_evacuate_pass`), whose sole
+            // purpose is to open `S + M` low free slots for pass 4's final pack.
+            let already_tightly_packed = !still_has_free
+                || (pass == 0
+                    && evacuate_pass
+                    && (free_after <= 2
+                        || (free_after < live_after
+                            && free_after.saturating_mul(8) < allocatable_after)))
+                || (!evacuate_pass
+                    && free_after <= 1
+                    && pages_after <= pages_at_loop_start.saturating_add(4));
+            if already_tightly_packed {
+                break;
+            }
             if !evacuate_pass
-                && (!still_has_free
-                    || (pages_after <= pages_at_loop_start
-                        && pages_after < pages_before
-                        && free_after.saturating_mul(4) < pages_after)
-                    || (pass >= 1 && pages_after >= pages_before))
+                && ((pages_after <= pages_at_loop_start
+                    && pages_after < pages_before
+                    && free_after.saturating_mul(4) < pages_after)
+                    || (target.is_some() && pass >= 2 && pages_after >= pages_before))
             {
                 break;
             }
@@ -3124,12 +3202,53 @@ impl UnifiedStore {
         Ok(pages_at_entry.saturating_sub(final_pages))
     }
 
+    fn has_collection_pages_at_or_above(&self, min_page: u32) -> bool {
+        let btree_indices = self.btree_indices.read();
+        if btree_indices.values().any(|tree| {
+            tree.reclaimable_pages()
+                .ok()
+                .is_some_and(|pages| pages.iter().any(|&id| id >= min_page))
+        }) {
+            return true;
+        }
+        drop(btree_indices);
+        self.key_indices.read().values().any(|idx| {
+            idx.trees().any(|tree| {
+                tree.reclaimable_pages()
+                    .ok()
+                    .is_some_and(|pages| pages.iter().any(|&id| id >= min_page))
+            })
+        })
+    }
+
     pub(crate) fn persist_checkpoint(
         &self,
         runtime_snapshots_durable: bool,
         prepared: Option<&PreparedPrimary>,
         deferral: super::checkpoint_delta::ReaderDeferral,
         repack_collection: Option<&str>,
+        row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+    ) -> Result<(), StoreError> {
+        let scope = match repack_collection {
+            None => RepackScope::None,
+            Some("*") => RepackScope::All,
+            Some(name) => RepackScope::Collection(name),
+        };
+        self.persist_checkpoint_scoped(
+            runtime_snapshots_durable,
+            prepared,
+            deferral,
+            scope,
+            row_blocks,
+        )
+    }
+
+    fn persist_checkpoint_scoped(
+        &self,
+        runtime_snapshots_durable: bool,
+        prepared: Option<&PreparedPrimary>,
+        deferral: super::checkpoint_delta::ReaderDeferral,
+        repack_scope: RepackScope<'_>,
         row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
     ) -> Result<(), StoreError> {
         if self.is_read_only() {
@@ -3262,9 +3381,48 @@ impl UnifiedStore {
         };
         let pending_vault = Arc::new(pending_vault_versions.clone());
         let excluded = Arc::new(excluded);
-        for (name, manager) in collections.iter() {
+        // Visit collections in deterministic order (largest collections first
+        // during full repack so large B-trees pack at the lowest free page IDs
+        // and any tail overflow belongs only to tiny metadata collections that
+        // drop down in a single micro-pass).
+        let mut ordered_collections: Vec<(&String, &Arc<SegmentManager>)> =
+            collections.iter().collect();
+        if matches!(repack_scope, RepackScope::All) {
+            ordered_collections.sort_unstable_by(|(a_name, a_mgr), (b_name, b_mgr)| {
+                b_mgr
+                    .count()
+                    .cmp(&a_mgr.count())
+                    .then_with(|| a_name.cmp(b_name))
+            });
+        } else {
+            ordered_collections.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        }
+        let existing_keys = matches!(repack_scope, RepackScope::HighPagesAtOrAbove(_))
+            .then(|| self.key_indices.read());
+        for (name, manager) in ordered_collections {
             super::checkpoint_delta::take_declined();
-            let repack = repack_collection == Some(name.as_str()) || repack_collection == Some("*");
+            let repack = match repack_scope {
+                RepackScope::None => false,
+                RepackScope::All => true,
+                RepackScope::Collection(target) => name.as_str() == target,
+                RepackScope::HighPagesAtOrAbove(min_page) => {
+                    let data_high = btree_indices
+                        .get(name)
+                        .and_then(|tree| tree.reclaimable_pages().ok())
+                        .is_some_and(|pages| pages.iter().any(|&id| id >= min_page));
+                    let key_high = existing_keys
+                        .as_ref()
+                        .and_then(|keys| keys.get(name))
+                        .is_some_and(|idx| {
+                            idx.trees().any(|tree| {
+                                tree.reclaimable_pages()
+                                    .ok()
+                                    .is_some_and(|pages| pages.iter().any(|&id| id >= min_page))
+                            })
+                        });
+                    data_high || key_high
+                }
+            };
             let mut version = CheckpointVersion {
                 manager: Arc::downgrade(manager),
                 segments: manager.checkpoint_revisions(),
@@ -3522,6 +3680,15 @@ impl UnifiedStore {
             let replaced = btree_indices
                 .get(name)
                 .is_some_and(|published| !Arc::ptr_eq(published, &btree));
+            if repack && btree.has_page_proofs() {
+                // Seal proofs immediately alongside each repacked tree so data
+                // pages and their proof nodes allocate contiguously instead of
+                // letting proof pages spill onto the tail after all collections
+                // finish building.
+                let _ = btree.seal_page_proofs().map_err(|error| {
+                    page_integrity(btree.root_page_id(), None, error.to_string())
+                })?;
+            }
             if replaced && reader_waits.is_some() {
                 pending_installs.push((name.clone(), false));
             }
@@ -3530,6 +3697,7 @@ impl UnifiedStore {
             collection_roots.push((name.clone(), btree.root_page_id()));
             rebuilt_indices.insert(name.clone(), btree);
         }
+        drop(existing_keys);
         let collections_ms = phase();
         #[cfg(test)]
         checkpoint_kill_point("collections");
