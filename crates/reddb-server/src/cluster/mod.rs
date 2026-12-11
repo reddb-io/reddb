@@ -27,8 +27,10 @@ pub use archive_recovery::{
     RestoredArchiveReplica, SkippedDataEvidence,
 };
 pub use bootstrap_authority::{
-    authorize as authorize_cluster_bootstrap, authorize_vault_bootstrap, is_cluster_shaped,
-    plan_vault_bootstrap, AuthBootstrapInput, BootstrapDisposition, VaultBootstrapPlan,
+    authorize as authorize_cluster_bootstrap, authorize_vault_bootstrap,
+    authorize_vault_bootstrap_with_owner_proof, authorize_with_owner_proof, is_cluster_shaped,
+    plan_vault_bootstrap, AuthBootstrapInput, BootstrapDisposition, SystemRangeOwnerProof,
+    VaultBootstrapPlan,
 };
 pub use commit_resolution::{
     is_local_ack, resolve_commit_policy, resolve_request_commit_policy, CollectionDataModel,

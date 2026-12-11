@@ -418,6 +418,9 @@ pub fn bootstrap_server(config: ServerCommandConfig) -> Result<BootedNode, Strin
 
 /// The only process-level server run path.
 pub fn run_server(config: ServerCommandConfig) -> Result<(), String> {
+    if config.role == "witness" {
+        return run_witness_server(config);
+    }
     let Some(shape) = ServerShape::detect(&config) else {
         return Err("at least one server bind address must be configured".to_string());
     };
@@ -711,14 +714,126 @@ fn build_shared_grpc_server(
                 .find(|bound| bound.descriptor.kind == TransportKind::GrpcTls)
         })
         .map(|bound| bound.descriptor.bind_addr.clone())?;
-    Some(RedDBGrpcServer::with_options(
+    let grpc = RedDBGrpcServer::with_options(
         context.runtime.clone(),
         GrpcServerOptions {
-            bind_addr,
+            bind_addr: bind_addr.clone(),
             tls: None,
         },
         context.auth_store.clone(),
-    ))
+    );
+    Some(attach_env_supervisor(grpc, &context.runtime, &bind_addr))
+}
+
+fn attach_env_supervisor(
+    grpc: RedDBGrpcServer,
+    runtime: &RedDBRuntime,
+    bind_addr: &str,
+) -> RedDBGrpcServer {
+    let default_node_id = runtime.node_id();
+    let default_advertise = format!("http://{bind_addr}");
+    let profile = runtime.db().options().replication.failover_profile;
+    match crate::replication::supervisor::SupervisorConfig::from_env(
+        &default_node_id,
+        &default_advertise,
+        profile,
+        false,
+    ) {
+        Ok(Some(sup_cfg)) => {
+            let supervisor =
+                crate::replication::supervisor::SupervisorNode::new_data(runtime.clone(), sup_cfg);
+            grpc.with_supervisor(supervisor)
+        }
+        Ok(None) => grpc,
+        Err(err) => {
+            tracing::error!(
+                target: "reddb::replication::supervisor",
+                error = %err,
+                "invalid supervisor environment configuration; supervisor disabled"
+            );
+            grpc
+        }
+    }
+}
+
+/// Boot a vote-only Witness node (`--role witness`, ADR 0030).
+///
+/// Structurally never constructs [`RedDBRuntime`], never opens a `.rdb` file,
+/// and mounts ONLY `reddb.supervisor.v1.RedDbSupervisor` on the gRPC listener.
+fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
+    let bind_addr = config
+        .grpc_bind_addr
+        .clone()
+        .or_else(|| config.grpc_tls_bind_addr.clone())
+        .or_else(|| config.router_bind_addr.clone())
+        .unwrap_or_else(|| ServerTransport::Grpc.default_bind_addr().to_string());
+    let state_dir = config
+        .path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("reddb-witness-state"));
+    let tls = match (&config.grpc_tls_cert, &config.grpc_tls_key) {
+        (Some(cert), Some(key)) => {
+            let cert_pem = std::fs::read(cert)
+                .map_err(|err| format!("read witness TLS cert {}: {err}", cert.display()))?;
+            let key_pem = std::fs::read(key)
+                .map_err(|err| format!("read witness TLS key {}: {err}", key.display()))?;
+            let client_ca_pem = config
+                .grpc_tls_client_ca
+                .as_ref()
+                .map(|ca| {
+                    std::fs::read(ca)
+                        .map_err(|err| format!("read witness client CA {}: {err}", ca.display()))
+                })
+                .transpose()?;
+            Some(crate::GrpcTlsOptions {
+                cert_pem,
+                key_pem,
+                client_ca_pem,
+            })
+        }
+        _ => None,
+    };
+
+    let default_node_id = format!("witness-{}", std::process::id());
+    let default_advertise = format!(
+        "{}://{bind_addr}",
+        if tls.is_some() { "https" } else { "http" }
+    );
+    let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_env(
+        &default_node_id,
+        &default_advertise,
+        crate::replication::FailoverProfile::BALANCED,
+        true,
+    )?
+    .ok_or_else(|| "witness supervisor configuration unavailable".to_string())?;
+    let supervisor =
+        crate::replication::supervisor::SupervisorNode::new_witness(&state_dir, sup_cfg)?;
+    let listener = TcpListener::bind(&bind_addr)
+        .map_err(|err| format!("bind witness gRPC listener {bind_addr}: {err}"))?;
+    let witness_server = crate::grpc::WitnessGrpcServer::new(
+        supervisor,
+        GrpcServerOptions {
+            bind_addr: bind_addr.clone(),
+            tls,
+        },
+    );
+
+    let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(config.workers.unwrap_or(2).clamp(1, 4))
+        .build()
+        .map_err(|err| format!("witness tokio runtime: {err}"))?;
+
+    tracing::info!(
+        target: "reddb::replication::witness",
+        bind = %bind_addr,
+        state_dir = %state_dir.display(),
+        node_id = %witness_server.supervisor().node_id(),
+        "witness supervisor online (no data plane)"
+    );
+    tokio_runtime
+        .block_on(witness_server.serve_on(listener))
+        .map_err(|err| format!("witness gRPC server: {err}"))
 }
 
 /// Build the future that serves one bound transport for the node's lifetime.
@@ -744,13 +859,17 @@ fn serve_transport(
             let http_server = apply_http_limits(http_server, config, runtime);
             let http_server = apply_websocket_allowed_origins(http_server, config);
             let http_server = apply_ui_bundle(http_server, config)?;
-            let grpc_server = RedDBGrpcServer::with_options(
-                runtime.clone(),
-                GrpcServerOptions {
-                    bind_addr: bind_addr.clone(),
-                    tls: None,
-                },
-                auth_store.clone(),
+            let grpc_server = attach_env_supervisor(
+                RedDBGrpcServer::with_options(
+                    runtime.clone(),
+                    GrpcServerOptions {
+                        bind_addr: bind_addr.clone(),
+                        tls: None,
+                    },
+                    auth_store.clone(),
+                ),
+                runtime,
+                &bind_addr,
             );
             let wire_runtime = Arc::new(runtime.clone());
             let cpus = rt_config.available_cpus;

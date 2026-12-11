@@ -462,7 +462,7 @@ fn server_flags() -> Vec<FlagSchema> {
         FlagSchema::new("role")
             .with_short('r')
             .with_description("Replication role")
-            .with_choices(&["standalone", "primary", "replica"])
+            .with_choices(&["standalone", "primary", "replica", "witness"])
             .with_default("standalone"),
         storage_profile_flag(),
         storage_packaging_flag(),

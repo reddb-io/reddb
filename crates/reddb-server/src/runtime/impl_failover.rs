@@ -257,9 +257,9 @@ impl RedDBRuntime {
             ));
         }
         let current_term = self.current_replication_term();
-        if new_term <= current_term {
+        if new_term < current_term {
             return Err(RedDBError::InvalidOperation(format!(
-                "hot promotion term {new_term} must exceed current term {current_term}"
+                "hot promotion term {new_term} is older than current term {current_term}"
             )));
         }
 
@@ -408,11 +408,35 @@ impl RedDBRuntime {
             self.inner.replication_state.primary.write().take()
         };
 
+        let demoted_head_lsn = old_primary
+            .as_ref()
+            .map(|primary| primary.current_logical_lsn())
+            .unwrap_or_else(|| self.current_durable_logical_lsn());
+
         if let Some(primary) = old_primary {
             primary.shutdown();
         }
 
-        self.publish_replica_watermark(None);
+        // Seed the replica's logical replay cursor from the old primary's
+        // durable head LSN so when this node starts following the successor
+        // primary, it requests records after `demoted_head_lsn` instead of
+        // replaying from LSN 0 (which would collide with the successor's
+        // WAL floor or re-apply already committed rows).
+        store.set_config_tree(
+            "replication",
+            &crate::json!({
+                "state": "connecting",
+                "last_error": "",
+                "last_applied_lsn": demoted_head_lsn,
+            }),
+        );
+        self.publish_replica_watermark((demoted_head_lsn > 0).then_some(
+            super::impl_replica_loop::ReplicaReplayWatermark {
+                term: adopted_term,
+                first_lsn: demoted_head_lsn,
+                last_lsn: demoted_head_lsn,
+            },
+        ));
 
         #[cfg(not(target_family = "wasm"))]
         if db.options().replica_loop_enabled && !db.options().read_only {
@@ -430,6 +454,122 @@ impl RedDBRuntime {
             term: adopted_term,
             primary_addr,
         })
+    }
+
+    /// Re-point an active replica's background pull loop to a newly elected
+    /// primary address **without restarting the process**. Idempotent if
+    /// already pointing at `new_primary_addr`.
+    pub fn repoint_replica_primary(&self, new_primary_addr: String) -> RedDBResult<bool> {
+        let _role_guard = self.inner.replication_state.role_transition_lock.lock();
+        match self.replication_role() {
+            ReplicationRole::Replica { primary_addr } if primary_addr == new_primary_addr => {
+                return Ok(false);
+            }
+            ReplicationRole::Replica { .. } => {}
+            _ => {
+                return Err(RedDBError::InvalidOperation(
+                    "repoint_replica_primary is only valid on a replica".into(),
+                ));
+            }
+        }
+        self.inner.write_gate.set_role(ReplicationRole::Replica {
+            primary_addr: new_primary_addr.clone(),
+        });
+        let db = self.db();
+        #[cfg(not(target_family = "wasm"))]
+        if db.options().replica_loop_enabled && !db.options().read_only {
+            self.start_replica_loop(new_primary_addr.clone());
+        }
+        tracing::info!(
+            target: "reddb::replication::failover",
+            primary_addr = %new_primary_addr,
+            "re-pointed live replica pull loop to new primary without restart"
+        );
+        Ok(true)
+    }
+
+    /// Highest logical LSN durably applied on this node (primary head LSN when
+    /// primary, or last applied logical LSN when replica).
+    pub fn current_durable_logical_lsn(&self) -> u64 {
+        if let Some(primary) = self.primary_replication() {
+            return primary.current_logical_lsn();
+        }
+        self.db()
+            .store()
+            .get_config("replication.last_applied_lsn")
+            .and_then(|v| match v {
+                reddb_types::Value::Integer(n) if n >= 0 => Some(n as u64),
+                reddb_types::Value::UnsignedInteger(n) => Some(n),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
+    /// Highest LSN guaranteed durable to the configured quorum / commit
+    /// watermark on this primary (or local applied LSN on a replica).
+    ///
+    /// For `Sync { min_replicas }`, this is the `min_replicas`-th highest
+    /// replica-confirmed LSN. For `Async` (including per-request `ack_n=1`
+    /// commits), this is the highest replica-confirmed LSN so every write
+    /// confirmed to at least one replica is protected while an un-replicated
+    /// local async tail can never deadlock failover.
+    pub fn current_commit_watermark(&self) -> u64 {
+        if let Some(primary) = self.primary_replication() {
+            let mut acked: Vec<u64> = primary
+                .replica_snapshots()
+                .into_iter()
+                .map(|s| s.last_durable_lsn.max(s.last_acked_lsn))
+                .collect();
+            acked.sort_unstable_by(|a, b| b.cmp(a));
+            if let Some(quorum) = self.quorum_coordinator() {
+                match &quorum.config().mode {
+                    crate::replication::quorum::QuorumMode::Async => {
+                        return acked.first().copied().unwrap_or(0);
+                    }
+                    crate::replication::quorum::QuorumMode::Sync { min_replicas } => {
+                        if *min_replicas == 0 {
+                            return acked.first().copied().unwrap_or(0);
+                        }
+                        return acked
+                            .get(min_replicas.saturating_sub(1))
+                            .copied()
+                            .unwrap_or(0);
+                    }
+                    crate::replication::quorum::QuorumMode::Regions { .. } => {
+                        return acked.last().copied().unwrap_or(0);
+                    }
+                }
+            }
+            return acked.first().copied().unwrap_or(0);
+        }
+        self.current_durable_logical_lsn()
+    }
+
+    /// Renew the supervisor writer lease on `WriteGate` until `deadline`,
+    /// keeping the primary writable only while it holds majority contact.
+    pub fn renew_supervisor_lease(&self, deadline: std::time::Instant) {
+        self.inner.write_gate.grant_lease_until(deadline);
+    }
+
+    /// Immediately self-fence writes on this primary when quorum contact is
+    /// lost beyond the lease safety margin (prevents split-brain writes).
+    pub fn fence_supervisor_lease_loss(&self) {
+        self.inner
+            .write_gate
+            .set_lease_state(crate::runtime::write_gate::LeaseGateState::NotHeld);
+    }
+
+    /// Remaining duration on the active supervisor writer lease, or `0` if
+    /// unfenced/expired.
+    pub fn supervisor_lease_remaining_ms(&self) -> u64 {
+        if matches!(
+            self.inner.write_gate.lease_state(),
+            crate::runtime::write_gate::LeaseGateState::Held
+        ) {
+            self.inner.write_gate.lease_remaining().as_millis() as u64
+        } else {
+            0
+        }
     }
 
     /// Complete a staged online rebootstrap by atomically replacing the active

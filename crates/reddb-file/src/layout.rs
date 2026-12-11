@@ -30,6 +30,7 @@ pub const PRIMARY_REPLICA_ROOT_EXTENSION: &str = "primary-replica";
 pub const REPLICATION_TERM_FILE_NAME: &str = "replication.term.json";
 pub const ELECTION_LAST_VOTE_FILE_NAME: &str = "election.lastvote.json";
 pub const WITNESS_WATERMARK_FILE_NAME: &str = "witness.watermark.json";
+pub const CONTROL_PLANE_LOG_FILE_NAME: &str = "control_plane.log.json";
 pub const LEGACY_LOGICAL_SLOTS_SUFFIX: &str = "logical.slots.json";
 pub const LEGACY_LOGICAL_SLOTS_TEMP_EXTENSION: &str = "logical.slots.tmp";
 pub const LEGACY_AUDIT_LOG_FILE_NAME: &str = ".audit.log";
@@ -769,6 +770,30 @@ pub fn election_last_vote_path(data_path: &Path) -> PathBuf {
 /// its `last_vote_path`.
 pub fn witness_watermark_path(last_vote_path: &Path) -> PathBuf {
     sibling_path(last_vote_path, WITNESS_WATERMARK_FILE_NAME)
+}
+
+/// Durable control-plane consensus log for a data node, stored under
+/// `primary_replica_root` alongside the term and last-vote files so snapshot
+/// replacement never truncates committed control-plane metadata.
+pub fn control_plane_log_path(data_path: &Path) -> PathBuf {
+    primary_replica_root(data_path).join(CONTROL_PLANE_LOG_FILE_NAME)
+}
+
+/// Durable control-plane consensus log sidecar for a witness node, placed
+/// beside its `last_vote_path`.
+pub fn witness_control_plane_log_path(last_vote_path: &Path) -> PathBuf {
+    sibling_path(last_vote_path, CONTROL_PLANE_LOG_FILE_NAME)
+}
+
+/// Canonical supervisor-only state file paths for a witness directory
+/// (`--role witness`, zero `.rdb` database artifacts).
+pub fn witness_last_vote_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(ELECTION_LAST_VOTE_FILE_NAME)
+}
+
+/// Canonical durable term file inside a witness state directory.
+pub fn witness_term_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(REPLICATION_TERM_FILE_NAME)
 }
 
 pub fn legacy_logical_slots_path(data_path: &Path) -> PathBuf {

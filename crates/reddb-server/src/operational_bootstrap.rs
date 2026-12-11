@@ -47,6 +47,7 @@ pub enum OperationalNodeRole {
     Serverless,
     Primary,
     Replica,
+    Witness,
     ClusterMember,
 }
 
@@ -57,6 +58,7 @@ impl OperationalNodeRole {
             "serverless" => Some(Self::Serverless),
             "primary" => Some(Self::Primary),
             "replica" => Some(Self::Replica),
+            "witness" => Some(Self::Witness),
             "cluster-member" => Some(Self::ClusterMember),
             _ => None,
         }
@@ -66,6 +68,7 @@ impl OperationalNodeRole {
         match self {
             Self::Primary => "primary",
             Self::Replica => "replica",
+            Self::Witness => "witness",
             Self::Standalone | Self::Serverless | Self::ClusterMember => "standalone",
         }
     }
@@ -74,7 +77,7 @@ impl OperationalNodeRole {
         match self {
             Self::Standalone => OperationalTopology::Standalone,
             Self::Serverless => OperationalTopology::Serverless,
-            Self::Primary | Self::Replica => OperationalTopology::PrimaryReplica,
+            Self::Primary | Self::Replica | Self::Witness => OperationalTopology::PrimaryReplica,
             Self::ClusterMember => OperationalTopology::Cluster,
         }
     }
@@ -85,6 +88,7 @@ impl OperationalNodeRole {
             Self::Serverless => "serverless",
             Self::Primary => "primary",
             Self::Replica => "replica",
+            Self::Witness => "witness",
             Self::ClusterMember => "cluster-member",
         }
     }
@@ -133,9 +137,11 @@ pub fn resolve_operational_bootstrap(
     } else {
         env_node_role
             .or_else(|| match process_node_role {
-                Some(OperationalNodeRole::Primary | OperationalNodeRole::Replica) => {
-                    process_node_role
-                }
+                Some(
+                    OperationalNodeRole::Primary
+                    | OperationalNodeRole::Replica
+                    | OperationalNodeRole::Witness,
+                ) => process_node_role,
                 _ => topology.map(default_node_role_for_topology),
             })
             .or(process_node_role)
@@ -185,7 +191,7 @@ fn parse_optional_node_role(raw: Option<&str>) -> Result<Option<OperationalNodeR
         .map(|value| {
             OperationalNodeRole::parse(value).ok_or_else(|| {
                 format!(
-                    "node role {value:?} is not recognised (expected standalone, serverless, primary, replica, or cluster-member)"
+                    "node role {value:?} is not recognised (expected standalone, serverless, primary, replica, witness, or cluster-member)"
                 )
             })
         })
@@ -198,8 +204,9 @@ fn parse_process_role(raw: Option<&str>) -> Result<Option<OperationalNodeRole>, 
             "standalone" => Ok(OperationalNodeRole::Standalone),
             "primary" => Ok(OperationalNodeRole::Primary),
             "replica" => Ok(OperationalNodeRole::Replica),
+            "witness" => Ok(OperationalNodeRole::Witness),
             _ => Err(format!(
-                "process role {value:?} is not recognised (expected standalone, primary, or replica)"
+                "process role {value:?} is not recognised (expected standalone, primary, replica, or witness)"
             )),
         })
         .transpose()
@@ -236,8 +243,14 @@ fn validate_topology_node_role(
             OperationalTopology::PrimaryReplica,
             OperationalNodeRole::Replica
         ) | (
+            OperationalTopology::PrimaryReplica,
+            OperationalNodeRole::Witness
+        ) | (
             OperationalTopology::Cluster,
             OperationalNodeRole::ClusterMember
+        ) | (
+            OperationalTopology::Cluster,
+            OperationalNodeRole::Witness
         ) | (
             OperationalTopology::Cluster,
             OperationalNodeRole::Standalone

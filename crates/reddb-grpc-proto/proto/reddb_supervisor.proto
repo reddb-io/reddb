@@ -1,0 +1,162 @@
+syntax = "proto3";
+
+package reddb.supervisor.v1;
+
+// Decoupled control-plane supervisor service (ADR 0030 / ADR 0052 / ADR 0073).
+//
+// Mounted alongside `reddb.v1.RedDb` on data-bearing nodes (Primary, Replica,
+// ClusterMember) and mounted ALONE on Witness nodes (`--role witness`) so a
+// witness never boots or exposes any data-plane RPC or storage engine.
+service RedDbSupervisor {
+  // Pre-vote (`dry_run = true`) and real vote (`dry_run = false`) RPC for
+  // quorum-gated leader election. Real grants durably persist `LastVote`
+  // before returning `granted = true`.
+  rpc RequestVote(SupervisorVoteRequest) returns (SupervisorVoteReply);
+
+  // Leader liveness heartbeat, monotonic commit-watermark propagation, lease
+  // renewal, and Raft-equivalent control-plane log replication.
+  rpc Heartbeat(SupervisorHeartbeatRequest) returns (SupervisorHeartbeatReply);
+
+  // Non-authoritative intra-cluster signal dissemination (ADR 0073):
+  // liveness, health inputs, load samples, catalog/topology hints.
+  rpc ExchangeSignals(SupervisorSignalFrame) returns (SupervisorSignalReply);
+
+  // Leader-only durable proposal of a control-plane log entry
+  // (`MembershipChange`, `OwnershipTransition`, `LeaderConfiguration`).
+  // User data is structurally unrepresentable in this RPC (ADR 0052).
+  rpc ProposeControlPlaneEntry(SupervisorControlPlaneProposal) returns (SupervisorControlPlaneReply);
+
+  // Planned zero-downtime leadership handover to a target voting replica.
+  rpc CoordinatedSwitchover(SupervisorSwitchoverRequest) returns (SupervisorSwitchoverReply);
+
+  // Lightweight supervisor health and topology state probe (supported on both
+  // Data nodes and Witness nodes).
+  rpc SupervisorStatus(SupervisorStatusRequest) returns (SupervisorStatusReply);
+}
+
+message SupervisorVoteRequest {
+  string candidate_id = 1;
+  uint64 term = 2;
+  uint64 last_log_lsn = 3;
+  bool dry_run = 4;
+  string candidate_addr = 5;
+}
+
+message SupervisorVoteReply {
+  bool granted = 1;
+  // Empty when granted; otherwise one of:
+  // "watermark_not_covered", "already_voted", "stale_term", "unauthorized".
+  string refusal_reason = 2;
+  uint64 voter_term = 3;
+  uint64 voter_watermark = 4;
+  string voted_for = 5;
+  string voter_id = 6;
+}
+
+message SupervisorControlPlaneEntry {
+  uint64 index = 1;
+  uint64 term = 2;
+  // 1 = MembershipChange, 2 = OwnershipTransition, 3 = LeaderConfiguration
+  uint32 kind = 3;
+  bytes payload = 4;
+}
+
+message SupervisorHeartbeatRequest {
+  string leader_id = 1;
+  string leader_addr = 2;
+  uint64 term = 3;
+  uint64 commit_watermark = 4;
+  uint64 lease_duration_ms = 5;
+  uint64 control_plane_commit_index = 6;
+  repeated SupervisorControlPlaneEntry control_plane_entries = 7;
+  uint64 leader_head_lsn = 8;
+}
+
+message SupervisorHeartbeatReply {
+  bool accepted = 1;
+  uint64 peer_term = 2;
+  uint64 peer_applied_lsn = 3;
+  uint64 peer_watermark = 4;
+  uint64 peer_control_plane_last_index = 5;
+  string peer_id = 6;
+  string known_leader_id = 7;
+  string known_leader_addr = 8;
+}
+
+message SupervisorSignalMessage {
+  // 1 = LivenessObservation, 2 = MemberHealthInput, 3 = LoadMetricSample,
+  // 4 = CatalogVersionHint, 5 = TopologyHint
+  uint32 kind = 1;
+  string subject_member = 2;
+  string observer_member = 3;
+  uint64 u64_a = 4;
+  uint64 u64_b = 5;
+  uint64 u64_c = 6;
+  uint32 u32_a = 7;
+  uint32 u32_b = 8;
+  bool flag_a = 9;
+  bool flag_b = 10;
+  string str_a = 11;
+  string str_b = 12;
+  string str_c = 13;
+}
+
+message SupervisorSignalFrame {
+  string from_member = 1;
+  string to_member = 2;
+  repeated SupervisorSignalMessage messages = 3;
+}
+
+message SupervisorSignalReply {
+  bool accepted = 1;
+  uint64 received_count = 2;
+  string reject_reason = 3;
+}
+
+message SupervisorControlPlaneProposal {
+  // 1 = MembershipChange, 2 = OwnershipTransition, 3 = LeaderConfiguration
+  uint32 kind = 1;
+  bytes payload = 2;
+}
+
+message SupervisorControlPlaneReply {
+  bool committed = 1;
+  uint64 index = 2;
+  uint64 term = 3;
+  string error = 4;
+  string leader_id = 5;
+  string leader_addr = 6;
+}
+
+message SupervisorSwitchoverRequest {
+  string target_node_id = 1;
+  string target_addr = 2;
+  uint64 timeout_ms = 3;
+}
+
+message SupervisorSwitchoverReply {
+  bool ok = 1;
+  uint64 new_term = 2;
+  string new_leader_id = 3;
+  string new_leader_addr = 4;
+  string error = 5;
+}
+
+message SupervisorStatusRequest {}
+
+message SupervisorStatusReply {
+  string node_id = 1;
+  // "data" or "witness"
+  string profile = 2;
+  // "primary", "replica", "witness", or "standalone"
+  string role = 3;
+  uint64 term = 4;
+  string leader_id = 5;
+  string leader_addr = 6;
+  uint64 commit_watermark = 7;
+  uint64 last_applied_lsn = 8;
+  uint64 lease_remaining_ms = 9;
+  uint64 control_plane_commit_index = 10;
+  uint32 peers_reachable = 11;
+  bool lease_valid = 12;
+}
