@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.54.0
+
+### Minor Changes
+
+- **Security — PromQL & Prometheus `remote_write` IAM enforcement ([#3325](https://github.com/reddb-io/reddb/pull/3325), closes [#3286](https://github.com/reddb-io/reddb/issues/3286)):**
+  - Enforced IAM `select` policies on `/api/v1/query`, `/api/v1/query_range`, and `/prometheus/api/v1/*` aliases across `metrics:<tenant>`, `metrics:<collection>`, `table:<collection>`, and `collection:<collection>` in both `LegacyRbac` and `PolicyOnly` modes, preventing write-only cross-tenant credentials from reading any tenant (including `default`) and filtering out denied metrics collections.
+  - Enforced IAM `insert` policies and write-role floor on `/api/v1/write` (`remote_write`) prior to collection metadata lookup and payload decoding.
+  - Allowed `Role::Read` callers to execute read-only form `POST /api/v1/query` and `POST /api/v1/query_range` under the same IAM `select` gate.
+- **Storage, WAL, `VACUUM FULL` & Bulk `DELETE` performance (Waves 2–6: [#3317](https://github.com/reddb-io/reddb/pull/3317), [#3318](https://github.com/reddb-io/reddb/pull/3318), [#3319](https://github.com/reddb-io/reddb/pull/3319), [#3320](https://github.com/reddb-io/reddb/pull/3320), [#3322](https://github.com/reddb-io/reddb/pull/3322), [#3324](https://github.com/reddb-io/reddb/pull/3324)):**
+  - Added compact bulk `DELETE` WAL frames (`BulkStampXmax` tag 8 & `BulkDeleteEntityRecords` tag 9) with lossless cold-reopen replay, cutting 20k-row `DELETE` latency `12.6x` (`206.0 -> 16.4 ms`) and combined `DELETE 80% + VACUUM FULL` by `-58.5%` (`serverless`: `436.4 -> 180.9 ms`) and `-63.4%` (`embedded`: `402.5 -> 147.2 ms`), reclaiming `90.5%` of physical `.rdb` space (`284 KB`, `4.7x` smaller than PostgreSQL 18.7).
+  - Eliminated redundant `fsync`s during `VACUUM FULL` and skipped internal system collections (`red.query.stats_catalog`, `red.cache.blob_l2`) in planner-stats refresh (fixing a repeat `VACUUM FULL` stats rewrite loop and cutting no-op `VACUUM FULL` `28.8x`: `296.6 -> 10.3 ms`).
+  - Added write-through preallocated WAL, filesystem-aware storage profile detection (`Ext4`/`Xfs`/`Apfs`/`Ntfs`/`Nfs`/`Fat32`/etc.), single-row OLTP write fast paths, and lock-free read/write concurrency hardening (`4R+2W`).
+- **Loaded RAM USS compaction & L1/L2/L3 cache density (Wave 5B: [#3323](https://github.com/reddb-io/reddb/pull/3323)):**
+  - Shrank `UnifiedEntity` (`<= 144 B`), `EntityData` (`<= 40 B`), `RowData` (`<= 40 B`), `CanonicalKey` (`<= 24 B`), and `UnifiedRecord` (`<= 184 B`) via boxed cold variants and thread-local short-string interning (`<= 16 B`).
+  - Added `HashIndex::Fixed8Unique`, deduplicated covering unique indexes, streaming `CREATE INDEX`, and `SortedCompositeIndex::PairScalar`, cutting loaded 25k-row USS to `29.01 MiB` (`embedded`) / `30.43 MiB` (`serverless`) with zero memory spike on bulk `DELETE` and `12.91 / 14.84 MiB` post-`VACUUM FULL`.
+- **Direct Columnar PGWire `COPY ... FROM STDIN` & Protocol Hardening ([#3311](https://github.com/reddb-io/reddb/pull/3311), [#3312](https://github.com/reddb-io/reddb/pull/3312), [#3313](https://github.com/reddb-io/reddb/pull/3313), [#3314](https://github.com/reddb-io/reddb/pull/3314), [#3317](https://github.com/reddb-io/reddb/pull/3317), [#3320](https://github.com/reddb-io/reddb/pull/3320), [#3322](https://github.com/reddb-io/reddb/pull/3322), [#3324](https://github.com/reddb-io/reddb/pull/3324)):**
+  - Implemented direct columnar PGWire `COPY ... FROM STDIN` with unrolled CSV/TEXT parsing, single-pass unique/PK validation, and single-frame WAL commit (`357k rows/s`, `69.9 ms` for 25k CSV+HEADER rows).
+  - Fixed PGWire extended-query parameter binding, SQL `UPDATE` schema preservation, gRPC `BIGINT` encoding, mixed graph `collection` queries, WSS CLI upgrades, embedded `VACUUM FULL` physical compaction, parameterized `BETWEEN`/`IN` index lowering, and compiled fast point lookups.
+- **P1/P2 Hardening & Permanent Regression Suite ([#3321](https://github.com/reddb-io/reddb/pull/3321), [#3322](https://github.com/reddb-io/reddb/pull/3322), [#3323](https://github.com/reddb-io/reddb/pull/3323), [#3324](https://github.com/reddb-io/reddb/pull/3324), [#3325](https://github.com/reddb-io/reddb/pull/3325)):**
+  - Fixed document B-tree index persistence/maintenance, plan cache invalidation across DDL/rollback, `paged_hash_index` recovery (`#3137`), `COPY` CSV quote/delimiter/null edge cases, and lock-manager fast-intent vs DDL exclusivity.
+  - Added `hotfix_and_wave_regressions` (`23/23`), `handlers_metrics` IAM regression suite (`6/6`), `perf_and_space_truth` (`9/9`), and cross-platform `perf_gate.py` / `perf_gate.ps1` verification preserving strict guarded DWB durability (`8.00 fsyncs/frame`).
+
 ## 1.53.1
 
 ### Patch Changes
