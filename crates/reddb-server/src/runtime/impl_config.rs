@@ -1080,7 +1080,7 @@ impl RedDBRuntime {
             ("tags".to_string(), config_tags_value(tags)),
         ];
         let mut row = RowData::new(Vec::new());
-        row.named = Some(fields.into_iter().collect());
+        row.named = Some(Box::new(fields.into_iter().collect()));
         let entity = UnifiedEntity::new(
             EntityId::new(0),
             EntityKind::TableRow {

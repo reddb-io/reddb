@@ -1058,14 +1058,84 @@ impl std::hash::Hash for Value {
     }
 }
 
+/// Maximum byte length of strings eligible for the bounded thread-local
+/// direct-mapped deduplication cache (`128` slots × `16 B` ≈ 2 KiB/thread,
+/// zero unbounded growth). Deduplicates repeating short enum/status/tag/region
+/// values across rows without changing `Value::Text(Arc<str>)`.
+const SHORT_TEXT_INTERN_MAX_LEN: usize = 16;
+const SHORT_TEXT_CACHE_SLOTS: usize = 128;
+
+thread_local! {
+    static SHORT_TEXT_CACHE: std::cell::RefCell<[Option<std::sync::Arc<str>>; SHORT_TEXT_CACHE_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; SHORT_TEXT_CACHE_SLOTS]) };
+}
+
+#[inline]
+fn short_text_slot(bytes: &[u8]) -> usize {
+    let mut h: u32 = 2166136261;
+    for &b in bytes {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(16777619);
+    }
+    (h as usize) & (SHORT_TEXT_CACHE_SLOTS - 1)
+}
+
+#[inline]
+fn intern_short_str(s: &str) -> std::sync::Arc<str> {
+    let slot = short_text_slot(s.as_bytes());
+    SHORT_TEXT_CACHE.with(|cache| {
+        let mut table = cache.borrow_mut();
+        if let Some(existing) = &table[slot] {
+            if existing.as_ref() == s {
+                return std::sync::Arc::clone(existing);
+            }
+        }
+        let shared: std::sync::Arc<str> = std::sync::Arc::from(s);
+        table[slot] = Some(std::sync::Arc::clone(&shared));
+        shared
+    })
+}
+
+#[inline]
+fn intern_short_arc(arc: std::sync::Arc<str>) -> std::sync::Arc<str> {
+    let slot = short_text_slot(arc.as_bytes());
+    SHORT_TEXT_CACHE.with(|cache| {
+        let mut table = cache.borrow_mut();
+        if let Some(existing) = &table[slot] {
+            if existing.as_ref() == arc.as_ref() {
+                return std::sync::Arc::clone(existing);
+            }
+        }
+        table[slot] = Some(std::sync::Arc::clone(&arc));
+        arc
+    })
+}
+
 impl Value {
     /// Construct a `Value::Text` from anything that can produce an
     /// `Arc<str>` — `String`, `&str`, or an existing `Arc<str>`.
-    /// The drop-in migration helper for the old
-    /// `Value::Text(String)` constructor style.
+    /// Short strings (`<= 16` bytes) are deduplicated through a fixed-size
+    /// 128-slot thread-local cache so repeated status/plan/region values share
+    /// a single `Arc<str>` allocation across rows.
     #[inline]
     pub fn text(s: impl Into<std::sync::Arc<str>>) -> Self {
-        Value::Text(s.into())
+        let arc: std::sync::Arc<str> = s.into();
+        if arc.len() <= SHORT_TEXT_INTERN_MAX_LEN {
+            Value::Text(intern_short_arc(arc))
+        } else {
+            Value::Text(arc)
+        }
+    }
+
+    /// Zero-allocation-on-hit variant of [`Self::text`] for borrowed `&str`
+    /// decode paths (binary codec, PGWire `COPY`).
+    #[inline]
+    pub fn text_str(s: &str) -> Self {
+        if s.len() <= SHORT_TEXT_INTERN_MAX_LEN {
+            Value::Text(intern_short_str(s))
+        } else {
+            Value::Text(std::sync::Arc::from(s))
+        }
     }
 
     /// Construct a boxed [`Value::Money`] payload.

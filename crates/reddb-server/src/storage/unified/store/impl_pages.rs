@@ -1632,7 +1632,10 @@ impl UnifiedStore {
         &self.config
     }
 
-    pub fn with_config(config: UnifiedStoreConfig) -> Self {
+    pub fn with_config(mut config: UnifiedStoreConfig) -> Self {
+        // Non-paged (embedded / in-memory) stores never run incremental paged
+        // delta checkpoints, so per-segment dirty-ID tracking is pure overhead.
+        config.manager_config.track_checkpoint_mutations = false;
         Self {
             config,
             resident: reddb_engine::storage::resident_store::ResidentStore::new(),
@@ -5616,9 +5619,9 @@ mod checkpoint_work_tests {
                         },
                         EntityData::Row(RowData {
                             columns: vec![],
-                            named: Some(
+                            named: Some(Box::new(
                                 fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
-                            ),
+                            )),
                             schema: None,
                         }),
                     );

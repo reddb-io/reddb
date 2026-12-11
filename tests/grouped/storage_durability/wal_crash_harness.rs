@@ -57,7 +57,7 @@ fn row_entity(id: u64, name: &str) -> UnifiedEntity {
         },
         EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(named),
+            named: Some(Box::new(named)),
             schema: None,
         }),
     )

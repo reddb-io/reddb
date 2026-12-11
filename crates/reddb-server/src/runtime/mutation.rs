@@ -484,7 +484,7 @@ impl<'rt> MutationEngine<'rt> {
         action: reddb_rql::ast::PolicyAction,
     ) -> bool {
         let mut data = RowData::new(Vec::new());
-        data.named = Some(fields.iter().cloned().collect());
+        data.named = Some(Box::new(fields.iter().cloned().collect()));
         let entity = UnifiedEntity::new(
             EntityId::new(0),
             EntityKind::TableRow {
@@ -1566,7 +1566,7 @@ fn table_row_after_json(entity: &UnifiedEntity) -> JsonValue {
     let mut object = JsonMap::new();
     if let EntityData::Row(row) = &entity.data {
         if let Some(named) = &row.named {
-            for (key, value) in named {
+            for (key, value) in named.iter() {
                 object.insert(key.to_string(), value.to_json());
             }
         } else if let Some(schema) = &row.schema {
@@ -1776,7 +1776,7 @@ fn build_table_entity_shared(
     // read scenario — the fake "9k select_point" was a stale-binary
     // illusion, not a real regression caused by this change.
     let mut row = RowData::new(Vec::new());
-    row.named = Some(fields.into_iter().collect());
+    row.named = Some(Box::new(fields.into_iter().collect()));
 
     let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row));
 
@@ -1846,7 +1846,7 @@ fn build_update_after_json(
     let mut object = JsonMap::new();
     if let EntityData::Row(row) = &mutation.entity.data {
         if let Some(named) = &row.named {
-            for (key, value) in named {
+            for (key, value) in named.iter() {
                 if changed.contains(key.as_str()) {
                     object.insert(key.clone(), value.to_json());
                 }

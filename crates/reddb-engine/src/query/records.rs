@@ -281,7 +281,7 @@ pub fn runtime_table_record_lean(entity: UnifiedEntity) -> Option<UnifiedRecord>
         // `set_owned` consumes the already-heap-allocated String key
         // instead of `&str → String` clone. For SELECT * on a wide
         // result set this saves ~15k allocations per query.
-        for (key, value) in named {
+        for (key, value) in *named {
             record.set_owned(key, value);
         }
         apply_public_row_envelope_parts(
@@ -422,7 +422,7 @@ pub fn runtime_table_record_from_entity(entity: UnifiedEntity) -> Option<Unified
             let kind = public_row_kind(&row).to_string();
 
             if let Some(named) = row.named {
-                for (key, value) in named {
+                for (key, value) in *named {
                     record.set(&key, value);
                 }
             } else if let Some(ref schema) = row.schema {
@@ -513,7 +513,7 @@ pub fn runtime_table_record_from_entity_ref_with_schema(
             let mut record = UnifiedRecord::with_capacity(6 + user_field_count);
 
             if let Some(named) = &row.named {
-                for (key, value) in named {
+                for (key, value) in named.iter() {
                     record.set(key, value.clone());
                 }
             } else if let Some(schema) = row.schema.as_ref().or(fallback_schema) {
@@ -820,7 +820,7 @@ pub fn runtime_any_record_from_entity(entity: UnifiedEntity) -> Option<UnifiedRe
             let mut record = UnifiedRecord::new();
             record.set_arc(sys_key_row_id(), Value::UnsignedInteger(row_id));
             if let Some(named) = row.named {
-                for (key, value) in named {
+                for (key, value) in *named {
                     record.set(&key, value);
                 }
             } else {
@@ -953,7 +953,7 @@ pub fn runtime_any_record_from_entity_ref(entity: &UnifiedEntity) -> Option<Unif
             let mut record = UnifiedRecord::new();
             record.set_arc(sys_key_row_id(), Value::UnsignedInteger(*row_id));
             if let Some(named) = row.named.as_ref() {
-                for (key, value) in named {
+                for (key, value) in named.iter() {
                     record.set(key, value.clone());
                 }
             } else if let Some(schema) = row.schema.as_ref() {

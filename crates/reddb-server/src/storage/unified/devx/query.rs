@@ -219,7 +219,7 @@ impl QueryBuilder {
         match &entity.data {
             EntityData::Node(n) => n.properties.clone(),
             EntityData::Edge(e) => e.properties.clone(),
-            EntityData::Row(r) => r.named.clone().unwrap_or_default(),
+            EntityData::Row(r) => r.named.as_deref().cloned().unwrap_or_default(),
             EntityData::Vector(_) => HashMap::new(),
             EntityData::TimeSeries(_) => HashMap::new(),
             EntityData::QueueMessage(_) => HashMap::new(),

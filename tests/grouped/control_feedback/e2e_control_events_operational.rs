@@ -19,7 +19,7 @@ fn control_event_rows(rt: &RedDBRuntime) -> Vec<HashMap<String, Value>> {
         .query_all(|_| true)
         .into_iter()
         .filter_map(|entity| match entity.data {
-            EntityData::Row(row) => row.named,
+            EntityData::Row(row) => row.named.map(|b| *b),
             _ => None,
         })
         .collect()

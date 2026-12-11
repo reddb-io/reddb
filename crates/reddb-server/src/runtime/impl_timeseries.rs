@@ -636,7 +636,7 @@ pub(crate) fn intern_timeseries_series(
                 },
                 EntityData::Row(crate::storage::RowData {
                     columns: Vec::new(),
-                    named: Some(fields),
+                    named: Some(Box::new(fields)),
                     schema: None,
                 }),
             ),
@@ -777,7 +777,7 @@ fn maintain_timeseries_tag_index(
                     },
                     EntityData::Row(crate::storage::RowData {
                         columns: Vec::new(),
-                        named: Some(fields),
+                        named: Some(Box::new(fields)),
                         schema: None,
                     }),
                 ),
@@ -1142,7 +1142,7 @@ fn save_timeseries_metadata(
                 },
                 EntityData::Row(crate::storage::RowData {
                     columns: Vec::new(),
-                    named: Some(fields),
+                    named: Some(Box::new(fields)),
                     schema: None,
                 }),
             ),

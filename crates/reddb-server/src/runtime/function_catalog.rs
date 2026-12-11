@@ -215,14 +215,14 @@ impl FunctionCatalog {
             EntityData::Row(RowData {
                 columns: Vec::new(),
                 schema: None,
-                named: Some(
+                named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(REGISTRY_KEY)),
                         ("value".to_string(), Value::text(source)),
                     ]
                     .into_iter()
                     .collect(),
-                ),
+                )),
             }),
         );
         store.insert_auto("red.config", entity).map_err(error)?;

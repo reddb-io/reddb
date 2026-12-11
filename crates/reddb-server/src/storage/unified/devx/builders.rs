@@ -192,7 +192,7 @@ impl NodeBuilder {
             node_type: self.node_type,
         }));
 
-        let data = EntityData::Node(NodeData::with_properties(self.properties));
+        let data = EntityData::Node(Box::new(NodeData::with_properties(self.properties)));
 
         let id = self.store.next_entity_id();
 
@@ -223,7 +223,7 @@ impl NodeBuilder {
                 weight: (weight * 1000.0) as u32,
             }));
 
-            let edge_data = EntityData::Edge(EdgeData::new(weight));
+            let edge_data = EntityData::Edge(Box::new(EdgeData::new(weight)));
             let edge_id = self.store.next_entity_id();
             let mut edge_entity = UnifiedEntity::new(edge_id, edge_kind, edge_data);
             if let Some(xmin) = xmin {
@@ -417,7 +417,7 @@ impl EdgeBuilder {
 
         let id = self.store.next_entity_id();
 
-        let mut entity = UnifiedEntity::new(id, kind, EntityData::Edge(edge_data));
+        let mut entity = UnifiedEntity::new(id, kind, EntityData::Edge(Box::new(edge_data)));
         if let Some(xmin) = xmin {
             entity.set_xmin(xmin);
         }
@@ -605,7 +605,7 @@ impl VectorBuilder {
         }
 
         let id = self.store.next_entity_id();
-        let mut entity = UnifiedEntity::new(id, kind, EntityData::Vector(vec_data));
+        let mut entity = UnifiedEntity::new(id, kind, EntityData::Vector(Box::new(vec_data)));
 
         // Add cross-refs
         for (target, target_collection, ref_type) in self.links {
@@ -724,7 +724,7 @@ impl RowBuilder {
         };
 
         let mut row_data = RowData::new(self.columns);
-        row_data.named = Some(self.named);
+        row_data.named = Some(Box::new(self.named));
 
         let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row_data));
         if let Some(xmin) = xmin {
@@ -917,7 +917,7 @@ impl DocumentBuilder {
         }
 
         let mut row_data = RowData::new(Vec::new());
-        row_data.named = Some(named);
+        row_data.named = Some(Box::new(named));
 
         let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row_data));
 

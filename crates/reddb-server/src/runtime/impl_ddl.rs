@@ -568,7 +568,7 @@ impl RedDBRuntime {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(named),
+                named: Some(Box::new(named)),
                 schema: None,
             }),
         );
@@ -1708,7 +1708,7 @@ impl RedDBRuntime {
             }
             row.columns.clear();
             row.schema = None;
-            row.named = Some(fields);
+            row.named = Some(Box::new(fields));
             entity.field_bloom =
                 reddb_engine::storage::entity::compute_entity_field_bloom(&entity.data);
             let metadata = store.try_get_metadata(table, entity.id, usize::MAX)?;
@@ -2083,6 +2083,101 @@ impl RedDBRuntime {
                 super::index_store::IndexMethodKind::Hash
                     | super::index_store::IndexMethodKind::BTree
             );
+        let can_stream = !query.unique
+            && !query.columns.is_empty()
+            && query.columns.len() <= 2
+            && query.columns.iter().all(|c| !c.contains('.'))
+            && ((method_kind == super::index_store::IndexMethodKind::BTree)
+                || (method_kind == super::index_store::IndexMethodKind::Hash
+                    && query.columns.len() == 1));
+
+        if can_stream {
+            fn resolve_entity_col<'a>(
+                e: &'a crate::storage::UnifiedEntity,
+                col: &str,
+                uuid_columns: &[String],
+            ) -> Option<std::borrow::Cow<'a, Value>> {
+                let raw = match &e.data {
+                    crate::storage::EntityData::Row(row) => {
+                        super::index_store::index_field_value_from(col, |name| row.get_field(name))
+                    }
+                    crate::storage::EntityData::Node(node) => {
+                        super::index_store::index_field_value_from(col, |name| {
+                            node.properties.get(name)
+                        })
+                    }
+                    crate::storage::EntityData::TimeSeries(ts) => {
+                        super::index_store::index_field_value_from(col, |name| ts.fields.get(name))
+                    }
+                    _ => None,
+                }?;
+                if let Some(uuid) =
+                    super::index_store::legacy_index_uuid(uuid_columns, col, raw.as_ref())
+                {
+                    Some(std::borrow::Cow::Owned(uuid))
+                } else {
+                    Some(raw)
+                }
+            }
+            let col0 = query.columns[0].as_str();
+            let col1 = query.columns.get(1).map(String::as_str);
+            let mut total_count = 0usize;
+            let mut growth_bytes = 0u64;
+            manager.for_each_entity(|e| {
+                total_count += 1;
+                let v0 = resolve_entity_col(e, col0, &uuid_columns);
+                let v1 = col1.and_then(|c| resolve_entity_col(e, c, &uuid_columns));
+                let vals = [v0.as_deref(), v1.as_deref()];
+                growth_bytes = growth_bytes.saturating_add(
+                    crate::runtime::memory_admission::estimate_index_entry_growth_values(
+                        vals.into_iter().flatten(),
+                    ),
+                );
+                true
+            });
+            let _reservation = self.admit_non_evictable_growth(
+                crate::storage::memory_pools::MemoryPool::IndexMemory,
+                &format!("create index {}", query.name),
+                growth_bytes,
+            )?;
+            let indexed_count = self
+                .inner
+                .index_store
+                .create_index_streaming(
+                    &query.name,
+                    &query.table,
+                    &query.columns,
+                    method_kind,
+                    total_count,
+                    |visit| {
+                        manager.for_each_entity(|e| {
+                            let v0 = resolve_entity_col(e, col0, &uuid_columns);
+                            let v1 = col1.and_then(|c| resolve_entity_col(e, c, &uuid_columns));
+                            visit(e.id, v0.as_deref(), v1.as_deref());
+                            true
+                        });
+                    },
+                )
+                .map_err(RedDBError::Internal)?;
+            if let Some(analyzed) =
+                crate::storage::query::planner::stats_catalog::analyze_collection(
+                    &store,
+                    &query.table,
+                )
+            {
+                crate::storage::query::planner::stats_catalog::persist_table_stats(
+                    &store, &analyzed,
+                );
+            }
+            return self.finish_create_index(
+                raw_query,
+                query,
+                method_kind,
+                indexed_count,
+                total_count,
+            );
+        }
+
         let snapshots = self.snapshot_manager();
         let own_xids = self.own_transaction_xids();
         let mut entity_fields: Vec<(crate::storage::unified::EntityId, Vec<(String, Value)>)> =

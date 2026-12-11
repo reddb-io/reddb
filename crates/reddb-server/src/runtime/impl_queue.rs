@@ -874,14 +874,14 @@ impl RedDBRuntime {
                 queue: queue.to_string(),
                 position,
             },
-            EntityData::QueueMessage(QueueMessageData {
+            EntityData::QueueMessage(Box::new(QueueMessageData {
                 payload,
                 priority: None,
                 enqueued_at_ns: now_ns(),
                 attempts: 0,
                 max_attempts: config.max_attempts,
                 acked: false,
-            }),
+            })),
         );
         if let Some(xid) = self.current_xid().or(event_xid) {
             entity.set_xmin(xid);
@@ -1305,14 +1305,14 @@ impl RedDBRuntime {
                         queue: queue.clone(),
                         position,
                     },
-                    EntityData::QueueMessage(QueueMessageData {
+                    EntityData::QueueMessage(Box::new(QueueMessageData {
                         payload: value.clone(),
                         priority: if config.priority { *priority } else { None },
                         enqueued_at_ns: now_ns(),
                         attempts: 0,
                         max_attempts: config.max_attempts,
                         acked: false,
-                    }),
+                    })),
                 );
                 // Phase 1.1 MVCC universal: stamp xmin so other
                 // connections don't see this message until COMMIT.
@@ -3091,14 +3091,14 @@ pub(super) fn insert_moved_queue_message_payload(
             queue: queue.to_string(),
             position,
         },
-        EntityData::QueueMessage(QueueMessageData {
+        EntityData::QueueMessage(Box::new(QueueMessageData {
             payload: payload.clone(),
             priority: None,
             enqueued_at_ns,
             attempts: 0,
             max_attempts: config.max_attempts,
             acked: false,
-        }),
+        })),
     );
     super::vcs_queue::stamp_entity(store, queue, &mut entity)?;
     let id = store
@@ -3125,7 +3125,7 @@ fn insert_moved_queue_message(
             queue: queue.to_string(),
             position,
         },
-        EntityData::QueueMessage(QueueMessageData {
+        EntityData::QueueMessage(Box::new(QueueMessageData {
             payload: message.payload.clone(),
             priority: if config.priority {
                 Some(message.priority)
@@ -3136,7 +3136,7 @@ fn insert_moved_queue_message(
             attempts: 0,
             max_attempts: config.max_attempts,
             acked: false,
-        }),
+        })),
     );
     super::vcs_queue::stamp_entity(store, queue, &mut entity)?;
     let id = store
@@ -3579,7 +3579,7 @@ pub(super) fn queue_message_data(
         .get(message_id)
         .ok_or_else(|| RedDBError::NotFound(format!("message '{}' not found", message_id.raw())))?;
     match entity.data {
-        EntityData::QueueMessage(message) => Ok(message),
+        EntityData::QueueMessage(message) => Ok(*message),
         _ => Err(RedDBError::Query(format!(
             "entity '{}' is not a queue message",
             message_id.raw()
@@ -3604,7 +3604,7 @@ pub(super) fn insert_meta_row(
         },
         EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(fields),
+            named: Some(Box::new(fields)),
             schema: None,
         }),
     );

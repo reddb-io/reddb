@@ -882,11 +882,9 @@ impl RedDBRuntime {
                 c.declared_columns
                     .iter()
                     .filter(|column| {
-                        reddb_types::DataType::from_sql_name(&column.data_type)
-                            .or_else(|| {
-                                reddb_types::knowledge::resolve_type_name(&column.data_type)
-                            })
-                            == Some(reddb_types::DataType::BigInt)
+                        reddb_types::DataType::from_sql_name(&column.data_type).or_else(|| {
+                            reddb_types::knowledge::resolve_type_name(&column.data_type)
+                        }) == Some(reddb_types::DataType::BigInt)
                     })
                     .map(|column| column.name.clone())
                     .collect()
@@ -900,16 +898,39 @@ impl RedDBRuntime {
             &bigint_columns,
         );
         // Declaring a column changes the schema and with it the identity; the
-        // tree published before still holds every row's key.
+        // tree published before still holds every row's key. Before an indexed
+        // column was declared, `ty` was `None`, so its predecessor identity used
+        // `uuid_keys = true` and omitted any not-yet-declared typed columns.
         let predecessors = earlier_schemas(schema.as_deref().map(Vec::as_slice))
             .into_iter()
             .map(|earlier| {
+                let earlier_uuid_keys = uuid_keys
+                    || earlier
+                        .is_none_or(|cols| index.columns.iter().any(|name| !cols.contains(name)));
+                let earlier_uuid_cols: Vec<String> = earlier
+                    .map(|cols| {
+                        uuid_columns
+                            .iter()
+                            .filter(|name| cols.contains(name))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let earlier_bigint_cols: Vec<String> = earlier
+                    .map(|cols| {
+                        bigint_columns
+                            .iter()
+                            .filter(|name| cols.contains(name))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 projection_identity(
                     &index.columns,
                     earlier,
-                    uuid_keys,
-                    &uuid_columns,
-                    &bigint_columns,
+                    earlier_uuid_keys,
+                    &earlier_uuid_cols,
+                    &earlier_bigint_cols,
                 )
             })
             .collect();
@@ -2286,7 +2307,7 @@ mod tests {
     #[test]
     fn paged_hash_page_errors_reach_select_update_delete_and_unique_admission() {
         use crate::storage::engine::{Page, PageType};
-        let (_directory, runtime) = fixture();
+        let (directory, runtime) = fixture();
         let store = runtime.db().store();
         let schema = store
             .get_collection("hash_rows")
@@ -2324,6 +2345,12 @@ mod tests {
             );
         }
         pager.write_page(root, original).expect("restore");
-        assert_eq!(lookup(&runtime, "alpha").len(), 1);
+        // Proof-verified trees fail closed after page corruption until reopen;
+        // once the page image is restored, reopening cleanly serves the key again.
+        drop(native);
+        drop(store);
+        drop(runtime);
+        let reopened = replay_runtime(&directory.path().join("hash.rdb"));
+        assert_eq!(lookup(&reopened, "alpha").len(), 1);
     }
 }

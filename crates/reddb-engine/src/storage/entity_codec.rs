@@ -105,13 +105,9 @@ pub(super) fn write_entity_paged(
     format_version: u32,
     writer: &mut reddb_file::native_value::StorageValueWriter,
 ) {
-    write_entity_impl(
-        buf,
-        entity,
-        format_version,
-        Some(writer),
-        |_, _| unreachable!("paged path writes via StorageValueWriter"),
-    )
+    write_entity_impl(buf, entity, format_version, Some(writer), |_, _| {
+        unreachable!("paged path writes via StorageValueWriter")
+    })
 }
 
 fn write_entity_impl(
@@ -258,11 +254,7 @@ fn write_entity_impl(
                 entries.sort_by(|a, b| a.0.cmp(b.0));
                 let can_intern = paged_writer.as_deref().is_some_and(|w| {
                     let remaining = COMPACT_NAME_VOCAB_BUDGET.saturating_sub(w.names().len());
-                    names_fit_compact_vocab(
-                        None,
-                        entries.iter().map(|(k, _)| *k),
-                        remaining,
-                    )
+                    names_fit_compact_vocab(None, entries.iter().map(|(k, _)| *k), remaining)
                 });
                 if can_intern {
                     let writer = paged_writer.as_deref_mut().expect("checked writer");
@@ -297,11 +289,7 @@ fn write_entity_impl(
             entries.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
             let can_intern = paged_writer.as_deref().is_some_and(|w| {
                 let remaining = COMPACT_NAME_VOCAB_BUDGET.saturating_sub(w.names().len());
-                names_fit_compact_vocab(
-                    None,
-                    entries.iter().map(|(k, _)| k.as_str()),
-                    remaining,
-                )
+                names_fit_compact_vocab(None, entries.iter().map(|(k, _)| k.as_str()), remaining)
             });
             if can_intern {
                 let writer = paged_writer.as_deref_mut().expect("checked writer");
@@ -329,11 +317,7 @@ fn write_entity_impl(
             entries.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
             let can_intern = paged_writer.as_deref().is_some_and(|w| {
                 let remaining = COMPACT_NAME_VOCAB_BUDGET.saturating_sub(w.names().len());
-                names_fit_compact_vocab(
-                    None,
-                    entries.iter().map(|(k, _)| k.as_str()),
-                    remaining,
-                )
+                names_fit_compact_vocab(None, entries.iter().map(|(k, _)| k.as_str()), remaining)
             });
             if can_intern {
                 let writer = paged_writer.as_deref_mut().expect("checked writer");
@@ -592,18 +576,20 @@ pub(super) fn read_entity_from_reader(
             }
             EntityData::Row(RowData::new(columns))
         }
-        1 => EntityData::Node(NodeData::with_properties(read_properties(reader)?)),
+        1 => EntityData::Node(Box::new(NodeData::with_properties(read_properties(
+            reader,
+        )?))),
         2 => {
             let mut edge = EdgeData::new(f32::from_le_bytes(reader.fixed()?));
             edge.properties = read_properties(reader)?;
-            EntityData::Edge(edge)
+            EntityData::Edge(Box::new(edge))
         }
         3 => {
             let mut vector = VectorData::new(read_vector(reader)?);
             if format_version >= STORE_VERSION_V6 && reader.byte()? != 0 {
                 vector.content = Some(reader.string()?);
             }
-            EntityData::Vector(vector)
+            EntityData::Vector(Box::new(vector))
         }
         4 => {
             let metric = reader.string()?;
@@ -637,29 +623,31 @@ pub(super) fn read_entity_from_reader(
                 fields,
             }))
         }
-        5 => EntityData::QueueMessage(QueueMessageData {
+        5 => EntityData::QueueMessage(Box::new(QueueMessageData {
             payload: reader.value()?,
             priority: None,
             enqueued_at_ns: reader.variable_u64()?,
             attempts: reader.variable_u32()?,
             max_attempts: 3,
             acked: false,
-        }),
+        })),
         6 => EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(read_properties(reader)?),
+            named: Some(Box::new(read_properties(reader)?)),
             schema: None,
         }),
         7 => EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(read_interned_properties(reader)?),
+            named: Some(Box::new(read_interned_properties(reader)?)),
             schema: None,
         }),
-        8 => EntityData::Node(NodeData::with_properties(read_interned_properties(reader)?)),
+        8 => EntityData::Node(Box::new(NodeData::with_properties(
+            read_interned_properties(reader)?,
+        ))),
         9 => {
             let mut edge = EdgeData::new(f32::from_le_bytes(reader.fixed()?));
             edge.properties = read_interned_properties(reader)?;
-            EntityData::Edge(edge)
+            EntityData::Edge(Box::new(edge))
         }
         tag => return Err(invalid(format!("Unknown EntityData type: {tag}"))),
     };

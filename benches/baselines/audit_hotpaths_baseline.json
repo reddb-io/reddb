@@ -18,13 +18,13 @@
   },
   "structural": {
     "dwb_fsyncs_per_frame": 8,
-    "entity_data_bytes": 104,
+    "entity_data_bytes": 40,
     "growing_segment_should_seal": true,
     "rdb_10k_rows_bytes_per_row": 489.8816,
     "rdb_embedded_10k_rows_bytes_per_row": 133.9773,
     "rdb_embedded_snapshot_bytes_per_row": 29.1197,
     "turboquant_10k_128d_ram_bytes": 1422192,
-    "unified_entity_bytes": 216,
+    "unified_entity_bytes": 144,
     "value_bytes": 32,
     "where_rid_in_rows_scanned": 0
   },

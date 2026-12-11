@@ -152,7 +152,7 @@ pub fn entity_bytes(entity: &UnifiedEntity) -> usize {
                     .saturating_add(64)
                     .saturating_add(value_heap_bytes(value))
             });
-            columns.saturating_add(row.named.as_ref().map_or(0, named_fields_bytes))
+            columns.saturating_add(row.named.as_deref().map_or(0, named_fields_bytes))
         }
         EntityData::Node(node) => {
             named_fields_bytes(&node.properties).saturating_add(match &entity.kind {

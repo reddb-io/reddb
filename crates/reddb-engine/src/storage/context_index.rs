@@ -628,7 +628,7 @@ fn extract_entity_tokens(entity: &UnifiedEntity) -> Vec<(String, String)> {
     match &entity.data {
         EntityData::Row(row) => {
             if let Some(named) = row.named.as_ref() {
-                for (key, value) in named {
+                for (key, value) in named.iter() {
                     let mut field_tokens = BTreeSet::new();
                     push_text_tokens(&mut field_tokens, key, false);
                     push_value_tokens(&mut field_tokens, value);
@@ -743,7 +743,7 @@ fn extract_field_lookup_pairs(entity: &UnifiedEntity) -> Vec<(String, String)> {
     match &entity.data {
         EntityData::Row(row) => {
             if let Some(named) = row.named.as_ref() {
-                for (field, value) in named {
+                for (field, value) in named.iter() {
                     push_field_value_pairs(&mut pairs, field, value);
                     if pairs.len() >= MAX_FIELD_INDEX_PAIRS {
                         break;
@@ -804,7 +804,7 @@ mod tests {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(named),
+                named: Some(Box::new(named)),
                 schema: None,
             }),
         )

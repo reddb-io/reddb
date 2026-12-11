@@ -304,14 +304,14 @@ fn invalid_persisted_catalog_refuses_runtime_open() {
                     EntityData::Row(RowData {
                         columns: Vec::new(),
                         schema: None,
-                        named: Some(
+                        named: Some(Box::new(
                             [
                                 ("key".to_string(), Value::text("rql.function_catalog")),
                                 ("value".to_string(), Value::text("not-json")),
                             ]
                             .into_iter()
                             .collect(),
-                        ),
+                        )),
                     }),
                 ),
             )

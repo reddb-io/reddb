@@ -462,10 +462,10 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             if data.len() < offset + len as usize {
                 return Err(ValueError::TruncatedData);
             }
-            let s = String::from_utf8(data[offset..offset + len as usize].to_vec())
+            let s = std::str::from_utf8(&data[offset..offset + len as usize])
                 .map_err(|_| ValueError::InvalidUtf8)?;
             offset += len as usize;
-            Value::text(s)
+            Value::text_str(s)
         }
         DataType::Blob => {
             let (len, varint_size) = read_varint(&data[offset..])?;

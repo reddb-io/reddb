@@ -351,10 +351,34 @@ impl std::hash::Hash for InlineIndexKey {
     }
 }
 
+/// Adaptive backing map for [`HashIndex`].
+///
+/// Single-column integer / bigint / unsigned / float indexes (including every
+/// auto-created `__pk_idx_*` primary-key index) encode keys as exact 8-byte
+/// little-endian slices. Storing them in `Fixed8Unique(HashMap<u64, EntityId>)`
+/// shrinks each slot from 41 B (`InlineIndexKey` + `CompactPostings` + ctrl) to
+/// 17 B (-58.5% RAM!) and hashes a single `u64` instead of a byte slice.
+/// Promotes transparently to `Generic` on any non-8-byte key or multi-posting
+/// collision.
+enum HashIndexEntries {
+    Empty,
+    Fixed8Unique(HashMap<u64, EntityId>),
+    Generic(HashMap<InlineIndexKey, CompactPostings>),
+}
+
+/// Per-entry estimated bytes for the compact `Fixed8Unique` fast path
+/// (8 B key + 8 B entity_id + hash-table control/load-factor overhead).
+const FIXED8_HASH_ENTRY_BYTES: usize = 24;
+
+#[inline]
+fn key_as_u64(key: &[u8]) -> Option<u64> {
+    <[u8; 8]>::try_from(key).ok().map(u64::from_le_bytes)
+}
+
 /// A single hash index on one or more columns
 pub struct HashIndex {
     /// Maps key bytes → set of entity IDs
-    entries: HashMap<InlineIndexKey, CompactPostings>,
+    entries: HashIndexEntries,
     paged: Option<Arc<dyn PagedHashIndex>>,
     /// Whether this index enforces uniqueness
     pub unique: bool,
@@ -368,7 +392,7 @@ impl HashIndex {
     /// Create a new hash index
     pub fn new(unique: bool) -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: HashIndexEntries::Empty,
             paged: None,
             unique,
             key_count: 0,
@@ -378,9 +402,43 @@ impl HashIndex {
 
     /// Pre-reserve capacity for a batch insert to avoid repeated rehashes.
     pub fn reserve(&mut self, additional: usize) {
-        if self.paged.is_none() {
-            self.entries.reserve(additional);
+        if self.paged.is_some() || additional == 0 {
+            return;
         }
+        match &mut self.entries {
+            HashIndexEntries::Empty => {
+                // Default to compact Fixed8Unique when empty; promotes cleanly
+                // on first non-8-byte key if needed.
+                self.entries = HashIndexEntries::Fixed8Unique(HashMap::with_capacity(additional));
+            }
+            HashIndexEntries::Fixed8Unique(map) => map.reserve(additional),
+            HashIndexEntries::Generic(map) => map.reserve(additional),
+        }
+    }
+
+    /// Promote `Empty` or `Fixed8Unique` into `Generic`, recomputing
+    /// `entry_memory_bytes` cleanly so later removals never drift or underflow.
+    fn ensure_generic(&mut self) {
+        if matches!(self.entries, HashIndexEntries::Generic(_)) {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.entries, HashIndexEntries::Empty);
+        let generic = match prev {
+            HashIndexEntries::Empty => HashMap::new(),
+            HashIndexEntries::Fixed8Unique(old) => {
+                let mut map = HashMap::with_capacity(old.len());
+                for (k, id) in old {
+                    map.insert(
+                        InlineIndexKey::from_slice(&k.to_le_bytes()),
+                        CompactPostings::One(id),
+                    );
+                }
+                self.entry_memory_bytes = map.len() * (8 + 48 + std::mem::size_of::<EntityId>());
+                map
+            }
+            HashIndexEntries::Generic(map) => map,
+        };
+        self.entries = HashIndexEntries::Generic(generic);
     }
 
     /// Insert a key → entity mapping from a borrowed slice (zero heap allocation
@@ -389,8 +447,41 @@ impl HashIndex {
         if self.paged.is_some() {
             return Ok(());
         }
+        if let Some(k) = key_as_u64(key) {
+            match &mut self.entries {
+                HashIndexEntries::Empty => {
+                    let mut map = HashMap::new();
+                    map.insert(k, entity_id);
+                    self.entries = HashIndexEntries::Fixed8Unique(map);
+                    self.key_count += 1;
+                    self.entry_memory_bytes += FIXED8_HASH_ENTRY_BYTES;
+                    return Ok(());
+                }
+                HashIndexEntries::Fixed8Unique(map) => {
+                    if let Some(&existing) = map.get(&k) {
+                        if self.unique {
+                            return Err(HashIndexError::DuplicateKey);
+                        }
+                        if existing == entity_id {
+                            return Ok(());
+                        }
+                        // Non-unique collision: promote to Generic postings map.
+                    } else {
+                        map.insert(k, entity_id);
+                        self.key_count += 1;
+                        self.entry_memory_bytes += FIXED8_HASH_ENTRY_BYTES;
+                        return Ok(());
+                    }
+                }
+                HashIndexEntries::Generic(_) => {}
+            }
+        }
         let key_bytes = key.len();
-        if let Some(entry) = self.entries.get_mut(key) {
+        self.ensure_generic();
+        let HashIndexEntries::Generic(map) = &mut self.entries else {
+            unreachable!("promoted to generic");
+        };
+        if let Some(entry) = map.get_mut(key) {
             if self.unique && !entry.is_empty() {
                 return Err(HashIndexError::DuplicateKey);
             }
@@ -405,7 +496,7 @@ impl HashIndex {
             return Ok(());
         }
         self.entry_memory_bytes += key_bytes + 48 + std::mem::size_of::<EntityId>();
-        self.entries.insert(
+        map.insert(
             InlineIndexKey::from_slice(key),
             CompactPostings::One(entity_id),
         );
@@ -419,11 +510,15 @@ impl HashIndex {
         if self.paged.is_some() {
             return Ok(());
         }
+        if key.len() == 8 {
+            return self.insert_slice(&key, entity_id);
+        }
         let key_bytes = key.len();
-        let entry = self
-            .entries
-            .entry(InlineIndexKey::from_vec(key))
-            .or_default();
+        self.ensure_generic();
+        let HashIndexEntries::Generic(map) = &mut self.entries else {
+            unreachable!("promoted to generic");
+        };
+        let entry = map.entry(InlineIndexKey::from_vec(key)).or_default();
         if self.unique && !entry.is_empty() {
             return Err(HashIndexError::DuplicateKey);
         }
@@ -440,55 +535,107 @@ impl HashIndex {
 
     /// Lookup all entity IDs for an exact key match. O(1).
     pub fn get(&self, key: &[u8]) -> &[EntityId] {
-        self.entries.get(key).map(|v| v.as_slice()).unwrap_or(&[])
+        match &self.entries {
+            HashIndexEntries::Empty => &[],
+            HashIndexEntries::Fixed8Unique(map) => key_as_u64(key)
+                .and_then(|k| map.get(&k))
+                .map(std::slice::from_ref)
+                .unwrap_or(&[]),
+            HashIndexEntries::Generic(map) => map.get(key).map(|v| v.as_slice()).unwrap_or(&[]),
+        }
     }
 
     /// Remove a specific entity ID from a key.
     pub fn remove(&mut self, key: &[u8], entity_id: EntityId) -> bool {
-        if let Some(ids) = self.entries.get_mut(key) {
-            if ids.remove_first(entity_id) {
-                self.key_count -= 1;
-                self.entry_memory_bytes -= std::mem::size_of::<EntityId>();
-                if ids.is_empty() {
-                    self.entry_memory_bytes -= key.len() + 48;
-                    self.entries.remove(key);
+        match &mut self.entries {
+            HashIndexEntries::Empty => false,
+            HashIndexEntries::Fixed8Unique(map) => {
+                if let Some(k) = key_as_u64(key) {
+                    if map.get(&k) == Some(&entity_id) {
+                        map.remove(&k);
+                        self.key_count -= 1;
+                        self.entry_memory_bytes = self
+                            .entry_memory_bytes
+                            .saturating_sub(FIXED8_HASH_ENTRY_BYTES);
+                        return true;
+                    }
                 }
-                return true;
+                false
+            }
+            HashIndexEntries::Generic(map) => {
+                if let Some(ids) = map.get_mut(key) {
+                    if ids.remove_first(entity_id) {
+                        self.key_count -= 1;
+                        self.entry_memory_bytes -= std::mem::size_of::<EntityId>();
+                        if ids.is_empty() {
+                            self.entry_memory_bytes -= key.len() + 48;
+                            map.remove(key);
+                        }
+                        return true;
+                    }
+                }
+                false
             }
         }
-        false
     }
 
     /// Remove all entries for an entity ID (slower — scans all keys).
     pub fn remove_entity(&mut self, entity_id: EntityId) {
-        self.entries.retain(|key, ids| {
-            if ids.remove_first(entity_id) {
-                self.key_count -= 1;
-                self.entry_memory_bytes -= std::mem::size_of::<EntityId>();
+        match &mut self.entries {
+            HashIndexEntries::Empty => {}
+            HashIndexEntries::Fixed8Unique(map) => {
+                map.retain(|_, id| {
+                    if *id == entity_id {
+                        self.key_count -= 1;
+                        self.entry_memory_bytes = self
+                            .entry_memory_bytes
+                            .saturating_sub(FIXED8_HASH_ENTRY_BYTES);
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
-            if ids.is_empty() {
-                self.entry_memory_bytes -= key.len() + 48;
+            HashIndexEntries::Generic(map) => {
+                map.retain(|key, ids| {
+                    if ids.remove_first(entity_id) {
+                        self.key_count -= 1;
+                        self.entry_memory_bytes -= std::mem::size_of::<EntityId>();
+                    }
+                    if ids.is_empty() {
+                        self.entry_memory_bytes -= key.len() + 48;
+                    }
+                    !ids.is_empty()
+                });
             }
-            !ids.is_empty()
-        });
+        }
     }
 
     /// Check if a key exists
     pub fn contains_key(&self, key: &[u8]) -> bool {
-        self.entries
-            .get(key)
-            .map(|ids| !ids.is_empty())
-            .unwrap_or(false)
+        match &self.entries {
+            HashIndexEntries::Empty => false,
+            HashIndexEntries::Fixed8Unique(map) => {
+                key_as_u64(key).is_some_and(|k| map.contains_key(&k))
+            }
+            HashIndexEntries::Generic(map) => {
+                map.get(key).map(|ids| !ids.is_empty()).unwrap_or(false)
+            }
+        }
     }
 
     /// Number of distinct keys
     pub fn len(&self) -> usize {
-        self.entries.len()
+        match &self.entries {
+            HashIndexEntries::Empty => 0,
+            HashIndexEntries::Fixed8Unique(map) => map.len(),
+            HashIndexEntries::Generic(map) => map.len(),
+        }
     }
 
     /// Whether the index is empty
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     /// Total number of (key, entity_id) entries
@@ -498,7 +645,7 @@ impl HashIndex {
 
     /// Clear the index
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.entries = HashIndexEntries::Empty;
         self.key_count = 0;
         self.entry_memory_bytes = 0;
     }
@@ -1165,12 +1312,15 @@ mod tests {
     }
 
     fn assert_memory_accounting(index: &HashIndex) {
-        let recomputed = std::mem::size_of::<HashIndex>()
-            + index
-                .entries
+        let entries_bytes = match &index.entries {
+            HashIndexEntries::Empty => 0,
+            HashIndexEntries::Fixed8Unique(map) => map.len() * FIXED8_HASH_ENTRY_BYTES,
+            HashIndexEntries::Generic(map) => map
                 .iter()
                 .map(|(key, ids)| key.len() + ids.len() * std::mem::size_of::<EntityId>() + 48)
-                .sum::<usize>();
+                .sum::<usize>(),
+        };
+        let recomputed = std::mem::size_of::<HashIndex>() + entries_bytes;
         assert_eq!(index.memory_bytes(), recomputed);
     }
 
@@ -1343,6 +1493,54 @@ mod tests {
                 collection: "users".to_string(),
                 name: "idx_missing".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn test_hash_index_fixed8_unique_and_transparent_generic_promotion() {
+        let mut unique_idx = HashIndex::new(true);
+        for i in 1..=64i64 {
+            unique_idx
+                .insert_slice(&i.to_le_bytes(), EntityId::new(i as u64))
+                .expect("insert 8-byte key");
+        }
+        assert!(matches!(
+            unique_idx.entries,
+            HashIndexEntries::Fixed8Unique(_)
+        ));
+        assert_eq!(unique_idx.len(), 64);
+        assert_eq!(unique_idx.get(&42i64.to_le_bytes()), &[EntityId::new(42)]);
+        assert_eq!(
+            unique_idx.insert_slice(&42i64.to_le_bytes(), EntityId::new(999)),
+            Err(HashIndexError::DuplicateKey)
+        );
+        // Promote on non-8-byte key and verify all 64 prior keys remain intact.
+        unique_idx
+            .insert_slice(b"short", EntityId::new(1000))
+            .expect("promote to generic");
+        assert!(matches!(unique_idx.entries, HashIndexEntries::Generic(_)));
+        assert_eq!(unique_idx.len(), 65);
+        assert_eq!(unique_idx.get(b"short"), &[EntityId::new(1000)]);
+        assert_eq!(unique_idx.get(&42i64.to_le_bytes()), &[EntityId::new(42)]);
+        assert!(unique_idx.remove(&42i64.to_le_bytes(), EntityId::new(42)));
+        assert!(unique_idx.get(&42i64.to_le_bytes()).is_empty());
+
+        // Non-unique Fixed8Unique promotes cleanly on second posting for same 8-byte key.
+        let mut non_unique = HashIndex::new(false);
+        non_unique
+            .insert_slice(&7i64.to_le_bytes(), EntityId::new(1))
+            .expect("first posting");
+        assert!(matches!(
+            non_unique.entries,
+            HashIndexEntries::Fixed8Unique(_)
+        ));
+        non_unique
+            .insert_slice(&7i64.to_le_bytes(), EntityId::new(2))
+            .expect("second posting promotes");
+        assert!(matches!(non_unique.entries, HashIndexEntries::Generic(_)));
+        assert_eq!(
+            non_unique.get(&7i64.to_le_bytes()),
+            &[EntityId::new(1), EntityId::new(2)]
         );
     }
 }

@@ -722,7 +722,7 @@ fn write_meta(rt: &RedDBRuntime, graph_version: u64, computed_at: u64, fingerpri
         },
         EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(named),
+            named: Some(Box::new(named)),
             schema: None,
         }),
     );

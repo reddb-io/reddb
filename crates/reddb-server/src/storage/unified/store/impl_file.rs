@@ -61,8 +61,9 @@ impl UnifiedStore {
 
     pub(crate) fn load_from_bytes_with_config(
         buf: &[u8],
-        config: UnifiedStoreConfig,
+        mut config: UnifiedStoreConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        config.manager_config.track_checkpoint_mutations = false;
         let (resident, version) =
             reddb_engine::storage::resident_store::ResidentStore::from_snapshot(
                 buf,
@@ -321,7 +322,7 @@ mod aux_metadata_dump_tests {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(dictionary_fields),
+                named: Some(Box::new(dictionary_fields)),
                 schema: None,
             }),
         );

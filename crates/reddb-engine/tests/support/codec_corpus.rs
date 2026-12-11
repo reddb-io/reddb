@@ -105,22 +105,23 @@ pub fn entities() -> Vec<UnifiedEntity> {
         )
     };
     let mut vector = UnifiedEntity::vector(EntityId::new(1028), "vectors", vec![0.1, -0.2]);
-    vector.data =
-        EntityData::Vector(VectorData::new(vec![0.1, -0.2]).with_content("vector content"));
+    vector.data = EntityData::Vector(Box::new(
+        VectorData::new(vec![0.1, -0.2]).with_content("vector content"),
+    ));
     let queue = UnifiedEntity::new(
         EntityId::new(1031),
         EntityKind::QueueMessage {
             queue: "jobs".into(),
             position: 13,
         },
-        EntityData::QueueMessage(QueueMessageData {
+        EntityData::QueueMessage(Box::new(QueueMessageData {
             payload: Value::Array(vec![Value::text("job"), Value::Integer(42)]),
             priority: Some(-3),
             enqueued_at_ns: 1234567,
             attempts: 2,
             max_attempts: 7,
             acked: true,
-        }),
+        })),
     );
     let mut entities = vec![
         UnifiedEntity::table_row(EntityId::new(1024), "all_values", 1, values()),

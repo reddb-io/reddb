@@ -112,10 +112,9 @@ pub(super) fn scan_runtime_table_source_records_limited(
                         hydrate_store.as_ref(),
                         e,
                     );
-                    if let Some(mut record) = runtime_table_record_from_entity_ref_with_schema(
-                        &hydrated,
-                        schema.as_ref(),
-                    ) {
+                    if let Some(mut record) =
+                        runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())
+                    {
                         set_source_collection(&mut record, &table_name);
                         out.push(record);
                     }
@@ -821,7 +820,7 @@ pub(super) fn runtime_vector_record_from_match(item: SimilarResult) -> UnifiedRe
         EntityData::Row(row) => {
             record.set("dimension", Value::Null);
             if let Some(named) = row.named {
-                for (key, value) in named {
+                for (key, value) in *named {
                     record.set(&key, value);
                 }
             }

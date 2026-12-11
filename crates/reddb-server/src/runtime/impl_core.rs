@@ -2506,7 +2506,14 @@ impl RedDBRuntime {
                         let (persisted, reclaimed_pages) = if *full {
                             if store.pager().is_some() {
                                 match store.vacuum_full_compact(target.as_deref()) {
-                                    Ok(pages) => (true, pages),
+                                    Ok(pages) => {
+                                        for t in &targets {
+                                            if let Some(mgr) = store.get_collection(t) {
+                                                mgr.compact_resident_tombstones(true);
+                                            }
+                                        }
+                                        (true, pages)
+                                    }
                                     Err(e) => {
                                         return Err(RedDBError::Internal(format!(
                                             "VACUUM FULL persist failed: {e:?}"
@@ -2514,11 +2521,21 @@ impl RedDBRuntime {
                                     }
                                 }
                             } else if self.inner.db.path().is_some() {
+                                for t in &targets {
+                                    if let Some(mgr) = store.get_collection(t) {
+                                        mgr.compact_resident_tombstones(true);
+                                    }
+                                }
                                 if !self.inner.db.compact_embedded_snapshot()? {
                                     self.checkpoint()?;
                                 }
                                 (true, 0)
                             } else {
+                                for t in &targets {
+                                    if let Some(mgr) = store.get_collection(t) {
+                                        mgr.compact_resident_tombstones(true);
+                                    }
+                                }
                                 (false, 0)
                             }
                         } else {
