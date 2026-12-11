@@ -815,6 +815,28 @@ impl HashIndexManager {
         }
     }
 
+    /// Zero-alloc slice variant of `insert` for stack-encoded scalar keys.
+    pub fn insert_slice(
+        &self,
+        collection: &str,
+        index_name: &str,
+        key: &[u8],
+        entity_id: EntityId,
+    ) -> Result<(), HashIndexError> {
+        let mut indices = self.indices.write();
+        if let Some(index) = indices
+            .get_mut(collection)
+            .and_then(|indexes| indexes.get_mut(index_name))
+        {
+            index.insert_slice(key, entity_id)
+        } else {
+            Err(HashIndexError::MissingIndex {
+                collection: collection.to_string(),
+                name: index_name.to_string(),
+            })
+        }
+    }
+
     /// Insert a batch of `(key, entity_id)` entries into one named index under
     /// a single write-lock acquisition.
     pub fn with_index_mut<R>(

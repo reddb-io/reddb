@@ -659,7 +659,7 @@ where
 {
     let mut stream = tokio::io::BufWriter::with_capacity(
         64 * 1024,
-        tokio::io::BufReader::with_capacity(8 * 1024, stream),
+        tokio::io::BufReader::with_capacity(64 * 1024, stream),
     );
     let mut prepared: HashMap<String, PgPreparedStatement> = HashMap::new();
     let mut portals: HashMap<String, PgPortal> = HashMap::new();

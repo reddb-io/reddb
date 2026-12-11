@@ -728,7 +728,20 @@ impl UnifiedEntity {
     pub fn new(id: EntityId, kind: EntityKind, data: EntityData) -> Self {
         let now = current_unix_secs();
         let field_bloom = compute_entity_field_bloom(&data);
+        Self::new_at_with_bloom(id, kind, data, now, field_bloom)
+    }
 
+    /// Batch constructor with precomputed timestamp and field-name bloom mask
+    /// (avoids `N` `SystemTime::now()` syscalls and `N` identical schema bloom
+    /// passes during bulk/COPY ingestion).
+    #[inline]
+    pub fn new_at_with_bloom(
+        id: EntityId,
+        kind: EntityKind,
+        data: EntityData,
+        now: u64,
+        field_bloom: u64,
+    ) -> Self {
         Self {
             id,
             logical_id_raw: 0,
@@ -744,6 +757,20 @@ impl UnifiedEntity {
             xmax: 0,
             aux: None,
         }
+    }
+
+    /// Compute the 64-bit field-name bloom mask for a known columnar schema.
+    #[inline]
+    pub fn schema_field_bloom(schema: &[String]) -> u64 {
+        schema
+            .iter()
+            .fold(0u64, |acc, k| acc | field_name_bloom(k.as_str()))
+    }
+
+    /// Current Unix timestamp in seconds (for hoisting across batch inserts).
+    #[inline]
+    pub fn now_unix_secs() -> u64 {
+        current_unix_secs()
     }
 
     /// MVCC visibility check (Phase 2.3 PG parity).

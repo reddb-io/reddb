@@ -1293,6 +1293,11 @@ impl BlobCache {
     }
 
     pub(crate) fn try_invalidate_namespace(&self, namespace: &str) -> Result<bool, CacheError> {
+        if !self.namespace_exists(namespace)
+            && !self.pending_namespace_fences.read().contains(namespace)
+        {
+            return Ok(false);
+        }
         let _publication = self
             .internal_store
             .as_ref()
@@ -1780,7 +1785,7 @@ impl BlobCache {
         Ok(())
     }
 
-    fn namespace_exists(&self, namespace: &str) -> bool {
+    pub(crate) fn namespace_exists(&self, namespace: &str) -> bool {
         self.namespaces.read().contains(namespace)
             || self
                 .l2

@@ -1168,6 +1168,72 @@ impl GrowingSegment {
         Some(postimage)
     }
 
+    /// Zero-clone variant of [`Self::set_xmax_in_place`] for compact bulk
+    /// `DELETE` paths that log `BulkStampXmax` instead of cloning postimages.
+    /// Returns `true` if `id` was present in this growing segment and stamped.
+    pub fn set_xmax_in_place_no_clone(
+        &mut self,
+        id: EntityId,
+        stamp: u64,
+        branch_epoch: Option<u64>,
+        record_dirty: bool,
+    ) -> bool {
+        if !self.state.is_writable() || (!self.deleted.is_empty() && self.deleted.contains_key(&id))
+        {
+            return false;
+        }
+        let slot: Option<&mut UnifiedEntity> = if self.use_flat {
+            let raw = id.raw();
+            if raw >= self.base_entity_id {
+                let idx = (raw - self.base_entity_id) as usize;
+                if let Some(s) = self.flat_entities.get_mut(idx).filter(|s| s.id == id) {
+                    Some(s)
+                } else {
+                    self.entities.get_mut(&id)
+                }
+            } else {
+                self.entities.get_mut(&id)
+            }
+        } else {
+            self.entities.get_mut(&id)
+        };
+        let Some(slot) = slot else {
+            return false;
+        };
+        let old_included = RowCount::includes(slot);
+        if let Some(epoch) = branch_epoch {
+            slot.set_branch_xmax(epoch, stamp);
+        } else {
+            slot.set_xmax(stamp);
+        }
+        if !self.row_count.unavailable {
+            self.row_count.rows -= u64::from(old_included);
+            self.row_count.add(slot);
+        }
+        if record_dirty {
+            self.mark_checkpoint_entity_dirty(id);
+        }
+        true
+    }
+
+    /// Mark checkpoint delta tracking as overflowed in one O(1) update when a
+    /// bulk mutation exceeds `CHECKPOINT_MUTATIONS_MAX`.
+    pub fn mark_checkpoint_mutations_overflow(&mut self) {
+        self.checkpoint_revision = self
+            .checkpoint_revision
+            .checked_add(1)
+            .expect("segment mutation counter must not overflow");
+        self.checkpoint_mutation_floor = self.checkpoint_revision;
+        self.checkpoint_latest_mutations.clear();
+        self.checkpoint_mutations.clear();
+    }
+
+    /// Inherent borrowed lookup on a growing segment (avoids importing `UnifiedSegment`).
+    #[inline]
+    pub fn get_ref(&self, id: EntityId) -> Option<&UnifiedEntity> {
+        <Self as UnifiedSegment>::get(self, id)
+    }
+
     pub fn finish_xmax_batch(&mut self) {
         self.publish_count();
         self.last_write_at = current_unix_secs();
@@ -2200,6 +2266,37 @@ impl GrowingSegment {
         now.saturating_sub(self.last_write_at)
     }
 
+    /// If `ids` matches a contiguous slice inside `flat_entities` (the 99.99%
+    /// bulk-insert case), return that slice directly for lock-free parallel WAL
+    /// serialization without per-row segment lookups.
+    pub fn flat_slice_for_contiguous_ids(&self, ids: &[EntityId]) -> Option<&[UnifiedEntity]> {
+        if !self.use_flat || ids.is_empty() {
+            return None;
+        }
+        let first = ids[0].raw();
+        if first < self.base_entity_id {
+            return None;
+        }
+        let start = (first - self.base_entity_id) as usize;
+        let end = start.checked_add(ids.len())?;
+        let slice = self.flat_entities.get(start..end)?;
+        // Spot-check first/last and verify monotonicity of ids + stored slice.
+        if slice[0].id.raw() != first
+            || slice[ids.len() - 1].id.raw() != first + ids.len() as u64 - 1
+        {
+            return None;
+        }
+        if ids
+            .iter()
+            .zip(slice.iter())
+            .all(|(expected, stored)| stored.id == *expected)
+        {
+            Some(slice)
+        } else {
+            None
+        }
+    }
+
     /// Turbo bulk insert — minimal allocations per entity.
     ///
     /// Optimizations vs normal insert:
@@ -2217,12 +2314,46 @@ impl GrowingSegment {
         }
 
         let previous_len = self.live_entity_count();
+        let has_deleted = !self.deleted.is_empty();
         for entity in &entities {
-            if self.deleted.contains_key(&entity.id) {
+            if has_deleted && self.deleted.contains_key(&entity.id) {
                 self.row_count.unavailable = true;
             }
             self.row_count.add(entity);
-            self.mark_checkpoint_entity_dirty(entity.id);
+        }
+        // Batch checkpoint dirty-ID tracking: when a bulk batch exceeds
+        // `CHECKPOINT_MUTATIONS_MAX` (8,192), evicting 16,808 entries one-by-one
+        // performs ~84k HashMap ops only to retain the trailing 8,192 IDs.
+        if !self.track_checkpoint_mutations {
+            self.checkpoint_revision = self
+                .checkpoint_revision
+                .checked_add(entities.len() as u64)
+                .expect("segment mutation counter must not overflow");
+            self.checkpoint_mutation_floor = self.checkpoint_revision;
+        } else if entities.len() > CHECKPOINT_MUTATIONS_MAX {
+            let n = entities.len();
+            let new_rev = self
+                .checkpoint_revision
+                .checked_add(n as u64)
+                .expect("segment mutation counter must not overflow");
+            let keep_start = n - CHECKPOINT_MUTATIONS_MAX;
+            let floor_rev = new_rev - CHECKPOINT_MUTATIONS_MAX as u64;
+            self.checkpoint_revision = new_rev;
+            self.checkpoint_mutation_floor = self.checkpoint_mutation_floor.max(floor_rev);
+            self.checkpoint_mutations.clear();
+            self.checkpoint_latest_mutations.clear();
+            self.checkpoint_mutations.reserve(CHECKPOINT_MUTATIONS_MAX);
+            self.checkpoint_latest_mutations
+                .reserve(CHECKPOINT_MUTATIONS_MAX);
+            for (offset, entity) in entities[keep_start..].iter().enumerate() {
+                let rev = floor_rev + offset as u64 + 1;
+                self.checkpoint_latest_mutations.insert(entity.id, rev);
+                self.checkpoint_mutations.push_back((rev, entity.id));
+            }
+        } else {
+            for entity in &entities {
+                self.mark_checkpoint_entity_dirty(entity.id);
+            }
         }
 
         if let Some(index) = self.key_lookup.as_mut() {

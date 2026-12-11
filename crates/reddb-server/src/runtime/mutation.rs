@@ -345,6 +345,8 @@ impl<'rt> MutationEngine<'rt> {
             Vec::new()
         };
         let mut entities: Vec<UnifiedEntity> = Vec::with_capacity(n);
+        let batch_now = UnifiedEntity::now_unix_secs();
+        let batch_bloom = UnifiedEntity::schema_field_bloom(&target_schema);
         for values in rows {
             if has_secondary_indexes {
                 let mut snap = Vec::with_capacity(indexed_slots.len());
@@ -363,13 +365,15 @@ impl<'rt> MutationEngine<'rt> {
             };
             let mut row = RowData::new(columns);
             row.schema = Some(Arc::clone(&target_schema));
-            let mut entity = UnifiedEntity::new(
+            let mut entity = UnifiedEntity::new_at_with_bloom(
                 EntityId::new(0),
                 EntityKind::TableRow {
                     table: Arc::clone(&table_arc),
                     row_id: 0,
                 },
                 EntityData::Row(row),
+                batch_now,
+                batch_bloom,
             );
             entity.set_xmin(current_xid);
             entities.push(entity);

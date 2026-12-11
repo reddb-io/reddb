@@ -328,6 +328,11 @@ pub struct Pager<F: VfsFile, W: WalBarrier> {
     config: PagerConfig,
     /// Dirty flag for header
     header_dirty: Mutex<bool>,
+    /// Number of superblock slots (0..=PAGED_SUPERBLOCK_SLOT_COUNT) already
+    /// durably mirrored with the exact current `header` state. Reset to 0 on
+    /// any header mutation or dirty mark so `sync_recovered_allocator` writes
+    /// only the remaining slots instead of redundantly syncing both copies.
+    superblock_slots_synced: std::sync::atomic::AtomicU8,
     wal: W,
 }
 
@@ -405,6 +410,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             superblock_publication: Mutex::new(()),
             config,
             header_dirty: Mutex::new(false),
+            superblock_slots_synced: std::sync::atomic::AtomicU8::new(0),
             wal,
         };
         if create {
@@ -530,6 +536,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         let mut slot = superblock_slot_image(header_page.as_bytes());
         self.write_superblock_slot(&mut slot, 0, 1)?;
         self.write_superblock_slot(&mut slot, 1, 2)?;
+        self.superblock_slots_synced.store(
+            reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT as u8,
+            std::sync::atomic::Ordering::Release,
+        );
 
         // Sync to disk
         self.sync()?;
@@ -539,6 +549,8 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
 
     /// Acquire a write lock on the header RwLock, mapping poison errors.
     fn header_write(&self) -> Result<std::sync::RwLockWriteGuard<'_, DatabaseHeader>, PagerError> {
+        self.superblock_slots_synced
+            .store(0, std::sync::atomic::Ordering::Release);
         self.header.write().map_err(|_| PagerError::LockPoisoned)
     }
 
@@ -647,6 +659,8 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .superblock_publication
             .lock()
             .map_err(|_| PagerError::LockPoisoned)?;
+        self.superblock_slots_synced
+            .store(0, std::sync::atomic::Ordering::Release);
         self.commit_superblock_locked(mutate)
     }
 
@@ -913,12 +927,24 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             return Err(PagerError::ReadOnly);
         }
 
+        let _publication = self
+            .superblock_publication
+            .lock()
+            .map_err(|_| PagerError::LockPoisoned)?;
         let header = self.header_read()?.clone();
-        self.commit_superblock(|image| {
+        self.commit_superblock_locked(|image| {
             reddb_file::encode_database_header(image, &header)
                 .map_err(|err| PagerError::InvalidDatabase(err.to_string()))
         })?;
         *self.header_dirty_lock()? = false;
+        let prev = self
+            .superblock_slots_synced
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.superblock_slots_synced.store(
+            prev.saturating_add(1)
+                .min(reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT as u8),
+            std::sync::atomic::Ordering::Release,
+        );
 
         Ok(())
     }
@@ -1451,6 +1477,8 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         freelist.free(page_id);
 
         *self.header_dirty_lock()? = true;
+        self.superblock_slots_synced
+            .store(0, std::sync::atomic::Ordering::Release);
 
         Ok(())
     }
@@ -1502,13 +1530,33 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         retained: &[u32],
         released: &[u32],
     ) -> Result<(), PagerError> {
+        self.complete_deferred_publication_inner(retained, released, true)
+    }
+
+    /// Same as [`Self::complete_deferred_publication`], when the caller has
+    /// already durably journaled `released` via [`Self::record_retirement_intent`]
+    /// in the same ownership epoch before catalog publication.
+    pub fn complete_deferred_publication_already_retired(
+        &self,
+        retained: &[u32],
+        released: &[u32],
+    ) -> Result<(), PagerError> {
+        self.complete_deferred_publication_inner(retained, released, false)
+    }
+
+    fn complete_deferred_publication_inner(
+        &self,
+        retained: &[u32],
+        released: &[u32],
+        record_retirement_wal: bool,
+    ) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         let mut deferred = self
             .deferred_reclamation
             .lock()
             .map_err(|_| PagerError::LockPoisoned)?;
         if !released.is_empty() {
-            self.free_retired_pages(released)?;
+            self.free_retired_pages_inner(released, record_retirement_wal)?;
         }
         for id in released {
             deferred.pending.remove(id);
@@ -1540,6 +1588,21 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     /// Return a fully validated, unpublished tree generation in one allocator
     /// mutation. Call only after its removal from the manifest is durable.
     pub fn free_retired_pages(&self, pages: &[u32]) -> Result<(), PagerError> {
+        self.free_retired_pages_inner(pages, true)
+    }
+
+    /// Same as [`Self::free_retired_pages`], when the caller has already
+    /// durably journaled every page in `pages` via [`Self::record_retirement_intent`]
+    /// in the same ownership epoch prior to manifest publication.
+    pub fn free_already_retired_pages(&self, pages: &[u32]) -> Result<(), PagerError> {
+        self.free_retired_pages_inner(pages, false)
+    }
+
+    fn free_retired_pages_inner(
+        &self,
+        pages: &[u32],
+        record_retirement_wal: bool,
+    ) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
         if self.config.read_only {
@@ -1602,12 +1665,16 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
             trunk_id = next.unwrap_or(0);
         }
-        self.record_ownership(|wal| wal.retire_pages(pages))?;
+        if record_retirement_wal {
+            self.record_ownership(|wal| wal.retire_pages(pages))?;
+        }
         for id in pages {
             self.cache.remove(*id);
         }
         freelist.free_batch(pages);
         *self.header_dirty_lock()? = true;
+        self.superblock_slots_synced
+            .store(0, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -1688,6 +1755,8 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
             freelist.free_batch(&missing);
             *self.header_dirty_lock()? = true;
+            self.superblock_slots_synced
+                .store(0, std::sync::atomic::Ordering::Release);
         }
         Ok(())
     }
@@ -1729,16 +1798,28 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 .superblock_publication
                 .lock()
                 .map_err(|_| PagerError::LockPoisoned)?;
-            let header = self.header_read()?.clone();
-            for _ in 0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
-                self.commit_superblock_locked(|image| {
-                    reddb_file::encode_database_header(image, &header)
-                        .map_err(|error| PagerError::InvalidDatabase(error.to_string()))
-                })?;
+            let synced = self
+                .superblock_slots_synced
+                .load(std::sync::atomic::Ordering::Acquire) as usize;
+            let remaining = reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT.saturating_sub(synced);
+            if remaining > 0 {
+                let header = self.header_read()?.clone();
+                for _ in 0..remaining {
+                    self.commit_superblock_locked(|image| {
+                        reddb_file::encode_database_header(image, &header)
+                            .map_err(|error| PagerError::InvalidDatabase(error.to_string()))
+                    })?;
+                }
+                self.superblock_slots_synced.store(
+                    reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT as u8,
+                    std::sync::atomic::Ordering::Release,
+                );
             }
             Ok(())
         })();
         if result.is_err() {
+            self.superblock_slots_synced
+                .store(0, std::sync::atomic::Ordering::Release);
             self.writeback_failed
                 .store(true, std::sync::atomic::Ordering::Release);
         }
@@ -2119,6 +2200,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                         .map_err(|error| PagerError::InvalidDatabase(error.to_string()))
                 })?;
             }
+            self.superblock_slots_synced.store(
+                reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT as u8,
+                std::sync::atomic::Ordering::Release,
+            );
         }
 
         if new_page_count < old_page_count {
@@ -2300,9 +2385,15 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 })?;
             }
             *self.header_dirty_lock()? = false;
+            self.superblock_slots_synced.store(
+                reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT as u8,
+                std::sync::atomic::Ordering::Release,
+            );
             Ok(())
         })();
         if result.is_err() {
+            self.superblock_slots_synced
+                .store(0, std::sync::atomic::Ordering::Release);
             self.writeback_failed
                 .store(true, std::sync::atomic::Ordering::Release);
         }

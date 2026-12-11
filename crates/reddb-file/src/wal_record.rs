@@ -252,7 +252,8 @@ pub fn encode_main_wal_commit_batch_with_visitor(
     term: u64,
     visit: impl FnMut(u64, &[u8]) -> io::Result<()>,
 ) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+    let payload_est: usize = actions.iter().map(|a| a.len() + 4).sum();
+    let mut bytes = Vec::with_capacity(payload_est + 64);
     encode_main_wal_record_frame_into(
         MainWalRecordFrameRef::TxCommitBatch { tx_id, actions },
         term,

@@ -422,6 +422,7 @@ mod write_adapter {
                     if check_intra_batch {
                         batch_sig_buf.clear();
                     }
+                    let need_signatures = check_intra_batch || !has_unique_target[key_index];
                     let mut skip_rule = false;
                     for (ci, column) in rule.columns.iter().enumerate() {
                         match row
@@ -442,16 +443,18 @@ mod write_adapter {
                                 break;
                             }
                             Some(value) => {
-                                let sig = value_signature(value);
-                                if check_intra_batch {
-                                    if ci > 0 {
-                                        batch_sig_buf.push('|');
+                                if need_signatures {
+                                    let sig = value_signature(value);
+                                    if check_intra_batch {
+                                        if ci > 0 {
+                                            batch_sig_buf.push('|');
+                                        }
+                                        batch_sig_buf.push_str(column);
+                                        batch_sig_buf.push('=');
+                                        batch_sig_buf.push_str(&sig);
                                     }
-                                    batch_sig_buf.push_str(column);
-                                    batch_sig_buf.push('=');
-                                    batch_sig_buf.push_str(&sig);
+                                    signatures.push(sig);
                                 }
-                                signatures.push(sig);
                             }
                         }
                     }
@@ -598,15 +601,39 @@ mod write_adapter {
 
             for (key_index, rule) in rules.iter().enumerate() {
                 let slots = &rule_slots[key_index];
-                // Fast single-column integral intra-batch set (0 heap allocs
-                // for BIGINT / INTEGER primary keys!).
                 let single_slot = if slots.len() == 1 { slots[0] } else { None };
-                let mut seen_i64: Option<std::collections::HashMap<i64, usize>> =
-                    if check_intra_batch && single_slot.is_some() {
-                        Some(std::collections::HashMap::with_capacity(rows.len()))
-                    } else {
-                        None
-                    };
+                // Hoist the existing-row check for single-column unique-indexed rules
+                // out of the per-row loop (1 read lock instead of N x 6 locks).
+                if let Some(slot) = single_slot {
+                    if has_existing_rows && has_unique_target[key_index] {
+                        if self
+                            .runtime
+                            .unique_conflict_for_columnar_column(
+                                self.collection,
+                                &rule.columns[0],
+                                slot,
+                                rows,
+                            )?
+                            .is_some()
+                        {
+                            return Err(row_uniqueness_error(rule, self.collection).into());
+                        }
+                    }
+                }
+                // Monotonic i64 fast path: zero allocation & zero SipHash while
+                // integer/bigint keys strictly increase; lazily materializes
+                // HashMap<i64, usize> (or byte map) only on out-of-order / non-int rows.
+                enum SingleIntraBatch {
+                    Disabled,
+                    MonotonicI64(Option<(i64, usize)>),
+                    MapI64(std::collections::HashMap<i64, usize>),
+                    MapBytes(std::collections::HashMap<Vec<u8>, usize>),
+                }
+                let mut single_intra = if check_intra_batch && single_slot.is_some() {
+                    SingleIntraBatch::MonotonicI64(None)
+                } else {
+                    SingleIntraBatch::Disabled
+                };
                 let mut seen_bytes: std::collections::HashMap<Vec<u8>, usize> =
                     if check_intra_batch && single_slot.is_none() {
                         std::collections::HashMap::with_capacity(rows.len())
@@ -629,15 +656,26 @@ mod write_adapter {
                             }
                             Some(Value::Null) | None => continue,
                             Some(val) => {
-                                if has_existing_rows {
-                                    if has_unique_target[key_index] {
-                                        if self
-                                            .runtime
-                                            .unique_conflict_for_single_column_value(
-                                                self.collection,
-                                                &rule.columns[0],
-                                                val,
-                                            )?
+                                if has_existing_rows && !has_unique_target[key_index] {
+                                    signatures.clear();
+                                    signatures.push(value_signature(val));
+                                    if let (Some(ref mgr), Some(ref snaps), Some(ref own)) =
+                                        (&manager, &snapshot_manager, &own_xids)
+                                    {
+                                        if mgr
+                                            .find_unique_key_conflict(
+                                                &columns,
+                                                key_index,
+                                                &signatures,
+                                                None,
+                                                &|entity| {
+                                                    snaps.row_reserves_unique_key(
+                                                        entity.xmin,
+                                                        entity.xmax,
+                                                        own,
+                                                    )
+                                                },
+                                            )
                                             .is_some()
                                         {
                                             return Err(row_uniqueness_error(
@@ -646,82 +684,152 @@ mod write_adapter {
                                             )
                                             .into());
                                         }
-                                    } else {
-                                        signatures.clear();
-                                        signatures.push(value_signature(val));
-                                        if let (Some(ref mgr), Some(ref snaps), Some(ref own)) =
-                                            (&manager, &snapshot_manager, &own_xids)
-                                        {
-                                            if mgr
-                                                .find_unique_key_conflict(
-                                                    &columns,
-                                                    key_index,
-                                                    &signatures,
-                                                    None,
-                                                    &|entity| {
-                                                        snaps.row_reserves_unique_key(
-                                                            entity.xmin,
-                                                            entity.xmax,
-                                                            own,
-                                                        )
-                                                    },
-                                                )
-                                                .is_some()
-                                            {
-                                                return Err(row_uniqueness_error(
-                                                    rule,
-                                                    self.collection,
-                                                )
-                                                .into());
-                                            }
-                                        }
                                     }
                                 }
-                                if check_intra_batch {
-                                    if let Some(ref mut map_i64) = seen_i64 {
-                                        match *val {
-                                            Value::BigInt(n) | Value::Integer(n) => {
-                                                if let Some(prev) = map_i64.insert(n, row_index) {
+                                match &mut single_intra {
+                                    SingleIntraBatch::Disabled => {}
+                                    SingleIntraBatch::MonotonicI64(max_seen) => match *val {
+                                        Value::BigInt(n) | Value::Integer(n) => {
+                                            if let Some((prev_n, prev_idx)) = *max_seen {
+                                                if n > prev_n {
+                                                    *max_seen = Some((n, row_index));
+                                                } else if n == prev_n {
                                                     return Err(crate::RedDBError::Query(format!(
                                                         "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
                                                         rule.name,
                                                         self.collection,
-                                                        prev + 1,
+                                                        prev_idx + 1,
                                                         row_index + 1
                                                     )));
+                                                } else {
+                                                    let mut map =
+                                                        std::collections::HashMap::with_capacity(
+                                                            rows.len(),
+                                                        );
+                                                    for (p_idx, prior) in
+                                                        rows[..row_index].iter().enumerate()
+                                                    {
+                                                        if let Some(
+                                                            Value::BigInt(p) | Value::Integer(p),
+                                                        ) = prior.get(slot)
+                                                        {
+                                                            map.insert(*p, p_idx);
+                                                        }
+                                                    }
+                                                    if let Some(prev) = map.insert(n, row_index) {
+                                                        return Err(crate::RedDBError::Query(
+                                                            format!(
+                                                                "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                                                rule.name,
+                                                                self.collection,
+                                                                prev + 1,
+                                                                row_index + 1
+                                                            ),
+                                                        ));
+                                                    }
+                                                    single_intra = SingleIntraBatch::MapI64(map);
                                                 }
-                                                continue;
-                                            }
-                                            _ => {
-                                                // Mixed or non-integer column: migrate existing i64s into byte map.
-                                                seen_bytes.reserve(
-                                                    map_i64.len() + rows.len() - row_index,
-                                                );
-                                                for (&k, &idx) in map_i64.iter() {
-                                                    let mut b = Vec::with_capacity(9);
-                                                    b.push(1);
-                                                    b.extend_from_slice(&k.to_le_bytes());
-                                                    seen_bytes.insert(b, idx);
-                                                }
-                                                seen_i64 = None;
+                                            } else {
+                                                *max_seen = Some((n, row_index));
                                             }
                                         }
-                                    }
-                                    key_buf.clear();
-                                    key_buf.push(value_type_tag(val));
-                                    let encoded =
-                                        crate::runtime::value_to_bytes_cow(val, &mut stack);
-                                    key_buf.extend_from_slice(&encoded);
-                                    if let Some(prev) =
-                                        seen_bytes.insert(key_buf.clone(), row_index)
-                                    {
-                                        return Err(crate::RedDBError::Query(format!(
-                                            "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
-                                            rule.name,
-                                            self.collection,
-                                            prev + 1,
-                                            row_index + 1
-                                        )));
+                                        _ => {
+                                            let mut map = std::collections::HashMap::with_capacity(
+                                                rows.len(),
+                                            );
+                                            for (p_idx, prior) in
+                                                rows[..row_index].iter().enumerate()
+                                            {
+                                                if let Some(p) = prior.get(slot) {
+                                                    if !matches!(p, Value::Null) {
+                                                        let mut b = Vec::with_capacity(17);
+                                                        b.push(value_type_tag(p));
+                                                        let enc =
+                                                            crate::runtime::value_to_bytes_cow(
+                                                                p, &mut stack,
+                                                            );
+                                                        b.extend_from_slice(&enc);
+                                                        map.insert(b, p_idx);
+                                                    }
+                                                }
+                                            }
+                                            key_buf.clear();
+                                            key_buf.push(value_type_tag(val));
+                                            let enc =
+                                                crate::runtime::value_to_bytes_cow(val, &mut stack);
+                                            key_buf.extend_from_slice(&enc);
+                                            if let Some(prev) =
+                                                map.insert(key_buf.clone(), row_index)
+                                            {
+                                                return Err(crate::RedDBError::Query(format!(
+                                                    "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                                    rule.name,
+                                                    self.collection,
+                                                    prev + 1,
+                                                    row_index + 1
+                                                )));
+                                            }
+                                            single_intra = SingleIntraBatch::MapBytes(map);
+                                        }
+                                    },
+                                    SingleIntraBatch::MapI64(map_i64) => match *val {
+                                        Value::BigInt(n) | Value::Integer(n) => {
+                                            if let Some(prev) = map_i64.insert(n, row_index) {
+                                                return Err(crate::RedDBError::Query(format!(
+                                                    "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                                    rule.name,
+                                                    self.collection,
+                                                    prev + 1,
+                                                    row_index + 1
+                                                )));
+                                            }
+                                        }
+                                        _ => {
+                                            let mut map = std::collections::HashMap::with_capacity(
+                                                map_i64.len() + rows.len() - row_index,
+                                            );
+                                            for (&k, &idx) in map_i64.iter() {
+                                                let mut b = Vec::with_capacity(9);
+                                                b.push(1);
+                                                b.extend_from_slice(&k.to_le_bytes());
+                                                map.insert(b, idx);
+                                            }
+                                            key_buf.clear();
+                                            key_buf.push(value_type_tag(val));
+                                            let enc =
+                                                crate::runtime::value_to_bytes_cow(val, &mut stack);
+                                            key_buf.extend_from_slice(&enc);
+                                            if let Some(prev) =
+                                                map.insert(key_buf.clone(), row_index)
+                                            {
+                                                return Err(crate::RedDBError::Query(format!(
+                                                    "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                                    rule.name,
+                                                    self.collection,
+                                                    prev + 1,
+                                                    row_index + 1
+                                                )));
+                                            }
+                                            single_intra = SingleIntraBatch::MapBytes(map);
+                                        }
+                                    },
+                                    SingleIntraBatch::MapBytes(map_bytes) => {
+                                        key_buf.clear();
+                                        key_buf.push(value_type_tag(val));
+                                        let enc =
+                                            crate::runtime::value_to_bytes_cow(val, &mut stack);
+                                        key_buf.extend_from_slice(&enc);
+                                        if let Some(prev) =
+                                            map_bytes.insert(key_buf.clone(), row_index)
+                                        {
+                                            return Err(crate::RedDBError::Query(format!(
+                                                "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                                rule.name,
+                                                self.collection,
+                                                prev + 1,
+                                                row_index + 1
+                                            )));
+                                        }
                                     }
                                 }
                             }

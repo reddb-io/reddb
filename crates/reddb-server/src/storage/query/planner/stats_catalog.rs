@@ -47,6 +47,11 @@ pub(crate) struct PersistedPlannerStats {
 
 pub(crate) fn analyze_collection(store: &UnifiedStore, table: &str) -> Option<AnalyzedTableStats> {
     let manager = store.get_collection(table)?;
+    if let Some(schema) = manager.column_schema() {
+        if let Some(stats) = analyze_schema_collection(table, &manager, &schema) {
+            return Some(stats);
+        }
+    }
     let mut row_count = 0usize;
     let mut total_bytes = 0usize;
     let mut names = BTreeSet::new();
@@ -77,6 +82,81 @@ pub(crate) fn analyze_collection(store: &UnifiedStore, table: &str) -> Option<An
             })
         })
         .collect();
+    Some(AnalyzedTableStats {
+        table: table.to_string(),
+        row_count: row_count as u64,
+        avg_row_size: total_bytes.checked_div(row_count).unwrap_or(0) as u64,
+        page_count: (row_count as u64 / DEFAULT_ROWS_PER_PAGE).max(1),
+        columns,
+    })
+}
+
+fn analyze_schema_collection(
+    table: &str,
+    manager: &reddb_engine::storage::manager::SegmentManager,
+    schema: &Arc<Vec<String>>,
+) -> Option<AnalyzedTableStats> {
+    let expected_rows = manager.count();
+    let sample_all = expected_rows <= DEFAULT_SAMPLE_TARGET;
+    let samples = if sample_all {
+        Vec::new()
+    } else {
+        sample_indices(expected_rows, DEFAULT_SAMPLE_TARGET)
+    };
+    let schema_name_bytes: usize = schema.iter().map(String::len).sum();
+    let mut analyzers: Vec<ColumnAnalyzer> = schema
+        .iter()
+        .map(|name| ColumnAnalyzer::new(name.as_str()))
+        .collect();
+    let mut row_count = 0usize;
+    let mut total_bytes = 0usize;
+    let mut sample_pos = 0usize;
+    let mut homogeneous = true;
+    manager.for_each_entity(|entity| {
+        let EntityData::Row(row) = &entity.data else {
+            homogeneous = false;
+            return false;
+        };
+        if row.named.is_some()
+            || !row
+                .schema
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, schema) && row.columns.len() == schema.len())
+        {
+            homogeneous = false;
+            return false;
+        }
+        let sampled = if sample_all {
+            true
+        } else if sample_pos < samples.len() && samples[sample_pos] == row_count {
+            sample_pos += 1;
+            true
+        } else {
+            false
+        };
+        row_count += 1;
+        total_bytes = total_bytes.saturating_add(schema_name_bytes);
+        for (analyzer, value) in analyzers.iter_mut().zip(row.columns.iter()) {
+            total_bytes = total_bytes.saturating_add(approximate_value_size(value));
+            analyzer.observe(Some(value), sampled);
+        }
+        true
+    });
+    if !homogeneous {
+        return None;
+    }
+    if row_count == 0 {
+        return Some(AnalyzedTableStats {
+            table: table.to_string(),
+            row_count: 0,
+            avg_row_size: 0,
+            page_count: 1,
+            columns: Vec::new(),
+        });
+    }
+    let mut columns: Vec<AnalyzedColumnStats> =
+        analyzers.into_iter().map(ColumnAnalyzer::finish).collect();
+    columns.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     Some(AnalyzedTableStats {
         table: table.to_string(),
         row_count: row_count as u64,
@@ -118,6 +198,9 @@ pub(crate) fn analyze_entity_fields(
 
 pub(crate) fn persist_table_stats(store: &UnifiedStore, stats: &AnalyzedTableStats) {
     let _ = store.get_or_create_collection(STATS_COLLECTION);
+    if persisted_table_stats_match(store, stats) {
+        return;
+    }
     clear_existing_table_stats(store, &stats.table);
     insert_stats_row(
         store,
@@ -316,102 +399,148 @@ pub(crate) fn analyze_column_scan(
     )
 }
 
+struct ColumnAnalyzer {
+    name: String,
+    null_count: u64,
+    distinct: Option<HashSet<u64>>,
+    cardinality: crate::storage::primitives::HyperLogLog,
+    min_key: Option<CanonicalKey>,
+    min_value: Option<Value>,
+    max_key: Option<CanonicalKey>,
+    max_value: Option<Value>,
+    bounds_fit: bool,
+    sample_for_hist: Vec<ColumnValue>,
+    sample_counts: HashMap<ColumnValue, u64>,
+    histogram_bytes: usize,
+}
+
+impl ColumnAnalyzer {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            null_count: 0,
+            distinct: Some(HashSet::new()),
+            cardinality: crate::storage::primitives::HyperLogLog::new(),
+            min_key: None,
+            min_value: None,
+            max_key: None,
+            max_value: None,
+            bounds_fit: true,
+            sample_for_hist: Vec::new(),
+            sample_counts: HashMap::new(),
+            histogram_bytes: 0,
+        }
+    }
+
+    fn observe(&mut self, value: Option<&Value>, sampled: bool) {
+        match value {
+            Some(Value::Null) | None => self.null_count += 1,
+            Some(value) => {
+                let mut hash = DefaultHasher::new();
+                value.hash(&mut hash);
+                let fingerprint = hash.finish();
+                self.cardinality.add(&fingerprint.to_le_bytes());
+                if let Some(values) = self.distinct.as_mut() {
+                    values.insert(fingerprint);
+                    if values.len() > DEFAULT_SAMPLE_TARGET {
+                        self.distinct = None;
+                    }
+                }
+                let bytes = approximate_value_size(value);
+                if bytes > MAX_STAT_VALUE_BYTES {
+                    self.bounds_fit = false;
+                    self.min_key = None;
+                    self.min_value = None;
+                    self.max_key = None;
+                    self.max_value = None;
+                }
+                if let Some(key) = self
+                    .bounds_fit
+                    .then(|| value_to_canonical_key(value))
+                    .flatten()
+                {
+                    if self.min_key.as_ref().is_none_or(|current| key < *current) {
+                        self.min_key = Some(key.clone());
+                        self.min_value = Some(value.clone());
+                    }
+                    if self.max_key.as_ref().is_none_or(|current| key > *current) {
+                        self.max_key = Some(key);
+                        self.max_value = Some(value.clone());
+                    }
+                }
+                if sampled
+                    && bytes <= MAX_HISTOGRAM_SAMPLE_BYTES.saturating_sub(self.histogram_bytes)
+                {
+                    if let Some(hist_value) = value_to_histogram_value(value) {
+                        self.histogram_bytes += bytes;
+                        self.sample_for_hist.push(hist_value.clone());
+                        *self.sample_counts.entry(hist_value).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> AnalyzedColumnStats {
+        let histogram = if self.sample_for_hist.is_empty() {
+            None
+        } else {
+            Some(Histogram::equi_depth_from_sample(
+                self.sample_for_hist.clone(),
+                DEFAULT_BUCKETS.min(self.sample_for_hist.len()),
+            ))
+        };
+
+        let mcv = if self.sample_counts.is_empty() {
+            None
+        } else {
+            let mut items = self.sample_counts.into_iter().collect::<Vec<_>>();
+            items.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+            items.truncate(DEFAULT_MCV_SIZE);
+            let total = self.sample_for_hist.len() as f64;
+            Some(MostCommonValues::new(
+                items
+                    .into_iter()
+                    .map(|(value, count)| (value, count as f64 / total))
+                    .collect(),
+            ))
+        };
+
+        AnalyzedColumnStats {
+            name: self.name,
+            distinct_count: self
+                .distinct
+                .map_or_else(|| self.cardinality.count(), |values| values.len() as u64),
+            null_count: self.null_count,
+            min_value: self.min_value,
+            max_value: self.max_value,
+            histogram,
+            mcv,
+        }
+    }
+}
+
 fn analyze_column_values(
     column: &str,
     sample_indices: &[usize],
     scan: impl FnOnce(&mut dyn FnMut(Option<&Value>)),
 ) -> AnalyzedColumnStats {
-    let mut null_count = 0u64;
-    let mut distinct = Some(HashSet::<u64>::new());
-    let mut cardinality = crate::storage::primitives::HyperLogLog::new();
-    let mut min_key: Option<CanonicalKey> = None;
-    let mut min_value: Option<Value> = None;
-    let mut max_key: Option<CanonicalKey> = None;
-    let mut max_value: Option<Value> = None;
-    let mut bounds_fit = true;
-    let mut sample_for_hist = Vec::new();
-    let mut sample_counts = HashMap::<ColumnValue, u64>::new();
-    let mut histogram_bytes = 0usize;
+    let mut analyzer = ColumnAnalyzer::new(column);
     let mut row = 0usize;
+    let mut sample_pos = 0usize;
 
     scan(&mut |value| {
-        let sampled = sample_indices.binary_search(&row).is_ok();
+        let sampled = if sample_pos < sample_indices.len() && sample_indices[sample_pos] == row {
+            sample_pos += 1;
+            true
+        } else {
+            false
+        };
         row += 1;
-        match value {
-            Some(Value::Null) | None => null_count += 1,
-            Some(value) => {
-                let mut hash = DefaultHasher::new();
-                value.hash(&mut hash);
-                let fingerprint = hash.finish();
-                cardinality.add(&fingerprint.to_le_bytes());
-                if let Some(values) = distinct.as_mut() {
-                    values.insert(fingerprint);
-                    if values.len() > DEFAULT_SAMPLE_TARGET {
-                        distinct = None;
-                    }
-                }
-                let bytes = approximate_value_size(value);
-                if bytes > MAX_STAT_VALUE_BYTES {
-                    bounds_fit = false;
-                    min_key = None;
-                    min_value = None;
-                    max_key = None;
-                    max_value = None;
-                }
-                if let Some(key) = bounds_fit.then(|| value_to_canonical_key(value)).flatten() {
-                    if min_key.as_ref().is_none_or(|current| key < *current) {
-                        min_key = Some(key.clone());
-                        min_value = Some(value.clone());
-                    }
-                    if max_key.as_ref().is_none_or(|current| key > *current) {
-                        max_key = Some(key);
-                        max_value = Some(value.clone());
-                    }
-                }
-                if sampled && bytes <= MAX_HISTOGRAM_SAMPLE_BYTES.saturating_sub(histogram_bytes) {
-                    if let Some(hist_value) = value_to_histogram_value(value) {
-                        histogram_bytes += bytes;
-                        sample_for_hist.push(hist_value.clone());
-                        *sample_counts.entry(hist_value).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
+        analyzer.observe(value, sampled);
     });
 
-    let histogram = if sample_for_hist.is_empty() {
-        None
-    } else {
-        Some(Histogram::equi_depth_from_sample(
-            sample_for_hist.clone(),
-            DEFAULT_BUCKETS.min(sample_for_hist.len()),
-        ))
-    };
-
-    let mcv = if sample_counts.is_empty() {
-        None
-    } else {
-        let mut items = sample_counts.into_iter().collect::<Vec<_>>();
-        items.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-        items.truncate(DEFAULT_MCV_SIZE);
-        let total = sample_for_hist.len() as f64;
-        Some(MostCommonValues::new(
-            items
-                .into_iter()
-                .map(|(value, count)| (value, count as f64 / total))
-                .collect(),
-        ))
-    };
-
-    AnalyzedColumnStats {
-        name: column.to_string(),
-        distinct_count: distinct.map_or_else(|| cardinality.count(), |values| values.len() as u64),
-        null_count,
-        min_value,
-        max_value,
-        histogram,
-        mcv,
-    }
+    analyzer.finish()
 }
 
 fn average_row_size(entities: &[(EntityId, Vec<(String, Value)>)]) -> u64 {
@@ -570,6 +699,103 @@ fn column_value_to_value(value: &ColumnValue) -> Value {
         ColumnValue::Float(v) => Value::Float(*v),
         ColumnValue::Text(v) => Value::text(v.clone()),
     }
+}
+
+fn persisted_table_stats_match(store: &UnifiedStore, stats: &AnalyzedTableStats) -> bool {
+    let Some(manager) = store.get_collection(STATS_COLLECTION) else {
+        return false;
+    };
+    let expected_cols: HashMap<&str, &AnalyzedColumnStats> = stats
+        .columns
+        .iter()
+        .map(|col| (col.name.as_str(), col))
+        .collect();
+    let mut table_rows = 0usize;
+    let mut matched_cols = 0usize;
+    let mut all_match = true;
+    manager.for_each_entity(|entity| {
+        let Some(row) = entity.data.as_row() else {
+            return true;
+        };
+        if text_field(row, "table") != Some(stats.table.as_str()) {
+            return true;
+        }
+        match text_field(row, "kind") {
+            Some("table") => {
+                table_rows += 1;
+                if table_rows > 1
+                    || u64_field(row, "row_count") != Some(stats.row_count)
+                    || u64_field(row, "avg_row_size") != Some(stats.avg_row_size)
+                    || u64_field(row, "page_count") != Some(stats.page_count)
+                {
+                    all_match = false;
+                    return false;
+                }
+            }
+            Some("column") => {
+                let Some(col_name) = text_field(row, "column") else {
+                    all_match = false;
+                    return false;
+                };
+                let Some(expected) = expected_cols.get(col_name) else {
+                    all_match = false;
+                    return false;
+                };
+                let expected_min = expected.min_value.clone().unwrap_or(Value::Null);
+                let expected_max = expected.max_value.clone().unwrap_or(Value::Null);
+                let expected_hist_total = expected
+                    .histogram
+                    .as_ref()
+                    .map(|hist| hist.total_count)
+                    .unwrap_or(0);
+                if u64_field(row, "distinct_count") != Some(expected.distinct_count)
+                    || u64_field(row, "null_count") != Some(expected.null_count)
+                    || row.get_field("min_value") != Some(&expected_min)
+                    || row.get_field("max_value") != Some(&expected_max)
+                    || u64_field(row, "hist_total_count") != Some(expected_hist_total)
+                {
+                    all_match = false;
+                    return false;
+                }
+                const PER_ARRAY_BYTE_BUDGET: usize = 256;
+                let expected_hist_bounds = truncate_array_values_to_fit(
+                    expected
+                        .histogram
+                        .as_ref()
+                        .map(histogram_bounds)
+                        .unwrap_or_default(),
+                    PER_ARRAY_BYTE_BUDGET,
+                );
+                let (mcv_values, mcv_freqs) = expected
+                    .mcv
+                    .as_ref()
+                    .map(mcv_arrays)
+                    .unwrap_or_else(|| (Vec::new(), Vec::new()));
+                let expected_mcv_values =
+                    truncate_array_values_to_fit(mcv_values, PER_ARRAY_BYTE_BUDGET);
+                let expected_mcv_freqs: Vec<Value> = if mcv_freqs.len() > expected_mcv_values.len()
+                {
+                    mcv_freqs
+                        .into_iter()
+                        .take(expected_mcv_values.len())
+                        .collect()
+                } else {
+                    mcv_freqs
+                };
+                if row.get_field("hist_bounds") != Some(&Value::Array(expected_hist_bounds))
+                    || row.get_field("mcv_values") != Some(&Value::Array(expected_mcv_values))
+                    || row.get_field("mcv_freqs") != Some(&Value::Array(expected_mcv_freqs))
+                {
+                    all_match = false;
+                    return false;
+                }
+                matched_cols += 1;
+            }
+            _ => {}
+        }
+        true
+    });
+    all_match && table_rows == 1 && matched_cols == expected_cols.len()
 }
 
 fn clear_existing_table_stats(store: &UnifiedStore, table: &str) {

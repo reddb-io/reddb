@@ -509,6 +509,15 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn refresh_table_planner_stats(&self, table: &str) {
+        // Never analyze `red.query.stats_catalog` or `red.cache.blob_l2`:
+        // `stats_catalog` writes advance the result-cache epoch marker inside
+        // `red.cache.blob_l2`, so analyzing either internal table creates an
+        // infinite self-referential stats <-> epoch loop on every VACUUM FULL.
+        if table == crate::storage::query::planner::stats_catalog::STATS_COLLECTION
+            || table == crate::storage::cache::blob::INTERNAL_L2_COLLECTION
+        {
+            return;
+        }
         let store = self.inner.db.store();
         if let Some(stats) =
             crate::storage::query::planner::stats_catalog::analyze_collection(store.as_ref(), table)

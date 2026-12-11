@@ -2483,6 +2483,13 @@ impl RedDBRuntime {
                                 ))
                             })?;
                             if stats.reclaimed_versions > 0 {
+                                // Compact tombstones in place (preserving
+                                // checkpoint_dirty for the paged VACUUM FULL
+                                // pass below) so runtime index rebuild and
+                                // planner stats scan only live contiguous rows.
+                                if let Some(mgr) = store.get_collection(t) {
+                                    mgr.compact_resident_tombstones(false);
+                                }
                                 self.rebuild_runtime_indexes_for_table(t)?;
                             }
                             vacuum_stats.add(&stats);

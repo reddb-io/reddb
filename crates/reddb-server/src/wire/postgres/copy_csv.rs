@@ -6,7 +6,9 @@
 //! modern parenthesized `WITH (...)` / `(...)` syntax and legacy `psql` syntax.
 //! Filesystem `COPY` keeps its existing native SQL handler.
 
-use super::protocol::{read_frame, write_frame, BackendMessage, FrontendMessage, PgWireError};
+use super::protocol::{
+    read_copy_frame_into, write_frame, BackendMessage, CopyFrameKind, PgWireError,
+};
 use super::server::{
     classify_sqlstate, execute_with_pg_auth_context, run_runtime_blocking, send_error,
     PgAuthContext,
@@ -484,6 +486,36 @@ pub(super) async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(true)
 }
 
+/// Fast ASCII integer parser for plain unpadded `COPY` integer cells (falls
+/// back to `str::parse::<i64>` for leading/trailing whitespace or edge values).
+#[inline]
+fn parse_copy_i64(s: &str) -> Result<i64, std::num::ParseIntError> {
+    let bytes = s.as_bytes();
+    if !bytes.is_empty() && bytes.len() <= 18 {
+        let (neg, digits) = if bytes[0] == b'-' {
+            (true, &bytes[1..])
+        } else {
+            (false, bytes)
+        };
+        if !digits.is_empty() {
+            let mut acc: i64 = 0;
+            let mut ok = true;
+            for &b in digits {
+                let d = b.wrapping_sub(b'0');
+                if d > 9 {
+                    ok = false;
+                    break;
+                }
+                acc = acc * 10 + i64::from(d);
+            }
+            if ok {
+                return Ok(if neg { -acc } else { acc });
+            }
+        }
+    }
+    s.trim().parse::<i64>()
+}
+
 /// Convert a single parsed COPY cell directly into the column's declared
 /// `Value` type from a borrowed `&str` / `Cow<str>` slice so numeric, boolean,
 /// and NULL cells incur ZERO intermediate `String` allocations.
@@ -492,17 +524,13 @@ fn coerce_copy_cell(
     target_type: Option<DataType>,
 ) -> Result<Value, String> {
     let Some(dt) = target_type else {
-        return Ok(Value::text(raw.into_owned()));
+        return Ok(Value::text_str(raw.as_ref()));
     };
     match dt {
-        DataType::BigInt => raw
-            .trim()
-            .parse::<i64>()
+        DataType::BigInt => parse_copy_i64(raw.as_ref())
             .map(Value::BigInt)
             .map_err(|_| format!("invalid input syntax for type bigint: {raw:?}")),
-        DataType::Integer => raw
-            .trim()
-            .parse::<i64>()
+        DataType::Integer => parse_copy_i64(raw.as_ref())
             .map(Value::Integer)
             .map_err(|_| format!("invalid input syntax for type integer: {raw:?}")),
         DataType::UnsignedInteger => raw
@@ -537,8 +565,8 @@ fn coerce_copy_cell(
                 Err(format!("invalid input syntax for type boolean: {raw:?}"))
             }
         }
-        DataType::Text => Ok(Value::text(raw.into_owned())),
-        _ => Ok(Value::text(raw.into_owned())),
+        DataType::Text => Ok(Value::text_str(raw.as_ref())),
+        _ => Ok(Value::text_str(raw.as_ref())),
     }
 }
 
@@ -664,18 +692,38 @@ impl StreamingCopyDecoder {
         }
     }
 
+    #[cfg(test)]
     fn push_chunk(&mut self, chunk: &[u8]) -> Result<(), (&'static str, String)> {
         if self.eof_marker_seen || chunk.is_empty() {
             return Ok(());
         }
-        self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+        let start = self.carry.len();
+        self.carry.extend_from_slice(chunk);
+        self.consume_appended(start)
+    }
+
+    /// Validate and drain bytes freshly appended into `self.carry[start..]`
+    /// (zero-copy direct read from PGWire `CopyData` frames).
+    fn consume_appended(&mut self, start: usize) -> Result<(), (&'static str, String)> {
+        if self.eof_marker_seen {
+            self.carry.truncate(start);
+            return Ok(());
+        }
+        let added = &self.carry[start..];
+        if added.is_empty() {
+            return Ok(());
+        }
+        let added_len = added.len();
+        self.total_bytes = self.total_bytes.saturating_add(added_len);
         if self.total_bytes > MAX_IMPORT_BYTES {
             return Err(("54000", "COPY exceeds the input byte limit".into()));
         }
-        if chunk.contains(&0) {
+        if added.contains(&0) {
             return Err(("22021", "COPY data includes a zero byte".into()));
         }
-        self.carry.extend_from_slice(chunk);
+        if self.rows.capacity() == 0 && added_len >= 1024 {
+            self.rows.reserve((added_len / 32).max(256));
+        }
         match self.options.format {
             CopyFormat::Text => self.drain_text_lines(false),
             CopyFormat::Csv => self.drain_csv_records(false),
@@ -845,64 +893,86 @@ impl StreamingCopyDecoder {
             loop {
                 if pos < slice.len() && slice[pos] == quote {
                     pos += 1;
-                    quoted_buf.clear();
+                    // Fast zero-copy path for standard unescaped quoted CSV
+                    // fields (e.g. `"note-12345"`): scan straight to closing
+                    // quote without copying byte-by-byte into `quoted_buf`.
+                    let mut fast_slice: Option<&[u8]> = None;
                     let mut closed = false;
-                    while pos < slice.len() {
-                        let b = slice[pos];
-                        if escape == quote {
-                            if b == quote {
-                                if pos + 1 >= slice.len() {
-                                    if eof {
-                                        pos += 1;
-                                        closed = true;
-                                        break;
-                                    } else {
-                                        // Need next byte to disambiguate `""` vs end-of-field.
-                                        break;
-                                    }
+                    if escape == quote {
+                        if let Some(rel) = slice[pos..].iter().position(|&b| b == quote) {
+                            let close_idx = pos + rel;
+                            if close_idx + 1 < slice.len() {
+                                if slice[close_idx + 1] != quote {
+                                    fast_slice = Some(&slice[pos..close_idx]);
+                                    pos = close_idx + 1;
+                                    closed = true;
                                 }
-                                if slice[pos + 1] == quote {
-                                    quoted_buf.push(quote);
-                                    pos += 2;
-                                    continue;
-                                }
-                                pos += 1;
+                            } else if eof {
+                                fast_slice = Some(&slice[pos..close_idx]);
+                                pos = close_idx + 1;
                                 closed = true;
-                                break;
                             }
-                            quoted_buf.push(b);
-                            pos += 1;
-                        } else {
-                            if b == escape {
-                                if pos + 1 >= slice.len() {
-                                    if eof {
-                                        return Err((
-                                            "22P04",
-                                            "unterminated quoted CSV field".into(),
-                                        ));
+                        }
+                    }
+                    if !closed {
+                        quoted_buf.clear();
+                        while pos < slice.len() {
+                            let b = slice[pos];
+                            if escape == quote {
+                                if b == quote {
+                                    if pos + 1 >= slice.len() {
+                                        if eof {
+                                            pos += 1;
+                                            closed = true;
+                                            break;
+                                        } else {
+                                            // Need next byte to disambiguate `""` vs end-of-field.
+                                            break;
+                                        }
                                     }
+                                    if slice[pos + 1] == quote {
+                                        quoted_buf.push(quote);
+                                        pos += 2;
+                                        continue;
+                                    }
+                                    pos += 1;
+                                    closed = true;
                                     break;
                                 }
-                                let next = slice[pos + 1];
-                                // Per PostgreSQL 18 `copyfromparse.c`, CSV ESCAPE
-                                // only escapes QUOTE or ESCAPE itself; before any
-                                // other byte the ESCAPE character stays literal.
-                                if next == quote || next == escape {
-                                    quoted_buf.push(next);
-                                    pos += 2;
-                                } else {
-                                    quoted_buf.push(b);
-                                    pos += 1;
-                                }
-                                continue;
-                            }
-                            if b == quote {
+                                quoted_buf.push(b);
                                 pos += 1;
-                                closed = true;
-                                break;
+                            } else {
+                                if b == escape {
+                                    if pos + 1 >= slice.len() {
+                                        if eof {
+                                            return Err((
+                                                "22P04",
+                                                "unterminated quoted CSV field".into(),
+                                            ));
+                                        }
+                                        break;
+                                    }
+                                    let next = slice[pos + 1];
+                                    // Per PostgreSQL 18 `copyfromparse.c`, CSV ESCAPE
+                                    // only escapes QUOTE or ESCAPE itself; before any
+                                    // other byte the ESCAPE character stays literal.
+                                    if next == quote || next == escape {
+                                        quoted_buf.push(next);
+                                        pos += 2;
+                                    } else {
+                                        quoted_buf.push(b);
+                                        pos += 1;
+                                    }
+                                    continue;
+                                }
+                                if b == quote {
+                                    pos += 1;
+                                    closed = true;
+                                    break;
+                                }
+                                quoted_buf.push(b);
+                                pos += 1;
                             }
-                            quoted_buf.push(b);
-                            pos += 1;
                         }
                     }
                     if !closed {
@@ -911,7 +981,8 @@ impl StreamingCopyDecoder {
                         }
                         break;
                     }
-                    let text = std::str::from_utf8(&quoted_buf)
+                    let field_bytes = fast_slice.unwrap_or(&quoted_buf);
+                    let text = std::str::from_utf8(field_bytes)
                         .map_err(|_| ("22021", "COPY data is not UTF-8".into()))?;
                     if col_idx >= expected_cols {
                         return Err(("22P04", "extra data after last expected column".into()));
@@ -1151,20 +1222,32 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
     let mut decoder =
         StreamingCopyDecoder::new(std::sync::Arc::new(column_names), column_types, options);
     let mut stream_error: Option<(&'static str, String)> = None;
+    let mut discard_buf: Vec<u8> = Vec::new();
 
     loop {
-        match read_frame(stream).await? {
-            FrontendMessage::CopyData(payload) => {
+        let start = if stream_error.is_none() {
+            decoder.carry.len()
+        } else {
+            discard_buf.clear();
+            0
+        };
+        let dst = if stream_error.is_none() {
+            &mut decoder.carry
+        } else {
+            &mut discard_buf
+        };
+        match read_copy_frame_into(stream, dst).await? {
+            CopyFrameKind::CopyData => {
                 if stream_error.is_none() {
-                    if let Err(err) = decoder.push_chunk(&payload) {
+                    if let Err(err) = decoder.consume_appended(start) {
                         decoder.rows.clear();
                         decoder.carry.clear();
                         stream_error = Some(err);
                     }
                 }
             }
-            FrontendMessage::CopyDone => break,
-            FrontendMessage::CopyFail(reason) => {
+            CopyFrameKind::CopyDone => break,
+            CopyFrameKind::CopyFail(reason) => {
                 let msg = if reason.is_empty() {
                     "COPY canceled by client".to_string()
                 } else {
@@ -1172,9 +1255,9 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
                 };
                 return send_error(stream, "57014", &msg).await;
             }
-            FrontendMessage::Flush | FrontendMessage::Sync => {}
-            FrontendMessage::Terminate => return Err(PgWireError::Eof),
-            _ => {
+            CopyFrameKind::Flush | CopyFrameKind::Sync => {}
+            CopyFrameKind::Other(b'X') => return Err(PgWireError::Eof),
+            CopyFrameKind::Other(_) => {
                 return Err(PgWireError::Protocol(
                     "unexpected message during COPY FROM STDIN".into(),
                 ));

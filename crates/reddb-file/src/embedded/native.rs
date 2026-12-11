@@ -486,7 +486,8 @@ impl EmbeddedRdbArtifact {
                 valid_bytes: state.valid_bytes,
                 payloads: Vec::new(),
             };
-            let published = append_file(
+            let open_clone = state.open.clone();
+            let append_res = append_file(
                 &mut WriteThroughNativeFile(&mut state.file),
                 path,
                 payloads,
@@ -494,7 +495,31 @@ impl EmbeddedRdbArtifact {
                 wal_scan,
                 true,
                 true,
-            )?;
+            );
+            let published = match append_res {
+                Ok(published) => published,
+                Err(RdbFileError::InvalidOperation(msg))
+                    if msg.contains("embedded wal region full") =>
+                {
+                    // Capacity check runs before any disk I/O: restore the
+                    // cached handle so overflow recovery does not go cold.
+                    let _ = native_lock::unlock(&state.file);
+                    if let Some(writer) = writer {
+                        writer.remember(windows::CachedProtectedState {
+                            file: state.file,
+                            open: open_clone,
+                            next_sequence: state.next_sequence,
+                            previous_frame_crc: state.previous_frame_crc,
+                            valid_bytes: state.valid_bytes,
+                        });
+                    }
+                    return Err(RdbFileError::InvalidOperation(msg));
+                }
+                Err(err) => {
+                    let _ = native_lock::unlock(&state.file);
+                    return Err(err);
+                }
+            };
             native_lock::unlock(&state.file)?;
             let out_open = published.open.clone();
             if let Some(writer) = writer {

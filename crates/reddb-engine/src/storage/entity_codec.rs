@@ -235,45 +235,100 @@ fn write_entity_impl(
                     .as_ref()
                     .is_some_and(|schema| schema.len() == row.columns.len())
             {
-                // Both resident representations encode the same named record.
-                // Compaction must not lose field names on the next checkpoint.
-                let mut entries: Vec<_> = if let Some(named) = &row.named {
-                    named
-                        .iter()
-                        .map(|(name, value)| (name.as_str(), value))
-                        .collect()
-                } else {
-                    row.schema
-                        .as_ref()
-                        .expect("validated schema")
-                        .iter()
-                        .map(String::as_str)
-                        .zip(&row.columns)
-                        .collect()
-                };
-                entries.sort_by(|a, b| a.0.cmp(b.0));
-                let can_intern = paged_writer.as_deref().is_some_and(|w| {
-                    let remaining = COMPACT_NAME_VOCAB_BUDGET.saturating_sub(w.names().len());
-                    names_fit_compact_vocab(None, entries.iter().map(|(k, _)| *k), remaining)
-                });
-                if can_intern {
-                    let writer = paged_writer.as_deref_mut().expect("checked writer");
-                    buf.push(7);
-                    write_varu32(buf, entries.len() as u32);
-                    for (key, value) in entries {
-                        let offset = writer
-                            .intern_name_bounded(key, COMPACT_NAME_VOCAB_BUDGET)
-                            .expect("pre-checked compact vocabulary budget");
-                        write_varu32(buf, offset);
-                        writer.write(buf, value);
+                // Fast stack-allocated column ordering for common columnar SQL
+                // tables (<= 16 columns, no `named` map): avoids allocating a
+                // heap `Vec<(&str, &Value)>` + TimSort on every row during
+                // bulk WAL / snapshot serialization.
+                if row.named.is_none() && row.columns.len() <= 16 {
+                    let schema = row.schema.as_ref().expect("validated schema");
+                    let len = row.columns.len();
+                    let mut order = [0usize; 16];
+                    for (slot, dst) in order[..len].iter_mut().enumerate() {
+                        *dst = slot;
+                    }
+                    for i in 1..len {
+                        let key_idx = order[i];
+                        let key_name = schema[key_idx].as_str();
+                        let mut j = i;
+                        while j > 0 && schema[order[j - 1]].as_str() > key_name {
+                            order[j] = order[j - 1];
+                            j -= 1;
+                        }
+                        order[j] = key_idx;
+                    }
+                    let can_intern = paged_writer.as_deref().is_some_and(|w| {
+                        let remaining = COMPACT_NAME_VOCAB_BUDGET.saturating_sub(w.names().len());
+                        names_fit_compact_vocab(
+                            None,
+                            order[..len].iter().map(|&idx| schema[idx].as_str()),
+                            remaining,
+                        )
+                    });
+                    if can_intern {
+                        let writer = paged_writer.as_deref_mut().expect("checked writer");
+                        buf.push(7);
+                        write_varu32(buf, len as u32);
+                        for &idx in &order[..len] {
+                            let offset = writer
+                                .intern_name_bounded(
+                                    schema[idx].as_str(),
+                                    COMPACT_NAME_VOCAB_BUDGET,
+                                )
+                                .expect("pre-checked compact vocabulary budget");
+                            write_varu32(buf, offset);
+                            writer.write(buf, &row.columns[idx]);
+                        }
+                    } else {
+                        buf.push(6);
+                        write_varu32(buf, len as u32);
+                        for &idx in &order[..len] {
+                            let key = schema[idx].as_str();
+                            write_varu32(buf, key.len() as u32);
+                            buf.extend_from_slice(key.as_bytes());
+                            write_val!(buf, &row.columns[idx]);
+                        }
                     }
                 } else {
-                    buf.push(6);
-                    write_varu32(buf, entries.len() as u32);
-                    for (key, value) in entries {
-                        write_varu32(buf, key.len() as u32);
-                        buf.extend_from_slice(key.as_bytes());
-                        write_val!(buf, value);
+                    // Both resident representations encode the same named record.
+                    // Compaction must not lose field names on the next checkpoint.
+                    let mut entries: Vec<_> = if let Some(named) = &row.named {
+                        named
+                            .iter()
+                            .map(|(name, value)| (name.as_str(), value))
+                            .collect()
+                    } else {
+                        row.schema
+                            .as_ref()
+                            .expect("validated schema")
+                            .iter()
+                            .map(String::as_str)
+                            .zip(&row.columns)
+                            .collect()
+                    };
+                    entries.sort_by(|a, b| a.0.cmp(b.0));
+                    let can_intern = paged_writer.as_deref().is_some_and(|w| {
+                        let remaining = COMPACT_NAME_VOCAB_BUDGET.saturating_sub(w.names().len());
+                        names_fit_compact_vocab(None, entries.iter().map(|(k, _)| *k), remaining)
+                    });
+                    if can_intern {
+                        let writer = paged_writer.as_deref_mut().expect("checked writer");
+                        buf.push(7);
+                        write_varu32(buf, entries.len() as u32);
+                        for (key, value) in entries {
+                            let offset = writer
+                                .intern_name_bounded(key, COMPACT_NAME_VOCAB_BUDGET)
+                                .expect("pre-checked compact vocabulary budget");
+                            write_varu32(buf, offset);
+                            writer.write(buf, value);
+                        }
+                    } else {
+                        buf.push(6);
+                        write_varu32(buf, entries.len() as u32);
+                        for (key, value) in entries {
+                            write_varu32(buf, key.len() as u32);
+                            buf.extend_from_slice(key.as_bytes());
+                            write_val!(buf, value);
+                        }
                     }
                 }
             } else {

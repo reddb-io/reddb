@@ -595,10 +595,44 @@ impl<V: Vfs> WalWriter<V> {
     /// byte offset synchronised with the externally-tracked LSN
     /// counter; this method just appends and advances.
     pub fn append_bytes(&mut self, bytes: &[u8]) -> io::Result<u64> {
-        self.ensure_v4_capacity(self.current_lsn.saturating_add(bytes.len() as u64))?;
-        self.file.write_all(bytes)?;
         let record_lsn = self.current_lsn;
-        self.current_lsn += bytes.len() as u64;
+        let needed_end = record_lsn.saturating_add(bytes.len() as u64);
+        // Fast single-pass V4 growth + large batch write: when a bulk batch
+        // (>= 256 KiB, e.g. PGWire COPY 25k) crosses `synced_vdl_len` on a
+        // write-through handle, write `bytes` directly at `current_lsn` and
+        // zero-fill ONLY the trailing slack `[needed_end..target]` through a
+        // buffered handle + 1 `sync_all()`. Eliminates double-writing the
+        // entire payload (zero-fill + write-through overwrite) while preserving
+        // exact crash-recovery semantics.
+        if self.preallocated_v4
+            && needed_end > self.synced_vdl_len
+            && bytes.len() >= 256 * 1024
+            && self.file.get_ref().is_write_through()
+        {
+            self.file.flush()?;
+            let target = Self::capped_prealloc_size(&self.fs_profile, needed_end);
+            if let Ok(mut buffered) = self.vfs.open(&self.path, OpenMode::create_keep()) {
+                buffered.seek(SeekFrom::Start(record_lsn))?;
+                buffered.write_all(bytes)?;
+                if target > needed_end {
+                    Self::zero_fill_range(&mut buffered, needed_end, target)?;
+                }
+                if !self.fs_profile.is_volatile {
+                    buffered.sync_all()?;
+                }
+                self.file.get_mut().seek(SeekFrom::Start(needed_end))?;
+                self.current_lsn = needed_end;
+                self.durable_lsn = needed_end;
+                self.synced_vdl_len = target;
+                self.preallocated_to = target;
+                self.last_synced_size = target;
+                self.prealloc_metadata_dirty = false;
+                return Ok(record_lsn);
+            }
+        }
+        self.ensure_v4_capacity(needed_end)?;
+        self.file.write_all(bytes)?;
+        self.current_lsn = needed_end;
         self.ensure_preallocated()?;
         Ok(record_lsn)
     }
@@ -674,6 +708,9 @@ impl<V: Vfs> WalWriter<V> {
     /// `current_lsn`.
     pub fn sync(&mut self) -> io::Result<()> {
         self.file.flush()?;
+        if self.durable_lsn >= self.current_lsn {
+            return self.file.check_write_error();
+        }
         self.sync_flushed_file()?;
         self.durable_lsn = self.current_lsn;
         Ok(())

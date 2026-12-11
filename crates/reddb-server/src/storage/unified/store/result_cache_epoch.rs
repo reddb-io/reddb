@@ -496,6 +496,8 @@ impl UnifiedStore {
                 StoreWalAction::UpsertEntityRecord { collection, .. }
                 | StoreWalAction::DeleteEntityRecord { collection, .. }
                 | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+                | StoreWalAction::BulkStampXmax { collection, .. }
+                | StoreWalAction::BulkDeleteEntityRecords { collection, .. }
                 | StoreWalAction::RefreshCollection { collection, .. } => {
                     collection != CACHE_COLLECTION
                 }
@@ -544,6 +546,8 @@ impl UnifiedStore {
                 StoreWalAction::UpsertEntityRecord { collection, .. }
                 | StoreWalAction::DeleteEntityRecord { collection, .. }
                 | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+                | StoreWalAction::BulkStampXmax { collection, .. }
+                | StoreWalAction::BulkDeleteEntityRecords { collection, .. }
                 | StoreWalAction::RefreshCollection { collection, .. } => collection,
                 StoreWalAction::CreateCollection { .. }
                 | StoreWalAction::DropCollection { .. }

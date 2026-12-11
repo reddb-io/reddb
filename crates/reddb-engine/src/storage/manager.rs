@@ -805,7 +805,18 @@ impl SegmentManager {
     }
 
     /// Insert a new entity
-    pub fn insert(&self, mut entity: UnifiedEntity) -> Result<EntityId, SegmentError> {
+    pub fn insert(&self, entity: UnifiedEntity) -> Result<EntityId, SegmentError> {
+        self.insert_and_map(entity, |_| ()).map(|(id, ())| id)
+    }
+
+    /// Insert a new entity and invoke `map` on the stored entity (including its
+    /// segment-assigned sequence identity) while still holding the growing
+    /// segment lock, avoiding a second lock + lookup on single-row WAL commits.
+    pub fn insert_and_map<R>(
+        &self,
+        mut entity: UnifiedEntity,
+        map: impl FnOnce(&UnifiedEntity) -> R,
+    ) -> Result<(EntityId, R), SegmentError> {
         if entity.id.raw() == 0 {
             entity.id = self.next_entity_id();
         }
@@ -826,6 +837,10 @@ impl SegmentManager {
 
         let version_hint = Self::live_row_version_key(&entity);
         segment.insert(entity)?;
+        let mapped = map(segment
+            .get(entity_id)
+            .ok_or(SegmentError::NotFound(entity_id))?);
+        drop(segment);
         if let Some(logical_id) = version_hint {
             self.remember_live_row_version(logical_id, entity_id);
         }
@@ -843,7 +858,15 @@ impl SegmentManager {
 
         self.emit(LifecycleEvent::EntityInserted(entity_id, segment_id));
 
-        Ok(entity_id)
+        Ok((entity_id, mapped))
+    }
+
+    /// Borrow the active growing segment under a single read lock for batch
+    /// operations (such as lock-free parallel WAL serialization over flat slices).
+    pub fn with_growing_read<R>(&self, f: impl FnOnce(&GrowingSegment) -> R) -> Option<R> {
+        let growing = self.growing.read().clone()?;
+        let seg = growing.read();
+        Some(f(&seg))
     }
 
     // A tombstone belongs to its segment for the lifetime of captured cursors.
@@ -1001,20 +1024,29 @@ impl SegmentManager {
                 }
             }
         }
-        // Assign IDs and per-table row_ids.
+        // Assign IDs and per-table row_ids using two batched `fetch_max`
+        // updates instead of 2 * N per-row `SeqCst` atomic CAS loops.
+        let mut max_entity_id: u64 = 0;
+        let mut max_row_id: u64 = 0;
         for entity in &mut entities {
             if entity.id.raw() == 0 {
                 entity.id = self.next_entity_id();
             }
-            self.next_entity_id
-                .fetch_max(entity.id.raw().saturating_add(1), Ordering::SeqCst);
+            max_entity_id = max_entity_id.max(entity.id.raw());
             if let super::entity::EntityKind::TableRow { ref mut row_id, .. } = entity.kind {
                 if *row_id == 0 {
                     *row_id = self.next_row_id();
                 } else {
-                    self.register_row_id(*row_id);
+                    max_row_id = max_row_id.max(*row_id);
                 }
             }
+        }
+        if max_entity_id > 0 {
+            self.next_entity_id
+                .fetch_max(max_entity_id.saturating_add(1), Ordering::SeqCst);
+        }
+        if max_row_id > 0 {
+            self.register_row_id(max_row_id);
         }
 
         // Convert named HashMap → positional Vec (compact memory representation)
@@ -1436,6 +1468,43 @@ impl SegmentManager {
             }
         }
         results
+    }
+
+    /// Zero-clone in-place `xmax` stamp for growing-segment bulk deletes and
+    /// `BulkStampXmax` WAL replay. Returns any IDs that were not found in the
+    /// writable growing segment so callers can fall back to `try_get` + `update`.
+    pub fn set_xmax_batch_growing_in_place(
+        &self,
+        ids: &[EntityId],
+        stamp: u64,
+        branch_epoch: Option<u64>,
+    ) -> Vec<EntityId> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut missed = Vec::new();
+        if let Some(growing_arc) = self.growing.read().as_ref() {
+            let mut growing = growing_arc.write();
+            if growing.state().is_writable() {
+                let overflow = ids.len() > super::segment::CHECKPOINT_MUTATIONS_MAX;
+                let mut touched = false;
+                for &id in ids {
+                    if growing.set_xmax_in_place_no_clone(id, stamp, branch_epoch, !overflow) {
+                        touched = true;
+                    } else {
+                        missed.push(id);
+                    }
+                }
+                if touched {
+                    if overflow {
+                        growing.mark_checkpoint_mutations_overflow();
+                    }
+                    growing.finish_xmax_batch();
+                }
+                return missed;
+            }
+        }
+        ids.to_vec()
     }
 
     /// Update an entity

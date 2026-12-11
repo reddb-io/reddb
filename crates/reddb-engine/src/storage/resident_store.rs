@@ -129,7 +129,7 @@ impl ResidentStore {
     }
 
     pub fn remove_from_graph_label_index_batch(&self, collection: &str, entity_ids: &[EntityId]) {
-        if entity_ids.is_empty() {
+        if entity_ids.is_empty() || self.graph_label_index.read().is_empty() {
             return;
         }
         let id_set: std::collections::HashSet<EntityId> = entity_ids.iter().copied().collect();
@@ -617,6 +617,72 @@ impl ResidentStore {
         Ok(())
     }
 
+    pub fn apply_replayed_bulk_stamp_xmax(
+        &self,
+        collection: &str,
+        stamp: u64,
+        branch_epoch: Option<u64>,
+        entity_ids: &[u64],
+    ) -> Result<Vec<EntityId>, StoreError> {
+        if entity_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(manager) = self.get_collection(collection) else {
+            return Ok(Vec::new());
+        };
+        let ids: Vec<EntityId> = entity_ids.iter().copied().map(EntityId::new).collect();
+        self.entity_cache.remove_many(entity_ids.iter().copied());
+        let missed = manager.set_xmax_batch_growing_in_place(&ids, stamp, branch_epoch);
+        let mut stamped_ids: Vec<EntityId> = if missed.is_empty() {
+            ids
+        } else {
+            let missed_set: std::collections::HashSet<EntityId> = missed.iter().copied().collect();
+            let mut out: Vec<EntityId> = ids
+                .into_iter()
+                .filter(|id| !missed_set.contains(id))
+                .collect();
+            for id in missed {
+                if let Some(mut entity) = manager.try_get(id, usize::MAX)? {
+                    if let Some(epoch) = branch_epoch {
+                        entity.set_branch_xmax(epoch, stamp);
+                    } else {
+                        entity.set_xmax(stamp);
+                    }
+                    manager.update(entity)?;
+                    out.push(id);
+                }
+            }
+            out
+        };
+        stamped_ids.shrink_to_fit();
+        Ok(stamped_ids)
+    }
+
+    pub fn apply_replayed_bulk_delete(
+        &self,
+        collection: &str,
+        entity_ids: &[u64],
+    ) -> Result<Vec<EntityId>, StoreError> {
+        if entity_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.entity_cache.remove_many(entity_ids.iter().copied());
+        let Some(manager) = self.get_collection(collection) else {
+            return Ok(Vec::new());
+        };
+        let ids: Vec<EntityId> = entity_ids.iter().copied().map(EntityId::new).collect();
+        let deleted_ids = manager.delete_batch(&ids)?;
+        if deleted_ids.is_empty() {
+            return Ok(deleted_ids);
+        }
+        let _ = self.unindex_cross_refs_batch(&deleted_ids);
+        self.remove_from_graph_label_index_batch(collection, &deleted_ids);
+        for &id in &deleted_ids {
+            self.context_index.remove_entity(id);
+        }
+        Ok(deleted_ids)
+    }
+
     pub fn swap_collection_state(
         &self,
         name: &str,
@@ -732,6 +798,27 @@ impl super::store_wal::StoreReplayTarget for ResidentReplayTarget<'_> {
     }
     fn delete(&self, collection: &str, id: EntityId) -> Result<(), StoreError> {
         self.store.apply_replayed_delete(collection, id, || {})
+    }
+    fn bulk_stamp_xmax(
+        &self,
+        collection: &str,
+        stamp: u64,
+        branch_epoch: Option<u64>,
+        entity_ids: &[u64],
+    ) -> Result<(), StoreError> {
+        let _ = self.store.apply_replayed_bulk_stamp_xmax(
+            collection,
+            stamp,
+            branch_epoch,
+            entity_ids,
+        )?;
+        Ok(())
+    }
+    fn bulk_delete(&self, collection: &str, entity_ids: &[u64]) -> Result<(), StoreError> {
+        let _ = self
+            .store
+            .apply_replayed_bulk_delete(collection, entity_ids)?;
+        Ok(())
     }
     fn refresh(&self, collection: &str, records: &[Vec<u8>]) -> Result<(), StoreError> {
         let (manager, prepared) = self.store.prepare_replayed_refresh_collection(

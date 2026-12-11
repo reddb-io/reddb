@@ -860,12 +860,20 @@ impl RedDBRuntime {
         }
         blob_entries.2 = self.invalidate_blob_result_namespace();
         blob_entries.3 = blob_entries.3.wrapping_add(1);
-        let mut ask_entries = self.inner.ask_answer_cache_entries.write();
-        ask_entries.0.clear();
-        ask_entries.1.clear();
-        self.inner
+        if !self.inner.ask_answer_cache_entries.read().0.is_empty() {
+            let mut ask_entries = self.inner.ask_answer_cache_entries.write();
+            ask_entries.0.clear();
+            ask_entries.1.clear();
+        }
+        if self
+            .inner
             .result_blob_cache
-            .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
+            .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
+        {
+            self.inner
+                .result_blob_cache
+                .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
+        }
     }
 
     pub(crate) fn invalidate_result_cache_for_table(&self, table: &str) {
@@ -959,12 +967,20 @@ impl RedDBRuntime {
                 blob_entries.5 = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
             }
         }
-        let mut ask_entries = self.inner.ask_answer_cache_entries.write();
-        ask_entries.0.clear();
-        ask_entries.1.clear();
-        self.inner
+        if !self.inner.ask_answer_cache_entries.read().0.is_empty() {
+            let mut ask_entries = self.inner.ask_answer_cache_entries.write();
+            ask_entries.0.clear();
+            ask_entries.1.clear();
+        }
+        if self
+            .inner
             .result_blob_cache
-            .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
+            .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
+        {
+            self.inner
+                .result_blob_cache
+                .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
+        }
     }
 }
 
