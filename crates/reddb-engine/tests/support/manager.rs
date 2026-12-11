@@ -145,10 +145,10 @@ fn moderation_and_serializable_reads() {
         let a = row(10, "a", 0, 0);
         let mut b = row(11, "b", 0, 0);
         if let EntityData::Row(data) = &mut b.data {
-            data.named = Some(HashMap::from([
+            data.named = Some(Box::new(HashMap::from([
                 ("key".into(), Value::text("b")),
                 (MODERATION_STATUS_FIELD.into(), Value::text(status)),
-            ]));
+            ])));
         }
         manager.insert(a.clone()).expect("a");
         manager.insert(b.clone()).expect("b");

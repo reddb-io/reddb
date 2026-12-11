@@ -59,14 +59,59 @@ impl RedDBRuntime {
         fields: &[(String, Value)],
         target: Option<&[String]>,
     ) -> RedDBResult<Option<EntityId>> {
+        self.unique_conflict_id_excluding(collection, fields, target, None)
+    }
+
+    /// Like [`Self::unique_conflict_id`], optionally excluding a physical row
+    /// version being replaced (`UPDATE`). Used by the contract enforcer to
+    /// probe an already-resident unique index (e.g. `__pk_idx_*`) instead of
+    /// lazily materializing a duplicate per-segment `SegmentUniqueKey` map.
+    pub(crate) fn unique_conflict_id_excluding(
+        &self,
+        collection: &str,
+        fields: &[(String, Value)],
+        target: Option<&[String]>,
+        exclude: Option<EntityId>,
+    ) -> RedDBResult<Option<EntityId>> {
         for index in self.index_store_ref().unique_indexes(collection) {
             if !matches_target(&index, target) {
                 continue;
             }
             if let Some(key) = self.index_key(&index, fields) {
-                if let Some(id) = self.unique_key_conflict(&index, &key, None)? {
+                if let Some(id) = self.unique_key_conflict(&index, &key, exclude)? {
                     return Ok(Some(id));
                 }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Zero-allocation single-column unique-index conflict probe for the
+    /// direct columnar batch path (`COPY` / columnar `INSERT`), avoiding both
+    /// `SegmentUniqueKey` materialization and per-row `Vec<(String, Value)>`
+    /// copies when a covering unique `HashIndex` already exists.
+    pub(crate) fn unique_conflict_for_single_column_value(
+        &self,
+        collection: &str,
+        column: &str,
+        value: &Value,
+    ) -> RedDBResult<Option<EntityId>> {
+        if matches!(value, Value::Null) {
+            return Ok(None);
+        }
+        let target = [column.to_string()];
+        let mut stack = [0u8; 16];
+        for index in self.index_store_ref().unique_indexes(collection) {
+            if !matches_target(&index, Some(&target)) {
+                continue;
+            }
+            let bound = self
+                .index_store_ref()
+                .bind_column_value(collection, column, value);
+            let val_ref = bound.as_ref().unwrap_or(value);
+            let key = super::index_store::value_to_bytes_cow(val_ref, &mut stack);
+            if let Some(id) = self.unique_key_conflict(&index, &key, None)? {
+                return Ok(Some(id));
             }
         }
         Ok(None)

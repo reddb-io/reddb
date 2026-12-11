@@ -210,17 +210,17 @@ impl JsonlImporter {
                 EntityKind::Vector {
                     collection: self.config.collection.clone(),
                 },
-                EntityData::Vector(VectorData {
+                EntityData::Vector(Box::new(VectorData {
                     dense: emb,
                     sparse: None,
                     content: Some(line.to_string()),
-                }),
+                })),
             )
         } else {
             // Plain row entity
             let row_data = RowData {
                 columns: Vec::new(),
-                named: Some(named),
+                named: Some(Box::new(named)),
                 schema: None,
             };
             UnifiedEntity::new(

@@ -71,6 +71,9 @@ pub struct ManagerConfig {
     pub enable_archival: bool,
     /// Age threshold for archival (seconds)
     pub archive_age_secs: u64,
+    /// Track per-entity dirty revision logs for incremental paged checkpoints.
+    /// Disabled automatically by non-paged (embedded/in-memory) stores.
+    pub track_checkpoint_mutations: bool,
 }
 
 impl Default for ManagerConfig {
@@ -83,6 +86,7 @@ impl Default for ManagerConfig {
             consolidation_entities_per_tick: CONSOLIDATION_ENTITIES_PER_TICK,
             enable_archival: true,
             archive_age_secs: 86400 * 7, // 7 days
+            track_checkpoint_mutations: true,
         }
     }
 }
@@ -717,7 +721,10 @@ impl SegmentManager {
         }
 
         let id = self.next_segment_id.fetch_add(1, Ordering::SeqCst);
-        let segment = GrowingSegment::new(id, &self.collection);
+        let mut segment = GrowingSegment::new(id, &self.collection);
+        if !self.config.track_checkpoint_mutations {
+            segment.set_track_checkpoint_mutations(false);
+        }
         segment.restore_sequence_id_next(self.next_sequence_id.load(Ordering::SeqCst));
         let segment_arc = Arc::new(RwLock::new(segment));
         *growing = Some(Arc::clone(&segment_arc));
@@ -3389,6 +3396,22 @@ impl SegmentManager {
         results
     }
 
+    /// Physically compact tombstoned slots and shrink container excess
+    /// capacities across all resident segments (invoked by `VACUUM FULL`).
+    pub fn compact_resident_tombstones(&self, clear_checkpoint_mutations: bool) {
+        if let Some(growing_arc) = self.growing.read().as_ref() {
+            growing_arc
+                .write()
+                .compact_dead_tombstones(clear_checkpoint_mutations);
+        }
+        let sealed = self.sealed.read();
+        for segment_arc in sealed.iter() {
+            segment_arc
+                .write()
+                .compact_dead_tombstones(clear_checkpoint_mutations);
+        }
+    }
+
     /// Count entities
     pub fn count(&self) -> usize {
         self.total_entities_atomic.load(Ordering::Relaxed) as usize
@@ -3492,7 +3515,10 @@ impl SegmentManager {
         }
 
         let merged_id = self.next_segment_id.fetch_add(1, Ordering::SeqCst);
-        let merged = GrowingSegment::new(merged_id, &self.collection);
+        let mut merged = GrowingSegment::new(merged_id, &self.collection);
+        if !self.config.track_checkpoint_mutations {
+            merged.set_track_checkpoint_mutations(false);
+        }
 
         *self.consolidation.write() = Some(Consolidation {
             sources: sources
@@ -4027,10 +4053,10 @@ mod tests {
                     UnifiedEntity::table_row(EntityId::new(id), collection, id, vec![]);
                 entity.data = EntityData::Row(RowData {
                     columns: Vec::new(),
-                    named: Some(HashMap::from([
+                    named: Some(Box::new(HashMap::from([
                         (field.clone(), Value::Integer(id as i64)),
                         ("id".into(), Value::Integer(id as i64)),
-                    ])),
+                    ]))),
                     schema: None,
                 });
                 manager.restore_snapshot_row_layout(&mut entity);

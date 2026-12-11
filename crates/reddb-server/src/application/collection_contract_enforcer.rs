@@ -394,11 +394,13 @@ mod write_adapter {
             let has_existing_rows = manager
                 .as_ref()
                 .is_some_and(|m| m.count() > 0 || m.has_backing());
-            let cold_rules: Vec<bool> = rules
+            let has_unique_target: Vec<bool> = rules
                 .iter()
-                .map(|r| {
-                    has_backing && !self.runtime.has_unique_target(self.collection, &r.columns)
-                })
+                .map(|r| self.runtime.has_unique_target(self.collection, &r.columns))
+                .collect();
+            let cold_rules: Vec<bool> = has_unique_target
+                .iter()
+                .map(|&covered| has_backing && !covered)
                 .collect();
 
             let check_intra_batch = rows.len() > 1;
@@ -457,7 +459,20 @@ mod write_adapter {
                         continue;
                     }
                     if has_existing_rows {
-                        if let Some(ref mgr) = manager {
+                        if has_unique_target[key_index] {
+                            if self
+                                .runtime
+                                .unique_conflict_id_excluding(
+                                    self.collection,
+                                    &row.fields,
+                                    Some(&rule.columns),
+                                    None,
+                                )?
+                                .is_some()
+                            {
+                                return Err(row_uniqueness_error(rule, self.collection).into());
+                            }
+                        } else if let Some(ref mgr) = manager {
                             if mgr
                                 .find_unique_key_conflict(
                                     &columns,
@@ -565,11 +580,13 @@ mod write_adapter {
             } else {
                 Vec::new()
             };
-            let cold_rules: Vec<bool> = rules
+            let has_unique_target: Vec<bool> = rules
                 .iter()
-                .map(|r| {
-                    has_backing && !self.runtime.has_unique_target(self.collection, &r.columns)
-                })
+                .map(|r| self.runtime.has_unique_target(self.collection, &r.columns))
+                .collect();
+            let cold_rules: Vec<bool> = has_unique_target
+                .iter()
+                .map(|&covered| has_backing && !covered)
                 .collect();
             if cold_rules.iter().any(|&c| c) {
                 return Ok(false);
@@ -613,25 +630,14 @@ mod write_adapter {
                             Some(Value::Null) | None => continue,
                             Some(val) => {
                                 if has_existing_rows {
-                                    signatures.clear();
-                                    signatures.push(value_signature(val));
-                                    if let (Some(ref mgr), Some(ref snaps), Some(ref own)) =
-                                        (&manager, &snapshot_manager, &own_xids)
-                                    {
-                                        if mgr
-                                            .find_unique_key_conflict(
-                                                &columns,
-                                                key_index,
-                                                &signatures,
-                                                None,
-                                                &|entity| {
-                                                    snaps.row_reserves_unique_key(
-                                                        entity.xmin,
-                                                        entity.xmax,
-                                                        own,
-                                                    )
-                                                },
-                                            )
+                                    if has_unique_target[key_index] {
+                                        if self
+                                            .runtime
+                                            .unique_conflict_for_single_column_value(
+                                                self.collection,
+                                                &rule.columns[0],
+                                                val,
+                                            )?
                                             .is_some()
                                         {
                                             return Err(row_uniqueness_error(
@@ -639,6 +645,35 @@ mod write_adapter {
                                                 self.collection,
                                             )
                                             .into());
+                                        }
+                                    } else {
+                                        signatures.clear();
+                                        signatures.push(value_signature(val));
+                                        if let (Some(ref mgr), Some(ref snaps), Some(ref own)) =
+                                            (&manager, &snapshot_manager, &own_xids)
+                                        {
+                                            if mgr
+                                                .find_unique_key_conflict(
+                                                    &columns,
+                                                    key_index,
+                                                    &signatures,
+                                                    None,
+                                                    &|entity| {
+                                                        snaps.row_reserves_unique_key(
+                                                            entity.xmin,
+                                                            entity.xmax,
+                                                            own,
+                                                        )
+                                                    },
+                                                )
+                                                .is_some()
+                                            {
+                                                return Err(row_uniqueness_error(
+                                                    rule,
+                                                    self.collection,
+                                                )
+                                                .into());
+                                            }
                                         }
                                     }
                                 }
@@ -976,6 +1011,17 @@ fn find_row_uniqueness_conflict(
         if skip_rule {
             continue;
         }
+        if runtime.has_unique_target(collection, &rule.columns) {
+            if let Some(entity_id) = runtime.unique_conflict_id_excluding(
+                collection,
+                fields,
+                Some(&rule.columns),
+                exclude_id,
+            )? {
+                return Ok(Some(UniquenessConflict { rule, entity_id }));
+            }
+            continue;
+        }
         if let Some(entity_id) = manager.find_unique_key_conflict(
             &columns,
             key_index,
@@ -987,7 +1033,7 @@ fn find_row_uniqueness_conflict(
         }
         // The probe above only sees rows still in memory. A unique index over
         // these columns admits rows on disk itself; without one, look there.
-        if manager.has_backing() && !runtime.has_unique_target(collection, &rule.columns) {
+        if manager.has_backing() {
             if let Some(entity_id) = runtime.cold_constraint_conflict(
                 collection,
                 &rule.columns,

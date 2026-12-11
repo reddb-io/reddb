@@ -1941,7 +1941,7 @@ mod agg_spill_codec {
                 budget.charge_bytes(len).map_err(SpillError::Io)?;
                 let mut bytes = vec![0u8; len];
                 r.read_exact(&mut bytes).map_err(SpillError::Io)?;
-                Ok(CanonicalKey::Bytes(family, bytes))
+                Ok(CanonicalKey::Bytes(family, bytes.into_boxed_slice()))
             }
             7 => {
                 let family = tag_to_family(r_u8(r).map_err(SpillError::Io)?)?;
@@ -3842,7 +3842,7 @@ mod aggregate_numeric_route_parity_tests {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(named),
+                named: Some(Box::new(named)),
                 schema: None,
             }),
         );

@@ -566,6 +566,17 @@ pub(crate) fn estimate_index_growth_for_entities(
     estimate_index_growth_iter(rows.iter().map(|(_, fields)| fields.as_slice()), columns)
 }
 
+/// Streaming equivalent of [`estimate_index_growth_for_entities`] for one
+/// entity's projected column values (no `Vec<(String, Value)>` materialization).
+#[inline]
+pub(crate) fn estimate_index_entry_growth_values<'a>(
+    values: impl IntoIterator<Item = &'a Value>,
+) -> u64 {
+    values.into_iter().fold(INDEX_ENTRY_BYTES, |acc, value| {
+        acc.saturating_add(estimate_value_bytes(value))
+    })
+}
+
 fn estimate_index_growth_iter<'a>(
     rows: impl Iterator<Item = &'a [(String, Value)]>,
     columns: &[String],

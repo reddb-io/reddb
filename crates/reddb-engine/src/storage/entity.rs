@@ -89,19 +89,21 @@ impl EntityKind {
 /// The actual data content of an entity
 #[derive(Debug, Clone, PartialEq)]
 pub enum EntityData {
-    /// Table row data
+    /// Table row data (kept inline on the hot path; `RowData` is 40 B with
+    /// `Vec<Value>`'s `Cap` niche absorbing the 6-variant enum discriminant so
+    /// `size_of::<EntityData>() == 40 B` instead of 104 B).
     Row(RowData),
-    /// Graph node data
-    Node(NodeData),
-    /// Graph edge data
-    Edge(EdgeData),
-    /// Vector data
-    Vector(VectorData),
+    /// Graph node data (boxed so its 48 B HashMap does not bloat every row)
+    Node(Box<NodeData>),
+    /// Graph edge data (boxed so its 56 B payload does not bloat every row)
+    Edge(Box<EdgeData>),
+    /// Vector data (boxed so its 104 B payload does not bloat every row)
+    Vector(Box<VectorData>),
     /// Time-series data point (boxed so its 152 B payload does not bloat every
     /// `EntityData::Row` / `Node` / `Edge` / `Vector` inline in memory).
     TimeSeries(Box<TimeSeriesData>),
-    /// Queue message data
-    QueueMessage(QueueMessageData),
+    /// Queue message data (boxed so its 64 B payload does not bloat every row)
+    QueueMessage(Box<QueueMessageData>),
 }
 
 impl EntityData {
@@ -136,7 +138,7 @@ impl EntityData {
     /// Get as node data
     pub fn as_node(&self) -> Option<&NodeData> {
         match self {
-            Self::Node(n) => Some(n),
+            Self::Node(n) => Some(n.as_ref()),
             _ => None,
         }
     }
@@ -144,7 +146,7 @@ impl EntityData {
     /// Get as edge data
     pub fn as_edge(&self) -> Option<&EdgeData> {
         match self {
-            Self::Edge(e) => Some(e),
+            Self::Edge(e) => Some(e.as_ref()),
             _ => None,
         }
     }
@@ -152,7 +154,7 @@ impl EntityData {
     /// Get as vector data
     pub fn as_vector(&self) -> Option<&VectorData> {
         match self {
-            Self::Vector(v) => Some(v),
+            Self::Vector(v) => Some(v.as_ref()),
             _ => None,
         }
     }
@@ -163,8 +165,9 @@ impl EntityData {
 pub struct RowData {
     /// Column values in schema order
     pub columns: Vec<Value>,
-    /// Named column access (optional, for convenience)
-    pub named: Option<HashMap<String, Value>>,
+    /// Named column access (boxed so columnar rows with `named == None` pay
+    /// 8 B inline instead of 48 B for an empty `HashMap`).
+    pub named: Option<Box<HashMap<String, Value>>>,
     /// Shared column schema: column names in order (maps index → name).
     /// When set, `columns` holds the values and `named` is None.
     /// This saves ~60% memory vs per-row HashMap.
@@ -187,7 +190,7 @@ impl RowData {
             names.into_iter().zip(columns.iter().cloned()).collect();
         Self {
             columns,
-            named: Some(named),
+            named: Some(Box::new(named)),
             schema: None,
         }
     }
@@ -519,10 +522,11 @@ impl EmbeddingSlot {
 pub struct UnifiedEntity {
     /// Unique entity identifier
     pub id: EntityId,
-    /// Stable user-visible identity shared by all physical versions.
-    ///
-    /// `None` is the legacy encoding and resolves to `id`.
-    logical_id: Option<EntityId>,
+    /// Compact encoding of the stable user-visible identity shared by all
+    /// physical versions (`0` => `None` unless `aux.explicit_zero_logical_id`
+    /// is set; nonzero `n` => `Some(EntityId::new(n))`). Saves 8 B inline vs
+    /// `Option<EntityId>` (16 B) on every entity.
+    logical_id_raw: u64,
     /// What kind of entity this is
     pub kind: EntityKind,
     /// Creation timestamp
@@ -574,6 +578,9 @@ pub struct EntityAux {
     /// VCS provenance is allocated only for opted-in entities. Epochs are
     /// immutable branch incarnations; recreating a branch uses a new epoch.
     pub branch: Option<BranchVersion>,
+    /// Set only when `set_logical_id(EntityId::new(0))` was called explicitly,
+    /// distinguishing `Some(EntityId(0))` from `None` when `logical_id_raw == 0`.
+    pub explicit_zero_logical_id: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -724,7 +731,7 @@ impl UnifiedEntity {
 
         Self {
             id,
-            logical_id: None,
+            logical_id_raw: 0,
             kind,
             created_at: now,
             updated_at: now,
@@ -846,19 +853,41 @@ impl UnifiedEntity {
     /// logical id map to their physical entity id.
     #[inline]
     pub fn logical_id(&self) -> EntityId {
-        self.logical_id.unwrap_or(self.id)
+        if self.logical_id_raw != 0 {
+            EntityId::new(self.logical_id_raw)
+        } else if self
+            .aux
+            .as_deref()
+            .is_some_and(|aux| aux.explicit_zero_logical_id)
+        {
+            EntityId::new(0)
+        } else {
+            self.id
+        }
     }
 
     /// Returns true when the entity carries an explicit logical id on disk.
     #[inline]
     pub fn has_explicit_logical_id(&self) -> bool {
-        self.logical_id.is_some()
+        self.logical_id_raw != 0
+            || self
+                .aux
+                .as_deref()
+                .is_some_and(|aux| aux.explicit_zero_logical_id)
     }
 
     /// Set the stable user-visible identity for this physical version.
     #[inline]
     pub fn set_logical_id(&mut self, logical_id: EntityId) {
-        self.logical_id = Some(logical_id);
+        let raw = logical_id.raw();
+        self.logical_id_raw = raw;
+        if raw == 0 {
+            self.aux
+                .get_or_insert_with(Default::default)
+                .explicit_zero_logical_id = true;
+        } else if let Some(aux) = self.aux.as_deref_mut() {
+            aux.explicit_zero_logical_id = false;
+        }
     }
 
     /// Ensure entities written by the current engine carry explicit
@@ -874,13 +903,13 @@ impl UnifiedEntity {
     /// up (no snapshot-honoring `VECTOR SEARCH`).
     #[inline]
     pub fn ensure_table_logical_id(&mut self) {
-        if self.logical_id.is_none()
+        if !self.has_explicit_logical_id()
             && matches!(
                 self.kind,
                 EntityKind::TableRow { .. } | EntityKind::GraphNode(_) | EntityKind::GraphEdge(_)
             )
         {
-            self.logical_id = Some(self.id);
+            self.set_logical_id(self.id);
         }
     }
 
@@ -914,7 +943,7 @@ impl UnifiedEntity {
                 label: label.into(),
                 node_type: node_type.into(),
             })),
-            EntityData::Node(NodeData::with_properties(properties)),
+            EntityData::Node(Box::new(NodeData::with_properties(properties))),
         )
     }
 
@@ -935,7 +964,7 @@ impl UnifiedEntity {
                 to_node: to.into(),
                 weight: (weight * 1000.0) as u32,
             })),
-            EntityData::Edge(EdgeData::with_properties(weight, properties)),
+            EntityData::Edge(Box::new(EdgeData::with_properties(weight, properties))),
         )
     }
 
@@ -946,7 +975,7 @@ impl UnifiedEntity {
             EntityKind::Vector {
                 collection: collection.into(),
             },
-            EntityData::Vector(VectorData::new(vector)),
+            EntityData::Vector(Box::new(VectorData::new(vector))),
         )
     }
 
@@ -1170,7 +1199,7 @@ impl UnifiedEntity {
     /// Convert entity to node data if applicable
     pub fn into_node(self) -> Option<NodeData> {
         match self.data {
-            EntityData::Node(n) => Some(n),
+            EntityData::Node(n) => Some(*n),
             _ => None,
         }
     }
@@ -1178,7 +1207,7 @@ impl UnifiedEntity {
     /// Convert entity to edge data if applicable
     pub fn into_edge(self) -> Option<EdgeData> {
         match self.data {
-            EntityData::Edge(e) => Some(e),
+            EntityData::Edge(e) => Some(*e),
             _ => None,
         }
     }
@@ -1186,7 +1215,7 @@ impl UnifiedEntity {
     /// Convert entity to vector data if applicable
     pub fn into_vector(self) -> Option<VectorData> {
         match self.data {
-            EntityData::Vector(v) => Some(v),
+            EntityData::Vector(v) => Some(*v),
             _ => None,
         }
     }

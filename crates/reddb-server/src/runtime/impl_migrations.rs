@@ -80,7 +80,7 @@ fn insert_meta_row(
                 },
                 EntityData::Row(RowData {
                     columns: Vec::new(),
-                    named: Some(fields),
+                    named: Some(Box::new(fields)),
                     schema: None,
                 }),
             ),
@@ -105,7 +105,7 @@ fn find_migration(
     results.into_iter().find_map(|entity| {
         if let EntityData::Row(ref row) = entity.data {
             if let Some(ref named) = row.named {
-                return Some((entity.clone(), named.clone()));
+                return Some((entity.clone(), (**named).clone()));
             }
         }
         None

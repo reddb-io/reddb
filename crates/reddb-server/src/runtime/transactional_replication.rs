@@ -406,7 +406,7 @@ impl RedDBRuntime {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(
+                named: Some(Box::new(
                     [
                         ("key".into(), reddb_types::Value::text(OUTBOX_KEY)),
                         ("value".into(), reddb_types::Value::text(payload)),
@@ -417,7 +417,7 @@ impl RedDBRuntime {
                     ]
                     .into_iter()
                     .collect(),
-                ),
+                )),
                 schema: None,
             }),
         );

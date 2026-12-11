@@ -843,11 +843,11 @@ mod tests {
             entity.data = EntityData::Row(RowData {
                 columns: vec![],
                 schema: None,
-                named: Some(HashMap::from([
+                named: Some(Box::new(HashMap::from([
                     ("key".into(), Value::text(key)),
                     ("value".into(), Value::text(value)),
                     ("tombstone".into(), Value::Boolean(tombstone)),
-                ])),
+                ]))),
             });
             manager.insert(entity).expect("config row");
         }

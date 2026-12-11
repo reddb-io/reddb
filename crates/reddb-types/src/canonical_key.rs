@@ -80,7 +80,7 @@ pub enum CanonicalKey {
     /// cost as the previous String clone. Net: GROUP BY over a
     /// `TEXT` column stops paying N allocations per scan.
     Text(CanonicalKeyFamily, Arc<str>),
-    Bytes(CanonicalKeyFamily, Vec<u8>),
+    Bytes(CanonicalKeyFamily, Box<[u8]>),
     PairTextU64(CanonicalKeyFamily, Box<(String, u64)>),
     PairTextText(CanonicalKeyFamily, Box<(String, String)>),
     PairU32U8(CanonicalKeyFamily, u32, u8),
@@ -134,13 +134,13 @@ impl CanonicalKey {
             Self::Text(CanonicalKeyFamily::Url, v) => Value::Url(v.to_string()),
             Self::Text(CanonicalKeyFamily::TableRef, v) => Value::TableRef(v.to_string()),
             Self::Text(CanonicalKeyFamily::Password, v) => Value::Password(v.to_string()),
-            Self::Bytes(CanonicalKeyFamily::Blob, v) => Value::Blob(v),
+            Self::Bytes(CanonicalKeyFamily::Blob, v) => Value::Blob(v.into_vec()),
             Self::Bytes(CanonicalKeyFamily::MacAddr, v) => {
                 let mut out = [0u8; 6];
                 out.copy_from_slice(&v[..6]);
                 Value::MacAddr(out)
             }
-            Self::Bytes(CanonicalKeyFamily::Json, v) => Value::Json(v),
+            Self::Bytes(CanonicalKeyFamily::Json, v) => Value::Json(v.into_vec()),
             Self::Bytes(CanonicalKeyFamily::Uuid, v) => {
                 let mut out = [0u8; 16];
                 out.copy_from_slice(&v[..16]);
@@ -273,18 +273,27 @@ pub fn value_to_canonical_key(value: &Value) -> Option<CanonicalKey> {
         Value::Float(v) if v.is_finite() => Some(CanonicalKey::Float(v.to_bits())),
         Value::Float(_) => None,
         Value::Text(v) => Some(CanonicalKey::Text(CanonicalKeyFamily::Text, v.clone())),
-        Value::Blob(v) => Some(CanonicalKey::Bytes(CanonicalKeyFamily::Blob, v.clone())),
+        Value::Blob(v) => Some(CanonicalKey::Bytes(
+            CanonicalKeyFamily::Blob,
+            v.clone().into_boxed_slice(),
+        )),
         Value::Boolean(v) => Some(CanonicalKey::Boolean(*v)),
         Value::Timestamp(v) => Some(CanonicalKey::Signed(CanonicalKeyFamily::Timestamp, *v)),
         Value::Duration(v) => Some(CanonicalKey::Signed(CanonicalKeyFamily::Duration, *v)),
         Value::IpAddr(v) => Some(CanonicalKey::Bytes(
             CanonicalKeyFamily::IpAddr,
-            ipaddr_to_bytes(*v).to_vec(),
+            Box::from(ipaddr_to_bytes(*v)),
         )),
-        Value::MacAddr(v) => Some(CanonicalKey::Bytes(CanonicalKeyFamily::MacAddr, v.to_vec())),
+        Value::MacAddr(v) => Some(CanonicalKey::Bytes(
+            CanonicalKeyFamily::MacAddr,
+            Box::from(*v),
+        )),
         Value::Vector(_) => None,
-        Value::Json(v) => Some(CanonicalKey::Bytes(CanonicalKeyFamily::Json, v.clone())),
-        Value::Uuid(v) => Some(CanonicalKey::Bytes(CanonicalKeyFamily::Uuid, v.to_vec())),
+        Value::Json(v) => Some(CanonicalKey::Bytes(
+            CanonicalKeyFamily::Json,
+            v.clone().into_boxed_slice(),
+        )),
+        Value::Uuid(v) => Some(CanonicalKey::Bytes(CanonicalKeyFamily::Uuid, Box::from(*v))),
         Value::NodeRef(v) => Some(CanonicalKey::Text(
             CanonicalKeyFamily::NodeRef,
             Arc::from(v.as_str()),
@@ -301,7 +310,10 @@ pub fn value_to_canonical_key(value: &Value) -> Option<CanonicalKey> {
             CanonicalKeyFamily::RowRef,
             Box::new((collection.to_string(), *id)),
         )),
-        Value::Color(v) => Some(CanonicalKey::Bytes(CanonicalKeyFamily::Color, v.to_vec())),
+        Value::Color(v) => Some(CanonicalKey::Bytes(
+            CanonicalKeyFamily::Color,
+            Box::from(*v),
+        )),
         Value::Email(v) => Some(CanonicalKey::Text(
             CanonicalKeyFamily::Email,
             Arc::from(v.as_str()),
@@ -335,9 +347,9 @@ pub fn value_to_canonical_key(value: &Value) -> Option<CanonicalKey> {
         Value::TimestampMs(v) => Some(CanonicalKey::Signed(CanonicalKeyFamily::TimestampMs, *v)),
         Value::Ipv4(v) => Some(CanonicalKey::Bytes(
             CanonicalKeyFamily::Ipv4,
-            v.to_be_bytes().to_vec(),
+            Box::from(v.to_be_bytes()),
         )),
-        Value::Ipv6(v) => Some(CanonicalKey::Bytes(CanonicalKeyFamily::Ipv6, v.to_vec())),
+        Value::Ipv6(v) => Some(CanonicalKey::Bytes(CanonicalKeyFamily::Ipv6, Box::from(*v))),
         Value::Subnet(ip, mask) => Some(CanonicalKey::PairU32U32(
             CanonicalKeyFamily::Subnet,
             *ip,
@@ -359,17 +371,23 @@ pub fn value_to_canonical_key(value: &Value) -> Option<CanonicalKey> {
         )),
         Value::Country2(v) => Some(CanonicalKey::Bytes(
             CanonicalKeyFamily::Country2,
-            v.to_vec(),
+            Box::from(*v),
         )),
         Value::Country3(v) => Some(CanonicalKey::Bytes(
             CanonicalKeyFamily::Country3,
-            v.to_vec(),
+            Box::from(*v),
         )),
-        Value::Lang2(v) => Some(CanonicalKey::Bytes(CanonicalKeyFamily::Lang2, v.to_vec())),
-        Value::Lang5(v) => Some(CanonicalKey::Bytes(CanonicalKeyFamily::Lang5, v.to_vec())),
+        Value::Lang2(v) => Some(CanonicalKey::Bytes(
+            CanonicalKeyFamily::Lang2,
+            Box::from(*v),
+        )),
+        Value::Lang5(v) => Some(CanonicalKey::Bytes(
+            CanonicalKeyFamily::Lang5,
+            Box::from(*v),
+        )),
         Value::Currency(v) => Some(CanonicalKey::Bytes(
             CanonicalKeyFamily::Currency,
-            v.to_vec(),
+            Box::from(*v),
         )),
         Value::AssetCode(v) => Some(CanonicalKey::Text(
             CanonicalKeyFamily::Text,
@@ -378,7 +396,7 @@ pub fn value_to_canonical_key(value: &Value) -> Option<CanonicalKey> {
         Value::Money(_) | Value::Temperature(_) | Value::Cron(_) => None,
         Value::ColorAlpha(v) => Some(CanonicalKey::Bytes(
             CanonicalKeyFamily::ColorAlpha,
-            v.to_vec(),
+            Box::from(*v),
         )),
         Value::BigInt(v) => Some(CanonicalKey::Signed(CanonicalKeyFamily::BigInt, *v)),
         Value::KeyRef(pair) => Some(CanonicalKey::PairTextText(
@@ -573,20 +591,23 @@ mod tests {
             CanonicalKey::Text(CanonicalKeyFamily::Url, Arc::from("https://e.test")),
             CanonicalKey::Text(CanonicalKeyFamily::TableRef, Arc::from("users")),
             CanonicalKey::Text(CanonicalKeyFamily::Password, Arc::from("hash")),
-            CanonicalKey::Bytes(CanonicalKeyFamily::Blob, vec![1, 2]),
-            CanonicalKey::Bytes(CanonicalKeyFamily::MacAddr, vec![1, 2, 3, 4, 5, 6]),
-            CanonicalKey::Bytes(CanonicalKeyFamily::Json, br#"{"ok":true}"#.to_vec()),
-            CanonicalKey::Bytes(CanonicalKeyFamily::Uuid, vec![7; 16]),
-            CanonicalKey::Bytes(CanonicalKeyFamily::IpAddr, vec![0; 16]),
-            CanonicalKey::Bytes(CanonicalKeyFamily::Ipv4, vec![127, 0, 0, 1]),
-            CanonicalKey::Bytes(CanonicalKeyFamily::Ipv6, vec![8; 16]),
-            CanonicalKey::Bytes(CanonicalKeyFamily::Color, vec![0xAA, 0xBB, 0xCC]),
-            CanonicalKey::Bytes(CanonicalKeyFamily::Country2, b"BR".to_vec()),
-            CanonicalKey::Bytes(CanonicalKeyFamily::Country3, b"BRA".to_vec()),
-            CanonicalKey::Bytes(CanonicalKeyFamily::Lang2, b"pt".to_vec()),
-            CanonicalKey::Bytes(CanonicalKeyFamily::Lang5, b"pt-BR".to_vec()),
-            CanonicalKey::Bytes(CanonicalKeyFamily::Currency, b"USD".to_vec()),
-            CanonicalKey::Bytes(CanonicalKeyFamily::ColorAlpha, vec![1, 2, 3, 4]),
+            CanonicalKey::Bytes(CanonicalKeyFamily::Blob, Box::from([1u8, 2])),
+            CanonicalKey::Bytes(CanonicalKeyFamily::MacAddr, Box::from([1u8, 2, 3, 4, 5, 6])),
+            CanonicalKey::Bytes(
+                CanonicalKeyFamily::Json,
+                br#"{"ok":true}"#.to_vec().into_boxed_slice(),
+            ),
+            CanonicalKey::Bytes(CanonicalKeyFamily::Uuid, Box::from([7u8; 16])),
+            CanonicalKey::Bytes(CanonicalKeyFamily::IpAddr, Box::from([0u8; 16])),
+            CanonicalKey::Bytes(CanonicalKeyFamily::Ipv4, Box::from([127u8, 0, 0, 1])),
+            CanonicalKey::Bytes(CanonicalKeyFamily::Ipv6, Box::from([8u8; 16])),
+            CanonicalKey::Bytes(CanonicalKeyFamily::Color, Box::from([0xAAu8, 0xBB, 0xCC])),
+            CanonicalKey::Bytes(CanonicalKeyFamily::Country2, Box::from(*b"BR")),
+            CanonicalKey::Bytes(CanonicalKeyFamily::Country3, Box::from(*b"BRA")),
+            CanonicalKey::Bytes(CanonicalKeyFamily::Lang2, Box::from(*b"pt")),
+            CanonicalKey::Bytes(CanonicalKeyFamily::Lang5, Box::from(*b"pt-BR")),
+            CanonicalKey::Bytes(CanonicalKeyFamily::Currency, Box::from(*b"USD")),
+            CanonicalKey::Bytes(CanonicalKeyFamily::ColorAlpha, Box::from([1u8, 2, 3, 4])),
             CanonicalKey::PairTextU64(
                 CanonicalKeyFamily::VectorRef,
                 Box::new(("v".to_string(), 1)),

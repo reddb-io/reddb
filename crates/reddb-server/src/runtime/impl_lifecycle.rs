@@ -79,7 +79,7 @@ pub(crate) fn view_records_to_entities(
             },
             crate::storage::EntityData::Row(crate::storage::RowData {
                 columns: Vec::new(),
-                named: Some(named),
+                named: Some(Box::new(named)),
                 schema: None,
             }),
         );

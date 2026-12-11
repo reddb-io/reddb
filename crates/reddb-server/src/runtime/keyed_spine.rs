@@ -254,14 +254,14 @@ mod tests {
     #[test]
     fn row_version_extracts_common_keyed_fields() {
         let mut row = RowData::new(Vec::new());
-        row.named = Some(HashMap::from([
+        row.named = Some(Box::new(HashMap::from([
             ("key".to_string(), Value::text("app.secret")),
             ("value".to_string(), Value::text("sealed")),
             ("version".to_string(), Value::Integer(7)),
             ("tombstone".to_string(), Value::Boolean(true)),
             ("op".to_string(), Value::text("delete")),
             ("created_at_ms".to_string(), Value::Integer(42)),
-        ]));
+        ])));
 
         let version = row_version(EntityId::new(99), &row, 0).expect("keyed row");
 
@@ -292,10 +292,12 @@ mod tests {
                     fields.iter().map(|(_, value)| value.clone()).collect()
                 },
                 named: named.then(|| {
-                    fields
-                        .iter()
-                        .map(|(key, value)| (key.to_string(), value.clone()))
-                        .collect()
+                    Box::new(
+                        fields
+                            .iter()
+                            .map(|(key, value)| (key.to_string(), value.clone()))
+                            .collect(),
+                    )
                 }),
                 schema: (!named).then(|| {
                     std::sync::Arc::new(fields.iter().map(|(key, _)| key.to_string()).collect())

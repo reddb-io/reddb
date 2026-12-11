@@ -181,7 +181,7 @@ impl RedDBRuntime {
                 let EntityData::Row(row) = entity.data else {
                     return None;
                 };
-                let event = EvidenceExportEvent::from_row(&row.named?)?;
+                let event = EvidenceExportEvent::from_row(row.named.as_deref()?)?;
                 if filter.matches(&event) {
                     Some(event)
                 } else {

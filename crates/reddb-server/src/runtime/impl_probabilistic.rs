@@ -735,14 +735,14 @@ impl RedDBRuntime {
             },
             EntityData::Row(crate::storage::RowData {
                 columns: Vec::new(),
-                named: Some(
+                named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(key.to_string())),
                         ("value".to_string(), value),
                     ]
                     .into_iter()
                     .collect(),
-                ),
+                )),
                 schema: None,
             }),
         );

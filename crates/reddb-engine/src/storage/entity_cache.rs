@@ -343,7 +343,7 @@ mod tests {
             EntityKind::Vector {
                 collection: "test".to_string(),
             },
-            EntityData::Node(NodeData::new()),
+            EntityData::Node(Box::new(NodeData::new())),
         )
     }
 

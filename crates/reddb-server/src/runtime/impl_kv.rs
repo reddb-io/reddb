@@ -1734,7 +1734,7 @@ impl<'a> KvAtomicOps<'a> {
             fields.push(("_vault_tenant".into(), Value::text(tenant.clone())));
         }
         let mut row = crate::storage::RowData::new(Vec::new());
-        row.named = Some(fields.into_iter().collect());
+        row.named = Some(Box::new(fields.into_iter().collect()));
         let entity = crate::storage::UnifiedEntity::new(
             self.runtime.inner.db.store().next_entity_id(),
             crate::storage::EntityKind::TableRow {
@@ -4387,10 +4387,10 @@ mod tests {
             entity.data = EntityData::Row(RowData {
                 columns: vec![],
                 schema: None,
-                named: Some(std::collections::HashMap::from([
+                named: Some(Box::new(std::collections::HashMap::from([
                     ("key".into(), Value::text(format!("key{id:04}"))),
                     ("value".into(), Value::Blob(vec![7; 32 * 1024])),
-                ])),
+                ]))),
             });
             manager.insert(entity).expect("key");
         }

@@ -69,9 +69,10 @@ fn truth_01_memory_layout_and_cell_footprint() {
     let data_sz = std::mem::size_of::<EntityData>();
     let row_sz = std::mem::size_of::<RowData>();
     let entity_sz = std::mem::size_of::<UnifiedEntity>();
+    let canonical_sz = std::mem::size_of::<reddb_types::CanonicalKey>();
 
     println!(
-        "[truth_01] Value={value_sz}B EntityKind={kind_sz}B EntityData={data_sz}B RowData={row_sz}B UnifiedEntity={entity_sz}B"
+        "[truth_01] Value={value_sz}B CanonicalKey={canonical_sz}B EntityKind={kind_sz}B EntityData={data_sz}B RowData={row_sz}B UnifiedEntity={entity_sz}B"
     );
 
     assert!(
@@ -79,12 +80,20 @@ fn truth_01_memory_layout_and_cell_footprint() {
         "Value regressed above 32 bytes (got {value_sz} B; baseline before Phase 4 was 48 B)"
     );
     assert!(
-        data_sz <= 104,
-        "EntityData regressed above 104 bytes (got {data_sz} B; baseline before Phase 1 was 152 B)"
+        canonical_sz <= 24,
+        "CanonicalKey regressed above 24 bytes (got {canonical_sz} B; baseline before Wave 5B was 32 B)"
     );
     assert!(
-        entity_sz <= 216,
-        "UnifiedEntity regressed above 216 bytes (got {entity_sz} B; baseline before Phase 1 was 264 B)"
+        row_sz <= 40,
+        "RowData regressed above 40 bytes (got {row_sz} B; baseline before Wave 5B was 80 B)"
+    );
+    assert!(
+        data_sz <= 40,
+        "EntityData regressed above 40 bytes (got {data_sz} B; baseline before Wave 5B was 104 B)"
+    );
+    assert!(
+        entity_sz <= 144,
+        "UnifiedEntity regressed above 144 bytes (got {entity_sz} B; baseline before Wave 5B was 216 B)"
     );
 
     // Anti-gaming fidelity check: every variant we reshaped must round-trip

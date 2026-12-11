@@ -228,7 +228,14 @@ impl RedDBRuntime {
         index: super::index_store::RegisteredIndex,
     ) -> RedDBResult<()> {
         self.append_runtime_index_descriptor(&index)?;
-        if self.inner.db.store().config().resident_memory_bytes_max.is_some() {
+        if self
+            .inner
+            .db
+            .store()
+            .config()
+            .resident_memory_bytes_max
+            .is_some()
+        {
             match index.method {
                 super::index_store::IndexMethodKind::BTree if !index.columns.is_empty() => {
                     self.prepare_paged_btree(&index, self.index_store_ref())?;
@@ -256,7 +263,7 @@ impl RedDBRuntime {
             },
             crate::storage::EntityData::Row(crate::storage::RowData {
                 columns: Vec::new(),
-                named: Some(
+                named: Some(Box::new(
                     [
                         (
                             "collection".to_string(),
@@ -288,7 +295,7 @@ impl RedDBRuntime {
                     ]
                     .into_iter()
                     .collect(),
-                ),
+                )),
                 schema: None,
             }),
         );
@@ -314,7 +321,7 @@ impl RedDBRuntime {
             },
             crate::storage::EntityData::Row(crate::storage::RowData {
                 columns: Vec::new(),
-                named: Some(
+                named: Some(Box::new(
                     [
                         (
                             "collection".to_string(),
@@ -328,7 +335,7 @@ impl RedDBRuntime {
                     ]
                     .into_iter()
                     .collect(),
-                ),
+                )),
                 schema: None,
             }),
         );

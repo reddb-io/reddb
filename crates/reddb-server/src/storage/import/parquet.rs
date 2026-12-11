@@ -223,7 +223,7 @@ impl ParquetReader {
 
                 let row_data = RowData {
                     columns: Vec::new(),
-                    named: Some(named),
+                    named: Some(Box::new(named)),
                     schema: None,
                 };
 

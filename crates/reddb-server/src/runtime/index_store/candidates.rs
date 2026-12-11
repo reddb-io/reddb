@@ -219,14 +219,30 @@ impl IndexStore {
         if limit == 0 || low > high {
             return Ok(Some(Vec::new().into()));
         }
-        let lower = super::CompositeKey::from_prefix_and_tail(prefix, low);
-        let upper = super::CompositeKey::from_prefix_and_tail(prefix, high);
-        let ids = index
-            .entries
-            .range(lower..=upper)
-            .flat_map(|(_, ids)| ids.iter().copied())
-            .take(limit);
-        self.collect_candidates_from_sample(ids).map(Some)
+        match &index.entries {
+            super::CompositeEntries::Empty => Ok(Some(Vec::new().into())),
+            super::CompositeEntries::PairScalar { f0, f1, map } => {
+                let Some((lo, hi)) =
+                    super::SortedCompositeIndex::pair_scalar_bounds(*f0, *f1, prefix, &low, &high)
+                else {
+                    return Ok(Some(Vec::new().into()));
+                };
+                let ids = map
+                    .range(lo..=hi)
+                    .flat_map(|(_, ids)| ids.iter().copied())
+                    .take(limit);
+                self.collect_candidates_from_sample(ids).map(Some)
+            }
+            super::CompositeEntries::Generic(map) => {
+                let lower = super::CompositeKey::from_prefix_and_tail(prefix, low);
+                let upper = super::CompositeKey::from_prefix_and_tail(prefix, high);
+                let ids = map
+                    .range(lower..=upper)
+                    .flat_map(|(_, ids)| ids.iter().copied())
+                    .take(limit);
+                self.collect_candidates_from_sample(ids).map(Some)
+            }
+        }
     }
 }
 

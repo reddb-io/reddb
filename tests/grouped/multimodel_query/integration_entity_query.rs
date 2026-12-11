@@ -280,10 +280,10 @@ fn test_table_row_logical_identity_compatibility() {
         },
         EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(HashMap::from([
+            named: Some(Box::new(HashMap::from([
                 ("name".to_string(), Value::text("legacy")),
                 ("seen".to_string(), Value::Integer(1)),
-            ])),
+            ]))),
             schema: None,
         }),
     );
@@ -298,10 +298,10 @@ fn test_table_row_logical_identity_compatibility() {
         },
         EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(HashMap::from([
+            named: Some(Box::new(HashMap::from([
                 ("name".to_string(), Value::text("versioned")),
                 ("seen".to_string(), Value::Integer(1)),
-            ])),
+            ]))),
             schema: None,
         }),
     );

@@ -506,6 +506,76 @@ impl Ord for CompositeKey {
     }
 }
 
+#[inline]
+fn float_bits_to_ordered_u64(bits: u64) -> u64 {
+    // Bijective order-preserving map matching `f64::total_cmp`:
+    // negative floats flip all bits; non-negative floats flip the sign bit.
+    let mask = if (bits >> 63) != 0 {
+        u64::MAX
+    } else {
+        1u64 << 63
+    };
+    bits ^ mask
+}
+
+#[inline]
+fn ordered_u64_to_float_bits(ord: u64) -> u64 {
+    let mask = if (ord >> 63) == 0 {
+        u64::MAX
+    } else {
+        1u64 << 63
+    };
+    ord ^ mask
+}
+
+#[inline]
+fn canonical_key_to_scalar(key: &CanonicalKey) -> Option<(CanonicalKeyFamily, u64)> {
+    match key {
+        CanonicalKey::Signed(family, v) => Some((*family, (*v as u64) ^ (1u64 << 63))),
+        CanonicalKey::Unsigned(family, v) => Some((*family, *v)),
+        CanonicalKey::Boolean(b) => Some((CanonicalKeyFamily::Boolean, u64::from(*b))),
+        CanonicalKey::Float(bits) => {
+            Some((CanonicalKeyFamily::Float, float_bits_to_ordered_u64(*bits)))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn scalar_to_canonical_key(family: CanonicalKeyFamily, ord: u64) -> CanonicalKey {
+    match family {
+        CanonicalKeyFamily::Boolean => CanonicalKey::Boolean(ord != 0),
+        CanonicalKeyFamily::Float => CanonicalKey::Float(ordered_u64_to_float_bits(ord)),
+        CanonicalKeyFamily::UnsignedInteger
+        | CanonicalKeyFamily::Phone
+        | CanonicalKeyFamily::Semver
+        | CanonicalKeyFamily::Time
+        | CanonicalKeyFamily::EnumValue
+        | CanonicalKeyFamily::Port
+        | CanonicalKeyFamily::PageRef => CanonicalKey::Unsigned(family, ord),
+        _ => CanonicalKey::Signed(family, (ord ^ (1u64 << 63)) as i64),
+    }
+}
+
+/// Estimated per-entry bytes for the compact `(u64, u64)` scalar pair B-tree
+/// (`16 B` key + `16 B` `CompactPostings` + B-tree node/allocator overhead).
+const PAIR_SCALAR_ENTRY_BYTES: usize = 40;
+
+enum CompositeEntries {
+    Empty,
+    /// Specialized 2-column fixed-width scalar composite B-tree (e.g.
+    /// `(org_id BIGINT, score FLOAT)`). Stores the two `CanonicalKeyFamily`
+    /// tags once at the index level and packs keys as `(u64, u64)` (16 B
+    /// instead of 48–64 B `CompositeKey::Pair`). Promotes transparently to
+    /// `Generic` if any non-scalar, mixed-family, or >2-column key arrives.
+    PairScalar {
+        f0: CanonicalKeyFamily,
+        f1: CanonicalKeyFamily,
+        map: BTreeMap<(u64, u64), CompactPostings>,
+    },
+    Generic(BTreeMap<CompositeKey, CompactPostings>),
+}
+
 /// In-memory sorted index over a TUPLE of canonical keys — the composite
 /// index used to accelerate `WHERE col_a = X AND col_b > Y LIMIT N` style
 /// queries where a single-column index would force a post-filter scan.
@@ -514,14 +584,14 @@ impl Ord for CompositeKey {
 /// matches how PostgreSQL's multi-column B-tree behaves for prefix-seek
 /// + trailing-range queries.
 pub struct SortedCompositeIndex {
-    entries: BTreeMap<CompositeKey, CompactPostings>,
+    entries: CompositeEntries,
     entry_memory_bytes: usize,
 }
 
 impl SortedCompositeIndex {
     pub fn new() -> Self {
         Self {
-            entries: BTreeMap::new(),
+            entries: CompositeEntries::Empty,
             entry_memory_bytes: 0,
         }
     }
@@ -530,8 +600,68 @@ impl SortedCompositeIndex {
         self.insert_key(CompositeKey::from_vec(key), entity_id);
     }
 
+    fn ensure_generic(&mut self) {
+        if matches!(self.entries, CompositeEntries::Generic(_)) {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.entries, CompositeEntries::Empty);
+        let generic = match prev {
+            CompositeEntries::Empty => BTreeMap::new(),
+            CompositeEntries::PairScalar { f0, f1, map } => {
+                let mut out = BTreeMap::new();
+                let mut bytes = 0usize;
+                for ((k0, k1), postings) in map {
+                    let key = CompositeKey::Pair([
+                        scalar_to_canonical_key(f0, k0),
+                        scalar_to_canonical_key(f1, k1),
+                    ]);
+                    bytes += btree_entry_bytes(key.iter(), postings.len());
+                    out.insert(key, postings);
+                }
+                self.entry_memory_bytes = bytes;
+                out
+            }
+            CompositeEntries::Generic(map) => map,
+        };
+        self.entries = CompositeEntries::Generic(generic);
+    }
+
     fn insert_key(&mut self, key: CompositeKey, entity_id: EntityId) {
-        let entry = self.entries.entry(key);
+        if let CompositeKey::Pair([ref k0, ref k1]) = key {
+            if let (Some((f0, o0)), Some((f1, o1))) =
+                (canonical_key_to_scalar(k0), canonical_key_to_scalar(k1))
+            {
+                match &mut self.entries {
+                    CompositeEntries::Empty => {
+                        let mut map = BTreeMap::new();
+                        map.insert((o0, o1), CompactPostings::One(entity_id));
+                        self.entries = CompositeEntries::PairScalar { f0, f1, map };
+                        self.entry_memory_bytes =
+                            PAIR_SCALAR_ENTRY_BYTES + std::mem::size_of::<EntityId>();
+                        return;
+                    }
+                    CompositeEntries::PairScalar {
+                        f0: ef0,
+                        f1: ef1,
+                        map,
+                    } if *ef0 == f0 && *ef1 == f1 => {
+                        let entry = map.entry((o0, o1));
+                        if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
+                            self.entry_memory_bytes += PAIR_SCALAR_ENTRY_BYTES;
+                        }
+                        self.entry_memory_bytes += std::mem::size_of::<EntityId>();
+                        entry.or_default().push(entity_id);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.ensure_generic();
+        let CompositeEntries::Generic(map) = &mut self.entries else {
+            unreachable!("promoted to generic");
+        };
+        let entry = map.entry(key);
         if let std::collections::btree_map::Entry::Vacant(ref entry) = entry {
             self.entry_memory_bytes += btree_entry_bytes(entry.key().iter(), 0);
         }
@@ -539,8 +669,110 @@ impl SortedCompositeIndex {
         entry.or_default().push(entity_id);
     }
 
+    pub(crate) fn insert_pair_values(
+        &mut self,
+        v0: &Value,
+        v1: &Value,
+        entity_id: EntityId,
+    ) -> bool {
+        let CanonicalizedValue::Exact(k0) = classify_sorted_value(v0) else {
+            return false;
+        };
+        let CanonicalizedValue::Exact(k1) = classify_sorted_value(v1) else {
+            return false;
+        };
+        self.insert_key(CompositeKey::Pair([k0, k1]), entity_id);
+        true
+    }
+
+    fn remove_key(&mut self, key: &CompositeKey, entity_id: EntityId) {
+        match &mut self.entries {
+            CompositeEntries::Empty => {}
+            CompositeEntries::PairScalar { f0, f1, map } => {
+                if let CompositeKey::Pair([k0, k1]) = key {
+                    if let (Some((kf0, o0)), Some((kf1, o1))) =
+                        (canonical_key_to_scalar(k0), canonical_key_to_scalar(k1))
+                    {
+                        if kf0 == *f0 && kf1 == *f1 {
+                            if let Some(ids) = map.get_mut(&(o0, o1)) {
+                                let before = ids.len();
+                                ids.retain(|id| *id != entity_id);
+                                self.entry_memory_bytes = self.entry_memory_bytes.saturating_sub(
+                                    (before - ids.len()) * std::mem::size_of::<EntityId>(),
+                                );
+                                if ids.is_empty() {
+                                    self.entry_memory_bytes = self
+                                        .entry_memory_bytes
+                                        .saturating_sub(PAIR_SCALAR_ENTRY_BYTES);
+                                    map.remove(&(o0, o1));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            CompositeEntries::Generic(map) => {
+                if let Some(ids) = map.get_mut(key) {
+                    let before = ids.len();
+                    ids.retain(|id| *id != entity_id);
+                    self.entry_memory_bytes = self
+                        .entry_memory_bytes
+                        .saturating_sub((before - ids.len()) * std::mem::size_of::<EntityId>());
+                    if ids.is_empty() {
+                        self.entry_memory_bytes = self
+                            .entry_memory_bytes
+                            .saturating_sub(btree_entry_bytes(key.iter(), 0));
+                        map.remove(key);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
-        self.entries.values().map(|v| v.len()).sum()
+        match &self.entries {
+            CompositeEntries::Empty => 0,
+            CompositeEntries::PairScalar { map, .. } => map.values().map(|v| v.len()).sum(),
+            CompositeEntries::Generic(map) => map.values().map(|v| v.len()).sum(),
+        }
+    }
+
+    /// Compute the inclusive `(u64, u64)` range bounds on a `PairScalar` map
+    /// that exactly match `CompositeKey` lexicographic ordering for
+    /// `(prefix, low..=high)`, returning `None` when the range is empty.
+    fn pair_scalar_bounds(
+        f0: CanonicalKeyFamily,
+        f1: CanonicalKeyFamily,
+        prefix: &[CanonicalKey],
+        low: &CanonicalKey,
+        high: &CanonicalKey,
+    ) -> Option<((u64, u64), (u64, u64))> {
+        if prefix.len() != 1 || low > high {
+            return None;
+        }
+        let (pf, p_ord) = canonical_key_to_scalar(&prefix[0])?;
+        if pf != f0 {
+            return None;
+        }
+        let low_fam = low.family();
+        let high_fam = high.family();
+        if high_fam < f1 || low_fam > f1 {
+            return None;
+        }
+        let lo_ord = if low_fam < f1 {
+            0
+        } else {
+            canonical_key_to_scalar(low)?.1
+        };
+        let hi_ord = if high_fam > f1 {
+            u64::MAX
+        } else {
+            canonical_key_to_scalar(high)?.1
+        };
+        if lo_ord > hi_ord {
+            return None;
+        }
+        Some(((p_ord, lo_ord), (p_ord, hi_ord)))
     }
 
     fn extract_composite_key(
@@ -609,14 +841,31 @@ impl SortedCompositeIndex {
         if limit == 0 {
             return Vec::new();
         }
-        let low_key = CompositeKey::from_prefix_and_tail(prefix, low);
-        let high_key = CompositeKey::from_prefix_and_tail(prefix, high);
         let mut out = Vec::with_capacity(limit.min(128));
-        for (_, ids) in self.entries.range(low_key..=high_key) {
-            for &id in ids.iter() {
-                out.push(id);
-                if out.len() >= limit {
-                    return out;
+        match &self.entries {
+            CompositeEntries::Empty => {}
+            CompositeEntries::PairScalar { f0, f1, map } => {
+                if let Some((lo, hi)) = Self::pair_scalar_bounds(*f0, *f1, prefix, &low, &high) {
+                    for (_, ids) in map.range(lo..=hi) {
+                        for &id in ids.iter() {
+                            out.push(id);
+                            if out.len() >= limit {
+                                return out;
+                            }
+                        }
+                    }
+                }
+            }
+            CompositeEntries::Generic(map) => {
+                let low_key = CompositeKey::from_prefix_and_tail(prefix, low);
+                let high_key = CompositeKey::from_prefix_and_tail(prefix, high);
+                for (_, ids) in map.range(low_key..=high_key) {
+                    for &id in ids.iter() {
+                        out.push(id);
+                        if out.len() >= limit {
+                            return out;
+                        }
+                    }
                 }
             }
         }
@@ -631,17 +880,56 @@ impl SortedCompositeIndex {
         if limit == 0 || prefix.is_empty() {
             return Vec::new();
         }
-        let low = CompositeKey::from_slice(prefix);
         let mut out = Vec::with_capacity(limit.min(128));
-        for (k, ids) in self.entries.range(low..) {
-            let slice = k.as_slice();
-            if slice.len() < prefix.len() || &slice[..prefix.len()] != prefix {
-                break;
-            }
-            for &id in ids.iter() {
-                out.push(id);
-                if out.len() >= limit {
-                    return out;
+        match &self.entries {
+            CompositeEntries::Empty => {}
+            CompositeEntries::PairScalar { f0, f1, map } => match prefix.len() {
+                1 => {
+                    if let Some((pf, p_ord)) = canonical_key_to_scalar(&prefix[0]) {
+                        if pf == *f0 {
+                            for (_, ids) in map.range((p_ord, 0)..=(p_ord, u64::MAX)) {
+                                for &id in ids.iter() {
+                                    out.push(id);
+                                    if out.len() >= limit {
+                                        return out;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    if let (Some((pf0, p0)), Some((pf1, p1))) = (
+                        canonical_key_to_scalar(&prefix[0]),
+                        canonical_key_to_scalar(&prefix[1]),
+                    ) {
+                        if pf0 == *f0 && pf1 == *f1 {
+                            if let Some(ids) = map.get(&(p0, p1)) {
+                                for &id in ids.iter() {
+                                    out.push(id);
+                                    if out.len() >= limit {
+                                        return out;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            CompositeEntries::Generic(map) => {
+                let low = CompositeKey::from_slice(prefix);
+                for (k, ids) in map.range(low..) {
+                    let slice = k.as_slice();
+                    if slice.len() < prefix.len() || &slice[..prefix.len()] != prefix {
+                        break;
+                    }
+                    for &id in ids.iter() {
+                        out.push(id);
+                        if out.len() >= limit {
+                            return out;
+                        }
+                    }
                 }
             }
         }
@@ -663,42 +951,82 @@ impl SortedCompositeIndex {
         if dst.is_empty() || low > high {
             return (0, true);
         }
-        let low_key = CompositeKey::from_prefix_and_tail(prefix, low);
-        let high_key = CompositeKey::from_prefix_and_tail(prefix, high);
-
         let mut skipped = 0usize;
         let mut copied = 0usize;
-        let range = self.entries.range(low_key..=high_key);
-        if descending {
-            for (_, ids) in range.rev() {
-                for &id in ids.iter().rev() {
-                    if skipped < skip {
-                        skipped += 1;
-                        continue;
+        match &self.entries {
+            CompositeEntries::Empty => (0, true),
+            CompositeEntries::PairScalar { f0, f1, map } => {
+                let Some((lo, hi)) = Self::pair_scalar_bounds(*f0, *f1, prefix, &low, &high) else {
+                    return (0, true);
+                };
+                let range = map.range(lo..=hi);
+                if descending {
+                    for (_, ids) in range.rev() {
+                        for &id in ids.iter().rev() {
+                            if skipped < skip {
+                                skipped += 1;
+                                continue;
+                            }
+                            if copied >= dst.len() {
+                                return (copied, false);
+                            }
+                            dst[copied] = id;
+                            copied += 1;
+                        }
                     }
-                    if copied >= dst.len() {
-                        return (copied, false);
+                } else {
+                    for (_, ids) in range {
+                        for &id in ids.iter() {
+                            if skipped < skip {
+                                skipped += 1;
+                                continue;
+                            }
+                            if copied >= dst.len() {
+                                return (copied, false);
+                            }
+                            dst[copied] = id;
+                            copied += 1;
+                        }
                     }
-                    dst[copied] = id;
-                    copied += 1;
                 }
+                (copied, true)
             }
-        } else {
-            for (_, ids) in range {
-                for &id in ids.iter() {
-                    if skipped < skip {
-                        skipped += 1;
-                        continue;
+            CompositeEntries::Generic(map) => {
+                let low_key = CompositeKey::from_prefix_and_tail(prefix, low);
+                let high_key = CompositeKey::from_prefix_and_tail(prefix, high);
+                let range = map.range(low_key..=high_key);
+                if descending {
+                    for (_, ids) in range.rev() {
+                        for &id in ids.iter().rev() {
+                            if skipped < skip {
+                                skipped += 1;
+                                continue;
+                            }
+                            if copied >= dst.len() {
+                                return (copied, false);
+                            }
+                            dst[copied] = id;
+                            copied += 1;
+                        }
                     }
-                    if copied >= dst.len() {
-                        return (copied, false);
+                } else {
+                    for (_, ids) in range {
+                        for &id in ids.iter() {
+                            if skipped < skip {
+                                skipped += 1;
+                                continue;
+                            }
+                            if copied >= dst.len() {
+                                return (copied, false);
+                            }
+                            dst[copied] = id;
+                            copied += 1;
+                        }
                     }
-                    dst[copied] = id;
-                    copied += 1;
                 }
+                (copied, true)
             }
         }
-        (copied, true)
     }
 }
 
@@ -749,6 +1077,26 @@ impl SortedIndexManager {
         }
         write_unpoisoned(&self.composite).insert((collection.to_string(), columns.to_vec()), index);
         count
+    }
+
+    /// Install a pre-built single-column sorted index (used by streaming `CREATE INDEX`).
+    pub(crate) fn install_single_index(
+        &self,
+        collection: &str,
+        column: &str,
+        index: SortedColumnIndex,
+    ) {
+        write_unpoisoned(&self.indices).insert((collection.to_string(), column.to_string()), index);
+    }
+
+    /// Install a pre-built composite sorted index (used by streaming `CREATE INDEX`).
+    pub(crate) fn install_composite_index(
+        &self,
+        collection: &str,
+        columns: &[String],
+        index: SortedCompositeIndex,
+    ) {
+        write_unpoisoned(&self.composite).insert((collection.to_string(), columns.to_vec()), index);
     }
 
     pub fn has_composite_index(&self, collection: &str, columns: &[String]) -> bool {
@@ -826,15 +1174,7 @@ impl SortedIndexManager {
             None => return,
         };
         if let Some(old) = old_tuple {
-            if let Some(ids) = idx.entries.get_mut(&old) {
-                let before = ids.len();
-                ids.retain(|id| *id != entity_id);
-                idx.entry_memory_bytes -= (before - ids.len()) * std::mem::size_of::<EntityId>();
-                if ids.is_empty() {
-                    idx.entry_memory_bytes -= btree_entry_bytes(old.iter(), 0);
-                    idx.entries.remove(&old);
-                }
-            }
+            idx.remove_key(&old, entity_id);
         }
         if let Some(new) = new_tuple {
             idx.insert_key(new, entity_id);
@@ -1573,6 +1913,17 @@ impl IndexStore {
         result
     }
 
+    pub(super) fn bind_column_value(
+        &self,
+        collection: &str,
+        column: &str,
+        value: &Value,
+    ) -> Option<Value> {
+        let columns = self.uuid_columns.read();
+        let names = columns.get(collection)?;
+        legacy_index_uuid(names, column, value)
+    }
+
     fn collection_mutation_state(
         &self,
         collection: &str,
@@ -2196,6 +2547,123 @@ impl IndexStore {
                 }
                 Ok(count)
             }
+        }
+    }
+
+    /// Streaming index builder for non-unique single-column `Hash` and
+    /// 1- or 2-column `BTree` indexes over ordinary (non-dotted) columns.
+    /// Avoids allocating `Vec<(EntityId, Vec<(String, Value)>)>` (tens of
+    /// thousands of temporary `String`s and `Vec`s) during `CREATE INDEX`.
+    pub(crate) fn create_index_streaming<F>(
+        &self,
+        name: &str,
+        collection: &str,
+        columns: &[String],
+        method: IndexMethodKind,
+        expected_rows: usize,
+        mut for_each_row: F,
+    ) -> Result<usize, String>
+    where
+        F: FnMut(&mut dyn FnMut(EntityId, Option<&Value>, Option<&Value>)),
+    {
+        #[cfg(test)]
+        if let Some(hook) = self.before_build.lock().clone() {
+            hook();
+        }
+        match method {
+            IndexMethodKind::Hash if columns.len() == 1 => {
+                self.hash
+                    .create_index(&HashIndexConfig {
+                        name: name.to_string(),
+                        collection: collection.to_string(),
+                        columns: columns.to_vec(),
+                        unique: false,
+                    })
+                    .map_err(|e| e.to_string())?;
+                let mut count = 0usize;
+                let mut stack = [0u8; 16];
+                let mut err_out: Option<String> = None;
+                self.hash
+                    .with_index_mut(collection, name, |idx| {
+                        idx.reserve(expected_rows);
+                        for_each_row(&mut |eid, v0, _| {
+                            if err_out.is_some() {
+                                return;
+                            }
+                            if let Some(val) = v0 {
+                                let key = value_to_bytes_cow(val, &mut stack);
+                                if let Err(err) = idx.insert_slice(&key, eid) {
+                                    err_out = Some(err.to_string());
+                                    return;
+                                }
+                                count += 1;
+                            }
+                        });
+                        Ok(())
+                    })
+                    .map_err(|e| e.to_string())?;
+                if let Some(err) = err_out {
+                    return Err(err);
+                }
+                Ok(count)
+            }
+            IndexMethodKind::BTree if columns.len() == 2 => {
+                let mut index = SortedCompositeIndex::new();
+                let mut count = 0usize;
+                for_each_row(&mut |eid, v0, v1| {
+                    if let (Some(v0), Some(v1)) = (v0, v1) {
+                        if index.insert_pair_values(v0, v1, eid) {
+                            count += 1;
+                        }
+                    }
+                });
+                self.sorted
+                    .install_composite_index(collection, columns, index);
+                Ok(count)
+            }
+            IndexMethodKind::BTree if columns.len() == 1 => {
+                let col = columns[0].as_str();
+                let mut sorted = SortedColumnIndex::new();
+                let pocket = format!("{name}_hash");
+                self.hash
+                    .create_index(&HashIndexConfig {
+                        name: pocket.clone(),
+                        collection: collection.to_string(),
+                        columns: columns.to_vec(),
+                        unique: false,
+                    })
+                    .map_err(|e| e.to_string())?;
+                let mut count = 0usize;
+                let mut stack = [0u8; 16];
+                let mut err_out: Option<String> = None;
+                self.hash
+                    .with_index_mut(collection, &pocket, |hash_idx| {
+                        hash_idx.reserve(expected_rows);
+                        for_each_row(&mut |eid, v0, _| {
+                            if err_out.is_some() {
+                                return;
+                            }
+                            if let Some(val) = v0 {
+                                if let Some(key) = value_to_sorted_key(val) {
+                                    sorted.insert(key, eid);
+                                    count += 1;
+                                }
+                                let bytes = value_to_bytes_cow(val, &mut stack);
+                                if let Err(err) = hash_idx.insert_slice(&bytes, eid) {
+                                    err_out = Some(err.to_string());
+                                }
+                            }
+                        });
+                        Ok(())
+                    })
+                    .map_err(|e| e.to_string())?;
+                if let Some(err) = err_out {
+                    return Err(err);
+                }
+                self.sorted.install_single_index(collection, col, sorted);
+                Ok(count)
+            }
+            _ => Err("unsupported streaming index configuration".to_string()),
         }
     }
 
@@ -4293,12 +4761,20 @@ mod tests {
             .read()
             .values()
             .map(|index| {
-                std::mem::size_of::<SortedCompositeIndex>()
-                    + index
-                        .entries
+                let entries_bytes = match &index.entries {
+                    CompositeEntries::Empty => 0,
+                    CompositeEntries::PairScalar { map, .. } => map
+                        .values()
+                        .map(|ids| {
+                            PAIR_SCALAR_ENTRY_BYTES + ids.len() * std::mem::size_of::<EntityId>()
+                        })
+                        .sum::<usize>(),
+                    CompositeEntries::Generic(map) => map
                         .iter()
                         .map(|(key, ids)| btree_entry_bytes(key.iter(), ids.len()))
-                        .sum::<usize>()
+                        .sum::<usize>(),
+                };
+                std::mem::size_of::<SortedCompositeIndex>() + entries_bytes
             })
             .sum::<usize>();
         assert_eq!(manager.memory_bytes(), (single + composite) as u64);

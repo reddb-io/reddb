@@ -389,7 +389,7 @@ impl UnifiedStoreAdapter {
         let properties: HashMap<String, Value> = match &entity.data {
             EntityData::Node(node) => node.properties.clone(),
             EntityData::Edge(edge) => edge.properties.clone(),
-            EntityData::Row(row) => row.named.clone().unwrap_or_default(),
+            EntityData::Row(row) => row.named.as_deref().cloned().unwrap_or_default(),
             EntityData::Vector(_) => HashMap::new(),
             EntityData::TimeSeries(_) => HashMap::new(),
             EntityData::QueueMessage(_) => HashMap::new(),

@@ -49,7 +49,10 @@ fn entity_models_and_metadata() {
     assert_eq!(row.get_field("name"), Some(&Value::text("alice")));
     assert_eq!(row.iter_fields().count(), 2);
     assert_eq!(row.get_field("absent"), None);
-    row.named = Some(HashMap::from([("count".into(), Value::Integer(8))]));
+    row.named = Some(Box::new(HashMap::from([(
+        "count".into(),
+        Value::Integer(8),
+    )])));
     assert_eq!(
         row.get_field("count"),
         Some(&Value::Integer(8)),

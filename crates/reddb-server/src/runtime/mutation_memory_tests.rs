@@ -275,7 +275,7 @@ fn recovered_row_patch_preserves_fields_outside_the_patch() {
             UnifiedEntity::table_row(EntityId::new(90001), "patch_recovery", 1, vec![]);
         entity.data = EntityData::Row(crate::storage::unified::entity::RowData {
             columns: vec![],
-            named: Some(fields.into_iter().collect()),
+            named: Some(Box::new(fields.into_iter().collect())),
             schema: None,
         });
         let manager = runtime
@@ -1463,14 +1463,11 @@ fn dynamic_recovery_shape_preserves_compiled_filters_and_projections() {
     let mut entity = UnifiedEntity::table_row(EntityId::new(1000), "dynamic_recovery", 1, vec![]);
     entity.data = EntityData::Row(RowData {
         columns: vec![],
-        named: Some(
-            [
-                ("a_dimension".into(), Value::Integer(999)),
-                ("id".into(), Value::Integer(7)),
-                ("z_payload".into(), Value::Integer(42)),
-            ]
-            .into(),
-        ),
+        named: Some(Box::new(std::collections::HashMap::from([
+            ("a_dimension".into(), Value::Integer(999)),
+            ("id".into(), Value::Integer(7)),
+            ("z_payload".into(), Value::Integer(42)),
+        ]))),
         schema: None,
     });
     manager

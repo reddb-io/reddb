@@ -178,34 +178,59 @@ pub fn wire_json_to_server_json(
 ///
 /// Readers (`poll`, `current_lsn`, `stats`) take the same mutex
 /// briefly; they're cold paths compared to the write hot path.
-/// Compact ring-resident representation of a [`ChangeEvent`].
+/// Sentinel index stored in `StoredChangeEvent::{collection_id, entity_kind_id}`
+/// when the intern table has reached [`MAX_INTERNED_CDC_STRINGS`].
+const CDC_STR_OVERFLOW: u16 = u16::MAX;
+
+/// Optional cold fields for a [`StoredChangeEvent`], allocated only when an
+/// event carries `changed_columns`, a `KvWatchEvent`, or an un-interned string.
+struct StoredChangeEventAux {
+    changed_columns: Option<Box<[String]>>,
+    kv: Option<Box<KvWatchEvent>>,
+    overflow_collection: Option<Arc<str>>,
+    overflow_entity_kind: Option<Arc<str>>,
+}
+
+/// Compact ring-resident representation of a [`ChangeEvent`] (40 bytes inline,
+/// down from 88 bytes).
 ///
-/// Stores `collection` and `entity_kind` as interned `Arc<str>` handles so
-/// bulk inserts and repeated table mutations do not allocate two heap `String`s
-/// per buffered event. `poll()` materializes the public [`ChangeEvent`] shape
-/// on the cold read path.
+/// Stores `collection` and `entity_kind` as `u16` indices into the ring's
+/// string intern table (falling back to `aux.overflow_*` beyond
+/// `MAX_INTERNED_CDC_STRINGS`) and packs rare `changed_columns` / `kv` fields
+/// behind a single `Option<Box<StoredChangeEventAux>>`. `poll()` materializes
+/// the public [`ChangeEvent`] shape on the cold read path.
 struct StoredChangeEvent {
     lsn: u64,
     timestamp: u64,
-    operation: ChangeOperation,
-    collection: Arc<str>,
     entity_id: u64,
-    entity_kind: Arc<str>,
-    changed_columns: Option<Box<[String]>>,
-    kv: Option<Box<KvWatchEvent>>,
+    aux: Option<Box<StoredChangeEventAux>>,
+    collection_id: u16,
+    entity_kind_id: u16,
+    operation: ChangeOperation,
 }
 
 impl StoredChangeEvent {
-    fn to_public(&self) -> ChangeEvent {
+    fn to_public(&self, state: &CdcRingState) -> ChangeEvent {
+        let aux = self.aux.as_deref();
+        let collection = state.resolve_str(
+            self.collection_id,
+            aux.and_then(|a| a.overflow_collection.as_ref()),
+        );
+        let entity_kind = state.resolve_str(
+            self.entity_kind_id,
+            aux.and_then(|a| a.overflow_entity_kind.as_ref()),
+        );
         ChangeEvent {
             lsn: self.lsn,
             timestamp: self.timestamp,
             operation: self.operation,
-            collection: self.collection.as_ref().to_string(),
+            collection,
             entity_id: self.entity_id,
-            entity_kind: self.entity_kind.as_ref().to_string(),
-            changed_columns: self.changed_columns.as_ref().map(|cols| cols.to_vec()),
-            kv: self.kv.clone(),
+            entity_kind,
+            changed_columns: aux
+                .and_then(|a| a.changed_columns.as_ref())
+                .map(|cols| cols.to_vec()),
+            kv: aux.and_then(|a| a.kv.clone()),
         }
     }
 }
@@ -214,26 +239,40 @@ const MAX_INTERNED_CDC_STRINGS: usize = 256;
 
 struct CdcRingState {
     events: VecDeque<StoredChangeEvent>,
-    intern: HashSet<Arc<str>>,
+    intern_vec: Vec<Arc<str>>,
+    intern_map: std::collections::HashMap<Arc<str>, u16>,
 }
 
 impl CdcRingState {
     fn new() -> Self {
         Self {
             events: VecDeque::new(),
-            intern: HashSet::new(),
+            intern_vec: Vec::new(),
+            intern_map: std::collections::HashMap::new(),
         }
     }
 
-    fn intern_str(&mut self, value: &str) -> Arc<str> {
-        if let Some(existing) = self.intern.get(value) {
-            return Arc::clone(existing);
+    fn intern_id(&mut self, value: &str) -> Result<u16, Arc<str>> {
+        if let Some(&id) = self.intern_map.get(value) {
+            return Ok(id);
         }
         let shared: Arc<str> = Arc::from(value);
-        if self.intern.len() < MAX_INTERNED_CDC_STRINGS {
-            self.intern.insert(Arc::clone(&shared));
+        if self.intern_vec.len() < MAX_INTERNED_CDC_STRINGS {
+            let id = self.intern_vec.len() as u16;
+            self.intern_vec.push(Arc::clone(&shared));
+            self.intern_map.insert(shared, id);
+            return Ok(id);
         }
-        shared
+        Err(shared)
+    }
+
+    fn resolve_str(&self, id: u16, overflow: Option<&Arc<str>>) -> String {
+        if id != CDC_STR_OVERFLOW {
+            if let Some(s) = self.intern_vec.get(usize::from(id)) {
+                return s.as_ref().to_string();
+            }
+        }
+        overflow.map(|s| s.as_ref().to_string()).unwrap_or_default()
     }
 }
 
@@ -301,20 +340,38 @@ impl CdcBuffer {
         // spins a few times before parking, so typical hold time is
         // a couple hundred nanoseconds.
         let mut state = self.state.lock();
-        let collection = state.intern_str(collection);
-        let entity_kind = state.intern_str(entity_kind);
+        let (collection_id, overflow_collection) = match state.intern_id(collection) {
+            Ok(id) => (id, None),
+            Err(s) => (CDC_STR_OVERFLOW, Some(s)),
+        };
+        let (entity_kind_id, overflow_entity_kind) = match state.intern_id(entity_kind) {
+            Ok(id) => (id, None),
+            Err(s) => (CDC_STR_OVERFLOW, Some(s)),
+        };
+        let aux = if changed_columns.is_some()
+            || overflow_collection.is_some()
+            || overflow_entity_kind.is_some()
+        {
+            Some(Box::new(StoredChangeEventAux {
+                changed_columns,
+                kv: None,
+                overflow_collection,
+                overflow_entity_kind,
+            }))
+        } else {
+            None
+        };
         if state.events.len() >= self.max_size {
             state.events.pop_front();
         }
         state.events.push_back(StoredChangeEvent {
             lsn: event_lsn,
             timestamp,
-            operation,
-            collection,
             entity_id,
-            entity_kind,
-            changed_columns,
-            kv: None,
+            aux,
+            collection_id,
+            entity_kind_id,
+            operation,
         });
 
         event_lsn
@@ -356,8 +413,15 @@ impl CdcBuffer {
         let skip = count.saturating_sub(self.max_size);
         let kept = count - skip;
         let mut state = self.state.lock();
-        let collection = state.intern_str(collection);
-        let entity_kind = state.intern_str(entity_kind);
+        let (collection_id, overflow_collection) = match state.intern_id(collection) {
+            Ok(id) => (id, None),
+            Err(s) => (CDC_STR_OVERFLOW, Some(s)),
+        };
+        let (entity_kind_id, overflow_entity_kind) = match state.intern_id(entity_kind) {
+            Ok(id) => (id, None),
+            Err(s) => (CDC_STR_OVERFLOW, Some(s)),
+        };
+        let has_overflow = overflow_collection.is_some() || overflow_entity_kind.is_some();
         let overflow = state
             .events
             .len()
@@ -368,15 +432,24 @@ impl CdcBuffer {
         }
 
         for (idx, entity_id) in iter.enumerate().skip(skip) {
+            let aux = if has_overflow {
+                Some(Box::new(StoredChangeEventAux {
+                    changed_columns: None,
+                    kv: None,
+                    overflow_collection: overflow_collection.clone(),
+                    overflow_entity_kind: overflow_entity_kind.clone(),
+                }))
+            } else {
+                None
+            };
             state.events.push_back(StoredChangeEvent {
                 lsn: first_lsn + idx as u64,
                 timestamp,
-                operation,
-                collection: Arc::clone(&collection),
                 entity_id,
-                entity_kind: Arc::clone(&entity_kind),
-                changed_columns: None,
-                kv: None,
+                aux,
+                collection_id,
+                entity_kind_id,
+                operation,
             });
         }
         lsns
@@ -413,20 +486,30 @@ impl CdcBuffer {
         };
 
         let mut state = self.state.lock();
-        let collection = state.intern_str(collection);
-        let entity_kind = state.intern_str("kv");
+        let (collection_id, overflow_collection) = match state.intern_id(collection) {
+            Ok(id) => (id, None),
+            Err(s) => (CDC_STR_OVERFLOW, Some(s)),
+        };
+        let (entity_kind_id, overflow_entity_kind) = match state.intern_id("kv") {
+            Ok(id) => (id, None),
+            Err(s) => (CDC_STR_OVERFLOW, Some(s)),
+        };
         if state.events.len() >= self.max_size {
             state.events.pop_front();
         }
         state.events.push_back(StoredChangeEvent {
             lsn: event_lsn,
             timestamp,
-            operation,
-            collection,
             entity_id,
-            entity_kind,
-            changed_columns: Some(vec!["value".to_string()].into_boxed_slice()),
-            kv: Some(Box::new(kv)),
+            aux: Some(Box::new(StoredChangeEventAux {
+                changed_columns: Some(vec!["value".to_string()].into_boxed_slice()),
+                kv: Some(Box::new(kv)),
+                overflow_collection,
+                overflow_entity_kind,
+            })),
+            collection_id,
+            entity_kind_id,
+            operation,
         });
         event_lsn
     }
@@ -439,7 +522,7 @@ impl CdcBuffer {
             .iter()
             .filter(|e| e.lsn > since_lsn)
             .take(max_count)
-            .map(StoredChangeEvent::to_public)
+            .map(|e| e.to_public(&state))
             .collect()
     }
 

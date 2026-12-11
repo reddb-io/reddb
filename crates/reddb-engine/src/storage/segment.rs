@@ -28,7 +28,7 @@
 //! Archived (compressed, infrequently accessed)
 //! ```
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::entity::{CrossRef, EntityData, EntityId, EntityKind, RefType, UnifiedEntity};
@@ -186,33 +186,28 @@ const TOMBSTONE_ENTRY_BYTES: u64 = 24;
 
 #[derive(Debug, Clone)]
 struct UpdateIndexSnapshot {
-    pk_column_name: Option<String>,
-    pk_value: Option<Value>,
-    pk_index_key: Option<(String, String)>,
     cross_refs: Vec<CrossRef>,
 }
 
 impl UpdateIndexSnapshot {
     fn from_entity(entity: &UnifiedEntity) -> Self {
-        let (pk_column_name, pk_value) = match &entity.data {
-            EntityData::Row(row) => (
-                row.schema
-                    .as_deref()
-                    .and_then(|schema| schema.first().cloned()),
-                row.columns.first().cloned(),
-            ),
-            _ => (None, None),
-        };
-        let pk_index_key = pk_value
-            .as_ref()
-            .map(|value| (entity.kind.collection().to_string(), format!("{:?}", value)));
         Self {
-            pk_column_name,
-            pk_value,
-            pk_index_key,
             cross_refs: entity.cross_refs().to_vec(),
         }
     }
+}
+
+/// Compact per-segment storage-kind index.
+///
+/// Most segments contain a single storage kind (e.g. `"table"`). Keeping a
+/// `Homogeneous(&'static str)` tag avoids allocating a per-entity
+/// `HashSet<EntityId>` (~300 KB per 25k-row segment) and removes every hash
+/// lookup from `iter_kind`. Materializes `Mixed` lazily only if a second
+/// distinct storage kind enters the segment.
+enum SegmentKindIndex {
+    Empty,
+    Homogeneous(&'static str),
+    Mixed(HashMap<&'static str, HashSet<EntityId>>),
 }
 
 /// A unified segment that stores all entity types
@@ -584,15 +579,13 @@ pub struct GrowingSegment {
     /// Metadata storage (type-aware)
     metadata: MetadataStorage,
 
-    /// Primary key index: (collection, pk_value) → EntityId
-    pk_index: BTreeMap<(String, String), EntityId>,
     /// Lazy schema-aware unique-key lookups, independent of the legacy
     /// first-column index. Protected by the owning segment's entity lock.
     unique_key_lookup: parking_lot::RwLock<Vec<SegmentUniqueKey>>,
     unique_key_lookup_bytes: AtomicU64,
     key_lookup: Option<SegmentKeyLookup>,
-    /// Type index: kind → EntityIds
-    kind_index: HashMap<String, HashSet<EntityId>>,
+    /// Type index: homogeneous fast-path tag or lazy per-kind EntityId sets.
+    kind_index: SegmentKindIndex,
     /// Conservative physical presence, independent of kind_index and MVCC.
     /// Bits only accumulate; unrestricted mutable access sets both bits.
     graph_kind_mask: u8,
@@ -617,6 +610,9 @@ pub struct GrowingSegment {
     count_owner: Option<std::sync::Arc<parking_lot::Mutex<SealedRowCount>>>,
     published_count: (u64, bool),
     checkpoint_revision: u64,
+    /// Disabled for non-paged (embedded/in-memory) stores that never run
+    /// incremental paged delta checkpoints, saving ~0.5–0.8 MiB per collection.
+    track_checkpoint_mutations: bool,
     checkpoint_mutations: std::collections::VecDeque<(u64, EntityId)>,
     // Latest revisions retain complete coverage across repeated edits of the
     // same bounded set of physical IDs, including versions removed by GC.
@@ -847,11 +843,10 @@ impl GrowingSegment {
             use_flat: false,
             deleted: HashMap::new(),
             metadata: MetadataStorage::new(),
-            pk_index: BTreeMap::new(),
             unique_key_lookup: parking_lot::RwLock::new(Vec::new()),
             unique_key_lookup_bytes: AtomicU64::new(0),
             key_lookup: Some(SegmentKeyLookup::default()),
-            kind_index: HashMap::new(),
+            kind_index: SegmentKindIndex::Empty,
             graph_read_index: parking_lot::RwLock::new(Some(SegmentGraphIndex::default())),
             graph_read_index_bytes: AtomicU64::new(0),
             graph_kind_mask: 0,
@@ -865,6 +860,7 @@ impl GrowingSegment {
             count_owner: None,
             published_count: (0, false),
             checkpoint_revision: 0,
+            track_checkpoint_mutations: true,
             checkpoint_mutations: std::collections::VecDeque::new(),
             checkpoint_latest_mutations: HashMap::new(),
             checkpoint_mutation_floor: 0,
@@ -888,6 +884,15 @@ impl GrowingSegment {
         self.sequence.fetch_add(1, Ordering::SeqCst)
     }
 
+    pub fn set_track_checkpoint_mutations(&mut self, enabled: bool) {
+        self.track_checkpoint_mutations = enabled;
+        if !enabled {
+            self.checkpoint_mutations = std::collections::VecDeque::new();
+            self.checkpoint_latest_mutations = HashMap::new();
+            self.checkpoint_mutation_floor = self.checkpoint_revision;
+        }
+    }
+
     pub fn checkpoint_revision(&self) -> u64 {
         self.checkpoint_revision
     }
@@ -897,6 +902,10 @@ impl GrowingSegment {
             .checkpoint_revision
             .checked_add(1)
             .expect("segment mutation counter must not overflow");
+        if !self.track_checkpoint_mutations {
+            self.checkpoint_mutation_floor = self.checkpoint_revision;
+            return;
+        }
         if !self.checkpoint_latest_mutations.contains_key(&id)
             && self.checkpoint_latest_mutations.len() == CHECKPOINT_MUTATIONS_MAX
         {
@@ -1456,7 +1465,7 @@ impl GrowingSegment {
         }
 
         self.add_memory(Self::estimate_entity_size(&entity));
-        self.index_entity(&entity);
+        self.index_entity(&entity, true);
         self.update_col_zones_from_entity(&entity);
         if let Some(old) = self.entities.insert(id, entity) {
             self.row_count.remove(&old);
@@ -1491,6 +1500,26 @@ impl GrowingSegment {
         self.metadata.remove_all(id);
         self.publish_count();
         true
+    }
+
+    /// Reserve capacity for `additional` flat entities without full 2× doubling
+    /// slack on large segments (once capacity >= 4,096, grows by max(additional,
+    /// capacity / 8)), keeping O(N) amortized copies while cutting unused slot
+    /// waste on 25k+ bulk loads by ~0.8–1.1 MiB.
+    fn reserve_flat_entities(&mut self, additional: usize) {
+        let needed = self.flat_entities.len().saturating_add(additional);
+        let cap = self.flat_entities.capacity();
+        if needed <= cap {
+            return;
+        }
+        if cap >= 4_096 {
+            let step = cap / 8;
+            let target = needed.max(cap.saturating_add(step));
+            self.flat_entities
+                .reserve_exact(target - self.flat_entities.len());
+        } else {
+            self.flat_entities.reserve(additional);
+        }
     }
 
     /// Estimate memory for an entity
@@ -1530,7 +1559,7 @@ impl GrowingSegment {
     fn update_col_zones_from_entity(&mut self, entity: &UnifiedEntity) {
         if let EntityData::Row(row) = &entity.data {
             if let Some(named) = &row.named {
-                for (column, value) in named {
+                for (column, value) in named.iter() {
                     self.update_column_zone(column, value);
                 }
             } else if let Some(schema) = &row.schema {
@@ -1623,8 +1652,64 @@ impl GrowingSegment {
         false
     }
 
+    /// Record one entity's storage kind into `self.kind_index`, promoting from
+    /// `Homogeneous` to `Mixed` lazily only if a second distinct kind appears.
+    fn record_kind_one(&mut self, kind: &'static str, id: EntityId) {
+        match &mut self.kind_index {
+            SegmentKindIndex::Empty => {
+                self.kind_index = SegmentKindIndex::Homogeneous(kind);
+            }
+            SegmentKindIndex::Homogeneous(prev) if *prev == kind => {}
+            SegmentKindIndex::Homogeneous(prev) => {
+                let prev_kind = *prev;
+                let mut map: HashMap<&'static str, HashSet<EntityId>> = HashMap::new();
+                let mut prev_set = HashSet::with_capacity(self.live_entity_count());
+                for existing in self.flat_entities.iter().chain(self.entities.values()) {
+                    if !self.deleted.contains_key(&existing.id) {
+                        prev_set.insert(existing.id);
+                    }
+                }
+                map.insert(prev_kind, prev_set);
+                map.entry(kind).or_default().insert(id);
+                self.kind_index = SegmentKindIndex::Mixed(map);
+            }
+            SegmentKindIndex::Mixed(map) => {
+                map.entry(kind).or_default().insert(id);
+            }
+        }
+    }
+
+    fn record_kind_batch(&mut self, kind: &'static str, run: &[UnifiedEntity]) {
+        match &mut self.kind_index {
+            SegmentKindIndex::Empty => {
+                self.kind_index = SegmentKindIndex::Homogeneous(kind);
+            }
+            SegmentKindIndex::Homogeneous(prev) if *prev == kind => {}
+            SegmentKindIndex::Homogeneous(prev) => {
+                let prev_kind = *prev;
+                let mut map: HashMap<&'static str, HashSet<EntityId>> = HashMap::new();
+                let mut prev_set = HashSet::with_capacity(self.live_entity_count());
+                for existing in self.flat_entities.iter().chain(self.entities.values()) {
+                    if !self.deleted.contains_key(&existing.id) {
+                        prev_set.insert(existing.id);
+                    }
+                }
+                map.insert(prev_kind, prev_set);
+                let kind_set = map.entry(kind).or_default();
+                kind_set.reserve(run.len());
+                kind_set.extend(run.iter().map(|entity| entity.id));
+                self.kind_index = SegmentKindIndex::Mixed(map);
+            }
+            SegmentKindIndex::Mixed(map) => {
+                let kind_set = map.entry(kind).or_default();
+                kind_set.reserve(run.len());
+                kind_set.extend(run.iter().map(|entity| entity.id));
+            }
+        }
+    }
+
     /// Index an entity
-    fn index_entity(&mut self, entity: &UnifiedEntity) {
+    fn index_entity(&mut self, entity: &UnifiedEntity, in_hash_map: bool) {
         // Low-level callers can reuse a flat slot or a tombstone. Their ID
         // then hides multiple physical bodies from the ordinary iterator.
         if self.deleted.contains_key(&entity.id)
@@ -1642,7 +1727,9 @@ impl GrowingSegment {
         if let Some(index) = self.key_lookup.as_mut() {
             index.insert(entity);
         }
-        self.hash_scan_ids.push(entity.id);
+        if in_hash_map {
+            self.hash_scan_ids.push(entity.id);
+        }
         self.observe_graph_kind(&entity.kind);
         if let Some(index) = self.graph_read_index.get_mut() {
             index.insert(entity);
@@ -1660,21 +1747,8 @@ impl GrowingSegment {
                 .sum(),
             Ordering::Relaxed,
         );
-        // Kind index
-        let kind_key = entity.kind.storage_type().to_string();
-        self.kind_index
-            .entry(kind_key)
-            .or_default()
-            .insert(entity.id);
-
-        // Primary key index (if applicable)
-        if let EntityData::Row(row) = &entity.data {
-            if let Some(first_col) = row.columns.first() {
-                let pk_str = format!("{:?}", first_col);
-                self.pk_index
-                    .insert((entity.kind.collection().to_string(), pk_str), entity.id);
-            }
-        }
+        // Kind index (zero-allocation homogeneous fast path)
+        self.record_kind_one(entity.kind.storage_type(), entity.id);
 
         // Cross-reference indices
         for cross_ref in entity.cross_refs() {
@@ -2040,14 +2114,8 @@ impl GrowingSegment {
         if let Some(id) = entity_id_from_probe_key(key) {
             return self.has_live_entity(id);
         }
-
-        let Ok(pk_str) = std::str::from_utf8(key) else {
-            return false;
-        };
-        let pk_key = (self.collection.clone(), pk_str.to_string());
-        self.pk_index
-            .get(&pk_key)
-            .is_some_and(|id| self.has_live_entity(*id))
+        // Conservative for non-rid probe keys (never produce false negatives).
+        true
     }
 
     /// Remove entity from indices
@@ -2062,17 +2130,9 @@ impl GrowingSegment {
                 .store(index.memory_bytes(), Ordering::Relaxed);
         }
         // Kind index
-        let kind_key = entity.kind.storage_type().to_string();
-        if let Some(set) = self.kind_index.get_mut(&kind_key) {
-            set.remove(&entity.id);
-        }
-
-        // Primary key index
-        if let EntityData::Row(row) = &entity.data {
-            if let Some(first_col) = row.columns.first() {
-                let pk_str = format!("{:?}", first_col);
-                self.pk_index
-                    .remove(&(entity.kind.collection().to_string(), pk_str));
+        if let SegmentKindIndex::Mixed(map) = &mut self.kind_index {
+            if let Some(set) = map.get_mut(entity.kind.storage_type()) {
+                set.remove(&entity.id);
             }
         }
 
@@ -2086,59 +2146,13 @@ impl GrowingSegment {
     /// Skips index work that is not needed:
     /// - `kind_index`: entity kind is immutable, so remove+reinsert is always
     ///   a no-op; we skip it entirely and keep the existing entry.
-    /// - `pk_index`: only updated when the primary-key column (first column of
-    ///   a Row entity) actually changed. When `modified_columns` is provided,
-    ///   we check membership; otherwise we compare old vs new pk value.
     /// - `cross_ref`: only rebuilt when the refs actually differ.
     fn reindex_for_update(
         &mut self,
         old: &UpdateIndexSnapshot,
         new: &UnifiedEntity,
-        modified_columns: Option<&[String]>,
+        _modified_columns: Option<&[String]>,
     ) {
-        // kind_index: kind is immutable — the existing entry is already correct.
-        // No remove + reinsert needed.
-
-        // pk_index: only update when pk column is touched
-        let pk_changed = match &new.data {
-            EntityData::Row(new_row) => {
-                if let Some(cols) = modified_columns {
-                    // Caller told us exactly what changed — check if first schema column modified
-                    // pk is the first column; check by name against the schema or by position 0
-                    let pk_col_name = old.pk_column_name.as_deref().or_else(|| {
-                        new_row
-                            .schema
-                            .as_deref()
-                            .and_then(|schema| schema.first().map(|name| name.as_str()))
-                    });
-                    match pk_col_name {
-                        Some(pk_name) => cols.iter().any(|c| c.eq_ignore_ascii_case(pk_name)),
-                        // No schema — fall back to value comparison
-                        None => old.pk_value.as_ref() != new_row.columns.first(),
-                    }
-                } else {
-                    old.pk_value.as_ref() != new_row.columns.first()
-                }
-            }
-            // Non-row types don't use pk_index
-            _ => false,
-        };
-
-        if pk_changed {
-            // Remove old pk entry
-            if let Some((collection, pk_str)) = &old.pk_index_key {
-                self.pk_index.remove(&(collection.clone(), pk_str.clone()));
-            }
-            // Insert new pk entry
-            if let EntityData::Row(row) = &new.data {
-                if let Some(first_col) = row.columns.first() {
-                    let pk_str = format!("{:?}", first_col);
-                    self.pk_index
-                        .insert((new.kind.collection().to_string(), pk_str), new.id);
-                }
-            }
-        }
-
         // cross_ref: only rebuild when refs actually changed
         let new_refs = new.cross_refs();
         if old.cross_refs.as_slice() != new_refs {
@@ -2256,12 +2270,7 @@ impl GrowingSegment {
                         .store(index.memory_bytes(), Ordering::Relaxed);
                 }
             }
-            let kind_set = match self.kind_index.get_mut(kind) {
-                Some(ids) => ids,
-                None => self.kind_index.entry(kind.to_string()).or_default(),
-            };
-            kind_set.reserve(run.len());
-            kind_set.extend(run.iter().map(|entity| entity.id));
+            self.record_kind_batch(kind, run);
         }
 
         let now = current_unix_secs();
@@ -2293,7 +2302,7 @@ impl GrowingSegment {
         let mut batch_bytes: usize = 0;
 
         if self.use_flat {
-            self.flat_entities.reserve(n);
+            self.reserve_flat_entities(n);
             for (i, mut entity) in entities.into_iter().enumerate() {
                 entity.sequence_id = base_seq + i as u64;
                 let id = entity.id;
@@ -2464,6 +2473,112 @@ impl GrowingSegment {
         self.remove_hashmap_entity(id)
     }
 
+    /// Physically reclaim tombstoned flat slots and shrink container excess
+    /// capacity (invoked by `VACUUM FULL`). Preserves all live entities,
+    /// derived indexes, and memory accounting.
+    pub fn compact_dead_tombstones(&mut self, clear_checkpoint_mutations: bool) {
+        if self.dead_resident_count > 0 || !self.deleted.is_empty() {
+            let mut live: Vec<UnifiedEntity> = Vec::with_capacity(self.live_entity_count());
+            for entity in self.flat_entities.drain(..) {
+                if !self.deleted.contains_key(&entity.id) {
+                    live.push(entity);
+                }
+            }
+            for (id, entity) in self.entities.drain() {
+                if !self.deleted.contains_key(&id) {
+                    live.push(entity);
+                }
+            }
+            self.deleted = HashMap::new();
+            self.hash_scan_ids = Vec::new();
+            self.flat_entities = Vec::new();
+            self.entities = HashMap::new();
+            self.dead_entity_bytes = 0;
+            self.dead_resident_count = 0;
+
+            live.sort_unstable_by_key(|e| e.id.raw());
+            let total_bytes: usize = live.iter().map(Self::estimate_entity_size).sum();
+            self.memory_bytes
+                .store(total_bytes as u64, Ordering::Relaxed);
+
+            let contiguous = !live.is_empty()
+                && live
+                    .windows(2)
+                    .all(|w| w[1].id.raw() == w[0].id.raw().wrapping_add(1));
+            if contiguous {
+                self.base_entity_id = live[0].id.raw();
+                self.use_flat = true;
+                live.shrink_to_fit();
+                self.flat_entities = live;
+                self.published_flat_len
+                    .store(self.flat_entities.len(), Ordering::Release);
+            } else {
+                self.base_entity_id = 0;
+                self.use_flat = false;
+                self.published_flat_len.store(0, Ordering::Release);
+                if !live.is_empty() {
+                    self.entities.reserve(live.len());
+                    self.hash_scan_ids.reserve(live.len());
+                    for entity in live {
+                        let id = entity.id;
+                        self.hash_scan_ids.push(id);
+                        self.entities.insert(id, entity);
+                    }
+                    self.hash_scan_ids.shrink_to_fit();
+                }
+            }
+
+            self.invalidate_unique_key_lookup();
+            self.invalidate_graph_read_index();
+            if self.key_lookup.is_some() {
+                let mut rebuilt = SegmentKeyLookup::default();
+                self.for_each_fast(|entity| {
+                    rebuilt.insert(entity);
+                    true
+                });
+                self.key_lookup = Some(rebuilt);
+            }
+            let mut next_kind = SegmentKindIndex::Empty;
+            for entity in self.flat_entities.iter().chain(self.entities.values()) {
+                let kind = entity.kind.storage_type();
+                match &mut next_kind {
+                    SegmentKindIndex::Empty => next_kind = SegmentKindIndex::Homogeneous(kind),
+                    SegmentKindIndex::Homogeneous(prev) if *prev == kind => {}
+                    SegmentKindIndex::Homogeneous(prev) => {
+                        let prev_kind = *prev;
+                        let mut map: HashMap<&'static str, HashSet<EntityId>> = HashMap::new();
+                        let prev_set = map.entry(prev_kind).or_default();
+                        for prior in self.flat_entities.iter().chain(self.entities.values()) {
+                            if prior.id == entity.id {
+                                break;
+                            }
+                            if prior.kind.storage_type() == prev_kind {
+                                prev_set.insert(prior.id);
+                            }
+                        }
+                        map.entry(kind).or_default().insert(entity.id);
+                        next_kind = SegmentKindIndex::Mixed(map);
+                    }
+                    SegmentKindIndex::Mixed(map) => {
+                        map.entry(kind).or_default().insert(entity.id);
+                    }
+                }
+            }
+            self.kind_index = next_kind;
+            self.publish_count();
+        } else {
+            self.flat_entities.shrink_to_fit();
+            self.entities.shrink_to_fit();
+            self.hash_scan_ids.shrink_to_fit();
+            self.deleted.shrink_to_fit();
+        }
+        if clear_checkpoint_mutations || !self.track_checkpoint_mutations {
+            self.checkpoint_mutations = std::collections::VecDeque::new();
+            self.checkpoint_latest_mutations = HashMap::new();
+            self.checkpoint_mutation_floor = self.checkpoint_revision;
+        }
+    }
+
     /// Update an entity in this segment regardless of its seal state.
     /// Used to mutate sealed segments when UPDATE touches bulk-inserted entities.
     pub fn force_update_with_metadata(
@@ -2497,7 +2612,12 @@ impl UnifiedSegment for GrowingSegment {
             ..Default::default()
         };
 
-        for entity in self.entities.values() {
+        let live_entities = self
+            .flat_entities
+            .iter()
+            .chain(self.entities.values())
+            .filter(|e| !self.deleted.contains_key(&e.id));
+        for entity in live_entities {
             match &entity.kind {
                 EntityKind::TableRow { .. } => stats.row_count += 1,
                 EntityKind::GraphNode(_) => stats.node_count += 1,
@@ -2598,15 +2718,29 @@ impl UnifiedSegment for GrowingSegment {
         let size = Self::estimate_entity_size(&entity);
         self.add_memory(size);
 
+        // Append sequential single-row inserts directly into `flat_entities`
+        // once flat mode is active, avoiding `self.entities` HashMap overhead
+        // for post-bulk OLTP inserts and MVCC update versions.
+        let append_flat = self.use_flat
+            && entity.id.raw() == self.base_entity_id + self.flat_entities.len() as u64
+            && !self.deleted.contains_key(&entity.id);
+
         // Index the entity
-        self.index_entity(&entity);
+        self.index_entity(&entity, !append_flat);
 
         // Update column zone maps for range-based segment pruning
         self.update_col_zones_from_entity(&entity);
 
         // Store
         let id = entity.id;
-        self.entities.insert(id, entity);
+        if append_flat {
+            self.reserve_flat_entities(1);
+            self.flat_entities.push(entity);
+            self.published_flat_len
+                .store(self.flat_entities.len(), Ordering::Release);
+        } else {
+            self.entities.insert(id, entity);
+        }
         self.publish_count();
 
         // Update write timestamp
@@ -2741,26 +2875,36 @@ impl UnifiedSegment for GrowingSegment {
     }
 
     fn iter_kind(&self, kind_filter: &str) -> Box<dyn Iterator<Item = &UnifiedEntity> + '_> {
-        // The iterator borrows the segment, so the index cannot change underneath
-        // it. Borrow the ID set as well instead of copying O(kind count) entries.
-        let ids = self.kind_index.get(kind_filter);
-        // In flat mode entities live in `flat_entities`, not `entities` —
-        // chain both so iter_kind doesn't drop bulk-inserted entities.
         let flat: Box<dyn Iterator<Item = &UnifiedEntity>> = if self.use_flat {
             Box::new(self.flat_entities.iter())
         } else {
             Box::new(std::iter::empty())
         };
-        Box::new(flat.chain(self.entities.values()).filter(move |e| {
-            if self.deleted.contains_key(&e.id) {
-                return false;
+        match &self.kind_index {
+            SegmentKindIndex::Empty => Box::new(std::iter::empty()),
+            SegmentKindIndex::Homogeneous(kind) => {
+                if *kind != kind_filter {
+                    return Box::new(std::iter::empty());
+                }
+                if self.deleted.is_empty() {
+                    Box::new(flat.chain(self.entities.values()))
+                } else {
+                    Box::new(
+                        flat.chain(self.entities.values())
+                            .filter(move |e| !self.deleted.contains_key(&e.id)),
+                    )
+                }
             }
-            if let Some(ids) = ids {
-                ids.contains(&e.id)
-            } else {
-                false
+            SegmentKindIndex::Mixed(map) => {
+                let ids = map.get(kind_filter);
+                Box::new(flat.chain(self.entities.values()).filter(move |e| {
+                    if self.deleted.contains_key(&e.id) {
+                        return false;
+                    }
+                    ids.is_some_and(|ids| ids.contains(&e.id))
+                }))
             }
-        }))
+        }
     }
 
     fn filter_metadata(

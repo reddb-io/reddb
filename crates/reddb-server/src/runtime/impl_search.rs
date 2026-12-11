@@ -3887,7 +3887,7 @@ impl RedDBRuntime {
                     },
                     EntityData::Row(crate::storage::unified::entity::RowData {
                         columns: Vec::new(),
-                        named: Some(fields),
+                        named: Some(Box::new(fields)),
                         schema: None,
                     }),
                 ),
@@ -5939,11 +5939,11 @@ mod render_prompt_tests {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(
+                named: Some(Box::new(
                     [("notes".to_string(), Value::text(body.to_string()))]
                         .into_iter()
                         .collect(),
-                ),
+                )),
                 schema: None,
             }),
         );
@@ -6237,11 +6237,11 @@ mod citation_wedge_tests {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(
+                named: Some(Box::new(
                     [("body".to_string(), Value::text("ticket FDD-1".to_string()))]
                         .into_iter()
                         .collect(),
-                ),
+                )),
                 schema: None,
             }),
         );

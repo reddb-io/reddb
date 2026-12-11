@@ -5,9 +5,48 @@ use std::hash::{Hash, Hasher};
 
 use super::entity::{EntityData, EntityId, UnifiedEntity};
 
+/// Compact posting list for disposable segment unique-key lookups.
+///
+/// Unique keys store their single `EntityId` inline (16 bytes total, zero heap
+/// allocation) instead of allocating a separate `Vec<EntityId>` per distinct
+/// key (24 B inline + 32–48 B heap block per key).
+enum UniqueKeyPostings {
+    One(EntityId),
+    Many(Box<Vec<EntityId>>),
+}
+
+impl UniqueKeyPostings {
+    #[inline]
+    fn as_slice(&self) -> &[EntityId] {
+        match self {
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Many(ids) => ids.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, id: EntityId) -> usize {
+        match self {
+            Self::One(existing) => {
+                let first = *existing;
+                let vec = vec![first, id];
+                let added = vec.capacity() * std::mem::size_of::<EntityId>()
+                    + std::mem::size_of::<Vec<EntityId>>();
+                *self = Self::Many(Box::new(vec));
+                added
+            }
+            Self::Many(ids) => {
+                let cap_before = ids.capacity();
+                ids.push(id);
+                (ids.capacity() - cap_before) * std::mem::size_of::<EntityId>()
+            }
+        }
+    }
+}
+
 pub(super) struct SegmentUniqueKey {
     pub columns: Vec<String>,
-    entries: HashMap<u64, Vec<EntityId>>,
+    entries: HashMap<u64, UniqueKeyPostings>,
     ids_bytes: usize,
 }
 
@@ -32,10 +71,14 @@ impl SegmentUniqueKey {
         let Some(values) = values else {
             return;
         };
-        let ids = self.entries.entry(fingerprint(&values)).or_default();
-        let capacity = ids.capacity();
-        ids.push(entity.id);
-        self.ids_bytes += (ids.capacity() - capacity) * std::mem::size_of::<EntityId>();
+        match self.entries.entry(fingerprint(&values)) {
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(UniqueKeyPostings::One(entity.id));
+            }
+            std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                self.ids_bytes += occupied.get_mut().push(entity.id);
+            }
+        }
     }
 
     pub fn same_values(&self, left: &UnifiedEntity, right: &UnifiedEntity) -> bool {
@@ -57,7 +100,7 @@ impl SegmentUniqueKey {
     pub fn candidates(&self, signatures: &[String]) -> &[EntityId] {
         self.entries
             .get(&fingerprint(signatures))
-            .map(Vec::as_slice)
+            .map(UniqueKeyPostings::as_slice)
             .unwrap_or_default()
     }
 
@@ -65,7 +108,7 @@ impl SegmentUniqueKey {
         std::mem::size_of::<Self>()
             + self.columns.capacity() * std::mem::size_of::<String>()
             + self.columns.iter().map(String::capacity).sum::<usize>()
-            + self.entries.capacity() * (std::mem::size_of::<(u64, Vec<EntityId>)>() + 1)
+            + self.entries.capacity() * (std::mem::size_of::<(u64, UniqueKeyPostings)>() + 1)
             + self.ids_bytes
     }
 }

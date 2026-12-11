@@ -686,11 +686,11 @@ fn protocol_bigint_mixed_graph_collection_and_pg_ddl_parity() {
             label: "team_mix".into(),
             node_type: "Person".into(),
         })),
-        EntityData::Node(NodeData {
+        EntityData::Node(Box::new(NodeData {
             properties: [("name".to_string(), Value::text("Ada"))]
                 .into_iter()
                 .collect(),
-        }),
+        })),
     );
     rt.db()
         .store()
@@ -1572,4 +1572,440 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
         writer.join().expect("writer finished without deadlock");
         dropper.join().expect("dropper finished without deadlock");
     }
+}
+
+/// Wave 5B #1: Compact memory layouts (`UnifiedEntity <= 144 B`,
+/// `EntityData <= 40 B`, `RowData <= 40 B`, `CanonicalKey <= 24 B`,
+/// `UnifiedRecord <= 184 B`), full `logical_id` fidelity (including explicit
+/// `EntityId(0)`), binary round-trip across every boxed `EntityData` variant,
+/// and thread-local short-string deduplication (`<= 16 B`).
+#[test]
+fn wave5b_compact_layouts_logical_id_and_short_text_interning() {
+    use reddb_engine::query::unified::UnifiedRecord;
+    use reddb_engine::storage::entity::{
+        EdgeData, QueueMessageData, RowData, TimeSeriesData, TimeSeriesPointKind, VectorData,
+    };
+    use reddb_types::CanonicalKey;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    assert!(
+        std::mem::size_of::<UnifiedEntity>() <= 144,
+        "UnifiedEntity size regressed: {} B",
+        std::mem::size_of::<UnifiedEntity>()
+    );
+    assert!(
+        std::mem::size_of::<EntityData>() <= 40,
+        "EntityData size regressed: {} B",
+        std::mem::size_of::<EntityData>()
+    );
+    assert!(
+        std::mem::size_of::<RowData>() <= 40,
+        "RowData size regressed: {} B",
+        std::mem::size_of::<RowData>()
+    );
+    assert!(
+        std::mem::size_of::<CanonicalKey>() <= 24,
+        "CanonicalKey size regressed: {} B",
+        std::mem::size_of::<CanonicalKey>()
+    );
+    assert!(
+        std::mem::size_of::<UnifiedRecord>() <= 184,
+        "UnifiedRecord size regressed: {} B",
+        std::mem::size_of::<UnifiedRecord>()
+    );
+
+    // logical_id fidelity across None, explicit EntityId(0), and nonzero IDs.
+    let mut ent = UnifiedEntity::table_row(EntityId::new(1050), "t", 1, vec![Value::Integer(1)]);
+    assert!(!ent.has_explicit_logical_id());
+    assert_eq!(ent.logical_id(), EntityId::new(1050));
+    ent.set_logical_id(EntityId::new(0));
+    assert!(ent.has_explicit_logical_id());
+    assert_eq!(ent.logical_id(), EntityId::new(0));
+    ent.set_logical_id(EntityId::new(9999));
+    assert!(ent.has_explicit_logical_id());
+    assert_eq!(ent.logical_id(), EntityId::new(9999));
+    ent.set_logical_id(EntityId::new(0));
+    assert!(ent.has_explicit_logical_id());
+    assert_eq!(ent.logical_id(), EntityId::new(0));
+
+    // Boxed EntityData variants round-trip through persistent embedded store.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("wave5b_boxed.rdb");
+    {
+        let rt =
+            RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("open embedded");
+        let store = rt.db().store();
+        let node = UnifiedEntity::graph_node(
+            EntityId::new(0),
+            "g_nodes",
+            "Device",
+            HashMap::from([("host".to_string(), Value::text("srv-1"))]),
+        );
+        let edge = UnifiedEntity::graph_edge(
+            EntityId::new(0),
+            "g_edges",
+            "1",
+            "2",
+            2.5,
+            HashMap::from([("kind".to_string(), Value::text("link"))]),
+        );
+        let vec_ent = UnifiedEntity::new(
+            EntityId::new(0),
+            EntityKind::Vector {
+                collection: "v_col".into(),
+            },
+            EntityData::Vector(Box::new(
+                VectorData::new(vec![0.25, -0.5, 1.0]).with_content("embed-doc"),
+            )),
+        );
+        let ts_ent = UnifiedEntity::new(
+            EntityId::new(0),
+            EntityKind::TimeSeriesPoint(Box::new(TimeSeriesPointKind {
+                series: "ts_col".into(),
+                metric: "cpu".into(),
+            })),
+            EntityData::TimeSeries(Box::new(TimeSeriesData {
+                metric: "cpu".into(),
+                series_id: None,
+                timestamp_ns: 1_700_000_000_000,
+                value: 42.5,
+                tags: HashMap::from([("dc".into(), "us-east".into())]),
+                fields: HashMap::from([("cores".into(), Value::Integer(8))]),
+            })),
+        );
+        let q_ent = UnifiedEntity::new(
+            EntityId::new(0),
+            EntityKind::QueueMessage {
+                queue: "q_col".into(),
+                position: 7,
+            },
+            EntityData::QueueMessage(Box::new(QueueMessageData {
+                payload: Value::text("job-payload"),
+                priority: Some(5),
+                enqueued_at_ns: 999,
+                attempts: 1,
+                max_attempts: 3,
+                acked: false,
+            })),
+        );
+        let mut named_row = RowData::new(Vec::new());
+        named_row.named = Some(Box::new(HashMap::from([(
+            "k".to_string(),
+            Value::text("val"),
+        )])));
+        let row_ent = UnifiedEntity::new(
+            EntityId::new(0),
+            EntityKind::TableRow {
+                table: Arc::from("r_col"),
+                row_id: 1,
+            },
+            EntityData::Row(named_row),
+        );
+        let _ = EdgeData::new(1.0);
+        store.insert_auto("g_nodes", node).expect("insert node");
+        store.insert_auto("g_edges", edge).expect("insert edge");
+        store.insert_auto("v_col", vec_ent).expect("insert vector");
+        store.insert_auto("ts_col", ts_ent).expect("insert ts");
+        store.insert_auto("q_col", q_ent).expect("insert queue");
+        store.insert_auto("r_col", row_ent).expect("insert row");
+        rt.checkpoint().expect("checkpoint");
+    }
+    {
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
+            .expect("reopen embedded");
+        let store = rt.db().store();
+        assert_eq!(store.get_collection("g_nodes").unwrap().count(), 1);
+        assert_eq!(store.get_collection("g_edges").unwrap().count(), 1);
+        assert_eq!(store.get_collection("v_col").unwrap().count(), 1);
+        assert_eq!(store.get_collection("ts_col").unwrap().count(), 1);
+        assert_eq!(store.get_collection("q_col").unwrap().count(), 1);
+        assert_eq!(store.get_collection("r_col").unwrap().count(), 1);
+    }
+
+    // Thread-local short-string interning deduplicates <= 16 B strings and
+    // leaves longer strings intact.
+    let (Value::Text(a), Value::Text(b)) = (Value::text("active"), Value::text_str("active"))
+    else {
+        panic!("expected text");
+    };
+    assert!(
+        Arc::ptr_eq(&a, &b),
+        "short <= 16 B strings should share one Arc allocation"
+    );
+    let long = "longer-than-sixteen-byte-payload-string";
+    let (Value::Text(l1), Value::Text(l2)) = (Value::text(long), Value::text_str(long)) else {
+        panic!("expected text");
+    };
+    assert_eq!(l1.as_ref(), long);
+    assert_eq!(l2.as_ref(), long);
+    assert!(!Arc::ptr_eq(&l1, &l2));
+}
+
+/// Wave 5B #2: Skipping duplicate `SegmentUniqueKey` when a covering unique
+/// `HashIndex` exists, `HashIndex::Fixed8Unique` promotion, streaming
+/// `CREATE INDEX`, and `SortedCompositeIndex::PairScalar` exact ordering
+/// (including negative floats, `-0.0`/`+0.0`, `ORDER BY DESC, id ASC`, and
+/// mixed-type promotion to `Generic`).
+#[test]
+fn wave5b_unique_index_dedup_fixed8_hash_and_scalar_composite_btree() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt");
+    rt.execute_query(
+        "CREATE TABLE items (\
+            id BIGINT PRIMARY KEY, \
+            org_id BIGINT NOT NULL, \
+            score DOUBLE PRECISION NOT NULL, \
+            code TEXT UNIQUE\
+         )",
+    )
+    .expect("create items");
+
+    // Seed 600 rows including negative floats, -0.0, +0.0, and ties.
+    let mut vals = Vec::new();
+    for i in 1..=600i64 {
+        let org_id = (i % 10) + 1;
+        let score = match i {
+            1 => -50.25,
+            2 => -0.0,
+            3 => 0.0,
+            _ => ((i * 37) % 1000) as f64 / 10.0 - 25.0,
+        };
+        vals.push(format!("({i}, {org_id}, {score}, 'C-{i}')"));
+    }
+    rt.execute_query(&format!(
+        "INSERT INTO items (id, org_id, score, code) VALUES {}",
+        vals.join(", ")
+    ))
+    .expect("bulk insert 600");
+
+    // Streaming CREATE INDEX on existing 600 rows (composite 2-col BTREE + 1-col HASH).
+    rt.execute_query("CREATE INDEX idx_items_org_score ON items (org_id, score) USING BTREE")
+        .expect("streaming composite btree");
+    rt.execute_query("CREATE INDEX idx_items_org_hash ON items (org_id) USING HASH")
+        .expect("streaming hash");
+
+    // Duplicate PK must be rejected via __pk_idx_items (and NULL PK rejected).
+    assert!(
+        rt.execute_query("INSERT INTO items (id, org_id, score, code) VALUES (1, 1, 1.0, 'NEW')")
+            .is_err(),
+        "duplicate PK must be rejected"
+    );
+    assert!(
+        rt.execute_query(
+            "INSERT INTO items (id, org_id, score, code) VALUES (NULL, 1, 1.0, 'NULLPK')"
+        )
+        .is_err(),
+        "NULL PK must be rejected"
+    );
+    // Non-indexed UNIQUE column `code` must still be enforced via SegmentUniqueKey fallback.
+    assert!(
+        rt.execute_query(
+            "INSERT INTO items (id, org_id, score, code) VALUES (9999, 1, 1.0, 'C-1')"
+        )
+        .is_err(),
+        "duplicate non-indexed UNIQUE code must be rejected"
+    );
+    // UPDATE to an existing PK must be rejected; updating own non-PK column succeeds.
+    assert!(
+        rt.execute_query("UPDATE items SET id = 2 WHERE id = 1")
+            .is_err(),
+        "UPDATE to duplicate PK must be rejected"
+    );
+    rt.execute_query("UPDATE items SET score = 999.5 WHERE id = 1")
+        .expect("update own score");
+
+    // Verify PairScalar composite range + DESC ordering + negative floats.
+    let page = rt
+        .execute_query(
+            "SELECT id, score FROM items \
+             WHERE org_id = 2 AND score BETWEEN -60.0 AND 1000.0 \
+             ORDER BY score DESC, id ASC LIMIT 5",
+        )
+        .expect("composite range desc");
+    assert_eq!(page.result.records.len(), 5);
+    assert_eq!(page.result.records[0].get("id"), Some(&Value::BigInt(1)));
+    assert_eq!(
+        page.result.records[0].get("score"),
+        Some(&Value::Float(999.5))
+    );
+    // Verify strictly non-increasing scores.
+    let scores: Vec<f64> = page
+        .result
+        .records
+        .iter()
+        .map(|r| match r.get("score") {
+            Some(Value::Float(f)) => *f,
+            other => panic!("expected float, got {other:?}"),
+        })
+        .collect();
+    assert!(scores.windows(2).all(|w| w[0] >= w[1]));
+
+    // Verify non-unique 8-byte HASH index (promoted from Fixed8Unique -> Generic on
+    // multi-posting collisions) returns all matching rows.
+    let hash_rows = rt
+        .execute_query("SELECT COUNT(*) AS c FROM items WHERE org_id = 2")
+        .expect("hash lookup org_id=2");
+    assert_eq!(
+        hash_rows.result.records[0].get("c"),
+        Some(&Value::Integer(60))
+    );
+
+    // Verify non-8-byte TEXT PRIMARY KEY uses Generic HashIndex and enforces uniqueness.
+    rt.execute_query("CREATE TABLE tags (slug TEXT PRIMARY KEY, label TEXT)")
+        .expect("create tags");
+    rt.execute_query(
+        "INSERT INTO tags (slug, label) VALUES ('short', 'a'), ('longer-slug-key', 'b')",
+    )
+    .expect("insert text pks");
+    assert!(
+        rt.execute_query("INSERT INTO tags (slug, label) VALUES ('short', 'dup')")
+            .is_err(),
+        "duplicate TEXT PK must be rejected"
+    );
+    let tag_hit = rt
+        .execute_query("SELECT label FROM tags WHERE slug = 'short'")
+        .expect("text pk lookup");
+    assert_eq!(
+        tag_hit.result.records[0].get("label"),
+        Some(&Value::text("a"))
+    );
+}
+
+/// Wave 5B #3: `GrowingSegment` homogeneous kind fast-path + mixed-kind
+/// promotion, sequential single-insert flat append, `VACUUM FULL` resident
+/// tombstone compaction, and compact `CdcBuffer` interning past the 256-string
+/// overflow boundary.
+#[test]
+fn wave5b_growing_segment_homogeneous_kind_vacuum_compact_and_cdc_overflow() {
+    use reddb_server::replication::cdc::{CdcBuffer, ChangeOperation};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("wave5b_vacuum.rdb");
+    let rt = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&db_path)
+            .with_storage_profile(StorageDeployPreset::Serverless.selection())
+            .expect("serverless profile")
+            .with_durability_mode(DurabilityMode::WalDurableGrouped)
+            .with_auto_checkpoint(0),
+    )
+    .expect("open serverless");
+
+    rt.execute_query(
+        "CREATE TABLE events (id BIGINT PRIMARY KEY, org_id BIGINT, score DOUBLE PRECISION)",
+    )
+    .expect("create events");
+    rt.execute_query("CREATE INDEX idx_events_org_score ON events (org_id, score) USING BTREE")
+        .expect("create composite");
+
+    let vals: Vec<String> = (1..=1000i64)
+        .map(|i| format!("({i}, {}, {:.1})", (i % 20) + 1, i as f64 * 0.5))
+        .collect();
+    rt.execute_query(&format!(
+        "INSERT INTO events (id, org_id, score) VALUES {}",
+        vals.join(", ")
+    ))
+    .expect("bulk insert 1000");
+
+    // Post-bulk single-row INSERTs and UPDATEs stay intact and queryable.
+    for i in 1001..=1025i64 {
+        rt.execute_query(&format!(
+            "INSERT INTO events (id, org_id, score) VALUES ({i}, 1, 5000.0)"
+        ))
+        .expect("single insert");
+    }
+    rt.execute_query("UPDATE events SET score = 9999.0 WHERE id = 10")
+        .expect("single update");
+
+    // Homogeneous kind fast path returns all table rows cleanly.
+    let mgr = rt
+        .db()
+        .store()
+        .get_collection("events")
+        .expect("events mgr");
+    assert!(mgr.get_by_kind("table").len() >= 1025);
+    assert!(mgr.get_by_kind("graph_node").is_empty());
+
+    // DELETE 80%+ and run VACUUM FULL: must physically compact tombstones in
+    // memory as well as on disk (`reclaimable_bytes == 0`, `tombstone_count == 0`).
+    rt.execute_query("DELETE FROM events WHERE id > 200")
+        .expect("delete > 200");
+    rt.execute_query("VACUUM FULL events")
+        .expect("vacuum full events");
+
+    let cnt = rt
+        .execute_query("SELECT COUNT(*) AS c FROM events")
+        .expect("count after vacuum");
+    assert_eq!(cnt.result.records[0].get("c"), Some(&Value::Integer(200)));
+    assert_eq!(
+        mgr.stats().total_entities,
+        200,
+        "live entity count must be 200 after VACUUM FULL"
+    );
+    let check_updated = rt
+        .execute_query("SELECT score FROM events WHERE id = 10")
+        .expect("check surviving updated row");
+    assert_eq!(
+        check_updated.result.records[0].get("score"),
+        Some(&Value::Float(9999.0))
+    );
+
+    // Promote homogeneous kind index to Mixed by inserting a GraphNode.
+    let node = UnifiedEntity::graph_node(
+        EntityId::new(0),
+        "events",
+        "EventNode",
+        std::collections::HashMap::new(),
+    );
+    rt.db()
+        .store()
+        .insert_auto("events", node)
+        .expect("insert node into events");
+    assert_eq!(mgr.get_by_kind("table").len(), 200);
+    assert_eq!(mgr.get_by_kind("graph_node").len(), 1);
+
+    // Compact CdcBuffer round-trips > 300 distinct collection names (crossing
+    // MAX_INTERNED_CDC_STRINGS = 256 overflow path) plus batch, columns, and KV.
+    let cdc = CdcBuffer::new(1024);
+    for i in 0..300usize {
+        cdc.emit(
+            ChangeOperation::Insert,
+            &format!("col_{i}"),
+            i as u64,
+            "table",
+        );
+    }
+    cdc.emit_with_columns(
+        ChangeOperation::Update,
+        "col_299",
+        777,
+        "table",
+        Some(vec!["score".to_string()]),
+    );
+    cdc.emit_batch_same_collection(
+        ChangeOperation::Insert,
+        "col_0",
+        "table",
+        [10u64, 11, 12, 13, 14],
+    );
+    cdc.emit_kv(
+        ChangeOperation::Update,
+        "kv_overflow_col",
+        "k1",
+        888,
+        None,
+        Some(reddb_server::json::Value::String("v1".to_string())),
+    );
+    let polled = cdc.poll(0, 1024);
+    assert_eq!(polled.len(), 300 + 1 + 5 + 1);
+    assert_eq!(polled[0].collection, "col_0");
+    assert_eq!(polled[299].collection, "col_299");
+    assert_eq!(polled[300].collection, "col_299");
+    assert_eq!(
+        polled[300].changed_columns.as_deref(),
+        Some(vec!["score".to_string()].as_slice())
+    );
+    assert_eq!(polled[301].entity_id, 10);
+    assert_eq!(polled[305].entity_id, 14);
+    assert_eq!(polled[306].entity_kind, "kv");
+    assert_eq!(polled[306].kv.as_ref().map(|k| k.key.as_str()), Some("k1"));
 }

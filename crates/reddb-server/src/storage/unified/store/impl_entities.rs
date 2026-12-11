@@ -193,7 +193,7 @@ impl UnifiedStore {
                 let metadata = manager.get_metadata(entity.id);
                 Self::serialize_entity_record(entity, metadata.as_ref(), fv)
             };
-            let records: Vec<Vec<u8>> = if entities.len() >= 512 {
+            let records: Vec<Vec<u8>> = if entities.len() >= 8_192 {
                 use rayon::prelude::*;
                 entities.par_iter().map(serialize_one).collect()
             } else {
@@ -503,14 +503,14 @@ impl UnifiedStore {
                 },
                 EntityData::Row(RowData {
                     columns: Vec::new(),
-                    named: Some(
+                    named: Some(Box::new(
                         [
                             ("key".to_string(), reddb_types::Value::text(key)),
                             ("value".to_string(), value),
                         ]
                         .into_iter()
                         .collect(),
-                    ),
+                    )),
                     schema: None,
                 }),
             );
@@ -1006,7 +1006,7 @@ impl UnifiedStore {
                         })
                         .expect("bulk-inserted entity must remain in the fenced segment")
                 };
-                if ids.len() >= 512 {
+                if ids.len() >= 8_192 {
                     use rayon::prelude::*;
                     serialized_btree = Some(ids.par_iter().map(serial_map).collect());
                 } else {
@@ -1020,7 +1020,7 @@ impl UnifiedStore {
                         })
                         .expect("bulk-inserted entity must remain in the fenced segment")
                 };
-                if ids.len() >= 512 {
+                if ids.len() >= 8_192 {
                     use rayon::prelude::*;
                     serialized_wal_only = Some(ids.par_iter().map(serial_map).collect());
                 } else {

@@ -445,7 +445,7 @@ fn for_each_entity_field(entity: &UnifiedEntity, mut visit: impl FnMut(&str, &Va
     match &entity.data {
         EntityData::Row(row) => {
             if let Some(named) = &row.named {
-                for (name, value) in named {
+                for (name, value) in named.iter() {
                     visit(name, value);
                 }
             } else if let Some(schema) = &row.schema {
@@ -641,7 +641,7 @@ fn insert_stats_row(store: &UnifiedStore, fields: Vec<(String, Value)>) {
         },
         EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(fields.into_iter().collect()),
+            named: Some(Box::new(fields.into_iter().collect())),
             schema: None,
         }),
     );

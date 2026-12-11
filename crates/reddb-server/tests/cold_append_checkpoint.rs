@@ -85,14 +85,14 @@ fn row(id: u64) -> UnifiedEntity {
     entity.data = reddb_server::storage::EntityData::Row(RowData {
         columns: vec![],
         schema: None,
-        named: Some(
+        named: Some(Box::new(
             [
                 ("id".to_string(), Value::Integer(id as i64)),
                 ("payload".to_string(), Value::text("history".repeat(256))),
             ]
             .into_iter()
             .collect(),
-        ),
+        )),
     });
     entity
 }

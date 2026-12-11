@@ -130,13 +130,13 @@ fn set_row_field(row: &mut crate::storage::unified::entity::RowData, name: &str,
             named.insert(column.clone(), current.clone());
         }
         named.insert(name.to_string(), value);
-        row.named = Some(named);
+        row.named = Some(Box::new(named));
         return;
     }
 
     let mut named = HashMap::with_capacity(1);
     named.insert(name.to_string(), value);
-    row.named = Some(named);
+    row.named = Some(Box::new(named));
 }
 
 fn collect_row_fields(row: &crate::storage::unified::entity::RowData) -> Vec<(String, Value)> {
@@ -506,7 +506,7 @@ impl RedDBRuntime {
                 // the map before applying only the requested field changes.
                 if row.named.is_none() {
                     if let Some(schema) = row.schema.as_ref() {
-                        let fields = if schema.len() == row.columns.len() {
+                        let fields: HashMap<String, Value> = if schema.len() == row.columns.len() {
                             schema
                                 .iter()
                                 .cloned()
@@ -515,7 +515,7 @@ impl RedDBRuntime {
                         } else {
                             collect_row_fields(row).into_iter().collect()
                         };
-                        row.named = Some(fields);
+                        row.named = Some(Box::new(fields));
                     }
                 }
                 let is_document_collection = db
@@ -766,7 +766,7 @@ impl RedDBRuntime {
                             &[(id, normalized_fields.clone())],
                         )?;
                     }
-                    row.named = Some(normalized_fields.into_iter().collect());
+                    row.named = Some(Box::new(normalized_fields.into_iter().collect()));
                 }
             }
             crate::storage::EntityData::Node(node) => {
@@ -1958,9 +1958,9 @@ impl RedDBRuntime {
                     node_type,
                 },
             )),
-            crate::storage::EntityData::Node(crate::storage::NodeData::with_properties(
+            crate::storage::EntityData::Node(Box::new(crate::storage::NodeData::with_properties(
                 input.properties.iter().cloned().collect(),
-            )),
+            ))),
         );
         ensure_insert_entity_rls(self, &input.collection, &candidate)?;
         let db = self.db();
@@ -2049,10 +2049,10 @@ impl RedDBRuntime {
                     weight: (weight * 1000.0) as u32,
                 },
             )),
-            crate::storage::EntityData::Edge(crate::storage::EdgeData::with_properties(
+            crate::storage::EntityData::Edge(Box::new(crate::storage::EdgeData::with_properties(
                 weight,
                 input.properties.iter().cloned().collect(),
-            )),
+            ))),
         );
         ensure_insert_entity_rls(self, &input.collection, &candidate)?;
         let db = self.db();
@@ -2465,7 +2465,7 @@ impl RuntimeEntityPort for RedDBRuntime {
                 crate::storage::EntityKind::Vector {
                     collection: input.collection.clone(),
                 },
-                crate::storage::EntityData::Vector(vector_data),
+                crate::storage::EntityData::Vector(Box::new(vector_data)),
             );
             ensure_insert_entity_rls(self, &input.collection, &candidate)?;
             let db = self.db();
@@ -2634,7 +2634,7 @@ impl RuntimeEntityPort for RedDBRuntime {
                     *body = reddb_types::Value::Json(body_bytes);
                 }
                 let mut row = crate::storage::RowData::new(Vec::new());
-                row.named = Some(fields.iter().cloned().collect());
+                row.named = Some(Box::new(fields.iter().cloned().collect()));
                 let candidate = crate::storage::UnifiedEntity::new(
                     crate::storage::EntityId::new(0),
                     crate::storage::EntityKind::TableRow {
