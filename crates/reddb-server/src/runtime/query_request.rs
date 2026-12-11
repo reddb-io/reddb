@@ -555,7 +555,11 @@ impl Default for PreparedRegistry {
 enum BoundStatement {
     Sql { sql: String, params: Vec<Value> },
     // Boxed: a bound `QueryExpr` dwarfs the text variant.
-    Prepared { sql: String, expr: Box<QueryExpr> },
+    Prepared {
+        sql: String,
+        expr: Box<QueryExpr>,
+        params: Vec<Value>,
+    },
 }
 
 /// A request resolved to the statement that will run, before it runs.
@@ -637,6 +641,7 @@ impl<'a> QueryRequestExecutor<'a> {
                     BoundStatement::Prepared {
                         sql: prepared.sql,
                         expr: Box::new(expr),
+                        params,
                     },
                     kind,
                 )
@@ -698,13 +703,21 @@ impl<'a> QueryRequestExecutor<'a> {
             effective = Some(policy);
         }
         if let Some(cluster) = self.runtime.cluster_coordinator() {
-            let (sql_ref, params_slice): (&str, &[Value]) = match &bound.statement {
-                BoundStatement::Sql { sql, params } => (sql.as_str(), params.as_slice()),
-                BoundStatement::Prepared { sql, .. } => (sql.as_str(), &[]),
-            };
-            if let Some(cluster_result) =
-                cluster.intercept_query(sql_ref, params_slice, bound.commit_policy, 0, false)?
-            {
+            let (sql_ref, params_slice, preparsed): (&str, &[Value], Option<&QueryExpr>) =
+                match &bound.statement {
+                    BoundStatement::Sql { sql, params } => (sql.as_str(), params.as_slice(), None),
+                    BoundStatement::Prepared { sql, expr, params } => {
+                        (sql.as_str(), params.as_slice(), Some(expr.as_ref()))
+                    }
+                };
+            if let Some(cluster_result) = cluster.intercept_query_with_expr(
+                sql_ref,
+                params_slice,
+                preparsed,
+                bound.commit_policy,
+                0,
+                false,
+            )? {
                 return self.runtime.own_query_result(cluster_result);
             }
         }
@@ -712,7 +725,7 @@ impl<'a> QueryRequestExecutor<'a> {
             BoundStatement::Sql { sql, params } => {
                 self.runtime.execute_query_with_params(&sql, &params)
             }
-            BoundStatement::Prepared { sql, expr } => {
+            BoundStatement::Prepared { sql, expr, .. } => {
                 self.runtime.execute_prepared_query(&sql, *expr)
             }
         };

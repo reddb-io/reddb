@@ -52,6 +52,7 @@
 
 pub mod bookmark_routing;
 pub mod cluster_client;
+pub mod cluster_redwire_client;
 pub mod connect;
 pub mod connector;
 pub mod error;
@@ -90,6 +91,7 @@ pub use types::{
 // directly.
 pub use bookmark_routing::{CausalReadOptions, QueryOptions, ReadConsistency};
 pub use cluster_client::ClusterHttpClient;
+pub use cluster_redwire_client::ClusterRedWireClient;
 pub use connector::{
     repl, BulkCreateStatus, CreatedEntity, HealthStatus, OperationStatus, QueryResponse,
     RedDBClient,

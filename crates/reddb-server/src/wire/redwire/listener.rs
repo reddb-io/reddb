@@ -99,6 +99,7 @@ async fn serve_redwire_tcp(
     telemetry.listen_with_rejections(transport);
     loop {
         let (stream, peer) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
         let connection = telemetry.accept(transport);
         // Bound concurrent sessions: the accept loop used to spawn a task per
         // connection with no ceiling, so an unauthenticated peer could open

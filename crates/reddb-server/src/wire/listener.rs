@@ -40,37 +40,36 @@ use reddb_wire::redwire::{
 };
 
 pub(crate) fn handle_query(runtime: &RedDBRuntime, payload: &[u8]) -> LegacyQueryResponse {
+    match handle_query_or_moved(runtime, payload) {
+        Ok(resp) => resp,
+        Err(moved) => make_error(format!("MOVED {}", moved.owner_addr).as_bytes()).into(),
+    }
+}
+
+pub(crate) fn handle_query_or_moved(
+    runtime: &RedDBRuntime,
+    payload: &[u8],
+) -> Result<LegacyQueryResponse, reddb_wire::MovedRedirect> {
     let sql = match std::str::from_utf8(payload) {
         Ok(s) => s,
-        Err(_) => return make_error(b"invalid UTF-8 in query").into(),
+        Err(_) => return Ok(make_error(b"invalid UTF-8 in query").into()),
     };
 
-    // Zero-copy fast path for simple indexed SELECT. Gated behind
-    // `REDDB_DISABLE_DIRECT_SCAN=1` so correctness bisects don't have
-    // to rebuild the binary. Returns None unchanged when the shape
-    // / filter / index don't qualify, so we fall through to the
-    // standard executor without semantic drift.
-    // The zero-copy path executes the scan without the privilege, column
-    // policy, RLS or tenant gates the standard executor applies, so it is
-    // only taken when no identity is installed (auth disabled / embedded).
-    // Authenticated sessions always go through the gated path.
     if !direct_scan_disabled()
+        && runtime.cluster_coordinator().is_none()
         && crate::runtime::execution_context::current_auth_identity_for_audit().is_none()
     {
         if let Some(resp) = super::query_direct::try_handle_query_binary_direct(runtime, sql) {
-            return resp;
+            return Ok(resp);
         }
     }
 
-    // PLAN.md Phase 11.4 — wire DML adoption. The Request seam blocks on
-    // the resolved commit policy after a successful mutation (no-op when
-    // the policy is `local`, the default), so a missed ack window surfaces
-    // as an error frame instead of a silently non-durable write.
     let prepared = PreparedRegistry::new();
     match QueryRequestExecutor::new(runtime, &prepared).execute(QueryRequest::sql(sql, Vec::new()))
     {
-        Ok(result) => encode_result(runtime, &result),
-        Err(err) => make_error(err.to_string().as_bytes()).into(),
+        Ok(result) => Ok(encode_result(runtime, &result)),
+        Err(crate::RedDBError::MovedRedirect(moved)) => Err(moved),
+        Err(err) => Ok(make_error(err.to_string().as_bytes()).into()),
     }
 }
 
@@ -99,6 +98,13 @@ fn direct_scan_disabled() -> bool {
 /// for routing/telemetry, but no longer a functional divergence.
 pub(crate) fn handle_query_binary(runtime: &RedDBRuntime, payload: &[u8]) -> LegacyQueryResponse {
     handle_query(runtime, payload)
+}
+
+pub(crate) fn handle_query_binary_or_moved(
+    runtime: &RedDBRuntime,
+    payload: &[u8],
+) -> Result<LegacyQueryResponse, reddb_wire::MovedRedirect> {
+    handle_query_or_moved(runtime, payload)
 }
 
 fn encode_entity_binary(entity: &crate::storage::unified::UnifiedEntity) -> Vec<u8> {
@@ -544,44 +550,55 @@ pub(crate) fn handle_execute_prepared(
     payload: &[u8],
     stmts: &PreparedStatements,
 ) -> LegacyQueryResponse {
+    match handle_execute_prepared_or_moved(runtime, payload, stmts) {
+        Ok(resp) => resp,
+        Err(moved) => make_error(format!("MOVED {}", moved.owner_addr).as_bytes()).into(),
+    }
+}
+
+pub(crate) fn handle_execute_prepared_or_moved(
+    runtime: &RedDBRuntime,
+    payload: &[u8],
+    stmts: &PreparedStatements,
+) -> Result<LegacyQueryResponse, reddb_wire::MovedRedirect> {
     if !stmts.registry.is_enabled() {
-        return make_error(b"prepared statements disabled").into();
+        return Ok(make_error(b"prepared statements disabled").into());
     }
     let request = match decode_execute_prepared_payload(payload) {
         Ok(request) => request,
-        Err(err) => return make_error(err.to_string().as_bytes()).into(),
+        Err(err) => return Ok(make_error(err.to_string().as_bytes()).into()),
     };
 
     let (prepared_id, parameter_count) = match stmts.wire_ids.get(&request.stmt_id).copied() {
         Some(prepared) => prepared,
-        None => return make_error(b"unknown prepared stmt_id").into(),
+        None => return Ok(make_error(b"unknown prepared stmt_id").into()),
     };
     // DDL ran between PREPARE and EXECUTE — the cached shape may bind columns
     // that no longer exist. Force a re-PREPARE rather than executing a stale
     // plan. Checked ahead of arity so a stale client learns to replan first.
     match stmts.registry.ddl_epoch(prepared_id) {
         Some(epoch) if epoch != runtime.ddl_epoch() => {
-            return make_error(b"prepared_needs_replan").into();
+            return Ok(make_error(b"prepared_needs_replan").into());
         }
         Some(_) => {}
-        None => return make_error(b"unknown prepared stmt_id").into(),
+        None => return Ok(make_error(b"unknown prepared stmt_id").into()),
     }
     if request.params.len() != parameter_count {
-        return make_error(b"prepared param count mismatch").into();
+        return Ok(make_error(b"prepared param count mismatch").into());
     }
 
     let mut params = Vec::with_capacity(request.params.len());
     for param in request.params {
         match wire_param_value(param) {
             Ok(value) => params.push(value),
-            Err(err) => return make_error(err.as_bytes()).into(),
+            Err(err) => return Ok(make_error(err.as_bytes()).into()),
         }
     }
 
     let executor = QueryRequestExecutor::new(runtime, &stmts.registry);
     let bound = match executor.bind(QueryRequest::prepared(prepared_id, params)) {
         Ok(bound) => bound,
-        Err(err) => return make_error(err.to_string().as_bytes()).into(),
+        Err(err) => return Ok(make_error(err.to_string().as_bytes()).into()),
     };
 
     // Zero-copy direct-scan path. The bound expression is already a
@@ -589,19 +606,20 @@ pub(crate) fn handle_execute_prepared(
     // skipped; we go straight to the eligibility gate + scan loop and
     // emit the wire frame without ever materialising `UnifiedRecord`.
     // Same kill switch as MSG_QUERY_BINARY (`REDDB_DISABLE_DIRECT_SCAN`).
-    if !direct_scan_disabled() {
+    if !direct_scan_disabled() && runtime.cluster_coordinator().is_none() {
         if let Some(reddb_rql::ast::QueryExpr::Table(tq)) = bound.prepared_expr() {
             if super::query_direct::is_shape_direct_eligible(tq) {
                 if let Some(resp) = super::query_direct::execute_direct_scan(runtime, tq) {
-                    return resp;
+                    return Ok(resp);
                 }
             }
         }
     }
 
     match executor.execute_bound(bound) {
-        Ok(result) => encode_result(runtime, &result),
-        Err(err) => make_error(err.to_string().as_bytes()).into(),
+        Ok(result) => Ok(encode_result(runtime, &result)),
+        Err(crate::RedDBError::MovedRedirect(moved)) => Err(moved),
+        Err(err) => Ok(make_error(err.to_string().as_bytes()).into()),
     }
 }
 

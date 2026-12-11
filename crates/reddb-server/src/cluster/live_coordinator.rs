@@ -631,11 +631,24 @@ impl RangeMirror {
     }
 }
 
-/// One ordered batch queued for asynchronous hot-mirror shipping (`CommitPolicy::Local`).
-struct AsyncMirrorItem {
+/// Completion verdict returned from a per-`(collection, range_id, peer_addr)`
+/// ordered coalescing mirror shipper to synchronous (`QUORUM`/`AckN`/`RemoteWal`)
+/// writers waiting on their batch.
+#[derive(Debug, Clone)]
+enum MirrorShipOutcome {
+    Accepted,
+    Fenced(String),
+    Failed(String),
+}
+
+/// One ordered batch queued for hot-mirror shipping (used by BOTH synchronous
+/// `QUORUM`/`AckN`/`RemoteWal` via `ack_tx = Some(..)` and asynchronous
+/// `CommitPolicy::Local` via `ack_tx = None`).
+struct MirrorShipItem {
     term: u64,
     ownership_epoch: u64,
     encoded_records: Vec<Vec<u8>>,
+    ack_tx: Option<tokio::sync::oneshot::Sender<MirrorShipOutcome>>,
 }
 
 /// Live multi-writer sharded cluster coordinator mounted on [`RedDBRuntime`] and
@@ -662,9 +675,10 @@ pub struct LiveClusterCoordinator {
     range_lsn_counters: Mutex<HashMap<(String, u64), u64>>,
     /// Per-range hot-mirror applier + reorder buffer for inbound `ReplicateRangeBatch`.
     range_mirrors: Mutex<HashMap<(String, u64), Arc<RangeMirror>>>,
-    /// Ordered, coalescing async hot-mirror shippers keyed by `(collection, range_id, peer_addr)`.
-    async_mirror_shippers:
-        Mutex<HashMap<(String, u64, String), tokio::sync::mpsc::UnboundedSender<AsyncMirrorItem>>>,
+    /// Ordered, coalescing hot-mirror shippers keyed by `(collection, range_id, peer_addr)`
+    /// shared by BOTH `QUORUM`/`AckN`/`RemoteWal` and `CommitPolicy::Local`.
+    mirror_shippers:
+        Mutex<HashMap<(String, u64, String), tokio::sync::mpsc::UnboundedSender<MirrorShipItem>>>,
     /// Per-range applied watermark `(term, applied_lsn, epoch)` on this node
     /// (both as owner and as hot-mirror replica) — reported in heartbeats for
     /// zero-RPO `plan_hot_mirror_failover`.
@@ -713,7 +727,7 @@ impl LiveClusterCoordinator {
             range_write_locks: Mutex::new(HashMap::new()),
             range_lsn_counters: Mutex::new(HashMap::new()),
             range_mirrors: Mutex::new(HashMap::new()),
-            async_mirror_shippers: Mutex::new(HashMap::new()),
+            mirror_shippers: Mutex::new(HashMap::new()),
             range_watermarks: RwLock::new(HashMap::new()),
             txn_targets: Mutex::new(HashMap::new()),
             failover_in_progress: Mutex::new(BTreeSet::new()),
@@ -1406,6 +1420,21 @@ impl LiveClusterCoordinator {
         incoming_hops: u8,
         local_only: bool,
     ) -> RedDBResult<Option<RuntimeQueryResult>> {
+        self.intercept_query_with_expr(sql, params, None, requested_commit_policy, incoming_hops, local_only)
+    }
+
+    /// Cluster query entrypoint accepting an optional already-parsed and
+    /// parameter-bound [`QueryExpr`] (used by prepared statements and to avoid
+    /// re-parsing SQL twice on the local owner hot path).
+    pub fn intercept_query_with_expr(
+        self: &Arc<Self>,
+        sql: &str,
+        params: &[Value],
+        preparsed_expr: Option<&QueryExpr>,
+        requested_commit_policy: Option<CommitPolicy>,
+        incoming_hops: u8,
+        local_only: bool,
+    ) -> RedDBResult<Option<RuntimeQueryResult>> {
         if in_cluster_local_exec() {
             return Ok(None);
         }
@@ -1414,7 +1443,10 @@ impl LiveClusterCoordinator {
         let connection_id = crate::runtime::execution_context::current_connection_id();
         let in_transaction = runtime.current_xid().is_some();
 
-        let classified = classify_cluster_query(sql, params, |coll| self.shard_column_for(coll));
+        let (classified, parsed_expr) =
+            classify_cluster_query_with_expr(sql, params, preparsed_expr, |coll| {
+                self.shard_column_for(coll)
+            });
 
         match classified {
             ClusterStatement::LocalOnly => Ok(None),
@@ -1526,6 +1558,7 @@ impl LiveClusterCoordinator {
                             epoch,
                             sql,
                             params,
+                            parsed_expr,
                             is_write,
                             requested_commit_policy,
                         )?;
@@ -1602,7 +1635,7 @@ impl LiveClusterCoordinator {
                     }
                 }
 
-                // Single-owner batch fast path: keep original SQL untouched!
+                // Single-owner batch fast path: keep original SQL/AST untouched!
                 if grouped.len() == 1 {
                     let ((owner, range_id, epoch), _) = grouped.into_iter().next().unwrap();
                     if owner == self.local_identity {
@@ -1613,6 +1646,7 @@ impl LiveClusterCoordinator {
                             epoch,
                             sql,
                             params,
+                            parsed_expr,
                             true,
                             requested_commit_policy,
                         )?;
@@ -1663,80 +1697,87 @@ impl LiveClusterCoordinator {
                     return Err(RedDBError::InvalidOperation(err.to_string()));
                 }
 
-                let mut total_affected = 0u64;
+                // Fan out ALL local-owned range sub-batches AND ALL remote-owned
+                // range forwards concurrently in parallel!
+                let mut local_batches: Vec<(Vec<u8>, RangeId, OwnershipEpoch, String)> = Vec::new();
                 let mut remote_batches: Vec<(String, RangeId, OwnershipEpoch, String)> = Vec::new();
                 for ((owner, range_id, epoch), row_indices) in grouped {
                     let sub_sql = build_sub_insert_sql(&collection, &columns, &rows, &row_indices);
                     if owner == self.local_identity {
-                        let key = &shard_keys[row_indices[0]];
-                        let res = self.execute_local_single_key(
-                            &coll_id,
-                            key,
-                            range_id,
-                            epoch,
-                            &sub_sql,
-                            &[],
-                            true,
-                            requested_commit_policy,
-                        )?;
-                        total_affected = total_affected.saturating_add(res.affected_rows);
+                        let key = shard_keys[row_indices[0]].clone();
+                        local_batches.push((key, range_id, epoch, sub_sql));
                     } else {
                         let owner_id = node_id_from_identity(&owner);
                         remote_batches.push((owner_id, range_id, epoch, sub_sql));
                     }
                 }
 
-                if !remote_batches.is_empty() {
-                    let commit_policy_str = requested_commit_policy
-                        .map(CommitPolicy::detail_label)
-                        .unwrap_or_default();
-                    let remote_affected = self.block_on_cluster(async {
-                        let mut set = JoinSet::new();
-                        for (owner_id, range_id, epoch, sub_sql) in remote_batches {
-                            let coord = Arc::clone(self);
-                            let coll = collection.clone();
-                            let cp = commit_policy_str.clone();
-                            set.spawn(async move {
-                                let peer = coord.peer_info(&owner_id).ok_or_else(|| {
-                                    RedDBError::Internal(format!(
-                                        "unknown cluster peer `{owner_id}`"
-                                    ))
-                                })?;
-                                let reply = coord
-                                    .supervisor
-                                    .send_forward_query_rpc(
-                                        &peer.grpc_addr,
-                                        ClusterForwardRequest {
-                                            sql: sub_sql,
-                                            params_json: Vec::new(),
-                                            commit_policy: cp,
-                                            hop: u32::from(incoming_hops.saturating_add(1)),
-                                            collection: coll,
-                                            expected_range_id: range_id.value(),
-                                            expected_epoch: epoch.value(),
-                                            local_only: false,
-                                            principal: String::new(),
-                                            tenant: String::new(),
-                                        },
-                                        Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
-                                    )
-                                    .await
-                                    .map_err(RedDBError::Internal)?;
-                                if !reply.ok {
-                                    return Err(RedDBError::Query(reply.error));
-                                }
-                                Ok::<u64, RedDBError>(reply.affected)
-                            });
-                        }
-                        let mut sum = 0u64;
-                        while let Some(joined) = set.join_next().await {
-                            let n = joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
-                            sum = sum.saturating_add(n);
-                        }
-                        Ok::<u64, RedDBError>(sum)
-                    })??;
-                    total_affected = total_affected.saturating_add(remote_affected);
-                }
+                let commit_policy_str = requested_commit_policy
+                    .map(CommitPolicy::detail_label)
+                    .unwrap_or_default();
+                let total_affected = self.block_on_cluster(async {
+                    let mut set = JoinSet::new();
+                    for (key, range_id, epoch, sub_sql) in local_batches {
+                        let coord = Arc::clone(self);
+                        let cid = coll_id.clone();
+                        set.spawn_blocking(move || {
+                            let res = coord.execute_local_single_key(
+                                &cid,
+                                &key,
+                                range_id,
+                                epoch,
+                                &sub_sql,
+                                &[],
+                                None,
+                                true,
+                                requested_commit_policy,
+                            )?;
+                            Ok::<u64, RedDBError>(res.affected_rows)
+                        });
+                    }
+                    for (owner_id, range_id, epoch, sub_sql) in remote_batches {
+                        let coord = Arc::clone(self);
+                        let coll = collection.clone();
+                        let cp = commit_policy_str.clone();
+                        set.spawn(async move {
+                            let peer = coord.peer_info(&owner_id).ok_or_else(|| {
+                                RedDBError::Internal(format!(
+                                    "unknown cluster peer `{owner_id}`"
+                                ))
+                            })?;
+                            let reply = coord
+                                .supervisor
+                                .send_forward_query_rpc(
+                                    &peer.grpc_addr,
+                                    ClusterForwardRequest {
+                                        sql: sub_sql,
+                                        params_json: Vec::new(),
+                                        commit_policy: cp,
+                                        hop: u32::from(incoming_hops.saturating_add(1)),
+                                        collection: coll,
+                                        expected_range_id: range_id.value(),
+                                        expected_epoch: epoch.value(),
+                                        local_only: false,
+                                        principal: String::new(),
+                                        tenant: String::new(),
+                                    },
+                                    Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
+                                )
+                                .await
+                                .map_err(RedDBError::Internal)?;
+                            if !reply.ok {
+                                return Err(RedDBError::Query(reply.error));
+                            }
+                            Ok::<u64, RedDBError>(reply.affected)
+                        });
+                    }
+                    let mut sum = 0u64;
+                    while let Some(joined) = set.join_next().await {
+                        let n = joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
+                        sum = sum.saturating_add(n);
+                    }
+                    Ok::<u64, RedDBError>(sum)
+                })??;
 
                 Ok(Some(RuntimeQueryResult::dml_result(
                     sql.to_string(),
@@ -1777,13 +1818,17 @@ impl LiveClusterCoordinator {
         epoch: OwnershipEpoch,
         sql: &str,
         params: &[Value],
+        parsed_expr: Option<QueryExpr>,
         is_write: bool,
         requested_commit_policy: Option<CommitPolicy>,
     ) -> RedDBResult<RuntimeQueryResult> {
         let runtime = self.runtime_ref()?;
         if !is_write {
             let _guard = LocalExecGuard::enter();
-            return runtime.execute_query_with_params(sql, params);
+            return match parsed_expr {
+                Some(expr) => runtime.execute_prepared_query(sql, expr),
+                None => runtime.execute_query_with_params(sql, params),
+            };
         }
 
         // Fencing below routing (ADR 0037 / issue #990 / #997):
@@ -1861,15 +1906,20 @@ impl LiveClusterCoordinator {
         };
 
         // Serialize per-(collection, range_id) during local write + CDC capture
-        // + monotonic range-LSN assignment (and ordered async shipper enqueue for
-        // `CommitPolicy::Local`); different ranges run in full parallel.
+        // + monotonic range-LSN assignment + ordered coalescing shipper enqueue;
+        // different ranges run in full parallel, and ALL consistency levels
+        // (`QUORUM`, `AckN`, `RemoteWal`, `Local`) enter each peer's shipper in
+        // strict monotonic LSN order with zero out-of-order Condvar stalls!
         let range_lock = self.range_write_lock(&coll_name, range_id.value());
-        let (result, encoded_records, highest_range_lsn) = {
+        let (result, ack_waiters, highest_range_lsn) = {
             let _lock = range_lock.lock();
             let before_cdc_lsn = runtime.cdc_current_lsn();
             let result = {
                 let _guard = LocalExecGuard::enter();
-                runtime.execute_query_with_params(sql, params)?
+                match parsed_expr {
+                    Some(expr) => runtime.execute_prepared_query(sql, expr)?,
+                    None => runtime.execute_query_with_params(sql, params)?,
+                }
             };
             let events = runtime.cdc_poll(before_cdc_lsn, 4096);
             let db_snap = runtime.db();
@@ -1935,59 +1985,50 @@ impl LiveClusterCoordinator {
                 self.record_local_range_watermark(&coll_name, range_id.value(), term, highest_lsn, epoch.value());
             }
             let encoded: Vec<Vec<u8>> = records.iter().map(ChangeRecord::encode).collect();
-            // For async replication (`CommitPolicy::Local`), enqueue inside the
-            // per-range lock so every peer shipper observes strict monotonic LSNs.
-            if needed_remote_acks == 0 && !encoded.is_empty() && !replica_addrs.is_empty() {
+            let mut waiters = Vec::new();
+            if !encoded.is_empty() && !replica_addrs.is_empty() {
                 for addr in &replica_addrs {
-                    self.enqueue_async_mirror_batch(
+                    if let Some(rx) = self.enqueue_mirror_batch(
                         &coll_name,
                         range_id.value(),
                         addr,
                         term,
                         epoch.value(),
                         encoded.clone(),
-                    );
+                        needed_remote_acks > 0,
+                    ) {
+                        waiters.push(rx);
+                    }
                 }
             }
-            (result, encoded, highest_lsn)
+            (result, waiters, highest_lsn)
         };
 
-        if needed_remote_acks > 0 && !encoded_records.is_empty() && !replica_addrs.is_empty() {
-            let batch_req = ClusterRangeBatchRequest {
-                collection: coll_name.clone(),
-                range_id: range_id.value(),
-                term,
-                ownership_epoch: epoch.value(),
-                owner_id: self.config.node_id.clone(),
-                change_records_json: encoded_records,
-            };
-
-            // Synchronous quorum / ack_n hot-mirror replication (e.g. RF=3 -> LOCAL_QUORUM 2/3).
+        if needed_remote_acks > 0 && !ack_waiters.is_empty() {
+            // Wait for `needed_remote_acks` ordered shippers to confirm durable
+            // mirror application. Dropping remaining `oneshot::Receiver`s does
+            // NOT cancel the remaining shipper tasks — every RF=3 mirror still
+            // completes its batch cleanly in strict LSN order!
             let (acks, fenced_err) = self.block_on_cluster(async {
-                let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
                 let mut set = JoinSet::new();
-                for addr in replica_addrs {
-                    let s = Arc::clone(&self.supervisor);
-                    let req = batch_req.clone();
-                    set.spawn(async move {
-                        s.send_replicate_range_batch_rpc(&addr, req, timeout).await
-                    });
+                for rx in ack_waiters {
+                    set.spawn(async move { rx.await });
                 }
                 let mut acks = 0usize;
                 let mut fenced_msg: Option<String> = None;
                 while let Some(joined) = set.join_next().await {
-                    if let Ok(Ok(reply)) = joined {
-                        if reply.accepted {
-                            acks += 1;
-                            if acks >= needed_remote_acks {
-                                // CRITICAL: detach remaining mirrors instead of
-                                // dropping `JoinSet` (which would abort in-flight
-                                // RPCs and leave LSN gaps on the 3rd RF=3 mirror!).
-                                set.detach_all();
-                                break;
+                    if let Ok(Ok(outcome)) = joined {
+                        match outcome {
+                            MirrorShipOutcome::Accepted => {
+                                acks += 1;
+                                if acks >= needed_remote_acks {
+                                    break;
+                                }
                             }
-                        } else if reply.fenced {
-                            fenced_msg = Some(reply.error);
+                            MirrorShipOutcome::Fenced(msg) => {
+                                fenced_msg = Some(msg);
+                            }
+                            MirrorShipOutcome::Failed(_) => {}
                         }
                     }
                 }
@@ -2483,28 +2524,37 @@ impl LiveClusterCoordinator {
         let _guard = LocalExecGuard::enter();
         let wait_deadline = Instant::now() + Duration::from_millis(500);
         loop {
-            let mut progressed = false;
+            // Drain ALL contiguous ready records into one durable WAL batch so
+            // multi-row batches and coalesced writers pay ONE group-commit fsync!
+            let mut ready_batch: Vec<ChangeRecord> = Vec::new();
+            let mut cursor_lsn = state.applier.last_applied_lsn();
             while let Some((&next_lsn, _)) = state.pending.iter().next() {
-                let expected = state.applier.last_applied_lsn();
-                if expected > 0 && next_lsn > expected + 1 {
+                if cursor_lsn > 0 && next_lsn > cursor_lsn + 1 {
                     break;
                 }
                 let rec = state.pending.remove(&next_lsn).expect("checked");
-                match state
-                    .applier
-                    .apply_fenced(&db, &rec, ApplyMode::Replica, Some(&authority))
-                {
+                cursor_lsn = cursor_lsn.max(rec.lsn);
+                ready_batch.push(rec);
+            }
+            let progressed = if !ready_batch.is_empty() {
+                let max_rec_term = ready_batch.iter().map(|r| r.term).max().unwrap_or(0);
+                match state.applier.apply_fenced_batch(
+                    &db,
+                    &ready_batch,
+                    ApplyMode::Replica,
+                    Some(&authority),
+                ) {
                     Ok(_) => {
                         state.last_epoch = state.last_epoch.max(req.ownership_epoch);
-                        state.last_term = state.last_term.max(rec.term);
-                        progressed = true;
+                        state.last_term = state.last_term.max(max_rec_term);
+                        true
                     }
                     Err(LogicalApplyError::RangeFenced { reason, .. }) => {
                         return ClusterRangeBatchReply {
                             accepted: false,
                             range_applied_lsn: state.applier.last_applied_lsn(),
                             fenced: true,
-                            error: format!("apply_fenced rejected stale record: {reason:?}"),
+                            error: format!("apply_fenced_batch rejected stale record: {reason:?}"),
                         };
                     }
                     Err(LogicalApplyError::StaleTermFenced { .. }) => {
@@ -2524,7 +2574,9 @@ impl LiveClusterCoordinator {
                         };
                     }
                 }
-            }
+            } else {
+                false
+            };
             if progressed {
                 mirror.applied_cv.notify_all();
             }
@@ -2650,12 +2702,16 @@ impl LiveClusterCoordinator {
     }
 
     /// Enqueue encoded `ChangeRecord`s onto the per-`(collection, range_id, peer_addr)`
-    /// ordered coalescing async mirror shipper (`CommitPolicy::Local`).
+    /// ordered coalescing hot-mirror shipper (shared by BOTH `QUORUM`/`AckN`/`RemoteWal`
+    /// and `CommitPolicy::Local`).
     ///
     /// Called while holding `range_write_lock` so records enter the channel in
     /// strict monotonic LSN order; the dedicated background task drains up to 64
-    /// queued records per RPC and delivers them sequentially to the mirror.
-    fn enqueue_async_mirror_batch(
+    /// queued items (256 records) per RPC, ships them sequentially so the mirror
+    /// never hits out-of-order `Condvar` stalls, and resolves all coalesced
+    /// `oneshot` waiters simultaneously on RPC completion!
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_mirror_batch(
         &self,
         collection: &str,
         range_id: u64,
@@ -2663,80 +2719,168 @@ impl LiveClusterCoordinator {
         term: u64,
         ownership_epoch: u64,
         encoded_records: Vec<Vec<u8>>,
-    ) {
-        let Some(handle) = self.tokio_handle.get() else {
-            return;
+        await_ack: bool,
+    ) -> Option<tokio::sync::oneshot::Receiver<MirrorShipOutcome>> {
+        let handle = self.tokio_handle.get()?;
+        let (ack_tx, ack_rx) = if await_ack {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
         };
         let key = (collection.to_string(), range_id, peer_addr.to_string());
-        let item = AsyncMirrorItem {
+        let item = MirrorShipItem {
             term,
             ownership_epoch,
             encoded_records,
+            ack_tx,
         };
-        let mut shippers = self.async_mirror_shippers.lock();
+        let mut shippers = self.mirror_shippers.lock();
         if let Some(tx) = shippers.get(&key) {
-            if tx.send(item).is_ok() {
-                return;
+            match tx.send(item) {
+                Ok(()) => return ack_rx,
+                Err(send_err) => {
+                    shippers.remove(&key);
+                    let recovered = send_err.0;
+                    let (new_tx, rx) = tokio::sync::mpsc::unbounded_channel::<MirrorShipItem>();
+                    let _ = new_tx.send(recovered);
+                    shippers.insert(key, new_tx);
+                    Self::spawn_mirror_shipper_task(
+                        handle,
+                        Arc::clone(&self.supervisor),
+                        collection.to_string(),
+                        range_id,
+                        peer_addr.to_string(),
+                        self.config.node_id.clone(),
+                        rx,
+                    );
+                    return ack_rx;
+                }
             }
-            // Recreate shipper below if the previous task exited.
-            shippers.remove(&key);
-            return;
         }
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AsyncMirrorItem>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<MirrorShipItem>();
         let _ = tx.send(item);
         shippers.insert(key, tx);
-        let sup = Arc::clone(&self.supervisor);
-        let coll = collection.to_string();
-        let addr = peer_addr.to_string();
-        let owner_id = self.config.node_id.clone();
+        Self::spawn_mirror_shipper_task(
+            handle,
+            Arc::clone(&self.supervisor),
+            collection.to_string(),
+            range_id,
+            peer_addr.to_string(),
+            self.config.node_id.clone(),
+            rx,
+        );
+        ack_rx
+    }
+
+    fn spawn_mirror_shipper_task(
+        handle: &tokio::runtime::Handle,
+        sup: Arc<SupervisorNode>,
+        coll: String,
+        range_id: u64,
+        addr: String,
+        owner_id: String,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<MirrorShipItem>,
+    ) {
         handle.spawn(async move {
             let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+            let flush = |sup: &Arc<SupervisorNode>,
+                         coll: &str,
+                         addr: &str,
+                         owner_id: &str,
+                         term: u64,
+                         epoch: u64,
+                         records: Vec<Vec<u8>>,
+                         waiters: Vec<tokio::sync::oneshot::Sender<MirrorShipOutcome>>| {
+                let sup = Arc::clone(sup);
+                let req = ClusterRangeBatchRequest {
+                    collection: coll.to_string(),
+                    range_id,
+                    term,
+                    ownership_epoch: epoch,
+                    owner_id: owner_id.to_string(),
+                    change_records_json: records,
+                };
+                let addr = addr.to_string();
+                async move {
+                    let outcome = match sup.send_replicate_range_batch_rpc(&addr, req, timeout).await
+                    {
+                        Ok(reply) if reply.accepted => MirrorShipOutcome::Accepted,
+                        Ok(reply) if reply.fenced => MirrorShipOutcome::Fenced(reply.error),
+                        Ok(reply) => MirrorShipOutcome::Failed(reply.error),
+                        Err(err) => MirrorShipOutcome::Failed(err),
+                    };
+                    for tx in waiters {
+                        let _ = tx.send(outcome.clone());
+                    }
+                }
+            };
+
             while let Some(first) = rx.recv().await {
                 if sup.is_stopped() {
+                    if let Some(tx) = first.ack_tx {
+                        let _ = tx.send(MirrorShipOutcome::Failed("node stopped".into()));
+                    }
                     break;
                 }
                 let mut cur_term = first.term;
                 let mut cur_epoch = first.ownership_epoch;
                 let mut batch = first.encoded_records;
-                // Coalesce bursts up to 64 records of the same (term, epoch) into 1 RPC.
-                while batch.len() < 64 {
+                let mut waiters = Vec::with_capacity(8);
+                if let Some(tx) = first.ack_tx {
+                    waiters.push(tx);
+                }
+                let mut coalesced = 1usize;
+                // Coalesce bursts up to 64 items / 256 records of the same (term, epoch)
+                // into 1 ordered RPC + 1 durable mirror batch commit!
+                while coalesced < 64 && batch.len() < 256 {
                     match rx.try_recv() {
                         Ok(next)
                             if next.term == cur_term && next.ownership_epoch == cur_epoch =>
                         {
                             batch.extend(next.encoded_records);
+                            if let Some(tx) = next.ack_tx {
+                                waiters.push(tx);
+                            }
+                            coalesced += 1;
                         }
                         Ok(next) => {
-                            let req = ClusterRangeBatchRequest {
-                                collection: coll.clone(),
-                                range_id,
-                                term: cur_term,
-                                ownership_epoch: cur_epoch,
-                                owner_id: owner_id.clone(),
-                                change_records_json: std::mem::take(&mut batch),
-                            };
-                            let _ = sup
-                                .send_replicate_range_batch_rpc(&addr, req, timeout)
-                                .await;
+                            let send_batch = std::mem::take(&mut batch);
+                            let send_waiters = std::mem::take(&mut waiters);
+                            flush(
+                                &sup,
+                                &coll,
+                                &addr,
+                                &owner_id,
+                                cur_term,
+                                cur_epoch,
+                                send_batch,
+                                send_waiters,
+                            )
+                            .await;
                             cur_term = next.term;
                             cur_epoch = next.ownership_epoch;
                             batch = next.encoded_records;
+                            if let Some(tx) = next.ack_tx {
+                                waiters.push(tx);
+                            }
+                            coalesced = 1;
                         }
                         Err(_) => break,
                     }
                 }
                 if !batch.is_empty() {
-                    let req = ClusterRangeBatchRequest {
-                        collection: coll.clone(),
-                        range_id,
-                        term: cur_term,
-                        ownership_epoch: cur_epoch,
-                        owner_id: owner_id.clone(),
-                        change_records_json: batch,
-                    };
-                    let _ = sup
-                        .send_replicate_range_batch_rpc(&addr, req, timeout)
-                        .await;
+                    flush(
+                        &sup,
+                        &coll,
+                        &addr,
+                        &owner_id,
+                        cur_term,
+                        cur_epoch,
+                        batch,
+                        waiters,
+                    )
+                    .await;
                 }
             }
         });
@@ -2802,16 +2946,32 @@ fn classify_cluster_query<F>(sql: &str, params: &[Value], shard_col_lookup: F) -
 where
     F: Fn(&str) -> String,
 {
-    let Ok(expr) = parse_multi(sql) else {
-        return ClusterStatement::LocalOnly;
-    };
-    let bound_expr = if params.is_empty() {
-        expr
+    classify_cluster_query_with_expr(sql, params, None, shard_col_lookup).0
+}
+
+fn classify_cluster_query_with_expr<F>(
+    sql: &str,
+    params: &[Value],
+    preparsed_expr: Option<&QueryExpr>,
+    shard_col_lookup: F,
+) -> (ClusterStatement, Option<QueryExpr>)
+where
+    F: Fn(&str) -> String,
+{
+    let bound_expr = if let Some(expr) = preparsed_expr {
+        expr.clone()
     } else {
-        crate::storage::query::user_params::bind(&expr, params).unwrap_or(expr)
+        let Ok(expr) = parse_multi(sql) else {
+            return (ClusterStatement::LocalOnly, None);
+        };
+        if params.is_empty() {
+            expr
+        } else {
+            crate::storage::query::user_params::bind(&expr, params).unwrap_or(expr)
+        }
     };
 
-    match bound_expr {
+    let classified = match &bound_expr {
         QueryExpr::TransactionControl(ctrl) => match ctrl {
             reddb_rql::ast::TxnControl::Commit | reddb_rql::ast::TxnControl::Rollback => {
                 ClusterStatement::TxnEnd
@@ -2820,82 +2980,86 @@ where
         },
         QueryExpr::CreateTable(ct) => {
             if is_system_collection(&ct.name) {
-                return ClusterStatement::LocalOnly;
-            }
-            let shard_col = ct
-                .partition_by
-                .as_ref()
-                .map(|p| p.column.clone())
-                .or_else(|| {
-                    ct.columns
-                        .iter()
-                        .find(|c| c.primary_key)
-                        .map(|c| c.name.clone())
-                })
-                .or_else(|| {
-                    ct.unique_constraints
-                        .iter()
-                        .find(|u| u.primary_key)
-                        .and_then(|u| u.columns.first().cloned())
-                })
-                .or_else(|| ct.columns.first().map(|c| c.name.clone()))
-                .unwrap_or_else(|| "id".to_string());
-            ClusterStatement::Ddl {
-                collection: ct.name,
-                shard_column: shard_col,
-                is_create: true,
+                ClusterStatement::LocalOnly
+            } else {
+                let shard_col = ct
+                    .partition_by
+                    .as_ref()
+                    .map(|p| p.column.clone())
+                    .or_else(|| {
+                        ct.columns
+                            .iter()
+                            .find(|c| c.primary_key)
+                            .map(|c| c.name.clone())
+                    })
+                    .or_else(|| {
+                        ct.unique_constraints
+                            .iter()
+                            .find(|u| u.primary_key)
+                            .and_then(|u| u.columns.first().cloned())
+                    })
+                    .or_else(|| ct.columns.first().map(|c| c.name.clone()))
+                    .unwrap_or_else(|| "id".to_string());
+                ClusterStatement::Ddl {
+                    collection: ct.name.clone(),
+                    shard_column: shard_col,
+                    is_create: true,
+                }
             }
         }
         QueryExpr::CreateCollection(cc) => {
             if is_system_collection(&cc.name) {
-                return ClusterStatement::LocalOnly;
-            }
-            ClusterStatement::Ddl {
-                collection: cc.name,
-                shard_column: "id".to_string(),
-                is_create: true,
+                ClusterStatement::LocalOnly
+            } else {
+                ClusterStatement::Ddl {
+                    collection: cc.name.clone(),
+                    shard_column: "id".to_string(),
+                    is_create: true,
+                }
             }
         }
-        QueryExpr::Insert(ins) => classify_insert(ins, &shard_col_lookup),
+        QueryExpr::Insert(ins) => classify_insert(ins.clone(), &shard_col_lookup),
         QueryExpr::Update(upd) => {
             if is_system_collection(&upd.table) {
-                return ClusterStatement::LocalOnly;
-            }
-            let shard_col = shard_col_lookup(&upd.table);
-            if let Some(key) = extract_equality_key_from_where(
-                upd.where_expr.as_ref(),
-                upd.filter.as_ref(),
-                &shard_col,
-            ) {
-                ClusterStatement::SingleKeyOp {
-                    collection: upd.table,
-                    shard_key: key,
-                    is_write: true,
-                }
-            } else {
                 ClusterStatement::LocalOnly
+            } else {
+                let shard_col = shard_col_lookup(&upd.table);
+                if let Some(key) = extract_equality_key_from_where(
+                    upd.where_expr.as_ref(),
+                    upd.filter.as_ref(),
+                    &shard_col,
+                ) {
+                    ClusterStatement::SingleKeyOp {
+                        collection: upd.table.clone(),
+                        shard_key: key,
+                        is_write: true,
+                    }
+                } else {
+                    ClusterStatement::LocalOnly
+                }
             }
         }
         QueryExpr::Delete(del) => {
             if is_system_collection(&del.table) {
-                return ClusterStatement::LocalOnly;
-            }
-            let shard_col = shard_col_lookup(&del.table);
-            if let Some(key) = extract_equality_key_from_where(
-                del.where_expr.as_ref(),
-                del.filter.as_ref(),
-                &shard_col,
-            ) {
-                ClusterStatement::SingleKeyOp {
-                    collection: del.table,
-                    shard_key: key,
-                    is_write: true,
-                }
-            } else {
                 ClusterStatement::LocalOnly
+            } else {
+                let shard_col = shard_col_lookup(&del.table);
+                if let Some(key) = extract_equality_key_from_where(
+                    del.where_expr.as_ref(),
+                    del.filter.as_ref(),
+                    &shard_col,
+                ) {
+                    ClusterStatement::SingleKeyOp {
+                        collection: del.table.clone(),
+                        shard_key: key,
+                        is_write: true,
+                    }
+                } else {
+                    ClusterStatement::LocalOnly
+                }
             }
         }
-        QueryExpr::Table(tq) => classify_table_read(tq, &shard_col_lookup),
+        QueryExpr::Table(tq) => classify_table_read(tq.clone(), &shard_col_lookup),
         QueryExpr::KvCommand(kv) => match kv {
             KvCommand::Put {
                 collection, key, ..
@@ -2907,8 +3071,8 @@ where
                 collection, key, ..
             }
             | KvCommand::Purge { collection, key } => ClusterStatement::SingleKeyOp {
-                collection,
-                shard_key: key.into_bytes(),
+                collection: collection.clone(),
+                shard_key: key.as_bytes().to_vec(),
                 is_write: true,
             },
             KvCommand::Get {
@@ -2918,14 +3082,15 @@ where
                 collection, key, ..
             }
             | KvCommand::History { collection, key } => ClusterStatement::SingleKeyOp {
-                collection,
-                shard_key: key.into_bytes(),
+                collection: collection.clone(),
+                shard_key: key.as_bytes().to_vec(),
                 is_write: false,
             },
             _ => ClusterStatement::LocalOnly,
         },
         _ => ClusterStatement::LocalOnly,
-    }
+    };
+    (classified, Some(bound_expr))
 }
 
 fn classify_insert<F>(ins: InsertQuery, shard_col_lookup: &F) -> ClusterStatement
