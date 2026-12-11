@@ -36,6 +36,10 @@ impl RedDBRuntime {
     /// replica catch-up still works.
     pub fn check_write(&self, kind: crate::runtime::write_gate::WriteKind) -> RedDBResult<()> {
         self.check_transaction_write()?;
+        // Refresh lag-based flow control before admission (single atomic load
+        // fast-path when disabled) so a stalled sync replica that stops ACKing
+        // still engages back-pressure without waiting for a /metrics scrape.
+        self.refresh_replication_flow_control();
         self.inner.write_gate.check(kind)?;
         self.inner
             .db
@@ -351,6 +355,9 @@ impl RedDBRuntime {
         // disk before exit so a future restore has the latest tail.
         // The remote upload is gated separately so a lost-lease writer
         // doesn't clobber the new holder's state on its way out.
+        if let Some(repl) = self.inner.db.replication.as_ref() {
+            repl.flush_dirty_slots();
+        }
         let flush_res = self.inner.db.flush_local_only();
         report.flushed_wal = flush_res.is_ok();
         report.final_checkpoint = flush_res.is_ok();

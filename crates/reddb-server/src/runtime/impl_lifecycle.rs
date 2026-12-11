@@ -164,6 +164,9 @@ impl RedDBRuntime {
     }
 
     pub fn flush(&self) -> RedDBResult<()> {
+        if let Some(repl) = self.inner.db.replication.as_ref() {
+            repl.flush_dirty_slots();
+        }
         let store = self.inner.db.store();
         let publication = store.vault_publication_lock.lock();
         let btree_checkpoint = self.index_store_ref().paged_btree_checkpoint();
@@ -632,6 +635,10 @@ impl RedDBRuntime {
                 replica_link_metrics: std::sync::Arc::new(
                     crate::replication::reconnect::ReplicaLinkMetrics::default(),
                 ),
+                replica_watermark_signal: std::sync::Arc::new((
+                    parking_lot::Mutex::new(None),
+                    parking_lot::Condvar::new(),
+                )),
                 quota_bucket: crate::runtime::quota_bucket::QuotaBucket::from_env(),
                 schema_vocabulary: parking_lot::RwLock::new(
                     crate::runtime::schema_vocabulary::SchemaVocabulary::new(),
@@ -1362,11 +1369,21 @@ impl RedDBRuntime {
                 && !runtime.inner.db.options().read_only,
             runtime.inner.db.options().replication.role.clone(),
         ) {
-            let rt = runtime.clone();
-            std::thread::Builder::new()
-                .name("reddb-replica".into())
-                .spawn(move || rt.run_replica_loop(primary_addr))
-                .ok();
+            let inner = Arc::clone(&runtime.inner);
+            runtime
+                .background_tasks
+                .as_ref()
+                .expect("foreground runtime")
+                .spawn_cancellable(
+                    std::thread::Builder::new().name("reddb-replica".into()),
+                    move |stopped, shutdown_notify| {
+                        let rt = RedDBRuntime {
+                            background_tasks: None,
+                            inner,
+                        };
+                        rt.run_replica_loop(primary_addr, stopped, shutdown_notify);
+                    },
+                );
         }
 
         // PLAN.md Phase 1 — Lifecycle Contract. Mark Ready once every

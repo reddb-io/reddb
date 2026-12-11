@@ -130,25 +130,57 @@ impl RedDBRuntime {
             return Ok(Vec::new());
         }
 
-        // Without logical replication, CDC only needs the in-memory event
-        // ring. Reserve all LSNs and push the batch under one mutex instead
-        // of taking the ring lock once per row.
+        // Reserve all CDC LSNs under one lock regardless of replication mode.
+        let lsns = self.inner.cdc.emit_batch_same_collection(
+            operation,
+            collection,
+            entity_kind,
+            ids.iter().map(|id| id.raw()),
+        );
         if self.inner.db.replication.is_none() {
-            return Ok(self.inner.cdc.emit_batch_same_collection(
-                operation,
-                collection,
-                entity_kind,
-                ids.iter().map(|id| id.raw()),
-            ));
+            return Ok(lsns);
         }
 
-        // Replication needs one logical-WAL record per entity with the
-        // serialized entity bytes, so keep the existing per-row path.
-        ids.iter()
-            .map(|id| {
-                self.cdc_emit_no_cache_invalidate(operation, collection, id.raw(), entity_kind)
-            })
-            .collect()
+        // Batch all logical WAL records for this statement into a single
+        // outbox + `.redwal` + `LogicalWalSpool` commit instead of paying
+        // per-row fsyncs across multi-row INSERT / DELETE / COPY statements.
+        let store = self.inner.db.store();
+        let format_version = store.format_version();
+        let term = self.current_replication_term();
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let is_delete = operation == crate::replication::cdc::ChangeOperation::Delete;
+        let mut records = Vec::with_capacity(ids.len());
+        for (&id, &lsn) in ids.iter().zip(lsns.iter()) {
+            let entity_id = id.raw();
+            let entity = if is_delete {
+                None
+            } else {
+                store.get(collection, id)
+            };
+            records.push(ChangeRecord {
+                term,
+                lsn,
+                timestamp,
+                operation,
+                collection: collection.to_string(),
+                entity_id,
+                entity_kind: entity_kind.to_string(),
+                entity_bytes: entity
+                    .as_ref()
+                    .map(|e| UnifiedStore::serialize_entity(e, format_version)),
+                metadata: self.latest_metadata_for(collection, entity_id),
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+                range_id: None,
+                ownership_epoch: None,
+            });
+        }
+        self.stage_or_publish_logical_records(records)?;
+        Ok(lsns)
     }
 
     pub fn cdc_emit(
@@ -426,9 +458,58 @@ impl RedDBRuntime {
             self.invalidate_result_cache();
         }
 
-        for (collection, entity, metadata) in items {
-            self.cdc_emit_prebuilt(operation, collection, entity, entity_kind, metadata, false)?;
+        if self.inner.db.replication.is_none() {
+            for (collection, entity, metadata) in items {
+                self.cdc_emit_prebuilt(
+                    operation,
+                    collection,
+                    entity,
+                    entity_kind,
+                    metadata,
+                    false,
+                )?;
+            }
+            return Ok(());
         }
+
+        let store = self.inner.db.store();
+        let format_version = store.format_version();
+        let term = self.current_replication_term();
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut records = Vec::with_capacity(items.len());
+        for (collection, entity, metadata) in items {
+            let public_id = entity.logical_id().raw();
+            let lsn = self.inner.cdc.emit_with_columns(
+                operation,
+                collection,
+                public_id,
+                entity_kind,
+                None,
+            );
+            records.push(ChangeRecord {
+                term,
+                lsn,
+                timestamp,
+                operation,
+                collection: collection.to_string(),
+                entity_id: entity.id.raw(),
+                entity_kind: entity_kind.to_string(),
+                entity_bytes: Some(UnifiedStore::serialize_entity(entity, format_version)),
+                metadata: metadata
+                    .map(metadata_to_json)
+                    .map(server_json_to_wire_json)
+                    .or_else(|| self.latest_metadata_for(collection, entity.id.raw())),
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+                range_id: None,
+                ownership_epoch: None,
+            });
+        }
+        self.stage_or_publish_logical_records(records)?;
         Ok(())
     }
 

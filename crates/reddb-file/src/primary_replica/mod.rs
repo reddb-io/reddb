@@ -7,6 +7,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::embedded::{RdbFileError, RdbFileResult};
@@ -32,36 +33,67 @@ const RELAY_LOG_MANIFEST_MAGIC: &[u8; 8] = b"RDRELAY1";
 const RELAY_LOG_SEGMENT_MAGIC: &[u8; 8] = b"RDRSEG01";
 const TIMELINE_HISTORY_MAGIC: &[u8; 8] = b"RDTLINE1";
 const PRIMARY_REPLICA_ARTIFACT_VERSION: u16 = 1;
+const PRIMARY_WAL_SEGMENT_APPEND_VERSION: u16 = 2;
+const PRIMARY_WAL_V2_HEADER_BYTES: usize = 8 + 2 + 8 + 8 + 8 + 4;
 const WAL_RECORD_MAGIC: &[u8; 8] = b"RDWREC01";
 const WAL_RECORD_HEADER_BYTES: usize = 8 + 2 + 2 + 8 + 8 + 4 + 4 + 4 + 4;
 const CHECKSUM_LEN: usize = 4;
 const PRIMARY_REPLICA_CRASH_INJECT_ENV: &str = "REDDB_PRIMARY_REPLICA_CRASH_AT";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct PrimaryReplicaFilePlan {
     pub root: PathBuf,
     pub timeline: TimelineId,
     pub segment_bytes: u64,
     pub retention: WalRetentionPolicy,
+    pub(crate) append_cache: Option<Arc<Mutex<PrimaryWalAppendCache>>>,
 }
+
+impl std::fmt::Debug for PrimaryReplicaFilePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrimaryReplicaFilePlan")
+            .field("root", &self.root)
+            .field("timeline", &self.timeline)
+            .field("segment_bytes", &self.segment_bytes)
+            .field("retention", &self.retention)
+            .finish()
+    }
+}
+
+impl PartialEq for PrimaryReplicaFilePlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.timeline == other.timeline
+            && self.segment_bytes == other.segment_bytes
+            && self.retention == other.retention
+    }
+}
+
+impl Eq for PrimaryReplicaFilePlan {}
 
 impl PrimaryReplicaFilePlan {
     pub fn new(root: impl Into<PathBuf>, timeline: TimelineId) -> Self {
         Self {
             root: root.into(),
             timeline,
-            segment_bytes: 64 * 1024 * 1024,
+            segment_bytes: 16_384,
             retention: WalRetentionPolicy::default(),
+            append_cache: None,
         }
     }
 
     pub fn with_segment_bytes(mut self, bytes: u64) -> Self {
-        self.segment_bytes = bytes.max(1024 * 1024);
+        self.segment_bytes = bytes.max(1024);
         self
     }
 
     pub fn with_retention(mut self, retention: WalRetentionPolicy) -> Self {
         self.retention = retention;
+        self
+    }
+
+    pub fn with_append_cache(mut self, cache: Arc<Mutex<PrimaryWalAppendCache>>) -> Self {
+        self.append_cache = Some(cache);
         self
     }
 

@@ -1,5 +1,31 @@
 use super::*;
 
+const DEFAULT_REPLICA_RELAY_MAX_SEGMENTS: usize = 64;
+
+fn replica_relay_max_segments() -> usize {
+    std::env::var("RED_REPLICA_RELAY_MAX_SEGMENTS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|v| v.max(1))
+        .unwrap_or(DEFAULT_REPLICA_RELAY_MAX_SEGMENTS)
+}
+
+fn remove_pruned_relay_segments(paths: &[std::path::PathBuf]) {
+    for path in paths {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "failed to remove pruned replica relay segment"
+                );
+            }
+        }
+    }
+}
+
 impl RedDBRuntime {
     pub fn replica_relay_manifest_path(&self, replica_id: &str) -> Option<std::path::PathBuf> {
         let plan = self.primary_replica_file_plan()?;
@@ -37,13 +63,11 @@ impl RedDBRuntime {
     fn current_replica_relay_manifest(
         &self,
         replica_id: &str,
+        timeline: reddb_file::TimelineId,
     ) -> RedDBResult<reddb_file::ReplicaRelayLogManifest> {
         let manifest = match self.replica_relay_manifest(replica_id)? {
             Some(manifest) => manifest,
-            None => reddb_file::ReplicaRelayLogManifest::new(
-                replica_id,
-                reddb_file::TimelineId::initial(),
-            ),
+            None => reddb_file::ReplicaRelayLogManifest::new(replica_id, timeline),
         };
         if manifest.replica_id != replica_id {
             return Err(RedDBError::Internal(format!(
@@ -51,11 +75,10 @@ impl RedDBRuntime {
                 manifest.replica_id, replica_id
             )));
         }
-        if manifest.timeline != reddb_file::TimelineId::initial() {
+        if manifest.timeline != timeline {
             return Err(RedDBError::Internal(format!(
                 "relay manifest timeline {} is not current timeline {}",
-                manifest.timeline.0,
-                reddb_file::TimelineId::initial().0
+                manifest.timeline.0, timeline.0
             )));
         }
 
@@ -68,7 +91,7 @@ impl RedDBRuntime {
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             return Ok(());
         };
-        self.current_replica_relay_manifest(replica_id)?
+        self.current_replica_relay_manifest(replica_id, plan.timeline)?
             .validate_segments(plan.relay_dir(replica_id))
             .map_err(|err| {
                 RedDBError::Internal(format!(
@@ -430,6 +453,17 @@ impl RedDBRuntime {
     pub fn primary_replica_slot_catalog(
         &self,
     ) -> RedDBResult<Option<reddb_file::ReplicationSlotCatalog>> {
+        if let Some(primary) = self.inner.db.replication.as_ref() {
+            primary
+                .ensure_slot_metadata_durable()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            if primary.has_dirty_slots() {
+                primary.flush_dirty_slots();
+                primary
+                    .ensure_slot_metadata_durable()
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            }
+        }
         let store = self.inner.db.store();
         let _publication = store.vault_publication_lock.lock();
         if let Some(primary) = self.inner.db.replication.as_ref() {
@@ -623,6 +657,20 @@ impl RedDBRuntime {
             return Ok(None);
         };
         let fork_lsns = self.primary_replica_fork_lsns()?;
+        let retention = plan
+            .plan_wal_retention_with_fork_lsns(&catalog, &fork_lsns, current_lsn)
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        if retention.removable_segments.is_empty() {
+            return Ok(Some(reddb_file::WalPruneResult {
+                oldest_required_lsn: retention.oldest_required_lsn,
+                retained_bytes_before_prune: retention.retained_bytes_before_prune,
+                retained_bytes_after_prune: retention.retained_bytes_after_prune,
+                removed_segments: Vec::new(),
+            }));
+        }
+        if let Some(repl) = self.inner.db.replication.as_ref() {
+            repl.clear_wal_append_cache();
+        }
         Ok(Some(
             plan.prune_wal_segments_with_fork_lsns(&catalog, &fork_lsns, current_lsn)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?,
@@ -653,7 +701,56 @@ impl RedDBRuntime {
             .max(self.replication_commit_lsn())
             .max(applied_lsn)
             .max(durable_lsn);
-        self.prune_primary_replica_wal_segments_at(current_lsn)
+        let result = self.prune_primary_replica_wal_segments_at(current_lsn)?;
+        if repl.spool_prune_candidate() {
+            let fork_lsns = self.primary_replica_fork_lsns()?;
+            if let Err(error) = repl.maybe_prune_logical_wal_spool(&fork_lsns) {
+                tracing::warn!(%error, "failed to prune logical WAL spool after replica ACK");
+            }
+        }
+        Ok(result)
+    }
+
+    /// Hot-path gRPC replica ACK handler: wakes synchronous commit waiters
+    /// immediately, amortizes slot-catalog persistence, and runs segment /
+    /// spool pruning only when a segment or retention stride boundary is
+    /// crossed.
+    pub(crate) fn ack_primary_replica_lsn_from_rpc(
+        &self,
+        replica_id: &str,
+        applied_lsn: u64,
+        durable_lsn: u64,
+        apply_errors_total: u64,
+        divergence_total: u64,
+    ) -> RedDBResult<()> {
+        let Some(repl) = self.inner.db.replication.as_ref() else {
+            return Ok(());
+        };
+        repl.ack_replica_lsn_from_rpc(
+            replica_id,
+            applied_lsn,
+            durable_lsn,
+            apply_errors_total,
+            divergence_total,
+        );
+        self.refresh_replication_flow_control();
+        let current_lsn = self
+            .primary_logical_head_lsn()
+            .max(self.replication_commit_lsn())
+            .max(applied_lsn)
+            .max(durable_lsn);
+        if let Some(plan) = self.primary_replica_file_plan_result()? {
+            if repl.should_check_wal_segment_prune(current_lsn, plan.segment_bytes) {
+                let _ = self.prune_primary_replica_wal_segments_at(current_lsn)?;
+            }
+        }
+        if repl.spool_prune_candidate() {
+            let fork_lsns = self.primary_replica_fork_lsns()?;
+            if let Err(error) = repl.maybe_prune_logical_wal_spool(&fork_lsns) {
+                tracing::warn!(%error, "failed to prune logical WAL spool after gRPC replica ACK");
+            }
+        }
+        Ok(())
     }
 
     pub fn record_failover_timeline_promotion(
@@ -776,7 +873,7 @@ impl RedDBRuntime {
             .map(|(lsn, _)| *lsn)
             .max()
             .unwrap_or(*first_lsn);
-        let mut manifest = self.current_replica_relay_manifest(replica_id)?;
+        let mut manifest = self.current_replica_relay_manifest(replica_id, plan.timeline)?;
 
         if end_lsn > manifest.flushed_lsn {
             let new_records = records
@@ -786,11 +883,9 @@ impl RedDBRuntime {
                     reddb_file::ReplicaRelayLogRecord::new(*lsn, payload.as_ref().to_vec())
                 })
                 .collect::<Vec<_>>();
-            let segment = reddb_file::ReplicaRelayLogSegment::from_records(
-                reddb_file::TimelineId::initial(),
-                new_records,
-            )
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            let segment =
+                reddb_file::ReplicaRelayLogSegment::from_records(plan.timeline, new_records)
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
             let start_lsn = segment.start_lsn;
             let end_lsn = segment.end_lsn;
             let relative_path = reddb_file::layout::relay_segment_relative_path(start_lsn, end_lsn);
@@ -807,6 +902,21 @@ impl RedDBRuntime {
         manifest
             .mark_applied(applied_lsn.min(manifest.flushed_lsn))
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        // Prune oldest already-applied relay segments above the cap so the
+        // manifest stays bounded and disk usage does not grow without bound.
+        // Files are removed ONLY AFTER the pruned manifest commits durably.
+        let max_segments = replica_relay_max_segments();
+        let relay_dir = plan.relay_dir(replica_id);
+        let mut pruned_segment_paths = Vec::new();
+        while manifest.segments.len() > max_segments
+            && manifest
+                .segments
+                .first()
+                .is_some_and(|seg| seg.end_lsn < manifest.applied_lsn)
+        {
+            let removed = manifest.segments.remove(0);
+            pruned_segment_paths.push(relay_dir.join(removed.relative_path));
+        }
         let bytes = manifest
             .encode()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -821,6 +931,7 @@ impl RedDBRuntime {
                 cursor,
                 replay_wal,
             )?;
+            remove_pruned_relay_segments(&pruned_segment_paths);
             // Recovery prefers the committed native manifest. A failed cleanup
             // cannot make the already committed cursor pending again.
             if let Err(error) = crate::replication::metadata::retire_legacy(&path) {
@@ -830,6 +941,7 @@ impl RedDBRuntime {
         }
         crate::replication::metadata::write(&store, &key, &bytes)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        remove_pruned_relay_segments(&pruned_segment_paths);
         crate::replication::metadata::retire_legacy(&path)
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }

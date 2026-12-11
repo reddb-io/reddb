@@ -372,7 +372,9 @@ impl ServerCommandConfig {
             });
 
         let replication_term = replication_term_from_env()?;
-        options.replication = match self.role.as_str() {
+        let replication_quorum = replication_quorum_from_env()?;
+        let replication_region = replication_region_from_env();
+        let mut replication = match self.role.as_str() {
             "primary" => ReplicationConfig::primary(),
             "replica" => {
                 let primary_addr = self
@@ -389,7 +391,12 @@ impl ServerCommandConfig {
             }
             _ => ReplicationConfig::standalone(),
         }
-        .with_term(replication_term);
+        .with_term(replication_term)
+        .with_quorum(replication_quorum);
+        if let Some(region) = replication_region {
+            replication = replication.with_region(region);
+        }
+        options.replication = replication;
         options.storage_profile = self.storage_profile.validate()?;
 
         let no_auth = self.no_auth || env_truthy("REDDB_NO_AUTH") || env_truthy("REDDB_DEV");
@@ -580,6 +587,90 @@ fn parse_replication_term(raw: Option<&str>) -> Result<u64, String> {
         .ok()
         .filter(|term| *term > 0)
         .ok_or_else(|| format!("RED_REPLICATION_TERM must be a positive integer, got `{raw}`"))
+}
+
+fn replication_region_from_env() -> Option<String> {
+    env_nonempty("RED_REPLICATION_REGION").or_else(|| env_nonempty("REDDB_REPLICATION_REGION"))
+}
+
+fn replication_quorum_from_env() -> Result<crate::replication::QuorumConfig, String> {
+    let mode = env_nonempty("RED_REPLICATION_QUORUM_MODE")
+        .or_else(|| env_nonempty("REDDB_REPLICATION_QUORUM_MODE"));
+    let min_replicas = env_nonempty("RED_REPLICATION_QUORUM_MIN_REPLICAS")
+        .or_else(|| env_nonempty("REDDB_REPLICATION_QUORUM_MIN_REPLICAS"));
+    let regions = env_nonempty("RED_REPLICATION_QUORUM_REGIONS")
+        .or_else(|| env_nonempty("REDDB_REPLICATION_QUORUM_REGIONS"));
+    let timeout_ms = env_nonempty("RED_REPLICATION_QUORUM_TIMEOUT_MS")
+        .or_else(|| env_nonempty("REDDB_REPLICATION_QUORUM_TIMEOUT_MS"));
+    parse_replication_quorum(
+        mode.as_deref(),
+        min_replicas.as_deref(),
+        regions.as_deref(),
+        timeout_ms.as_deref(),
+    )
+}
+
+fn parse_replication_quorum(
+    mode: Option<&str>,
+    min_replicas: Option<&str>,
+    regions: Option<&str>,
+    timeout_ms: Option<&str>,
+) -> Result<crate::replication::QuorumConfig, String> {
+    use crate::replication::QuorumConfig;
+
+    let mut config = match mode.map(|m| m.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("async") => QuorumConfig::async_commit(),
+        Some("sync") => {
+            let n = match min_replicas {
+                Some(raw) => raw
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| {
+                        format!(
+                            "RED_REPLICATION_QUORUM_MIN_REPLICAS must be a positive integer, got `{raw}`"
+                        )
+                    })?,
+                None => 1,
+            };
+            QuorumConfig::sync(n)
+        }
+        Some("regions") => {
+            let parsed: Vec<String> = regions
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if parsed.is_empty() {
+                return Err(
+                    "RED_REPLICATION_QUORUM_REGIONS must list at least one region when RED_REPLICATION_QUORUM_MODE=regions"
+                        .to_string(),
+                );
+            }
+            QuorumConfig::regions(parsed)
+        }
+        Some(other) => {
+            return Err(format!(
+                "RED_REPLICATION_QUORUM_MODE must be `async`, `sync`, or `regions`, got `{other}`"
+            ));
+        }
+    };
+    if let Some(raw_timeout) = timeout_ms {
+        let ms = raw_timeout.trim().parse::<u64>().map_err(|_| {
+            format!(
+                "RED_REPLICATION_QUORUM_TIMEOUT_MS must be an unsigned integer, got `{raw_timeout}`"
+            )
+        })?;
+        if ms == 0 {
+            config = config.without_timeout();
+        } else {
+            config = config.with_timeout(std::time::Duration::from_millis(ms));
+        }
+    }
+    Ok(config)
 }
 
 impl BootstrapConfig {
@@ -3558,6 +3649,41 @@ mod tests {
             let error = parse_replication_term(Some(raw)).expect_err("invalid term");
             assert!(error.contains("positive integer"), "{error}");
         }
+    }
+
+    #[test]
+    fn replication_quorum_parser_handles_async_sync_regions_timeout_and_rejects_invalid() {
+        use crate::replication::quorum::QuorumMode;
+
+        let default_q = parse_replication_quorum(None, None, None, None).expect("default async");
+        assert!(default_q.is_async());
+
+        let sync_q = parse_replication_quorum(Some("sync"), Some("2"), None, Some("7500"))
+            .expect("sync quorum");
+        assert_eq!(sync_q.mode, QuorumMode::Sync { min_replicas: 2 });
+        assert_eq!(sync_q.timeout, Some(std::time::Duration::from_millis(7500)));
+
+        let regions_q = parse_replication_quorum(
+            Some("regions"),
+            None,
+            Some(" us-east-1 , eu-west-1 "),
+            Some("0"),
+        )
+        .expect("regions quorum");
+        match regions_q.mode {
+            QuorumMode::Regions { required } => {
+                assert!(required.contains("us-east-1"));
+                assert!(required.contains("eu-west-1"));
+                assert_eq!(required.len(), 2);
+            }
+            other => panic!("expected regions quorum, got {other:?}"),
+        }
+        assert_eq!(regions_q.timeout, None);
+
+        assert!(parse_replication_quorum(Some("invalid"), None, None, None).is_err());
+        assert!(parse_replication_quorum(Some("sync"), Some("0"), None, None).is_err());
+        assert!(parse_replication_quorum(Some("regions"), None, Some(" , "), None).is_err());
+        assert!(parse_replication_quorum(Some("sync"), Some("1"), None, Some("nan")).is_err());
     }
 
     #[test]

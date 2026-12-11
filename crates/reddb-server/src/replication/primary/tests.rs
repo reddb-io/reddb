@@ -811,3 +811,143 @@ fn replication_progress_uses_sent_applied_and_durable_registry_lsns() {
     assert_eq!(progress.lag_lsn, 50);
     assert_eq!(progress.safe_replay_lsn, 60);
 }
+
+#[test]
+fn wal_buffer_bounded_eviction_binary_search_and_ram_coverage() {
+    let buffer = WalBuffer::new(4);
+    for lsn in 1..=6u64 {
+        buffer.append_bounded(lsn, vec![lsn as u8; 16]);
+    }
+    assert_eq!(buffer.len(), 4, "bounded ring must cap RAM at max_size");
+    assert_eq!(buffer.oldest_lsn(), Some(3));
+    assert_eq!(buffer.current_lsn(), 6);
+
+    // Caught-up replica (since_lsn = 2 -> next is 3 == oldest) is covered in RAM.
+    let covered = buffer
+        .read_since_shared_bounded_if_covered(2, 10, usize::MAX)
+        .expect("since_lsn=2 must be covered when oldest=3");
+    let lsns: Vec<u64> = covered.iter().map(|(lsn, _)| *lsn).collect();
+    assert_eq!(lsns, vec![3, 4, 5, 6]);
+
+    // Mid-ring binary search lookup returns exact suffix.
+    let mid = buffer
+        .read_since_shared_bounded_if_covered(4, 10, usize::MAX)
+        .expect("since_lsn=4 must be covered");
+    let mid_lsns: Vec<u64> = mid.iter().map(|(lsn, _)| *lsn).collect();
+    assert_eq!(mid_lsns, vec![5, 6]);
+
+    // Lagging replica (since_lsn = 1 -> needs LSN 2, evicted) must return None to trigger spool fallback.
+    assert!(
+        buffer
+            .read_since_shared_bounded_if_covered(1, 10, usize::MAX)
+            .is_none(),
+        "evicted prefix must fall back to durable spool"
+    );
+}
+
+#[test]
+fn logical_wal_spool_append_batch_is_idempotent_and_windows_safe_on_prune() {
+    let data_path = temp_data_path("spool_append_batch");
+    let spool_path = LogicalWalSpool::path_for(&data_path);
+    let spool = LogicalWalSpool::open(&data_path).expect("open spool");
+
+    let owned: Vec<(u64, Vec<u8>)> = (1..=32u64)
+        .map(|lsn| (lsn, vec![(lsn % 251) as u8; 24]))
+        .collect();
+    let refs: Vec<(u64, &[u8])> = owned.iter().map(|(l, b)| (*l, b.as_slice())).collect();
+    spool.append_batch(&refs).expect("append batch 1..=32");
+    // Re-appending an overlapping batch must skip LSNs <= current_lsn cleanly.
+    spool
+        .append_batch(&refs[..16])
+        .expect("idempotent overlapping batch");
+    assert_eq!(spool.current_lsn(), 32);
+    assert_eq!(spool.read_since(0, usize::MAX).expect("read").len(), 32);
+
+    // Pruning while the spool holds a cached writer handle must close it and succeed cleanly.
+    spool.prune_through(20).expect("prune through 20");
+    assert_eq!(spool.oldest_lsn().expect("oldest"), Some(21));
+    let remaining = spool.read_since(0, usize::MAX).expect("read after prune");
+    assert_eq!(remaining.len(), 12);
+    assert_eq!(remaining[0].0, 21);
+
+    // Further appends after prune re-open the writer cleanly.
+    spool
+        .append_batch(&[(33, b"after-prune".as_slice())])
+        .expect("append after prune");
+    assert_eq!(spool.current_lsn(), 33);
+    drop(spool);
+
+    let reopened = LogicalWalSpool::open(&data_path).expect("reopen spool");
+    assert_eq!(reopened.current_lsn(), 33);
+    assert_eq!(reopened.oldest_lsn().expect("reopened oldest"), Some(21));
+    let _ = fs::remove_file(spool_path);
+}
+
+#[test]
+fn rpc_ack_wakes_commit_waiter_immediately_and_flushes_dirty_slots() {
+    let data_path = temp_data_path("rpc_ack_dirty_slots");
+    let primary = PrimaryReplication::new(Some(&data_path));
+    primary.register_replica("r1".to_string());
+    primary.note_replica_pull("r1", 5);
+
+    primary.ack_replica_lsn_from_rpc("r1", 5, 5, 0, 0);
+    assert_eq!(primary.commit_waiter.commit_watermark(1), 5);
+    assert!(
+        primary.has_dirty_slots(),
+        "small RPC ACK step should stay amortized in memory until flush/stride"
+    );
+
+    primary.flush_dirty_slots();
+    assert!(!primary.has_dirty_slots());
+    let catalog = reddb_file::ReplicationSlotCatalog::read_from_path(
+        PrimaryReplication::slot_catalog_path_for(&data_path),
+    )
+    .expect("read flushed slot catalog");
+    let slot = catalog
+        .slots
+        .iter()
+        .find(|slot| slot.replica_id == "r1")
+        .expect("r1 slot");
+    assert_eq!(slot.restart_lsn, 5);
+    let _ = fs::remove_dir_all(PrimaryReplication::primary_replica_root_for(&data_path));
+    let _ = fs::remove_file(PrimaryReplication::slot_path_for(&data_path));
+    let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
+}
+
+#[test]
+fn automatic_spool_pruning_respects_replica_slot_and_fork_floors() {
+    let data_path = temp_data_path("auto_spool_prune");
+    let primary = PrimaryReplication::new(Some(&data_path));
+    primary.register_replica("r1".to_string());
+    let mut records: Vec<(u64, Vec<u8>)> = (1..=3_500u64)
+        .map(|lsn| (lsn, vec![(lsn % 251) as u8; 8]))
+        .collect();
+    primary
+        .try_append_logical_records(&mut records)
+        .expect("append 3500 records");
+    primary.ack_replica_lsn("r1", 3_500, 3_500);
+
+    // Fork pinned at LSN 1500 must cap pruning (target = 1500 - 1024 = 476 < 1 + 2048 -> None).
+    let blocked_by_fork = primary
+        .maybe_prune_logical_wal_spool(&[1_500])
+        .expect("prune check with fork");
+    assert_eq!(blocked_by_fork, None);
+
+    // Without the fork pin, floor=3500 -> target=3500-1024=2476 >= 1+2048 -> prunes through 2476.
+    let pruned = primary
+        .maybe_prune_logical_wal_spool(&[])
+        .expect("prune check without fork");
+    assert_eq!(pruned, Some(2_476));
+    assert_eq!(
+        primary
+            .logical_wal_spool
+            .as_ref()
+            .unwrap()
+            .oldest_lsn()
+            .expect("oldest after auto prune"),
+        Some(2_477)
+    );
+    let _ = fs::remove_dir_all(PrimaryReplication::primary_replica_root_for(&data_path));
+    let _ = fs::remove_file(PrimaryReplication::slot_path_for(&data_path));
+    let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
+}
