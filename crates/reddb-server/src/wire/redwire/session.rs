@@ -658,21 +658,35 @@ where
                             MessageKind::QueryWithParams => QueryResponse::Frame(
                                 run_query_with_params(&task_runtime, statements.registry(), &frame),
                             ),
-                            MessageKind::QueryBinary => QueryResponse::Legacy(
-                                crate::wire::listener::handle_query_binary(
+                            MessageKind::QueryBinary => {
+                                match crate::wire::listener::handle_query_binary_or_moved(
                                     &task_runtime,
                                     &frame.payload,
-                                ),
-                                frame.correlation_id,
-                            ),
-                            MessageKind::ExecutePrepared => QueryResponse::Legacy(
-                                crate::wire::listener::handle_execute_prepared(
+                                ) {
+                                    Ok(legacy) => QueryResponse::Legacy(legacy, frame.correlation_id),
+                                    Err(moved) => QueryResponse::Frame(
+                                        reddb_wire::build_moved_redirect_frame(
+                                            frame.correlation_id,
+                                            &moved,
+                                        ),
+                                    ),
+                                }
+                            }
+                            MessageKind::ExecutePrepared => {
+                                match crate::wire::listener::handle_execute_prepared_or_moved(
                                     &task_runtime,
                                     &frame.payload,
                                     &statements,
-                                ),
-                                frame.correlation_id,
-                            ),
+                                ) {
+                                    Ok(legacy) => QueryResponse::Legacy(legacy, frame.correlation_id),
+                                    Err(moved) => QueryResponse::Frame(
+                                        reddb_wire::build_moved_redirect_frame(
+                                            frame.correlation_id,
+                                            &moved,
+                                        ),
+                                    ),
+                                }
+                            }
                             _ => {
                                 unreachable!("only query frames enter the blocking dispatcher")
                             }

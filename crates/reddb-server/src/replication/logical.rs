@@ -746,6 +746,139 @@ impl LogicalChangeApplier {
         Ok(ApplyOutcome::Applied)
     }
 
+    /// Apply a contiguous batch of records inside a single durable deferred WAL
+    /// flush (`StoreWalCaptureGuard`) so multi-row batches and coalesced
+    /// hot-mirror writes pay ONE group-commit `fsync` instead of one per row.
+    ///
+    /// Enforces `RangeAuthority`, `TermFence`, and LSN monotonicity fail-closed
+    /// before mutating storage, and only advances `last_applied_lsn` AFTER the
+    /// durable WAL batch commit succeeds.
+    pub fn apply_fenced_batch(
+        &self,
+        db: &RedDB,
+        records: &[ChangeRecord],
+        mode: ApplyMode,
+        range_fence: Option<&RangeAuthority>,
+    ) -> Result<usize, LogicalApplyError> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        if records.len() == 1
+            || records.iter().any(|rec| {
+                rec.operation == ChangeOperation::Transaction || rec.operation.is_catalog_create()
+            })
+        {
+            let mut applied = 0usize;
+            for rec in records {
+                if matches!(
+                    self.apply_fenced(db, rec, mode, range_fence)?,
+                    ApplyOutcome::Applied
+                ) {
+                    applied += 1;
+                }
+            }
+            return Ok(applied);
+        }
+
+        let _apply = self.apply_lock.lock().expect("apply mutex");
+        let initial_last = self.last_applied_lsn.load(Ordering::Acquire);
+        let last_term = self.last_applied_term.load(Ordering::Acquire);
+        let initial_hash = *self.last_payload_hash.lock().expect("payload hash mutex");
+
+        // Fail-closed pre-validation of every record in the batch before
+        // touching storage or WAL.
+        let mut expected_last = initial_last;
+        let mut expected_hash = initial_hash;
+        let mut to_apply: Vec<(&ChangeRecord, [u8; 32])> = Vec::with_capacity(records.len());
+
+        for record in records {
+            if let Some(fence) = range_fence {
+                if let Err(reason) = fence.admit(record) {
+                    self.metrics.record(ApplyErrorKind::Fenced);
+                    return Err(LogicalApplyError::RangeFenced {
+                        range_id: fence.range_id,
+                        lsn: record.lsn,
+                        reason,
+                    });
+                }
+            }
+            if let FenceVerdict::Fenced(rejection) = self
+                .term_fence
+                .admit_record(record.term)
+                .expect("in-memory term store")
+            {
+                self.metrics.record(ApplyErrorKind::Fenced);
+                return Err(LogicalApplyError::StaleTermFenced {
+                    record_term: rejection.incoming_term,
+                    current_term: rejection.current_term,
+                    lsn: record.lsn,
+                });
+            }
+
+            let payload_hash = record_payload_hash(record);
+            self.received_frontier_lsn
+                .fetch_max(record.lsn, Ordering::AcqRel);
+
+            if expected_last == 0 && record.lsn > 0 {
+                expected_last = record.lsn;
+                expected_hash = Some(payload_hash);
+                to_apply.push((record, payload_hash));
+                continue;
+            }
+            if record.lsn == expected_last {
+                if let Some(prior) = expected_hash {
+                    if prior != payload_hash {
+                        return Err(LogicalApplyError::Divergence {
+                            expected_term: last_term,
+                            got_term: record.term,
+                            lsn: record.lsn,
+                            expected: hex_digest(&prior),
+                            got: hex_digest(&payload_hash),
+                        });
+                    }
+                }
+                continue;
+            }
+            if record.lsn < expected_last {
+                continue;
+            }
+            if record.lsn > expected_last + 1 {
+                return Err(LogicalApplyError::Gap {
+                    last: expected_last,
+                    next: record.lsn,
+                });
+            }
+            expected_last = record.lsn;
+            expected_hash = Some(payload_hash);
+            to_apply.push((record, payload_hash));
+        }
+
+        if to_apply.is_empty() {
+            return Ok(0);
+        }
+
+        let store = db.store();
+        let _storage_publication = store.vault_publication_lock.lock();
+        let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+        for (rec, _) in &to_apply {
+            Self::apply_record_with_metrics(db, rec, mode, &self.metrics).map_err(|source| {
+                LogicalApplyError::Apply {
+                    lsn: rec.lsn,
+                    source,
+                }
+            })?;
+        }
+        let (last_rec, last_hash) = *to_apply.last().expect("non-empty batch");
+        store
+            .append_deferred_store_wal_actions(capture.finish())
+            .map_err(|error| LogicalApplyError::Apply {
+                lsn: last_rec.lsn,
+                source: RedDBError::Internal(error.to_string()),
+            })?;
+        self.publish_applied(last_rec, last_hash);
+        Ok(to_apply.len())
+    }
+
     fn publish_applied(&self, record: &ChangeRecord, payload_hash: [u8; 32]) {
         // Coordinate the predicate and notification with Condvar::wait_timeout.
         let _wait = self.apply_wait.0.lock().expect("apply wait mutex");
@@ -2326,5 +2459,62 @@ mod tests {
         );
         assert_eq!(applier.last_applied_lsn(), 1);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn apply_fenced_batch_commits_atomically_and_enforces_fencing_and_gaps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("batch.rdb");
+        let db = RedDB::open(&path).expect("open db");
+        let applier = LogicalChangeApplier::new(0);
+        let fence = RangeAuthority {
+            range_id: 4,
+            min_term: 2,
+            min_ownership_epoch: 3,
+        };
+        let stamped = |lsn: u64, term: u64, epoch: u64, payload: &[u8]| {
+            let mut rec = record(lsn, payload);
+            rec.term = term;
+            rec.range_id = Some(4);
+            rec.ownership_epoch = Some(epoch);
+            rec
+        };
+
+        // Valid 5-record batch commits in one durable WAL flush.
+        let batch = vec![
+            stamped(1, 2, 3, b"r1"),
+            stamped(2, 2, 3, b"r2"),
+            stamped(3, 2, 3, b"r3"),
+            stamped(4, 2, 3, b"r4"),
+            stamped(5, 2, 3, b"r5"),
+        ];
+        let applied = applier
+            .apply_fenced_batch(&db, &batch, ApplyMode::Replica, Some(&fence))
+            .expect("valid batch applies");
+        assert_eq!(applied, 5);
+        assert_eq!(applier.last_applied_lsn(), 5);
+
+        // Idempotent replay of already-applied batch applies 0 and stays at LSN 5.
+        let replayed = applier
+            .apply_fenced_batch(&db, &batch, ApplyMode::Replica, Some(&fence))
+            .expect("idempotent batch replay");
+        assert_eq!(replayed, 0);
+        assert_eq!(applier.last_applied_lsn(), 5);
+
+        // Batch containing a stale-epoch record is rejected fail-closed BEFORE applying any row.
+        let poisoned = vec![stamped(6, 2, 3, b"r6"), stamped(7, 2, 2, b"stale")];
+        let err = applier
+            .apply_fenced_batch(&db, &poisoned, ApplyMode::Replica, Some(&fence))
+            .unwrap_err();
+        assert!(matches!(err, LogicalApplyError::RangeFenced { range_id: 4, .. }));
+        assert_eq!(applier.last_applied_lsn(), 5);
+
+        // Batch with an LSN gap is rejected fail-closed without partial progress.
+        let gapped = vec![stamped(6, 2, 3, b"r6"), stamped(8, 2, 3, b"gap")];
+        let err = applier
+            .apply_fenced_batch(&db, &gapped, ApplyMode::Replica, Some(&fence))
+            .unwrap_err();
+        assert!(matches!(err, LogicalApplyError::Gap { last: 6, next: 8 }));
+        assert_eq!(applier.last_applied_lsn(), 5);
     }
 }

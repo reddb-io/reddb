@@ -909,3 +909,298 @@ async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() 
         n.kill();
     }
 }
+
+/// Phase D regression test: parallel multi-owner batch ingest (60 rows across 12 ranges)
+/// uses `apply_fenced_batch` on hot-mirrors and converges all 3 RF=3 nodes cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 12).await;
+
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt0,
+            "CREATE TABLE bulk_items (id BIGINT PRIMARY KEY, val BIGINT) PARTITION BY HASH (id)",
+        )
+        .expect("create bulk_items");
+    })
+    .await
+    .expect("join create");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if nodes
+            .iter()
+            .all(|n| n.coordinator.catalog_snapshot().range_count() == 12)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Single 60-row multi-owner INSERT spanning all 3 nodes and all 12 ranges!
+    let values: Vec<String> = (1..=60i64).map(|id| format!("({id}, {})", id * 11)).collect();
+    let batch_sql = format!("INSERT INTO bulk_items (id, val) VALUES {}", values.join(","));
+    let rt0 = nodes[0].runtime.clone();
+    let affected = tokio::task::spawn_blocking(move || {
+        exec_sql(&rt0, &batch_sql)
+            .expect("parallel 60-row multi-owner batch insert")
+            .affected_rows
+    })
+    .await
+    .expect("join batch");
+    assert_eq!(affected, 60);
+
+    // Wait for all 3 RF=3 nodes to converge to exact 60 total applied LSNs!
+    let conv_deadline = Instant::now() + Duration::from_secs(5);
+    let mut converged = false;
+    while Instant::now() < conv_deadline {
+        let wms: Vec<std::collections::HashMap<u64, u64>> = nodes
+            .iter()
+            .map(|n| {
+                n.coordinator
+                    .local_range_watermarks_proto()
+                    .into_iter()
+                    .filter(|w| w.collection == "bulk_items")
+                    .map(|w| (w.range_id, w.applied_lsn))
+                    .collect()
+            })
+            .collect();
+        let total: u64 = (1..=12)
+            .map(|rid| wms.iter().filter_map(|m| m.get(&rid).copied()).max().unwrap_or(0))
+            .sum();
+        if total == 60
+            && (1..=12).all(|rid| {
+                let target = wms.iter().filter_map(|m| m.get(&rid).copied()).max().unwrap_or(0);
+                target == 0 || wms.iter().all(|m| m.get(&rid).copied().unwrap_or(0) == target)
+            })
+        {
+            converged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(converged, "all 3 RF=3 nodes must converge to 60/60 after parallel multi-owner batch");
+
+    for node in &nodes {
+        let rt = node.runtime.clone();
+        let count = tokio::task::spawn_blocking(move || read_count_star(&rt, "bulk_items"))
+            .await
+            .expect("join count");
+        assert_eq!(count, 60, "expected exact 60 rows on {}", node.node_id);
+    }
+
+    for n in nodes {
+        n.kill();
+    }
+}
+
+/// Phase D regression test: RedWire binary `Prepare` + `ExecutePrepared` routes
+/// through `LiveClusterCoordinator` (never bypassed by `direct_scan`), executes
+/// locally & remotely with `$1` parameters, and emits canonical `MessageKind::MovedRedirect`
+/// (`0x31`) when `RoutingPolicy::redirect_only()` is active.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
+
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt0,
+            "CREATE TABLE prep_tbl (id BIGINT PRIMARY KEY, val BIGINT) PARTITION BY HASH (id)",
+        )
+        .expect("create prep_tbl");
+    })
+    .await
+    .expect("join create");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if nodes
+            .iter()
+            .all(|n| n.coordinator.catalog_snapshot().range_count() == 6)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let k_n1 = keys_owned_by(&nodes[0].coordinator, "prep_tbl", "node-1", 1, 1)[0];
+    let k_n2 = keys_owned_by(&nodes[0].coordinator, "prep_tbl", "node-2", 1, 1)[0];
+
+    let rw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind redwire");
+    let rw_addr = rw_listener.local_addr().expect("rw addr");
+    let rw_runtime = Arc::new(nodes[0].runtime.clone());
+    let rw_task = tokio::spawn(async move {
+        let _ = reddb_server::wire::redwire::start_redwire_listener_on(rw_listener, rw_runtime).await;
+    });
+
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::TcpStream::connect(rw_addr)
+            .await
+            .expect("connect redwire");
+        stream.set_nodelay(true).expect("nodelay");
+        stream
+            .write_all(&[reddb_wire::redwire::REDWIRE_MAGIC, 1])
+            .await
+            .expect("magic");
+        let hello = reddb_wire::redwire::handshake::Hello {
+            versions: vec![1],
+            auth_methods: vec!["anonymous".into()],
+            features: 0,
+            client_name: Some("phase-d-prep-e2e".into()),
+        };
+        let hello_f = reddb_wire::FrameBuilder::request(1)
+            .kind(reddb_wire::redwire::MessageKind::Hello)
+            .payload(hello.to_payload())
+            .build()
+            .expect("hello");
+        stream
+            .write_all(&reddb_wire::redwire::encode_frame(&hello_f))
+            .await
+            .expect("send hello");
+        let ack = reddb_wire::redwire::read_frame_async(&mut stream)
+            .await
+            .expect("hello ack");
+        assert_eq!(ack.kind, reddb_wire::redwire::MessageKind::HelloAck);
+
+        let auth_f = reddb_wire::FrameBuilder::request(2)
+            .kind(reddb_wire::redwire::MessageKind::AuthResponse)
+            .payload(b"{}".to_vec())
+            .build()
+            .expect("auth");
+        stream
+            .write_all(&reddb_wire::redwire::encode_frame(&auth_f))
+            .await
+            .expect("send auth");
+        let auth_ok = reddb_wire::redwire::read_frame_async(&mut stream)
+            .await
+            .expect("auth ok");
+        assert_eq!(auth_ok.kind, reddb_wire::redwire::MessageKind::AuthOk);
+
+        // Prepare INSERT ($1, $2) and SELECT ($1) on node-1!
+        let prep_ins = reddb_wire::FrameBuilder::request(10)
+            .kind(reddb_wire::redwire::MessageKind::Prepare)
+            .payload(
+                reddb_wire::redwire::encode_prepare_payload(
+                    1,
+                    "INSERT INTO prep_tbl (id, val) VALUES ($1, $2)",
+                )
+                .expect("prep ins"),
+            )
+            .build()
+            .expect("prep ins frame");
+        stream
+            .write_all(&reddb_wire::redwire::encode_frame(&prep_ins))
+            .await
+            .expect("send prep ins");
+        let prep_ins_ok = reddb_wire::redwire::read_frame_async(&mut stream)
+            .await
+            .expect("prep ins ok");
+        assert_eq!(prep_ins_ok.kind, reddb_wire::redwire::MessageKind::PreparedOk);
+
+        let prep_sel = reddb_wire::FrameBuilder::request(11)
+            .kind(reddb_wire::redwire::MessageKind::Prepare)
+            .payload(
+                reddb_wire::redwire::encode_prepare_payload(
+                    2,
+                    "SELECT id, val FROM prep_tbl WHERE id = $1",
+                )
+                .expect("prep sel"),
+            )
+            .build()
+            .expect("prep sel frame");
+        stream
+            .write_all(&reddb_wire::redwire::encode_frame(&prep_sel))
+            .await
+            .expect("send prep sel");
+        let prep_sel_ok = reddb_wire::redwire::read_frame_async(&mut stream)
+            .await
+            .expect("prep sel ok");
+        assert_eq!(prep_sel_ok.kind, reddb_wire::redwire::MessageKind::PreparedOk);
+
+        // Execute prepared INSERT for BOTH local node-1 key AND remote node-2 key!
+        for (corr, k, v) in [(20, k_n1, 111i64), (21, k_n2, 222i64)] {
+            let exec_f = reddb_wire::FrameBuilder::request(corr)
+                .kind(reddb_wire::redwire::MessageKind::ExecutePrepared)
+                .payload(
+                    reddb_wire::redwire::encode_execute_prepared_payload(
+                        1,
+                        &[
+                            reddb_wire::legacy::WireValue::I64(k),
+                            reddb_wire::legacy::WireValue::I64(v),
+                        ],
+                    )
+                    .expect("exec ins"),
+                )
+                .build()
+                .expect("exec ins frame");
+            stream
+                .write_all(&reddb_wire::redwire::encode_frame(&exec_f))
+                .await
+                .expect("send exec ins");
+            let reply = reddb_wire::redwire::read_frame_async(&mut stream)
+                .await
+                .expect("exec ins reply");
+            assert_eq!(
+                reply.kind,
+                reddb_wire::redwire::MessageKind::Result,
+                "prepared INSERT for key {k} must succeed; got {:?}: {}",
+                reply.kind,
+                String::from_utf8_lossy(&reply.payload)
+            );
+        }
+
+        // Switch node-1 to redirect_only -> ExecutePrepared SELECT for node-2's key
+        // MUST NOT take direct_scan and MUST emit MessageKind::MovedRedirect (0x31)!
+        nodes[0]
+            .coordinator
+            .set_routing_policy(RoutingPolicy::redirect_only());
+        let exec_sel_remote = reddb_wire::FrameBuilder::request(30)
+            .kind(reddb_wire::redwire::MessageKind::ExecutePrepared)
+            .payload(
+                reddb_wire::redwire::encode_execute_prepared_payload(
+                    2,
+                    &[reddb_wire::legacy::WireValue::I64(k_n2)],
+                )
+                .expect("exec sel"),
+            )
+            .build()
+            .expect("exec sel frame");
+        stream
+            .write_all(&reddb_wire::redwire::encode_frame(&exec_sel_remote))
+            .await
+            .expect("send exec sel remote");
+        let moved_reply = reddb_wire::redwire::read_frame_async(&mut stream)
+            .await
+            .expect("exec sel moved reply");
+        assert_eq!(
+            moved_reply.kind,
+            reddb_wire::redwire::MessageKind::MovedRedirect,
+            "ExecutePrepared on non-owner in redirect_only must emit MovedRedirect (0x31), got {:?}",
+            moved_reply.kind
+        );
+        let decoded = reddb_wire::decode_moved_redirect(&moved_reply.payload).expect("decode moved");
+        assert_eq!(
+            decoded.owner_addr,
+            format!("http://127.0.0.1:{}", nodes[1].http_port)
+        );
+    }
+    rw_task.abort();
+
+    // Confirm both rows (k_n1 + k_n2) were replicated cleanly across the cluster!
+    let rt1 = nodes[1].runtime.clone();
+    let count = tokio::task::spawn_blocking(move || read_count_star(&rt1, "prep_tbl"))
+        .await
+        .expect("join count");
+    assert_eq!(count, 2);
+
+    for n in nodes {
+        n.kill();
+    }
+}

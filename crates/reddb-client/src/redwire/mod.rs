@@ -31,7 +31,8 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use reddb_wire::query_with_params::{
-    encode_query_with_params, ParamValue as RedWireParamValue, FEATURE_PARAMS,
+    encode_query_with_params, encode_query_with_params_request, ParamValue as RedWireParamValue,
+    QueryWithParamsOptions, FEATURE_PARAMS,
 };
 
 /// Boxed read+write trait object. Lets `RedWireClient` carry
@@ -247,6 +248,7 @@ impl RedWireClient {
         let tcp = TcpStream::connect(&addr)
             .await
             .map_err(|e| ClientError::new(ErrorCode::Network, format!("{addr}: {e}")))?;
+        let _ = tcp.set_nodelay(true);
 
         let mut stream: Stream = match () {
             #[cfg(feature = "redwire-tls")]
@@ -380,6 +382,36 @@ impl RedWireClient {
         let payload = expect_result_or_error(resp.kind, &resp.payload).map_err(reply_err)?;
         decode_query_result_payload(payload)
             .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("decode result: {e}")))
+    }
+
+    /// Execute a parameterized query with an optional per-request commit policy
+    /// (e.g. `"quorum"`, `"local"`) and surface canonical `MessageKind::MovedRedirect`
+    /// (`0x31`) frames directly to smart cluster clients without losing the redirect payload.
+    pub async fn query_with_options_or_moved(
+        &mut self,
+        sql: &str,
+        params: &[crate::params::Value],
+        commit_policy: Option<&str>,
+    ) -> Result<std::result::Result<serde_json::Value, reddb_wire::MovedRedirect>> {
+        let wire_params = params.iter().map(param_to_redwire).collect::<Vec<_>>();
+        let options = QueryWithParamsOptions {
+            commit_policy: commit_policy.map(str::to_string),
+        };
+        let payload = encode_query_with_params_request(sql, &wire_params, &options)
+            .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("encode params: {e}")))?;
+        let corr = self.next_corr();
+        let req = build_query_with_params_frame(corr, payload).map_err(frame_build_err)?;
+        let resp = self.exchange(&req).await?;
+        if resp.kind == MessageKind::MovedRedirect {
+            let moved = reddb_wire::decode_moved_redirect(&resp.payload).map_err(|e| {
+                ClientError::new(ErrorCode::Protocol, format!("decode MOVED redirect: {e}"))
+            })?;
+            return Ok(Err(moved));
+        }
+        let payload = expect_result_or_error(resp.kind, &resp.payload).map_err(reply_err)?;
+        let value = decode_query_result_payload(payload)
+            .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("decode result: {e}")))?;
+        Ok(Ok(value))
     }
 
     /// Insert a single row. `payload` is a JSON object with column
