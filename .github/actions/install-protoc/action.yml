@@ -48,6 +48,19 @@ runs:
           --connect-timeout 20 \
           --max-time 300 \
           "${URL}" -o "${DEST}/protoc.zip"
-        unzip -o "${DEST}/protoc.zip" -d "${DEST}" >/dev/null
+        if command -v unzip >/dev/null 2>&1; then
+          unzip -o "${DEST}/protoc.zip" -d "${DEST}" >/dev/null
+        elif command -v 7z >/dev/null 2>&1; then
+          7z x -y -o"${DEST}" "${DEST}/protoc.zip" >/dev/null
+        elif command -v python3 >/dev/null 2>&1; then
+          python3 -m zipfile -e "${DEST}/protoc.zip" "${DEST}"
+        elif command -v python >/dev/null 2>&1; then
+          python -m zipfile -e "${DEST}/protoc.zip" "${DEST}"
+        elif [[ "${RUNNER_OS}" == "Windows" ]]; then
+          powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '${DEST}/protoc.zip' -DestinationPath '${DEST}' -Force"
+        else
+          echo "no zip extractor (unzip, 7z, python, powershell) found" >&2
+          exit 1
+        fi
         echo "${DEST}/bin" >> "${GITHUB_PATH}"
         "${DEST}/bin/protoc" --version
