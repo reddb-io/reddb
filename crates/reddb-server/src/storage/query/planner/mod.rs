@@ -21,6 +21,7 @@ pub mod shape;
 pub mod stats_provider;
 
 mod logical;
+pub(crate) use logical::query_expr_kind;
 pub(crate) mod stats_catalog;
 mod types;
 

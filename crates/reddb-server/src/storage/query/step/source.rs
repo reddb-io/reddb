@@ -10,7 +10,6 @@
 //! - `addE()`: Create edge
 
 use super::{Step, StepResult, Traverser, TraverserRequirement, TraverserValue};
-use std::any::Any;
 
 /// Trait for source steps (traversal starters)
 pub trait SourceStep: Step {
@@ -84,23 +83,7 @@ impl Default for VertexSourceStep {
 }
 
 impl Step for VertexSourceStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "VertexSourceStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("VertexSourceStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[] // Source steps have no special requirements
@@ -114,18 +97,6 @@ impl Step for VertexSourceStep {
 
     fn reset(&mut self) {
         // No state to reset
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -206,23 +177,7 @@ impl Default for EdgeSourceStep {
 }
 
 impl Step for EdgeSourceStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "EdgeSourceStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("EdgeSourceStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -234,18 +189,6 @@ impl Step for EdgeSourceStep {
 
     fn reset(&mut self) {
         // No state to reset
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -292,23 +235,7 @@ impl InjectStep {
 }
 
 impl Step for InjectStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "InjectStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("InjectStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -325,18 +252,6 @@ impl Step for InjectStep {
 
     fn reset(&mut self) {
         // No state to reset
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 

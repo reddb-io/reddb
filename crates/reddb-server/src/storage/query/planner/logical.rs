@@ -15,6 +15,7 @@ use reddb_rql::sql_lowering::{
 };
 
 use super::{AccessPathDecision, CanonicalLogicalNode, CardinalityEstimate};
+pub(crate) use logical_helpers::query_expr_kind;
 use logical_helpers::*;
 
 fn opt_to_string<T: ToString>(value: Option<T>) -> String {

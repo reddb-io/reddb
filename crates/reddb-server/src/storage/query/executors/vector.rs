@@ -203,7 +203,7 @@ impl VectorExecutor {
             }
             other => Err(ExecutionError::new(format!(
                 "Vector subqueries currently support only nested VECTOR SEARCH expressions, got {}",
-                query_expr_name(other)
+                crate::storage::query::planner::query_expr_kind(other)
             ))),
         }
     }
@@ -429,7 +429,7 @@ impl InMemoryVectorExecutor {
             }
             other => Err(ExecutionError::new(format!(
                 "Vector subqueries currently support only nested VECTOR SEARCH expressions, got {}",
-                query_expr_name(other)
+                crate::storage::query::planner::query_expr_kind(other)
             ))),
         }
     }
@@ -562,109 +562,6 @@ fn vector_subquery_reference(
     };
 
     Ok((collection, vector_id))
-}
-
-fn query_expr_name(expr: &QueryExpr) -> &'static str {
-    match expr {
-        QueryExpr::Table(_) => "table",
-        QueryExpr::Graph(_) => "graph",
-        QueryExpr::Join(_) => "join",
-        QueryExpr::Path(_) => "path",
-        QueryExpr::Vector(_) => "vector",
-        QueryExpr::Hybrid(_) => "hybrid",
-        QueryExpr::Insert(_) => "insert",
-        QueryExpr::Update(_) => "update",
-        QueryExpr::Delete(_) => "delete",
-        QueryExpr::Function(_) => "function",
-        QueryExpr::CreateTable(_) => "create_table",
-        QueryExpr::CreateCollection(_) => "create_collection",
-        QueryExpr::CreateVector(_) => "create_vector",
-        QueryExpr::DropTable(_) => "drop_table",
-        QueryExpr::DropGraph(_) => "drop_graph",
-        QueryExpr::DropVector(_) => "drop_vector",
-        QueryExpr::DropDocument(_) => "drop_document",
-        QueryExpr::DropKv(_) => "drop_kv",
-        QueryExpr::DropCollection(_) => "drop_collection",
-        QueryExpr::Truncate(_) => "truncate",
-        QueryExpr::AlterTable(_) => "alter_table",
-        QueryExpr::CreateVcsRef(_) => "create_vcs_ref",
-        QueryExpr::DropVcsRef(_) => "drop_vcs_ref",
-        QueryExpr::ForkStore(_) => "fork_store",
-        QueryExpr::PromoteFork(_) => "promote_fork",
-        QueryExpr::DropFork(_) => "drop_fork",
-        QueryExpr::VcsCommand(_) => "vcs_command",
-        QueryExpr::GraphCommand(_) => "graph_command",
-        QueryExpr::SearchCommand(_) => "search_command",
-        QueryExpr::Ask(_) => "ask",
-        QueryExpr::CreateIndex(_) => "create_index",
-        QueryExpr::DropIndex(_) => "drop_index",
-        QueryExpr::ProbabilisticCommand(_) => "probabilistic_command",
-        QueryExpr::CreateTimeSeries(_) => "create_timeseries",
-        QueryExpr::CreateMetric(_) => "create_metric",
-        QueryExpr::AlterMetric(_) => "alter_metric",
-        QueryExpr::CreateSlo(_) => "create_slo",
-        QueryExpr::DropTimeSeries(_) => "drop_timeseries",
-        QueryExpr::CreateQueue(_) => "create_queue",
-        QueryExpr::AlterQueue(_) => "alter_queue",
-        QueryExpr::DropQueue(_) => "drop_queue",
-        QueryExpr::QueueSelect(_) => "queue_select",
-        QueryExpr::QueueCommand(_) => "queue_command",
-        QueryExpr::KvCommand(_) => "kv_command",
-        QueryExpr::ConfigCommand(_) => "config_command",
-        QueryExpr::CreateTree(_) => "create_tree",
-        QueryExpr::DropTree(_) => "drop_tree",
-        QueryExpr::TreeCommand(_) => "tree_command",
-        QueryExpr::SetConfig { .. } => "set_config",
-        QueryExpr::ShowConfig { .. } => "show_config",
-        QueryExpr::Scrub { .. } => "scrub",
-        QueryExpr::SetSecret { .. } => "set_secret",
-        QueryExpr::DeleteSecret { .. } => "delete_secret",
-        QueryExpr::SetKv { .. } => "set_kv",
-        QueryExpr::DeleteKv { .. } => "delete_kv",
-        QueryExpr::ShowSecrets { .. } => "show_secrets",
-        QueryExpr::SetTenant(_) => "set_tenant",
-        QueryExpr::ShowTenant => "show_tenant",
-        QueryExpr::ExplainAlter(_) => "explain_alter",
-        QueryExpr::TransactionControl(_) => "transaction_control",
-        QueryExpr::MaintenanceCommand(_) => "maintenance_command",
-        QueryExpr::CreateSchema(_) => "create_schema",
-        QueryExpr::DropSchema(_) => "drop_schema",
-        QueryExpr::CreateSequence(_) => "create_sequence",
-        QueryExpr::DropSequence(_) => "drop_sequence",
-        QueryExpr::CopyFrom(_) => "copy_from",
-        QueryExpr::CreateView(_) => "create_view",
-        QueryExpr::DropView(_) => "drop_view",
-        QueryExpr::RefreshMaterializedView(_) => "refresh_materialized_view",
-        QueryExpr::CreatePolicy(_) => "create_policy",
-        QueryExpr::DropPolicy(_) => "drop_policy",
-        QueryExpr::CreateServer(_) => "create_server",
-        QueryExpr::DropServer(_) => "drop_server",
-        QueryExpr::CreateForeignTable(_) => "create_foreign_table",
-        QueryExpr::DropForeignTable(_) => "drop_foreign_table",
-        QueryExpr::Grant(_) => "grant",
-        QueryExpr::Revoke(_) => "revoke",
-        QueryExpr::AlterUser(_) => "alter_user",
-        QueryExpr::CreateUser(_) => "create_user",
-        QueryExpr::CreateIamPolicy { .. } => "create_iam_policy",
-        QueryExpr::DropIamPolicy { .. } => "drop_iam_policy",
-        QueryExpr::AttachPolicy { .. } => "attach_policy",
-        QueryExpr::DetachPolicy { .. } => "detach_policy",
-        QueryExpr::ShowPolicies { .. } => "show_policies",
-        QueryExpr::ShowEffectivePermissions { .. } => "show_effective_permissions",
-        QueryExpr::RankOf(_) => "rank_of",
-        QueryExpr::ApproxRankOf(_) => "approx_rank_of",
-        QueryExpr::RankRange(_) => "rank_range",
-        QueryExpr::SimulatePolicy { .. } => "simulate_policy",
-        QueryExpr::LintPolicy { .. } => "lint_policy",
-        QueryExpr::MigratePolicyMode { .. } => "migrate_policy_mode",
-        QueryExpr::CreateMigration(_) => "create_migration",
-        QueryExpr::ApplyMigration(_) => "apply_migration",
-        QueryExpr::RollbackMigration(_) => "rollback_migration",
-        QueryExpr::ExplainMigration(_) => "explain_migration",
-        QueryExpr::Explain(_) => "explain",
-        QueryExpr::EventsBackfill(_) => "events_backfill",
-        QueryExpr::EventsBackfillStatus { .. } => "events_backfill_status",
-    }
 }
 
 // ============================================================================

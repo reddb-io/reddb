@@ -15,7 +15,6 @@ use super::{
 };
 use crate::json;
 use crate::serde_json::Value;
-use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -74,23 +73,7 @@ impl StoreStep {
 }
 
 impl Step for StoreStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "StoreStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("StoreStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] = &[TraverserRequirement::Sack];
@@ -104,18 +87,6 @@ impl Step for StoreStep {
 
     fn reset(&mut self) {
         sideeffect_write(&self.values).clear();
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -181,25 +152,13 @@ impl AggregateStep {
 }
 
 impl Step for AggregateStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    step_metadata!();
 
     fn name(&self) -> &str {
         if self.global {
             "AggregateGlobalStep"
         } else {
             "AggregateLocalStep"
-        }
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
         }
     }
 
@@ -221,18 +180,6 @@ impl Step for AggregateStep {
 
     fn reset(&mut self) {
         sideeffect_write(&self.values).clear();
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -307,23 +254,7 @@ impl PropertyStep {
 }
 
 impl Step for PropertyStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "PropertyStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("PropertyStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] = &[TraverserRequirement::Mutates];
@@ -341,18 +272,6 @@ impl Step for PropertyStep {
         if let Some(ref mut t) = self.value_traversal {
             t.reset();
         }
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -423,23 +342,7 @@ impl SackStep {
 }
 
 impl Step for SackStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "SackStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("SackStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] = &[TraverserRequirement::Sack];
@@ -477,18 +380,6 @@ impl Step for SackStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl SideEffectStep for SackStep {
@@ -564,23 +455,7 @@ impl Default for ProfileStep {
 }
 
 impl Step for ProfileStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "ProfileStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("ProfileStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -593,18 +468,6 @@ impl Step for ProfileStep {
 
     fn reset(&mut self) {
         *sideeffect_write(&self.metrics) = ProfileMetrics::default();
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 

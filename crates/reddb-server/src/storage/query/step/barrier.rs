@@ -14,7 +14,6 @@
 use super::{Step, StepResult, Traverser, TraverserRequirement, TraverserValue};
 use crate::json;
 use crate::serde_json::Value;
-use std::any::Any;
 use std::collections::HashMap;
 
 /// Trait for barrier steps (synchronization points)
@@ -72,23 +71,7 @@ impl Default for FoldStep {
 }
 
 impl Step for FoldStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "FoldStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("FoldStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] = &[TraverserRequirement::Barrier];
@@ -102,18 +85,6 @@ impl Step for FoldStep {
 
     fn reset(&mut self) {
         self.values.clear();
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -198,25 +169,13 @@ impl CollectingBarrierStep {
 }
 
 impl Step for CollectingBarrierStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    step_metadata!();
 
     fn name(&self) -> &str {
         match self.container {
             ContainerType::List => "ToListStep",
             ContainerType::Set => "ToSetStep",
             ContainerType::BulkMap => "ToBulkSetStep",
-        }
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
         }
     }
 
@@ -231,18 +190,6 @@ impl Step for CollectingBarrierStep {
 
     fn reset(&mut self) {
         self.values.clear();
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -312,23 +259,7 @@ impl Default for GroupStep {
 }
 
 impl Step for GroupStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "GroupStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("GroupStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] = &[TraverserRequirement::Barrier];
@@ -342,18 +273,6 @@ impl Step for GroupStep {
     fn reset(&mut self) {
         self.groups.clear();
         self.state = 'k';
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -419,23 +338,7 @@ impl Default for GroupCountStep {
 }
 
 impl Step for GroupCountStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "GroupCountStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("GroupCountStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] =
@@ -449,18 +352,6 @@ impl Step for GroupCountStep {
 
     fn reset(&mut self) {
         self.counts.clear();
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -531,23 +422,7 @@ impl Default for OrderStep {
 }
 
 impl Step for OrderStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "OrderStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("OrderStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] = &[TraverserRequirement::Barrier];
@@ -560,18 +435,6 @@ impl Step for OrderStep {
 
     fn reset(&mut self) {
         self.traversers.clear();
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -631,23 +494,7 @@ impl Default for SumStep {
 }
 
 impl Step for SumStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "SumStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("SumStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] =
@@ -661,18 +508,6 @@ impl Step for SumStep {
 
     fn reset(&mut self) {
         self.sum = 0.0;
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 

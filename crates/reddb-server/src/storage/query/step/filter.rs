@@ -14,7 +14,6 @@
 
 use super::{Step, StepResult, Traverser, TraverserRequirement, TraverserValue};
 use crate::serde_json::Value;
-use std::any::Any;
 
 /// Trait for filter steps
 pub trait FilterStep: Step {
@@ -241,23 +240,7 @@ impl HasStep {
 }
 
 impl Step for HasStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "HasStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("HasStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[] // No special requirements
@@ -273,18 +256,6 @@ impl Step for HasStep {
 
     fn reset(&mut self) {
         // No state
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -347,23 +318,7 @@ impl WhereStep {
 }
 
 impl Step for WhereStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "WhereStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("WhereStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         // Where step often needs path for label lookup
@@ -381,18 +336,6 @@ impl Step for WhereStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl FilterStep for WhereStep {
@@ -450,23 +393,7 @@ impl Default for DedupStep {
 }
 
 impl Step for DedupStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "DedupStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("DedupStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         if self.by_labels.is_empty() {
@@ -484,18 +411,6 @@ impl Step for DedupStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl FilterStep for DedupStep {
@@ -542,23 +457,7 @@ impl RangeStep {
 }
 
 impl Step for RangeStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "RangeStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("RangeStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -572,18 +471,6 @@ impl Step for RangeStep {
 
     fn reset(&mut self) {
         self.count = 0;
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -623,23 +510,7 @@ impl LimitStep {
 }
 
 impl Step for LimitStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "LimitStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    step_metadata!("LimitStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -651,18 +522,6 @@ impl Step for LimitStep {
 
     fn reset(&mut self) {
         self.count = 0;
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 

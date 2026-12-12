@@ -8,6 +8,26 @@ use super::*;
 use reddb_rql::ast::GraphCommandOrderBy;
 use std::cmp::Ordering;
 
+fn select_result(
+    query: &str,
+    statement: &'static str,
+    engine: &'static str,
+    result: UnifiedResult,
+    notice: Option<String>,
+) -> RuntimeQueryResult {
+    RuntimeQueryResult {
+        query: query.to_string(),
+        mode: QueryMode::Sql,
+        statement,
+        engine,
+        result,
+        affected_rows: 0,
+        statement_type: "select",
+        bookmark: None,
+        notice,
+    }
+}
+
 impl RedDBRuntime {
     /// Execute a GRAPH analytics command.
     pub fn execute_graph_command(
@@ -15,6 +35,8 @@ impl RedDBRuntime {
         raw_query: &str,
         cmd: &GraphCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
+        let graph_result =
+            |statement, result| select_result(raw_query, statement, "runtime-graph", result, None);
         match cmd {
             GraphCommand::Neighborhood {
                 source,
@@ -44,17 +66,7 @@ impl RedDBRuntime {
                     record.set("depth", Value::Integer(visit.depth as i64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_neighborhood",
-                    engine: "runtime-graph",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(graph_result("graph_neighborhood", result))
             }
             GraphCommand::ShortestPath {
                 source,
@@ -107,17 +119,7 @@ impl RedDBRuntime {
                     order_by.as_ref(),
                     limit.map(|n| n as usize),
                 )?;
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_shortest_path",
-                    engine: "runtime-graph",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(graph_result("graph_shortest_path", result))
             }
             GraphCommand::Properties { source } => {
                 if let Some(node_ref) = source {
@@ -156,17 +158,7 @@ impl RedDBRuntime {
                         }
                     }
                     result.push(record);
-                    return Ok(RuntimeQueryResult {
-                        query: raw_query.to_string(),
-                        mode: QueryMode::Sql,
-                        statement: "graph_properties",
-                        engine: "runtime-graph",
-                        result,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    });
+                    return Ok(graph_result("graph_properties", result));
                 }
                 let res = self.graph_properties(None)?;
                 let mut result = UnifiedResult::with_columns(vec![
@@ -185,17 +177,7 @@ impl RedDBRuntime {
                 record.set("is_cyclic", Value::Boolean(res.is_cyclic));
                 record.set("density", Value::Float(res.density));
                 result.push(record);
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_properties",
-                    engine: "runtime-graph",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(graph_result("graph_properties", result))
             }
             GraphCommand::Traverse {
                 source,
@@ -228,17 +210,7 @@ impl RedDBRuntime {
                     record.set("depth", Value::Integer(visit.depth as i64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_traverse",
-                    engine: "runtime-graph",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(graph_result("graph_traverse", result))
             }
             GraphCommand::Centrality {
                 algorithm,
@@ -284,17 +256,7 @@ impl RedDBRuntime {
                     order_by.as_ref(),
                     Some(limit_usize.unwrap_or(100)),
                 )?;
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_centrality",
-                    engine: "runtime-graph",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(graph_result("graph_centrality", result))
             }
             GraphCommand::Community {
                 algorithm,
@@ -346,17 +308,7 @@ impl RedDBRuntime {
                     )?;
                     result
                 };
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_community",
-                    engine: "runtime-graph",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(graph_result("graph_community", result))
             }
             GraphCommand::Components {
                 mode,
@@ -379,17 +331,7 @@ impl RedDBRuntime {
                     order_by.as_ref(),
                     limit.map(|n| n as usize),
                 )?;
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_components",
-                    engine: "runtime-graph",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(graph_result("graph_components", result))
             }
             GraphCommand::Cycles { max_length } => {
                 let res = self.graph_cycles(*max_length as usize, 100, None)?;
@@ -401,17 +343,7 @@ impl RedDBRuntime {
                     record.set("length", Value::Integer(cycle.nodes.len() as i64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_cycles",
-                    engine: "runtime-graph",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(graph_result("graph_cycles", result))
             }
             GraphCommand::Clustering => {
                 let res = self.graph_clustering(100, true, None)?;
@@ -433,17 +365,7 @@ impl RedDBRuntime {
                     record.set("score", Value::Float(score.score));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_clustering",
-                    engine: "runtime-graph",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(graph_result("graph_clustering", result))
             }
             GraphCommand::TopologicalSort => {
                 let res = self.graph_topological_sort(None)?;
@@ -459,17 +381,7 @@ impl RedDBRuntime {
                     record.set("label", Value::text(node.label.clone()));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_topological_sort",
-                    engine: "runtime-graph",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(graph_result("graph_topological_sort", result))
             }
         }
     }
@@ -480,6 +392,8 @@ impl RedDBRuntime {
         raw_query: &str,
         cmd: &SearchCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
+        let search_result =
+            |statement, result| select_result(raw_query, statement, "runtime-search", result, None);
         match cmd {
             SearchCommand::Similar {
                 vector,
@@ -587,17 +501,7 @@ impl RedDBRuntime {
                     record.set("score", Value::Float(sr.score as f64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_similar",
-                    engine: "runtime-search",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(search_result("search_similar", result))
             }
             SearchCommand::Text {
                 query,
@@ -646,17 +550,7 @@ impl RedDBRuntime {
                     record.set("score", Value::Float(item.score as f64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_text",
-                    engine: "runtime-search",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(search_result("search_text", result))
             }
             SearchCommand::Hybrid {
                 vector,
@@ -692,17 +586,7 @@ impl RedDBRuntime {
                     record.set("score", Value::Float(item.score as f64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_hybrid",
-                    engine: "runtime-search",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(search_result("search_hybrid", result))
             }
             SearchCommand::Multimodal {
                 query,
@@ -727,17 +611,7 @@ impl RedDBRuntime {
                     record.set("score", Value::Float(item.score as f64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_multimodal",
-                    engine: "runtime-search",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(search_result("search_multimodal", result))
             }
             SearchCommand::Index {
                 index,
@@ -771,17 +645,7 @@ impl RedDBRuntime {
                     record.set("score", Value::Float(item.score as f64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_index",
-                    engine: "runtime-search",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(search_result("search_index", result))
             }
             SearchCommand::Context {
                 query,
@@ -850,17 +714,13 @@ impl RedDBRuntime {
                     record.set("kind", Value::text(kind.to_string()));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_context",
-                    engine: "runtime-context",
+                Ok(select_result(
+                    raw_query,
+                    "search_context",
+                    "runtime-context",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                    None,
+                ))
             }
             SearchCommand::SpatialRadius {
                 center_lat,
@@ -926,17 +786,13 @@ impl RedDBRuntime {
                     geo_values_seen,
                     result.records.is_empty(),
                 );
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_spatial_radius",
-                    engine: "runtime-spatial",
+                Ok(select_result(
+                    raw_query,
+                    "search_spatial_radius",
+                    "runtime-spatial",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
                     notice,
-                })
+                ))
             }
             SearchCommand::SpatialBbox {
                 min_lat,
@@ -991,17 +847,13 @@ impl RedDBRuntime {
                     geo_values_seen,
                     result.records.is_empty(),
                 );
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_spatial_bbox",
-                    engine: "runtime-spatial",
+                Ok(select_result(
+                    raw_query,
+                    "search_spatial_bbox",
+                    "runtime-spatial",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
                     notice,
-                })
+                ))
             }
             SearchCommand::SpatialWithinPolygon {
                 vertices,
@@ -1037,17 +889,13 @@ impl RedDBRuntime {
                         }
                     }
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_spatial_within_polygon",
-                    engine: "runtime-spatial",
+                Ok(select_result(
+                    raw_query,
+                    "search_spatial_within_polygon",
+                    "runtime-spatial",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                    None,
+                ))
             }
             SearchCommand::SpatialNearest {
                 lat,
@@ -1105,17 +953,13 @@ impl RedDBRuntime {
                     geo_values_seen,
                     result.records.is_empty(),
                 );
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_spatial_nearest",
-                    engine: "runtime-spatial",
+                Ok(select_result(
+                    raw_query,
+                    "search_spatial_nearest",
+                    "runtime-spatial",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
                     notice,
-                })
+                ))
             }
         }
     }
@@ -1442,13 +1286,14 @@ impl RedDBRuntime {
             return crate::geo::recognize_geo_value(&value);
         }
 
-        let is_document_collection =
-            self.inner
-                .db.snapshot()
-                .collection_contract(collection)
-                .is_some_and(|contract| {
-                    contract.declared_model == crate::catalog::CollectionModel::Document
-                });
+        let is_document_collection = self
+            .inner
+            .db
+            .snapshot()
+            .collection_contract(collection)
+            .is_some_and(|contract| {
+                contract.declared_model == crate::catalog::CollectionModel::Document
+            });
         if is_document_collection {
             return None;
         }
