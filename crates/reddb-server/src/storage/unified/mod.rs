@@ -90,8 +90,10 @@ pub use segment::{
 pub use segment_codec::ColumnSemantics;
 pub(crate) use store::DeferredStoreWalActions;
 pub use store::{StoreError, StoreStats, UnifiedStore, UnifiedStoreConfig};
-// Query DSL types & text search builder
+// Query DSL for fluent multi-modal queries
 pub use dsl::{
-    Filter as DslFilter, FilterOp, FilterValue, MatchComponents, QueryResult as DslQueryResult,
-    ScoredMatch, TextSearchBuilder,
+    Filter as DslFilter, FilterOp, FilterValue, GraphQueryBuilder, HybridQueryBuilder,
+    MatchComponents, QueryResult as DslQueryResult, RefQueryBuilder, ScanQueryBuilder, ScoredMatch,
+    SortOrder, TableQueryBuilder, TextSearchBuilder, TraversalDirection, VectorQueryBuilder,
+    WhereClause, Q,
 };
