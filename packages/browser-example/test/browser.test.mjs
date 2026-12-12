@@ -11,7 +11,7 @@ import { chromium, firefox } from 'playwright'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const output = resolve(root, 'dist')
-const browserVersion = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8')).dependencies['@reddb-io/browser']
+const browserVersion = JSON.parse(await readFile(resolve(root, '../../package.json'), 'utf8')).version
 const prefix = '/reddb/browser/'
 let temporary
 let server

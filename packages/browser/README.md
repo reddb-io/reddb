@@ -277,6 +277,10 @@ These adapters do not expose artifact storage or qualify complete offline apps.
 
 ## Build and verify
 
+The package follows the RedDB engine version. Stable releases test the packed
+tarball in Chromium before publishing it with the native drivers. To check the
+running engine, call `await db.invoke('version')` on an `openEmbedded()` session.
+
 Install the repository-pinned Rust toolchain, its `wasm32-unknown-unknown` target,
 and `wasm-bindgen-cli` **0.2.120**. Install workspace dependencies with pnpm.
 

@@ -51,7 +51,7 @@ export const examples = {
   coordinates: ['Map the example airports', "SELECT code, position FROM flight_airport_points\nWHERE code IN ('MCO', 'GRU', 'GIG', 'LHR', 'LIS', 'MAD', 'FCO', 'JFK')\nORDER BY code"],
   primitives: ['Inspect flight values', "SELECT origin, destination, minutes, fare_cents,\n       minutes < 120 AS short_flight\nFROM flight_network WHERE route_id = 2"],
   temporal: ['Declare a date column', 'CREATE TABLE IF NOT EXISTS demo_calendar (day DATE NOT NULL)'],
-  temperature: ['Convert Celsius to Fahrenheit', 'SELECT 20 * 9.0 / 5.0 + 32 AS fahrenheit'],
+  temperature: ['Convert Celsius to Fahrenheit', "SELECT TEMPERATURE_VALUE(CAST('20 C' AS TEMPERATURE), 'F') AS fahrenheit"],
   network: ['Declare an IPv4 column', 'CREATE TABLE IF NOT EXISTS demo_peers (peer IPV4 NOT NULL)'],
   locale: ['Compare airport country codes and currencies', 'SELECT airport_code, alpha2, alpha3, local_currency\nFROM flight_airport_locales ORDER BY airport_code'],
   validation: ['Convert an integer to a float', 'SELECT CAST(42 AS FLOAT) AS number'],

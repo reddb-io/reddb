@@ -10,7 +10,7 @@
     -e REDDB_TOPOLOGY=serverless -e REDDB_STORAGE_PRESET=serverless \
     -e RED_BACKEND=fs -e RED_FS_PATH=red -e RED_REMOTE_KEY=guide/airports.rdb \
     -e RED_AUTO_RESTORE=true -e RED_BACKUP_ON_SHUTDOWN=true -e RED_LEASE_REQUIRED=true \
-    ghcr.io/reddb-io/reddb:1.51.0 server --dev --path /tmp/working.rdb
+    ghcr.io/reddb-io/reddb:{{serverVersion}} server --dev --path /tmp/working.rdb
 }
 start_writer guide-writer-1</code></pre>
 <p>Once the instance accepts connections, create a row and stop it gracefully. Then launch the new instance and query the same row. Seeing <code>LIS</code> on the second writer exercises recovery from the backend.</p>
@@ -33,4 +33,4 @@ RED_LEASE_REQUIRED=true</code></pre>
 <p>Inspect the rendered profile from a release checkout. For a running instance using that profile, the second command checks the serverless readiness gates on its published HTTP port.</p>
 <pre><code>docker compose -f examples/docker-compose.serverless.yml config
 curl http://127.0.0.1:5030/ready/serverless</code></pre>
-<p>A self-hosted operator supplies the storage backend, credentials and lifecycle management. For managed hosting, visit <a href="https://reddb.io/">RedDB Cloud</a>. For a self-hosted sandbox, use the <a href="https://github.com/reddb-io/reddb/blob/v1.51.0/examples/docker-compose.serverless.yml">complete serverless example</a>.</p>
+<p>A self-hosted operator supplies the storage backend, credentials and lifecycle management. For managed hosting, visit <a href="https://reddb.io/">RedDB Cloud</a>. For a self-hosted sandbox, use the <a href="https://github.com/reddb-io/reddb/blob/v{{serverVersion}}/examples/docker-compose.serverless.yml">complete serverless example</a>.</p>

@@ -1845,7 +1845,9 @@ fn try_execute_direct_table_radix_join(
     runtime: &RedDBRuntime,
     query: &JoinQuery,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
-    if query.lateral
+    // Even a single radix partition worker spawns an OS thread.
+    if cfg!(target_family = "wasm")
+        || query.lateral
         || !query.using_columns.is_empty()
         || !matches!(query.join_type, JoinType::Inner | JoinType::LeftOuter)
         || query.filter.is_some()

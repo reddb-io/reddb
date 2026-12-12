@@ -10,6 +10,7 @@ pub mod erasure;
 pub mod hot_mirror_failover;
 pub mod identity;
 pub mod join;
+#[cfg(not(target_family = "wasm"))]
 pub mod live_coordinator;
 pub mod membership;
 pub mod move_range;
@@ -68,6 +69,7 @@ pub use identity::{
     ClusterVoterIdentity, NodeIdentity, NodeIdentityError, ReplicationPeerIdentity,
 };
 pub use join::{ControlPlaneSnapshot, JoinGrant, JoinRejection, JoinRequest, SeedAuthority};
+#[cfg(not(target_family = "wasm"))]
 pub use live_coordinator::{
     parse_cluster_peers, ClusterCatalogEvent, ClusterConfig, ClusterPeerInfo,
     LiveClusterCoordinator, RangeFileBackupOutcome, RangeRestoreOutcome, WireRangeArchiveManifest,

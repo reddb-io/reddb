@@ -34,6 +34,8 @@ jobs:
           node-version: '22'
       - name: Verify npm platform executable packaging
         run: node --test scripts/npm-platform-packages.test.mjs
+      - name: Check engine, Browser and driver versions
+        run: bash scripts/check-versions.sh
       - name: Validate workflows, manifests and cost policy
         run: |
           python -m pip install --disable-pip-version-check PyYAML==6.0.3

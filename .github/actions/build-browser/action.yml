@@ -1,0 +1,24 @@
+name: Build RedDB Browser
+description: Compile both browser engines and bundle the JavaScript SDK on Linux x64
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+      with:
+        targets: wasm32-unknown-unknown
+    - name: Install checksummed wasm-bindgen
+      shell: bash
+      env:
+        BINDGEN_SHA256: ceb6f0b9fea9d2868f258215a1d7f86a4c28330a0d64432cc7d53674618772d6
+      run: |
+        archive="$RUNNER_TEMP/wasm-bindgen.tar.gz"
+        curl --fail --location --retry 3 --output "$archive" https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.120/wasm-bindgen-0.2.120-x86_64-unknown-linux-musl.tar.gz
+        printf '%s  %s\n' "$BINDGEN_SHA256" "$archive" | sha256sum --check -
+        tar --extract --gzip --file "$archive" --directory "$RUNNER_TEMP"
+        printf '%s\n' "$RUNNER_TEMP/wasm-bindgen-0.2.120-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+    - name: Build bundled JS, worker and WASM
+      shell: bash
+      env:
+        CARGO_INCREMENTAL: 0
+        CARGO_BUILD_JOBS: 2
+      run: pnpm --filter @reddb-io/browser build

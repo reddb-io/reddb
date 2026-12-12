@@ -8,8 +8,9 @@ import { dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium, firefox, webkit } from 'playwright'
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
-const prefix = '/packages/browser/src/'
+const workspace = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
+const root = resolve(process.env.REDDB_BROWSER_DIST || resolve(workspace, 'packages/browser'))
+const prefix = '/src/'
 const assets = ['/', ...['index.js', 'protocol.js', 'worker.js', 'wasm/reddb_wasm.js', 'wasm/reddb_wasm_bg.wasm', 'wasm/embedded-host.js', 'wasm/embedded-driver.js', 'wasm/reddb_ffi.wasm'].map(name => prefix + name)]
 const browsers = { chromium, firefox }
 const selected = (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox').split(',').filter(name => browsers[name])
@@ -423,6 +424,7 @@ for (const name of selected) test(`${name}: native embedded RPC commits survive 
       const worker = new Worker(prefix + 'worker.js', { type: 'module' })
       const options = { name: 'direct-embedded' }
       const db = await openEmbedded({ ...options, create: true, worker })
+      const { version } = await db.invoke('version')
       let busy
       try { await openEmbedded(options) } catch (error) { busy = error.code }
       await db.query('CREATE TABLE items (id INTEGER, label TEXT)')
@@ -436,13 +438,41 @@ for (const name of selected) test(`${name}: native embedded RPC commits survive 
       await navigator.locks.request('reddb-browser:' + options.name, () => {})
       const next = await openEmbedded(options)
       try {
-        return { busy, projected, recovered: await next.query('SELECT COUNT(*) AS n FROM items') }
+        return { version, busy, projected, recovered: await next.query('SELECT COUNT(*) AS n FROM items') }
       } finally { await next.close() }
     }, prefix)
+    const manifest = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'))
+    const engine = JSON.parse(await readFile(resolve(workspace, 'package.json'), 'utf8'))
+    assert.equal(manifest.name, '@reddb-io/browser')
+    assert.equal(manifest.version, engine.version)
+    assert.equal(result.version, engine.version)
     assert.equal(result.busy, 'FILE_BUSY')
     assert.deepEqual(result.projected.columns, ['b.label', 'a.id'])
     assert.deepEqual(result.projected.rows, [['committed', 7]])
     assert.deepEqual(result.recovered.rows, [[1]])
+  } finally { await browser.close() }
+})
+
+for (const name of selected) test(`${name}: embedded GROUP BY at the native radix threshold`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const [plain, ordered] = await page.evaluate(async prefix => {
+      const { openEmbedded } = await import(prefix + 'index.js')
+      const db = await openEmbedded({ memoryBudgetBytes: 512 * 1024 * 1024 })
+      try {
+        await db.query('CREATE TABLE events (bucket INTEGER, amount INTEGER)')
+        // At 65,536 rows the native ordered and unordered plans both spawn workers.
+        const values = Array(512).fill('(1,3),(2,5)').join(',')
+        for (let i = 0; i < 64; i++) await db.query('INSERT INTO events (bucket, amount) VALUES ' + values)
+        const sql = 'SELECT bucket, COUNT(*) AS n, SUM(amount) AS total FROM events GROUP BY bucket'
+        return [(await db.query(sql)).rows, (await db.query(sql + ' ORDER BY bucket')).rows]
+      } finally { await db.close() }
+    }, prefix)
+    const expected = [[1, 32768, 98304], [2, 32768, 163840]]
+    assert.deepEqual(plain.sort((a, b) => a[0] - b[0]), expected)
+    assert.deepEqual(ordered, expected)
   } finally { await browser.close() }
 })
 

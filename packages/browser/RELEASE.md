@@ -1,4 +1,9 @@
-RedDB Browser 0.9.0 brings the embedded Rust driver to WebAssembly. Browser
+RedDB Browser ships with the native drivers under the same RedDB version.
+The release workflow tests the npm tarball in Chromium and includes it in the
+GitHub release with its checksum. The standalone Browser build only verifies
+and uploads the candidate as a workflow artifact.
+
+The package runs the embedded Rust driver in WebAssembly. Browser
 applications can use the same JavaScript SDK and SQL engine as native embedded
 clients. Open `memory://` for an in-memory session or `file:///example.rdb`
 for a persistent database in the browser's origin-private file system.

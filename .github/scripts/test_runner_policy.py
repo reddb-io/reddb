@@ -107,6 +107,7 @@ process.stdout.write(JSON.stringify(results));
         self.assertGreater(len(modes['true']), 10)
         self.assertFalse(any(modes['true'].values()), modes['true'])
         self.assertTrue(modes['false']['publish-github'])
+        self.assertTrue(modes['false']['publish-browser'])
         self.assertTrue(modes['false']['publish-docker'])
         self.assertTrue(modes['false']['publish-cargo'])
         self.assertFalse(modes['false']['publish-python-wheels'])
@@ -115,11 +116,14 @@ process.stdout.write(JSON.stringify(results));
         jobs = RELEASE['jobs']
         github = jobs['publish-github']
         self.assertEqual(jobs['driver-tests']['uses'], './.github/workflows/driver-release-tests.yml')
+        self.assertEqual(jobs['browser']['uses'], './.github/workflows/browser-release.yml')
+        self.assertIn('browser', github['needs'])
+        self.assertIn("needs.browser.result == 'success'", github['if'])
         self.assertIn('driver-tests', github['needs'])
         self.assertIn("needs['driver-tests'].result == 'success'", github['if'])
         self.assertIn("needs.build.result == 'success'", github['if'])
         for publisher in ('publish-cargo', 'publish-docker', 'publish-client-image',
-                          'publish-npm-platforms', 'publish-python-wheels'):
+                          'publish-npm-platforms', 'publish-browser', 'publish-python-wheels'):
             with self.subTest(publisher=publisher):
                 self.assertIn('publish-github', jobs[publisher]['needs'])
         self.assertIn('publish-js-driver', jobs['verify-published-sdk']['needs'])

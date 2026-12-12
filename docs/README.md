@@ -6,13 +6,15 @@ The [site assets](site/vendor/design-system/) and [native UI components](../pack
 
 Use `{{page:getting-started}}` in a page template to link to the canonical route for that source page. Append a heading fragment after the placeholder for a section link. The navbar uses comfortable density on both the landing and reader pages.
 
+Use `{{browserVersion}}` for the bundled WebAssembly engine and `{{serverVersion}}` for published images and tagged links. The builder reads the Browser version from the workspace. Update `serverVersion` in the builder after verifying the new server tag and container image.
+
 Mark SQL blocks with `<pre><code class="language-sql">` in HTML or a fenced `sql` block in Markdown. The site builder highlights them with the playground’s SQL grammar.
 
 ## Flight directory
 
 The documentation sample opens a browser-owned RedDB file with the full flight network. The itinerary and graph guides read directed edges from the local `flight_network` graph. It covers municipalities recorded for small, medium and large airports and seaplane bases in the EU, NA and SA continent groups. The city key combines the municipality and subdivision. The five original city keys remain valid in saved queries. Airport codes come from OurAirports and the capital flag matches nearby capital names in Natural Earth. Both sources are public domain. [OurAirports data dictionary](https://ourairports.com/help/data-dictionary.html) · [Natural Earth populated places](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-populated-places/)
 
-To regenerate the checked-in directory from its pinned sources, run `python packages/browser-example/scripts/flight-catalog.py`. During the build, the pinned browser Wasm writes a compressed native database image. The Data Explorer asks before downloading and restoring the sample into OPFS. After reload it reconnects to the local file. Deleting a database clears its queries from the current tab, and deleting the last file clears the session history. Existing documentation files import missing records in resumable transactions. The explorer reads collection models from `red.collections`. Countries use the `country_names` key–value collection and arrival guides use the `airport_guides` document collection. Opening an older sample copies its current rows into these collections once, including local edits. The four hubs connect the regions. The types guide uses Lisbon for table lookups, JSON arrival guides and graph traversal. Orlando, São Paulo, Rio de Janeiro and London share three itinerary presets and four airport document lookups. The eight fictional passenger guides are versioned so existing files receive only new examples and retain local edits and deletions. Route edges store fares in euro cents and durations in minutes.
+To regenerate the checked-in directory from its pinned sources, run `python packages/browser-example/scripts/flight-catalog.py`. During the build, the workspace Browser build writes a compressed native database image. The Data Explorer asks before downloading and restoring the sample into OPFS. After reload it reconnects to the local file. Deleting a database clears its queries from the current tab, and deleting the last file clears the session history. Existing documentation files import missing records in resumable transactions. The explorer reads collection models from `red.collections`. Countries use the `country_names` key–value collection and arrival guides use the `airport_guides` document collection. Opening an older sample copies its current rows into these collections once, including local edits. The four hubs connect the regions. The types guide uses Lisbon for table lookups, JSON arrival guides and graph traversal. Orlando, São Paulo, Rio de Janeiro and London share three itinerary presets and four airport document lookups. The eight fictional passenger guides are versioned so existing files receive only new examples and retain local edits and deletions. Route edges store fares in euro cents and durations in minutes.
 
 ### Flight fare lab
 
@@ -28,10 +30,11 @@ The landing site and docs use the Svelte component and consent store from rio-la
 
 ## Preview
 
-From the repository root, build the browser tools and serve the assembled site locally.
+Install the [Browser build prerequisites](../packages/browser/README.md#build-and-verify). From the repository root, build the browser tools and serve the assembled site locally.
 
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/docs-site --filter @reddb-io/browser-example...
+pnpm --filter @reddb-io/browser build
 pnpm --filter @reddb-io/browser-example build
 node packages/docs-site/build.mjs
 python -m http.server 8000 --bind 127.0.0.1 --directory dist/docs
