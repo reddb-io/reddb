@@ -2345,6 +2345,7 @@ impl LiveClusterCoordinator {
                 continue;
             }
             let now = Instant::now();
+            let mut active_lag_heals_this_pass = 0usize;
             for rep in &live_mirrors {
                 if repairs_this_pass >= MAX_REPAIRS_PER_PASS {
                     break;
@@ -2361,18 +2362,18 @@ impl LiveClusterCoordinator {
                         .map(|&(_, lsn)| lsn)
                         .unwrap_or(0)
                 };
+                if rep_lsn > 0 && active_lag_heals_this_pass >= 1 {
+                    continue;
+                }
                 let lag_key = (rep_id.clone(), coll_name.clone(), rid);
                 if rep_lsn >= owner_lsn {
                     self.lag_first_seen.lock().remove(&lag_key);
                     continue;
                 }
+                let grace =
+                    active_mirror_stall_grace(rep_lsn, self.config.failover_unreachable_ms);
                 let should_heal = {
                     let mut lag_map = self.lag_first_seen.lock();
-                    let grace = if rep_lsn == 0 {
-                        Duration::from_millis(200)
-                    } else {
-                        Duration::from_millis(500)
-                    };
                     match lag_map.get_mut(&lag_key) {
                         Some((first_seen, last_seen_lsn)) => {
                             if rep_lsn > *last_seen_lsn {
@@ -2400,6 +2401,9 @@ impl LiveClusterCoordinator {
                         self.lag_first_seen.lock().remove(&lag_key);
                         self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
                         repairs_this_pass += 1;
+                        if rep_lsn > 0 {
+                            active_lag_heals_this_pass += 1;
+                        }
                         tracing::info!(
                             target: "reddb::cluster",
                             collection = %coll_name,
@@ -8407,6 +8411,19 @@ fn apply_scatter_order_offset_limit(
     }
 }
 
+fn active_mirror_stall_grace(rep_lsn: u64, failover_unreachable_ms: u64) -> Duration {
+    if rep_lsn == 0 {
+        // Freshly restarted or empty mirror has no live watermark yet and needs
+        // rapid snapshot catch-up so contiguous-LSN gating clears quickly.
+        Duration::from_millis(250)
+    } else {
+        // An already-active mirror may pause briefly during an automatic `.rdb`
+        // checkpoint or heavy coalesced bulk commit; require a sustained period
+        // of strictly zero forward progress before firing a full-range reset.
+        Duration::from_millis(failover_unreachable_ms.saturating_mul(3).max(5_000))
+    }
+}
+
 fn sanitize_archive_segment(raw: &str, label: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
@@ -8533,5 +8550,22 @@ mod tests {
         let t3 = ClusterConfig::new("c", "node-3", "127.0.0.1:5003", "", "", peers)
             .entity_id_node_tag();
         assert_eq!((t1, t2, t3), (1, 2, 3));
+    }
+
+    #[test]
+    fn lagging_active_mirror_grace_prevents_checkpoint_snapshot_storm() {
+        // Restarted / empty mirror (`rep_lsn == 0`) heals rapidly.
+        assert_eq!(active_mirror_stall_grace(0, 600), Duration::from_millis(250));
+        assert_eq!(active_mirror_stall_grace(0, 3_000), Duration::from_millis(250));
+        // Active live mirror (`rep_lsn > 0`) must NEVER trigger a snapshot
+        // reset storm during a ~500ms automatic checkpoint or bulk burst.
+        assert_eq!(
+            active_mirror_stall_grace(1_953, 600),
+            Duration::from_millis(5_000)
+        );
+        assert_eq!(
+            active_mirror_stall_grace(1_953, 3_000),
+            Duration::from_millis(9_000)
+        );
     }
 }
