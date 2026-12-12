@@ -5,6 +5,7 @@ mod budget;
 mod sealed_series;
 use super::entity::{EntityId, UnifiedEntity};
 use super::metadata::{Metadata, MetadataValue};
+use reddb_file::native_value::ReplicaCompression;
 pub(super) use sealed_series::SealedBlockCache;
 pub use sealed_series::{
     pack_checkpoint_records, sealed_record_outside_time_range, AppendOnlyBlockPolicy,
@@ -50,24 +51,23 @@ pub fn serialize_paged_entity_record(
     metadata: Option<&Metadata>,
     version: u32,
 ) -> Vec<u8> {
-    serialize_paged_entity_record_with_compression(entity, metadata, version, false)
+    serialize_paged_entity_record_with_compression(entity, metadata, version, None)
 }
 
-pub type DenseCheckpointRows = Box<dyn Fn(&UnifiedEntity) -> bool + Send + Sync>;
+pub type DenseCheckpointRows =
+    Box<dyn Fn(&UnifiedEntity) -> Option<ReplicaCompression> + Send + Sync>;
 
 /// Select the native value writer without changing entity or metadata framing.
 pub fn serialize_paged_entity_record_with_compression(
     entity: &UnifiedEntity,
     metadata: Option<&Metadata>,
     version: u32,
-    dense: bool,
+    compression: Option<ReplicaCompression>,
 ) -> Vec<u8> {
     use reddb_file::native_value::StorageValueWriter;
-    let mut writer = if dense {
-        StorageValueWriter::dense()
-    } else {
-        StorageValueWriter::default()
-    };
+    let mut writer = compression
+        .map(StorageValueWriter::for_replica)
+        .unwrap_or_default();
     let mut body = Vec::with_capacity(256);
     super::entity_codec::write_entity_paged(&mut body, entity, version, &mut writer);
     let metadata = metadata

@@ -290,7 +290,7 @@ impl ResidentStore {
                     &entity,
                     metadata.as_ref(),
                     fv,
-                    dense_rows.as_ref().is_some_and(|dense| dense(&entity)),
+                    dense_rows.as_ref().and_then(|select| select(&entity)),
                 );
                 compact = compact
                     || record.starts_with(b"RER2")

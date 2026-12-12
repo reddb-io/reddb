@@ -108,6 +108,16 @@ thread_local! {
     static IN_CLUSTER_LOCAL_EXEC: Cell<bool> = const { Cell::new(false) };
 }
 
+/// An advisory count, never a publication or durability fence. Register
+/// before waiting for storage so a checkpoint can see a blocked writer.
+struct ClusterWrite<'a>(&'a AtomicU64);
+
+impl Drop for ClusterWrite<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct LocalExecGuard {
     prev: bool,
 }
@@ -870,6 +880,7 @@ pub struct LiveClusterCoordinator {
     forward_coordinator: ForwardCoordinator,
     /// Last committed `FileControlPlaneLog` entry index materialized locally.
     applied_cp_index: AtomicU64,
+    active_writes: Arc<AtomicU64>,
     /// Per-range local write serialization lock (`(collection, range_id)`) so
     /// CDC delta capture and monotonic per-range LSN assignment never race on
     /// the same range while different ranges run 100% concurrently.
@@ -958,6 +969,7 @@ impl LiveClusterCoordinator {
             routing_policy,
             forward_coordinator,
             applied_cp_index: AtomicU64::new(0),
+            active_writes: Arc::new(AtomicU64::new(0)),
             range_write_locks: Mutex::new(HashMap::new()),
             mirror_rebalance: tokio::sync::Mutex::new(()),
             range_lsn_counters: Mutex::new(HashMap::new()),
@@ -1031,6 +1043,11 @@ impl LiveClusterCoordinator {
         self.catalog.read().clone()
     }
 
+    fn track_write(&self) -> ClusterWrite<'_> {
+        self.active_writes.fetch_add(1, Ordering::Relaxed);
+        ClusterWrite(&self.active_writes)
+    }
+
     /// Snapshot placement once per collection. Never hold catalog locks while
     /// scanning rows or compressing values.
     pub(crate) fn third_replica_rows(
@@ -1064,9 +1081,20 @@ impl LiveClusterCoordinator {
         let slots = slots?;
         let column = self.shard_column_for(collection);
         let bucket = self.time_bucket_ns_for(collection);
+        let active_writes = Arc::clone(&self.active_writes);
         Some(Box::new(move |entity| {
-            extract_entity_shard_key_for_collection(entity, &column, bucket)
-                .is_some_and(|key| slots[usize::from(hash_shard_key_to_slot(&key).value())])
+            use reddb_file::native_value::ReplicaCompression;
+            let key = extract_entity_shard_key_for_collection(entity, &column, bucket)?;
+            if !slots[usize::from(hash_shard_key_to_slot(&key).value())] {
+                return None;
+            }
+            // Never sleep under the publication lock. Reduce work at the next
+            // row boundary, even when the write targets another collection.
+            Some(if active_writes.load(Ordering::Relaxed) == 0 {
+                ReplicaCompression::Dense
+            } else {
+                ReplicaCompression::Fast
+            })
         }))
     }
 
@@ -5268,6 +5296,7 @@ impl LiveClusterCoordinator {
         }
 
         // Select mirrors and enqueue under the same lock as a mirror cutover.
+        let _write = self.track_write();
         let range_lock = self.range_write_lock(coll_id.as_str(), range_id.value());
         let mut write_state = range_lock.lock();
         let effective_policy = requested_commit_policy.unwrap_or(self.config.default_commit_policy);
@@ -6897,6 +6926,7 @@ impl LiveClusterCoordinator {
         if local_groups.is_empty() {
             return Ok(0);
         }
+        let _write = self.track_write();
         let runtime = self.runtime_ref()?;
         let effective_policy = requested_commit_policy.unwrap_or(self.config.default_commit_policy);
         let coll_name = coll_id.as_str().to_string();
@@ -7389,6 +7419,7 @@ impl LiveClusterCoordinator {
         &self,
         req: ClusterRangeBatchRequest,
     ) -> ClusterRangeBatchReply {
+        let _write = self.track_write();
         self.sync_from_supervisor_log();
         let runtime = match self.runtime_ref() {
             Ok(rt) => rt,
@@ -10561,6 +10592,8 @@ mod tests {
 
     #[test]
     fn compressed_third_replica_selects_by_range_and_reopens_without_a_coordinator() {
+        use reddb_file::native_value::ReplicaCompression::{Dense, Fast};
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("third.rdb");
         let payload = Value::text("sensor-reading:".repeat(80));
@@ -10618,12 +10651,30 @@ mod tests {
             let restored = UnifiedStore::load_from_bytes(&snapshot).unwrap();
             let row = restored.get("kv", EntityId::new(2)).unwrap();
             assert_eq!(row.data.as_row().unwrap().columns[1], payload);
+            // A running checkpoint reacts to new writers without rebuilding
+            // its placement snapshot. Only the second mirror changes mode.
+            let select = coord.third_replica_rows("kv").unwrap();
+            assert_eq!(select(&row), Some(Dense));
+            let first = coord.track_write();
+            let second = coord.track_write();
+            assert_eq!(select(&row), Some(Fast));
+            assert_eq!(select(&restored.get("kv", EntityId::new(1)).unwrap()), None);
+            drop(first);
+            assert_eq!(select(&row), Some(Fast));
+            let fast = store.to_binary_dump_bytes();
+            let busy = UnifiedStore::load_from_bytes(&fast).unwrap();
+            let saved = busy.get("kv", EntityId::new(2)).unwrap();
+            assert_eq!(saved.data.as_row().unwrap().columns[1], payload);
+            drop(second);
+            assert_eq!(select(&row), Some(Dense));
             set_policy(false);
+            assert!(coord.third_replica_rows("kv").is_none());
             assert!(store.to_binary_dump_bytes().len() > snapshot.len() + 1000);
             insert(3, true);
             assert!(sizes()[2] > 1200);
             set_policy(true);
             insert(4, true);
+            let _write = coord.track_write();
             assert!(sizes()[3] < 200);
         }
         let reopened = UnifiedStore::open(&path).unwrap();

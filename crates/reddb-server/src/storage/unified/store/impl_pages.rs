@@ -3737,7 +3737,7 @@ impl UnifiedStore {
                         &normalized,
                         metadata.as_ref(),
                         self.format_version(),
-                        dense_rows.as_ref().is_some_and(|dense| dense(&normalized)),
+                        dense_rows.as_ref().and_then(|select| select(&normalized)),
                     ))
                 },
             )?;

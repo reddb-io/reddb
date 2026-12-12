@@ -42,11 +42,18 @@ impl Input {
                 complete = false;
                 return false;
             }
+            // Capture runs twice under the publication lock. Use the fast
+            // mode both times so a change in writer activity alone cannot
+            // invalidate an otherwise identical prepared tree.
+            let compression = dense_rows
+                .as_ref()
+                .and_then(|select| select(entity))
+                .map(|_| reddb_file::native_value::ReplicaCompression::Fast);
             let bytes = serialize_paged_entity_record_with_compression(
                 entity,
                 metadata.as_ref(),
                 store.format_version(),
-                dense_rows.as_ref().is_some_and(|dense| dense(entity)),
+                compression,
             );
             used = used.saturating_add(ENTRY).saturating_add(bytes.len());
             if used > limit {

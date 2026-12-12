@@ -1208,7 +1208,7 @@ impl UnifiedStore {
                 let normalize_xmax = current.excluded_xids.contains(&entity.xmax);
                 // WAL proofs compare the canonical bytes. Only the published
                 // projection may use the replica's denser encoding.
-                let dense = dense_rows.as_ref().is_some_and(|select| select(entity));
+                let compression = dense_rows.as_ref().and_then(|select| select(entity));
                 let projected = if normalize_xmax || normalize_branch {
                     defer = true;
                     let mut normalized = entity.clone();
@@ -1220,14 +1220,14 @@ impl UnifiedStore {
                         &normalized,
                         metadata.as_ref(),
                         self.format_version(),
-                        dense,
+                        compression,
                     ))
-                } else if dense {
+                } else if compression.is_some() {
                     let encoded = serialize_paged_entity_record_with_compression(
                         entity,
                         metadata.as_ref(),
                         self.format_version(),
-                        true,
+                        compression,
                     );
                     (encoded != raw).then_some(encoded)
                 } else {
