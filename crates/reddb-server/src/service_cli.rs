@@ -3034,20 +3034,33 @@ mod tests {
         auth_store.attach_policy(PrincipalRef::User(UserId::platform("alice")), "alice-allow-all").expect("attach");
         assert!(!auth_store.check_policy_authz(&UserId::platform("alice"), "policy:drop", &ResourceRef::new("policy", REGULATED_PROTECT_MANAGED_POLICY), &admin_eval_ctx()));
 
-        set_current_auth_identity("alice".into(), Role::Admin);
-        let denied = runtime.execute_query(&format!("DROP POLICY '{REGULATED_PROTECT_MANAGED_POLICY}'"));
-        let config_denied = runtime.execute_query("SET CONFIG audit.enabled = true");
-        clear_current_auth_identity();
-        assert!(denied.expect_err("deny drop").to_string().contains("managed policy"));
-        assert!(auth_store.get_policy(REGULATED_PROTECT_MANAGED_POLICY).is_some());
-        assert!(config_denied.expect_err("deny config").to_string().contains("managed config"));
-
-        for query in [
-            format!("SELECT action, resource, outcome FROM red.control_events WHERE action = 'policy:drop' AND resource = 'policy:{REGULATED_PROTECT_MANAGED_POLICY}'"),
-            "SELECT action, resource, outcome FROM red.control_events WHERE action = 'config:write' AND resource = 'config:red.config/audit.enabled'".into(),
+        for (statement, guard, action, resource) in [
+            (
+                format!("DROP POLICY '{REGULATED_PROTECT_MANAGED_POLICY}'"),
+                "managed policy",
+                "policy:drop",
+                format!("policy:{REGULATED_PROTECT_MANAGED_POLICY}"),
+            ),
+            (
+                "SET CONFIG audit.enabled = true".into(),
+                "managed config",
+                "config:write",
+                "config:red.config/audit.enabled".into(),
+            ),
         ] {
+            set_current_auth_identity("alice".into(), Role::Admin);
+            let denied = runtime.execute_query(&statement);
+            clear_current_auth_identity();
+            let err = denied.expect_err("guardrail must deny ordinary admin");
+            assert!(err.to_string().contains(guard), "{statement}: {err}");
+            assert!(auth_store.get_policy(REGULATED_PROTECT_MANAGED_POLICY).is_some());
+
+            let query = format!(
+                "SELECT action, resource, outcome FROM red.control_events \
+                 WHERE action = '{action}' AND resource = '{resource}'"
+            );
             let ev = runtime.execute_query(&query).expect("control_events");
-            assert_eq!(ev.result.records.len(), 1);
+            assert_eq!(ev.result.records.len(), 1, "{query}");
             assert_eq!(ev.result.records[0].get("outcome"), Some(&Value::text("denied")));
         }
 

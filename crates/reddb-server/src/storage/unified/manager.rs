@@ -286,7 +286,7 @@ mod tests {
             (
                 "runtime/impl_queue.rs",
                 include_str!("../../runtime/impl_queue.rs"),
-                8,
+                4,
                 "maintenance: red.queue.meta bookkeeping (config, groups, acks, \
                  pending, gauge counts) — queue message bodies are \
                  read through scan. \
