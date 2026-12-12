@@ -550,6 +550,43 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn multiple_collections_share_owners_before_and_after_a_node_loss() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 4).await;
+    let leader = &nodes[0].coordinator;
+    for collection in ["orders", "events", "metrics"] {
+        leader
+            .ensure_collection_placed(collection, "id")
+            .await
+            .expect("place four ranges per collection");
+    }
+    let owners = |node: &LiveClusterNode| {
+        let catalog = node.coordinator.catalog_snapshot();
+        let mut counts = [0; 3];
+        for range in catalog.entries() {
+            match range.owner().as_str() {
+                "CN=node-1" => counts[0] += 1,
+                "CN=node-2" => counts[1] += 1,
+                "CN=node-3" => counts[2] += 1,
+                other => panic!("unexpected owner {other}"),
+            }
+        }
+        counts
+    };
+    let before = owners(&nodes[0]);
+    nodes.remove(1).kill();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && nodes.iter().any(|n| owners(n)[1] > 0) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let after = [owners(&nodes[0]), owners(&nodes[1])];
+    for node in nodes {
+        node.kill();
+    }
+    assert_eq!((before, after), ([4, 4, 4], [[6, 0, 6]; 2]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fencing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;

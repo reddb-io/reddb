@@ -227,13 +227,28 @@ impl FileControlPlaneLog {
         let mut state = self.load_unlocked()?;
         let mut changed = false;
 
+        // Heartbeats replay the entire log. Check the dense, one-based
+        // layout once instead of scanning from the start for each entry.
+        // Preserve the index search for noncanonical snapshots on disk.
+        let dense = state
+            .entries
+            .iter()
+            .enumerate()
+            .all(|(pos, entry)| entry.index == pos as u64 + 1);
         for entry in incoming {
             if entry.index == 0 {
                 return Err(RdbFileError::InvalidOperation(
                     "control-plane log indices are 1-based".into(),
                 ));
             }
-            if let Some(pos) = state.entries.iter().position(|e| e.index == entry.index) {
+            let position = if dense {
+                usize::try_from(entry.index - 1)
+                    .ok()
+                    .filter(|&pos| pos < state.entries.len())
+            } else {
+                state.entries.iter().position(|e| e.index == entry.index)
+            };
+            if let Some(pos) = position {
                 if state.entries[pos].term != entry.term
                     || state.entries[pos].kind != entry.kind
                     || state.entries[pos].payload != entry.payload
@@ -672,6 +687,38 @@ mod tests {
 
         let _ = fs::remove_file(term_path);
         let _ = fs::remove_file(vote_path);
+    }
+
+    #[test]
+    fn control_plane_replays_full_heartbeats_and_replaces_only_uncommitted_suffixes() {
+        let path = temp_path("control-replay");
+        let log = FileControlPlaneLog::new(&path);
+        let mut entries: Vec<_> = (1..=256)
+            .map(|index| DurableControlPlaneEntry {
+                index,
+                term: 1,
+                kind: DurableControlPlaneKind::OwnershipTransition,
+                payload: index.to_le_bytes().to_vec(),
+            })
+            .collect();
+        let first = log.replicate_entries(&entries, 250).expect("initial log");
+        assert_eq!(first.entries, entries);
+        assert_eq!(log.replicate_entries(&entries, 249).expect("replay"), first);
+
+        entries[250].term = 2;
+        entries.truncate(252);
+        let replaced = log
+            .replicate_entries(&entries[250..], 252)
+            .expect("new suffix");
+        assert_eq!(replaced.entries, entries);
+        assert_eq!(replaced.commit_index, 252);
+        let mut invalid = entries[251].clone();
+        invalid.index = 0;
+        assert!(log.replicate_entries(&[invalid], 252).is_err());
+        entries[251].payload.clear();
+        assert!(log.replicate_entries(&entries, 252).is_err());
+        assert_eq!(log.load_state().expect("unchanged log"), replaced);
+        let _ = fs::remove_file(path);
     }
 
     #[test]

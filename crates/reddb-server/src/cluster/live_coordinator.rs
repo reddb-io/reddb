@@ -1618,6 +1618,9 @@ impl LiveClusterCoordinator {
         .clamp(1, usize::from(PRODUCTION_HASH_SLOT_COUNT));
         let rf = self.config.replication_factor.clamp(1, member_count);
 
+        // Continue the round robin across collections so the remainder of
+        // every uneven split does not always land on the same data members.
+        let first_owner = self.catalog.read().range_count() % member_count;
         let mut wire_ranges = Vec::with_capacity(num_ranges);
         for idx in 0..num_ranges {
             let slot_start = ((idx as u32 * u32::from(PRODUCTION_HASH_SLOT_COUNT))
@@ -1628,7 +1631,7 @@ impl LiveClusterCoordinator {
                 (((idx + 1) as u32 * u32::from(PRODUCTION_HASH_SLOT_COUNT)) / num_ranges as u32)
                     as u16
             };
-            let owner_idx = idx % member_count;
+            let owner_idx = (first_owner + idx) % member_count;
             let owner_id = data_peers[owner_idx].node_id.clone();
             let mut replicas = Vec::with_capacity(rf.saturating_sub(1));
             for offset in 1..rf {
@@ -1713,29 +1716,37 @@ impl LiveClusterCoordinator {
 
         self.sync_from_supervisor_log();
         let dead_identity = node_identity_for_id(dead_node_id);
+        // Once the batch has committed, later heartbeats for the same
+        // missing peer need no copies of the catalog or range watermarks.
+        let mut scratch = {
+            let catalog = self.catalog.read();
+            if !catalog.entries().any(|r| r.owner() == &dead_identity) {
+                return 0;
+            }
+            catalog.clone()
+        };
+        let live_peers = self
+            .supervisor
+            .recently_seen_peers(Duration::from_millis(self.config.failover_unreachable_ms));
+        if live_peers.contains(dead_node_id) {
+            return 0;
+        }
         let peer_wms = self.supervisor.peer_range_watermarks();
         let local_wms = self.range_watermarks.read().clone();
-        let live_peers = self.supervisor.recently_seen_peers(Duration::from_millis(
-            self.config.failover_unreachable_ms,
-        ));
-
-        let owned_ranges: Vec<RangeOwnership> = self
-            .catalog
-            .read()
-            .entries()
-            .filter(|r| r.owner() == &dead_identity)
-            .cloned()
-            .collect();
-
-        if owned_ranges.is_empty() {
-            return 0;
+        let mut owner_load = BTreeMap::<NodeIdentity, usize>::new();
+        let mut owned_ranges = Vec::new();
+        for range in scratch.entries() {
+            if range.owner() == &dead_identity {
+                owned_ranges.push(range.clone());
+            } else {
+                *owner_load.entry(range.owner().clone()).or_default() += 1;
+            }
         }
 
         // Plan and apply ALL promotions for `dead_node_id` into one scratch
         // catalog, then commit them in ONE atomic `FailoverRanges` quorum
         // proposal + 1 `fsync` + 1 immediate heartbeat push (instead of N
         // sequential proposals and waiting for the next heartbeat tick).
-        let mut scratch = self.catalog.read().clone();
         let mut promoted_wire: Vec<WireRangeOwnership> = Vec::with_capacity(owned_ranges.len());
         let mut promoted_logs: Vec<(String, u64, String, String, u64, u64)> =
             Vec::with_capacity(owned_ranges.len());
@@ -1779,10 +1790,6 @@ impl LiveClusterCoordinator {
             if candidates.is_empty() {
                 continue;
             }
-            // Prefer the most caught-up live hot-mirror candidate.
-            candidates.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)).then_with(|| a.0.cmp(&b.0)));
-            let chosen = candidates[0].0.clone();
-
             let watermark = CommitWatermark {
                 term: max_term,
                 lsn: max_lsn,
@@ -1815,7 +1822,16 @@ impl LiveClusterCoordinator {
                     continue;
                 }
             };
-            match execute_hot_mirror_failover(&mut scratch, &plan, &chosen) {
+            // Only equally caught-up mirrors may compete on load. Include
+            // promotions already planned for other collections in this batch.
+            let Some(chosen) = plan
+                .eligible_candidates()
+                .iter()
+                .min_by_key(|id| (owner_load.get(*id).copied().unwrap_or(0), *id))
+            else {
+                continue;
+            };
+            match execute_hot_mirror_failover(&mut scratch, &plan, chosen) {
                 Ok(evidence) => {
                     let Some(updated) =
                         scratch.range(range.collection(), range.range_id()).cloned()
@@ -1823,6 +1839,7 @@ impl LiveClusterCoordinator {
                         continue;
                     };
                     promoted_wire.push(WireRangeOwnership::from_range(&updated));
+                    *owner_load.entry(chosen.clone()).or_default() += 1;
                     promoted_logs.push((
                         coll_name,
                         rid,
@@ -1859,8 +1876,9 @@ impl LiveClusterCoordinator {
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
             .await;
         if matches!(reply, Ok(ref r) if r.committed) {
+            // The supervisor already broadcasts the committed index before
+            // replying. A third round would wait on the same unavailable peer.
             self.sync_from_supervisor_log();
-            self.supervisor.broadcast_heartbeat_once().await;
             for (coll_name, rid, prev, next, old_ep, new_ep) in promoted_logs {
                 tracing::info!(
                     target: "reddb::cluster",
@@ -4590,47 +4608,15 @@ impl LiveClusterCoordinator {
                     .await?;
             }
 
-            // Greedily transfer ranges from the most-loaded owner to the
-            // least-loaded owner until ownership is balanced (max - min <= 1).
             for _step in 0..64 {
                 self.sync_from_supervisor_log();
-                let current_ranges: Vec<WireRangeOwnership> = self
-                    .catalog
-                    .read()
-                    .ranges_for(&coll_id)
-                    .map(WireRangeOwnership::from_range)
-                    .collect();
-                let mut counts: BTreeMap<String, Vec<WireRangeOwnership>> = BTreeMap::new();
-                for peer_id in &data_peers {
-                    counts.insert(peer_id.clone(), Vec::new());
-                }
-                for r in current_ranges {
-                    counts.entry(r.owner_id.clone()).or_default().push(r);
-                }
-                let Some((max_owner, max_list)) = counts
-                    .iter()
-                    .max_by_key(|(id, list)| (list.len(), id.as_str()))
+                let Some((range_id, target_owner)) =
+                    next_rebalance_move(&self.catalog.read(), &coll_id, &data_peers)
                 else {
                     break;
                 };
-                let Some((min_owner, min_list)) = counts
-                    .iter()
-                    .min_by_key(|(id, list)| (list.len(), id.as_str()))
-                else {
-                    break;
-                };
-                if max_list.len() < min_list.len() + 2 {
-                    break;
-                }
-                let Some(candidate) = max_list.last().cloned() else {
-                    break;
-                };
-                let target_owner = min_owner.clone();
-                if max_owner == &target_owner {
-                    break;
-                }
                 let moved = self
-                    .rebalance_range_online(&coll_name, candidate.range_id, &target_owner)
+                    .rebalance_range_online(&coll_name, range_id, &target_owner)
                     .await?;
                 moved_ranges.push(moved);
             }
@@ -7923,6 +7909,54 @@ impl LiveClusterCoordinator {
     }
 }
 
+/// Balance the collection first. When its counts differ by just one, only
+/// move that extra range if doing so strictly reduces catalog-wide skew.
+fn next_rebalance_move(
+    catalog: &ShardOwnershipCatalog,
+    collection: &CollectionId,
+    peers: &[String],
+) -> Option<(u64, String)> {
+    let mut load = BTreeMap::new();
+    for peer in peers {
+        load.insert(node_identity_for_id(peer), (0usize, Vec::new()));
+    }
+    for range in catalog.entries() {
+        if let Some((total, ranges)) = load.get_mut(range.owner()) {
+            *total += 1;
+            if range.collection() == collection {
+                ranges.push(range);
+            }
+        }
+    }
+    let (_, (source_total, source)) = load
+        .iter()
+        .max_by_key(|(_, (total, ranges))| (ranges.len(), *total))?;
+    let (target_id, (target_total, target)) = load
+        .iter()
+        .min_by_key(|(_, (total, ranges))| (ranges.len(), *total))?;
+    let gap = source.len() - target.len();
+    if gap == 0 || (gap == 1 && source_total.saturating_sub(*target_total) < 2) {
+        return None;
+    }
+
+    // Prefer a mirror that already stores this range. The transfer still
+    // checks the owner's watermark and backfills if the mirror is behind.
+    let mirror = source
+        .iter()
+        .rev()
+        .find(|r| r.hot_mirror_replicas().contains(target_id));
+    // Do not create a new physical copy just to swap a collection's remainder.
+    let selected = if gap == 1 {
+        mirror?
+    } else {
+        mirror.or_else(|| source.last())?
+    };
+    Some((
+        selected.range_id().value(),
+        node_id_from_identity(target_id),
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // SQL / KV statement classification & shard-key extraction
 // ---------------------------------------------------------------------------
@@ -10245,6 +10279,53 @@ mod tests {
         assert!(!scatter_partition_is_exact(&[1], &[&[2], &[3]], &all));
         // Unexpected newly-split range 5 reported by fresher remote peer.
         assert!(!scatter_partition_is_exact(&[1], &[&[2, 5], &[3, 4]], &all));
+    }
+
+    #[test]
+    fn rebalance_spreads_remainders_only_when_it_improves_global_load() {
+        let peers = ["n1", "n2", "n3"].map(str::to_string);
+        let mut catalog = ShardOwnershipCatalog::new();
+        let orders = CollectionId::new("orders").expect("orders");
+        for name in ["orders", "events", "metrics"] {
+            let collection = CollectionId::new(name).expect("collection");
+            for (idx, owner) in ["n1", "n2", "n3", "n1"].iter().enumerate() {
+                let lower = idx as u16 * 4096;
+                let mirror = ["n2", "n3", "n1", "n3"][idx];
+                let range = RangeOwnership::establish(
+                    collection.clone(),
+                    RangeId::new(idx as u64 + 1),
+                    ShardKeyMode::Hash,
+                    RangeBounds::new(
+                        RangeBound::key(lower.to_be_bytes()),
+                        RangeBound::key((lower + 4096).to_be_bytes()),
+                    )
+                    .expect("range bounds"),
+                    node_identity_for_id(owner),
+                    [node_identity_for_id(mirror)],
+                    PlacementMetadata::with_replication_factor(2),
+                );
+                catalog.apply_update(range).expect("place range");
+            }
+            if name == "orders" {
+                assert_eq!(next_rebalance_move(&catalog, &orders, &peers), None);
+            }
+        }
+        // Every collection is already locally balanced at 2/1/1. Transfer
+        // to a current mirror, not the last range (which would need a new copy).
+        for (name, id, target) in [("orders", 1, "n2"), ("events", 4, "n3")] {
+            let collection = CollectionId::new(name).expect("collection");
+            assert_eq!(
+                next_rebalance_move(&catalog, &collection, &peers),
+                Some((id, target.to_string()))
+            );
+            let old = catalog
+                .range(&collection, RangeId::new(id))
+                .expect("source");
+            let moved = old.transfer_to(node_identity_for_id(target), [old.owner().clone()]);
+            catalog.apply_update(moved).expect("transfer range");
+        }
+        let metrics = CollectionId::new("metrics").expect("metrics");
+        assert_eq!(next_rebalance_move(&catalog, &metrics, &peers), None);
     }
 
     #[test]
