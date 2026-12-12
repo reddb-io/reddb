@@ -707,7 +707,9 @@ mod tests {
 
         entries[250].term = 2;
         entries.truncate(252);
-        let replaced = log.replicate_entries(&entries[250..], 252).expect("new suffix");
+        let replaced = log
+            .replicate_entries(&entries[250..], 252)
+            .expect("new suffix");
         assert_eq!(replaced.entries, entries);
         assert_eq!(replaced.commit_index, 252);
         let mut invalid = entries[251].clone();

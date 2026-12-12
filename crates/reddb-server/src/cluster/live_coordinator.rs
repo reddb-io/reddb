@@ -1725,9 +1725,9 @@ impl LiveClusterCoordinator {
             }
             catalog.clone()
         };
-        let live_peers = self.supervisor.recently_seen_peers(Duration::from_millis(
-            self.config.failover_unreachable_ms,
-        ));
+        let live_peers = self
+            .supervisor
+            .recently_seen_peers(Duration::from_millis(self.config.failover_unreachable_ms));
         if live_peers.contains(dead_node_id) {
             return 0;
         }
@@ -1824,9 +1824,11 @@ impl LiveClusterCoordinator {
             };
             // Only equally caught-up mirrors may compete on load. Include
             // promotions already planned for other collections in this batch.
-            let Some(chosen) = plan.eligible_candidates().iter().min_by_key(|id| {
-                (owner_load.get(*id).copied().unwrap_or(0), *id)
-            }) else {
+            let Some(chosen) = plan
+                .eligible_candidates()
+                .iter()
+                .min_by_key(|id| (owner_load.get(*id).copied().unwrap_or(0), *id))
+            else {
                 continue;
             };
             match execute_hot_mirror_failover(&mut scratch, &plan, chosen) {
@@ -7949,7 +7951,10 @@ fn next_rebalance_move(
     } else {
         mirror.or_else(|| source.last())?
     };
-    Some((selected.range_id().value(), node_id_from_identity(target_id)))
+    Some((
+        selected.range_id().value(),
+        node_id_from_identity(target_id),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -10313,7 +10318,9 @@ mod tests {
                 next_rebalance_move(&catalog, &collection, &peers),
                 Some((id, target.to_string()))
             );
-            let old = catalog.range(&collection, RangeId::new(id)).expect("source");
+            let old = catalog
+                .range(&collection, RangeId::new(id))
+                .expect("source");
             let moved = old.transfer_to(node_identity_for_id(target), [old.owner().clone()]);
             catalog.apply_update(moved).expect("transfer range");
         }
