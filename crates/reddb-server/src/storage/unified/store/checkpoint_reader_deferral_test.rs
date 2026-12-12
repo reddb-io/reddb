@@ -311,7 +311,8 @@ impl Writers {
 
     fn stop(self) -> (u64, Duration) {
         self.stop.store(true, Ordering::Release);
-        (self.inserted.load(Ordering::Acquire), self.thread.join().expect("writer thread"))
+        let longest = self.thread.join().expect("writer thread");
+        (self.inserted.load(Ordering::Acquire), longest)
     }
 }
 
