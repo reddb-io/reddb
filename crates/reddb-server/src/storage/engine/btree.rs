@@ -884,7 +884,6 @@ mod overflow_pipeline_tests {
 /// on delete and shrinking update so storage does not leak.
 #[cfg(test)]
 mod overflow_free_tests {
-    use super::value_layout::OVERFLOW_THRESHOLD;
     use super::*;
     use std::path::PathBuf;
 

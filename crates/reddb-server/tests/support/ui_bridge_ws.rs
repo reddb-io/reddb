@@ -98,7 +98,7 @@ impl WsClient {
         self.next_frame().await
     }
 
-    pub async fn query_ok(&mut self, id: u32, sql: &str) -> String {
+    pub async fn query_ok(&mut self, id: u64, sql: &str) -> String {
         self.send_frame(&build_query_frame(id, sql).expect("query frame"))
             .await;
         let frame = self.next_frame().await;

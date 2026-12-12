@@ -136,7 +136,8 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
     let mut failover_done = false;
     while Instant::now() < failover_deadline {
         if surviving_client.refresh_topology().is_ok() {
-            let routes = surviving_client.routing_cache().ranges_for_collection("items");
+            let cache = surviving_client.routing_cache();
+            let routes = cache.ranges_for_collection("items");
             if routes.len() == 6 && routes.iter().all(|r| r.owner_id != "node-2") {
                 failover_done = true;
                 break;

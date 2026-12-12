@@ -5,7 +5,7 @@
 //! collection backend.
 
 use super::config::{BlobCacheConfig, L2Compression, L2PromotionPolicy};
-use super::entry::{effective_expires_at_unix_ms, jitter_seed, Entry};
+use super::entry::Entry;
 use super::l2::BlobCacheL2;
 use super::l2_backend::BlobCacheL2Backend;
 use super::l2_store::StoreBlobCacheL2;

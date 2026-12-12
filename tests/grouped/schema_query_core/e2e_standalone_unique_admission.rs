@@ -430,7 +430,8 @@ fn unique_btree_serializes_concurrent_inserts() {
                 })
             })
             .collect();
-        assert_eq!(workers.into_iter().filter(|w| w.join().expect("join")).count(), 1, "key {key}");
+        let winners = workers.into_iter().map(|w| w.join().expect("join")).filter(|&won| won);
+        assert_eq!(winners.count(), 1, "key {key}");
         assert_eq!(count(&runtime, &format!("SELECT * FROM uq WHERE id = {key}")), 1);
     }
 }

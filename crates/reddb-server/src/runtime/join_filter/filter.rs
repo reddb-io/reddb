@@ -247,5 +247,5 @@ impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> 
 }
 
 pub(in crate::runtime) use reddb_engine::query::runtime::filter::{
-    evaluate_metadata_field_compare, evaluate_metadata_field_in, like_matches, like_matches_bytes,
+    evaluate_metadata_field_compare, evaluate_metadata_field_in, like_matches,
 };

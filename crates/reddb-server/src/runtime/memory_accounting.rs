@@ -43,7 +43,6 @@ impl RedDBRuntime {
     /// pending, the last exact accounting sample is guaranteed still valid.
     #[inline]
     pub(super) fn accounting_state_fingerprint(&self) -> u64 {
-        use std::sync::atomic::Ordering;
         let store = self.db().store();
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mix = |h: &mut u64, v: u64| {

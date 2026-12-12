@@ -15,7 +15,7 @@
 use reddb_types::document_body_codec;
 
 use crate::application::entity::json_to_storage_value;
-use crate::json::{to_vec as json_to_vec, Map, Value as JsonValue};
+use crate::json::{to_vec as json_to_vec, Value as JsonValue};
 use crate::{RedDBError, RedDBResult};
 use reddb_types::Value;
 

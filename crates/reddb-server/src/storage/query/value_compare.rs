@@ -5,4 +5,6 @@
 //! their inherent comparison methods without a `reddb-server` edge. This shim
 //! keeps `storage::query::value_compare::{partial_compare_values,
 //! total_compare_values}` valid for existing call-sites.
-pub(crate) use reddb_types::value_compare::{partial_compare_values, total_compare_values};
+#[cfg(test)]
+pub(crate) use reddb_types::value_compare::partial_compare_values;
+pub(crate) use reddb_types::value_compare::total_compare_values;

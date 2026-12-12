@@ -10,7 +10,7 @@ const BUDGET: usize = 128 * 1024;
 fn cold_config() -> UnifiedStoreConfig {
     UnifiedStoreConfig {
         page_cache_slots: Some(8),
-        resident_memory_bytes_max: Some(BUDGET),
+        resident_memory_bytes_max: Some(BUDGET as u64),
         ..UnifiedStoreConfig::default()
     }
 }
@@ -111,14 +111,14 @@ fn paged_reopen_and_checkpoint_keep_cold_rows_under_the_resident_budget() {
     }
     {
         let store = open_cold(&path);
-        assert!(store.segment_memory_bytes() <= BUDGET);
+        assert!(store.segment_memory_bytes() <= BUDGET as u64);
         assert_eq!(store.get_collection("rows").unwrap().count(), 2048);
         let mut row = read_row(&store, 2048);
         set_col(&mut row, 1, Value::text("changed"));
         store.get_collection("rows").unwrap().update(row).unwrap();
         assert!(store.delete("rows", EntityId::new(1024)).unwrap());
         store.persist().unwrap();
-        assert!(store.segment_memory_bytes() <= BUDGET);
+        assert!(store.segment_memory_bytes() <= BUDGET as u64);
     }
     let store = open_cold(&path);
     assert_eq!(store.get_collection("rows").unwrap().count(), 2047);

@@ -76,7 +76,9 @@ use super::segment_codec::{
 };
 use crate::storage::primitives::split_block_bloom::{hash_bytes_u32, SplitBlockBloom};
 
-pub use reddb_file::{COLUMN_BLOCK_MAGIC, COLUMN_BLOCK_VERSION_V1};
+pub use reddb_file::COLUMN_BLOCK_VERSION_V1;
+#[cfg(test)]
+use reddb_file::COLUMN_BLOCK_MAGIC;
 
 #[cfg(test)]
 const HEADER_LEN: usize = reddb_file::COLUMN_BLOCK_HEADER_LEN;

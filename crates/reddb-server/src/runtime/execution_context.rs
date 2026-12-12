@@ -3,7 +3,7 @@
 //! This module owns connection identity, auth/tenant scope, statement-local
 //! config/secret resolvers, and MVCC snapshot visibility helpers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::api::{RedDBError, RedDBResult};

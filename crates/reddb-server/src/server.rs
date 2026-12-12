@@ -8,7 +8,7 @@ pub(crate) use crate::application::{
     EntityUseCases, ExecuteQueryInput, ExplainQueryInput, GraphUseCases, InspectNativeArtifactInput,
     NativeUseCases, PatchEntityInput, PatchEntityOperation, PatchEntityOperationType, TreeUseCases,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
 #[cfg(test)]
@@ -16,7 +16,7 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 #[cfg(test)]
 use std::time::Instant;
 
@@ -25,8 +25,8 @@ use crate::auth::store::AuthStore;
 use crate::catalog::CollectionModel;
 use crate::health::HealthReport;
 use crate::json::{parse_json, to_vec as json_to_vec, Map, Value as JsonValue};
-use crate::runtime::{RedDBRuntime, RuntimeGraphProjection, ScanCursor};
-use crate::storage::unified::devx::refs::{NodeRef, TableRef};
+use crate::runtime::{RedDBRuntime, RuntimeGraphProjection};
+use crate::storage::unified::devx::refs::TableRef;
 use crate::storage::unified::MetadataValue;
 use crate::storage::{EntityData, EntityId, EntityKind, UnifiedEntity};
 use crate::transport::execution_admission::ExecutionAdmission;
@@ -177,12 +177,6 @@ pub fn command_coverage_matrix() -> String {
     route_catalog::render_command_coverage_matrix(routes::discovered_route_catalog())
 }
 
-use self::handlers_ai::*;
-use self::handlers_entity::*;
-use self::handlers_graph::*;
-use self::handlers_keyed::*;
-use self::handlers_metrics::*;
-use self::handlers_ops::*;
 use self::handlers_query::*;
 #[cfg(test)]
 use self::http_connection_limiter::HandlerDeadline;

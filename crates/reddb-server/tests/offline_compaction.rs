@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const PAGE_BYTES: u64 = 16_384;
-const BUDGET_64M: usize = 64 * 1024 * 1024;
+const BUDGET_64M: u64 = 64 * 1024 * 1024;
 const VAULT_ENV_KEYS: [&str; 4] = [
     "REDDB_CERTIFICATE",
     "REDDB_CERTIFICATE_FILE",
@@ -146,7 +146,7 @@ fn collection_root(pager: &Pager, name: &str) -> u32 {
         .root_page
 }
 
-fn write_catalog(pager: &Pager, roots: &[(&str, u32)], cross_ref: Option<(u64, u64, u32, &str)>) {
+fn write_catalog(pager: &Pager, roots: &[(&str, u32)], cross_ref: Option<(u64, u64, u8, &str)>) {
     let mut metadata = Vec::new();
     reddb_file::encode_native_paged_metadata_header(
         &mut metadata,

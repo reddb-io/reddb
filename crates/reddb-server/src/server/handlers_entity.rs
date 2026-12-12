@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::Arc;
 
 use crate::application::RuntimeEntityPortCtx;
 use crate::runtime::write_gate::WriteKind;

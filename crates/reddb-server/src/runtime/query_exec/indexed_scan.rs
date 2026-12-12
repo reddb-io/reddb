@@ -215,7 +215,7 @@ fn composite_lookup_parts(
                 // Saturating bounds for the pivot's numeric family so we
                 // can express `age > N` as `range(N-exclusive ..= MAX)`
                 // against the composite BTreeMap.
-                use reddb_types::{CanonicalKey, CanonicalKeyFamily};
+                use reddb_types::CanonicalKey;
                 let (family, is_signed) = match &pivot {
                     CanonicalKey::Signed(f, _) => (*f, true),
                     CanonicalKey::Unsigned(f, _) => (*f, false),

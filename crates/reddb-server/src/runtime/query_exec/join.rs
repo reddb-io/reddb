@@ -9,7 +9,6 @@
 //! imports from the runtime module. Public entry point is
 //! [`execute_runtime_join_query`].
 
-use super::super::*;
 use super::aggregate::NativeAggregateHost;
 use super::*;
 use crate::runtime::record_search::{

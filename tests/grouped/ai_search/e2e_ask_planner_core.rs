@@ -460,7 +460,7 @@ fn read_request(stream: &mut TcpStream) -> (String, String) {
 
 fn http_request_len(bytes: &[u8]) -> Option<usize> {
     let hdr_end = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let mut content_len = None;
+    let mut content_len: Option<usize> = None;
     let mut chunked = false;
     for line in String::from_utf8_lossy(&bytes[..hdr_end]).lines() {
         if let Some((k, v)) = line.split_once(':') {

@@ -261,7 +261,9 @@ fn probabilistic_legacy_hex_state_is_rejected_after_raw_marker() {
     insert_config_value(&rt, &key, Value::text(hex_encode(&raw)));
     drop(rt);
 
-    let msg = open_persistent_runtime(&path).expect_err("raw-marked legacy state should fail");
+    let msg = open_persistent_runtime(&path)
+        .err()
+        .expect("raw-marked legacy state should fail");
     assert!(msg.contains("legacy hex-encoded HLL state for 'visitors' is rejected"), "{msg}");
 }
 

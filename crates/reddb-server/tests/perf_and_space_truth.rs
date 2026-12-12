@@ -53,14 +53,14 @@ use reddb_file::{
     VfsFile, PAGED_SUPERBLOCK_SLOT_SIZE,
 };
 use reddb_server::auth::{AuthConfig, AuthStore, Role};
-use reddb_server::runtime::OwnedQueryResult;
+use reddb_server::runtime::RuntimeQueryResult;
 use reddb_server::server::{RedDBServer, ServerOptions};
 use reddb_server::storage::engine::distance::DistanceMetric;
 use reddb_server::storage::engine::turboquant::index::TurboQuantIndex;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
 
-fn exec(rt: &RedDBRuntime, sql: &str) -> OwnedQueryResult {
+fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
     rt.execute_query(sql)
         .unwrap_or_else(|e| panic!("{sql}: {e}"))
 }

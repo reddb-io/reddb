@@ -5159,17 +5159,17 @@ fn run_admin_cache_command(client: &OperatorClient, json_mode: bool, args: &[&st
         "compare-and-set" => {
             const USAGE: &str =
                 "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE";
-            let require = |opt: Option<&str>, msg: &str| {
-                opt.unwrap_or_else(|| admin_usage_error(&command, msg, USAGE, json_mode))
+            let require = |flag: &str, msg: &str| {
+                find_arg(flag).unwrap_or_else(|| admin_usage_error(&command, msg, USAGE, json_mode))
             };
-            let namespace = require(find_arg("--namespace"), "--namespace is required");
-            let key = require(find_arg("--key"), "--key is required");
+            let namespace = require("--namespace", "--namespace is required");
+            let key = require("--key", "--key is required");
             let new_version = find_arg("--new-version")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or_else(|| {
                     admin_usage_error(&command, "--new-version (u64) is required", USAGE, json_mode)
                 });
-            let value_path = require(find_arg("--value"), "--value FILE is required");
+            let value_path = require("--value", "--value FILE is required");
             let bytes = or_fail_error(
                 std::fs::read(value_path)
                     .map_err(|err| format!("failed to read {value_path}: {err}")),

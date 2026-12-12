@@ -32,7 +32,7 @@ use super::context_index::ContextIndex;
 use super::entity::{EmbeddingSlot, TimeSeriesPointKind};
 use super::entity::{CrossRef, EntityData, EntityId, EntityKind, RefType, RowData, UnifiedEntity};
 use super::manager::{ManagerConfig, ManagerStats, SegmentManager};
-use super::metadata::{Metadata, MetadataFilter, MetadataValue};
+use super::metadata::{Metadata, MetadataFilter};
 use crate::api::{DurabilityMode, GroupCommitOptions};
 use crate::physical::ManifestEvent;
 use crate::storage::engine::pager::PagerError;
@@ -539,7 +539,6 @@ pub mod secondary_index;
 
 pub(crate) use self::commit::{DeferredStoreWalActions, StoreWalCaptureGuard};
 use self::commit::StoreCommitCoordinator;
-use self::native_helpers::*;
 
 #[cfg(test)]
 mod shared_state_tests {

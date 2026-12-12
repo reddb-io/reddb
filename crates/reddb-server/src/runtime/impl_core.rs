@@ -12,7 +12,9 @@ pub(crate) use super::authz::policy_columns::*;
 // RLS injection family to `super::rls_injection`. Re-export the free fns still
 // referenced from this module (and via `crate::runtime::impl_core::…` paths by
 // sibling files) so those call sites need no edits.
-pub(crate) use super::graph_tvf::{abstract_degree_centrality, is_graph_tvf_name};
+pub(crate) use super::graph_tvf::is_graph_tvf_name;
+#[cfg(test)]
+use super::graph_tvf::abstract_degree_centrality;
 pub(crate) use super::rls_injection::{
     apply_foreign_table_filters, inject_rls_filters, inject_rls_into_join, rls_is_enabled,
     rls_policy_filter, rls_policy_filter_for_kind,

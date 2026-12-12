@@ -203,7 +203,11 @@ fn newly_published_unique_index_serializes_waiting_writers_before_storage() {
     let hook = || {
         admitted.fetch_add(1, Ordering::SeqCst);
         adm_tx.send(()).expect("writer admitted");
-        let (_, timeout) = release.1.wait_timeout_while(release.0.lock().expect("flag"), TIMEOUT, |r| !*r).expect("wait");
+        let (guard, timeout) = release
+            .1
+            .wait_timeout_while(release.0.lock().expect("flag"), TIMEOUT, |r| !*r)
+            .expect("wait");
+        drop(guard);
         assert!(!timeout.timed_out(), "resume admitted writer");
     };
     let successes = std::thread::scope(|scope| {

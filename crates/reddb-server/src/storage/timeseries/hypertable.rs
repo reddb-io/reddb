@@ -28,9 +28,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use super::chunk::{
-    points_from_column_block, COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID, DEFAULT_GRANULE_SIZE,
-};
+#[cfg(test)]
+use super::chunk::DEFAULT_GRANULE_SIZE;
+use super::chunk::{points_from_column_block, COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID};
 use super::retention::parse_duration_ns;
 use crate::storage::engine::PageLocation;
 use crate::storage::unified::column_block::{write_column_block, ColumnBlockError, ColumnInput};

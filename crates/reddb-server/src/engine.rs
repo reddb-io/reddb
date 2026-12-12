@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::api::{
     CatalogService, CatalogSnapshot, CollectionStats, RedDBError, RedDBOptions, RedDBResult,
-    StorageMode, StorageMode::Persistent,
+    StorageMode,
 };
 use crate::health::{storage_file_health, HealthProvider, HealthReport};
 use crate::index::IndexCatalog;

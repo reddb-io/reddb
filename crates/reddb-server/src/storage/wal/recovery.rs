@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{load_backup_head, load_snapshot_manifest, load_wal_segment_manifest};
+use super::{load_backup_head, load_snapshot_manifest};
 use crate::replication::logical::{ApplyMode, ApplyOutcome, LogicalChangeApplier};
 use crate::storage::backend::{BackendError, RemoteBackend};
 use crate::storage::RedDB;

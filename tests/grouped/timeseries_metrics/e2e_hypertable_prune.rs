@@ -69,9 +69,11 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
     let before = {
         let rt = RedDBRuntime::with_options(options.clone()).expect("open");
         exec(&rt, "CREATE HYPERTABLE events TIME_COLUMN emitted CHUNK_INTERVAL '1h' NO COLUMNAR");
-        let body = "temperature reading from lab sensor ".repeat(8);
+        let body = &"temperature reading from lab sensor ".repeat(8);
         let values: Vec<_> = (0..3)
-            .flat_map(|h| (1..=4).map(move |n| format!("({}, {}, '{body}')", h * HOUR_NS + n, h * 4 + n)))
+            .flat_map(|h| {
+                (1..=4).map(move |n| format!("({}, {}, '{body}')", h * HOUR_NS + n, h * 4 + n))
+            })
             .collect();
         exec(&rt, &format!("INSERT INTO events (emitted, seq, body) VALUES {}", values.join(",")));
         let before = selected(&rt);

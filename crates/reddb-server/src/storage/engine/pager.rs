@@ -45,7 +45,9 @@ use reddb_engine::storage::pager_io::{DWB_ZONE_START_PAGE, FIRST_ALLOCATABLE_PAG
 use std::fs::{File, OpenOptions};
 #[cfg(test)]
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};

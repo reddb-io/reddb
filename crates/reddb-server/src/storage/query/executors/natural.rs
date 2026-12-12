@@ -519,7 +519,6 @@ impl NaturalExecutor {
 mod tests {
     use super::*;
     use crate::storage::query::test_support::service_graph_with_user;
-    use reddb_rql::ast::EdgeDirection;
 
     fn create_test_graph() -> Arc<GraphStore> {
         service_graph_with_user()

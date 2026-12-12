@@ -8,7 +8,7 @@
 
 use reddb_engine::storage::entity::GraphNodeKind;
 use reddb_server::api::DurabilityMode;
-use reddb_server::runtime::OwnedQueryResult;
+use reddb_server::runtime::RuntimeQueryResult;
 use reddb_server::storage::{EntityData, EntityId, EntityKind, NodeData, UnifiedEntity};
 use reddb_server::wire::postgres::{start_pg_wire_listener, PgWireConfig};
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
@@ -25,7 +25,7 @@ fn mem_rt() -> RedDBRuntime {
 fn profile_opts(
     path: &Path,
     preset: StorageDeployPreset,
-    auto_ckpt: Option<usize>,
+    auto_ckpt: Option<u32>,
 ) -> RedDBOptions {
     let mut opts = RedDBOptions::persistent(path)
         .with_storage_profile(preset.selection())
@@ -37,7 +37,7 @@ fn profile_opts(
     opts
 }
 
-fn exec(rt: &RedDBRuntime, sql: &str) -> OwnedQueryResult {
+fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
     rt.execute_query(sql)
         .unwrap_or_else(|e| panic!("{sql}: {e}"))
 }

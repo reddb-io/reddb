@@ -162,9 +162,9 @@ pub fn path_query_stmt() -> impl Strategy<Value = String> {
 }
 
 pub fn graph_traversal_stmt() -> impl Strategy<Value = String> {
-    let dir = proptest::option::of(one_of_static(&["outgoing", "incoming", "both"]));
+    let dir = || proptest::option::of(one_of_static(&["outgoing", "incoming", "both"]));
     prop_oneof![
-        (str_lit(), proptest::option::of(1u32..10), dir.clone()).prop_map(|(src, depth, d)| {
+        (str_lit(), proptest::option::of(1u32..10), dir()).prop_map(|(src, depth, d)| {
             let mut s = format!("GRAPH NEIGHBORHOOD {src}");
             push_opt(&mut s, "DEPTH", depth);
             push_opt(&mut s, "DIRECTION", d);
@@ -174,7 +174,7 @@ pub fn graph_traversal_stmt() -> impl Strategy<Value = String> {
             str_lit(),
             proptest::option::of(one_of_static(&["bfs", "dfs"])),
             proptest::option::of(1u32..10),
-            dir,
+            dir(),
         )
             .prop_map(|(src, strat, depth, d)| {
                 let mut s = format!("GRAPH TRAVERSE {src}");

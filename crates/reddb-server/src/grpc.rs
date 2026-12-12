@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::api::{RedDBOptions, RedDBResult};
-use crate::auth::middleware::{check_permission, AuthResult, AuthSource};
+use crate::auth::middleware::{AuthResult, AuthSource};
 use crate::auth::store::AuthStore;
 use crate::auth::Role;
 use crate::health::HealthState;
@@ -20,7 +20,6 @@ use crate::runtime::query_request::{
     QueryRequestExecutor,
 };
 use crate::runtime::{RedDBRuntime, RuntimeGraphProjection, RuntimeQueryResult, ScanPage};
-use crate::storage::unified::MetadataValue;
 use crate::storage::{EntityId, UnifiedEntity};
 use prost::Message;
 use reddb_types::Value;

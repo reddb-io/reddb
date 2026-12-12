@@ -552,7 +552,7 @@ fn lease_holder_id() -> String {
 mod tests {
     use super::*;
 
-    use crate::storage::backend::{AtomicRemoteBackend as _, RemoteBackend as _};
+    use crate::storage::backend::RemoteBackend as _;
 
     /// An S3-compatible API that accepts every conditional write (as OCI's
     /// does) must fail the boot self-test.

@@ -682,7 +682,7 @@ fn publish_gossip_round(
     gossip: &mut GossipMemberSignals,
     incarnation: u64,
     status: LivenessStatus,
-    error_count: u64,
+    error_count: u32,
     replication_lag_records: u64,
 ) {
     peer.publish(

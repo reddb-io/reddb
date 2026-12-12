@@ -519,7 +519,7 @@ async fn start_redwire(runtime: &RedDBRuntime) -> (SocketAddr, tokio::task::Join
 
 async fn rw_send_recv(
     stream: &mut tokio::net::TcpStream,
-    corr_id: u32,
+    corr_id: u64,
     kind: MessageKind,
     payload: Vec<u8>,
 ) -> Frame {
@@ -560,7 +560,7 @@ async fn redwire_connect_anonymous(addr: SocketAddr) -> tokio::net::TcpStream {
 
 async fn rw_bulk_insert(
     stream: &mut tokio::net::TcpStream,
-    corr_id: u32,
+    corr_id: u64,
     kind: MessageKind,
     table: &str,
     cols: &[&str],
@@ -1651,8 +1651,8 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
     wait_until(Duration::from_secs(6), Duration::from_millis(25), || {
         let cat = nodes[0].coordinator.catalog_snapshot();
         let coll_id = CollectionId::new("metrics").unwrap();
-        cat.ranges_for(&coll_id)
-            .all(|r| r.owner().as_str() != "CN=node-2")
+        let failed_over = cat.ranges_for(&coll_id).all(|r| r.owner().as_str() != "CN=node-2");
+        failed_over
     })
     .await;
     let rt0 = nodes[0].runtime.clone();

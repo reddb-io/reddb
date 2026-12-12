@@ -3,6 +3,7 @@
 //! The persistent manifest format and atomic publish rules live in
 //! `reddb-file`; the server only orchestrates when to call them.
 
+#[cfg(test)]
 pub(crate) use reddb_file::OperationalManifest;
 
 #[cfg(test)]

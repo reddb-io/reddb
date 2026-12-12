@@ -356,7 +356,7 @@ impl RedDBRuntime {
         extra_fields: Vec<(String, crate::runtime::control_events::Sensitivity)>,
     ) -> RedDBResult<()> {
         use crate::runtime::control_events::{
-            ActorRef, ControlEvent, ControlEventCtx, ControlEventLedger, Sensitivity,
+            ActorRef, ControlEvent, ControlEventCtx, Sensitivity,
         };
 
         let tenant = current_tenant();

@@ -39,7 +39,7 @@ use crate::storage::{EntityData, EntityKind, RowData, UnifiedEntity};
 use reddb_types::types::Value;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::Arc;
 
