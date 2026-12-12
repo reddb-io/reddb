@@ -67,15 +67,9 @@ impl RedDBServer {
     /// override the configured fixture path. Returns 409 if the model
     /// is not registered, 400 if the fixture is missing, 500 on I/O.
     pub(crate) fn handle_ai_model_pull(&self, name: &str, body: Vec<u8>) -> HandlerResp {
-        let name = match validate_path_name(name) {
-            Ok(value) => value,
-            Err(resp) => return resp,
-        };
+        let name = try_response!(validate_path_name(name));
 
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(p) => p,
-            Err(resp) => return resp,
-        };
+        let payload = try_response!(parse_json_body_allow_empty(&body));
 
         // The pull boundary must never accept a plaintext provider
         // credential. Operators stage HuggingFace tokens through the
@@ -127,10 +121,9 @@ impl RedDBServer {
                 Err((status, message)) => return json_error(status, message),
             };
 
-        let fixture_dir = match resolve_fixture_dir(&payload, |k| self.read_config_text(k)) {
-            Ok(p) => p,
-            Err(err) => return json_error(400, err),
-        };
+        let fixture_dir = try_response!(resolve_fixture_dir(&payload, |k| self
+            .read_config_text(k))
+        .map_err(|err| json_error(400, err)));
         if !fixture_dir.is_dir() {
             return json_error(
                 400,
@@ -174,10 +167,7 @@ impl RedDBServer {
 
     /// GET /ai/models/{name}/cache — inspect installed/missing/unhealthy.
     pub(crate) fn handle_ai_model_cache_status(&self, name: &str) -> HandlerResp {
-        let name = match validate_path_name(name) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+        let name = try_response!(validate_path_name(name));
         if self.read_model_entry(&name).ok().flatten().is_none() {
             return json_error(404, format!("local AI model '{name}' is not registered"));
         }
@@ -210,10 +200,7 @@ impl RedDBServer {
     /// DELETE /ai/models/{name}/cache — drop the cached artifacts.
     /// The registry entry is preserved so the model stays registered.
     pub(crate) fn handle_ai_model_cache_drop(&self, name: &str) -> HandlerResp {
-        let name = match validate_path_name(name) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+        let name = try_response!(validate_path_name(name));
         if self.read_model_entry(&name).ok().flatten().is_none() {
             return json_error(404, format!("local AI model '{name}' is not registered"));
         }

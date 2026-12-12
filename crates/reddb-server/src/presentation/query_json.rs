@@ -1,3 +1,4 @@
+use super::entity_json::entity_json;
 use super::{json_array, json_obj};
 use crate::json::Value as JsonValue;
 use crate::runtime::RuntimeIvfSearchResult;
@@ -6,16 +7,12 @@ use crate::storage::unified::dsl::QueryResult as DslQueryResult;
 use crate::storage::{MatchComponents, ScoredMatch, UnifiedEntity};
 use std::cmp::Ordering;
 
-pub(crate) fn similar_results_json<F>(
+pub(crate) fn similar_results_json(
     collection: &str,
     k: usize,
     min_score: f32,
     results: &[SimilarResult],
-    entity_to_json: F,
-) -> JsonValue
-where
-    F: Fn(&UnifiedEntity) -> JsonValue,
-{
+) -> JsonValue {
     json_obj! {
         "collection": collection,
         "k": k,
@@ -36,16 +33,13 @@ where
                 "red_kind": "vector",
                 "red_entity_type": entity_type,
                 "red_capabilities": capabilities,
-                "entity": entity_to_json(&result.entity),
+                "entity": entity_json(&result.entity),
             }
         }),
     }
 }
 
-pub(crate) fn runtime_ivf_json<F>(result: &RuntimeIvfSearchResult, entity_to_json: F) -> JsonValue
-where
-    F: Fn(&UnifiedEntity) -> JsonValue,
-{
+pub(crate) fn runtime_ivf_json(result: &RuntimeIvfSearchResult) -> JsonValue {
     json_obj! {
         "collection": &result.collection,
         "k": result.k,
@@ -76,20 +70,16 @@ where
                 "red_kind": "vector",
                 "red_entity_type": "vector",
                 "red_capabilities": "vector,similarity,embedding",
-                "entity": item.entity.as_ref().map(&entity_to_json),
+                "entity": item.entity.as_ref().map(entity_json),
             }
         }),
     }
 }
 
-pub(crate) fn dsl_query_result_json<F>(
+pub(crate) fn dsl_query_result_json(
     result: &DslQueryResult,
     selection: JsonValue,
-    scored_match_to_json: F,
-) -> JsonValue
-where
-    F: Fn(&ScoredMatch) -> JsonValue,
-{
+) -> JsonValue {
     let mut matches: Vec<&ScoredMatch> = result.matches.iter().collect();
     matches.sort_by(|left, right| {
         let left_score = left
@@ -109,7 +99,7 @@ where
     });
 
     json_obj! {
-        "matches": matches.into_iter().map(scored_match_to_json).collect::<Vec<_>>(),
+        "matches": matches.into_iter().map(scored_match_json).collect::<Vec<_>>(),
         "scanned": result.scanned,
         "execution_time_us": result.execution_time_us,
         "explanation": &result.explanation,
@@ -117,10 +107,7 @@ where
     }
 }
 
-pub(crate) fn scored_match_json<F>(item: &ScoredMatch, entity_to_json: F) -> JsonValue
-where
-    F: Fn(&UnifiedEntity) -> JsonValue,
-{
+fn scored_match_json(item: &ScoredMatch) -> JsonValue {
     let score = item
         .components
         .final_score
@@ -134,7 +121,7 @@ where
     let id = item.entity.logical_id().raw();
 
     json_obj! {
-        "entity": entity_to_json(&item.entity),
+        "entity": entity_json(&item.entity),
         "score": item.score,
         "final_score": score,
         "_score": score,

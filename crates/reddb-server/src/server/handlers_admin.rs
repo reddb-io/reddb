@@ -363,10 +363,7 @@ impl RedDBServer {
             Ok(v) => v,
             Err(err) => return json_error(400, format!("invalid JSON body: {err}")),
         };
-        let namespace = match require_nonempty_str(&parsed, "namespace") {
-            Ok(n) => n,
-            Err(resp) => return resp,
-        };
+        let namespace = try_response!(require_nonempty_str(&parsed, "namespace"));
         if let Some(err) = reject_smuggling_bytes("namespace", &namespace) {
             return err;
         }
@@ -412,14 +409,8 @@ impl RedDBServer {
             Ok(v) => v,
             Err(err) => return json_error(400, format!("invalid JSON body: {err}")),
         };
-        let namespace = match require_nonempty_str(&parsed, "namespace") {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-        let key = match require_nonempty_str(&parsed, "key") {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
+        let namespace = try_response!(require_nonempty_str(&parsed, "namespace"));
+        let key = try_response!(require_nonempty_str(&parsed, "key"));
         let Some(new_value_b64) = parsed.get("new_value_b64").and_then(|v| v.as_str()) else {
             return json_error(
                 400,

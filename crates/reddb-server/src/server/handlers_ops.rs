@@ -3,10 +3,7 @@ use crate::application::ttl_payload::{format_ttl_ms, parse_collection_default_tt
 
 impl RedDBServer {
     pub(crate) fn handle_export(&self, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body(&body));
 
         let Some(name) = payload.get("name").and_then(JsonValue::as_str) else {
             return json_error(400, "field 'name' must be a string");
@@ -27,14 +24,9 @@ impl RedDBServer {
     }
 
     pub(crate) fn handle_serverless_attach(&self, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let required = match parse_serverless_readiness_requirements(&payload) {
-            Ok(required) => required,
-            Err(error) => return json_error(400, error),
-        };
+        let payload = try_response!(parse_json_body_allow_empty(&body));
+        let required = try_response!(parse_serverless_readiness_requirements(&payload)
+            .map_err(|error| json_error(400, error)));
         if let Err(err) = self
             .native_use_cases()
             .validate_current_serverless_generation()
@@ -78,17 +70,13 @@ impl RedDBServer {
     }
 
     pub(crate) fn handle_serverless_warmup(&self, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body_allow_empty(&body));
 
         let force = json_bool_field(&payload, "force").unwrap_or(false);
         let dry_run = json_bool_field(&payload, "dry_run").unwrap_or(false);
-        let scopes = match parse_serverless_warmup_scopes(&payload) {
-            Ok(scopes) => scopes,
-            Err(error) => return json_error(400, error),
-        };
+        let scopes = try_response!(
+            parse_serverless_warmup_scopes(&payload).map_err(|error| json_error(400, error))
+        );
         let readiness = self.native_use_cases().readiness();
         let health = self.native_use_cases().health();
         let authority = self.native_use_cases().physical_authority_status();
@@ -158,12 +146,15 @@ impl RedDBServer {
         let mut failed_jobs: Vec<JsonValue> = Vec::new();
         let mut native_artifacts = None;
         let mut failed_reasons: Vec<JsonValue> = Vec::new();
-        let record_named_failure =
-            |kind: &str, name: &str, err: String, bucket: &mut Vec<JsonValue>, all: &mut Vec<JsonValue>| {
-                let failure = crate::json!({ "kind": kind, "name": name, "error": err });
-                bucket.push(failure.clone());
-                all.push(failure);
-            };
+        let record_named_failure = |kind: &str,
+                                    name: &str,
+                                    err: String,
+                                    bucket: &mut Vec<JsonValue>,
+                                    all: &mut Vec<JsonValue>| {
+            let failure = crate::json!({ "kind": kind, "name": name, "error": err });
+            bucket.push(failure.clone());
+            all.push(failure);
+        };
 
         if !dry_run {
             for name in &plan.indexes {
@@ -182,7 +173,10 @@ impl RedDBServer {
             }
 
             for name in &plan.graph_projections {
-                if let Err(err) = self.admin_use_cases().mark_graph_projection_materializing(name) {
+                if let Err(err) = self
+                    .admin_use_cases()
+                    .mark_graph_projection_materializing(name)
+                {
                     record_named_failure(
                         "graph_projection",
                         name,
@@ -299,16 +293,12 @@ impl RedDBServer {
     }
 
     pub(crate) fn handle_serverless_reclaim(&self, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body_allow_empty(&body));
 
         let dry_run = json_bool_field(&payload, "dry_run").unwrap_or(false);
-        let operations = match parse_serverless_reclaim_operations(&payload) {
-            Ok(operations) => operations,
-            Err(error) => return json_error(400, error),
-        };
+        let operations =
+            try_response!(parse_serverless_reclaim_operations(&payload)
+                .map_err(|error| json_error(400, error)));
         let readiness = self.native_use_cases().readiness();
         let health = self.native_use_cases().health();
         let authority = self.native_use_cases().physical_authority_status();
@@ -426,10 +416,7 @@ impl RedDBServer {
     // ------------------------------------------------------------------
 
     pub(crate) fn handle_create_collection(&self, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body(&body));
 
         let Some(name) = payload.get("name").and_then(JsonValue::as_str) else {
             return json_error(400, "field 'name' must be a string");
@@ -437,10 +424,8 @@ impl RedDBServer {
         if name.trim().is_empty() {
             return json_error(400, "field 'name' cannot be empty");
         }
-        let default_ttl_ms = match parse_collection_default_ttl_ms(&payload) {
-            Ok(default_ttl_ms) => default_ttl_ms,
-            Err(err) => return json_error(400, err.to_string()),
-        };
+        let default_ttl_ms = try_response!(parse_collection_default_ttl_ms(&payload)
+            .map_err(|err| json_error(400, err.to_string())));
 
         match self.runtime.db().store().create_collection(name) {
             Ok(()) => {
@@ -459,8 +444,14 @@ impl RedDBServer {
                     unreachable!()
                 };
                 if let Some(default_ttl_ms) = default_ttl_ms {
-                    object.insert("default_ttl_ms".to_string(), JsonValue::Number(default_ttl_ms as f64));
-                    object.insert("default_ttl".to_string(), JsonValue::String(format_ttl_ms(default_ttl_ms)));
+                    object.insert(
+                        "default_ttl_ms".to_string(),
+                        JsonValue::Number(default_ttl_ms as f64),
+                    );
+                    object.insert(
+                        "default_ttl".to_string(),
+                        JsonValue::String(format_ttl_ms(default_ttl_ms)),
+                    );
                 }
                 json_response(200, JsonValue::Object(object))
             }

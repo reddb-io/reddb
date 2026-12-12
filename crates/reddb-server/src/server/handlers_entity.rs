@@ -34,17 +34,12 @@ impl RedDBServer {
     }
 
     pub(crate) fn handle_create_row(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let input = match crate::application::entity_payload::parse_create_row_input(
+        let payload = try_response!(parse_json_body_allow_empty(&body));
+        let input = try_response!(crate::application::entity_payload::parse_create_row_input(
             collection.to_string(),
             &payload,
-        ) {
-            Ok(input) => input,
-            Err(err) => return json_error(400, err.to_string()),
-        };
+        )
+        .map_err(|err| json_error(400, err.to_string())));
 
         let ctx = match self.build_write_context(WriteKind::Dml, None, None) {
             Ok(ctx) => ctx,
@@ -57,17 +52,12 @@ impl RedDBServer {
     }
 
     pub(crate) fn handle_create_node(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let input = match crate::application::entity_payload::parse_create_node_input(
+        let payload = try_response!(parse_json_body_allow_empty(&body));
+        let input = try_response!(crate::application::entity_payload::parse_create_node_input(
             collection.to_string(),
             &payload,
-        ) {
-            Ok(input) => input,
-            Err(err) => return json_error(400, err.to_string()),
-        };
+        )
+        .map_err(|err| json_error(400, err.to_string())));
 
         let ctx = match self.build_write_context(WriteKind::Dml, None, None) {
             Ok(ctx) => ctx,
@@ -80,17 +70,12 @@ impl RedDBServer {
     }
 
     pub(crate) fn handle_create_edge(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let input = match crate::application::entity_payload::parse_create_edge_input(
+        let payload = try_response!(parse_json_body_allow_empty(&body));
+        let input = try_response!(crate::application::entity_payload::parse_create_edge_input(
             collection.to_string(),
             &payload,
-        ) {
-            Ok(input) => input,
-            Err(err) => return json_error(400, err.to_string()),
-        };
+        )
+        .map_err(|err| json_error(400, err.to_string())));
 
         match self.entity_use_cases().create_edge(input) {
             Ok(output) => json_response(
@@ -107,10 +92,7 @@ impl RedDBServer {
         body: Vec<u8>,
         handler: fn(&Self, &str, Vec<u8>) -> HttpResponse,
     ) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body_allow_empty(&body));
         let Some(items) = payload.get("items").and_then(JsonValue::as_array) else {
             return json_error(400, "JSON body must contain an array field named 'items'");
         };
@@ -165,10 +147,7 @@ impl RedDBServer {
         collection: &str,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body_allow_empty(&body));
         let Some(items) = payload.get("items").and_then(JsonValue::as_array) else {
             return json_error(400, "JSON body must contain an array field named 'items'");
         };
@@ -232,10 +211,9 @@ impl RedDBServer {
             return json_error(400, "auto_embed.fields cannot be empty");
         }
 
-        let provider = match crate::ai::parse_provider(provider_str) {
-            Ok(p) => p,
-            Err(e) => return json_error(400, e.to_string()),
-        };
+        let provider = try_response!(
+            crate::ai::parse_provider(provider_str).map_err(|e| json_error(400, e.to_string()))
+        );
         if matches!(provider, crate::ai::AiProvider::Local) {
             let err = crate::ai::local_embeddings_unavailable_error();
             let (status, msg) = crate::server::transport::map_runtime_error(&err);
@@ -249,11 +227,10 @@ impl RedDBServer {
             &provider,
             auto_embed_json.get("model").and_then(JsonValue::as_str),
         );
-        let crate::ai::AiConnection { api_key, api_base } =
-            match crate::ai::resolve_connection_from_runtime(&provider, None, &self.runtime) {
-                Ok(k) => k,
-                Err(e) => return json_error(400, e.to_string()),
-            };
+        let crate::ai::AiConnection { api_key, api_base } = try_response!(
+            crate::ai::resolve_connection_from_runtime(&provider, None, &self.runtime)
+                .map_err(|e| json_error(400, e.to_string()))
+        );
 
         // Collect one text per row by joining the requested fields.
         let texts: Vec<String> = rows
@@ -359,10 +336,7 @@ impl RedDBServer {
     ) -> HttpResponse {
         use crate::runtime::batch_insert::BatchInsertError;
 
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body(&body));
         let Some(items) = payload.as_array() else {
             return batch_outcome_to_http(BatchOutcome::from_error(
                 &BatchInsertError::BodyNotJsonArray,
@@ -374,17 +348,14 @@ impl RedDBServer {
     }
 
     pub(crate) fn handle_create_vector(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let input = match crate::application::entity_payload::parse_create_vector_input(
-            collection.to_string(),
-            &payload,
-        ) {
-            Ok(input) => input,
-            Err(err) => return json_error(400, err.to_string()),
-        };
+        let payload = try_response!(parse_json_body_allow_empty(&body));
+        let input = try_response!(
+            crate::application::entity_payload::parse_create_vector_input(
+                collection.to_string(),
+                &payload,
+            )
+            .map_err(|err| json_error(400, err.to_string()))
+        );
 
         match self.entity_use_cases().create_vector(input) {
             Ok(output) => json_response(
@@ -401,10 +372,7 @@ impl RedDBServer {
         id: u64,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body_allow_empty(&body));
 
         let parsed = match parse_patch_payload(&payload) {
             Ok(parsed) => parsed,
@@ -443,10 +411,7 @@ impl RedDBServer {
         id: u64,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body(&body));
         let body_value = payload
             .get("body")
             .cloned()
@@ -485,10 +450,7 @@ impl RedDBServer {
         key: &str,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body_allow_empty(&body));
 
         let parsed = match parse_patch_payload(&payload) {
             Ok(parsed) => parsed,
@@ -562,10 +524,7 @@ impl RedDBServer {
     }
 
     pub(crate) fn handle_put_kv(&self, collection: &str, key: &str, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body_allow_empty(&body));
 
         let value = match payload.get("value") {
             Some(JsonValue::String(s)) => Value::text(s.clone()),
@@ -581,10 +540,9 @@ impl RedDBServer {
             Some(JsonValue::Null) | None => Value::Null,
             Some(other) => Value::Json(crate::json::to_vec(other).unwrap_or_default()),
         };
-        let tags = match json_string_array_field(&payload, "tags") {
-            Ok(tags) => tags,
-            Err(message) => return json_error(400, message),
-        };
+        let tags =
+            try_response!(json_string_array_field(&payload, "tags")
+                .map_err(|message| json_error(400, message)));
 
         let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
         match ops.set_with_tags(collection, key, value, None, &tags, false) {
@@ -606,10 +564,7 @@ impl RedDBServer {
         collection: &str,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body_allow_empty(&body));
         let tags = match json_string_array_field(&payload, "tags") {
             Ok(tags) if !tags.is_empty() => tags,
             Ok(_) => return json_error(400, "field 'tags' must contain at least one string"),
@@ -692,10 +647,7 @@ impl RedDBServer {
     // ── Document endpoint ───────────────────────────────────────────
 
     pub(crate) fn handle_create_document(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body(&body));
 
         // If payload has "body" field, use it; otherwise treat entire payload as the document body
         let body_value = payload
@@ -752,20 +704,16 @@ impl RedDBServer {
     }
 
     pub(crate) fn handle_create_tree(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body_allow_empty(&body));
         let Some(name) = json_string_field(&payload, "name") else {
             return json_error(400, "field 'name' is required");
         };
         let Some(root_payload) = payload.get("root") else {
             return json_error(400, "field 'root' is required");
         };
-        let root = match parse_tree_node_input(root_payload, false) {
-            Ok(node) => node,
-            Err(err) => return json_error(400, err),
-        };
+        let root = try_response!(
+            parse_tree_node_input(root_payload, false).map_err(|err| json_error(400, err))
+        );
         let default_max_children = payload
             .get("default_max_children")
             .or_else(|| payload.get("max_children"))
@@ -812,31 +760,26 @@ impl RedDBServer {
         tree_name: &str,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body_allow_empty(&body));
         let Some(parent_id) = positive_u64_field(&payload, "parent_id") else {
             return json_error(400, "field 'parent_id' must be a positive integer");
         };
-        let node = match parse_tree_node_input(payload.get("node").unwrap_or(&payload), true) {
-            Ok(node) => node,
-            Err(err) => return json_error(400, err),
-        };
-        let position = match parse_tree_position_input(&payload) {
-            Ok(position) => position,
-            Err(err) => return json_error(400, err),
-        };
-        tree_result_response(
-            self.tree_use_cases()
-                .insert_node(crate::application::InsertTreeNodeInput {
-                    collection: collection.to_string(),
-                    tree_name: tree_name.to_string(),
-                    parent_id,
-                    node,
-                    position,
-                }),
+        let node = try_response!(parse_tree_node_input(
+            payload.get("node").unwrap_or(&payload),
+            true
         )
+        .map_err(|err| json_error(400, err)));
+        let position =
+            try_response!(parse_tree_position_input(&payload).map_err(|err| json_error(400, err)));
+        tree_result_response(self.tree_use_cases().insert_node(
+            crate::application::InsertTreeNodeInput {
+                collection: collection.to_string(),
+                tree_name: tree_name.to_string(),
+                parent_id,
+                node,
+                position,
+            },
+        ))
     }
 
     pub(crate) fn handle_tree_move(
@@ -845,30 +788,24 @@ impl RedDBServer {
         tree_name: &str,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body_allow_empty(&body));
         let Some(node_id) = positive_u64_field(&payload, "node_id") else {
             return json_error(400, "field 'node_id' must be a positive integer");
         };
         let Some(parent_id) = positive_u64_field(&payload, "parent_id") else {
             return json_error(400, "field 'parent_id' must be a positive integer");
         };
-        let position = match parse_tree_position_input(&payload) {
-            Ok(position) => position,
-            Err(err) => return json_error(400, err),
-        };
-        tree_result_response(
-            self.tree_use_cases()
-                .move_node(crate::application::MoveTreeNodeInput {
-                    collection: collection.to_string(),
-                    tree_name: tree_name.to_string(),
-                    node_id,
-                    parent_id,
-                    position,
-                }),
-        )
+        let position =
+            try_response!(parse_tree_position_input(&payload).map_err(|err| json_error(400, err)));
+        tree_result_response(self.tree_use_cases().move_node(
+            crate::application::MoveTreeNodeInput {
+                collection: collection.to_string(),
+                tree_name: tree_name.to_string(),
+                node_id,
+                parent_id,
+                position,
+            },
+        ))
     }
 
     pub(crate) fn handle_tree_delete_node(
@@ -903,18 +840,14 @@ impl RedDBServer {
         tree_name: &str,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        tree_result_response(
-            self.tree_use_cases()
-                .rebalance(crate::application::RebalanceTreeInput {
-                    collection: collection.to_string(),
-                    tree_name: tree_name.to_string(),
-                    dry_run: json_bool_field(&payload, "dry_run").unwrap_or(false),
-                }),
-        )
+        let payload = try_response!(parse_json_body_allow_empty(&body));
+        tree_result_response(self.tree_use_cases().rebalance(
+            crate::application::RebalanceTreeInput {
+                collection: collection.to_string(),
+                tree_name: tree_name.to_string(),
+                dry_run: json_bool_field(&payload, "dry_run").unwrap_or(false),
+            },
+        ))
     }
 }
 

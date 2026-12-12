@@ -40,6 +40,17 @@ fn analytics_job_json(job: &crate::PhysicalAnalyticsJob) -> JsonValue {
 #[cfg(test)]
 pub(crate) static RED_ADMIN_TOKEN_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+// Handlers return HttpResponse directly. Propagate the prepared response
+// unchanged, including its status, authentication headers and error body.
+macro_rules! try_response {
+    ($result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(response) => return response,
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

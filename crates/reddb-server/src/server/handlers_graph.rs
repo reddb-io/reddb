@@ -2,20 +2,15 @@ use super::*;
 
 impl RedDBServer {
     pub(crate) fn handle_graph_neighborhood(&self, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let projection = match self.resolve_projection_payload(&payload) {
-            Ok(projection) => projection,
-            Err(response) => return response,
-        };
-        let input = match crate::application::graph_payload::parse_graph_neighborhood_input(
-            &payload, projection,
-        ) {
-            Ok(input) => input,
-            Err(err) => return json_error(400, err.to_string()),
-        };
+        let payload = try_response!(parse_json_body(&body));
+        let projection = try_response!(self.resolve_projection_payload(&payload));
+        let input =
+            try_response!(
+                crate::application::graph_payload::parse_graph_neighborhood_input(
+                    &payload, projection,
+                )
+                .map_err(|err| json_error(400, err.to_string()))
+            );
 
         crate::server::transport::run_use_case(
             || self.graph_use_cases().neighborhood(input),
@@ -24,20 +19,12 @@ impl RedDBServer {
     }
 
     pub(crate) fn handle_graph_traverse(&self, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let projection = match self.resolve_projection_payload(&payload) {
-            Ok(projection) => projection,
-            Err(response) => return response,
-        };
-        let input = match crate::application::graph_payload::parse_graph_traversal_input(
-            &payload, projection,
-        ) {
-            Ok(input) => input,
-            Err(err) => return json_error(400, err.to_string()),
-        };
+        let payload = try_response!(parse_json_body(&body));
+        let projection = try_response!(self.resolve_projection_payload(&payload));
+        let input = try_response!(
+            crate::application::graph_payload::parse_graph_traversal_input(&payload, projection,)
+                .map_err(|err| json_error(400, err.to_string()))
+        );
 
         crate::server::transport::run_use_case(
             || self.graph_use_cases().traverse(input),
@@ -46,21 +33,14 @@ impl RedDBServer {
     }
 
     pub(crate) fn handle_graph_shortest_path(&self, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let projection = match self.resolve_projection_payload(&payload) {
-            Ok(projection) => projection,
-            Err(response) => return response,
-        };
-        let (input, bidirectional) =
-            match crate::application::graph_payload::parse_graph_shortest_path_input(
+        let payload = try_response!(parse_json_body(&body));
+        let projection = try_response!(self.resolve_projection_payload(&payload));
+        let (input, bidirectional) = try_response!(
+            crate::application::graph_payload::parse_graph_shortest_path_input(
                 &payload, projection,
-            ) {
-                Ok(input) => input,
-                Err(err) => return json_error(400, err.to_string()),
-            };
+            )
+            .map_err(|err| json_error(400, err.to_string()))
+        );
 
         crate::server::transport::run_use_case(
             || {
@@ -96,14 +76,8 @@ impl RedDBServer {
             Err(response) => return response,
         };
         let projection_name = json_string_field(&payload, "projection_name");
-        let projection = match self.resolve_projection_payload(&payload) {
-            Ok(projection) => projection,
-            Err(response) => return response,
-        };
-        let (input, kind, metadata) = match parse(&payload, projection) {
-            Ok(parsed) => parsed,
-            Err(response) => return response,
-        };
+        let projection = try_response!(self.resolve_projection_payload(&payload));
+        let (input, kind, metadata) = try_response!(parse(&payload, projection));
         if let Err(response) =
             self.start_graph_analytics_job(&kind, projection_name.as_deref(), metadata.clone())
         {
@@ -273,26 +247,17 @@ impl RedDBServer {
     }
 
     pub(crate) fn handle_graph_projection_upsert(&self, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body(&body));
         let Some(name) = json_string_field(&payload, "name") else {
             return json_error(400, "field 'name' must be a string");
         };
-        let projection = match self.resolve_projection_payload(&payload) {
-            Ok(projection) => projection,
-            Err(response) => return response,
-        };
-        let input = match crate::application::admin_payload::finalize_graph_projection_upsert_input(
+        let projection = try_response!(self.resolve_projection_payload(&payload));
+        let input = try_response!(crate::application::admin_payload::finalize_graph_projection_upsert_input(
             name,
             projection,
             json_string_field(&payload, "source"),
             "graph projection requires at least one of node_labels, node_types, edge_labels or projection_name",
-        ) {
-            Ok(input) => input,
-            Err(err) => return json_error(400, err.to_string()),
-        };
+        ).map_err(|err| json_error(400, err.to_string())));
 
         crate::server::transport::run_use_case(
             || {
@@ -376,15 +341,11 @@ impl RedDBServer {
             BTreeMap<String, String>,
         ) -> RedDBResult<crate::PhysicalAnalyticsJob>,
     {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let input =
-            match crate::application::admin_payload::parse_analytics_job_mutation_input(&payload) {
-                Ok(input) => input,
-                Err(err) => return json_error(400, err.to_string()),
-            };
+        let payload = try_response!(parse_json_body(&body));
+        let input = try_response!(
+            crate::application::admin_payload::parse_analytics_job_mutation_input(&payload)
+                .map_err(|err| json_error(400, err.to_string()))
+        );
 
         crate::server::transport::run_use_case(
             || apply(input.kind, input.projection, input.metadata),

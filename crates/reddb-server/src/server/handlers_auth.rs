@@ -164,25 +164,13 @@ impl RedDBServer {
         headers: &std::collections::BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let auth_store = match self.require_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let auth_store = try_response!(self.require_auth_store());
         if let Some(deny) = bootstrap_token_gate(headers.get("x-reddb-bootstrap-token")) {
             return deny;
         }
-        let payload = match parse_json_body(&body) {
-            Ok(value) => value,
-            Err(resp) => return resp,
-        };
-        let username = match require_json_field(&payload, "username") {
-            Ok(u) => u,
-            Err(r) => return r,
-        };
-        let password = match require_json_field(&payload, "password") {
-            Ok(p) => p,
-            Err(r) => return r,
-        };
+        let payload = try_response!(parse_json_body(&body));
+        let username = try_response!(require_json_field(&payload, "username"));
+        let password = try_response!(require_json_field(&payload, "password"));
 
         match auth_store.bootstrap(&username, &password) {
             Ok(result) => {
@@ -210,26 +198,11 @@ impl RedDBServer {
     /// Body: `{ "username": "system", "password": "secret", "role": "admin",
     ///          "tenant_id": "acme" }`
     pub(crate) fn handle_admin_create_user(&self, body: Vec<u8>) -> HttpResponse {
-        let auth_store = match self.require_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
-        let payload = match parse_json_body(&body) {
-            Ok(value) => value,
-            Err(resp) => return resp,
-        };
-        let username = match require_json_field(&payload, "username") {
-            Ok(u) => u,
-            Err(r) => return r,
-        };
-        let password = match require_json_field(&payload, "password") {
-            Ok(p) => p,
-            Err(r) => return r,
-        };
-        let role = match parse_role_field(&payload) {
-            Ok(r) => r,
-            Err(resp) => return resp,
-        };
+        let auth_store = try_response!(self.require_auth_store());
+        let payload = try_response!(parse_json_body(&body));
+        let username = try_response!(require_json_field(&payload, "username"));
+        let password = try_response!(require_json_field(&payload, "password"));
+        let role = try_response!(parse_role_field(&payload));
         let tenant_id = json_string_field(&payload, "tenant_id");
 
         match auth_store.create_admin_user(&username, &password, role, tenant_id.as_deref()) {
@@ -257,22 +230,10 @@ impl RedDBServer {
         body: Vec<u8>,
         source: Option<std::net::IpAddr>,
     ) -> HttpResponse {
-        let auth_store = match self.require_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
-        let payload = match parse_json_body(&body) {
-            Ok(value) => value,
-            Err(resp) => return resp,
-        };
-        let username = match require_json_field(&payload, "username") {
-            Ok(u) => u,
-            Err(r) => return r,
-        };
-        let password = match require_json_field(&payload, "password") {
-            Ok(p) => p,
-            Err(r) => return r,
-        };
+        let auth_store = try_response!(self.require_auth_store());
+        let payload = try_response!(parse_json_body(&body));
+        let username = try_response!(require_json_field(&payload, "username"));
+        let password = try_response!(require_json_field(&payload, "password"));
         let tenant_id = json_string_field(&payload, "tenant_id");
 
         let caller_id = UserId::from_parts(tenant_id.as_deref(), &username);
@@ -321,10 +282,7 @@ impl RedDBServer {
     /// delays and locks in force, and recent failures. Accounts are listed
     /// by digest; the guard never stores names.
     pub(crate) fn handle_admin_login_guard(&self) -> HttpResponse {
-        let auth_store = match self.require_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let auth_store = try_response!(self.require_auth_store());
         let guard = auth_store.login_guard();
         let (sources, accounts) = guard.snapshot();
         let sources: Vec<JsonValue> = sources
@@ -384,14 +342,8 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let auth_store = match self.require_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
-        let payload = match parse_json_body(&body) {
-            Ok(value) => value,
-            Err(resp) => return resp,
-        };
+        let auth_store = try_response!(self.require_auth_store());
+        let payload = try_response!(parse_json_body(&body));
         let guard = auth_store.login_guard();
         let (target, released) = if payload.get("all").and_then(JsonValue::as_bool) == Some(true) {
             ("all".to_string(), guard.release_all())
@@ -441,26 +393,11 @@ impl RedDBServer {
         body: Vec<u8>,
         tenant_path_override: Option<&str>,
     ) -> HttpResponse {
-        let auth_store = match self.require_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
-        let payload = match parse_json_body(&body) {
-            Ok(value) => value,
-            Err(resp) => return resp,
-        };
-        let username = match require_json_field(&payload, "username") {
-            Ok(u) => u,
-            Err(r) => return r,
-        };
-        let password = match require_json_field(&payload, "password") {
-            Ok(p) => p,
-            Err(r) => return r,
-        };
-        let role = match parse_role_field(&payload) {
-            Ok(r) => r,
-            Err(resp) => return resp,
-        };
+        let auth_store = try_response!(self.require_auth_store());
+        let payload = try_response!(parse_json_body(&body));
+        let username = try_response!(require_json_field(&payload, "username"));
+        let password = try_response!(require_json_field(&payload, "password"));
+        let role = try_response!(parse_role_field(&payload));
 
         // Resolve the target tenant. Path override (e.g. POST
         // /auth/tenants/:tenant/users) wins over the body field; the
@@ -534,10 +471,7 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         query: &BTreeMap<String, String>,
     ) -> HttpResponse {
-        let auth_store = match self.require_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let auth_store = try_response!(self.require_auth_store());
 
         let caller = resolve_auth_caller(self, headers);
         let tenant_filter: Option<Option<&str>> = match &caller {
@@ -607,10 +541,7 @@ impl RedDBServer {
         tenant_path_override: Option<&str>,
         username: &str,
     ) -> HttpResponse {
-        let auth_store = match self.require_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let auth_store = try_response!(self.require_auth_store());
 
         let caller = resolve_auth_caller(self, headers);
         let requested_tenant = || {
@@ -668,23 +599,11 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let auth_store = match self.require_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
-        let payload = match parse_json_body(&body) {
-            Ok(value) => value,
-            Err(resp) => return resp,
-        };
-        let username = match require_json_field(&payload, "username") {
-            Ok(u) => u,
-            Err(r) => return r,
-        };
+        let auth_store = try_response!(self.require_auth_store());
+        let payload = try_response!(parse_json_body(&body));
+        let username = try_response!(require_json_field(&payload, "username"));
         let name = json_string_field(&payload, "name").unwrap_or_else(|| "unnamed".to_string());
-        let role = match parse_role_field(&payload) {
-            Ok(r) => r,
-            Err(resp) => return resp,
-        };
+        let role = try_response!(parse_role_field(&payload));
 
         let expires_at = match payload.get("expires_in_secs") {
             None => None,
@@ -775,10 +694,7 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         key: &str,
     ) -> HttpResponse {
-        let auth_store = match self.require_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let auth_store = try_response!(self.require_auth_store());
 
         if auth_store.is_enabled() {
             let Some(caller) = resolve_auth_caller(self, headers) else {
@@ -810,26 +726,11 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let auth_store = match self.require_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
-        let payload = match parse_json_body(&body) {
-            Ok(value) => value,
-            Err(resp) => return resp,
-        };
-        let username = match require_json_field(&payload, "username") {
-            Ok(u) => u,
-            Err(r) => return r,
-        };
-        let old_password = match require_json_field(&payload, "old_password") {
-            Ok(p) => p,
-            Err(r) => return r,
-        };
-        let new_password = match require_json_field(&payload, "new_password") {
-            Ok(p) => p,
-            Err(r) => return r,
-        };
+        let auth_store = try_response!(self.require_auth_store());
+        let payload = try_response!(parse_json_body(&body));
+        let username = try_response!(require_json_field(&payload, "username"));
+        let old_password = try_response!(require_json_field(&payload, "old_password"));
+        let new_password = try_response!(require_json_field(&payload, "new_password"));
 
         let caller = resolve_auth_caller(self, headers);
         let target = UserId::platform(username.clone());
@@ -940,10 +841,7 @@ impl RedDBServer {
         &self,
         headers: &BTreeMap<String, String>,
     ) -> HttpResponse {
-        let auth_store = match self.require_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let auth_store = try_response!(self.require_auth_store());
 
         let caller = resolve_auth_caller(self, headers);
         if caller.is_none() && auth_store.is_enabled() && auth_store.config().require_auth {
@@ -1016,10 +914,7 @@ impl RedDBServer {
         &self,
         headers: &BTreeMap<String, String>,
     ) -> HttpResponse {
-        let auth_store = match self.require_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let auth_store = try_response!(self.require_auth_store());
 
         let caller = resolve_auth_caller(self, headers);
         if caller.is_none() && auth_store.is_enabled() && auth_store.config().require_auth {
@@ -1097,15 +992,9 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let auth_store = match self.require_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let auth_store = try_response!(self.require_auth_store());
 
-        let payload = match parse_json_body(&body) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+        let payload = try_response!(parse_json_body(&body));
 
         // Resolve the caller, with auth-disabled treated as a platform-admin
         // probe (the UI uses this to introspect what's possible without a

@@ -625,12 +625,7 @@ fn dsl_search_json(
 ) -> JsonValue {
     let selection =
         crate::presentation::query_view::search_selection_json(entity_types, capabilities);
-    crate::presentation::query_json::dsl_query_result_json(result, selection, |item| {
-        crate::presentation::query_json::scored_match_json(
-            item,
-            crate::presentation::entity_json::entity_json,
-        )
-    })
+    crate::presentation::query_json::dsl_query_result_json(result, selection)
 }
 
 fn parse_auth_role(payload: &JsonValue) -> Result<Role, Status> {
@@ -2134,7 +2129,6 @@ impl RedDb for GrpcRuntime {
                 k,
                 min_score,
                 &result,
-                crate::presentation::entity_json::entity_json,
             ),
         )))
     }
@@ -2150,10 +2144,7 @@ impl RedDb for GrpcRuntime {
                 .map_err(to_status)?;
         let result = self.runtime.search_ivf_input(input).map_err(to_status)?;
         Ok(Response::new(json_payload_reply(
-            crate::presentation::query_json::runtime_ivf_json(
-                &result,
-                crate::presentation::entity_json::entity_json,
-            ),
+            crate::presentation::query_json::runtime_ivf_json(&result),
         )))
     }
 

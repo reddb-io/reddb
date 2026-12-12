@@ -108,10 +108,7 @@ impl RedDBServer {
         body: Vec<u8>,
         source: Option<std::net::IpAddr>,
     ) -> HttpResponse {
-        let authority = match self.browser_authority() {
-            Ok(a) => a,
-            Err(resp) => return resp,
-        };
+        let authority = try_response!(self.browser_authority());
         // Resolve the auth store from the runtime — the same source of
         // truth the RedWire handshake reads — so the browser flow works
         // whenever an `AuthStore` is wired, not only when the server was
@@ -121,10 +118,7 @@ impl RedDBServer {
             None => return json_error(501, "authentication is not configured"),
         };
 
-        let payload = match parse_json_body(&body) {
-            Ok(value) => value,
-            Err(resp) => return resp,
-        };
+        let payload = try_response!(parse_json_body(&body));
         let username = match json_string_field(&payload, "username") {
             Some(u) => u,
             None => return json_error(400, "missing 'username' field"),
@@ -208,10 +202,7 @@ impl RedDBServer {
         &self,
         headers: &BTreeMap<String, String>,
     ) -> HttpResponse {
-        let authority = match self.browser_authority() {
-            Ok(a) => a,
-            Err(resp) => return resp,
-        };
+        let authority = try_response!(self.browser_authority());
 
         let cookie_header = match headers.get("cookie") {
             Some(c) => c,
@@ -277,10 +268,7 @@ impl RedDBServer {
     ///
     /// Withdraws the login used for refresh and new RedWire connections, then clears the cookie.
     pub(crate) fn handle_browser_logout(&self, headers: &BTreeMap<String, String>) -> HttpResponse {
-        let authority = match self.browser_authority() {
-            Ok(a) => a,
-            Err(resp) => return resp,
-        };
+        let authority = try_response!(self.browser_authority());
         // Clearing the cookie only asks the browser to forget the token; the
         // token itself stayed valid for the rest of its 30 days. Revoke it
         // server-side so a copy taken before logout is dead too.

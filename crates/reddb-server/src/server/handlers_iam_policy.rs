@@ -53,10 +53,7 @@ impl RedDBServer {
         policy_id: &str,
         attach: bool,
     ) -> HttpResponse {
-        let store = match self.require_iam_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let store = try_response!(self.require_iam_auth_store());
         let (action, audit_action) = if attach {
             ("policy:attach", "iam/policy.attach")
         } else {
@@ -122,10 +119,7 @@ impl RedDBServer {
         id: &str,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let store = match self.require_iam_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let store = try_response!(self.require_iam_auth_store());
         if let Some(response) = self.authorize_policy_mutation(headers, "policy:put", id) {
             return response;
         }
@@ -149,10 +143,7 @@ impl RedDBServer {
 
     /// `GET /admin/policies/:id` — fetch a single policy as JSON.
     pub(crate) fn handle_iam_policy_get(&self, id: &str) -> HttpResponse {
-        let store = match self.require_iam_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let store = try_response!(self.require_iam_auth_store());
         let Some(p) = store.get_policy(id) else {
             return json_error(404, format!("policy `{id}` not found"));
         };
@@ -166,10 +157,7 @@ impl RedDBServer {
 
     /// `GET /admin/policies` — list policies (id-sorted summary).
     pub(crate) fn handle_iam_policy_list(&self) -> HttpResponse {
-        let store = match self.require_iam_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let store = try_response!(self.require_iam_auth_store());
         let items: Vec<JsonValue> = store
             .list_policies()
             .iter()
@@ -245,14 +233,8 @@ impl RedDBServer {
         };
         use crate::auth::policies::ResourceRef;
 
-        let store = match self.require_iam_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
-        let obj = match parse_json_object(&body) {
-            Ok(o) => o,
-            Err(r) => return r,
-        };
+        let store = try_response!(self.require_iam_auth_store());
+        let obj = try_response!(parse_json_object(&body));
         let Some(target) = obj.get("target").and_then(|v| v.as_str()) else {
             return json_error(400, "missing `target`");
         };
@@ -281,8 +263,7 @@ impl RedDBServer {
             .map(|c| ResourceRef::new("table", c.name.clone()))
             .collect();
         let now_ms = crate::utils::now_unix_millis() as u128;
-        let deltas: Vec<MigratePolicyDelta> =
-            simulate_migration_delta(store, &resources, now_ms);
+        let deltas: Vec<MigratePolicyDelta> = simulate_migration_delta(store, &resources, now_ms);
 
         let outcome_str = if dry_run {
             "dry_run"
@@ -332,10 +313,7 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         id: &str,
     ) -> HttpResponse {
-        let store = match self.require_iam_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let store = try_response!(self.require_iam_auth_store());
         if let Some(response) = self.authorize_policy_mutation(headers, "policy:drop", id) {
             return response;
         }
@@ -388,10 +366,7 @@ impl RedDBServer {
 
     /// `PUT /admin/users/:user/groups/:group`.
     pub(crate) fn handle_iam_add_user_group(&self, user: &str, group: &str) -> HttpResponse {
-        let store = match self.require_iam_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let store = try_response!(self.require_iam_auth_store());
         let uid = decode_user_arg(user);
         match store.add_user_to_group(&uid, group) {
             Ok(()) => {
@@ -405,10 +380,7 @@ impl RedDBServer {
 
     /// `DELETE /admin/users/:user/groups/:group`.
     pub(crate) fn handle_iam_remove_user_group(&self, user: &str, group: &str) -> HttpResponse {
-        let store = match self.require_iam_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let store = try_response!(self.require_iam_auth_store());
         let uid = decode_user_arg(user);
         match store.remove_user_from_group(&uid, group) {
             Ok(()) => {
@@ -464,10 +436,7 @@ impl RedDBServer {
         user: &str,
         query: &std::collections::BTreeMap<String, String>,
     ) -> HttpResponse {
-        let store = match self.require_iam_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
+        let store = try_response!(self.require_iam_auth_store());
         let uid = decode_user_arg(user);
         let pols = store.effective_policies(&uid);
 
@@ -495,14 +464,8 @@ impl RedDBServer {
     /// `POST /admin/policies/simulate` —
     /// body: `{principal, action, resource: {kind, name, tenant?}, ctx?}`.
     pub(crate) fn handle_iam_simulate(&self, body: Vec<u8>) -> HttpResponse {
-        let store = match self.require_iam_auth_store() {
-            Ok(s) => s,
-            Err(r) => return r,
-        };
-        let obj = match parse_json_object(&body) {
-            Ok(o) => o,
-            Err(r) => return r,
-        };
+        let store = try_response!(self.require_iam_auth_store());
+        let obj = try_response!(parse_json_object(&body));
         let Some(principal) = obj
             .get("principal")
             .and_then(|v| v.as_str())
