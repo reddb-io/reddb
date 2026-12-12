@@ -637,18 +637,44 @@ jobs:
     if: ${{ !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
     permissions: {contents: read}
     uses: ./.github/workflows/driver-release-tests.yml
+    with:
+      version: ${{ needs.plan.outputs.package_version }}
 
   browser:
     needs: plan
-    if: needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable'
+    if: ${{ !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
     permissions: {contents: read}
     uses: ./.github/workflows/browser-release.yml
     with:
       version: ${{ needs.plan.outputs.package_version }}
 
+  documentation:
+    name: Build and test the release site and playground
+    needs: [plan, browser]
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/build-docs
+        with:
+          version: ${{ needs.plan.outputs.package_version }}
+        env:
+          DOCSEARCH_APP_ID: ${{ vars.DOCSEARCH_APP_ID }}
+          DOCSEARCH_SEARCH_KEY: ${{ vars.DOCSEARCH_SEARCH_KEY }}
+          DOCSEARCH_INDEX: ${{ vars.DOCSEARCH_INDEX }}
+      - name: Archive the tested site
+        env:
+          VERSION: ${{ needs.plan.outputs.package_version }}
+        run: tar -czf "$RUNNER_TEMP/reddb-docs-$VERSION.tar.gz" -C dist/docs .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: docs-site
+          path: ${{ runner.temp }}/reddb-docs-${{ needs.plan.outputs.package_version }}.tar.gz
+          if-no-files-found: error
+
   publish-github:
     name: GitHub Release
-    needs: [plan, build, artifact-sizes, platforms, driver-tests, browser]
+    needs: [plan, build, artifact-sizes, platforms, driver-tests, browser, documentation]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -656,7 +682,7 @@ jobs:
       attestations: write
       artifact-metadata: write
     if: |-
-      ${{ !inputs.build_only && always() && !cancelled() && (!inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable')) && needs.plan.result == 'success' && needs.build.result == 'success' && needs.browser.result == 'success' && needs['driver-tests'].result == 'success' && needs['artifact-sizes'].result != 'cancelled' }}
+      ${{ !inputs.build_only && always() && !cancelled() && (!inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable')) && needs.plan.result == 'success' && needs.build.result == 'success' && needs.browser.result == 'success' && needs.documentation.result == 'success' && needs['driver-tests'].result == 'success' && needs['artifact-sizes'].result != 'cancelled' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -704,7 +730,7 @@ jobs:
           set -euo pipefail
           (
             cd release
-            find . -maxdepth 1 -type f \( -name 'red-*' -o -name 'red_client-*' -o -name 'reddb-node-*' -o -name 'reddb-ffi-*' -o -name 'reddb-io-browser-*.tgz' \) ! -name '*.sha256' -print0 \
+            find . -maxdepth 1 -type f \( -name 'red-*' -o -name 'red_client-*' -o -name 'reddb-node-*' -o -name 'reddb-ffi-*' -o -name 'reddb-io-browser-*.tgz' -o -name 'reddb-docs-*.tar.gz' \) ! -name '*.sha256' -print0 \
               | sort -z \
               | xargs -0 sha256sum \
               | sed 's#  \./#  #'
@@ -1187,6 +1213,34 @@ jobs:
           done
           echo '::error::Registry integrity does not match the tested Browser package'
           exit 1
+
+  publish-docs:
+    name: Deploy the tested release site via main
+    needs: [plan, publish-browser, publish-npm, publish-js-driver, publish-bun-client, publish-mcp, publish-docker, publish-client-image]
+    if: ${{ !inputs.build_only && !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch and wait for the protected Pages deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          run_id=$(gh api -X POST -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/docs.yml/dispatches" \
+            -f ref=main -f "inputs[release_tag]=$TAG" --jq .workflow_run_id)
+          [[ "$run_id" =~ ^[0-9]+$ ]]
+          echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id"
+          while true; do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq '.conclusion // "pending"')
+            [[ "$result" == pending ]] || break
+            sleep 15
+          done
+          [[ "$result" == success ]]
 
   publish-js-client:
     name: Publish @reddb-io/client (npm)

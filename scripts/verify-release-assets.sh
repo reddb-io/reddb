@@ -56,6 +56,7 @@ EXTRA_ASSETS=(
   checksums.txt
   SHA256SUMS
   "reddb-io-browser-${TAG#v}.tgz"
+  "reddb-docs-${TAG#v}.tar.gz"
   "red-${TAG}.spdx.json"
   "red-${TAG}.cyclonedx.json"
 )

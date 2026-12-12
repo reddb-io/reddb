@@ -99,6 +99,9 @@ for (const build_only of [false, true]) {
     results[build_only][name] = vm.runInNewContext(condition, {inputs:{build_only, preview_platforms:false}, needs, always:()=>true, cancelled:()=>false});
   }
 }
+needs.documentation.result = 'failure';
+results.failedDocs = vm.runInNewContext(jobs['publish-github'].if.slice(3, -2),
+  {inputs:{build_only:false, preview_platforms:false}, needs, always:()=>true, cancelled:()=>false});
 process.stdout.write(JSON.stringify(results));
 """
         result = subprocess.run(['node', '-e', script], input=json.dumps(RELEASE['jobs']),
@@ -108,6 +111,8 @@ process.stdout.write(JSON.stringify(results));
         self.assertFalse(any(modes['true'].values()), modes['true'])
         self.assertTrue(modes['false']['publish-github'])
         self.assertTrue(modes['false']['publish-browser'])
+        self.assertTrue(modes['false']['publish-docs'])
+        self.assertFalse(modes['failedDocs'])
         self.assertTrue(modes['false']['publish-docker'])
         self.assertTrue(modes['false']['publish-cargo'])
         self.assertFalse(modes['false']['publish-python-wheels'])
@@ -119,6 +124,11 @@ process.stdout.write(JSON.stringify(results));
         self.assertEqual(jobs['browser']['uses'], './.github/workflows/browser-release.yml')
         self.assertIn('browser', github['needs'])
         self.assertIn("needs.browser.result == 'success'", github['if'])
+        self.assertIn('documentation', github['needs'])
+        self.assertEqual(jobs['documentation']['needs'], ['plan', 'browser'])
+        self.assertTrue({'publish-browser', 'publish-docker', 'publish-bun-client'} <= set(jobs['publish-docs']['needs']))
+        for workflow in ('driver-tests', 'browser'):
+            self.assertEqual(jobs[workflow]['with']['version'], '${{ needs.plan.outputs.package_version }}')
         self.assertIn('driver-tests', github['needs'])
         self.assertIn("needs['driver-tests'].result == 'success'", github['if'])
         self.assertIn("needs.build.result == 'success'", github['if'])
