@@ -10572,12 +10572,14 @@ mod tests {
                 .unwrap()
         };
         {
-            let runtime =
-                RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
-            let (coord, _, _) = two_mirrored_ranges(runtime.clone());
-            runtime.attach_cluster_coordinator(Arc::clone(&coord));
-            let db = runtime.db();
-            let store = db.store();
+            let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
+            let (coord, _, _) = two_mirrored_ranges(runtime);
+            let store = UnifiedStore::open(&path).unwrap();
+            let selector = Arc::clone(&coord);
+            assert!(store
+                .checkpoint_compression
+                .set(Box::new(move |name| selector.third_replica_rows(name)))
+                .is_ok());
             store.create_collection("kv").unwrap();
             let set_policy = |dense: bool| {
                 let policy = serde_json::from_value(serde_json::json!({
@@ -10612,13 +10614,17 @@ mod tests {
             let initial = sizes();
             eprintln!("RF3 checkpoint row bytes [normal, dense]: {initial:?}");
             assert!(initial[0] > 1200 && initial[1] < 200);
+            let snapshot = store.to_binary_dump_bytes();
+            let restored = UnifiedStore::load_from_bytes(&snapshot).unwrap();
+            let row = restored.get("kv", EntityId::new(2)).unwrap();
+            assert_eq!(row.data.as_row().unwrap().columns[1], payload);
             set_policy(false);
+            assert!(store.to_binary_dump_bytes().len() > snapshot.len() + 1000);
             insert(3, true);
             assert!(sizes()[2] > 1200);
             set_policy(true);
             insert(4, true);
             assert!(sizes()[3] < 200);
-            runtime.detach_cluster_coordinator();
         }
         let reopened = UnifiedStore::open(&path).unwrap();
         for id in 1..=4 {

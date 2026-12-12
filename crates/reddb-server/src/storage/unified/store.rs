@@ -40,6 +40,7 @@ use crate::storage::engine::pager::PagerError;
 use crate::storage::engine::{BTree, BTreeError, Pager, PagerConfig, PhysicalFileHeader};
 use crate::storage::primitives::encoding::read_varu64;
 use reddb_engine::storage::metadata_codec::serialize_paged_entity_record_with_compression;
+pub(crate) use reddb_engine::storage::metadata_codec::DenseCheckpointRows;
 use reddb_types::types::Value;
 
 pub(crate) fn trace_startup_phase(path: &Path, phase: &'static str, started: std::time::Instant) {
@@ -306,7 +307,6 @@ impl CheckpointVersion {
     }
 }
 
-pub(crate) type DenseCheckpointRows = Box<dyn Fn(&UnifiedEntity) -> bool + Send + Sync>;
 type CheckpointCompression = Box<dyn Fn(&str) -> Option<DenseCheckpointRows> + Send + Sync>;
 
 /// Unified storage for tables, graphs, and vectors

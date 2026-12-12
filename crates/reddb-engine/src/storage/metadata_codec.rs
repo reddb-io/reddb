@@ -53,6 +53,8 @@ pub fn serialize_paged_entity_record(
     serialize_paged_entity_record_with_compression(entity, metadata, version, false)
 }
 
+pub type DenseCheckpointRows = Box<dyn Fn(&UnifiedEntity) -> bool + Send + Sync>;
+
 /// Select the native value writer without changing entity or metadata framing.
 pub fn serialize_paged_entity_record_with_compression(
     entity: &UnifiedEntity,
