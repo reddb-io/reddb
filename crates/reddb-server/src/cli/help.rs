@@ -3,74 +3,58 @@
 /// Consolidates all help formatting into a single module with functions
 /// that accept structured data and produce consistent, well-aligned help
 /// output strings.
+use std::fmt::Write;
+
 use super::commands::{Flag, Route};
 
 /// Minimum column width for the flag/verb label column.
 const LABEL_WIDTH: usize = 20;
 
+const GLOBAL_HELP_FLAGS: &[(&str, &str)] = &[
+    ("-h, --help", "Show help"),
+    ("-j, --json", "Force JSON output"),
+    ("-o, --output FORMAT", "Output format [text|json|yaml]"),
+    ("-v, --verbose", "Verbose output"),
+    ("    --no-color", "Disable colors"),
+    ("    --version", "Show version"),
+];
+
 /// Global help: list all domains with descriptions.
-///
-/// `domains` is a slice of `(name, description, aliases)`.
 pub fn format_global_help(domains: &[(String, String, Vec<String>)]) -> String {
-    let mut out = String::with_capacity(1024);
-
-    out.push_str("reddb -- unified multi-model database engine\n");
-    out.push('\n');
-    out.push_str("Usage: red <command> [args] [flags]\n");
-    out.push('\n');
-
-    out.push_str("Commands:\n");
+    let mut out = String::from(
+        "reddb -- unified multi-model database engine\n\n\
+         Usage: red <command> [args] [flags]\n\n\
+         Commands:\n",
+    );
     for (name, description, aliases) in domains {
         let alias_text = if aliases.is_empty() {
             String::new()
         } else {
             format!(" [{}]", aliases.join(", "))
         };
-        out.push_str(&format!("  {:<14} {}{}\n", name, description, alias_text));
+        let _ = writeln!(out, "  {name:<14} {description}{alias_text}");
     }
-    out.push('\n');
-
-    out.push_str("Global flags:\n");
-    out.push_str(&format!("  {:<20} {}\n", "-h, --help", "Show help"));
-    out.push_str(&format!("  {:<20} {}\n", "-j, --json", "Force JSON output"));
-    out.push_str(&format!(
-        "  {:<20} {}\n",
-        "-o, --output FORMAT", "Output format [text|json|yaml]"
-    ));
-    out.push_str(&format!("  {:<20} {}\n", "-v, --verbose", "Verbose output"));
-    out.push_str(&format!(
-        "  {:<20} {}\n",
-        "    --no-color", "Disable colors"
-    ));
-    out.push_str(&format!("  {:<20} {}\n", "    --version", "Show version"));
-    out.push('\n');
-
-    out.push_str("Run 'red <command> help' for more information\n");
+    out.push_str("\nGlobal flags:\n");
+    for (label, desc) in GLOBAL_HELP_FLAGS {
+        let _ = writeln!(out, "  {label:<20} {desc}");
+    }
+    out.push_str("\nRun 'red <command> help' for more information\n");
     out
 }
 
 /// Domain help: list resources and their verbs for a domain.
-///
-/// `resources` is a slice of `(name, description, routes)`.
 pub fn format_domain_help(domain: &str, resources: &[(String, String, Vec<Route>)]) -> String {
-    let mut out = String::with_capacity(512);
-
-    out.push_str(&format!("red {} -- {}\n", domain, domain_label(domain)));
-    out.push('\n');
-
-    out.push_str("Resources:\n");
+    let mut out = format!("red {domain} -- {}\n\nResources:\n", domain_label(domain));
     for (name, description, routes) in resources {
-        out.push_str(&format!("  {:<14} {}\n", name, description));
+        let _ = writeln!(out, "  {name:<14} {description}");
         for route in routes {
-            out.push_str(&format!("    {:<12} {}\n", route.verb, route.summary));
+            let _ = writeln!(out, "    {:<12} {}", route.verb, route.summary);
         }
     }
-    out.push('\n');
-
-    out.push_str(&format!(
-        "Run 'red {} <resource> help' for more information\n",
-        domain
-    ));
+    let _ = writeln!(
+        out,
+        "\nRun 'red {domain} <resource> help' for more information"
+    );
     out
 }
 
@@ -81,129 +65,91 @@ pub fn format_command_help(
     routes: &[Route],
     flags: &[Flag],
 ) -> String {
-    let mut out = String::with_capacity(512);
-
-    out.push_str(&format!("red {} {} -- {}\n", domain, resource, resource));
-    out.push('\n');
-
+    let mut out = format!("red {domain} {resource} -- {resource}\n\n");
     if !routes.is_empty() {
         out.push_str("Verbs:\n");
         for route in routes {
-            out.push_str(&format!("  {:<14} {}\n", route.verb, route.summary));
+            let _ = writeln!(out, "  {:<14} {}", route.verb, route.summary);
         }
         out.push('\n');
     }
-
-    let all_flags = merge_with_global_flags(flags);
-    if !all_flags.is_empty() {
-        out.push_str("Flags:\n");
-        for flag in &all_flags {
-            out.push_str(&format_flag(flag));
-            out.push('\n');
-        }
-        out.push('\n');
-    }
-
+    append_flag_section(&mut out, "Flags:", &merge_with_global_flags(flags));
     if !routes.is_empty() {
         out.push_str("Examples:\n");
+        let mut any_usage = false;
         for route in routes {
             if !route.usage.is_empty() {
-                out.push_str(&format!("  {}\n", route.usage));
+                let _ = writeln!(out, "  {}", route.usage);
+                any_usage = true;
             }
         }
-        if routes.iter().any(|r| !r.usage.is_empty()) {
+        if any_usage {
             out.push('\n');
         }
     }
-
     out
 }
 
 /// Route help: detailed help for a single verb.
 pub fn format_route_help(domain: &str, resource: &str, route: &Route, flags: &[Flag]) -> String {
-    let mut out = String::with_capacity(512);
-
-    out.push_str(&format!(
-        "red {} {} {} -- {}\n",
-        domain, resource, route.verb, route.summary
-    ));
-    out.push('\n');
-
-    // Usage line
-    out.push_str(&format!(
-        "Usage: red {} {} {} <target>",
-        domain, resource, route.verb
-    ));
+    let mut out = format!(
+        "red {domain} {resource} {} -- {}\n\nUsage: red {domain} {resource} {} <target>",
+        route.verb, route.summary, route.verb
+    );
     for flag in flags {
         if let Some(ref arg_name) = flag.arg {
-            let token = if let Some(ch) = flag.short {
-                format!("-{}", ch)
-            } else {
-                format!("--{}", flag.long)
+            let token = match flag.short {
+                Some(ch) => format!("-{ch}"),
+                None => format!("--{}", flag.long),
             };
-            out.push_str(&format!(" [{}  {}]", token, arg_name.to_uppercase()));
+            let _ = write!(out, " [{token}  {}]", arg_name.to_uppercase());
         }
     }
-    out.push('\n');
-    out.push('\n');
+    out.push_str("\n\n");
+    append_flag_section(&mut out, "Flags:", flags);
+    append_flag_section(&mut out, "Global flags:", &global_flag_list());
+    out
+}
 
-    // Command-specific flags
-    if !flags.is_empty() {
-        out.push_str("Flags:\n");
-        for flag in flags {
-            out.push_str(&format_flag(flag));
-            out.push('\n');
-        }
-        out.push('\n');
+fn append_flag_section(out: &mut String, heading: &str, flags: &[Flag]) {
+    if flags.is_empty() {
+        return;
     }
-
-    // Global flags section
-    out.push_str("Global flags:\n");
-    for flag in &global_flag_list() {
+    let _ = writeln!(out, "{heading}");
+    for flag in flags {
         out.push_str(&format_flag(flag));
         out.push('\n');
     }
     out.push('\n');
-
-    out
 }
 
 /// Format a single flag line for help display.
 fn format_flag(flag: &Flag) -> String {
     let short_part = match flag.short {
-        Some(ch) => format!("-{}, ", ch),
+        Some(ch) => format!("-{ch}, "),
         None => "    ".to_string(),
     };
-
     let arg_part = match flag.arg {
         Some(ref name) => format!(" {}", name.to_uppercase()),
         None => String::new(),
     };
-
-    let label = format!("{}--{}{}", short_part, flag.long, arg_part);
-
-    // Pad label to LABEL_WIDTH; if it exceeds, use the actual length + 2 spaces
+    let label = format!("{short_part}--{}{arg_part}", flag.long);
     let padding = if label.len() < LABEL_WIDTH {
         LABEL_WIDTH - label.len()
     } else {
         2
     };
-
     let default_text = match flag.default {
-        Some(ref d) => format!(" (default: {})", d),
+        Some(ref d) => format!(" (default: {d})"),
         None => String::new(),
     };
-
     format!(
-        "  {}{}{}{}",
-        label,
+        "  {label}{}{}{default_text}",
         " ".repeat(padding),
-        flag.description,
-        default_text,
+        flag.description
     )
 }
 
-/// Produce a minimal domain label from the domain name.
 fn domain_label(domain: &str) -> &str {
     match domain {
         "server" => "Start the database server/router",
@@ -222,21 +168,16 @@ fn domain_label(domain: &str) -> &str {
     }
 }
 
-/// Merge command-specific flags with global flags, avoiding duplicates.
 fn merge_with_global_flags(command_flags: &[Flag]) -> Vec<Flag> {
-    let mut result: Vec<Flag> = command_flags.to_vec();
-    let existing_longs: Vec<&str> = command_flags.iter().map(|f| f.long.as_str()).collect();
-
+    let mut result = command_flags.to_vec();
     for gf in global_flag_list() {
-        if !existing_longs.contains(&gf.long.as_str()) {
+        if !command_flags.iter().any(|f| f.long == gf.long) {
             result.push(gf);
         }
     }
-
     result
 }
 
-/// Canonical global flags expressed as Flag instances.
 fn global_flag_list() -> Vec<Flag> {
     vec![
         Flag::new("help", "Show help").with_short('h'),
@@ -254,165 +195,102 @@ fn global_flag_list() -> Vec<Flag> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_format_global_help() {
-        let domains = vec![
-            (
-                "server".to_string(),
-                "Start database server".to_string(),
-                vec![],
-            ),
-            (
-                "query".to_string(),
-                "Execute queries".to_string(),
-                vec!["q".to_string()],
-            ),
-        ];
-        let help = format_global_help(&domains);
-
-        assert!(help.contains("reddb"));
-        assert!(help.contains("Usage: red <command>"));
-        assert!(help.contains("Commands:"));
-        assert!(help.contains("server"));
-        assert!(help.contains("Start database server"));
-        assert!(help.contains("[q]"));
-        assert!(help.contains("query"));
-        assert!(help.contains("Global flags:"));
-        assert!(help.contains("-h, --help"));
-        assert!(help.contains("-j, --json"));
-        assert!(help.contains("Run 'red <command> help'"));
+    fn assert_contains_all(haystack: &str, needles: &[&str]) {
+        for needle in needles {
+            assert!(haystack.contains(needle), "missing {needle:?} in:\n{haystack}");
+        }
     }
 
     #[test]
-    fn test_format_domain_help() {
+    fn format_global_and_domain_help_sections() {
+        let domains = vec![
+            ("server".into(), "Start database server".into(), vec![]),
+            ("query".into(), "Execute queries".into(), vec!["q".into()]),
+        ];
+        assert_contains_all(
+            &format_global_help(&domains),
+            &[
+                "reddb", "Usage: red <command>", "Commands:", "server",
+                "Start database server", "[q]", "query", "Global flags:",
+                "-h, --help", "-j, --json", "Run 'red <command> help'",
+            ],
+        );
+        assert_contains_all(&format_global_help(&[]), &["Commands:", "Global flags:"]);
+
         let resources = vec![(
-            "collection".to_string(),
-            "Collection operations".to_string(),
+            "collection".into(),
+            "Collection operations".into(),
             vec![Route {
                 verb: "list",
                 summary: "List all collections",
                 usage: "red data collection list",
             }],
         )];
-        let help = format_domain_help("data", &resources);
-
-        assert!(help.contains("red data"));
-        assert!(help.contains("Resources:"));
-        assert!(help.contains("collection"));
-        assert!(help.contains("Collection operations"));
-        assert!(help.contains("list"));
-        assert!(help.contains("List all collections"));
-        assert!(help.contains("Run 'red data <resource> help'"));
+        assert_contains_all(
+            &format_domain_help("data", &resources),
+            &[
+                "red data", "Resources:", "collection", "Collection operations",
+                "list", "List all collections", "Run 'red data <resource> help'",
+            ],
+        );
     }
 
     #[test]
-    fn test_format_command_help() {
-        let routes = vec![Route {
-            verb: "list",
-            summary: "List all collections",
-            usage: "red data collection list --output json",
-        }];
-        let flags = vec![Flag::new("format", "Output format")
-            .with_short('f')
-            .with_arg("FORMAT")];
-        let help = format_command_help("data", "collection", &routes, &flags);
-
-        assert!(help.contains("red data collection"));
-        assert!(help.contains("Verbs:"));
-        assert!(help.contains("list"));
-        assert!(help.contains("Flags:"));
-        assert!(help.contains("-f, --format FORMAT"));
-        assert!(help.contains("Output format"));
-        assert!(help.contains("Examples:"));
-        assert!(help.contains("red data collection list --output json"));
-    }
-
-    #[test]
-    fn test_format_route_help() {
+    fn format_command_and_route_help_sections() {
         let route = Route {
             verb: "list",
             summary: "List all collections",
-            usage: "red data collection list",
+            usage: "red data collection list --output json",
         };
         let flags = vec![Flag::new("format", "Output format")
             .with_short('f')
             .with_arg("FORMAT")];
-        let help = format_route_help("data", "collection", &route, &flags);
 
-        assert!(help.contains("red data collection list -- List all collections"));
-        assert!(help.contains("Usage: red data collection list <target>"));
-        assert!(help.contains("Flags:"));
-        assert!(help.contains("-f, --format FORMAT"));
-        assert!(help.contains("Global flags:"));
-        assert!(help.contains("-h, --help"));
-    }
-
-    #[test]
-    fn test_format_flag_with_short_and_arg() {
-        let flag = Flag::new("type", "Record type")
-            .with_short('t')
-            .with_arg("TYPE");
-        let formatted = format_flag(&flag);
-
-        assert!(formatted.contains("-t, --type TYPE"));
-        assert!(formatted.contains("Record type"));
-    }
-
-    #[test]
-    fn test_format_flag_boolean() {
-        let flag = Flag::new("verbose", "Enable verbose output");
-        let formatted = format_flag(&flag);
-
-        assert!(formatted.starts_with("      --verbose"));
-        assert!(formatted.contains("Enable verbose output"));
-        // No arg name after the flag
-        assert!(!formatted.contains("VERBOSE"));
-    }
-
-    #[test]
-    fn test_format_flag_with_default() {
-        let flag = Flag::new("format", "Output format")
-            .with_short('f')
-            .with_arg("FORMAT")
-            .with_default("text");
-        let formatted = format_flag(&flag);
-
-        assert!(formatted.contains("-f, --format FORMAT"));
-        assert!(formatted.contains("Output format"));
-        assert!(formatted.contains("(default: text)"));
-    }
-
-    #[test]
-    fn test_format_flag_long_only_no_arg() {
-        let flag = Flag::new("no-color", "Disable colors");
-        let formatted = format_flag(&flag);
-
-        // Long-only: 4-space indent where short flag would be
-        assert!(formatted.contains("    --no-color"));
-        assert!(formatted.contains("Disable colors"));
-    }
-
-    #[test]
-    fn test_format_global_help_empty_domains() {
-        let domains: Vec<(String, String, Vec<String>)> = vec![];
-        let help = format_global_help(&domains);
-        assert!(help.contains("Commands:"));
-        assert!(help.contains("Global flags:"));
-    }
-
-    #[test]
-    fn test_format_command_help_no_flags() {
-        let routes = vec![Route {
+        assert_contains_all(
+            &format_command_help("data", "collection", std::slice::from_ref(&route), &flags),
+            &[
+                "red data collection", "Verbs:", "list", "Flags:",
+                "-f, --format FORMAT", "Output format", "Examples:",
+                "red data collection list --output json",
+            ],
+        );
+        assert_contains_all(
+            &format_route_help("data", "collection", &route, &flags),
+            &[
+                "red data collection list -- List all collections",
+                "Usage: red data collection list <target>",
+                "Flags:", "-f, --format FORMAT", "Global flags:", "-h, --help",
+            ],
+        );
+        let start_routes = [Route {
             verb: "start",
             summary: "Start the server",
             usage: "red serve start",
         }];
-        let help = format_command_help("server", "grpc", &routes, &[]);
+        assert_contains_all(
+            &format_command_help("server", "grpc", &start_routes, &[]),
+            &["Verbs:", "start", "Flags:", "--help"],
+        );
+    }
 
-        assert!(help.contains("Verbs:"));
-        assert!(help.contains("start"));
-        // Global flags are always merged in
-        assert!(help.contains("Flags:"));
-        assert!(help.contains("--help"));
+    #[test]
+    fn format_flag_variants() {
+        let with_arg = format_flag(&Flag::new("type", "Record type").with_short('t').with_arg("TYPE"));
+        assert_contains_all(&with_arg, &["-t, --type TYPE", "Record type"]);
+
+        let boolean = format_flag(&Flag::new("verbose", "Enable verbose output"));
+        assert!(boolean.starts_with("      --verbose"));
+        assert!(boolean.contains("Enable verbose output") && !boolean.contains("VERBOSE"));
+
+        let with_def = format_flag(
+            &Flag::new("format", "Output format")
+                .with_short('f')
+                .with_arg("FORMAT")
+                .with_default("text"),
+        );
+        assert_contains_all(&with_def, &["-f, --format FORMAT", "Output format", "(default: text)"]);
+
+        let long_only = format_flag(&Flag::new("no-color", "Disable colors"));
+        assert_contains_all(&long_only, &["    --no-color", "Disable colors"]);
     }
 }

@@ -10,37 +10,45 @@ use super::*;
 
 pub(super) fn indices_snapshot(
     runtime: &RedDBRuntime,
-    visible_collections: Option<&std::collections::HashSet<String>>,
+    visible_collections: Option<&HashSet<String>>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let snapshot = runtime.try_catalog()?;
-    let schema = Arc::new(
-        INDEX_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::Indices.columns());
     let mut rows = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
 
     for status in snapshot.index_statuses {
-        if !index_collection_visible(status.collection.as_deref(), visible_collections) {
+        if !visible_collections.is_none_or(|v| status.collection.as_deref().is_some_and(|c| v.contains(c))) {
             continue;
         }
         seen.insert((status.collection.clone(), status.name.clone()));
-        rows.push(index_status_record(Arc::clone(&schema), status));
+        rows.push(record(
+            &schema,
+            vec![
+                opt_text(status.collection.as_deref()),
+                Value::text(status.name),
+                Value::text(status.kind),
+                Value::Boolean(status.declared),
+                Value::Boolean(status.operational),
+                Value::Boolean(status.enabled),
+                opt_text(status.build_state.as_deref()),
+                Value::Boolean(status.in_sync),
+                Value::Boolean(status.queryable),
+                Value::Boolean(status.requires_rebuild),
+            ],
+        ));
     }
 
     for collection in snapshot.collections {
-        if !visible_collections.is_none_or(|visible| visible.contains(&collection.name)) {
+        if !collection_is_visible(&collection.name, visible_collections) {
             continue;
         }
         for index in runtime.index_store_ref().list_indices(&collection.name) {
-            let key = (Some(index.collection.clone()), index.name.clone());
-            if !seen.insert(key) {
+            if !seen.insert((Some(index.collection.clone()), index.name.clone())) {
                 continue;
             }
-            rows.push(UnifiedRecord::with_schema(
-                Arc::clone(&schema),
+            rows.push(record(
+                &schema,
                 vec![
                     Value::text(index.collection),
                     Value::text(index.name),
@@ -62,14 +70,9 @@ pub(super) fn indices_snapshot(
 
 pub(super) fn show_indexes_snapshot(
     runtime: &RedDBRuntime,
-    visible_collections: Option<&std::collections::HashSet<String>>,
+    visible_collections: Option<&HashSet<String>>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let schema = Arc::new(
-        SHOW_INDEX_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::ShowIndexes.columns());
     let mut rows = Vec::new();
 
     for index in runtime.index_store_ref().list_all_indices() {
@@ -77,63 +80,20 @@ pub(super) fn show_indexes_snapshot(
             continue;
         }
         let entries_indexed = runtime.index_store_ref().entries_indexed(&index);
-        rows.push(UnifiedRecord::with_schema(
-            Arc::clone(&schema),
+        rows.push(record(
+            &schema,
             vec![
                 Value::text(index.name),
                 Value::text(index.collection),
-                Value::Array(
-                    index
-                        .columns
-                        .into_iter()
-                        .map(|value| Value::text(value.as_str()))
-                        .collect(),
-                ),
+                text_array(index.columns),
                 Value::text(render_index_method_for_ddl(index.method)),
                 Value::Boolean(index.unique),
-                entries_indexed
-                    .map(Value::UnsignedInteger)
-                    .unwrap_or(Value::Null),
+                opt_uint(entries_indexed),
             ],
         ));
     }
 
     Ok(rows)
-}
-
-fn index_status_record(
-    schema: Arc<Vec<Arc<str>>>,
-    status: crate::catalog::CatalogIndexStatus,
-) -> UnifiedRecord {
-    UnifiedRecord::with_schema(
-        schema,
-        vec![
-            status
-                .collection
-                .map(|value| Value::text(value.as_str()))
-                .unwrap_or(Value::Null),
-            Value::text(status.name),
-            Value::text(status.kind),
-            Value::Boolean(status.declared),
-            Value::Boolean(status.operational),
-            Value::Boolean(status.enabled),
-            status
-                .build_state
-                .map(|value| Value::text(value.as_str()))
-                .unwrap_or(Value::Null),
-            Value::Boolean(status.in_sync),
-            Value::Boolean(status.queryable),
-            Value::Boolean(status.requires_rebuild),
-        ],
-    )
-}
-
-fn index_collection_visible(
-    collection: Option<&str>,
-    visible_collections: Option<&std::collections::HashSet<String>>,
-) -> bool {
-    visible_collections
-        .is_none_or(|visible| collection.is_some_and(|collection| visible.contains(collection)))
 }
 
 fn index_method_kind_name(kind: super::index_store::IndexMethodKind) -> &'static str {
@@ -146,68 +106,55 @@ fn index_method_kind_name(kind: super::index_store::IndexMethodKind) -> &'static
     }
 }
 
+fn target_collection_eq(query: &TableQuery, missing_msg: &str) -> RedDBResult<String> {
+    match query.filter.as_ref() {
+        Some(Filter::Compare {
+            field: FieldRef::TableColumn { column, .. },
+            op: CompareOp::Eq,
+            value: Value::Text(collection),
+        }) if column == "collection" => Ok(collection.to_string()),
+        _ => Err(RedDBError::Query(missing_msg.to_string())),
+    }
+}
+
 pub(super) fn describe_snapshot(
     runtime: &RedDBRuntime,
     visible_collections: Option<&HashSet<String>>,
     query: &TableQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let collection = describe_target_collection(query)?;
+    let collection = target_collection_eq(query, "DESCRIBE requires a collection name")?;
     let db = runtime.db();
-    // Only the named collection: the whole catalog decodes every stored row.
     let exists = runtime
         .try_catalog_for_collections(Some(&HashSet::from([collection.clone()])), true)?
         .collections
         .into_iter()
         .any(|entry| entry.name == collection);
     if !exists || !collection_is_visible(&collection, visible_collections) {
-        return Err(RedDBError::Query(format!(
-            "COLLECTION_NOT_FOUND: {collection}"
-        )));
+        return Err(RedDBError::Query(format!("COLLECTION_NOT_FOUND: {collection}")));
     }
-
     let contracts = db.collection_contracts();
     let Some(contract) = contracts
         .iter()
-        .find(|contract| contract.name == collection)
+        .find(|c| c.name == collection && !c.declared_columns.is_empty())
     else {
         return Err(RedDBError::Query(format!(
             "NOT_APPLICABLE: DESCRIBE {collection} has no declared column schema"
         )));
     };
-    if contract.declared_columns.is_empty() {
-        return Err(RedDBError::Query(format!(
-            "NOT_APPLICABLE: DESCRIBE {collection} has no declared column schema"
-        )));
-    }
 
-    let schema = Arc::new(
-        DESCRIBE_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::Describe.columns());
     let indexed_columns = runtime.index_store_ref().indexed_columns_set(&collection);
     Ok(contract
         .declared_columns
         .iter()
         .map(|column| {
-            UnifiedRecord::with_schema(
-                Arc::clone(&schema),
+            record(
+                &schema,
                 vec![
                     Value::text(column.name.clone()),
-                    Value::text(
-                        column
-                            .sql_type
-                            .as_ref()
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| column.data_type.clone()),
-                    ),
+                    Value::text(declared_column_type(column)),
                     Value::Boolean(!(column.not_null || column.primary_key)),
-                    column
-                        .default
-                        .as_deref()
-                        .map(Value::text)
-                        .unwrap_or(Value::Null),
+                    opt_text(column.default.as_deref()),
                     Value::Boolean(indexed_columns.contains(&column.name)),
                 ],
             )
@@ -215,90 +162,43 @@ pub(super) fn describe_snapshot(
         .collect())
 }
 
-fn describe_target_collection(query: &TableQuery) -> RedDBResult<String> {
-    match query.filter.as_ref() {
-        Some(Filter::Compare {
-            field: FieldRef::TableColumn { column, .. },
-            op: CompareOp::Eq,
-            value: Value::Text(collection),
-        }) if column == "collection" => Ok(collection.to_string()),
-        _ => Err(RedDBError::Query(
-            "DESCRIBE requires a collection name".to_string(),
-        )),
-    }
-}
-
 pub(super) fn show_create_snapshot(
     runtime: &RedDBRuntime,
     visible_collections: Option<&HashSet<String>>,
     query: &TableQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let collection = show_create_target_collection(query)?;
+    let collection = target_collection_eq(query, "SHOW CREATE TABLE requires a table name")?;
     let db = runtime.db();
-    // Only the named collection: the whole catalog decodes every stored row.
-    let catalog_entry = runtime
+    let Some(catalog_entry) = runtime
         .try_catalog_for_collections(Some(&HashSet::from([collection.clone()])), true)?
         .collections
         .into_iter()
-        .find(|entry| entry.name == collection);
-    let Some(catalog_entry) = catalog_entry else {
-        return Err(RedDBError::Query(format!(
-            "COLLECTION_NOT_FOUND: {collection}"
-        )));
+        .find(|entry| entry.name == collection)
+        .filter(|_| collection_is_visible(&collection, visible_collections))
+    else {
+        return Err(RedDBError::Query(format!("COLLECTION_NOT_FOUND: {collection}")));
     };
-    if !collection_is_visible(&collection, visible_collections) {
-        return Err(RedDBError::Query(format!(
-            "COLLECTION_NOT_FOUND: {collection}"
-        )));
-    }
     if catalog_entry.model != CollectionModel::Table {
         return Err(RedDBError::Query(format!(
             "NOT_APPLICABLE: SHOW CREATE TABLE {collection} is only supported for table collections"
         )));
     }
-
     let contracts = db.collection_contracts();
     let Some(contract) = contracts
         .iter()
-        .find(|contract| contract.name == collection)
+        .find(|c| c.name == collection && !c.declared_columns.is_empty())
     else {
         return Err(RedDBError::Query(format!(
             "NOT_APPLICABLE: SHOW CREATE TABLE {collection} has no declared column schema"
         )));
     };
-    if contract.declared_columns.is_empty() {
-        return Err(RedDBError::Query(format!(
-            "NOT_APPLICABLE: SHOW CREATE TABLE {collection} has no declared column schema"
-        )));
-    }
 
     let ddl = render_show_create_table_ddl(
         contract,
         runtime.index_store_ref().list_indices(&collection),
     );
-    let schema = Arc::new(
-        SHOW_CREATE_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
-    Ok(vec![UnifiedRecord::with_schema(
-        schema,
-        vec![Value::text(ddl)],
-    )])
-}
-
-fn show_create_target_collection(query: &TableQuery) -> RedDBResult<String> {
-    match query.filter.as_ref() {
-        Some(Filter::Compare {
-            field: FieldRef::TableColumn { column, .. },
-            op: CompareOp::Eq,
-            value: Value::Text(collection),
-        }) if column == "collection" => Ok(collection.to_string()),
-        _ => Err(RedDBError::Query(
-            "SHOW CREATE TABLE requires a table name".to_string(),
-        )),
-    }
+    let schema = schema_arc(VirtualTableKind::ShowCreate.columns());
+    Ok(vec![record(&schema, vec![Value::text(ddl)])])
 }
 
 fn render_show_create_table_ddl(
@@ -574,38 +474,42 @@ fn filter_references_column(filter: &Filter, expected: &str) -> bool {
     }
 }
 
-fn collections_query_needs_column(query: &TableQuery, name: &str) -> bool {
-    let projection_needs_column =
-        effective_table_projections(query)
-            .iter()
-            .any(|projection| match projection {
-                Projection::All => true,
-                Projection::Column(column) | Projection::Alias(column, _) => column == name,
-                Projection::Field(field, _) => field_is_column(field, name),
-                // Functions, expressions, and windows may contain nested field
-                // references. Be conservative rather than returning a wrong row.
-                Projection::Function(_, _)
-                | Projection::Expression(_, _)
-                | Projection::Window { .. } => true,
-            });
-    let filter_needs_column = effective_table_filter(query)
+fn collections_query_needs_any(
+    query: &TableQuery,
+    names: &[&str],
+    include_group_having: bool,
+) -> bool {
+    let projection_needs = effective_table_projections(query).iter().any(|p| match p {
+        Projection::All
+        | Projection::Function(_, _)
+        | Projection::Expression(_, _)
+        | Projection::Window { .. } => true,
+        Projection::Column(c) | Projection::Alias(c, _) => names.contains(&c.as_str()),
+        Projection::Field(f, _) => names.iter().any(|n| field_is_column(f, n)),
+    });
+    let filter_needs = effective_table_filter(query)
         .as_ref()
-        .is_some_and(|filter| filter_references_column(filter, name));
-    let order_needs_column = query
+        .is_some_and(|f| names.iter().any(|n| filter_references_column(f, n)));
+    let order_needs = query
         .order_by
         .iter()
-        .any(|order| field_is_column(&order.field, name) || order.expr.is_some());
-
-    projection_needs_column
-        || filter_needs_column
-        || order_needs_column
-        || !query.group_by.is_empty()
-        || !query.group_by_exprs.is_empty()
-        || query.having.is_some()
-        || query.having_expr.is_some()
+        .any(|o| o.expr.is_some() || names.iter().any(|n| field_is_column(&o.field, n)));
+    projection_needs
+        || filter_needs
+        || order_needs
+        || (include_group_having
+            && (!query.group_by.is_empty()
+                || !query.group_by_exprs.is_empty()
+                || query.having.is_some()
+                || query.having_expr.is_some()))
 }
 
-fn collections_query_needs_legacy_payloads(query: &TableQuery) -> bool {
+pub(super) fn collections_snapshot(
+    runtime: &RedDBRuntime,
+    tenant: Option<&str>,
+    visible_collections: Option<&HashSet<String>>,
+    query: &TableQuery,
+) -> RedDBResult<Vec<UnifiedRecord>> {
     const PAYLOAD_DERIVED_COLUMNS: [&str; 7] = [
         "model",
         "schema_mode",
@@ -615,132 +519,54 @@ fn collections_query_needs_legacy_payloads(query: &TableQuery) -> bool {
         "session_key",
         "session_gap_ms",
     ];
-
-    let projection_needs_payload =
-        effective_table_projections(query)
-            .iter()
-            .any(|projection| match projection {
-                Projection::All => true,
-                Projection::Column(column) | Projection::Alias(column, _) => {
-                    PAYLOAD_DERIVED_COLUMNS.contains(&column.as_str())
-                }
-                Projection::Field(field, _) => PAYLOAD_DERIVED_COLUMNS
-                    .iter()
-                    .any(|column| field_is_column(field, column)),
-                Projection::Function(_, _)
-                | Projection::Expression(_, _)
-                | Projection::Window { .. } => true,
-            });
-    let filter_needs_payload = effective_table_filter(query)
-        .as_ref()
-        .is_some_and(|filter| {
-            PAYLOAD_DERIVED_COLUMNS
-                .iter()
-                .any(|column| filter_references_column(filter, column))
-        });
-    let order_needs_payload = query.order_by.iter().any(|order| {
-        order.expr.is_some()
-            || PAYLOAD_DERIVED_COLUMNS
-                .iter()
-                .any(|column| field_is_column(&order.field, column))
-    });
-
-    projection_needs_payload || filter_needs_payload || order_needs_payload
-}
-
-pub(super) fn collections_snapshot(
-    runtime: &RedDBRuntime,
-    tenant: Option<&str>,
-    visible_collections: Option<&std::collections::HashSet<String>>,
-    query: &TableQuery,
-) -> RedDBResult<Vec<UnifiedRecord>> {
     let candidate_names = effective_table_filter(query)
         .as_ref()
         .and_then(collection_name_candidates_from_filter);
-    let observe_legacy_payloads = collections_query_needs_legacy_payloads(query);
+    let observe_legacy_payloads =
+        collections_query_needs_any(query, &PAYLOAD_DERIVED_COLUMNS, false);
     let snapshot =
         runtime.try_catalog_for_collections(candidate_names.as_ref(), observe_legacy_payloads)?;
-    let schema = Arc::new(
-        COLLECTION_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::Collections.columns());
     let store = runtime.db().store();
     let internal_registry = InternalCollectionRegistry::from_store(store.as_ref());
-    let needs_on_disk_bytes = collections_query_needs_column(query, "on_disk_bytes");
-    let needs_entities = collections_query_needs_column(query, "entities");
+    let needs_on_disk_bytes = collections_query_needs_any(query, &["on_disk_bytes"], true);
+    let needs_entities = collections_query_needs_any(query, &["entities"], true);
 
     snapshot
         .collections
         .into_iter()
-        .filter(|collection| {
-            candidate_names
-                .as_ref()
-                .is_none_or(|candidates| candidates.contains(&collection.name))
-        })
-        .filter(|collection| {
-            visible_collections.is_none_or(|visible| visible.contains(&collection.name))
-        })
-        .filter(|collection| catalog_collection_visible(runtime, tenant, &collection.name))
+        .filter(|c| candidate_names.as_ref().is_none_or(|cand| cand.contains(&c.name)))
+        .filter(|c| collection_is_visible(&c.name, visible_collections))
+        .filter(|c| catalog_collection_visible(runtime, tenant, &c.name))
         .map(|collection| {
             let contract = runtime.db().collection_contract(&collection.name);
-            let collection_tenant = collection_tenant(store.as_ref(), &collection.name);
-            let visible_tenant = collection_tenant.as_deref().or(tenant);
-            let internal = internal_registry.is_internal(&collection.name);
-            let in_memory_bytes = store
-                .get_collection(&collection.name)
-                .map(|manager| manager.stats().total_memory_bytes as u64)
-                .unwrap_or(0);
+            let owner_tenant = collection_tenant(store.as_ref(), &collection.name);
             let on_disk_bytes = if needs_on_disk_bytes {
                 on_disk_bytes_value(store.as_ref(), &collection.name)
             } else {
                 Value::Null
             };
             let queue_mode = if collection.model == CollectionModel::Queue {
-                Value::text(super::impl_queue::queue_mode_str(
-                    store.as_ref(),
-                    &collection.name,
-                ))
+                Value::text(super::impl_queue::queue_mode_str(store.as_ref(), &collection.name))
             } else {
                 Value::Null
             };
-            let vector_dimension = collection
-                .vector_dimension
-                .map(|dimension| Value::UnsignedInteger(dimension as u64))
-                .unwrap_or(Value::Null);
-            let vector_metric = collection
-                .vector_metric
-                .map(|metric| Value::text(distance_metric_name(metric)))
-                .unwrap_or(Value::Null);
-            let session_key = collection
-                .session_key
-                .as_ref()
-                .map(|key| Value::text(key.clone()))
-                .unwrap_or(Value::Null);
-            let session_gap_ms = collection
-                .session_gap_ms
-                .map(Value::UnsignedInteger)
-                .unwrap_or(Value::Null);
             let index_count = if collection.contract_present {
                 collection.indices.len()
             } else {
-                runtime
-                    .index_store_ref()
-                    .list_indices(&collection.name)
-                    .len()
+                runtime.index_store_ref().list_indices(&collection.name).len()
             };
             let entities = if !needs_entities {
                 Value::Null
             } else if runtime.is_rls_enabled(&collection.name) {
-                // The catalog's stored total includes every tenant. Use the same
-                // authorized aggregate and statement snapshot as a direct read.
                 scoped_entity_count(runtime, &collection.name)?
             } else {
                 Value::UnsignedInteger(collection.entities as u64)
             };
-            Ok(UnifiedRecord::with_schema(
-                Arc::clone(&schema),
+            let mem = in_memory_bytes(store.as_ref(), &collection.name);
+            let internal = internal_registry.is_internal(&collection.name);
+            Ok(record(
+                &schema,
                 vec![
                     Value::text(collection.name),
                     Value::text(collection_model_name(collection.model)),
@@ -748,25 +574,17 @@ pub(super) fn collections_snapshot(
                     entities,
                     Value::UnsignedInteger(collection.segments as u64),
                     Value::UnsignedInteger(index_count as u64),
-                    Value::UnsignedInteger(in_memory_bytes),
+                    Value::UnsignedInteger(mem),
                     on_disk_bytes,
                     Value::Boolean(internal),
-                    visible_tenant.map(Value::text).unwrap_or(Value::Null),
+                    opt_text(owner_tenant.as_deref().or(tenant)),
                     queue_mode,
-                    vector_dimension,
-                    vector_metric,
-                    session_key,
-                    session_gap_ms,
-                    contract
-                        .as_ref()
-                        .and_then(|contract| contract.description.as_deref())
-                        .map(Value::text)
-                        .unwrap_or(Value::Null),
-                    Value::Boolean(
-                        contract
-                            .as_ref()
-                            .is_some_and(|contract| contract.description_generated),
-                    ),
+                    opt_uint(collection.vector_dimension.map(|d| d as u64)),
+                    opt_text(collection.vector_metric.map(distance_metric_name)),
+                    opt_text(collection.session_key),
+                    opt_uint(collection.session_gap_ms),
+                    opt_text(contract.as_ref().and_then(|c| c.description.as_deref())),
+                    Value::Boolean(contract.as_ref().is_some_and(|c| c.description_generated)),
                 ],
             ))
         })
@@ -823,21 +641,11 @@ const CONSOLIDATION_COLLECTION: &str = "red.consolidation";
 /// `red.memory_budget` collection label — see `append_memory_budget_stats`.
 pub(super) fn stats_snapshot(
     runtime: &RedDBRuntime,
-    visible_collections: Option<&std::collections::HashSet<String>>,
+    visible_collections: Option<&HashSet<String>>,
     query: &TableQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let schema = Arc::new(
-        STATS_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
-    // `SHOW STATS <name>` desugars to a `collection = '<name>'` filter;
-    // scope the profiling scan to that one collection so an unfiltered
-    // `SELECT * FROM red.stats` is the only path that scans everything.
+    let schema = schema_arc(VirtualTableKind::Stats.columns());
     let target = stats_target_collection(query);
-    // Process memory counters need no catalog, snapshot validation or WAL scan.
-    // In particular, reporting RAM must not materialize pending WAL payloads.
     if target.as_deref() == Some(MEMORY_BUDGET_COLLECTION) {
         let mut rows = Vec::new();
         append_memory_budget_stats(&mut rows, &schema, runtime, target.as_deref());
@@ -845,8 +653,7 @@ pub(super) fn stats_snapshot(
     }
     let snapshot = runtime.try_catalog()?;
     let store = runtime.db().store();
-
-    let checkpoint_stats = runtime
+    let checkpoint = runtime
         .inner
         .checkpoint_projection_stats
         .snapshot(runtime.cdc_current_lsn());
@@ -854,100 +661,97 @@ pub(super) fn stats_snapshot(
 
     let mut rows = Vec::new();
     append_memory_budget_stats(&mut rows, &schema, runtime, target.as_deref());
-    append_scrub_stats(
-        &mut rows,
-        &schema,
-        &runtime.scrub_stats_snapshot(),
-        target.as_deref(),
-    );
+    append_scrub_stats(&mut rows, &schema, &runtime.scrub_stats_snapshot(), target.as_deref());
     append_consolidation_thresholds(&mut rows, &schema, target.as_deref());
     for collection in snapshot.collections {
-        if let Some(target) = target.as_deref() {
-            if collection.name != target {
-                continue;
-            }
-        }
-        if !visible_collections.is_none_or(|visible| visible.contains(&collection.name)) {
+        if target.as_deref().is_some_and(|t| collection.name != t)
+            || !collection_is_visible(&collection.name, visible_collections)
+        {
             continue;
         }
-
-        rows.push(stats_row(
+        push_uint_stats(
+            &mut rows,
             &schema,
             &collection.name,
-            Value::Null,
-            "pending_wal_records",
-            Value::UnsignedInteger(pending_wal_records),
-        ));
-        rows.push(stats_row(
-            &schema,
-            &collection.name,
-            Value::Null,
-            "current_lsn",
-            Value::UnsignedInteger(checkpoint_stats.current_lsn),
-        ));
-        rows.push(stats_row(
-            &schema,
-            &collection.name,
-            Value::Null,
-            "last_materialized_lsn",
-            Value::UnsignedInteger(checkpoint_stats.last_materialized_lsn),
-        ));
-        rows.push(stats_row(
-            &schema,
-            &collection.name,
-            Value::Null,
-            "projection_lag",
-            Value::UnsignedInteger(checkpoint_stats.projection_lag),
-        ));
-        rows.push(stats_row(
-            &schema,
-            &collection.name,
-            Value::Null,
-            "checkpoints_completed",
-            Value::UnsignedInteger(checkpoint_stats.checkpoints_completed),
-        ));
-        rows.push(stats_row(
-            &schema,
-            &collection.name,
-            Value::Null,
-            "last_checkpoint_duration_ms",
-            Value::UnsignedInteger(checkpoint_stats.last_checkpoint_duration_ms),
-        ));
+            &[
+                ("pending_wal_records", pending_wal_records),
+                ("current_lsn", checkpoint.current_lsn),
+                ("last_materialized_lsn", checkpoint.last_materialized_lsn),
+                ("projection_lag", checkpoint.projection_lag),
+                ("checkpoints_completed", checkpoint.checkpoints_completed),
+                ("last_checkpoint_duration_ms", checkpoint.last_checkpoint_duration_ms),
+            ],
+        );
         append_consolidation_stats(&mut rows, &schema, store.as_ref(), &collection.name);
-
         match collection.model {
             CollectionModel::Table => {
-                append_table_stats(&mut rows, &schema, store.as_ref(), &collection.name);
+                append_table_stats(&mut rows, &schema, store.as_ref(), &collection.name)
             }
             CollectionModel::Document => {
-                append_document_stats(&mut rows, &schema, store.as_ref(), &collection.name);
+                append_document_stats(&mut rows, &schema, store.as_ref(), &collection.name)
             }
             CollectionModel::Kv => {
-                append_kv_stats(&mut rows, &schema, store.as_ref(), &collection.name);
+                append_kv_stats(&mut rows, &schema, store.as_ref(), &collection.name)
             }
             CollectionModel::Graph => {
-                append_graph_stats(&mut rows, &schema, store.as_ref(), &collection.name);
+                append_graph_stats(&mut rows, &schema, store.as_ref(), &collection.name)
             }
-            CollectionModel::Vector => {
-                append_vector_stats(
-                    &mut rows,
-                    &schema,
-                    store.as_ref(),
-                    &collection.name,
-                    collection.vector_dimension,
-                    collection.vector_metric,
-                );
-            }
+            CollectionModel::Vector => append_vector_stats(
+                &mut rows,
+                &schema,
+                store.as_ref(),
+                &collection.name,
+                collection.vector_dimension,
+                collection.vector_metric,
+            ),
             CollectionModel::Queue => {
-                append_queue_stats(&mut rows, &schema, store.as_ref(), &collection.name);
+                append_queue_stats(&mut rows, &schema, store.as_ref(), &collection.name)
             }
             CollectionModel::TimeSeries => {
-                append_timeseries_stats(&mut rows, &schema, store.as_ref(), &collection.name);
+                append_timeseries_stats(&mut rows, &schema, store.as_ref(), &collection.name)
             }
             _ => {}
         }
     }
     Ok(rows)
+}
+
+fn push_uint_stats(
+    rows: &mut Vec<UnifiedRecord>,
+    schema: &Arc<Vec<Arc<str>>>,
+    collection: &str,
+    metrics: &[(&str, u64)],
+) {
+    for &(metric, value) in metrics {
+        rows.push(stats_row(
+            schema,
+            collection,
+            Value::Null,
+            metric,
+            Value::UnsignedInteger(value),
+        ));
+    }
+}
+
+fn push_column_profile_stats(
+    rows: &mut Vec<UnifiedRecord>,
+    schema: &Arc<Vec<Arc<str>>>,
+    collection: &str,
+    column: &crate::storage::query::planner::stats_catalog::AnalyzedColumnStats,
+) {
+    for (metric, value) in [
+        ("null_count", Value::UnsignedInteger(column.null_count)),
+        ("distinct_count", Value::UnsignedInteger(column.distinct_count)),
+        ("most_common_values", Value::Array(most_common_values(column.mcv.as_ref()))),
+    ] {
+        rows.push(stats_row(
+            schema,
+            collection,
+            Value::text(column.name.clone()),
+            metric,
+            value,
+        ));
+    }
 }
 
 fn append_scrub_stats(
@@ -956,24 +760,18 @@ fn append_scrub_stats(
     scrub: &crate::runtime::ScrubStatsSnapshot,
     target: Option<&str>,
 ) {
-    if target.is_some_and(|target| target != SCRUB_COLLECTION) {
+    if target.is_some_and(|t| t != SCRUB_COLLECTION) {
         return;
     }
-
-    rows.push(stats_row(
+    push_uint_stats(
+        rows,
         schema,
         SCRUB_COLLECTION,
-        Value::Null,
-        "last_run_unix_ms",
-        Value::UnsignedInteger(scrub.last_run_unix_ms),
-    ));
-    rows.push(stats_row(
-        schema,
-        SCRUB_COLLECTION,
-        Value::Null,
-        "last_findings_count",
-        Value::UnsignedInteger(scrub.last_findings_count),
-    ));
+        &[
+            ("last_run_unix_ms", scrub.last_run_unix_ms),
+            ("last_findings_count", scrub.last_findings_count),
+        ],
+    );
     rows.push(stats_row(
         schema,
         SCRUB_COLLECTION,
@@ -981,97 +779,44 @@ fn append_scrub_stats(
         "background_status",
         Value::text(scrub.background_status.as_str()),
     ));
-    rows.push(stats_row(
+    push_uint_stats(
+        rows,
         schema,
         SCRUB_COLLECTION,
-        Value::Null,
-        "background_verified_objects",
-        Value::UnsignedInteger(scrub.background_verified_objects),
-    ));
-    rows.push(stats_row(
-        schema,
-        SCRUB_COLLECTION,
-        Value::Null,
-        "background_total_objects",
-        Value::UnsignedInteger(scrub.background_total_objects),
-    ));
-    rows.push(stats_row(
-        schema,
-        SCRUB_COLLECTION,
-        Value::text("superblock"),
-        "verified_objects",
-        Value::UnsignedInteger(scrub.verified.superblock),
-    ));
-    rows.push(stats_row(
-        schema,
-        SCRUB_COLLECTION,
-        Value::text("manifest"),
-        "verified_objects",
-        Value::UnsignedInteger(scrub.verified.manifest),
-    ));
-    rows.push(stats_row(
-        schema,
-        SCRUB_COLLECTION,
-        Value::text("wal"),
-        "verified_objects",
-        Value::UnsignedInteger(scrub.verified.wal),
-    ));
-    rows.push(stats_row(
-        schema,
-        SCRUB_COLLECTION,
-        Value::text("page"),
-        "verified_objects",
-        Value::UnsignedInteger(scrub.verified.page),
-    ));
-    rows.push(stats_row(
-        schema,
-        SCRUB_COLLECTION,
-        Value::text("segment-chunk"),
-        "verified_objects",
-        Value::UnsignedInteger(scrub.verified.segment_chunk),
-    ));
+        &[
+            ("background_verified_objects", scrub.background_verified_objects),
+            ("background_total_objects", scrub.background_total_objects),
+        ],
+    );
+    for (kind, count) in [
+        ("superblock", scrub.verified.superblock),
+        ("manifest", scrub.verified.manifest),
+        ("wal", scrub.verified.wal),
+        ("page", scrub.verified.page),
+        ("segment-chunk", scrub.verified.segment_chunk),
+    ] {
+        rows.push(stats_row(
+            schema,
+            SCRUB_COLLECTION,
+            Value::text(kind),
+            "verified_objects",
+            Value::UnsignedInteger(count),
+        ));
+    }
 }
 
-/// Memory-budget section of `red.stats` (ADR 0073 §1–§2, issues #1958/#1962).
-///
-/// Rows live under the `red.memory_budget` collection label:
-///
-/// * `resolved_bytes` (entity NULL) — the one budget this process runs under.
-/// * `source` (entity NULL) — which precedence tier produced it (`config`,
-///   `profile-default`, `cgroup-v2`, `cgroup-v1`, `physical-fraction`).
-/// * `share_bytes` / `used_bytes` (entity = pool name) — one pair per governed
-///   pool, in `MEMORY_POOLS` order.
-/// * `total_share_bytes` / `total_used_bytes` (entity NULL) — the shared
-///   accounting totals. `total_share_bytes` never exceeds `resolved_bytes`;
-///   that is the property the boot assertion and the share property test both
-///   guard.
-/// * enforcement counters (entity NULL) — admissions denied, pressure
-///   reclamations, bytes reclaimed under pressure, and shared-total high-water.
-///
-/// The `pool_shares` / `live_accounting` empty-array placeholders #1958 shipped
-/// are gone: the pools are real now, so the surface reports numbers rather than
-/// promising them.
-///
-/// `used_bytes` is sampled here rather than pushed by each subsystem — see
-/// `runtime::memory_accounting`. A pool over its share is visible and nothing
-/// more; admission enforcement is the next slice (ADR 0073 §4).
-///
-/// Budget rows are process-scoped, so a `SHOW STATS <collection>` scan that
-/// targets a user collection skips them entirely.
 fn append_memory_budget_stats(
     rows: &mut Vec<UnifiedRecord>,
     schema: &Arc<Vec<Arc<str>>>,
     runtime: &RedDBRuntime,
     target: Option<&str>,
 ) {
-    if target.is_some_and(|target| target != MEMORY_BUDGET_COLLECTION) {
+    if target.is_some_and(|t| t != MEMORY_BUDGET_COLLECTION) {
         return;
     }
-
     runtime.refresh_memory_accounting();
     let budget = runtime.memory_budget();
     let accounting = runtime.memory_accounting();
-
     rows.push(stats_row(
         schema,
         MEMORY_BUDGET_COLLECTION,
@@ -1087,64 +832,38 @@ fn append_memory_budget_stats(
         Value::text(budget.source.as_str()),
     ));
     for usage in accounting.snapshot() {
-        rows.push(stats_row(
-            schema,
-            MEMORY_BUDGET_COLLECTION,
-            Value::text(usage.pool.as_str()),
-            "share_bytes",
-            Value::UnsignedInteger(usage.share_bytes),
-        ));
-        rows.push(stats_row(
-            schema,
-            MEMORY_BUDGET_COLLECTION,
-            Value::text(usage.pool.as_str()),
-            "used_bytes",
-            Value::UnsignedInteger(usage.used_bytes),
-        ));
+        for (metric, value) in [
+            ("share_bytes", usage.share_bytes),
+            ("used_bytes", usage.used_bytes),
+        ] {
+            rows.push(stats_row(
+                schema,
+                MEMORY_BUDGET_COLLECTION,
+                Value::text(usage.pool.as_str()),
+                metric,
+                Value::UnsignedInteger(value),
+            ));
+        }
     }
-    rows.push(stats_row(
-        schema,
-        MEMORY_BUDGET_COLLECTION,
-        Value::Null,
-        "total_share_bytes",
-        Value::UnsignedInteger(accounting.total_share_bytes()),
-    ));
-    rows.push(stats_row(
-        schema,
-        MEMORY_BUDGET_COLLECTION,
-        Value::Null,
-        "total_used_bytes",
-        Value::UnsignedInteger(accounting.total_used_bytes()),
-    ));
     let enforcement = accounting.enforcement_snapshot();
-    for (metric, value) in [
-        ("admissions_denied", enforcement.admissions_denied),
-        (
-            "pressure_reclamations_triggered",
-            enforcement.pressure_reclamations_triggered,
-        ),
-        (
-            "pressure_bytes_reclaimed",
-            enforcement.pressure_bytes_reclaimed,
-        ),
-        ("high_water_bytes", enforcement.high_water_bytes),
-    ] {
-        rows.push(stats_row(
-            schema,
-            MEMORY_BUDGET_COLLECTION,
-            Value::Null,
-            metric,
-            Value::UnsignedInteger(value),
-        ));
-    }
+    push_uint_stats(
+        rows,
+        schema,
+        MEMORY_BUDGET_COLLECTION,
+        &[
+            ("total_share_bytes", accounting.total_share_bytes()),
+            ("total_used_bytes", accounting.total_used_bytes()),
+            ("admissions_denied", enforcement.admissions_denied),
+            (
+                "pressure_reclamations_triggered",
+                enforcement.pressure_reclamations_triggered,
+            ),
+            ("pressure_bytes_reclaimed", enforcement.pressure_bytes_reclaimed),
+            ("high_water_bytes", enforcement.high_water_bytes),
+        ],
+    );
 }
 
-/// Consolidation thresholds (ADR 0073 §5, issue #1961).
-///
-/// The three thresholds that arm a paced sealed-segment merge. They are
-/// implementation constants shared by every collection, surfaced so an operator
-/// can see what the engine decided — read-only, and free to move between
-/// releases. Nothing here is a compatibility contract.
 fn append_consolidation_thresholds(
     rows: &mut Vec<UnifiedRecord>,
     schema: &Arc<Vec<Arc<str>>>,
@@ -1154,75 +873,38 @@ fn append_consolidation_thresholds(
         CONSOLIDATION_ENTITIES_PER_TICK, CONSOLIDATION_FRAGMENTATION_RATIO,
         CONSOLIDATION_TOMBSTONE_RATIO,
     };
-
-    if target.is_some_and(|target| target != CONSOLIDATION_COLLECTION) {
+    if target.is_some_and(|t| t != CONSOLIDATION_COLLECTION) {
         return;
     }
-
-    rows.push(stats_row(
-        schema,
-        CONSOLIDATION_COLLECTION,
-        Value::Null,
-        "tombstone_ratio_threshold",
-        Value::Float(CONSOLIDATION_TOMBSTONE_RATIO),
-    ));
-    rows.push(stats_row(
-        schema,
-        CONSOLIDATION_COLLECTION,
-        Value::Null,
-        "fragmentation_ratio_threshold",
-        Value::Float(CONSOLIDATION_FRAGMENTATION_RATIO),
-    ));
-    rows.push(stats_row(
-        schema,
-        CONSOLIDATION_COLLECTION,
-        Value::Null,
-        "entities_per_tick",
-        Value::UnsignedInteger(CONSOLIDATION_ENTITIES_PER_TICK as u64),
-    ));
+    for (metric, value) in [
+        ("tombstone_ratio_threshold", Value::Float(CONSOLIDATION_TOMBSTONE_RATIO)),
+        ("fragmentation_ratio_threshold", Value::Float(CONSOLIDATION_FRAGMENTATION_RATIO)),
+        ("entities_per_tick", Value::UnsignedInteger(CONSOLIDATION_ENTITIES_PER_TICK as u64)),
+    ] {
+        rows.push(stats_row(schema, CONSOLIDATION_COLLECTION, Value::Null, metric, value));
+    }
 }
 
-/// Per-collection consolidation counters (ADR 0073 §5, issue #1961).
-///
-/// Consolidation is the budget's reclamation tool, so what it reclaimed is part
-/// of the memory story: these counters describe the logical reduction from
-/// source segments to merged storage. Readers may still retain the old sources;
-/// the live arena sample determines memory available to admission.
 fn append_consolidation_stats(
     rows: &mut Vec<UnifiedRecord>,
     schema: &Arc<Vec<Arc<str>>>,
     store: &UnifiedStore,
     collection: &str,
 ) {
-    let Some(manager) = store.get_collection(collection) else {
-        return;
-    };
-    let consolidation = manager.stats().consolidation;
-
-    for (metric, value) in [
-        ("consolidation_runs_started", consolidation.runs_started),
-        ("consolidation_runs_completed", consolidation.runs_completed),
-        (
-            "consolidation_segments_merged",
-            consolidation.segments_merged,
-        ),
-        (
-            "consolidation_tombstones_reclaimed",
-            consolidation.tombstones_reclaimed,
-        ),
-        (
-            "consolidation_bytes_reclaimed",
-            consolidation.bytes_reclaimed,
-        ),
-    ] {
-        rows.push(stats_row(
-            schema,
-            collection,
-            Value::Null,
-            metric,
-            Value::UnsignedInteger(value),
-        ));
-    }
+    let Some(manager) = store.get_collection(collection) else { return };
+    let c = manager.stats().consolidation;
+    push_uint_stats(
+        rows,
+        schema,
+        collection,
+        &[
+            ("consolidation_runs_started", c.runs_started),
+            ("consolidation_runs_completed", c.runs_completed),
+            ("consolidation_segments_merged", c.segments_merged),
+            ("consolidation_tombstones_reclaimed", c.tombstones_reclaimed),
+            ("consolidation_bytes_reclaimed", c.bytes_reclaimed),
+        ],
+    );
 }
 
 fn append_table_stats(
@@ -1236,36 +918,9 @@ fn append_table_stats(
     else {
         return;
     };
-
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "row_count",
-        Value::UnsignedInteger(analyzed.row_count),
-    ));
+    push_uint_stats(rows, schema, collection, &[("row_count", analyzed.row_count)]);
     for column in &analyzed.columns {
-        rows.push(stats_row(
-            schema,
-            collection,
-            Value::text(column.name.clone()),
-            "null_count",
-            Value::UnsignedInteger(column.null_count),
-        ));
-        rows.push(stats_row(
-            schema,
-            collection,
-            Value::text(column.name.clone()),
-            "distinct_count",
-            Value::UnsignedInteger(column.distinct_count),
-        ));
-        rows.push(stats_row(
-            schema,
-            collection,
-            Value::text(column.name.clone()),
-            "most_common_values",
-            Value::Array(most_common_values(column.mcv.as_ref())),
-        ));
+        push_column_profile_stats(rows, schema, collection, column);
     }
 }
 
@@ -1335,84 +990,33 @@ fn append_document_stats(
         true
     });
 
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "row_count",
-        Value::UnsignedInteger(row_count as u64),
-    ));
+    push_uint_stats(rows, schema, collection, &[("row_count", row_count as u64)]);
     for name in field_names {
-        // Revisit borrowed rows for one column at a time. The analyzer bounds
-        // its samples; decoded document fields live for just one row, never
-        // alongside a materialized copy of every document in the collection.
         let column = crate::storage::query::planner::stats_catalog::analyze_column_scan(
             &name,
             row_count,
             |visit| {
                 manager.for_each_entity(|entity| {
-                    let EntityData::Row(row) = &entity.data else {
-                        return true;
-                    };
-                    if let Some(value) =
-                        stats_row_field(row, column_schema.as_deref().map(Vec::as_slice), &name)
-                    {
+                    let EntityData::Row(row) = &entity.data else { return true };
+                    let cols = column_schema.as_deref().map(Vec::as_slice);
+                    if let Some(value) = stats_row_field(row, cols, &name) {
                         visit(Some(value));
                     } else {
-                        let body_fields = stats_row_field(
-                            row,
-                            column_schema.as_deref().map(Vec::as_slice),
-                            "body",
-                        )
-                        .and_then(document_body_top_level_fields)
-                        .unwrap_or_default();
-                        visit(
-                            body_fields
-                                .iter()
-                                .find(|(field, _)| field == &name)
-                                .map(|(_, value)| value),
-                        );
+                        let body_fields = stats_row_field(row, cols, "body")
+                            .and_then(document_body_top_level_fields)
+                            .unwrap_or_default();
+                        visit(body_fields.iter().find(|(f, _)| f == &name).map(|(_, v)| v));
                     }
                     true
                 });
             },
         );
-        rows.push(stats_row(
-            schema,
-            collection,
-            Value::text(column.name.clone()),
-            "null_count",
-            Value::UnsignedInteger(column.null_count),
-        ));
-        rows.push(stats_row(
-            schema,
-            collection,
-            Value::text(column.name.clone()),
-            "distinct_count",
-            Value::UnsignedInteger(column.distinct_count),
-        ));
-        rows.push(stats_row(
-            schema,
-            collection,
-            Value::text(column.name.clone()),
-            "most_common_values",
-            Value::Array(most_common_values(column.mcv.as_ref())),
-        ));
+        push_column_profile_stats(rows, schema, collection, &column);
     }
 
     for (name, count) in key_counts {
-        let coverage = if row_count == 0 {
-            0.0
-        } else {
-            count as f64 / row_count as f64
-        };
-        rows.push(stats_row(
-            schema,
-            collection,
-            Value::text(name.clone()),
-            "coverage",
-            Value::Float(coverage),
-        ));
+        let coverage = if row_count == 0 { 0.0 } else { count as f64 / row_count as f64 };
+        rows.push(stats_row(schema, collection, Value::text(name.clone()), "coverage", Value::Float(coverage)));
         if let Some(counts) = type_counts.remove(&name) {
             for (value_type, count) in counts {
                 rows.push(stats_row(
@@ -1433,55 +1037,33 @@ fn append_kv_stats(
     store: &UnifiedStore,
     collection: &str,
 ) {
-    let mut entry_count = 0u64;
-    let mut total_key_bytes = 0u64;
-    let mut total_value_bytes = 0u64;
+    let (mut entry_count, mut total_key_bytes, mut total_value_bytes) = (0u64, 0u64, 0u64);
     let mut type_counts = BTreeMap::<&'static str, u64>::new();
-
-    let Some(manager) = store.get_collection(collection) else {
-        return;
-    };
+    let Some(manager) = store.get_collection(collection) else { return };
     let column_schema = manager.column_schema();
     manager.for_each_entity(|entity| {
-        let EntityData::Row(row) = &entity.data else {
-            return true;
-        };
+        let EntityData::Row(row) = &entity.data else { return true };
+        let cols = column_schema.as_deref().map(Vec::as_slice);
         entry_count += 1;
-        if let Some(Value::Text(key)) =
-            stats_row_field(row, column_schema.as_deref().map(Vec::as_slice), "key")
-        {
+        if let Some(Value::Text(key)) = stats_row_field(row, cols, "key") {
             total_key_bytes += key.len() as u64;
         }
-        if let Some(value) =
-            stats_row_field(row, column_schema.as_deref().map(Vec::as_slice), "value")
-        {
+        if let Some(value) = stats_row_field(row, cols, "value") {
             total_value_bytes += value_estimated_bytes(value);
             *type_counts.entry(value_type_name(value)).or_default() += 1;
         }
         true
     });
-
-    rows.push(stats_row(
+    push_uint_stats(
+        rows,
         schema,
         collection,
-        Value::Null,
-        "entry_count",
-        Value::UnsignedInteger(entry_count),
-    ));
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "total_key_bytes",
-        Value::UnsignedInteger(total_key_bytes),
-    ));
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "total_value_bytes",
-        Value::UnsignedInteger(total_value_bytes),
-    ));
+        &[
+            ("entry_count", entry_count),
+            ("total_key_bytes", total_key_bytes),
+            ("total_value_bytes", total_value_bytes),
+        ],
+    );
     for (value_type, count) in type_counts {
         rows.push(stats_row(
             schema,
@@ -1499,15 +1081,10 @@ fn append_graph_stats(
     store: &UnifiedStore,
     collection: &str,
 ) {
-    let mut node_count = 0u64;
-    let mut edge_count = 0u64;
-    let mut degree = BTreeMap::<String, u64>::new();
-    let mut node_labels = BTreeMap::<String, u64>::new();
-    let mut edge_labels = BTreeMap::<String, u64>::new();
-
-    let Some(manager) = store.get_collection(collection) else {
-        return;
-    };
+    let (mut node_count, mut edge_count) = (0u64, 0u64);
+    let (mut degree, mut node_labels, mut edge_labels) =
+        (BTreeMap::<String, u64>::new(), BTreeMap::<String, u64>::new(), BTreeMap::<String, u64>::new());
+    let Some(manager) = store.get_collection(collection) else { return };
     manager.for_each_entity(|entity| {
         match &entity.kind {
             crate::storage::unified::EntityKind::GraphNode(node) => {
@@ -1525,59 +1102,29 @@ fn append_graph_stats(
         }
         true
     });
-
     let max_degree = degree.values().copied().max().unwrap_or(0);
-    let avg_degree = degree
-        .values()
-        .sum::<u64>()
-        .checked_div(node_count)
-        .unwrap_or(0);
-
-    rows.push(stats_row(
+    let avg_degree = degree.values().sum::<u64>().checked_div(node_count).unwrap_or(0);
+    push_uint_stats(
+        rows,
         schema,
         collection,
-        Value::Null,
-        "node_count",
-        Value::UnsignedInteger(node_count),
-    ));
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "edge_count",
-        Value::UnsignedInteger(edge_count),
-    ));
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "max_degree",
-        Value::UnsignedInteger(max_degree),
-    ));
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "avg_degree",
-        Value::UnsignedInteger(avg_degree),
-    ));
-    for (label, count) in node_labels {
-        rows.push(stats_row(
-            schema,
-            collection,
-            Value::text(label),
-            "node_label_count",
-            Value::UnsignedInteger(count),
-        ));
-    }
-    for (label, count) in edge_labels {
-        rows.push(stats_row(
-            schema,
-            collection,
-            Value::text(label),
-            "edge_label_count",
-            Value::UnsignedInteger(count),
-        ));
+        &[
+            ("node_count", node_count),
+            ("edge_count", edge_count),
+            ("max_degree", max_degree),
+            ("avg_degree", avg_degree),
+        ],
+    );
+    for (metric, labels) in [("node_label_count", node_labels), ("edge_label_count", edge_labels)] {
+        for (label, count) in labels {
+            rows.push(stats_row(
+                schema,
+                collection,
+                Value::text(label),
+                metric,
+                Value::UnsignedInteger(count),
+            ));
+        }
     }
 }
 
@@ -1589,17 +1136,10 @@ fn append_vector_stats(
     declared_dimension: Option<usize>,
     declared_metric: Option<crate::storage::engine::distance::DistanceMetric>,
 ) {
-    let mut vector_count = 0u64;
-    let mut observed_dimension = None;
-    let mut hybrid_count = 0u64;
-
-    let Some(manager) = store.get_collection(collection) else {
-        return;
-    };
+    let (mut vector_count, mut hybrid_count, mut observed_dimension) = (0u64, 0u64, None);
+    let Some(manager) = store.get_collection(collection) else { return };
     manager.for_each_entity(|entity| {
-        let EntityData::Vector(vector) = &entity.data else {
-            return true;
-        };
+        let EntityData::Vector(vector) = &entity.data else { return true };
         vector_count += 1;
         observed_dimension.get_or_insert_with(|| vector.dimension());
         if vector.is_hybrid() {
@@ -1607,21 +1147,15 @@ fn append_vector_stats(
         }
         true
     });
-
-    rows.push(stats_row(
+    push_uint_stats(
+        rows,
         schema,
         collection,
-        Value::Null,
-        "vector_count",
-        Value::UnsignedInteger(vector_count),
-    ));
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "dimension",
-        Value::UnsignedInteger(declared_dimension.or(observed_dimension).unwrap_or(0) as u64),
-    ));
+        &[
+            ("vector_count", vector_count),
+            ("dimension", declared_dimension.or(observed_dimension).unwrap_or(0) as u64),
+        ],
+    );
     if let Some(metric) = declared_metric {
         rows.push(stats_row(
             schema,
@@ -1631,13 +1165,7 @@ fn append_vector_stats(
             Value::text(distance_metric_name(metric)),
         ));
     }
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "hybrid_vector_count",
-        Value::UnsignedInteger(hybrid_count),
-    ));
+    push_uint_stats(rows, schema, collection, &[("hybrid_vector_count", hybrid_count)]);
 }
 
 fn append_queue_stats(
@@ -1646,21 +1174,13 @@ fn append_queue_stats(
     store: &UnifiedStore,
     collection: &str,
 ) {
-    let mut message_count = 0u64;
-    let mut pending_count = 0u64;
-    let mut delivered_count = 0u64;
-    let mut acked_count = 0u64;
-    let mut max_attempts_seen = 0u64;
-
-    let Some(manager) = store.get_collection(collection) else {
-        return;
-    };
+    let (mut message_count, mut pending_count, mut delivered_count, mut acked_count, mut max_attempts) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
+    let Some(manager) = store.get_collection(collection) else { return };
     manager.for_each_entity(|entity| {
-        let EntityData::QueueMessage(message) = &entity.data else {
-            return true;
-        };
+        let EntityData::QueueMessage(message) = &entity.data else { return true };
         message_count += 1;
-        max_attempts_seen = max_attempts_seen.max(message.attempts as u64);
+        max_attempts = max_attempts.max(message.attempts as u64);
         if message.acked {
             acked_count += 1;
         } else if message.attempts == 0 {
@@ -1670,42 +1190,18 @@ fn append_queue_stats(
         }
         true
     });
-
-    rows.push(stats_row(
+    push_uint_stats(
+        rows,
         schema,
         collection,
-        Value::Null,
-        "message_count",
-        Value::UnsignedInteger(message_count),
-    ));
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "pending_count",
-        Value::UnsignedInteger(pending_count),
-    ));
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "delivered_count",
-        Value::UnsignedInteger(delivered_count),
-    ));
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "acked_count",
-        Value::UnsignedInteger(acked_count),
-    ));
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "max_attempts_seen",
-        Value::UnsignedInteger(max_attempts_seen),
-    ));
+        &[
+            ("message_count", message_count),
+            ("pending_count", pending_count),
+            ("delivered_count", delivered_count),
+            ("acked_count", acked_count),
+            ("max_attempts_seen", max_attempts),
+        ],
+    );
 }
 
 fn append_timeseries_stats(
@@ -1717,56 +1213,28 @@ fn append_timeseries_stats(
     let mut point_count = 0u64;
     let mut series_keys = std::collections::BTreeSet::<String>::new();
     let mut metric_counts = BTreeMap::<String, u64>::new();
-    let mut oldest = None::<u64>;
-    let mut newest = None::<u64>;
-
-    let Some(manager) = store.get_collection(collection) else {
-        return;
-    };
+    let (mut oldest, mut newest) = (None::<u64>, None::<u64>);
+    let Some(manager) = store.get_collection(collection) else { return };
     manager.for_each_entity(|entity| {
-        let EntityData::TimeSeries(point) = &entity.data else {
-            return true;
-        };
+        let EntityData::TimeSeries(point) = &entity.data else { return true };
         point_count += 1;
         series_keys.insert(timeseries_series_key(&point.metric, &point.tags));
         *metric_counts.entry(point.metric.clone()).or_default() += 1;
-        oldest = Some(oldest.map_or(point.timestamp_ns, |current| {
-            current.min(point.timestamp_ns)
-        }));
-        newest = Some(newest.map_or(point.timestamp_ns, |current| {
-            current.max(point.timestamp_ns)
-        }));
+        oldest = Some(oldest.map_or(point.timestamp_ns, |c| c.min(point.timestamp_ns)));
+        newest = Some(newest.map_or(point.timestamp_ns, |c| c.max(point.timestamp_ns)));
         true
     });
-
-    rows.push(stats_row(
+    push_uint_stats(
+        rows,
         schema,
         collection,
-        Value::Null,
-        "point_count",
-        Value::UnsignedInteger(point_count),
-    ));
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "series_count",
-        Value::UnsignedInteger(series_keys.len() as u64),
-    ));
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "oldest_timestamp_ns",
-        oldest.map(Value::UnsignedInteger).unwrap_or(Value::Null),
-    ));
-    rows.push(stats_row(
-        schema,
-        collection,
-        Value::Null,
-        "newest_timestamp_ns",
-        newest.map(Value::UnsignedInteger).unwrap_or(Value::Null),
-    ));
+        &[
+            ("point_count", point_count),
+            ("series_count", series_keys.len() as u64),
+        ],
+    );
+    rows.push(stats_row(schema, collection, Value::Null, "oldest_timestamp_ns", opt_uint(oldest)));
+    rows.push(stats_row(schema, collection, Value::Null, "newest_timestamp_ns", opt_uint(newest)));
     for (metric, count) in metric_counts {
         rows.push(stats_row(
             schema,
@@ -1907,16 +1375,11 @@ fn most_common_values(
 pub(super) fn columns_snapshot(
     runtime: &RedDBRuntime,
     frame: &dyn crate::runtime::statement_frame::ReadFrame,
-    visible_collections: Option<&std::collections::HashSet<String>>,
+    visible_collections: Option<&HashSet<String>>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let db = runtime.db();
     let mut records = Vec::new();
-    let schema = Arc::new(
-        COLUMN_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::Columns.columns());
     let snapshot = runtime.try_catalog()?;
     let contracts = db.collection_contracts();
     let contracts_by_name: HashMap<_, _> = contracts
@@ -1925,10 +1388,9 @@ pub(super) fn columns_snapshot(
         .collect();
 
     for collection in snapshot.collections {
-        if visible_collections.is_some_and(|visible| !visible.contains(&collection.name)) {
-            continue;
-        }
-        if !catalog_collection_visible(runtime, frame.effective_scope(), &collection.name) {
+        if !collection_is_visible(&collection.name, visible_collections)
+            || !catalog_collection_visible(runtime, frame.effective_scope(), &collection.name)
+        {
             continue;
         }
         let Some(contract) = contracts_by_name.get(collection.name.as_str()).copied() else {
@@ -1938,14 +1400,10 @@ pub(super) fn columns_snapshot(
         if !contract.declared_columns.is_empty() {
             records.extend(contract.declared_columns.iter().map(|column| {
                 column_record(
-                    Arc::clone(&schema),
+                    &schema,
                     &collection.name,
                     &column.name,
-                    column
-                        .sql_type
-                        .as_ref()
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| column.data_type.clone()),
+                    declared_column_type(column),
                     !(column.not_null || column.primary_key),
                     column.default.as_deref(),
                     column.primary_key,
@@ -1957,11 +1415,7 @@ pub(super) fn columns_snapshot(
         } else if collection.model == CollectionModel::Document
             || contract.declared_model == CollectionModel::Document
         {
-            records.extend(infer_document_columns(
-                runtime,
-                &collection.name,
-                Arc::clone(&schema),
-            ));
+            records.extend(infer_document_columns(runtime, &collection.name, &schema));
         }
     }
 
@@ -1982,8 +1436,9 @@ pub(super) fn columns_snapshot(
     Ok(records)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn column_record(
-    schema: Arc<Vec<Arc<str>>>,
+    schema: &Arc<Vec<Arc<str>>>,
     collection: &str,
     name: &str,
     data_type: String,
@@ -1994,17 +1449,17 @@ fn column_record(
     description: Option<&str>,
     description_generated: bool,
 ) -> UnifiedRecord {
-    UnifiedRecord::with_schema(
+    record(
         schema,
         vec![
             Value::text(collection),
             Value::text(name),
             Value::text(data_type),
             Value::Boolean(nullable),
-            default_value.map(Value::text).unwrap_or(Value::Null),
+            opt_text(default_value),
             Value::Boolean(is_primary_key),
             Value::Boolean(is_unique),
-            description.map(Value::text).unwrap_or(Value::Null),
+            opt_text(description),
             Value::Boolean(description_generated),
         ],
     )
@@ -2020,11 +1475,10 @@ struct InferredColumn {
 fn infer_document_columns(
     runtime: &RedDBRuntime,
     collection: &str,
-    schema: Arc<Vec<Arc<str>>>,
+    schema: &Arc<Vec<Arc<str>>>,
 ) -> Vec<UnifiedRecord> {
     let mut fields: BTreeMap<String, InferredColumn> = BTreeMap::new();
     let mut document_count = 0usize;
-
     let Some(manager) = runtime.db().store().get_collection(collection) else {
         return Vec::new();
     };
@@ -2034,25 +1488,15 @@ fn infer_document_columns(
         if !runtime.search_entity_allowed(collection, entity, snapshot.as_ref(), &mut policies) {
             return true;
         }
-        let EntityData::Row(row) = &entity.data else {
-            return true;
-        };
+        let EntityData::Row(row) = &entity.data else { return true };
         if !row
             .iter_fields()
             .any(|(name, value)| name == "body" && matches!(value, Value::Json(_) | Value::Text(_)))
         {
             return true;
         }
-
         document_count += 1;
-
-        // Record every stored row field, plus the top-level fields derived
-        // from the binary document body. Post-cutover (PRD-1398) documents
-        // store the canonical document only inside the binary `body`
-        // container and no longer promote top-level columns onto the row, so
-        // schema inference must offset-read the body's top-level fields —
-        // mirroring the GET presentation derive in `named_fields_json`.
-        let mut record = |name: &str, value: &Value| {
+        let mut observe = |name: &str, value: &Value| {
             let entry = fields.entry(name.to_string()).or_insert(InferredColumn {
                 data_type: None,
                 seen: 0,
@@ -2063,20 +1507,20 @@ fn infer_document_columns(
                 entry.saw_null = true;
                 return;
             }
-            let value_type = value.data_type();
+            let vt = value.data_type();
             entry.data_type = match entry.data_type {
-                None => Some(value_type),
-                Some(existing) if existing == value_type => Some(existing),
+                None => Some(vt),
+                Some(existing) if existing == vt => Some(existing),
                 Some(_) => Some(DataType::Unknown),
             };
         };
         for (name, value) in row.iter_fields() {
-            record(name, value);
+            observe(name, value);
         }
         if let Some(Value::Json(bytes)) = row.get_field("body") {
             if let Some(body_fields) = crate::document_body::body_fields(bytes) {
                 for (name, value) in &body_fields {
-                    record(name, value);
+                    observe(name, value);
                 }
             }
         }
@@ -2086,22 +1530,20 @@ fn infer_document_columns(
     if document_count == 0 {
         return Vec::new();
     }
-
     fields
         .into_iter()
         .map(|(name, inferred)| {
             let data_type = inferred
                 .data_type
-                .filter(|data_type| *data_type != DataType::Unknown)
-                .map(|data_type| data_type.to_string())
+                .filter(|dt| *dt != DataType::Unknown)
+                .map(|dt| dt.to_string())
                 .unwrap_or_else(|| "UNKNOWN".to_string());
-            let nullable = inferred.saw_null || inferred.seen < document_count;
             column_record(
-                Arc::clone(&schema),
+                schema,
                 collection,
                 &name,
                 data_type,
-                nullable,
+                inferred.saw_null || inferred.seen < document_count,
                 None,
                 false,
                 false,
@@ -2179,12 +1621,7 @@ mod scoped_stats_memory_tests {
         let store = UnifiedStore::new();
         store.create_collection("target").expect("target");
         store.create_collection("unrelated").expect("unrelated");
-        let schema = Arc::new(
-            STATS_COLUMNS
-                .iter()
-                .map(|name| Arc::<str>::from(*name))
-                .collect(),
-        );
+        let schema = schema_arc(VirtualTableKind::Stats.columns());
         let observe = || {
             let mut rows = Vec::new();
             append_document_stats(&mut rows, &schema, &store, "target");
@@ -2250,12 +1687,7 @@ mod scoped_stats_memory_tests {
             let visible = HashSet::from(["target".to_string()]);
             measure_allocations(|| {
                 let mut stats = Vec::new();
-                let schema = Arc::new(
-                    STATS_COLUMNS
-                        .iter()
-                        .map(|name| Arc::<str>::from(*name))
-                        .collect(),
-                );
+                let schema = schema_arc(VirtualTableKind::Stats.columns());
                 append_document_stats(&mut stats, &schema, runtime.db().store().as_ref(), "target");
                 let documents = crate::runtime::red_schema::model_views::documents_snapshot(
                     &runtime,
@@ -2292,63 +1724,58 @@ mod scoped_stats_memory_tests {
 }
 
 #[cfg(test)]
+fn seed_bounded_persistent_fixture(file_name: &str, setup_sql: &[&str]) -> (tempfile::TempDir, RedDBRuntime) {
+    let directory = tempfile::tempdir().expect("introspection fixture");
+    let options = crate::RedDBOptions::persistent(directory.path().join(file_name))
+        .with_memory_budget(64 * 1024 * 1024)
+        .with_bounded_disk_residency(true);
+    {
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+        for sql in setup_sql {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let store = runtime.db().store();
+        store.create_collection("unrelated_payloads").expect("unrelated collection");
+        for id in 1..=4_096 {
+            store
+                .insert(
+                    "unrelated_payloads",
+                    crate::storage::UnifiedEntity::table_row(
+                        crate::storage::EntityId::new(1_000_000 + id),
+                        "unrelated_payloads",
+                        id,
+                        vec![Value::text(format!("payload-{id:08}-{}", "x".repeat(512)))],
+                    ),
+                )
+                .expect("unrelated payload");
+        }
+        runtime.checkpoint().expect("persist fixture");
+    }
+    (directory, RedDBRuntime::with_options(options).expect("cold reopen"))
+}
+
+#[cfg(test)]
 mod scoped_index_introspection_io_tests {
     use super::*;
     use crate::storage::engine::pager::measure_pager_read_bytes;
-    use crate::storage::{EntityId, UnifiedEntity};
 
     #[test]
     fn show_indexes_on_does_not_read_unrelated_collection_payloads() {
-        let directory = tempfile::tempdir().expect("index introspection fixture");
-        let options = crate::RedDBOptions::persistent(directory.path().join("indexes.rdb"))
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_bounded_disk_residency(true);
-        {
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
-            runtime
-                .execute_query("CREATE TABLE target (id INT, value TEXT)")
-                .expect("target table");
-            runtime
-                .execute_query("CREATE INDEX target_value_idx ON target (value) USING HASH")
-                .expect("target index");
-            let store = runtime.db().store();
-            store
-                .create_collection("unrelated_payloads")
-                .expect("unrelated collection");
-            for id in 1..=4_096 {
-                store
-                    .insert(
-                        "unrelated_payloads",
-                        UnifiedEntity::table_row(
-                            EntityId::new(1_000_000 + id),
-                            "unrelated_payloads",
-                            id,
-                            vec![Value::text(format!("payload-{id:08}-{}", "x".repeat(512)))],
-                        ),
-                    )
-                    .expect("unrelated payload");
-            }
-            runtime.checkpoint().expect("persist fixture");
-        }
-
-        let runtime = RedDBRuntime::with_options(options).expect("cold reopen");
+        let (_dir, runtime) = seed_bounded_persistent_fixture(
+            "indexes.rdb",
+            &[
+                "CREATE TABLE target (id INT, value TEXT)",
+                "CREATE INDEX target_value_idx ON target (value) USING HASH",
+            ],
+        );
         let (result, read_bytes) = measure_pager_read_bytes(|| {
-            runtime
-                .execute_query("SHOW INDEXES ON target")
-                .expect("target index introspection")
+            runtime.execute_query("SHOW INDEXES ON target").expect("target index introspection")
         });
         assert!(
-            result
-                .result
-                .records
-                .iter()
-                .any(|record| record.get("name") == Some(&Value::text("target_value_idx"))),
+            result.result.records.iter().any(|r| r.get("name") == Some(&Value::text("target_value_idx"))),
             "target index remains visible"
         );
-        assert!(
-            read_bytes <= 64 * 1024,
-            "SHOW INDEXES ON target read {read_bytes} bytes from unrelated payloads"
-        );
+        assert!(read_bytes <= 64 * 1024, "SHOW INDEXES ON target read {read_bytes} bytes from unrelated payloads");
     }
 }
 
@@ -2356,43 +1783,15 @@ mod scoped_index_introspection_io_tests {
 mod scoped_collection_introspection_io_tests {
     use super::*;
     use crate::storage::engine::pager::measure_pager_read_bytes;
-    use crate::storage::{EntityId, UnifiedEntity};
 
     fn persistent_fixture() -> (tempfile::TempDir, RedDBRuntime) {
-        let directory = tempfile::tempdir().expect("collection introspection fixture");
-        let options = crate::RedDBOptions::persistent(directory.path().join("collections.rdb"))
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_bounded_disk_residency(true);
-        {
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
-            runtime
-                .execute_query("CREATE TABLE target (id INT, value TEXT)")
-                .expect("target table");
-            runtime
-                .execute_query("INSERT INTO target (id, value) VALUES (1, 'kept')")
-                .expect("target row");
-            let store = runtime.db().store();
-            store
-                .create_collection("unrelated_payloads")
-                .expect("unrelated collection");
-            for id in 1..=4_096 {
-                store
-                    .insert(
-                        "unrelated_payloads",
-                        UnifiedEntity::table_row(
-                            EntityId::new(1_000_000 + id),
-                            "unrelated_payloads",
-                            id,
-                            vec![Value::text(format!("payload-{id:08}-{}", "x".repeat(512)))],
-                        ),
-                    )
-                    .expect("unrelated payload");
-            }
-            runtime.checkpoint().expect("persist fixture");
-        }
-
-        let runtime = RedDBRuntime::with_options(options).expect("cold reopen");
-        (directory, runtime)
+        seed_bounded_persistent_fixture(
+            "collections.rdb",
+            &[
+                "CREATE TABLE target (id INT, value TEXT)",
+                "INSERT INTO target (id, value) VALUES (1, 'kept')",
+            ],
+        )
     }
 
     #[test]
@@ -2400,20 +1799,12 @@ mod scoped_collection_introspection_io_tests {
         let (_directory, runtime) = persistent_fixture();
         let (result, read_bytes) = measure_pager_read_bytes(|| {
             runtime
-                .execute_query(
-                    "SELECT name, on_disk_bytes FROM red.collections WHERE name IN ('target')",
-                )
+                .execute_query("SELECT name, on_disk_bytes FROM red.collections WHERE name IN ('target')")
                 .expect("target collection introspection")
         });
         assert_eq!(result.result.records.len(), 1);
-        assert_eq!(
-            result.result.records[0].get("name"),
-            Some(&Value::text("target"))
-        );
-        assert!(
-            read_bytes <= 64 * 1024,
-            "filtered red.collections read {read_bytes} bytes from unrelated collection pages"
-        );
+        assert_eq!(result.result.records[0].get("name"), Some(&Value::text("target")));
+        assert!(read_bytes <= 64 * 1024, "filtered red.collections read {read_bytes} bytes");
     }
 
     #[test]
@@ -2423,23 +1814,16 @@ mod scoped_collection_introspection_io_tests {
             let (result, read_bytes) =
                 measure_pager_read_bytes(|| runtime.execute_query(sql).expect(sql));
             assert!(!result.result.records.is_empty(), "{sql} answers");
-            assert!(
-                read_bytes <= 64 * 1024,
-                "{sql} read {read_bytes} bytes from unrelated collection pages"
-            );
+            assert!(read_bytes <= 64 * 1024, "{sql} read {read_bytes} bytes");
         }
-        for sql in ["SHOW CREATE TABLE absent", "DESCRIBE absent"] {
-            let error = runtime.execute_query(sql).expect_err(sql).to_string();
-            assert!(error.contains("COLLECTION_NOT_FOUND"), "{sql}: {error}");
-        }
-        // A collection without a declared schema is still told apart from a
-        // missing one.
-        for sql in [
-            "SHOW CREATE TABLE unrelated_payloads",
-            "DESCRIBE unrelated_payloads",
+        for (sql, expected) in [
+            ("SHOW CREATE TABLE absent", "COLLECTION_NOT_FOUND"),
+            ("DESCRIBE absent", "COLLECTION_NOT_FOUND"),
+            ("SHOW CREATE TABLE unrelated_payloads", "NOT_APPLICABLE"),
+            ("DESCRIBE unrelated_payloads", "NOT_APPLICABLE"),
         ] {
             let error = runtime.execute_query(sql).expect_err(sql).to_string();
-            assert!(error.contains("NOT_APPLICABLE"), "{sql}: {error}");
+            assert!(error.contains(expected), "{sql}: {error}");
         }
     }
 
@@ -2447,27 +1831,19 @@ mod scoped_collection_introspection_io_tests {
     fn unfiltered_red_collections_counts_rows_without_reading_payload_pages() {
         let (_directory, runtime) = persistent_fixture();
         let (result, read_bytes) = measure_pager_read_bytes(|| {
-            runtime
-                .execute_query("SELECT name, entities FROM red.collections")
-                .expect("collection listing")
+            runtime.execute_query("SELECT name, entities FROM red.collections").expect("collection listing")
         });
         let entities = |name: &str| {
             result
                 .result
                 .records
                 .iter()
-                .find(|record| record.get("name") == Some(&Value::text(name)))
-                .and_then(|record| record.get("entities").cloned())
+                .find(|r| r.get("name") == Some(&Value::text(name)))
+                .and_then(|r| r.get("entities").cloned())
         };
         assert_eq!(entities("target"), Some(Value::UnsignedInteger(1)));
-        assert_eq!(
-            entities("unrelated_payloads"),
-            Some(Value::UnsignedInteger(4_096))
-        );
-        assert!(
-            read_bytes <= 64 * 1024,
-            "listing red.collections read {read_bytes} bytes of collection payloads"
-        );
+        assert_eq!(entities("unrelated_payloads"), Some(Value::UnsignedInteger(4_096)));
+        assert!(read_bytes <= 64 * 1024, "listing red.collections read {read_bytes} bytes");
     }
 
     #[test]
@@ -2479,14 +1855,8 @@ mod scoped_collection_introspection_io_tests {
                 .expect("projected collection introspection")
         });
         assert_eq!(result.result.records.len(), 1);
-        assert_eq!(
-            result.result.records[0].get("name"),
-            Some(&Value::text("target"))
-        );
-        assert!(
-            read_bytes <= 64 * 1024,
-            "projected red.collections measured unrequested disk bytes and read {read_bytes} bytes"
-        );
+        assert_eq!(result.result.records[0].get("name"), Some(&Value::text("target")));
+        assert!(read_bytes <= 64 * 1024, "projected red.collections read {read_bytes} bytes");
     }
 
     #[test]
@@ -2496,39 +1866,27 @@ mod scoped_collection_introspection_io_tests {
             runtime
                 .execute_query(
                     "SELECT name, entities, segments, indices, in_memory_bytes, on_disk_bytes \
-                     FROM red.collections \
-                     WHERE name = 'unrelated_payloads'",
+                     FROM red.collections WHERE name = 'unrelated_payloads'",
                 )
                 .expect("large collection introspection")
         });
         assert_eq!(result.result.records.len(), 1);
-        assert_eq!(
-            result.result.records[0].get("name"),
-            Some(&Value::text("unrelated_payloads"))
-        );
+        assert_eq!(result.result.records[0].get("name"), Some(&Value::text("unrelated_payloads")));
         assert_eq!(
             result.result.records[0].get("on_disk_bytes"),
             Some(&Value::Null),
             "large trees must report unknown rather than synchronously walking every page"
         );
-        assert!(
-            read_bytes <= 2 * 1024 * 1024,
-            "large red.collections disk accounting read {read_bytes} bytes"
-        );
+        assert!(read_bytes <= 2 * 1024 * 1024, "large red.collections disk accounting read {read_bytes} bytes");
     }
 
     #[test]
     fn selected_legacy_collection_still_observes_payload_when_model_is_requested() {
         let (_directory, runtime) = persistent_fixture();
         let result = runtime
-            .execute_query(
-                "SELECT name, model FROM red.collections WHERE name = 'unrelated_payloads'",
-            )
+            .execute_query("SELECT name, model FROM red.collections WHERE name = 'unrelated_payloads'")
             .expect("legacy model introspection");
         assert_eq!(result.result.records.len(), 1);
-        assert_eq!(
-            result.result.records[0].get("model"),
-            Some(&Value::text("table"))
-        );
+        assert_eq!(result.result.records[0].get("model"), Some(&Value::text("table")));
     }
 }

@@ -149,63 +149,37 @@ pub fn decode(blob_hex: &str) -> Result<VaultExportEnvelope, VaultExportEnvelope
 mod tests {
     use super::*;
 
-    /// Field layout is frozen: magic + version + 16B salt + 12B nonce + ct.
+    fn raw_blob(magic: &[u8; 4], ver: u8, salt: &[u8], nonce: &[u8], ct: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(magic);
+        raw.push(ver);
+        raw.extend_from_slice(salt);
+        raw.extend_from_slice(nonce);
+        raw.extend_from_slice(ct);
+        raw
+    }
+
     #[test]
     fn encode_lays_out_frozen_header() {
-        let salt = [0xABu8; VAULT_EXPORT_SALT_SIZE];
-        let nonce = [0xCDu8; VAULT_EXPORT_NONCE_SIZE];
-        let ciphertext = vec![0xEFu8; GCM_TAG_SIZE + 8];
-
-        let hexed = encode(&salt, &nonce, &ciphertext);
-        let raw = hex::decode(&hexed).unwrap();
-
-        assert_eq!(&raw[0..4], b"RDVX");
-        assert_eq!(raw[4], 1);
-        assert_eq!(&raw[5..21], &salt);
-        assert_eq!(&raw[21..33], &nonce);
-        assert_eq!(&raw[33..], &ciphertext[..]);
+        let (salt, nonce, ct) = ([0xABu8; VAULT_EXPORT_SALT_SIZE], [0xCDu8; VAULT_EXPORT_NONCE_SIZE], vec![0xEFu8; GCM_TAG_SIZE + 8]);
+        let raw = hex::decode(encode(&salt, &nonce, &ct)).unwrap();
+        assert_eq!((&raw[0..4], raw[4], &raw[5..21], &raw[21..33], &raw[33..]), (b"RDVX".as_slice(), 1, salt.as_slice(), nonce.as_slice(), ct.as_slice()));
     }
 
     #[test]
     fn round_trip_is_byte_identical() {
-        let salt = [7u8; VAULT_EXPORT_SALT_SIZE];
-        let nonce = [9u8; VAULT_EXPORT_NONCE_SIZE];
-        let ciphertext: Vec<u8> = (0..(GCM_TAG_SIZE as u8 + 40)).collect();
-
-        let hexed = encode(&salt, &nonce, &ciphertext);
+        let (salt, nonce, ct) = ([7u8; VAULT_EXPORT_SALT_SIZE], [9u8; VAULT_EXPORT_NONCE_SIZE], (0..(GCM_TAG_SIZE as u8 + 40)).collect::<Vec<_>>());
+        let hexed = encode(&salt, &nonce, &ct);
         let decoded = decode(&hexed).unwrap();
-
-        assert_eq!(decoded.salt, salt);
-        assert_eq!(decoded.nonce, nonce);
-        assert_eq!(decoded.ciphertext, ciphertext);
-        // Re-encoding the decoded parts yields the exact same transport string.
-        assert_eq!(
-            encode(&decoded.salt, &decoded.nonce, &decoded.ciphertext),
-            hexed
-        );
+        assert_eq!((decoded.salt, decoded.nonce, decoded.ciphertext.as_slice()), (salt, nonce, ct.as_slice()));
+        assert_eq!(encode(&decoded.salt, &decoded.nonce, &decoded.ciphertext), hexed);
     }
 
-    /// A blob frozen by an earlier build must still decode byte-identically.
-    /// This hex was produced by the pre-relocation layout; if it ever stops
-    /// decoding, the on-disk format silently changed.
     #[test]
     fn decodes_pinned_legacy_blob() {
-        // magic 52445658 | ver 01 | salt 16×11 | nonce 12×22 | ct "deadbeef…"
-        let salt = [0x11u8; VAULT_EXPORT_SALT_SIZE];
-        let nonce = [0x22u8; VAULT_EXPORT_NONCE_SIZE];
-        let ciphertext = vec![0xDEu8; GCM_TAG_SIZE + 4];
-        let mut raw = Vec::new();
-        raw.extend_from_slice(b"RDVX");
-        raw.push(1);
-        raw.extend_from_slice(&salt);
-        raw.extend_from_slice(&nonce);
-        raw.extend_from_slice(&ciphertext);
-        let pinned = hex::encode(&raw);
-
-        let decoded = decode(&pinned).unwrap();
-        assert_eq!(decoded.salt, salt);
-        assert_eq!(decoded.nonce, nonce);
-        assert_eq!(decoded.ciphertext, ciphertext);
+        let (salt, nonce, ct) = ([0x11u8; VAULT_EXPORT_SALT_SIZE], [0x22u8; VAULT_EXPORT_NONCE_SIZE], vec![0xDEu8; GCM_TAG_SIZE + 4]);
+        let decoded = decode(&hex::encode(raw_blob(b"RDVX", 1, &salt, &nonce, &ct))).unwrap();
+        assert_eq!((decoded.salt, decoded.nonce, decoded.ciphertext), (salt, nonce, ct));
     }
 
     #[test]
@@ -215,41 +189,18 @@ mod tests {
 
     #[test]
     fn rejects_short_blob() {
-        let short = hex::encode(b"RDVX\x01tooshort");
-        assert_eq!(decode(&short), Err(VaultExportEnvelopeError::TooShort));
+        assert_eq!(decode(&hex::encode(b"RDVX\x01tooshort")), Err(VaultExportEnvelopeError::TooShort));
     }
 
     #[test]
     fn rejects_bad_magic() {
-        let salt = [0u8; VAULT_EXPORT_SALT_SIZE];
-        let nonce = [0u8; VAULT_EXPORT_NONCE_SIZE];
-        let ct = vec![0u8; GCM_TAG_SIZE];
-        let mut raw = Vec::new();
-        raw.extend_from_slice(b"XXXX");
-        raw.push(1);
-        raw.extend_from_slice(&salt);
-        raw.extend_from_slice(&nonce);
-        raw.extend_from_slice(&ct);
-        assert_eq!(
-            decode(&hex::encode(&raw)),
-            Err(VaultExportEnvelopeError::BadMagic)
-        );
+        let raw = raw_blob(b"XXXX", 1, &[0u8; VAULT_EXPORT_SALT_SIZE], &[0u8; VAULT_EXPORT_NONCE_SIZE], &[0u8; GCM_TAG_SIZE]);
+        assert_eq!(decode(&hex::encode(raw)), Err(VaultExportEnvelopeError::BadMagic));
     }
 
     #[test]
     fn rejects_unsupported_version() {
-        let salt = [0u8; VAULT_EXPORT_SALT_SIZE];
-        let nonce = [0u8; VAULT_EXPORT_NONCE_SIZE];
-        let ct = vec![0u8; GCM_TAG_SIZE];
-        let mut raw = Vec::new();
-        raw.extend_from_slice(b"RDVX");
-        raw.push(9);
-        raw.extend_from_slice(&salt);
-        raw.extend_from_slice(&nonce);
-        raw.extend_from_slice(&ct);
-        assert_eq!(
-            decode(&hex::encode(&raw)),
-            Err(VaultExportEnvelopeError::UnsupportedVersion(9))
-        );
+        let raw = raw_blob(b"RDVX", 9, &[0u8; VAULT_EXPORT_SALT_SIZE], &[0u8; VAULT_EXPORT_NONCE_SIZE], &[0u8; GCM_TAG_SIZE]);
+        assert_eq!(decode(&hex::encode(raw)), Err(VaultExportEnvelopeError::UnsupportedVersion(9)));
     }
 }

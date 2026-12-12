@@ -373,13 +373,14 @@ impl OAuthValidator {
         };
 
         // 4. Role derivation — user store wins when configured.
-        let role = if self.config.map_to_existing_users {
-            match lookup_user(&username) {
-                Some(user) => user.role,
-                None => self.derive_role_from_claims(&token.claims)?,
-            }
-        } else {
-            self.derive_role_from_claims(&token.claims)?
+        let role = match self
+            .config
+            .map_to_existing_users
+            .then(|| lookup_user(&username))
+            .flatten()
+        {
+            Some(user) => user.role,
+            None => self.derive_role_from_claims(&token.claims)?,
         };
 
         // Tenant extraction (Phase: User tenant scoping). Reads the
@@ -421,6 +422,8 @@ impl OAuthValidator {
 mod tests {
     use super::*;
 
+    const NOW: i64 = 1_700_000_000;
+
     fn noop_verifier() -> JwtVerifier {
         Box::new(|_jwk, _input, _sig| Ok(()))
     }
@@ -430,22 +433,14 @@ mod tests {
             enabled: true,
             issuer: "https://id.example.com".to_string(),
             audience: "reddb".to_string(),
-            jwks_url: String::new(),
-            identity_mode: OAuthIdentityMode::SubClaim,
-            role_claim: None,
-            tenant_claim: None,
-            default_role: Role::Read,
             map_to_existing_users: false,
-            accept_bearer: true,
+            ..OAuthConfig::default()
         }
     }
 
     fn base_token(now: i64) -> DecodedJwt {
         DecodedJwt {
-            header: JwtHeader {
-                alg: "RS256".to_string(),
-                kid: Some("k1".to_string()),
-            },
+            header: JwtHeader { alg: "RS256".to_string(), kid: Some("k1".to_string()) },
             claims: JwtClaims {
                 iss: Some("https://id.example.com".to_string()),
                 sub: Some("alice".to_string()),
@@ -460,168 +455,103 @@ mod tests {
         }
     }
 
-    fn seeded_validator() -> OAuthValidator {
-        let v = OAuthValidator::with_verifier(base_config(), noop_verifier());
-        v.set_jwks(vec![Jwk {
-            kid: "k1".to_string(),
-            alg: "RS256".to_string(),
-            key_bytes: Vec::new(),
-        }]);
+    fn validator_with(mutate: impl FnOnce(&mut OAuthConfig)) -> OAuthValidator {
+        let mut config = base_config();
+        mutate(&mut config);
+        let v = OAuthValidator::with_verifier(config, noop_verifier());
+        v.set_jwks(vec![Jwk { kid: "k1".into(), alg: "RS256".into(), key_bytes: Vec::new() }]);
         v
+    }
+
+    fn seeded_validator() -> OAuthValidator {
+        validator_with(|_| {})
     }
 
     #[test]
     fn extract_bearer_case_insensitive() {
         let v = seeded_validator();
-        assert_eq!(
-            v.extract_bearer("Bearer abc.def.ghi").as_deref(),
-            Some("abc.def.ghi")
-        );
+        assert_eq!(v.extract_bearer("Bearer abc.def.ghi").as_deref(), Some("abc.def.ghi"));
         assert_eq!(v.extract_bearer("bearer xyz").as_deref(), Some("xyz"));
         assert!(v.extract_bearer("Basic QQ==").is_none());
     }
 
     #[test]
     fn valid_token_yields_sub_identity() {
-        let v = seeded_validator();
-        let token = base_token(1_700_000_000);
-        let id = v.validate(&token, 1_700_000_000, |_| None).unwrap();
-        assert_eq!(id.username, "alice");
-        assert_eq!(id.role, Role::Read);
+        let id = seeded_validator().validate(&base_token(NOW), NOW, |_| None).unwrap();
+        assert_eq!((id.username.as_str(), id.role), ("alice", Role::Read));
     }
 
     #[test]
     fn issuer_mismatch_rejected() {
-        let v = seeded_validator();
-        let mut token = base_token(1_700_000_000);
-        token.claims.iss = Some("https://evil.example.com".to_string());
-        assert!(matches!(
-            v.validate(&token, 1_700_000_000, |_| None),
-            Err(OAuthError::WrongIssuer { .. })
-        ));
+        let mut token = base_token(NOW);
+        token.claims.iss = Some("https://evil.example.com".into());
+        assert!(matches!(seeded_validator().validate(&token, NOW, |_| None), Err(OAuthError::WrongIssuer { .. })));
     }
 
     #[test]
     fn audience_mismatch_rejected() {
-        let v = seeded_validator();
-        let mut token = base_token(1_700_000_000);
-        token.claims.aud = vec!["other".to_string()];
-        assert!(matches!(
-            v.validate(&token, 1_700_000_000, |_| None),
-            Err(OAuthError::WrongAudience { .. })
-        ));
+        let mut token = base_token(NOW);
+        token.claims.aud = vec!["other".into()];
+        assert!(matches!(seeded_validator().validate(&token, NOW, |_| None), Err(OAuthError::WrongAudience { .. })));
     }
 
     #[test]
     fn expired_token_rejected() {
-        let v = seeded_validator();
-        let mut token = base_token(1_700_000_000);
+        let mut token = base_token(NOW);
         token.claims.exp = Some(1_600_000_000);
-        assert!(matches!(
-            v.validate(&token, 1_700_000_000, |_| None),
-            Err(OAuthError::Expired { .. })
-        ));
+        assert!(matches!(seeded_validator().validate(&token, NOW, |_| None), Err(OAuthError::Expired { .. })));
     }
 
     #[test]
     fn not_yet_valid_rejected() {
-        let v = seeded_validator();
-        let mut token = base_token(1_700_000_000);
+        let mut token = base_token(NOW);
         token.claims.nbf = Some(1_800_000_000);
-        assert!(matches!(
-            v.validate(&token, 1_700_000_000, |_| None),
-            Err(OAuthError::NotYetValid { .. })
-        ));
+        assert!(matches!(seeded_validator().validate(&token, NOW, |_| None), Err(OAuthError::NotYetValid { .. })));
     }
 
     #[test]
     fn missing_jwk_fails_signature() {
         let v = OAuthValidator::with_verifier(base_config(), noop_verifier());
-        // No JWKS seeded.
-        let token = base_token(1_700_000_000);
-        assert!(matches!(
-            v.validate(&token, 1_700_000_000, |_| None),
-            Err(OAuthError::BadSignature(_))
-        ));
+        assert!(matches!(v.validate(&base_token(NOW), NOW, |_| None), Err(OAuthError::BadSignature(_))));
     }
 
     #[test]
     fn role_claim_parses_from_extra() {
-        let mut config = base_config();
-        config.role_claim = Some("role".to_string());
-        let v = OAuthValidator::with_verifier(config, noop_verifier());
-        v.set_jwks(vec![Jwk {
-            kid: "k1".to_string(),
-            alg: "RS256".to_string(),
-            key_bytes: Vec::new(),
-        }]);
-        let mut token = base_token(1_700_000_000);
-        token
-            .claims
-            .extra
-            .insert("role".to_string(), "admin".to_string());
-        let id = v.validate(&token, 1_700_000_000, |_| None).unwrap();
-        assert_eq!(id.role, Role::Admin);
+        let v = validator_with(|c| c.role_claim = Some("role".into()));
+        let mut token = base_token(NOW);
+        token.claims.extra.insert("role".into(), "admin".into());
+        assert_eq!(v.validate(&token, NOW, |_| None).unwrap().role, Role::Admin);
     }
 
     #[test]
     fn claim_field_identity_mode() {
-        let mut config = base_config();
-        config.identity_mode = OAuthIdentityMode::ClaimField("preferred_username".into());
-        let v = OAuthValidator::with_verifier(config, noop_verifier());
-        v.set_jwks(vec![Jwk {
-            kid: "k1".to_string(),
-            alg: "RS256".to_string(),
-            key_bytes: Vec::new(),
-        }]);
-        let mut token = base_token(1_700_000_000);
-        token
-            .claims
-            .extra
-            .insert("preferred_username".into(), "alice.smith".into());
-        let id = v.validate(&token, 1_700_000_000, |_| None).unwrap();
-        assert_eq!(id.username, "alice.smith");
+        let v = validator_with(|c| c.identity_mode = OAuthIdentityMode::ClaimField("preferred_username".into()));
+        let mut token = base_token(NOW);
+        token.claims.extra.insert("preferred_username".into(), "alice.smith".into());
+        assert_eq!(v.validate(&token, NOW, |_| None).unwrap().username, "alice.smith");
     }
 
     #[test]
     fn tenant_claim_extracted_when_configured() {
-        let mut config = base_config();
-        config.tenant_claim = Some("tenant".into());
-        let v = OAuthValidator::with_verifier(config, noop_verifier());
-        v.set_jwks(vec![Jwk {
-            kid: "k1".to_string(),
-            alg: "RS256".to_string(),
-            key_bytes: Vec::new(),
-        }]);
-        let mut token = base_token(1_700_000_000);
+        let v = validator_with(|c| c.tenant_claim = Some("tenant".into()));
+        let mut token = base_token(NOW);
         token.claims.extra.insert("tenant".into(), "acme".into());
-        let id = v.validate(&token, 1_700_000_000, |_| None).unwrap();
-        assert_eq!(id.tenant.as_deref(), Some("acme"));
+        assert_eq!(v.validate(&token, NOW, |_| None).unwrap().tenant.as_deref(), Some("acme"));
     }
 
     #[test]
     fn tenant_absent_when_claim_unconfigured() {
-        let v = seeded_validator();
-        let mut token = base_token(1_700_000_000);
+        let mut token = base_token(NOW);
         token.claims.extra.insert("tenant".into(), "acme".into());
-        let id = v.validate(&token, 1_700_000_000, |_| None).unwrap();
         // tenant_claim is None on base_config -> identity has no tenant.
-        assert!(id.tenant.is_none());
+        assert!(seeded_validator().validate(&token, NOW, |_| None).unwrap().tenant.is_none());
     }
 
     #[test]
     fn tenant_claim_custom_name() {
-        let mut config = base_config();
-        config.tenant_claim = Some("org_id".into());
-        let v = OAuthValidator::with_verifier(config, noop_verifier());
-        v.set_jwks(vec![Jwk {
-            kid: "k1".to_string(),
-            alg: "RS256".to_string(),
-            key_bytes: Vec::new(),
-        }]);
-        let mut token = base_token(1_700_000_000);
+        let v = validator_with(|c| c.tenant_claim = Some("org_id".into()));
+        let mut token = base_token(NOW);
         token.claims.extra.insert("org_id".into(), "globex".into());
-        let id = v.validate(&token, 1_700_000_000, |_| None).unwrap();
-        assert_eq!(id.tenant.as_deref(), Some("globex"));
+        assert_eq!(v.validate(&token, NOW, |_| None).unwrap().tenant.as_deref(), Some("globex"));
     }
 }

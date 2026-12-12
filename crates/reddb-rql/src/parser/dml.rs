@@ -3,7 +3,7 @@
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{
-    AskCacheClause, AskQuery, BinOp, DeleteQuery, Expr, FieldRef, Filter, InsertEntityType,
+    AskCacheClause, AskQuery, BinOp, DeleteQuery, Expr, FieldRef, InsertEntityType,
     InsertQuery, OnConflictAction, OnConflictClause, OrderByClause, QueryExpr, ReturningItem,
     SqlDmlSource, SqlMergeInsert, UpdateQuery, UpdateTarget,
 };
@@ -1096,15 +1096,6 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(idents)
-    }
-
-    /// Parse comma-separated literal values for DML statements
-    fn parse_dml_value_list(&mut self) -> Result<Vec<Value>, ParseError> {
-        self.parse_dml_expr_list()?
-            .into_iter()
-            .map(fold_expr_to_value)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|msg| ParseError::new(msg, self.position()))
     }
 
     pub(super) fn parse_dml_expr_list(&mut self) -> Result<Vec<Expr>, ParseError> {

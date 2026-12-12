@@ -1,9 +1,326 @@
+use reddb_server::auth::vault::{KeyPair, Vault, VaultState};
 use reddb_server::storage::compact::{
     compact_paged, recover_paged_wal, salvage_paged_collections, salvage_paged_indexes,
     scrub_paged, scrub_paged_trees,
 };
 use reddb_server::storage::engine::{BTree, Page, PageType, Pager, PagerConfig, HEADER_SIZE};
+use reddb_server::storage::wal::{WalReader, WalRecord, WalWriter};
+use reddb_server::storage::{
+    EntityData, EntityId, UnifiedEntity, UnifiedStore, UnifiedStoreConfig,
+};
+use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+use reddb_types::Value;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const PAGE_BYTES: u64 = 16_384;
+const BUDGET_64M: usize = 64 * 1024 * 1024;
+const VAULT_ENV_KEYS: [&str; 4] = [
+    "REDDB_CERTIFICATE",
+    "REDDB_CERTIFICATE_FILE",
+    "REDDB_VAULT_PASSPHRASE",
+    "REDDB_VAULT_PASSPHRASE_FILE",
+];
+
+fn open_ro_pager(path: &Path) -> Pager {
+    Pager::open(
+        path,
+        PagerConfig {
+            read_only: true,
+            create: false,
+            ..PagerConfig::default()
+        },
+    )
+    .expect("read-only pager")
+}
+
+fn open_disk_pager(path: &Path) -> Pager {
+    Pager::open(
+        path,
+        PagerConfig {
+            disk_residency: true,
+            ..PagerConfig::default()
+        },
+    )
+    .expect("disk-resident pager")
+}
+
+fn resident_opts(path: impl Into<PathBuf>) -> RedDBOptions {
+    RedDBOptions::persistent(path)
+        .with_memory_budget(BUDGET_64M)
+        .with_bounded_disk_residency(true)
+}
+
+fn open_resident(path: impl Into<PathBuf>) -> RedDBRuntime {
+    RedDBRuntime::with_options(resident_opts(path)).expect("resident runtime")
+}
+
+fn exec_all(rt: &RedDBRuntime, queries: &[&str]) {
+    for query in queries {
+        rt.execute_query(query)
+            .unwrap_or_else(|error| panic!("{query}: {error}"));
+    }
+}
+
+fn query_col(rt: &RedDBRuntime, sql: &str, col: &str) -> String {
+    rt.execute_query(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .result
+        .records[0]
+        .get(col)
+        .expect(col)
+        .display_string()
+}
+
+fn query_one_col(rt: &RedDBRuntime, sql: &str, col: &str) -> String {
+    let out = rt
+        .execute_query(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert_eq!(out.result.records.len(), 1, "{sql}");
+    out.result.records[0].get(col).expect(col).display_string()
+}
+
+fn assert_uses_index(rt: &RedDBRuntime, sql: &str) {
+    let explain = rt.explain_query(sql).expect("explain query");
+    let mut nodes = vec![&explain.logical_plan.root];
+    let mut indexed = false;
+    while let Some(node) = nodes.pop() {
+        indexed |= node.operator == "index_seek";
+        nodes.extend(&node.children);
+    }
+    assert!(
+        indexed,
+        "query must use secondary index: {:?}",
+        explain.logical_plan.root
+    );
+}
+
+fn flip_byte_at(path: &Path, offset: u64, mask: u8) {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open for byte flip");
+    file.seek(SeekFrom::Start(offset)).expect("seek");
+    let mut byte = [0];
+    file.read_exact(&mut byte).expect("read byte");
+    file.seek(SeekFrom::Current(-1)).expect("rewind");
+    file.write_all(&[byte[0] ^ mask])
+        .expect("write flipped byte");
+    file.sync_all().expect("sync byte flip");
+}
+
+fn damage_page(path: &Path, page_id: u32) {
+    flip_byte_at(path, u64::from(page_id) * PAGE_BYTES + 100, 1);
+}
+
+fn catalog_resume(pager: &Pager) -> reddb_file::native_resume::CatalogResume {
+    let catalog = pager.read_manifest_page().expect("catalog");
+    reddb_file::native_resume::decode_catalog_resume(catalog.content())
+        .expect("decode catalog resume")
+        .expect("disk catalog resume")
+}
+
+fn first_root(pager: &Pager) -> u32 {
+    let page = pager.read_manifest_page().expect("catalog");
+    let mut offset = reddb_file::METADATA_HEADER_BYTES;
+    reddb_file::decode_native_paged_collection_root(page.content(), &mut offset)
+        .expect("first root")
+        .root_page
+}
+
+fn collection_root(pager: &Pager, name: &str) -> u32 {
+    let catalog = pager.read_manifest_page().expect("catalog");
+    let header = reddb_file::decode_native_paged_metadata_header(catalog.content())
+        .expect("catalog header")
+        .expect("native header");
+    let mut offset = reddb_file::METADATA_HEADER_BYTES;
+    (0..header.collection_count)
+        .map(|_| {
+            reddb_file::decode_native_paged_collection_root(catalog.content(), &mut offset)
+                .expect("collection root")
+        })
+        .find(|entry| entry.collection == name)
+        .expect("matching collection")
+        .root_page
+}
+
+fn write_catalog(pager: &Pager, roots: &[(&str, u32)], cross_ref: Option<(u64, u64, u32, &str)>) {
+    let mut metadata = Vec::new();
+    reddb_file::encode_native_paged_metadata_header(
+        &mut metadata,
+        reddb_file::NativePagedMetadataHeader {
+            format_version: 11,
+            collection_count: roots.len() as u32,
+        },
+    );
+    for &(name, root) in roots {
+        reddb_file::encode_native_paged_collection_root(&mut metadata, name, root);
+    }
+    let ref_count: u32 = u32::from(cross_ref.is_some());
+    metadata.extend_from_slice(&ref_count.to_le_bytes());
+    if let Some((from, to, kind, col)) = cross_ref {
+        reddb_file::encode_native_paged_cross_ref(&mut metadata, from, to, kind, col);
+    }
+    let mut page = Page::new(PageType::Header, 1);
+    page.content_mut()[..metadata.len()].copy_from_slice(&metadata);
+    pager.write_page(1, page).expect("write catalog");
+    pager.sync().expect("sync catalog");
+}
+
+fn insert_int_row(store: &UnifiedStore, col: &str, id: u64, value: i64) {
+    store
+        .insert_auto(
+            col,
+            UnifiedEntity::table_row(EntityId::new(id), col, id, vec![Value::Integer(value)]),
+        )
+        .expect("insert row");
+}
+
+fn assert_int_rows(store: &UnifiedStore, col: &str, expected: &[(u64, i64)]) {
+    for &(id, value) in expected {
+        assert_eq!(
+            store
+                .get(col, EntityId::new(id))
+                .expect("expected row")
+                .data
+                .as_row()
+                .expect("row data")
+                .columns,
+            vec![Value::Integer(value)]
+        );
+    }
+}
+
+fn seed_two_rows(path: &Path, config: Option<UnifiedStoreConfig>) {
+    let store = match config {
+        Some(cfg) => UnifiedStore::open_with_config(path, cfg),
+        None => UnifiedStore::open(path),
+    }
+    .expect("open store");
+    insert_int_row(&store, "rows", 1, 10);
+    store.persist().expect("persist row 1");
+    insert_int_row(&store, "rows", 2, 20);
+}
+
+fn write_wal_tx(wal: &Path, tx_id: u64, writes: &[(u32, Vec<u8>)], commit: bool) -> u64 {
+    let mut writer = WalWriter::open(wal).expect("open WAL");
+    writer.append(&WalRecord::Begin { tx_id }).expect("begin");
+    for (page_id, data) in writes {
+        writer
+            .append(&WalRecord::PageWrite {
+                tx_id,
+                page_id: *page_id,
+                data: data.clone(),
+            })
+            .expect("page write");
+    }
+    let lsn = if commit {
+        writer.append(&WalRecord::Commit { tx_id }).expect("commit")
+    } else {
+        writer.current_lsn()
+    };
+    writer.sync().expect("sync WAL");
+    lsn
+}
+
+fn seed_vault(pager: &Pager, key: &str, value: String) -> String {
+    let certificate = KeyPair::generate().certificate_hex();
+    let vault = Vault::with_certificate(pager, &certificate).expect("vault");
+    let mut state = VaultState {
+        bootstrapped: true,
+        ..VaultState::default()
+    };
+    state.kv.insert(key.into(), value);
+    vault.save(pager, &state).expect("save vault");
+    certificate
+}
+
+fn run_vault_child(
+    test_name: &str,
+    source: &Path,
+    dest: &Path,
+    source_env: &str,
+    dest_env: &str,
+    cert: Option<&str>,
+    extra_env: Option<(&str, &str)>,
+    clear_extra: Option<&str>,
+) {
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test exe"));
+    child
+        .args(["--exact", test_name, "--nocapture"])
+        .env(source_env, source)
+        .env(dest_env, dest);
+    for key in VAULT_ENV_KEYS {
+        child.env_remove(key);
+    }
+    if let Some(key) = clear_extra {
+        child.env_remove(key);
+    }
+    if let Some(c) = cert {
+        child.env("REDDB_CERTIFICATE", c);
+    }
+    if let Some((k, v)) = extra_env {
+        child.env(k, v);
+    }
+    let output = child.output().expect("spawn child");
+    assert!(
+        output.status.success(),
+        "{test_name}: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+fn assert_recover_rejected(
+    source: &Path,
+    dest: &Path,
+    source_before: &[u8],
+    wal: Option<(&Path, &[u8])>,
+) -> String {
+    let err = recover_paged_wal(source, dest).expect_err("expected recovery rejection");
+    assert!(!dest.join(source.file_name().expect("file name")).exists());
+    assert_eq!(std::fs::read(source).expect("read source"), source_before);
+    if let Some((wal_path, wal_before)) = wal {
+        assert_eq!(std::fs::read(wal_path).expect("read WAL"), wal_before);
+    }
+    err.to_string()
+}
+
+fn leaf_u64_keys(page: &Page, expected_key_len: usize) -> Vec<u64> {
+    let bytes = page.as_bytes();
+    (0..usize::from(page.cell_count()))
+        .map(|i| {
+            let slot = HEADER_SIZE + 8 + i * 2;
+            let cell = u16::from_le_bytes([bytes[slot], bytes[slot + 1]]) as usize;
+            let key_len = u16::from_le_bytes([bytes[cell], bytes[cell + 1]]) as usize;
+            assert_eq!(key_len, expected_key_len);
+            u64::from_be_bytes(bytes[cell + 4..cell + 12].try_into().expect("u64 key"))
+        })
+        .collect()
+}
+
+fn flip_first_hex_after(text: &mut String, marker: &str) {
+    let pos = text.find(marker).expect("marker") + marker.len();
+    let replacement = if &text[pos..pos + 1] == "0" { "1" } else { "0" };
+    text.replace_range(pos..pos + 1, replacement);
+}
+
+fn seed_records_table(path: &Path, indexes: &[&str], row_count: i64, extra: &[&str]) {
+    let rt = open_resident(path);
+    exec_all(&rt, &["CREATE TABLE records (id INT, value TEXT)"]);
+    exec_all(&rt, indexes);
+    for id in 0..row_count {
+        exec_all(
+            &rt,
+            &[&format!(
+                "INSERT INTO records (id, value) VALUES ({id}, 'value-{id}')"
+            )],
+        );
+    }
+    exec_all(&rt, extra);
+    rt.graceful_shutdown(false).expect("shutdown");
+}
 
 fn payload(id: u64) -> Vec<u8> {
     if !id.is_multiple_of(100) {
@@ -20,58 +337,19 @@ fn payload(id: u64) -> Vec<u8> {
         .collect()
 }
 
-fn recovery_page_fixture(path: &std::path::Path) -> (u32, Page) {
-    use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore};
-    use reddb_types::Value;
+fn recovery_page_fixture(path: &Path) -> (u32, Page) {
     {
-        let store = UnifiedStore::open(path).unwrap();
-        store
-            .insert_auto(
-                "rows",
-                UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![Value::Integer(17)]),
-            )
-            .unwrap();
-        store.persist().unwrap();
+        let store = UnifiedStore::open(path).expect("open fixture");
+        insert_int_row(&store, "rows", 1, 17);
+        store.persist().expect("persist fixture");
     }
-    let pager = Pager::open_default(path).unwrap();
-    let catalog = pager.read_manifest_page().unwrap();
-    let header = reddb_file::decode_native_paged_metadata_header(catalog.content())
-        .unwrap()
-        .unwrap();
-    let mut offset = reddb_file::METADATA_HEADER_BYTES;
-    let root = (0..header.collection_count)
-        .map(|_| {
-            reddb_file::decode_native_paged_collection_root(catalog.content(), &mut offset).unwrap()
-        })
-        .find(|entry| entry.collection == "rows")
-        .unwrap()
-        .root_page;
-    (root, pager.read_page(root).unwrap())
+    let pager = Pager::open_default(path).expect("pager");
+    let root = collection_root(&pager, "rows");
+    (root, pager.read_page(root).expect("read root"))
 }
 
-fn damage_page(path: &std::path::Path, page_id: u32) {
-    use std::io::{Read, Seek, SeekFrom, Write};
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .unwrap();
-    file.seek(SeekFrom::Start(u64::from(page_id) * 16384 + 100))
-        .unwrap();
-    let mut byte = [0];
-    file.read_exact(&mut byte).unwrap();
-    file.seek(SeekFrom::Current(-1)).unwrap();
-    file.write_all(&[byte[0] ^ 1]).unwrap();
-    file.sync_all().unwrap();
-}
-
-fn authorize_fixture_dwb(
-    path: &std::path::Path,
-    frame: &[u8],
-    phase: reddb_file::file_format::DwbPhase,
-) {
+fn authorize_fixture_dwb(path: &Path, frame: &[u8], phase: reddb_file::file_format::DwbPhase) {
     use reddb_file::{file_format as f, PAGED_SUPERBLOCK_SLOT_SIZE};
-    use std::io::{Seek, SeekFrom, Write};
     let bytes = std::fs::read(path).expect("fixture headers");
     let selected = reddb_file::select_paged_superblock(&bytes).expect("valid fixture superblock");
     let start = selected.copy_index * PAGED_SUPERBLOCK_SLOT_SIZE;
@@ -101,27 +379,20 @@ fn authorize_fixture_dwb(
     }
 }
 
-fn assert_recovered_fixture(path: &std::path::Path) {
-    use reddb_server::storage::{EntityId, UnifiedStore};
-    use reddb_types::Value;
+fn assert_recovered_fixture(path: &Path) {
     for _ in 0..2 {
-        let store = UnifiedStore::open(path).unwrap();
-        assert_eq!(
-            store
-                .get("rows", EntityId::new(1))
-                .unwrap()
-                .data
-                .as_row()
-                .unwrap()
-                .columns,
-            vec![Value::Integer(17)]
-        );
+        let store = UnifiedStore::open(path).expect("open recovered fixture");
+        assert_int_rows(&store, "rows", &[(1, 17)]);
     }
 }
 
 #[test]
 fn recover_pending_double_write_repairs_only_the_staged_copy() {
-    use std::io::{Seek, SeekFrom, Write};
+    use reddb_engine::storage::pager_io::{
+        dwb_zone_offset, DWB_ZONE_START_PAGE, FIRST_ALLOCATABLE_PAGE,
+    };
+    use reddb_file::file_format::DwbPhase;
+
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.rdb");
     let (root, page) = recovery_page_fixture(&source);
@@ -139,14 +410,12 @@ fn recover_pending_double_write_repairs_only_the_staged_copy() {
             .write(true)
             .open(&source)
             .unwrap();
-        file.seek(SeekFrom::Start(
-            u64::from(reddb_engine::storage::pager_io::DWB_ZONE_START_PAGE) * 16384,
-        ))
-        .unwrap();
+        file.seek(SeekFrom::Start(u64::from(DWB_ZONE_START_PAGE) * PAGE_BYTES))
+            .unwrap();
         file.write_all(&frame).unwrap();
         file.sync_all().unwrap();
     }
-    authorize_fixture_dwb(&source, &frame, reddb_file::file_format::DwbPhase::Ready);
+    authorize_fixture_dwb(&source, &frame, DwbPhase::Ready);
     damage_page(&source, root);
     let before = std::fs::read(&source).unwrap();
     let output = directory.path().join("recovered");
@@ -157,23 +426,18 @@ fn recover_pending_double_write_repairs_only_the_staged_copy() {
     );
     assert_eq!(std::fs::read(&source).unwrap(), before);
     assert_recovered_fixture(&output.join("source.rdb"));
-    for phase in [
-        reddb_file::file_format::DwbPhase::Preparing,
-        reddb_file::file_format::DwbPhase::Consumed,
-    ] {
+
+    for phase in [DwbPhase::Preparing, DwbPhase::Consumed] {
         // A crash can interrupt staging before homes are eligible, or clearing
         // after both Consumed headers. Neither phase may replay partial bytes.
         let mut interrupted = before.clone();
-        let offset = root as usize * 16384;
-        interrupted[offset..offset + 16384].copy_from_slice(page.as_bytes());
-        let start = reddb_engine::storage::pager_io::dwb_zone_offset() as usize;
-        if phase == reddb_file::file_format::DwbPhase::Preparing {
+        let offset = root as usize * PAGE_BYTES as usize;
+        interrupted[offset..offset + PAGE_BYTES as usize].copy_from_slice(page.as_bytes());
+        let start = dwb_zone_offset() as usize;
+        if phase == DwbPhase::Preparing {
             interrupted[start + 17..start + frame.len()].fill(0);
         } else {
-            let mut clear = Page::new(
-                PageType::Header,
-                reddb_engine::storage::pager_io::DWB_ZONE_START_PAGE,
-            );
+            let mut clear = Page::new(PageType::Header, DWB_ZONE_START_PAGE);
             clear.update_checksum();
             interrupted[start..start + 17].copy_from_slice(&clear.as_bytes()[..17]);
         }
@@ -186,13 +450,14 @@ fn recover_pending_double_write_repairs_only_the_staged_copy() {
         assert!(std::fs::read(&input).expect("source retained") == evidence);
         assert_recovered_fixture(&output.join(input.file_name().expect("source name")));
     }
+
     assert_eq!(
         u64::from(tail.page_id()) + 1,
-        before.len() as u64 / 16384,
+        before.len() as u64 / PAGE_BYTES,
         "DWB must include the torn final catalog page"
     );
     let mut partial = before.clone();
-    partial.truncate(tail.page_id() as usize * 16384 + 1024);
+    partial.truncate(tail.page_id() as usize * PAGE_BYTES as usize + 1024);
     let partial_source = directory.path().join("partial.rdb");
     std::fs::write(&partial_source, &partial).unwrap();
     let partial_output = directory.path().join("partial-recovered");
@@ -200,104 +465,82 @@ fn recover_pending_double_write_repairs_only_the_staged_copy() {
         .expect("restore a torn final page from DWB");
     assert_eq!(std::fs::read(&partial_source).unwrap(), partial);
     assert_recovered_fixture(&partial_output.join("partial.rdb"));
+
     let mut unsupported = partial;
-    for id in reddb_engine::storage::pager_io::DWB_ZONE_START_PAGE
-        ..reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE
-    {
-        let mut page = Page::new(PageType::Header, id);
-        page.update_checksum();
-        let offset = id as usize * 16384;
-        unsupported[offset..offset + 16384].copy_from_slice(page.as_bytes());
+    for id in DWB_ZONE_START_PAGE..FIRST_ALLOCATABLE_PAGE {
+        let mut clear = Page::new(PageType::Header, id);
+        clear.update_checksum();
+        let offset = id as usize * PAGE_BYTES as usize;
+        unsupported[offset..offset + PAGE_BYTES as usize].copy_from_slice(clear.as_bytes());
     }
     let missing_image = directory.path().join("missing-image.rdb");
     std::fs::write(&missing_image, &unsupported).unwrap();
-    let missing_wal = reddb_file::unified_wal_path(&missing_image);
-    {
-        use reddb_server::storage::wal::{WalRecord, WalWriter};
-        let mut writer = WalWriter::open(&missing_wal).unwrap();
-        writer.append(&WalRecord::Begin { tx_id: 999 }).unwrap();
-        writer.sync().unwrap();
-    }
-    let missing_output = directory.path().join("missing-image-output");
-    assert!(recover_paged_wal(&missing_image, &missing_output).is_err());
-    assert!(!missing_output.join("missing-image.rdb").exists());
-    assert_eq!(std::fs::read(&missing_image).unwrap(), unsupported);
+    write_wal_tx(
+        &reddb_file::unified_wal_path(&missing_image),
+        999,
+        &[],
+        false,
+    );
+    assert_recover_rejected(
+        &missing_image,
+        &directory.path().join("missing-image-output"),
+        &unsupported,
+        None,
+    );
 
     let mut invalid = before.clone();
-    invalid[reddb_engine::storage::pager_io::DWB_ZONE_START_PAGE as usize * 16384 + 20] ^= 1;
+    invalid[DWB_ZONE_START_PAGE as usize * PAGE_BYTES as usize + 20] ^= 1;
     let corrupted = directory.path().join("corrupt-frame.rdb");
     std::fs::write(&corrupted, &invalid).unwrap();
-    let output = directory.path().join("corrupt-output");
-    assert!(recover_paged_wal(&corrupted, &output).is_err());
-    assert!(!output.join("corrupt-frame.rdb").exists());
-    assert_eq!(std::fs::read(corrupted).unwrap(), invalid);
+    assert_recover_rejected(
+        &corrupted,
+        &directory.path().join("corrupt-output"),
+        &invalid,
+        None,
+    );
+
     let mut duplicate = before;
-    let frame =
+    let dup_frame =
         reddb_file::encode_paged_dwb_frame([(root, page.as_bytes()), (root, page.as_bytes())]);
-    let offset = reddb_engine::storage::pager_io::DWB_ZONE_START_PAGE as usize * 16384;
-    duplicate[offset..offset + frame.len()].copy_from_slice(&frame);
+    let offset = DWB_ZONE_START_PAGE as usize * PAGE_BYTES as usize;
+    duplicate[offset..offset + dup_frame.len()].copy_from_slice(&dup_frame);
     let duplicate_source = directory.path().join("duplicate.rdb");
     std::fs::write(&duplicate_source, &duplicate).unwrap();
-    let output = directory.path().join("duplicate-output");
-    assert!(recover_paged_wal(&duplicate_source, &output).is_err());
-    assert!(!output.join("duplicate.rdb").exists());
-    assert_eq!(std::fs::read(duplicate_source).unwrap(), duplicate);
+    assert_recover_rejected(
+        &duplicate_source,
+        &directory.path().join("duplicate-output"),
+        &duplicate,
+        None,
+    );
 }
 
 #[test]
 fn recovery_refuses_stale_legacy_pager_wal_without_losing_newer_data() {
-    use reddb_server::storage::wal::{WalRecord, WalWriter};
-    use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore};
-    use reddb_types::Value;
-
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.rdb");
     let (root, old_page) = recovery_page_fixture(&source);
     {
         let store = UnifiedStore::open(&source).unwrap();
-        let newer = UnifiedEntity::table_row(EntityId::new(2), "rows", 2, vec![Value::Integer(29)]);
-        store.insert_auto("rows", newer).unwrap();
+        insert_int_row(&store, "rows", 2, 29);
         store.persist().unwrap();
     }
     let wal = reddb_file::pager_legacy_wal_path(&source);
-    {
-        let mut writer = WalWriter::open(&wal).unwrap();
-        writer.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
-        writer
-            .append(&WalRecord::PageWrite {
-                tx_id: 1,
-                page_id: root,
-                data: old_page.as_bytes().to_vec(),
-            })
-            .unwrap();
-        writer.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
-        writer.sync().unwrap();
-    }
+    write_wal_tx(&wal, 1, &[(root, old_page.as_bytes().to_vec())], true);
     let before = std::fs::read(&source).unwrap();
     let wal_before = std::fs::read(&wal).unwrap();
-    let destination = directory.path().join("rejected");
-    assert!(recover_paged_wal(&source, &destination).is_err());
-    assert!(!destination.join("source.rdb").exists());
-    assert_eq!(std::fs::read(&source).unwrap(), before);
-    assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
+    assert_recover_rejected(
+        &source,
+        &directory.path().join("rejected"),
+        &before,
+        Some((&wal, &wal_before)),
+    );
     std::fs::remove_file(&wal).unwrap();
     let store = UnifiedStore::open(&source).unwrap();
-    assert_eq!(
-        store
-            .get("rows", EntityId::new(2))
-            .unwrap()
-            .data
-            .as_row()
-            .unwrap()
-            .columns,
-        vec![Value::Integer(29)]
-    );
+    assert_int_rows(&store, "rows", &[(2, 29)]);
 }
 
 #[test]
 fn recovery_refuses_unmaterialized_multimodel_wal_without_changing_source() {
-    use reddb_server::storage::wal::{WalRecord, WalWriter};
-
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.rdb");
     recovery_page_fixture(&source);
@@ -328,29 +571,24 @@ fn recovery_refuses_unmaterialized_multimodel_wal_without_changing_source() {
         }
         let before = std::fs::read(&source).unwrap();
         let wal_before = std::fs::read(&wal).unwrap();
-        let destination = directory.path().join(name);
-        recover_paged_wal(&source, &destination).expect_err("runtime data has no base state");
-        assert!(!destination.join("source.rdb").exists());
-        assert_eq!(std::fs::read(&source).unwrap(), before);
-        assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
+        assert_recover_rejected(
+            &source,
+            &directory.path().join(name),
+            &before,
+            Some((&wal, &wal_before)),
+        );
         std::fs::remove_file(&wal).unwrap();
     }
 }
 
 #[test]
 fn pending_multimodel_wal_child() {
-    use reddb_server::{RedDBOptions, RedDBRuntime};
     let Some(path) = std::env::var_os("REDDB_TEST_MULTIMODEL_WAL_PATH") else {
         return;
     };
-    let runtime = RedDBRuntime::with_options(
-        RedDBOptions::persistent(std::path::PathBuf::from(path))
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_bounded_disk_residency(true),
-    )
-    .unwrap();
-    let queries = if std::env::var_os("REDDB_TEST_PROBABILISTIC_BEFORE_DDL").is_some() {
-        [
+    let runtime = open_resident(PathBuf::from(path));
+    let queries: &[&str] = if std::env::var_os("REDDB_TEST_PROBABILISTIC_BEFORE_DDL").is_some() {
+        &[
             "HLL ADD visitors 'alice' 'bob' 'carol'",
             "SKETCH ADD frequencies 'red' 3",
             "FILTER ADD seen 'alice'",
@@ -358,7 +596,7 @@ fn pending_multimodel_wal_child() {
             "INSERT INTO embeddings VECTOR (embedding, content) VALUES ([1, 0], 'alice')",
         ]
     } else {
-        [
+        &[
             "DROP HLL obsolete_hll",
             "INSERT INTO embeddings VECTOR (embedding, content) VALUES ([1, 0], 'alice')",
             "HLL ADD visitors 'alice' 'bob' 'carol'",
@@ -366,11 +604,7 @@ fn pending_multimodel_wal_child() {
             "FILTER ADD seen 'alice'",
         ]
     };
-    for query in queries {
-        runtime
-            .execute_query(query)
-            .unwrap_or_else(|error| panic!("{query}: {error}"));
-    }
+    exec_all(&runtime, queries);
     std::process::exit(0);
 }
 
@@ -385,25 +619,20 @@ fn recover_multimodel_wal_after_catalog_checkpoint() {
 }
 
 fn run_multimodel_wal_recovery(probabilistic_before_ddl: bool) {
-    use reddb_server::{RedDBOptions, RedDBRuntime};
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("multimodel.rdb");
-    let options = RedDBOptions::persistent(&source)
-        .with_memory_budget(64 * 1024 * 1024)
-        .with_bounded_disk_residency(true);
     {
-        let runtime = RedDBRuntime::with_options(options).unwrap();
-        for query in [
-            "CREATE HLL visitors",
-            "CREATE HLL obsolete_hll",
-            "CREATE SKETCH frequencies",
-            "CREATE FILTER seen",
-            "CREATE COLLECTION embeddings KIND vector.turbo DIM 2 METRIC cosine",
-        ] {
-            runtime
-                .execute_query(query)
-                .unwrap_or_else(|error| panic!("{query}: {error}"));
-        }
+        let runtime = open_resident(&source);
+        exec_all(
+            &runtime,
+            &[
+                "CREATE HLL visitors",
+                "CREATE HLL obsolete_hll",
+                "CREATE SKETCH frequencies",
+                "CREATE FILTER seen",
+                "CREATE COLLECTION embeddings KIND vector.turbo DIM 2 METRIC cosine",
+            ],
+        );
         runtime.checkpoint().unwrap();
         runtime.graceful_shutdown(false).unwrap();
     }
@@ -423,17 +652,26 @@ fn run_multimodel_wal_recovery(probabilistic_before_ddl: bool) {
     let wal = reddb_file::unified_wal_path(&source);
     let before = std::fs::read(&source).unwrap();
     let wal_before = std::fs::read(&wal).unwrap();
-    let records: Vec<_> = reddb_server::storage::wal::WalReader::open(&wal)
+    let records: Vec<_> = WalReader::open(&wal)
         .unwrap()
         .iter()
         .map(|record| record.unwrap().1)
         .collect();
-    assert!(records.iter().any(|record| matches!(
-        record,
-        reddb_server::storage::wal::WalRecord::VectorInsert { .. }
-    )));
+    assert!(records
+        .iter()
+        .any(|record| matches!(record, WalRecord::VectorInsert { .. })));
     for kind in 1..=3 {
-        assert!(records.iter().any(|record| matches!(record, reddb_server::storage::wal::WalRecord::ProbabilisticDelta { kind: found, operation: 1, .. } if *found == kind)), "kind {kind}");
+        assert!(
+            records.iter().any(|record| matches!(
+                record,
+                WalRecord::ProbabilisticDelta {
+                    kind: found,
+                    operation: 1,
+                    ..
+                } if *found == kind
+            )),
+            "kind {kind}"
+        );
     }
     let snapshot = reddb_file::support_dir_for(&source).join("snapshots/embeddings.tv");
     // Synthesize a legacy empty cache so recovery still validates and retires
@@ -447,27 +685,30 @@ fn run_multimodel_wal_recovery(probabilistic_before_ddl: bool) {
     assert_eq!(std::fs::read(&source).unwrap(), before);
     assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
     assert_eq!(std::fs::read(&snapshot).unwrap(), snapshot_before);
+
     let mut damaged_snapshot = snapshot_before.clone();
     *damaged_snapshot.last_mut().unwrap() ^= 1;
     std::fs::write(&snapshot, &damaged_snapshot).unwrap();
-    let bad_snapshot_output = directory.path().join("bad-snapshot");
-    assert!(recover_paged_wal(&source, &bad_snapshot_output).is_err());
-    assert!(!bad_snapshot_output.join("multimodel.rdb").exists());
-    assert_eq!(std::fs::read(&source).unwrap(), before);
-    assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
+    assert_recover_rejected(
+        &source,
+        &directory.path().join("bad-snapshot"),
+        &before,
+        Some((&wal, &wal_before)),
+    );
     assert_eq!(std::fs::read(&snapshot).unwrap(), damaged_snapshot);
     std::fs::write(&snapshot, &snapshot_before).unwrap();
+
     let wrong_vector = records
         .iter()
         .find_map(|record| match record {
-            reddb_server::storage::wal::WalRecord::VectorInsert {
+            WalRecord::VectorInsert {
                 collection,
                 entity_id,
                 vector,
             } => {
                 let mut vector = vector.clone();
                 vector[0] += 0.5;
-                Some(reddb_server::storage::wal::WalRecord::VectorInsert {
+                Some(WalRecord::VectorInsert {
                     collection: collection.clone(),
                     entity_id: *entity_id,
                     vector,
@@ -477,46 +718,29 @@ fn run_multimodel_wal_recovery(probabilistic_before_ddl: bool) {
         })
         .unwrap();
     {
-        let mut writer = reddb_server::storage::wal::WalWriter::open(&wal).unwrap();
+        let mut writer = WalWriter::open(&wal).unwrap();
         writer.append(&wrong_vector).unwrap();
         writer.sync().unwrap();
     }
     let mismatched_wal = std::fs::read(&wal).unwrap();
-    let mismatch_output = directory.path().join("mismatched-vector");
-    assert!(recover_paged_wal(&source, &mismatch_output).is_err());
-    assert!(!mismatch_output.join("multimodel.rdb").exists());
-    assert_eq!(std::fs::read(&source).unwrap(), before);
-    assert_eq!(std::fs::read(&wal).unwrap(), mismatched_wal);
+    assert_recover_rejected(
+        &source,
+        &directory.path().join("mismatched-vector"),
+        &before,
+        Some((&wal, &mismatched_wal)),
+    );
     std::fs::write(&wal, &wal_before).unwrap();
-    let recovered = RedDBOptions::persistent(destination.join("multimodel.rdb"))
-        .with_memory_budget(64 * 1024 * 1024)
-        .with_bounded_disk_residency(true);
+
+    let recovered = resident_opts(destination.join("multimodel.rdb"));
     for _ in 0..2 {
         let runtime = RedDBRuntime::with_options(recovered.clone()).unwrap();
-        let count = runtime.execute_query("HLL COUNT visitors").unwrap();
+        assert_eq!(query_col(&runtime, "HLL COUNT visitors", "count"), "3");
         assert_eq!(
-            count.result.records[0]
-                .get("count")
-                .unwrap()
-                .display_string(),
+            query_col(&runtime, "SKETCH COUNT frequencies 'red'", "estimate"),
             "3"
         );
-        let sketch = runtime
-            .execute_query("SKETCH COUNT frequencies 'red'")
-            .unwrap();
         assert_eq!(
-            sketch.result.records[0]
-                .get("estimate")
-                .unwrap()
-                .display_string(),
-            "3"
-        );
-        let filter = runtime.execute_query("FILTER CHECK seen 'alice'").unwrap();
-        assert_eq!(
-            filter.result.records[0]
-                .get("exists")
-                .unwrap()
-                .display_string(),
+            query_col(&runtime, "FILTER CHECK seen 'alice'", "exists"),
             "true"
         );
         assert!(runtime.execute_query("HLL COUNT obsolete_hll").is_err());
@@ -531,7 +755,7 @@ fn run_multimodel_wal_recovery(probabilistic_before_ddl: bool) {
                     .result
                     .records
                     .iter()
-                    .any(|row| row.get("content") == Some(&reddb_types::Value::text("alice"))),
+                    .any(|row| row.get("content") == Some(&Value::text("alice"))),
                 "{mode}"
             );
         }
@@ -542,7 +766,6 @@ fn run_multimodel_wal_recovery(probabilistic_before_ddl: bool) {
 
 #[test]
 fn recover_interrupted_engine_checkpoint_from_committed_wal() {
-    use reddb_server::storage::wal::{WalRecord, WalWriter};
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.rdb");
     let (root, page) = recovery_page_fixture(&source);
@@ -552,59 +775,32 @@ fn recover_interrupted_engine_checkpoint_from_committed_wal() {
     };
     assert_ne!(root, tail.page_id());
     let wal = reddb_file::engine_wal_path(&source);
-    let checkpoint_lsn;
-    {
-        let mut writer = WalWriter::open(&wal).unwrap();
-        let mut obsolete_page = page.clone();
-        obsolete_page.set_cell_count(0);
-        obsolete_page.update_checksum();
-        let mut latest_page = page.clone();
-        // The content is the published generation; only its stale checksum
-        // needs refreshing during physical redo.
-        latest_page.as_bytes_mut()[28] ^= 1;
-        assert!(
-            latest_page.verify_checksum().is_err(),
-            "engine WAL captures pages before checksum refresh"
-        );
-        writer.append(&WalRecord::Begin { tx_id: 7 }).unwrap();
-        writer
-            .append(&WalRecord::PageWrite {
-                tx_id: 7,
-                page_id: root,
-                data: obsolete_page.as_bytes().to_vec(),
-            })
-            .unwrap();
-        writer
-            .append(&WalRecord::PageWrite {
-                tx_id: 7,
-                page_id: root,
-                data: latest_page.as_bytes().to_vec(),
-            })
-            .unwrap();
-        writer
-            .append(&WalRecord::PageWrite {
-                tx_id: 7,
-                page_id: tail.page_id(),
-                data: tail.as_bytes().to_vec(),
-            })
-            .unwrap();
-        checkpoint_lsn = writer.append(&WalRecord::Commit { tx_id: 7 }).unwrap();
-        writer.append(&WalRecord::Begin { tx_id: 8 }).unwrap();
-        writer
-            .append(&WalRecord::PageWrite {
-                tx_id: 8,
-                page_id: root,
-                data: obsolete_page.as_bytes().to_vec(),
-            })
-            .unwrap();
-        writer.sync().unwrap();
-    }
-    {
-        let pager = Pager::open_default(&source).unwrap();
-        pager
-            .set_checkpoint_in_progress(true, checkpoint_lsn)
-            .unwrap();
-    }
+    let mut obsolete_page = page.clone();
+    obsolete_page.set_cell_count(0);
+    obsolete_page.update_checksum();
+    let mut latest_page = page.clone();
+    // The content is the published generation; only its stale checksum
+    // needs refreshing during physical redo.
+    latest_page.as_bytes_mut()[28] ^= 1;
+    assert!(
+        latest_page.verify_checksum().is_err(),
+        "engine WAL captures pages before checksum refresh"
+    );
+    let checkpoint_lsn = write_wal_tx(
+        &wal,
+        7,
+        &[
+            (root, obsolete_page.as_bytes().to_vec()),
+            (root, latest_page.as_bytes().to_vec()),
+            (tail.page_id(), tail.as_bytes().to_vec()),
+        ],
+        true,
+    );
+    write_wal_tx(&wal, 8, &[(root, obsolete_page.as_bytes().to_vec())], false);
+    Pager::open_default(&source)
+        .unwrap()
+        .set_checkpoint_in_progress(true, checkpoint_lsn)
+        .unwrap();
     damage_page(&source, root);
     let before = std::fs::read(&source).unwrap();
     let wal_before = std::fs::read(&wal).unwrap();
@@ -613,13 +809,12 @@ fn recover_interrupted_engine_checkpoint_from_committed_wal() {
     assert_eq!(std::fs::read(&source).unwrap(), before);
     assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
     assert_recovered_fixture(&output.join("source.rdb"));
+
     // An older DWB image must be applied before the newer committed WAL image.
     let mut combined = before.clone();
-    let mut old_page = page.clone();
-    old_page.set_cell_count(0);
-    old_page.update_checksum();
-    let frame = reddb_file::encode_paged_dwb_frame([(root, old_page.as_bytes())]);
-    let offset = reddb_engine::storage::pager_io::DWB_ZONE_START_PAGE as usize * 16384;
+    let frame = reddb_file::encode_paged_dwb_frame([(root, obsolete_page.as_bytes())]);
+    let offset =
+        reddb_engine::storage::pager_io::DWB_ZONE_START_PAGE as usize * PAGE_BYTES as usize;
     combined[offset..offset + frame.len()].copy_from_slice(&frame);
     let combined_source = directory.path().join("combined.rdb");
     let combined_wal = reddb_file::engine_wal_path(&combined_source);
@@ -636,9 +831,13 @@ fn recover_interrupted_engine_checkpoint_from_committed_wal() {
     assert_eq!(std::fs::read(&combined_source).unwrap(), combined);
     assert_eq!(std::fs::read(&combined_wal).unwrap(), wal_before);
     assert_recovered_fixture(&combined_output.join("combined.rdb"));
-    assert_eq!(u64::from(tail.page_id()) + 1, before.len() as u64 / 16384);
+
+    assert_eq!(
+        u64::from(tail.page_id()) + 1,
+        before.len() as u64 / PAGE_BYTES
+    );
     let mut partial = before.clone();
-    partial.truncate(tail.page_id() as usize * 16384 + 1024);
+    partial.truncate(tail.page_id() as usize * PAGE_BYTES as usize + 1024);
     let partial_source = directory.path().join("partial-checkpoint.rdb");
     let partial_wal = reddb_file::engine_wal_path(&partial_source);
     std::fs::write(&partial_source, &partial).unwrap();
@@ -648,22 +847,26 @@ fn recover_interrupted_engine_checkpoint_from_committed_wal() {
     assert_eq!(std::fs::read(&partial_source).unwrap(), partial);
     assert_eq!(std::fs::read(&partial_wal).unwrap(), wal_before);
     assert_recovered_fixture(&partial_output.join("partial-checkpoint.rdb"));
+
     let missing_target = &wal_before[..checkpoint_lsn as usize];
     std::fs::write(&wal, missing_target).unwrap();
-    let output = directory.path().join("missing-checkpoint-target");
-    let error = recover_paged_wal(&source, &output).expect_err("checkpoint target is absent");
-    assert!(error.to_string().contains("checkpoint target"), "{error}");
-    assert!(!output.join("source.rdb").exists());
-    assert_eq!(std::fs::read(&source).unwrap(), before);
-    assert_eq!(std::fs::read(&wal).unwrap(), missing_target);
+    let err = assert_recover_rejected(
+        &source,
+        &directory.path().join("missing-checkpoint-target"),
+        &before,
+        Some((&wal, missing_target)),
+    );
+    assert!(err.contains("checkpoint target"), "{err}");
+
     let mut truncated = wal_before;
     truncated.pop();
     std::fs::write(&wal, &truncated).unwrap();
-    let output = directory.path().join("truncated-checkpoint");
-    assert!(recover_paged_wal(&source, &output).is_err());
-    assert!(!output.join("source.rdb").exists());
-    assert_eq!(std::fs::read(&source).unwrap(), before);
-    assert_eq!(std::fs::read(&wal).unwrap(), truncated);
+    assert_recover_rejected(
+        &source,
+        &directory.path().join("truncated-checkpoint"),
+        &before,
+        Some((&wal, &truncated)),
+    );
 }
 
 // Prepare an interrupted physical redo with independently published authority
@@ -713,116 +916,37 @@ fn publish_fixture_tree_proof(pager: &Pager, mut catalog: Page, tree: &BTree) {
         .expect("seal fixture authority");
 }
 
-fn restore_fixture_home(path: &std::path::Path, page: &Page) {
-    use std::io::{Seek, SeekFrom, Write};
+fn restore_fixture_home(path: &Path, page: &Page) {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .open(path)
         .expect("fixture file");
-    file.seek(SeekFrom::Start(u64::from(page.page_id()) * 16384))
+    file.seek(SeekFrom::Start(u64::from(page.page_id()) * PAGE_BYTES))
         .expect("fixture home");
     file.write_all(page.as_bytes())
         .expect("inject incomplete physical redo");
     file.sync_all().expect("sync injected fault");
 }
 
-#[test]
-fn physical_wal_without_published_generation_is_rejected() {
-    use reddb_server::storage::wal::{WalRecord, WalWriter};
-    let directory = tempfile::tempdir().expect("directory");
-    let source = directory.path().join("source.rdb");
-    let (root, mut page) = recovery_page_fixture(&source);
-    page.set_cell_count(0);
-    page.update_checksum();
-    let wal = reddb_file::engine_wal_path(&source);
-    {
-        let mut writer = WalWriter::open(&wal).expect("physical WAL");
-        writer
-            .append(&WalRecord::Begin { tx_id: 42 })
-            .expect("begin");
-        writer
-            .append(&WalRecord::PageWrite {
-                tx_id: 42,
-                page_id: root,
-                data: page.as_bytes().to_vec(),
-            })
-            .expect("unproven replacement image");
-        writer
-            .append(&WalRecord::Commit { tx_id: 42 })
-            .expect("commit");
-        writer.sync().expect("durable WAL");
-    }
-    let before = std::fs::read(&source).expect("source image");
-    let wal_before = std::fs::read(&wal).expect("WAL image");
-    let output = directory.path().join("rejected");
-    let error = recover_paged_wal(&source, &output).expect_err("WAL cannot replace tree authority");
-    assert!(error.to_string().contains("generation proof"), "{error}");
-    assert!(!output.join("source.rdb").exists());
-    assert_eq!(std::fs::read(&source).expect("preserved source"), before);
-    assert_eq!(std::fs::read(&wal).expect("preserved WAL"), wal_before);
-    assert_recovered_fixture(&source);
-}
-
-#[test]
-fn physical_wal_recovery_advances_xid_floor_for_changed_existing_root() {
-    use reddb_server::storage::wal::{WalRecord, WalWriter};
-    use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore, UnifiedStoreConfig};
-    use reddb_types::Value;
-    let directory = tempfile::tempdir().unwrap();
-    let source = directory.path().join("xid.rdb");
-    let config = UnifiedStoreConfig {
-        resident_memory_bytes_max: Some(64 * 1024 * 1024),
-        ..Default::default()
-    };
-    {
-        let store = UnifiedStore::open_with_config(&source, config.clone()).unwrap();
-        store
-            .insert_auto(
-                "rows",
-                UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![Value::Integer(17)]),
-            )
-            .unwrap();
-        store
-            .insert_auto(
-                "rows",
-                UnifiedEntity::table_row(EntityId::new(2), "rows", 2, vec![Value::Integer(18)]),
-            )
-            .unwrap();
-        store.persist().unwrap();
-    }
-    let copy = directory.path().join("prepare.rdb");
-    std::fs::copy(&source, &copy).unwrap();
-    let pager = Arc::new(
-        Pager::open(
-            &copy,
-            PagerConfig {
-                disk_residency: true,
-                ..PagerConfig::default()
-            },
-        )
-        .unwrap(),
-    );
-    let catalog = pager.read_manifest_page().unwrap();
+fn stage_published_physical_wal_update(
+    source: &Path,
+    scratch: &Path,
+    collection: &str,
+    tx_id: u64,
+    mutate: impl FnOnce(&BTree, u32),
+) -> Option<u64> {
+    std::fs::copy(source, scratch).expect("copy source");
+    let pager = Arc::new(open_disk_pager(scratch));
+    let catalog = pager.read_manifest_page().expect("catalog");
     let resume = reddb_file::native_resume::decode_catalog_resume(catalog.content())
-        .unwrap()
-        .unwrap();
-    let old_floor = resume.xid_high_water_mark.unwrap();
-    let root = resume.collections["rows"].root_page;
+        .expect("decode resume")
+        .expect("resume");
+    let old_floor = resume.xid_high_water_mark;
+    let root = resume.collections[collection].root_page;
     let format = reddb_file::decode_native_paged_metadata_header(catalog.content())
-        .unwrap()
-        .unwrap()
+        .expect("header")
+        .expect("native header")
         .format_version;
-    let mut entity = UnifiedEntity::table_row(
-        EntityId::new(50_000),
-        "rows",
-        60_000,
-        vec![Value::Integer(17)],
-    );
-    entity.xmin = 50_000;
-    entity.xmax = 70_000;
-    entity.sequence_id = 70_000;
-    let encoded =
-        reddb_engine::storage::metadata_codec::serialize_entity_record(&entity, None, format);
     let proof =
         reddb_file::native_store::decode_native_paged_catalog_tree_proofs(catalog.content())
             .expect("fixture proofs")
@@ -830,45 +954,82 @@ fn physical_wal_recovery_advances_xid_floor_for_changed_existing_root() {
     let original_page = pager.read_page(root).expect("previous generation image");
     let tree = BTree::with_verified_root(Arc::clone(&pager), root, proof)
         .expect("restore verified fixture tree");
-    tree.insert(&50_000u64.to_be_bytes(), &encoded).unwrap();
+    mutate(&tree, format);
     assert_eq!(tree.root_page_id(), root);
-    let page = pager.read_page(root).unwrap();
+    let page = pager.read_page(root).expect("updated root");
     publish_fixture_tree_proof(&pager, catalog, &tree);
     drop(tree);
     drop(pager);
-    std::fs::copy(&copy, &source).expect("copy published replacement authority");
-    restore_fixture_home(&source, &original_page);
+    std::fs::copy(scratch, source).expect("copy published replacement authority");
+    restore_fixture_home(source, &original_page);
+    let wal = reddb_file::engine_wal_path(source);
+    write_wal_tx(&wal, tx_id, &[(root, page.as_bytes().to_vec())], true);
+    old_floor
+}
+
+#[test]
+fn physical_wal_without_published_generation_is_rejected() {
+    let directory = tempfile::tempdir().expect("directory");
+    let source = directory.path().join("source.rdb");
+    let (root, mut page) = recovery_page_fixture(&source);
+    page.set_cell_count(0);
+    page.update_checksum();
     let wal = reddb_file::engine_wal_path(&source);
+    write_wal_tx(&wal, 42, &[(root, page.as_bytes().to_vec())], true);
+    let before = std::fs::read(&source).expect("source image");
+    let wal_before = std::fs::read(&wal).expect("WAL image");
+    let err = assert_recover_rejected(
+        &source,
+        &directory.path().join("rejected"),
+        &before,
+        Some((&wal, &wal_before)),
+    );
+    assert!(err.contains("generation proof"), "{err}");
+    assert_recovered_fixture(&source);
+}
+
+#[test]
+fn physical_wal_recovery_advances_xid_floor_for_changed_existing_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("xid.rdb");
+    let config = UnifiedStoreConfig {
+        resident_memory_bytes_max: Some(BUDGET_64M),
+        ..Default::default()
+    };
     {
-        let mut writer = WalWriter::open(&wal).unwrap();
-        writer.append(&WalRecord::Begin { tx_id: 90_000 }).unwrap();
-        writer
-            .append(&WalRecord::PageWrite {
-                tx_id: 90_000,
-                page_id: root,
-                data: page.as_bytes().to_vec(),
-            })
-            .unwrap();
-        writer.append(&WalRecord::Commit { tx_id: 90_000 }).unwrap();
-        writer.sync().unwrap();
+        let store = UnifiedStore::open_with_config(&source, config.clone()).unwrap();
+        insert_int_row(&store, "rows", 1, 17);
+        insert_int_row(&store, "rows", 2, 18);
+        store.persist().unwrap();
     }
+    let old_floor = stage_published_physical_wal_update(
+        &source,
+        &directory.path().join("prepare.rdb"),
+        "rows",
+        90_000,
+        |tree, format| {
+            let mut entity = UnifiedEntity::table_row(
+                EntityId::new(50_000),
+                "rows",
+                60_000,
+                vec![Value::Integer(17)],
+            );
+            entity.xmin = 50_000;
+            entity.xmax = 70_000;
+            entity.sequence_id = 70_000;
+            let encoded = reddb_engine::storage::metadata_codec::serialize_entity_record(
+                &entity, None, format,
+            );
+            tree.insert(&50_000u64.to_be_bytes(), &encoded).unwrap();
+        },
+    )
+    .unwrap();
     let before = std::fs::read(&source).unwrap();
     let output = directory.path().join("xid-recovered");
     recover_paged_wal(&source, &output).unwrap();
     assert_eq!(std::fs::read(&source).unwrap(), before);
-    let pager = Pager::open(
-        &output.join("xid.rdb"),
-        PagerConfig {
-            read_only: true,
-            create: false,
-            ..PagerConfig::default()
-        },
-    )
-    .unwrap();
-    let catalog = pager.read_manifest_page().unwrap();
-    let resume = reddb_file::native_resume::decode_catalog_resume(catalog.content())
-        .unwrap()
-        .unwrap();
+    let pager = open_ro_pager(&output.join("xid.rdb"));
+    let resume = catalog_resume(&pager);
     assert!(resume.xid_high_water_mark.unwrap() >= old_floor.max(90_000));
     assert!(resume.entity_id_next > 50_000);
     assert!(resume.collections["rows"].entity_id_next > 50_000);
@@ -885,183 +1046,83 @@ fn physical_wal_recovery_advances_xid_floor_for_changed_existing_root() {
 
 #[test]
 fn physical_wal_recovery_keeps_secondary_index_consistent_with_changed_data() {
-    use reddb_server::storage::wal::{WalRecord, WalWriter};
-    use reddb_server::{RedDBOptions, RedDBRuntime};
-    use reddb_types::Value;
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("indexed.rdb");
-    let options = RedDBOptions::persistent(&source)
-        .with_memory_budget(64 * 1024 * 1024)
-        .with_bounded_disk_residency(true);
-    {
-        let runtime = RedDBRuntime::with_options(options).unwrap();
-        runtime
-            .execute_query("CREATE TABLE records (id INT, value TEXT)")
-            .unwrap();
-        runtime
-            .execute_query("CREATE INDEX record_value ON records (value) USING HASH")
-            .unwrap();
-        runtime
-            .execute_query("INSERT INTO records (id, value) VALUES (1, 'before')")
-            .unwrap();
-        runtime.graceful_shutdown(false).unwrap();
-    }
-    let modified = directory.path().join("modified.rdb");
-    std::fs::copy(&source, &modified).unwrap();
-    let pager = Arc::new(
-        Pager::open(
-            &modified,
-            PagerConfig {
-                disk_residency: true,
-                ..PagerConfig::default()
-            },
-        )
-        .unwrap(),
+    seed_records_table(
+        &source,
+        &["CREATE INDEX record_value ON records (value) USING HASH"],
+        0,
+        &["INSERT INTO records (id, value) VALUES (1, 'before')"],
     );
-    let catalog = pager.read_manifest_page().unwrap();
-    let resume = reddb_file::native_resume::decode_catalog_resume(catalog.content())
-        .unwrap()
-        .unwrap();
-    let root = resume.collections["records"].root_page;
-    let format = reddb_file::decode_native_paged_metadata_header(catalog.content())
-        .unwrap()
-        .unwrap()
-        .format_version;
-    let proof =
-        reddb_file::native_store::decode_native_paged_catalog_tree_proofs(catalog.content())
-            .expect("fixture proofs")
-            .expect("verified fixture")[&root];
-    let original_page = pager.read_page(root).expect("previous generation image");
-    let tree = BTree::with_verified_root(Arc::clone(&pager), root, proof)
-        .expect("restore verified fixture tree");
-    let mut cursor = tree.cursor_first().unwrap();
-    let (key, bytes) = cursor.next_with_budget(1024 * 1024).unwrap().unwrap();
-    let id = reddb_server::storage::EntityId::new(u64::from_be_bytes(
-        key.as_slice().try_into().unwrap(),
-    ));
-    let (mut entity, metadata) =
-        reddb_engine::storage::collection_read::EncodedRecord { id, bytes }
-            .decode(format)
-            .unwrap();
-    let reddb_server::storage::EntityData::Row(row) = &mut entity.data else {
-        panic!("row")
-    };
-    if let Some(named) = row.named.as_mut() {
-        named.insert("value".into(), Value::text("after"));
-    }
-    if row.columns.len() > 1 {
-        row.columns[1] = Value::text("after");
-    }
-    let encoded = reddb_engine::storage::metadata_codec::serialize_entity_record(
-        &entity,
-        metadata.as_ref(),
-        format,
+    stage_published_physical_wal_update(
+        &source,
+        &directory.path().join("modified.rdb"),
+        "records",
+        700,
+        |tree, format| {
+            let mut cursor = tree.cursor_first().unwrap();
+            let (key, bytes) = cursor.next_with_budget(1024 * 1024).unwrap().unwrap();
+            let id = EntityId::new(u64::from_be_bytes(key.as_slice().try_into().unwrap()));
+            let (mut entity, metadata) =
+                reddb_engine::storage::collection_read::EncodedRecord { id, bytes }
+                    .decode(format)
+                    .unwrap();
+            let EntityData::Row(row) = &mut entity.data else {
+                panic!("row")
+            };
+            if let Some(named) = row.named.as_mut() {
+                named.insert("value".into(), Value::text("after"));
+            }
+            if row.columns.len() > 1 {
+                row.columns[1] = Value::text("after");
+            }
+            let encoded = reddb_engine::storage::metadata_codec::serialize_entity_record(
+                &entity,
+                metadata.as_ref(),
+                format,
+            );
+            drop(cursor);
+            tree.upsert(&key, &encoded).unwrap();
+        },
     );
-    drop(cursor);
-    tree.upsert(&key, &encoded).unwrap();
-    assert_eq!(tree.root_page_id(), root);
-    let page = pager.read_page(root).unwrap();
-    publish_fixture_tree_proof(&pager, catalog, &tree);
-    drop(tree);
-    drop(pager);
-    std::fs::copy(&modified, &source).expect("copy published replacement authority");
-    restore_fixture_home(&source, &original_page);
-    let wal = reddb_file::engine_wal_path(&source);
-    {
-        let mut writer = WalWriter::open(&wal).unwrap();
-        writer.append(&WalRecord::Begin { tx_id: 700 }).unwrap();
-        writer
-            .append(&WalRecord::PageWrite {
-                tx_id: 700,
-                page_id: root,
-                data: page.as_bytes().to_vec(),
-            })
-            .unwrap();
-        writer.append(&WalRecord::Commit { tx_id: 700 }).unwrap();
-        writer.sync().unwrap();
-    }
     let output = directory.path().join("index-recovered");
     recover_paged_wal(&source, &output).unwrap();
-    let options = RedDBOptions::persistent(output.join("indexed.rdb"))
-        .with_memory_budget(64 * 1024 * 1024)
-        .with_bounded_disk_residency(true);
+    let options = resident_opts(output.join("indexed.rdb"));
     for _ in 0..2 {
         let runtime = RedDBRuntime::with_options(options.clone()).unwrap();
-        let row = runtime
-            .execute_query("SELECT id FROM records WHERE value = 'after'")
-            .unwrap();
         assert_eq!(
-            row.result.records.len(),
-            1,
-            "recovered index must include updated row"
-        );
-        assert_eq!(
-            row.result.records[0].get("id").unwrap().display_string(),
+            query_one_col(
+                &runtime,
+                "SELECT id FROM records WHERE value = 'after'",
+                "id"
+            ),
             "1"
         );
-        let row = runtime
+        assert!(runtime
             .execute_query("SELECT id FROM records WHERE value = 'before'")
-            .unwrap();
-        assert!(row.result.records.is_empty());
-        let explain = runtime
-            .explain_query("SELECT id FROM records WHERE value = 'after'")
-            .unwrap();
-        let mut nodes = vec![&explain.logical_plan.root];
-        let mut indexed = false;
-        while let Some(node) = nodes.pop() {
-            indexed |= node.operator == "index_seek";
-            nodes.extend(&node.children);
-        }
-        assert!(indexed, "recovered query must use the secondary index");
+            .unwrap()
+            .result
+            .records
+            .is_empty());
+        assert_uses_index(&runtime, "SELECT id FROM records WHERE value = 'after'");
         runtime.graceful_shutdown(false).unwrap();
     }
 }
 
 #[test]
 fn recover_pending_wal_on_copy_preserves_source_and_committed_records() {
-    use reddb_server::storage::wal::{WalRecord, WalWriter};
-    use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore};
-    use reddb_types::Value;
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.rdb");
-    {
-        let store = UnifiedStore::open(&source).unwrap();
-        store
-            .insert_auto(
-                "rows",
-                UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![Value::Integer(10)]),
-            )
-            .unwrap();
-        store.persist().unwrap();
-        store
-            .insert_auto(
-                "rows",
-                UnifiedEntity::table_row(EntityId::new(2), "rows", 2, vec![Value::Integer(20)]),
-            )
-            .unwrap();
-    }
+    seed_two_rows(&source, None);
     let wal = reddb_file::unified_wal_path(&source);
-    let record_end;
-    {
-        let mut writer = WalWriter::open(&wal).unwrap();
-        writer.append(&WalRecord::Begin { tx_id: 999 }).unwrap();
-        let uncommitted = reddb_file::encode_store_wal_action_frame(
-            &reddb_file::StoreWalActionFrame::DeleteEntityRecord {
-                collection: "rows".into(),
-                entity_id: EntityId::new(1).raw(),
-            },
-        )
-        .unwrap();
-        writer
-            .append(&WalRecord::PageWrite {
-                tx_id: 999,
-                page_id: 0,
-                data: uncommitted,
-            })
-            .unwrap();
-        writer.sync().unwrap();
-        record_end = writer.current_lsn() as usize;
-    }
+    let uncommitted = reddb_file::encode_store_wal_action_frame(
+        &reddb_file::StoreWalActionFrame::DeleteEntityRecord {
+            collection: "rows".into(),
+            entity_id: EntityId::new(1).raw(),
+        },
+    )
+    .unwrap();
+    let record_end = write_wal_tx(&wal, 999, &[(0, uncommitted)], false) as usize;
     let source_image = std::fs::read(&source).unwrap();
     let wal_image = std::fs::read(&wal).unwrap();
     assert!(wal_image.len() > reddb_file::WAL_FILE_HEADER_BYTES);
@@ -1071,34 +1132,28 @@ fn recover_pending_wal_on_copy_preserves_source_and_committed_records() {
     assert_eq!(std::fs::read(&wal).unwrap(), wal_image);
     for _ in 0..2 {
         let store = UnifiedStore::open(output.join("source.rdb")).unwrap();
-        for (id, value) in [(1, 10), (2, 20)] {
-            assert_eq!(
-                store
-                    .get("rows", EntityId::new(id))
-                    .unwrap()
-                    .data
-                    .as_row()
-                    .unwrap()
-                    .columns,
-                vec![Value::Integer(value)]
-            );
-        }
+        assert_int_rows(&store, "rows", &[(1, 10), (2, 20)]);
     }
+
     let truncated = wal_image[..record_end - 1].to_vec();
     std::fs::write(&wal, &truncated).unwrap();
-    let failed = directory.path().join("truncated");
-    assert!(recover_paged_wal(&source, &failed).is_err());
-    assert!(!failed.join("source.rdb").exists());
-    assert_eq!(std::fs::read(&source).unwrap(), source_image);
-    assert_eq!(std::fs::read(&wal).unwrap(), truncated);
+    assert_recover_rejected(
+        &source,
+        &directory.path().join("truncated"),
+        &source_image,
+        Some((&wal, &truncated)),
+    );
+
     let mut corrupt = wal_image.clone();
     corrupt[record_end - 1] ^= 1;
     std::fs::write(&wal, &corrupt).unwrap();
-    let failed = directory.path().join("corrupt-wal");
-    assert!(recover_paged_wal(&source, &failed).is_err());
-    assert!(!failed.join("source.rdb").exists());
-    assert_eq!(std::fs::read(&source).unwrap(), source_image);
-    assert_eq!(std::fs::read(&wal).unwrap(), corrupt);
+    assert_recover_rejected(
+        &source,
+        &directory.path().join("corrupt-wal"),
+        &source_image,
+        Some((&wal, &corrupt)),
+    );
+
     std::fs::write(&wal, &wal_image).unwrap();
     {
         let mut writer = WalWriter::open(&wal).unwrap();
@@ -1114,35 +1169,22 @@ fn recover_pending_wal_on_copy_preserves_source_and_committed_records() {
                 actions: vec![action],
             })
             .unwrap();
-        let action = reddb_file::encode_store_wal_action_frame(
-            &reddb_file::StoreWalActionFrame::CreateCollection {
-                name: "committed_legacy".into(),
-            },
-        )
-        .unwrap();
-        writer.append(&WalRecord::Begin { tx_id: 1001 }).unwrap();
-        writer
-            .append(&WalRecord::PageWrite {
-                tx_id: 1001,
-                page_id: 0,
-                data: action,
-            })
-            .unwrap();
-        writer.append(&WalRecord::Commit { tx_id: 1001 }).unwrap();
         writer.sync().unwrap();
     }
+    let legacy_action = reddb_file::encode_store_wal_action_frame(
+        &reddb_file::StoreWalActionFrame::CreateCollection {
+            name: "committed_legacy".into(),
+        },
+    )
+    .unwrap();
+    write_wal_tx(&wal, 1001, &[(0, legacy_action)], true);
     let schema_wal = std::fs::read(&wal).unwrap();
     let schema_output = directory.path().join("schema-wal");
     recover_paged_wal(&source, &schema_output).expect("replay committed collection creation");
     let recovered = UnifiedStore::open(schema_output.join("source.rdb")).unwrap();
-    assert!(recovered
-        .list_collections()
-        .iter()
-        .any(|name| name == "new_table"));
-    assert!(recovered
-        .list_collections()
-        .iter()
-        .any(|name| name == "committed_legacy"));
+    let cols = recovered.list_collections();
+    assert!(cols.iter().any(|name| name == "new_table"));
+    assert!(cols.iter().any(|name| name == "committed_legacy"));
     assert_eq!(std::fs::read(&source).unwrap(), source_image);
     assert_eq!(std::fs::read(&wal).unwrap(), schema_wal);
 }
@@ -1150,60 +1192,42 @@ fn recover_pending_wal_on_copy_preserves_source_and_committed_records() {
 #[test]
 fn recover_pending_wal_preserves_and_continues_the_audit_chain() {
     use reddb_server::runtime::audit_log::AuditLogger;
-    use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore};
-    use reddb_types::Value;
     use std::time::Duration;
 
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("audited.rdb");
-    {
-        let store = UnifiedStore::open(&source).unwrap();
-        store
-            .insert_auto(
-                "rows",
-                UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![Value::Integer(10)]),
-            )
-            .unwrap();
-        store.persist().unwrap();
-        store
-            .insert_auto(
-                "rows",
-                UnifiedEntity::table_row(EntityId::new(2), "rows", 2, vec![Value::Integer(20)]),
-            )
-            .unwrap();
-    }
+    seed_two_rows(&source, None);
     let audit = reddb_file::legacy_audit_log_path(&source);
     {
         let logger = AuditLogger::for_data_path(&source);
-        logger.record(
-            "admin/checkpoint",
-            "operator",
-            "audited.rdb",
-            "ok",
-            reddb_server::serde_json::Value::Null,
-        );
-        logger.record(
-            "admin/recover",
-            "operator",
-            "audited.rdb",
-            "ok",
-            reddb_server::serde_json::Value::Null,
-        );
+        for action in ["admin/checkpoint", "admin/recover"] {
+            logger.record(
+                action,
+                "operator",
+                "audited.rdb",
+                "ok",
+                reddb_server::serde_json::Value::Null,
+            );
+        }
         assert!(logger.wait_idle(Duration::from_secs(2)));
     }
     let archived_plain = std::fs::read_to_string(&audit).unwrap();
     let archived_tip = archived_plain.lines().next_back().unwrap();
     let archived_hash =
         reddb_server::utils::to_hex(&reddb_server::crypto::sha256(archived_tip.as_bytes()));
-    let rotation = reddb_file::rotate_audit_log(&audit, 42).unwrap();
-    let rotated_audit = rotation.compressed_path.unwrap();
+    let rotated_audit = reddb_file::rotate_audit_log(&audit, 42)
+        .unwrap()
+        .compressed_path
+        .unwrap();
     let rotated_before = std::fs::read(&rotated_audit).unwrap();
     let boundary = format!(r#"{{"event":"rotation-boundary","prev_hash":"{archived_hash}"}}"#);
     let boundary_hash =
         reddb_server::utils::to_hex(&reddb_server::crypto::sha256(boundary.as_bytes()));
-    let active =
-        format!("{boundary}\n{{\"event\":\"active\",\"prev_hash\":\"{boundary_hash}\"}}\n");
-    std::fs::write(&audit, active).unwrap();
+    std::fs::write(
+        &audit,
+        format!("{boundary}\n{{\"event\":\"active\",\"prev_hash\":\"{boundary_hash}\"}}\n"),
+    )
+    .unwrap();
     let audit_before = std::fs::read(&audit).unwrap();
     let source_before = std::fs::read(&source).unwrap();
     let wal = reddb_file::unified_wal_path(&source);
@@ -1211,11 +1235,11 @@ fn recover_pending_wal_preserves_and_continues_the_audit_chain() {
     let output = directory.path().join("recovered");
 
     recover_paged_wal(&source, &output).expect("recover a store with audit evidence");
-
     assert_eq!(std::fs::read(&source).unwrap(), source_before);
     assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
     assert_eq!(std::fs::read(&audit).unwrap(), audit_before);
     assert_eq!(std::fs::read(&rotated_audit).unwrap(), rotated_before);
+
     let recovered = output.join("audited.rdb");
     let recovered_audit = reddb_file::legacy_audit_log_path(&recovered);
     let recovered_rotated = output.join(rotated_audit.file_name().unwrap());
@@ -1255,17 +1279,9 @@ fn recover_pending_wal_preserves_and_continues_the_audit_chain() {
         Some(expected.as_str())
     );
     assert!(scrub_paged(&recovered).is_ok());
+
     let mut damaged = body.clone();
-    let marker = "\"prev_hash\":\"";
-    let offset = damaged.find(marker).unwrap() + marker.len();
-    damaged.replace_range(
-        offset..offset + 1,
-        if &damaged[offset..offset + 1] == "0" {
-            "1"
-        } else {
-            "0"
-        },
-    );
+    flip_first_hex_after(&mut damaged, "\"prev_hash\":\"");
     std::fs::write(&recovered_audit, damaged).unwrap();
     let error = scrub_paged(&recovered).expect_err("scrub must reject a broken audit chain");
     assert!(
@@ -1275,24 +1291,15 @@ fn recover_pending_wal_preserves_and_continues_the_audit_chain() {
     std::fs::write(&recovered_audit, body).unwrap();
 
     let mut tampered = std::fs::read_to_string(&audit).unwrap();
-    let prefix = "\"prev_hash\":\"";
-    let position = tampered.find(prefix).unwrap() + prefix.len();
-    let replacement = if &tampered[position..position + 1] == "0" {
-        "1"
-    } else {
-        "0"
-    };
-    tampered.replace_range(position..position + 1, replacement);
+    flip_first_hex_after(&mut tampered, "\"prev_hash\":\"");
     std::fs::write(&audit, tampered).unwrap();
-    let rejected = directory.path().join("rejected-audit");
-    let error = recover_paged_wal(&source, &rejected).expect_err("reject a broken audit chain");
-    assert!(
-        error.to_string().contains("audit log hash chain"),
-        "{error}"
+    let err = assert_recover_rejected(
+        &source,
+        &directory.path().join("rejected-audit"),
+        &source_before,
+        Some((&wal, &wal_before)),
     );
-    assert!(!rejected.join("audited.rdb").exists());
-    assert_eq!(std::fs::read(&source).unwrap(), source_before);
-    assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
+    assert!(err.contains("audit log hash chain"), "{err}");
 
     let oversized = format!(
         r#"{{"detail":"{}","prev_hash":"{archived_hash}"}}"#,
@@ -1310,30 +1317,13 @@ fn recover_pending_wal_preserves_and_continues_the_audit_chain() {
 
 #[test]
 fn recover_pending_wal_for_disk_resident_store() {
-    use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore, UnifiedStoreConfig};
-    use reddb_types::Value;
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("resident.rdb");
     let config = UnifiedStoreConfig {
-        resident_memory_bytes_max: Some(64 * 1024 * 1024),
+        resident_memory_bytes_max: Some(BUDGET_64M),
         ..Default::default()
     };
-    {
-        let store = UnifiedStore::open_with_config(&source, config.clone()).unwrap();
-        store
-            .insert_auto(
-                "rows",
-                UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![Value::Integer(10)]),
-            )
-            .unwrap();
-        store.persist().unwrap();
-        store
-            .insert_auto(
-                "rows",
-                UnifiedEntity::table_row(EntityId::new(2), "rows", 2, vec![Value::Integer(20)]),
-            )
-            .unwrap();
-    }
+    seed_two_rows(&source, Some(config.clone()));
     let source_image = std::fs::read(&source).unwrap();
     let wal = reddb_file::unified_wal_path(&source);
     let wal_image = std::fs::read(&wal).unwrap();
@@ -1345,28 +1335,13 @@ fn recover_pending_wal_for_disk_resident_store() {
         let store =
             UnifiedStore::open_with_config(destination.join("resident.rdb"), config.clone())
                 .unwrap();
-        for (id, expected) in [(1, 10), (2, 20)] {
-            assert_eq!(
-                store
-                    .get("rows", EntityId::new(id))
-                    .unwrap()
-                    .data
-                    .as_row()
-                    .unwrap()
-                    .columns,
-                vec![Value::Integer(expected)]
-            );
-        }
+        assert_int_rows(&store, "rows", &[(1, 10), (2, 20)]);
     }
 }
 
 #[test]
 fn recover_wal_larger_than_256_mib_without_collecting_uncommitted_payloads() {
-    use reddb_server::storage::wal::{WalRecord, WalWriter};
-    use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore};
-    use reddb_types::Value;
-    use std::io::Read;
-    fn digest(path: &std::path::Path) -> blake3::Hash {
+    fn digest(path: &Path) -> blake3::Hash {
         let mut input = std::fs::File::open(path).unwrap();
         let mut hash = blake3::Hasher::new();
         let mut bytes = vec![0; 1024 * 1024];
@@ -1381,22 +1356,7 @@ fn recover_wal_larger_than_256_mib_without_collecting_uncommitted_payloads() {
     }
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("large-wal.rdb");
-    {
-        let store = UnifiedStore::open(&source).unwrap();
-        store
-            .insert_auto(
-                "rows",
-                UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![Value::Integer(10)]),
-            )
-            .unwrap();
-        store.persist().unwrap();
-        store
-            .insert_auto(
-                "rows",
-                UnifiedEntity::table_row(EntityId::new(2), "rows", 2, vec![Value::Integer(20)]),
-            )
-            .unwrap();
-    }
+    seed_two_rows(&source, None);
     let wal = reddb_file::unified_wal_path(&source);
     let mut random = 1u64;
     let bytes: Vec<u8> = (0..1024 * 1024)
@@ -1433,59 +1393,32 @@ fn recover_wal_larger_than_256_mib_without_collecting_uncommitted_payloads() {
     assert_eq!(digest(&wal), wal_hash);
     assert_eq!(std::fs::read(&source).unwrap(), source_image);
     let store = UnifiedStore::open(output.join("large-wal.rdb")).unwrap();
-    for (id, expected) in [(1, 10), (2, 20)] {
-        assert_eq!(
-            store
-                .get("rows", EntityId::new(id))
-                .unwrap()
-                .data
-                .as_row()
-                .unwrap()
-                .columns,
-            vec![Value::Integer(expected)]
-        );
-    }
+    assert_int_rows(&store, "rows", &[(1, 10), (2, 20)]);
 }
 
 #[test]
 fn pending_runtime_wal_child() {
-    use reddb_server::{RedDBOptions, RedDBRuntime};
     let Some(path) = std::env::var_os("REDDB_TEST_PENDING_RUNTIME_PATH") else {
         return;
     };
-    let runtime = RedDBRuntime::with_options(
-        RedDBOptions::persistent(std::path::PathBuf::from(path))
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_bounded_disk_residency(true),
-    )
-    .unwrap();
-    runtime
-        .execute_query("INSERT INTO records (id, value) VALUES (2, 'after-crash')")
-        .unwrap();
+    let runtime = open_resident(PathBuf::from(path));
+    exec_all(
+        &runtime,
+        &["INSERT INTO records (id, value) VALUES (2, 'after-crash')"],
+    );
     std::process::exit(0);
 }
 
 #[test]
 fn recover_pending_runtime_wal_preserves_sql_and_index_results() {
-    use reddb_server::{RedDBOptions, RedDBRuntime};
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("runtime.rdb");
-    let options = RedDBOptions::persistent(&source)
-        .with_memory_budget(64 * 1024 * 1024)
-        .with_bounded_disk_residency(true);
-    {
-        let runtime = RedDBRuntime::with_options(options).unwrap();
-        runtime
-            .execute_query("CREATE TABLE records (id INT, value TEXT)")
-            .unwrap();
-        runtime
-            .execute_query("CREATE INDEX record_value ON records (value) USING HASH")
-            .unwrap();
-        runtime
-            .execute_query("INSERT INTO records (id, value) VALUES (1, 'before-crash')")
-            .unwrap();
-        runtime.graceful_shutdown(false).unwrap();
-    }
+    seed_records_table(
+        &source,
+        &["CREATE INDEX record_value ON records (value) USING HASH"],
+        0,
+        &["INSERT INTO records (id, value) VALUES (1, 'before-crash')"],
+    );
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "pending_runtime_wal_child"])
         .env("REDDB_TEST_PENDING_RUNTIME_PATH", &source)
@@ -1511,75 +1444,54 @@ fn recover_pending_runtime_wal_preserves_sql_and_index_results() {
     assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
     assert!(!metadata.exists());
     assert!(!reddb_file::physical_metadata_binary_path(&output.join("runtime.rdb")).exists());
-    let options = RedDBOptions::persistent(output.join("runtime.rdb"))
-        .with_memory_budget(64 * 1024 * 1024)
-        .with_bounded_disk_residency(true);
-    let runtime = RedDBRuntime::with_options(options).unwrap();
-    let row = runtime
-        .execute_query("SELECT id FROM records WHERE value = 'after-crash'")
-        .unwrap();
-    assert_eq!(row.result.records.len(), 1);
+    let runtime = open_resident(output.join("runtime.rdb"));
     assert_eq!(
-        row.result.records[0].get("id").unwrap().display_string(),
+        query_one_col(
+            &runtime,
+            "SELECT id FROM records WHERE value = 'after-crash'",
+            "id"
+        ),
         "2"
     );
-    let explain = runtime
-        .explain_query("SELECT id FROM records WHERE value = 'after-crash'")
-        .unwrap();
-    let mut nodes = vec![&explain.logical_plan.root];
-    let mut uses_index = false;
-    while let Some(node) = nodes.pop() {
-        uses_index |= node.operator == "index_seek";
-        nodes.extend(&node.children);
-    }
-    assert!(uses_index, "recovered query should use its secondary index");
+    assert_uses_index(
+        &runtime,
+        "SELECT id FROM records WHERE value = 'after-crash'",
+    );
     runtime.graceful_shutdown(false).unwrap();
 }
 
 #[test]
 fn pending_schema_wal_child() {
-    use reddb_server::{RedDBOptions, RedDBRuntime};
     let Some(path) = std::env::var_os("REDDB_TEST_SCHEMA_WAL_PATH") else {
         return;
     };
-    let runtime = RedDBRuntime::with_options(
-        RedDBOptions::persistent(std::path::PathBuf::from(path))
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_bounded_disk_residency(true),
-    )
-    .unwrap();
-    runtime
-        .execute_query("CREATE TABLE customers (id INT, name TEXT)")
-        .unwrap();
-    runtime
-        .execute_query("CREATE INDEX customer_name ON customers (name) USING HASH")
-        .unwrap();
-    runtime
-        .execute_query("ALTER TABLE customers ADD COLUMN points INT")
-        .unwrap();
-    runtime
-        .execute_query("INSERT INTO customers (id, name, points) VALUES (7, 'Ada', 42)")
-        .unwrap();
-    runtime.execute_query("DROP TABLE obsolete").unwrap();
+    let runtime = open_resident(PathBuf::from(path));
+    exec_all(
+        &runtime,
+        &[
+            "CREATE TABLE customers (id INT, name TEXT)",
+            "CREATE INDEX customer_name ON customers (name) USING HASH",
+            "ALTER TABLE customers ADD COLUMN points INT",
+            "INSERT INTO customers (id, name, points) VALUES (7, 'Ada', 42)",
+            "DROP TABLE obsolete",
+        ],
+    );
     std::process::exit(0);
 }
 
 #[test]
 fn recover_schema_wal_preserves_created_and_dropped_tables_and_index() {
-    use reddb_server::{RedDBOptions, RedDBRuntime};
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("schema.rdb");
-    let options = RedDBOptions::persistent(&source)
-        .with_memory_budget(64 * 1024 * 1024)
-        .with_bounded_disk_residency(true);
     {
-        let runtime = RedDBRuntime::with_options(options).unwrap();
-        runtime
-            .execute_query("CREATE TABLE obsolete (id INT)")
-            .unwrap();
-        runtime
-            .execute_query("INSERT INTO obsolete (id) VALUES (99)")
-            .unwrap();
+        let runtime = open_resident(&source);
+        exec_all(
+            &runtime,
+            &[
+                "CREATE TABLE obsolete (id INT)",
+                "INSERT INTO obsolete (id) VALUES (99)",
+            ],
+        );
         runtime.graceful_shutdown(false).unwrap();
     }
     let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1593,34 +1505,20 @@ fn recover_schema_wal_preserves_created_and_dropped_tables_and_index() {
         String::from_utf8_lossy(&child.stderr)
     );
     let wal = reddb_file::unified_wal_path(&source);
-    {
-        use reddb_server::storage::wal::{WalRecord, WalWriter};
-        let mut writer = WalWriter::open(&wal).unwrap();
-        let action = reddb_file::encode_store_wal_action_frame(
-            &reddb_file::StoreWalActionFrame::CreateCollection {
-                name: "uncommitted_table".into(),
-            },
-        )
-        .unwrap();
-        writer.append(&WalRecord::Begin { tx_id: 9001 }).unwrap();
-        writer
-            .append(&WalRecord::PageWrite {
-                tx_id: 9001,
-                page_id: 0,
-                data: action,
-            })
-            .unwrap();
-        writer.sync().unwrap();
-    }
+    let action = reddb_file::encode_store_wal_action_frame(
+        &reddb_file::StoreWalActionFrame::CreateCollection {
+            name: "uncommitted_table".into(),
+        },
+    )
+    .unwrap();
+    write_wal_tx(&wal, 9001, &[(0, action)], false);
     let before = std::fs::read(&source).unwrap();
     let wal_before = std::fs::read(&wal).unwrap();
     let output = directory.path().join("recovered");
     recover_paged_wal(&source, &output).expect("recover committed DDL and data");
     assert_eq!(std::fs::read(&source).unwrap(), before);
     assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
-    let recovered = RedDBOptions::persistent(output.join("schema.rdb"))
-        .with_memory_budget(64 * 1024 * 1024)
-        .with_bounded_disk_residency(true);
+    let recovered = resident_opts(output.join("schema.rdb"));
     for _ in 0..2 {
         let runtime = RedDBRuntime::with_options(recovered.clone()).unwrap();
         let row = runtime
@@ -1642,16 +1540,7 @@ fn recover_schema_wal_preserves_created_and_dropped_tables_and_index() {
         assert!(runtime
             .execute_query("SELECT * FROM uncommitted_table")
             .is_err());
-        let explain = runtime
-            .explain_query("SELECT id FROM customers WHERE name = 'Ada'")
-            .unwrap();
-        let mut nodes = vec![&explain.logical_plan.root];
-        let mut indexed = false;
-        while let Some(node) = nodes.pop() {
-            indexed |= node.operator == "index_seek";
-            nodes.extend(&node.children);
-        }
-        assert!(indexed, "recovered query must use the recreated index");
+        assert_uses_index(&runtime, "SELECT id FROM customers WHERE name = 'Ada'");
         runtime.graceful_shutdown(false).unwrap();
     }
 }
@@ -1662,40 +1551,26 @@ fn recover_wal_child_process() {
         return;
     };
     let destination = std::env::var_os("REDDB_WAL_RECOVERY_TEST_DEST").unwrap();
-    let _ = recover_paged_wal(
-        std::path::Path::new(&source),
-        std::path::Path::new(&destination),
-    );
+    let _ = recover_paged_wal(Path::new(&source), Path::new(&destination));
 }
 
 #[test]
 fn recover_wal_with_vault_child() {
-    use reddb_server::auth::vault::Vault;
-    use reddb_server::storage::{EntityId, UnifiedStore};
     let Some(source) = std::env::var_os("REDDB_WAL_VAULT_TEST_SOURCE") else {
         return;
     };
-    let destination =
-        std::path::PathBuf::from(std::env::var_os("REDDB_WAL_VAULT_TEST_DEST").unwrap());
+    let destination = PathBuf::from(std::env::var_os("REDDB_WAL_VAULT_TEST_DEST").unwrap());
     if std::env::var_os("REDDB_WAL_VAULT_EXPECT_DENIAL").is_some() {
-        let error = recover_paged_wal(std::path::Path::new(&source), &destination)
+        let error = recover_paged_wal(Path::new(&source), &destination)
             .expect_err("vault must be authenticated");
         assert!(error.to_string().contains("vault"), "{error}");
         assert!(!destination.exists());
         return;
     }
-    recover_paged_wal(std::path::Path::new(&source), &destination).expect("replay with vault");
+    recover_paged_wal(Path::new(&source), &destination).expect("replay with vault");
     let output = destination.join("source.rdb");
     {
-        let pager = Pager::open(
-            &output,
-            PagerConfig {
-                read_only: true,
-                create: false,
-                ..PagerConfig::default()
-            },
-        )
-        .unwrap();
+        let pager = open_ro_pager(&output);
         let state = Vault::open(&pager).unwrap().load(&pager).unwrap().unwrap();
         assert_eq!(state.kv["red.secret"], "preserved-secret");
     }
@@ -1706,66 +1581,36 @@ fn recover_wal_with_vault_child() {
 
 #[test]
 fn recover_pending_wal_authenticates_and_preserves_vault() {
-    use reddb_server::auth::vault::{KeyPair, Vault, VaultState};
-    use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore};
-    use reddb_types::Value;
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.rdb");
-    let certificate = KeyPair::generate().certificate_hex();
-    {
+    let certificate = {
         let store = UnifiedStore::open(&source).unwrap();
-        store
-            .insert_auto(
-                "rows",
-                UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![Value::Integer(10)]),
-            )
-            .unwrap();
+        insert_int_row(&store, "rows", 1, 10);
         store.persist().unwrap();
         let pager = store.pager().unwrap();
-        let vault = Vault::with_certificate(&pager, &certificate).unwrap();
-        let mut state = VaultState {
-            bootstrapped: true,
-            ..VaultState::default()
-        };
-        state
-            .kv
-            .insert("red.secret".into(), "preserved-secret".into());
-        vault.save(&pager, &state).unwrap();
+        let cert = seed_vault(&pager, "red.secret", "preserved-secret".into());
         pager.sync().unwrap();
-        store
-            .insert_auto(
-                "rows",
-                UnifiedEntity::table_row(EntityId::new(2), "rows", 2, vec![Value::Integer(20)]),
-            )
-            .unwrap();
-    }
+        insert_int_row(&store, "rows", 2, 20);
+        cert
+    };
     let original = std::fs::read(&source).unwrap();
     let wal = reddb_file::unified_wal_path(&source);
     let wal_original = std::fs::read(&wal).unwrap();
-    for mode in ["missing", "wrong", "correct"] {
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child
-            .args(["--exact", "recover_wal_with_vault_child", "--nocapture"])
-            .env("REDDB_WAL_VAULT_TEST_SOURCE", &source)
-            .env("REDDB_WAL_VAULT_TEST_DEST", directory.path().join(mode))
-            .env_remove("REDDB_WAL_VAULT_EXPECT_DENIAL")
-            .env_remove("REDDB_CERTIFICATE")
-            .env_remove("REDDB_CERTIFICATE_FILE")
-            .env_remove("REDDB_VAULT_PASSPHRASE")
-            .env_remove("REDDB_VAULT_PASSPHRASE_FILE");
-        if mode == "wrong" {
-            child.env("REDDB_CERTIFICATE", KeyPair::generate().certificate_hex());
-        }
-        if mode == "correct" {
-            child.env("REDDB_CERTIFICATE", &certificate);
-        } else {
-            child.env("REDDB_WAL_VAULT_EXPECT_DENIAL", "1");
-        }
-        let output = child.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{mode}: {}",
-            String::from_utf8_lossy(&output.stdout)
+    let wrong_cert = KeyPair::generate().certificate_hex();
+    for (mode, cert, deny) in [
+        ("missing", None, true),
+        ("wrong", Some(wrong_cert.as_str()), true),
+        ("correct", Some(certificate.as_str()), false),
+    ] {
+        run_vault_child(
+            "recover_wal_with_vault_child",
+            &source,
+            &directory.path().join(mode),
+            "REDDB_WAL_VAULT_TEST_SOURCE",
+            "REDDB_WAL_VAULT_TEST_DEST",
+            cert,
+            deny.then_some(("REDDB_WAL_VAULT_EXPECT_DENIAL", "1")),
+            Some("REDDB_WAL_VAULT_EXPECT_DENIAL"),
         );
         assert_eq!(std::fs::read(&source).unwrap(), original);
         assert_eq!(std::fs::read(&wal).unwrap(), wal_original);
@@ -1774,16 +1619,11 @@ fn recover_pending_wal_authenticates_and_preserves_vault() {
 
 #[test]
 fn interrupted_wal_copy_does_not_publish_or_modify_source() {
-    use reddb_server::storage::wal::{WalRecord, WalWriter};
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.rdb");
     fixture(&source);
     let wal = reddb_file::unified_wal_path(&source);
-    {
-        let mut writer = WalWriter::open(&wal).unwrap();
-        writer.append(&WalRecord::Begin { tx_id: 123 }).unwrap();
-        writer.sync().unwrap();
-    }
+    write_wal_tx(&wal, 123, &[], false);
     let source_image = std::fs::read(&source).unwrap();
     let wal_image = std::fs::read(&wal).unwrap();
     let destination = directory.path().join("interrupted");
@@ -1819,7 +1659,7 @@ fn interrupted_wal_copy_does_not_publish_or_modify_source() {
     assert_eq!(std::fs::read(&wal).unwrap(), wal_image);
 }
 
-fn fixture(path: &std::path::Path) {
+fn fixture(path: &Path) {
     let pager = Arc::new(Pager::open_default(path).expect("new pager"));
     // Reproduce abandoned allocations below the live root, not just a free tail.
     for _ in 0..512 {
@@ -1835,26 +1675,11 @@ fn fixture(path: &std::path::Path) {
         tree.insert(&id.to_be_bytes(), &payload(id))
             .expect("insert");
     }
-    let mut metadata = Vec::new();
-    reddb_file::encode_native_paged_metadata_header(
-        &mut metadata,
-        reddb_file::NativePagedMetadataHeader {
-            format_version: 11,
-            collection_count: 1,
-        },
-    );
-    reddb_file::encode_native_paged_collection_root(&mut metadata, "rows", tree.root_page_id());
-    metadata.extend_from_slice(&0u32.to_le_bytes());
-    let mut page = Page::new(PageType::Header, 1);
-    page.as_bytes_mut()[HEADER_SIZE..HEADER_SIZE + metadata.len()].copy_from_slice(&metadata);
-    pager.write_page(1, page).expect("catalog");
-    pager.sync().expect("checkpoint");
+    write_catalog(&pager, &[("rows", tree.root_page_id())], None);
 }
 
 #[test]
 fn system_collection_aliases_persist_under_canonical_names_without_renaming_user_collections() {
-    use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore};
-    use reddb_types::Value;
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("names.rdb");
     let names = [
@@ -1925,22 +1750,8 @@ fn compact_rewrites_live_records_and_preserves_source() {
     assert!(report.destination_bytes < report.source_bytes / 2);
     assert_eq!(report.records, 1000);
     assert_eq!(std::fs::read(&source).expect("preserved image"), before);
-    let pager = Arc::new(
-        Pager::open(
-            destination.join("source.rdb"),
-            PagerConfig {
-                read_only: true,
-                create: false,
-                ..PagerConfig::default()
-            },
-        )
-        .expect("reopen"),
-    );
-    let page = pager.read_manifest_page().expect("catalog");
-    let mut offset = reddb_file::METADATA_HEADER_BYTES;
-    let root =
-        reddb_file::decode_native_paged_collection_root(page.content(), &mut offset).expect("root");
-    let tree = BTree::with_root(pager, root.root_page);
+    let pager = Arc::new(open_ro_pager(&destination.join("source.rdb")));
+    let tree = BTree::with_root(Arc::clone(&pager), first_root(&pager));
     for id in 0u64..1000 {
         assert_eq!(
             tree.get(&id.to_be_bytes()).expect("lookup"),
@@ -1951,8 +1762,6 @@ fn compact_rewrites_live_records_and_preserves_source() {
 
 #[test]
 fn compact_rewrites_a_source_with_page_aligned_trailing_allocation() {
-    use std::io::Write;
-
     let directory = tempfile::tempdir().expect("directory");
     let source = directory.path().join("source.rdb");
     fixture(&source);
@@ -1962,29 +1771,19 @@ fn compact_rewrites_a_source_with_page_aligned_trailing_allocation() {
             .append(true)
             .open(&source)
             .expect("open source tail");
-        file.write_all(&vec![0xA5; 2 * 16384])
+        file.write_all(&vec![0xA5; 2 * PAGE_BYTES as usize])
             .expect("append stale page-aligned allocation");
         file.sync_all().expect("sync source tail");
     }
     let before = std::fs::read(&source).expect("source image");
     let destination = directory.path().join("compacted");
-
     let report = compact_paged(&source, &destination).expect("compact trailing allocation");
-
-    assert_eq!(report.source_bytes, committed_bytes + 2 * 16384);
+    assert_eq!(report.source_bytes, committed_bytes + 2 * PAGE_BYTES);
     assert_eq!(std::fs::read(&source).expect("preserved source"), before);
     assert!(report.destination_bytes < committed_bytes);
-    let pager = Pager::open(
-        destination.join("source.rdb"),
-        PagerConfig {
-            read_only: true,
-            create: false,
-            ..PagerConfig::default()
-        },
-    )
-    .expect("reopen compacted source");
+    let pager = open_ro_pager(&destination.join("source.rdb"));
     assert_eq!(
-        pager.page_count().expect("compacted page count") as u64 * 16384,
+        pager.page_count().expect("compacted page count") as u64 * PAGE_BYTES,
         report.destination_bytes
     );
 }
@@ -1992,7 +1791,8 @@ fn compact_rewrites_a_source_with_page_aligned_trailing_allocation() {
 #[test]
 fn compact_rejects_truncated_or_partial_trailing_allocation() {
     let directory = tempfile::tempdir().expect("directory");
-    for (name, length_adjustment) in [("truncated", -16384_i64), ("partial-tail", 1_i64)] {
+    for (name, length_adjustment) in [("truncated", -(PAGE_BYTES as i64)), ("partial-tail", 1_i64)]
+    {
         let source = directory.path().join(format!("{name}.rdb"));
         fixture(&source);
         let committed_bytes = std::fs::metadata(&source).expect("source metadata").len();
@@ -2007,9 +1807,7 @@ fn compact_rejects_truncated_or_partial_trailing_allocation() {
             )
             .expect("resize source");
         let destination = directory.path().join(format!("{name}-compacted"));
-
         let error = compact_paged(&source, &destination).expect_err("reject unsafe boundary");
-
         assert!(
             error
                 .to_string()
@@ -2022,43 +1820,25 @@ fn compact_rejects_truncated_or_partial_trailing_allocation() {
 
 #[test]
 fn scrub_paged_trees_reports_corruption_without_changing_source() {
-    use std::io::{Read, Seek, SeekFrom, Write};
-
     let directory = tempfile::tempdir().expect("directory");
     let source = directory.path().join("source.rdb");
     fixture(&source);
-    {
+    let root = {
         let pager = Arc::new(Pager::open_default(&source).expect("open source"));
-        let catalog = pager.read_manifest_page().expect("catalog");
-        let mut offset = reddb_file::METADATA_HEADER_BYTES;
-        let first = reddb_file::decode_native_paged_collection_root(catalog.content(), &mut offset)
-            .expect("first root");
+        let first = first_root(&pager);
         let second = BTree::new(Arc::clone(&pager));
         for id in 0u64..3 {
             second
                 .insert(&id.to_be_bytes(), b"healthy")
                 .expect("insert");
         }
-        let mut metadata = Vec::new();
-        reddb_file::encode_native_paged_metadata_header(
-            &mut metadata,
-            reddb_file::NativePagedMetadataHeader {
-                format_version: 11,
-                collection_count: 2,
-            },
+        write_catalog(
+            &pager,
+            &[("rows", first), ("healthy", second.root_page_id())],
+            None,
         );
-        reddb_file::encode_native_paged_collection_root(&mut metadata, "rows", first.root_page);
-        reddb_file::encode_native_paged_collection_root(
-            &mut metadata,
-            "healthy",
-            second.root_page_id(),
-        );
-        metadata.extend_from_slice(&0u32.to_le_bytes());
-        let mut catalog = Page::new(PageType::Header, 1);
-        catalog.content_mut()[..metadata.len()].copy_from_slice(&metadata);
-        pager.write_page(1, catalog).expect("catalog");
-        pager.sync().expect("checkpoint");
-    }
+        first
+    };
     let before = std::fs::read(&source).expect("source image");
     let report = scrub_paged_trees(&source).expect("scrub healthy trees");
     assert_eq!(report.trees_verified, 2);
@@ -2066,27 +1846,7 @@ fn scrub_paged_trees_reports_corruption_without_changing_source() {
     assert!(report.findings.is_empty());
     assert_eq!(std::fs::read(&source).expect("preserved image"), before);
 
-    let pager = Pager::open_default(&source).expect("open source");
-    let catalog = pager.read_manifest_page().expect("catalog");
-    let mut offset = reddb_file::METADATA_HEADER_BYTES;
-    let root = reddb_file::decode_native_paged_collection_root(catalog.content(), &mut offset)
-        .expect("root")
-        .root_page;
-    drop(pager);
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&source)
-        .unwrap();
-    file.seek(SeekFrom::Start(u64::from(root) * 16384 + 100))
-        .unwrap();
-    let mut byte = [0];
-    file.read_exact(&mut byte).unwrap();
-    byte[0] ^= 0x80;
-    file.seek(SeekFrom::Current(-1)).unwrap();
-    file.write_all(&byte).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
+    flip_byte_at(&source, u64::from(root) * PAGE_BYTES + 100, 0x80);
     let damaged = std::fs::read(&source).expect("damaged image");
     let report = scrub_paged_trees(&source).expect("report corruption");
     assert_eq!(report.trees_verified, 1);
@@ -2102,27 +1862,26 @@ fn scrub_paged_trees_reports_corruption_without_changing_source() {
 
 #[test]
 fn destroyed_paged_superblocks_do_not_trigger_embedded_carving() {
-    use std::io::{Seek, SeekFrom, Write};
-
     let directory = tempfile::tempdir().expect("directory");
     let source = directory.path().join("source.rdb");
     let destination = directory.path().join("recovered.rdb");
     fixture(&source);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&source)
-        .expect("open source for fault injection");
-    file.write_all(&vec![0; reddb_file::PAGED_SUPERBLOCK_ZONE_SIZE])
-        .expect("destroy both superblocks");
-    file.seek(SeekFrom::End(0)).expect("end");
-    let mut embedded_value =
-        reddb_file::encode_native_store_header(reddb_file::STORE_VERSION_CURRENT);
-    embedded_value.extend_from_slice(&[0; 16]);
-    reddb_file::append_native_store_crc32_footer(&mut embedded_value);
-    file.write_all(&embedded_value)
-        .expect("embedded-looking bytes");
-    file.sync_all().expect("sync fault injection");
-    drop(file);
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .expect("open source for fault injection");
+        file.write_all(&vec![0; reddb_file::PAGED_SUPERBLOCK_ZONE_SIZE])
+            .expect("destroy both superblocks");
+        file.seek(SeekFrom::End(0)).expect("end");
+        let mut embedded_value =
+            reddb_file::encode_native_store_header(reddb_file::STORE_VERSION_CURRENT);
+        embedded_value.extend_from_slice(&[0; 16]);
+        reddb_file::append_native_store_crc32_footer(&mut embedded_value);
+        file.write_all(&embedded_value)
+            .expect("embedded-looking bytes");
+        file.sync_all().expect("sync fault injection");
+    }
     let damaged = std::fs::read(&source).expect("damaged image");
     let error = reddb_file::salvage_embedded_store(&source, &destination)
         .expect_err("paged source must not be carved as embedded");
@@ -2149,21 +1908,12 @@ fn compact_refuses_busy_source_and_existing_destination() {
 
 #[test]
 fn compact_preserves_chained_authenticated_vault_and_native_blob() {
-    use reddb_server::auth::vault::{KeyPair, Vault, VaultState};
     let directory = tempfile::tempdir().expect("directory");
     let source = directory.path().join("source.rdb");
     fixture(&source);
     let pager = Pager::open_default(&source).expect("pager");
-    let certificate = KeyPair::generate().certificate_hex();
-    let vault = Vault::with_certificate(&pager, &certificate).expect("vault");
-    let mut state = VaultState {
-        bootstrapped: true,
-        ..VaultState::default()
-    };
-    state
-        .kv
-        .insert("red.secret.large".into(), "private-secret".repeat(9000));
-    vault.save(&pager, &state).expect("save chained vault");
+    let secret = "private-secret".repeat(9000);
+    let certificate = seed_vault(&pager, "red.secret.large", secret.clone());
     let payload = vec![0x73; 5000];
     let mut blob = pager.allocate_page(PageType::NativeMeta).expect("blob");
     let encoded = reddb_file::encode_native_blob_page(0, &payload);
@@ -2194,6 +1944,7 @@ fn compact_preserves_chained_authenticated_vault_and_native_blob() {
         .expect("publish physical");
     pager.sync().expect("sync");
     drop(pager);
+
     let destination = directory.path().join("compacted");
     compact_paged(&source, &destination).expect("compact");
     let pager = Pager::open_default(destination.join("source.rdb")).expect("reopen");
@@ -2203,7 +1954,7 @@ fn compact_preserves_chained_authenticated_vault_and_native_blob() {
         .expect("authenticated decrypt")
         .expect("vault state");
     assert!(restored.bootstrapped);
-    assert_eq!(restored.kv, state.kv);
+    assert_eq!(restored.kv["red.secret.large"], secret);
     let physical = pager.physical_header().expect("physical");
     let page = pager
         .read_page(physical.vector_artifact_page)
@@ -2221,22 +1972,15 @@ fn compact_preserves_chained_authenticated_vault_and_native_blob() {
 
 #[test]
 fn index_salvage_refuses_unverified_vault() {
-    use reddb_server::auth::vault::{KeyPair, Vault, VaultState};
     let directory = tempfile::tempdir().expect("directory");
     let source = directory.path().join("source.rdb");
     let destination = directory.path().join("recovered");
     fixture(&source);
-    let pager = Pager::open_default(&source).expect("pager");
-    let certificate = KeyPair::generate().certificate_hex();
-    let vault = Vault::with_certificate(&pager, &certificate).expect("vault");
-    let mut state = VaultState {
-        bootstrapped: true,
-        ..VaultState::default()
-    };
-    state.kv.insert("red.secret".into(), "secret".into());
-    vault.save(&pager, &state).expect("save vault");
-    pager.sync().expect("checkpoint");
-    drop(pager);
+    {
+        let pager = Pager::open_default(&source).expect("pager");
+        seed_vault(&pager, "red.secret", "secret".into());
+        pager.sync().expect("checkpoint");
+    }
     let image = std::fs::read(&source).unwrap();
     assert!(scrub_paged(&source).is_err());
     let error = salvage_paged_indexes(&source, &destination).expect_err("unverified vault");
@@ -2247,14 +1991,12 @@ fn index_salvage_refuses_unverified_vault() {
 
 #[test]
 fn authenticated_vault_recovery_child() {
-    use reddb_server::auth::vault::Vault;
     let Some(source) = std::env::var_os("REDDB_TEST_VAULT_SOURCE") else {
         return;
     };
-    let source = std::path::Path::new(&source);
-    let destination = std::path::PathBuf::from(std::env::var_os("REDDB_TEST_VAULT_DEST").unwrap());
-    let accepted = std::env::var_os("REDDB_TEST_VAULT_ACCEPT").is_some();
-    if !accepted {
+    let source = Path::new(&source);
+    let destination = PathBuf::from(std::env::var_os("REDDB_TEST_VAULT_DEST").unwrap());
+    if std::env::var_os("REDDB_TEST_VAULT_ACCEPT").is_none() {
         let scrub_error = scrub_paged(source).expect_err("vault must be rejected");
         assert!(scrub_error.to_string().contains("vault"), "{scrub_error}");
         let salvage_error =
@@ -2269,164 +2011,88 @@ fn authenticated_vault_recovery_child() {
     assert_eq!(scrub_paged(source).unwrap().trees.findings.len(), 1);
     let report = salvage_paged_indexes(source, &destination).expect("recover authenticated vault");
     assert_eq!(report.indexes.len(), 1);
-    let pager = Pager::open(
-        destination.join("source.rdb"),
-        PagerConfig {
-            read_only: true,
-            create: false,
-            ..PagerConfig::default()
-        },
-    )
-    .unwrap();
+    let pager = open_ro_pager(&destination.join("source.rdb"));
     let state = Vault::open(&pager).unwrap().load(&pager).unwrap().unwrap();
     assert_eq!(state.kv["red.secret.large"], "private-secret".repeat(9000));
 }
 
 #[test]
 fn salvage_authenticates_vault_before_and_after_relocation() {
-    use reddb_server::auth::vault::{KeyPair, Vault, VaultState};
-    use reddb_server::{RedDBOptions, RedDBRuntime};
-    use std::io::{Read, Seek, SeekFrom, Write};
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.rdb");
-    {
-        let runtime = RedDBRuntime::with_options(
-            RedDBOptions::persistent(&source)
-                .with_memory_budget(64 * 1024 * 1024)
-                .with_bounded_disk_residency(true),
-        )
-        .unwrap();
-        runtime
-            .execute_query("CREATE TABLE records (id INT, value TEXT)")
-            .unwrap();
-        runtime
-            .execute_query("CREATE INDEX record_value ON records (value) USING HASH")
-            .unwrap();
-        runtime
-            .execute_query("INSERT INTO records (id, value) VALUES (1, 'saved')")
-            .unwrap();
-        runtime.graceful_shutdown(false).unwrap();
-    }
-    let pager = Pager::open(
+    seed_records_table(
         &source,
-        PagerConfig {
-            disk_residency: true,
-            ..PagerConfig::default()
-        },
-    )
-    .unwrap();
-    let certificate = KeyPair::generate().certificate_hex();
-    let vault = Vault::with_certificate(&pager, &certificate).unwrap();
-    let mut state = VaultState {
-        bootstrapped: true,
-        ..VaultState::default()
+        &["CREATE INDEX record_value ON records (value) USING HASH"],
+        0,
+        &["INSERT INTO records (id, value) VALUES (1, 'saved')"],
+    );
+    let (certificate, root) = {
+        let pager = open_disk_pager(&source);
+        let cert = seed_vault(&pager, "red.secret.large", "private-secret".repeat(9000));
+        let root = catalog_resume(&pager).collections["records"].secondary_indices["record_value"]
+            .root_page;
+        pager.sync().unwrap();
+        (cert, root)
     };
-    state
-        .kv
-        .insert("red.secret.large".into(), "private-secret".repeat(9000));
-    vault.save(&pager, &state).unwrap();
-    let catalog = pager.read_manifest_page().unwrap();
-    let resume = reddb_file::native_resume::decode_catalog_resume(catalog.content())
-        .unwrap()
-        .unwrap();
-    let root = resume.collections["records"].secondary_indices["record_value"].root_page;
-    pager.sync().unwrap();
-    drop(pager);
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&source)
-        .unwrap();
-    file.seek(SeekFrom::Start(u64::from(root) * 16384 + 100))
-        .unwrap();
-    let mut byte = [0];
-    file.read_exact(&mut byte).unwrap();
-    file.seek(SeekFrom::Current(-1)).unwrap();
-    file.write_all(&[byte[0] ^ 1]).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
+    damage_page(&source, root);
     let before = std::fs::read(&source).unwrap();
-    for mode in ["missing", "wrong", "correct"] {
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child
-            .args([
-                "--exact",
-                "authenticated_vault_recovery_child",
-                "--nocapture",
-            ])
-            .env("REDDB_TEST_VAULT_SOURCE", &source)
-            .env("REDDB_TEST_VAULT_DEST", directory.path().join(mode))
-            .env_remove("REDDB_TEST_VAULT_ACCEPT")
-            .env_remove("REDDB_CERTIFICATE")
-            .env_remove("REDDB_CERTIFICATE_FILE")
-            .env_remove("REDDB_VAULT_PASSPHRASE")
-            .env_remove("REDDB_VAULT_PASSPHRASE_FILE");
-        if mode == "wrong" {
-            child.env("REDDB_CERTIFICATE", KeyPair::generate().certificate_hex());
-        }
-        if mode == "correct" {
-            child
-                .env("REDDB_CERTIFICATE", &certificate)
-                .env("REDDB_TEST_VAULT_ACCEPT", "1");
-        }
-        let output = child.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{mode}: {}",
-            String::from_utf8_lossy(&output.stdout)
+    let wrong_cert = KeyPair::generate().certificate_hex();
+    for (mode, cert, accept) in [
+        ("missing", None, false),
+        ("wrong", Some(wrong_cert.as_str()), false),
+        ("correct", Some(certificate.as_str()), true),
+    ] {
+        run_vault_child(
+            "authenticated_vault_recovery_child",
+            &source,
+            &directory.path().join(mode),
+            "REDDB_TEST_VAULT_SOURCE",
+            "REDDB_TEST_VAULT_DEST",
+            cert,
+            accept.then_some(("REDDB_TEST_VAULT_ACCEPT", "1")),
+            Some("REDDB_TEST_VAULT_ACCEPT"),
         );
         assert_eq!(std::fs::read(&source).unwrap(), before);
     }
-    let mut damaged_vault = before.clone();
-    damaged_vault[2 * 16384 + HEADER_SIZE + 60] ^= 1;
+    let mut damaged_vault = before;
+    damaged_vault[2 * PAGE_BYTES as usize + HEADER_SIZE + 60] ^= 1;
     let tampered = directory.path().join("tampered.rdb");
     std::fs::write(&tampered, &damaged_vault).unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "authenticated_vault_recovery_child",
-            "--nocapture",
-        ])
-        .env("REDDB_TEST_VAULT_SOURCE", &tampered)
-        .env(
-            "REDDB_TEST_VAULT_DEST",
-            directory.path().join("tampered-output"),
-        )
-        .env_remove("REDDB_TEST_VAULT_ACCEPT")
-        .env_remove("REDDB_CERTIFICATE_FILE")
-        .env_remove("REDDB_VAULT_PASSPHRASE")
-        .env_remove("REDDB_VAULT_PASSPHRASE_FILE")
-        .env("REDDB_CERTIFICATE", &certificate)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "tampered: {}",
-        String::from_utf8_lossy(&output.stdout)
+    run_vault_child(
+        "authenticated_vault_recovery_child",
+        &tampered,
+        &directory.path().join("tampered-output"),
+        "REDDB_TEST_VAULT_SOURCE",
+        "REDDB_TEST_VAULT_DEST",
+        Some(&certificate),
+        None,
+        Some("REDDB_TEST_VAULT_ACCEPT"),
     );
     assert_eq!(std::fs::read(&tampered).unwrap(), damaged_vault);
 }
 
 #[test]
 fn physical_scrub_detects_native_metadata_damage_without_writes() {
-    use std::io::{Read, Seek, SeekFrom, Write};
     let directory = tempfile::tempdir().expect("directory");
     let source = directory.path().join("source.rdb");
     fixture(&source);
-    let pager = Pager::open_default(&source).expect("pager");
-    let data = reddb_file::encode_native_collection_roots_page(&std::collections::BTreeMap::new());
-    let mut page = pager
-        .allocate_page(PageType::NativeMeta)
-        .expect("native metadata");
-    let id = page.page_id();
-    page.content_mut()[..data.len()].copy_from_slice(&data);
-    pager.write_page(id, page).expect("write metadata");
-    let mut physical = pager.physical_header().unwrap();
-    physical.collection_roots_page = id;
-    physical.collection_roots_checksum = reddb_file::native_store_page_checksum(&data);
-    pager.update_physical_header(physical).unwrap();
-    pager.sync().unwrap();
-    drop(pager);
+    let id = {
+        let pager = Pager::open_default(&source).expect("pager");
+        let data =
+            reddb_file::encode_native_collection_roots_page(&std::collections::BTreeMap::new());
+        let mut page = pager
+            .allocate_page(PageType::NativeMeta)
+            .expect("native metadata");
+        let id = page.page_id();
+        page.content_mut()[..data.len()].copy_from_slice(&data);
+        pager.write_page(id, page).expect("write metadata");
+        let mut physical = pager.physical_header().unwrap();
+        physical.collection_roots_page = id;
+        physical.collection_roots_checksum = reddb_file::native_store_page_checksum(&data);
+        pager.update_physical_header(physical).unwrap();
+        pager.sync().unwrap();
+        id
+    };
     let before = std::fs::read(&source).unwrap();
     let report = scrub_paged(&source).expect("scrub healthy metadata");
     assert!(report.assets_verified);
@@ -2436,19 +2102,7 @@ fn physical_scrub_detects_native_metadata_damage_without_writes() {
         "abandoned allocations remain explicitly unclassified"
     );
     assert_eq!(std::fs::read(&source).unwrap(), before);
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&source)
-        .unwrap();
-    file.seek(SeekFrom::Start(u64::from(id) * 16384 + 100))
-        .unwrap();
-    let mut byte = [0];
-    file.read_exact(&mut byte).unwrap();
-    file.seek(SeekFrom::Current(-1)).unwrap();
-    file.write_all(&[byte[0] ^ 1]).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
+    damage_page(&source, id);
     let damaged = std::fs::read(&source).unwrap();
     assert!(scrub_paged(&source).is_err());
     assert_eq!(std::fs::read(&source).unwrap(), damaged);
@@ -2456,9 +2110,6 @@ fn physical_scrub_detects_native_metadata_damage_without_writes() {
 
 #[test]
 fn salvage_preserves_healthy_collection_and_reports_lost_data_page() {
-    use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore};
-    use reddb_types::Value;
-    use std::io::{Read, Seek, SeekFrom, Write};
     let directory = tempfile::tempdir().expect("directory");
     let initial = directory.path().join("initial.rdb");
     {
@@ -2480,47 +2131,17 @@ fn salvage_preserves_healthy_collection_and_reports_lost_data_page() {
     let compacted = directory.path().join("input");
     compact_paged(&initial, &compacted).expect("prepare fully owned store");
     let source = compacted.join("initial.rdb");
-    let pager = Pager::open(
-        &source,
-        PagerConfig {
-            read_only: true,
-            create: false,
-            ..PagerConfig::default()
-        },
-    )
-    .unwrap();
-    let catalog = pager.read_manifest_page().unwrap();
-    let header = reddb_file::decode_native_paged_metadata_header(catalog.content())
-        .unwrap()
-        .unwrap();
-    let mut pos = reddb_file::METADATA_HEADER_BYTES;
-    let mut root = 0;
-    for _ in 0..header.collection_count {
-        let entry =
-            reddb_file::decode_native_paged_collection_root(catalog.content(), &mut pos).unwrap();
-        if entry.collection == "damaged" {
-            root = entry.root_page;
-        }
-    }
-    assert_ne!(root, 0);
-    assert_eq!(
-        pager.read_page(root).unwrap().page_type().unwrap(),
-        PageType::BTreeLeaf
-    );
-    drop(pager);
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&source)
-        .unwrap();
-    file.seek(SeekFrom::Start(u64::from(root) * 16384 + 100))
-        .unwrap();
-    let mut byte = [0];
-    file.read_exact(&mut byte).unwrap();
-    file.seek(SeekFrom::Current(-1)).unwrap();
-    file.write_all(&[byte[0] ^ 1]).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
+    let root = {
+        let pager = open_ro_pager(&source);
+        let root = collection_root(&pager, "damaged");
+        assert_ne!(root, 0);
+        assert_eq!(
+            pager.read_page(root).unwrap().page_type().unwrap(),
+            PageType::BTreeLeaf
+        );
+        root
+    };
+    damage_page(&source, root);
     let before = std::fs::read(&source).unwrap();
     let destination = directory.path().join("recovered");
     let report =
@@ -2529,10 +2150,15 @@ fn salvage_preserves_healthy_collection_and_reports_lost_data_page() {
     assert_eq!(report.collections[0].collection, "damaged");
     assert_eq!(report.collections[0].root_page, root);
     let loss_report = std::fs::read_to_string(destination.join("salvage.json")).unwrap();
-    assert!(loss_report.contains("\"skipped_entities\":null"));
-    assert!(loss_report.contains("\"page_generation_freshness_verified\":false"));
-    assert!(loss_report.contains("\"safe_for_writes\":false"));
+    for needle in [
+        "\"skipped_entities\":null",
+        "\"page_generation_freshness_verified\":false",
+        "\"safe_for_writes\":false",
+    ] {
+        assert!(loss_report.contains(needle), "{needle}");
+    }
     assert_eq!(std::fs::read(&source).unwrap(), before);
+
     let output = destination.join("initial.rdb");
     let recovered_image = std::fs::read(&output).unwrap();
     let error = match UnifiedStore::open(&output) {
@@ -2541,17 +2167,7 @@ fn salvage_preserves_healthy_collection_and_reports_lost_data_page() {
     };
     assert!(error.to_string().contains("read-only"), "{error}");
     assert_eq!(std::fs::read(&output).unwrap(), recovered_image);
-    let pager = Arc::new(
-        Pager::open(
-            &output,
-            PagerConfig {
-                read_only: true,
-                create: false,
-                ..PagerConfig::default()
-            },
-        )
-        .expect("open fenced result read-only"),
-    );
+    let pager = Arc::new(open_ro_pager(&output));
     assert!(pager.header().unwrap().is_recovery_read_only());
     assert!(
         reddb_file::file_format::PAGE_RECOVERY_READ_ONLY_FILE_VERSION
@@ -2561,20 +2177,8 @@ fn salvage_preserves_healthy_collection_and_reports_lost_data_page() {
     let header = reddb_file::decode_native_paged_metadata_header(catalog.content())
         .unwrap()
         .unwrap();
-    let mut pos = reddb_file::METADATA_HEADER_BYTES;
-    let mut healthy_root = 0;
-    let mut damaged_root = None;
-    for _ in 0..header.collection_count {
-        let entry =
-            reddb_file::decode_native_paged_collection_root(catalog.content(), &mut pos).unwrap();
-        if entry.collection == "healthy" {
-            healthy_root = entry.root_page;
-        }
-        if entry.collection == "damaged" {
-            damaged_root = Some(entry.root_page);
-        }
-    }
-    assert_eq!(damaged_root, Some(0));
+    let healthy_root = collection_root(&pager, "healthy");
+    assert_eq!(collection_root(&pager, "damaged"), 0);
     let tree = BTree::with_root(pager, healthy_root);
     let mut cursor = tree.cursor_first().unwrap();
     let mut records = Vec::new();
@@ -2593,12 +2197,13 @@ fn salvage_preserves_healthy_collection_and_reports_lost_data_page() {
     }
     .decode(header.format_version)
     .unwrap();
-    let reddb_server::storage::EntityData::Row(row) = entity.data else {
+    let EntityData::Row(row) = entity.data else {
         panic!("expected row")
     };
     assert_eq!(row.columns[0], Value::Integer(1));
     drop(cursor);
     drop(tree);
+
     for copy in 0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
         let path = directory.path().join(format!("one-superblock-{copy}.rdb"));
         let mut bytes = recovered_image.clone();
@@ -2637,34 +2242,19 @@ fn ordinary_format_upgrade_cannot_create_recovery_only_version() {
 
 #[test]
 fn collection_salvage_refuses_a_damaged_interior_root() {
-    use std::io::{Read, Seek, SeekFrom, Write};
     let directory = tempfile::tempdir().expect("directory");
     let source = directory.path().join("source.rdb");
     fixture(&source);
-    let pager = Pager::open_default(&source).unwrap();
-    let catalog = pager.read_manifest_page().unwrap();
-    let mut pos = reddb_file::METADATA_HEADER_BYTES;
-    let root = reddb_file::decode_native_paged_collection_root(catalog.content(), &mut pos)
-        .unwrap()
-        .root_page;
-    assert_eq!(
-        pager.read_page(root).unwrap().page_type().unwrap(),
-        PageType::BTreeInterior
-    );
-    drop(pager);
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&source)
-        .unwrap();
-    file.seek(SeekFrom::Start(u64::from(root) * 16384 + 100))
-        .unwrap();
-    let mut byte = [0];
-    file.read_exact(&mut byte).unwrap();
-    file.seek(SeekFrom::Current(-1)).unwrap();
-    file.write_all(&[byte[0] ^ 1]).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
+    let root = {
+        let pager = Pager::open_default(&source).unwrap();
+        let root = first_root(&pager);
+        assert_eq!(
+            pager.read_page(root).unwrap().page_type().unwrap(),
+            PageType::BTreeInterior
+        );
+        root
+    };
+    damage_page(&source, root);
     let before = std::fs::read(&source).unwrap();
     let destination = directory.path().join("rejected");
     let error =
@@ -2676,71 +2266,38 @@ fn collection_salvage_refuses_a_damaged_interior_root() {
 
 #[test]
 fn salvage_recovers_readable_leaves_of_a_multi_page_collection() {
-    use std::io::{Read, Seek, SeekFrom, Write};
     let directory = tempfile::tempdir().unwrap();
     let initial = directory.path().join("source.rdb");
     fixture(&initial);
     let compacted = directory.path().join("compacted");
     compact_paged(&initial, &compacted).unwrap();
     let source = compacted.join("source.rdb");
-    let pager = Arc::new(Pager::open_default(&source).unwrap());
-    let catalog = pager.read_manifest_page().unwrap();
-    let mut offset = reddb_file::METADATA_HEADER_BYTES;
-    let root = reddb_file::decode_native_paged_collection_root(catalog.content(), &mut offset)
-        .unwrap()
-        .root_page;
-    let tree = BTree::with_root(Arc::clone(&pager), root);
-    let leaves = structural_leaves(&pager, &tree);
-    assert!(leaves.len() > 2);
-    let (damaged_id, lost) = leaves
-        .iter()
-        .find_map(|id| {
-            let page = pager.read_page(*id).unwrap();
-            let mut keys = Vec::new();
-            for i in 0..usize::from(page.cell_count()) {
-                let bytes = page.as_bytes();
-                let slot = HEADER_SIZE + 8 + i * 2;
-                let cell = u16::from_le_bytes([bytes[slot], bytes[slot + 1]]) as usize;
-                let key_len = u16::from_le_bytes([bytes[cell], bytes[cell + 1]]) as usize;
-                assert_eq!(key_len, 8);
-                keys.push(u64::from_be_bytes(
-                    bytes[cell + 4..cell + 12].try_into().unwrap(),
-                ));
-            }
-            (!keys.is_empty() && keys.iter().all(|key| key % 100 != 0)).then_some((*id, keys))
-        })
-        .expect("leaf without overflow values");
-    let overflow_leaf = leaves
-        .iter()
-        .copied()
-        .find(|id| {
-            let page = pager.read_page(*id).unwrap();
-            (0..usize::from(page.cell_count())).any(|i| {
-                let bytes = page.as_bytes();
-                let slot = HEADER_SIZE + 8 + i * 2;
-                let cell = u16::from_le_bytes([bytes[slot], bytes[slot + 1]]) as usize;
-                let key = u64::from_be_bytes(bytes[cell + 4..cell + 12].try_into().unwrap());
-                key % 100 == 0
+    let (damaged_id, lost, overflow_leaf) = {
+        let pager = Arc::new(Pager::open_default(&source).unwrap());
+        let tree = BTree::with_root(Arc::clone(&pager), first_root(&pager));
+        let leaves = structural_leaves(&pager, &tree);
+        assert!(leaves.len() > 2);
+        let (damaged_id, lost) = leaves
+            .iter()
+            .find_map(|id| {
+                let keys = leaf_u64_keys(&pager.read_page(*id).unwrap(), 8);
+                (!keys.is_empty() && keys.iter().all(|key| key % 100 != 0)).then_some((*id, keys))
             })
-        })
-        .expect("leaf with overflow value");
-    assert!(!lost.is_empty() && lost.len() < 1000);
-    drop(tree);
-    drop(pager);
+            .expect("leaf without overflow values");
+        let overflow_leaf = leaves
+            .iter()
+            .copied()
+            .find(|id| {
+                leaf_u64_keys(&pager.read_page(*id).unwrap(), 8)
+                    .into_iter()
+                    .any(|key| key % 100 == 0)
+            })
+            .expect("leaf with overflow value");
+        assert!(!lost.is_empty() && lost.len() < 1000);
+        (damaged_id, lost, overflow_leaf)
+    };
     let clean = std::fs::read(&source).unwrap();
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&source)
-        .unwrap();
-    file.seek(SeekFrom::Start(u64::from(damaged_id) * 16384 + 100))
-        .unwrap();
-    let mut byte = [0];
-    file.read_exact(&mut byte).unwrap();
-    file.seek(SeekFrom::Current(-1)).unwrap();
-    file.write_all(&[byte[0] ^ 1]).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
+    damage_page(&source, damaged_id);
     let original = std::fs::read(&source).unwrap();
     let recovered = directory.path().join("recovered-leaves");
     let report = salvage_paged_collections(&source, &recovered).expect("recover intact leaves");
@@ -2749,37 +2306,18 @@ fn salvage_recovers_readable_leaves_of_a_multi_page_collection() {
     assert_eq!(std::fs::read(&source).unwrap(), original);
     let output = recovered.join("source.rdb");
     assert!(Pager::open_default(&output).is_err());
-    let pager = Arc::new(
-        Pager::open(
-            &output,
-            PagerConfig {
-                read_only: true,
-                create: false,
-                ..PagerConfig::default()
-            },
-        )
-        .unwrap(),
-    );
-    let catalog = pager.read_manifest_page().unwrap();
-    let mut offset = reddb_file::METADATA_HEADER_BYTES;
-    let root = reddb_file::decode_native_paged_collection_root(catalog.content(), &mut offset)
-        .unwrap()
-        .root_page;
-    let tree = BTree::with_root(pager, root);
+    let pager = Arc::new(open_ro_pager(&output));
+    let tree = BTree::with_root(Arc::clone(&pager), first_root(&pager));
     for id in 0u64..1000 {
         assert_eq!(
             tree.get(&id.to_be_bytes()).unwrap(),
-            if lost.contains(&id) {
-                None
-            } else {
-                Some(payload(id))
-            },
+            (!lost.contains(&id)).then(|| payload(id)),
             "record {id}"
         );
     }
     let overflow_source = directory.path().join("overflow.rdb");
     let mut ambiguous = clean;
-    ambiguous[overflow_leaf as usize * 16384 + 100] ^= 1;
+    ambiguous[overflow_leaf as usize * PAGE_BYTES as usize + 100] ^= 1;
     std::fs::write(&overflow_source, &ambiguous).unwrap();
     let refused = directory.path().join("unclassified-overflow");
     let error = salvage_paged_collections(&overflow_source, &refused)
@@ -2791,7 +2329,6 @@ fn salvage_recovers_readable_leaves_of_a_multi_page_collection() {
 
 #[test]
 fn salvage_recovers_tree_with_multiple_interior_levels() {
-    use std::io::{Read, Seek, SeekFrom, Write};
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("deep.rdb");
     let key = |id: u64| {
@@ -2805,96 +2342,40 @@ fn salvage_recovers_tree_with_multiple_interior_levels() {
         for id in 0u64..800 {
             tree.insert(&key(id), &id.to_le_bytes()).unwrap();
         }
-        let mut metadata = Vec::new();
-        reddb_file::encode_native_paged_metadata_header(
-            &mut metadata,
-            reddb_file::NativePagedMetadataHeader {
-                format_version: 11,
-                collection_count: 1,
-            },
-        );
-        reddb_file::encode_native_paged_collection_root(&mut metadata, "rows", tree.root_page_id());
-        metadata.extend_from_slice(&0u32.to_le_bytes());
-        let mut page = Page::new(PageType::Header, 1);
-        page.content_mut()[..metadata.len()].copy_from_slice(&metadata);
-        pager.write_page(1, page).unwrap();
-        pager.sync().unwrap();
+        write_catalog(&pager, &[("rows", tree.root_page_id())], None);
     }
     let compacted = directory.path().join("deep-compacted");
     compact_paged(&source, &compacted).unwrap();
     let source = compacted.join("deep.rdb");
-    let pager = Arc::new(Pager::open_default(&source).unwrap());
-    let catalog = pager.read_manifest_page().unwrap();
-    let mut offset = reddb_file::METADATA_HEADER_BYTES;
-    let root = reddb_file::decode_native_paged_collection_root(catalog.content(), &mut offset)
-        .unwrap()
-        .root_page;
-    let tree = BTree::with_root(Arc::clone(&pager), root);
-    let pages = tree.retired_pages().unwrap();
-    assert!(
-        pages
-            .iter()
-            .filter(
-                |id| pager.read_page(**id).unwrap().page_type().unwrap() == PageType::BTreeInterior
-            )
-            .count()
-            > 1
-    );
-    let leaves = structural_leaves(&pager, &tree);
-    let damaged = leaves[leaves.len() / 2];
-    let page = pager.read_page(damaged).unwrap();
-    let lost: Vec<u64> = (0..usize::from(page.cell_count()))
-        .map(|i| {
-            let bytes = page.as_bytes();
-            let slot = HEADER_SIZE + 8 + i * 2;
-            let cell = u16::from_le_bytes([bytes[slot], bytes[slot + 1]]) as usize;
-            u64::from_be_bytes(bytes[cell + 4..cell + 12].try_into().unwrap())
-        })
-        .collect();
-    drop(tree);
-    drop(pager);
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&source)
-        .unwrap();
-    file.seek(SeekFrom::Start(u64::from(damaged) * 16384 + 100))
-        .unwrap();
-    let mut byte = [0];
-    file.read_exact(&mut byte).unwrap();
-    file.seek(SeekFrom::Current(-1)).unwrap();
-    file.write_all(&[byte[0] ^ 1]).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
+    let (damaged, lost) = {
+        let pager = Arc::new(Pager::open_default(&source).unwrap());
+        let tree = BTree::with_root(Arc::clone(&pager), first_root(&pager));
+        assert!(
+            tree.retired_pages()
+                .unwrap()
+                .iter()
+                .filter(|id| {
+                    pager.read_page(**id).unwrap().page_type().unwrap() == PageType::BTreeInterior
+                })
+                .count()
+                > 1
+        );
+        let leaves = structural_leaves(&pager, &tree);
+        let damaged = leaves[leaves.len() / 2];
+        let lost = leaf_u64_keys(&pager.read_page(damaged).unwrap(), 808);
+        (damaged, lost)
+    };
+    damage_page(&source, damaged);
     let before = std::fs::read(&source).unwrap();
     let output = directory.path().join("deep-recovered");
     salvage_paged_collections(&source, &output).unwrap();
     assert_eq!(std::fs::read(&source).unwrap(), before);
-    let pager = Arc::new(
-        Pager::open(
-            output.join("deep.rdb"),
-            PagerConfig {
-                read_only: true,
-                create: false,
-                ..PagerConfig::default()
-            },
-        )
-        .unwrap(),
-    );
-    let catalog = pager.read_manifest_page().unwrap();
-    let mut offset = reddb_file::METADATA_HEADER_BYTES;
-    let root = reddb_file::decode_native_paged_collection_root(catalog.content(), &mut offset)
-        .unwrap()
-        .root_page;
-    let tree = BTree::with_root(pager, root);
+    let pager = Arc::new(open_ro_pager(&output.join("deep.rdb")));
+    let tree = BTree::with_root(Arc::clone(&pager), first_root(&pager));
     for id in 0u64..800 {
         assert_eq!(
             tree.get(&key(id)).unwrap(),
-            if lost.contains(&id) {
-                None
-            } else {
-                Some(id.to_le_bytes().to_vec())
-            }
+            (!lost.contains(&id)).then(|| id.to_le_bytes().to_vec())
         );
     }
 }
@@ -2904,26 +2385,11 @@ fn collection_salvage_refuses_catalog_cross_references() {
     let directory = tempfile::tempdir().expect("directory");
     let source = directory.path().join("source.rdb");
     fixture(&source);
-    let pager = Pager::open_default(&source).unwrap();
-    let page = pager.read_manifest_page().unwrap();
-    let mut pos = reddb_file::METADATA_HEADER_BYTES;
-    let root = reddb_file::decode_native_paged_collection_root(page.content(), &mut pos).unwrap();
-    let mut metadata = Vec::new();
-    reddb_file::encode_native_paged_metadata_header(
-        &mut metadata,
-        reddb_file::NativePagedMetadataHeader {
-            format_version: 11,
-            collection_count: 1,
-        },
-    );
-    reddb_file::encode_native_paged_collection_root(&mut metadata, "rows", root.root_page);
-    metadata.extend_from_slice(&1u32.to_le_bytes());
-    reddb_file::encode_native_paged_cross_ref(&mut metadata, 1, 2, 0, "rows");
-    let mut catalog = Page::new(PageType::Header, 1);
-    catalog.content_mut()[..metadata.len()].copy_from_slice(&metadata);
-    pager.write_page(1, catalog).unwrap();
-    pager.sync().unwrap();
-    drop(pager);
+    {
+        let pager = Pager::open_default(&source).unwrap();
+        let root = first_root(&pager);
+        write_catalog(&pager, &[("rows", root)], Some((1, 2, 0, "rows")));
+    }
     let before = std::fs::read(&source).unwrap();
     let destination = directory.path().join("rejected");
     let error = salvage_paged_collections(&source, &destination)
@@ -2935,44 +2401,16 @@ fn collection_salvage_refuses_catalog_cross_references() {
 
 #[test]
 fn collection_salvage_never_discards_damaged_system_collections() {
-    use std::io::{Read, Seek, SeekFrom, Write};
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.rdb");
     fixture(&source);
-    let pager = Pager::open_default(&source).unwrap();
-    let page = pager.read_manifest_page().unwrap();
-    let mut pos = reddb_file::METADATA_HEADER_BYTES;
-    let root = reddb_file::decode_native_paged_collection_root(page.content(), &mut pos)
-        .unwrap()
-        .root_page;
-    let mut metadata = Vec::new();
-    reddb_file::encode_native_paged_metadata_header(
-        &mut metadata,
-        reddb_file::NativePagedMetadataHeader {
-            format_version: 11,
-            collection_count: 1,
-        },
-    );
-    reddb_file::encode_native_paged_collection_root(&mut metadata, "red.config", root);
-    metadata.extend_from_slice(&0u32.to_le_bytes());
-    let mut catalog = Page::new(PageType::Header, 1);
-    catalog.content_mut()[..metadata.len()].copy_from_slice(&metadata);
-    pager.write_page(1, catalog).unwrap();
-    pager.sync().unwrap();
-    drop(pager);
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&source)
-        .unwrap();
-    file.seek(SeekFrom::Start(u64::from(root) * 16384 + 100))
-        .unwrap();
-    let mut byte = [0];
-    file.read_exact(&mut byte).unwrap();
-    file.seek(SeekFrom::Current(-1)).unwrap();
-    file.write_all(&[byte[0] ^ 1]).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
+    let root = {
+        let pager = Pager::open_default(&source).unwrap();
+        let root = first_root(&pager);
+        write_catalog(&pager, &[("red.config", root)], None);
+        root
+    };
+    damage_page(&source, root);
     let before = std::fs::read(&source).unwrap();
     let destination = directory.path().join("rejected");
     let error =
@@ -2984,7 +2422,6 @@ fn collection_salvage_never_discards_damaged_system_collections() {
 
 #[test]
 fn compact_rejects_pending_wal_and_does_not_publish_corruption() {
-    use std::io::{Seek, SeekFrom, Write};
     let directory = tempfile::tempdir().expect("directory");
     let source = directory.path().join("source.rdb");
     fixture(&source);
@@ -3004,13 +2441,14 @@ fn compact_rejects_pending_wal_and_does_not_publish_corruption() {
         .contains("WAL"));
     assert!(!destination.exists());
     std::fs::remove_file(&wal).expect("fixture WAL");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&source)
-        .expect("fixture corruption");
-    file.seek(SeekFrom::Start(16384 + 100)).expect("seek");
-    file.write_all(&[0xFF]).expect("corrupt catalog");
-    drop(file);
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .expect("fixture corruption");
+        file.seek(SeekFrom::Start(PAGE_BYTES + 100)).expect("seek");
+        file.write_all(&[0xFF]).expect("corrupt catalog");
+    }
     assert!(scrub_paged_trees(&source).is_err());
     assert!(compact_paged(&source, &destination).is_err());
     assert!(!destination.join("source.rdb").exists());
@@ -3018,7 +2456,6 @@ fn compact_rejects_pending_wal_and_does_not_publish_corruption() {
 
 #[test]
 fn offline_recovery_refuses_real_committed_and_incomplete_wal_without_modifying_source() {
-    use reddb_server::storage::wal::{WalRecord, WalWriter};
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.rdb");
     fixture(&source);
@@ -3029,21 +2466,7 @@ fn offline_recovery_refuses_real_committed_and_incomplete_wal_without_modifying_
         ("legacy", reddb_file::pager_legacy_wal_path(&source)),
     ] {
         for committed in [false, true] {
-            {
-                let mut writer = WalWriter::open(&path).unwrap();
-                writer.append(&WalRecord::Begin { tx_id: 42 }).unwrap();
-                writer
-                    .append(&WalRecord::PageWrite {
-                        tx_id: 42,
-                        page_id: 1,
-                        data: vec![42; 32],
-                    })
-                    .unwrap();
-                if committed {
-                    writer.append(&WalRecord::Commit { tx_id: 42 }).unwrap();
-                }
-                writer.sync().unwrap();
-            }
+            write_wal_tx(&path, 42, &[(1, vec![42; 32])], committed);
             let wal_image = std::fs::read(&path).unwrap();
             let output = directory.path().join(format!("{name}-{committed}"));
             assert!(scrub_paged(&source)
@@ -3084,72 +2507,42 @@ fn offline_tools_use_real_source_sidecars_for_symlink_paths() {
 
 #[test]
 fn compact_real_runtime_preserves_resume_indexes_and_subsequent_writes() {
-    use reddb_server::{RedDBOptions, RedDBRuntime};
     let directory = tempfile::tempdir().expect("directory");
     let source = directory.path().join("source.rdb");
-    let options = RedDBOptions::persistent(&source)
-        .with_memory_budget(64 * 1024 * 1024)
-        .with_bounded_disk_residency(true);
-    {
-        let runtime = RedDBRuntime::with_options(options).expect("native runtime");
-        runtime
-            .execute_query("CREATE TABLE records (id INT, value TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("CREATE INDEX record_value ON records (value) USING HASH")
-            .expect("index");
-        for id in 0..80 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO records (id, value) VALUES ({id}, 'value-{id}')"
-                ))
-                .expect("insert");
-        }
-        runtime
-            .execute_query("UPDATE records SET value = 'changed' WHERE id = 10")
-            .expect("update version");
-        runtime
-            .execute_query("DELETE FROM records WHERE id = 20")
-            .expect("delete version");
-        runtime
-            .graceful_shutdown(false)
-            .expect("shutdown before compaction");
-    }
+    seed_records_table(
+        &source,
+        &["CREATE INDEX record_value ON records (value) USING HASH"],
+        80,
+        &[
+            "UPDATE records SET value = 'changed' WHERE id = 10",
+            "DELETE FROM records WHERE id = 20",
+        ],
+    );
     let report = scrub_paged_trees(&source).expect("scrub real runtime trees");
     assert!(report.findings.is_empty(), "{:?}", report.findings);
     assert!(report.trees_verified >= 2, "collection and secondary index");
     let destination = directory.path().join("compacted");
     compact_paged(&source, &destination).expect("compact actual runtime");
-    let options = RedDBOptions::persistent(destination.join("source.rdb"))
-        .with_memory_budget(64 * 1024 * 1024)
-        .with_bounded_disk_residency(true);
+    let options = resident_opts(destination.join("source.rdb"));
     for round in 0..2 {
         let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen runtime");
-        let count = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM records")
-            .expect("count");
         assert_eq!(
-            count.result.records[0]
-                .get("n")
-                .expect("n")
-                .display_string(),
+            query_col(&runtime, "SELECT COUNT(*) AS n FROM records", "n"),
             if round == 0 { "79" } else { "80" }
         );
-        let indexed = runtime
-            .execute_query("SELECT id FROM records WHERE value = 'changed'")
-            .expect("indexed lookup");
-        assert_eq!(indexed.result.records.len(), 1);
         assert_eq!(
-            indexed.result.records[0]
-                .get("id")
-                .expect("id")
-                .display_string(),
+            query_one_col(
+                &runtime,
+                "SELECT id FROM records WHERE value = 'changed'",
+                "id"
+            ),
             "10"
         );
         if round == 0 {
-            runtime
-                .execute_query("INSERT INTO records (id, value) VALUES (99, 'after')")
-                .expect("post-compact write");
+            exec_all(
+                &runtime,
+                &["INSERT INTO records (id, value) VALUES (99, 'after')"],
+            );
         }
         runtime
             .graceful_shutdown(false)
@@ -3159,77 +2552,37 @@ fn compact_real_runtime_preserves_resume_indexes_and_subsequent_writes() {
 
 #[test]
 fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
-    use reddb_server::{RedDBOptions, RedDBRuntime};
-    use std::io::{Read, Seek, SeekFrom, Write};
-
     let directory = tempfile::tempdir().expect("directory");
     let source = directory.path().join("source.rdb");
-    let options = RedDBOptions::persistent(&source)
-        .with_memory_budget(64 * 1024 * 1024)
-        .with_bounded_disk_residency(true);
-    {
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE records (id INT, value TEXT)")
-            .unwrap();
-        runtime
-            .execute_query("CREATE INDEX record_value ON records (value) USING HASH")
-            .unwrap();
-        runtime
-            .execute_query("CREATE INDEX record_id ON records (id) USING HASH")
-            .unwrap();
-        for id in 0..80 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO records (id, value) VALUES ({id}, 'value-{id}')"
-                ))
-                .unwrap();
-        }
-        runtime
-            .execute_query("UPDATE records SET value = 'changed' WHERE id = 10")
-            .unwrap();
-        runtime
-            .execute_query("DELETE FROM records WHERE id = 20")
-            .unwrap();
-        runtime.graceful_shutdown(false).expect("checkpoint");
-    }
-    let pager = Pager::open(
+    seed_records_table(
         &source,
-        PagerConfig {
-            read_only: true,
-            create: false,
-            ..PagerConfig::default()
-        },
-    )
-    .expect("pager");
-    let healthy = scrub_paged(&source).expect("physical scrub");
-    assert!(healthy.assets_verified);
-    assert!(healthy.trees.findings.is_empty());
-    let catalog = pager.read_manifest_page().expect("catalog");
-    let resume = reddb_file::native_resume::decode_catalog_resume(catalog.content())
-        .expect("decode catalog")
-        .expect("resume");
-    let root = resume.collections["records"].secondary_indices["record_value"].root_page;
-    assert_ne!(root, 0);
-    drop(pager);
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&source)
-        .unwrap();
-    file.seek(SeekFrom::Start(u64::from(root) * 16384 + 100))
-        .unwrap();
-    let mut byte = [0];
-    file.read_exact(&mut byte).unwrap();
-    file.seek(SeekFrom::Current(-1)).unwrap();
-    file.write_all(&[byte[0] ^ 1]).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
+        &[
+            "CREATE INDEX record_value ON records (value) USING HASH",
+            "CREATE INDEX record_id ON records (id) USING HASH",
+        ],
+        80,
+        &[
+            "UPDATE records SET value = 'changed' WHERE id = 10",
+            "DELETE FROM records WHERE id = 20",
+        ],
+    );
+    let root = {
+        let pager = open_ro_pager(&source);
+        let healthy = scrub_paged(&source).expect("physical scrub");
+        assert!(healthy.assets_verified);
+        assert!(healthy.trees.findings.is_empty());
+        let root = catalog_resume(&pager).collections["records"].secondary_indices["record_value"]
+            .root_page;
+        assert_ne!(root, 0);
+        root
+    };
+    damage_page(&source, root);
     let damaged = std::fs::read(&source).unwrap();
     let scrub = scrub_paged(&source).expect("scrub damaged index");
     assert!(!scrub.assets_verified);
     assert_eq!(scrub.trees.findings.len(), 1);
     assert_eq!(std::fs::read(&source).unwrap(), damaged);
+
     let nested = source.with_file_name("source.rdb.ops").join("recovered");
     reddb_file::OperationalManifest::for_db_path(&source)
         .recover_or_bootstrap(&["records".into()])
@@ -3240,50 +2593,38 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
         "{error}"
     );
     assert!(!nested.exists());
+
     let destination = directory.path().join("recovered");
     let report = salvage_paged_indexes(&source, &destination).expect("recover index");
     assert_eq!(report.indexes.len(), 1);
     assert_eq!(report.indexes[0].collection, "records");
     assert_eq!(report.indexes[0].index, "record_value");
     let saved = std::fs::read_to_string(destination.join("salvage.json")).expect("loss report");
-    assert!(saved.contains("record_value"));
-    assert!(saved.contains("discarded_for_rebuild"));
-    assert!(saved.contains("\"page_generation_freshness_verified\":false"));
+    for needle in [
+        "record_value",
+        "discarded_for_rebuild",
+        "\"page_generation_freshness_verified\":false",
+    ] {
+        assert!(saved.contains(needle), "{needle}");
+    }
     assert_eq!(std::fs::read(&source).unwrap(), damaged);
-    let recovered = RedDBOptions::persistent(destination.join("source.rdb"))
-        .with_memory_budget(64 * 1024 * 1024)
-        .with_bounded_disk_residency(true);
+
+    let recovered = resident_opts(destination.join("source.rdb"));
     for round in 0..2 {
         let runtime = RedDBRuntime::with_options(recovered.clone()).expect("open recovered store");
-        let count = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM records")
-            .unwrap();
         assert_eq!(
-            count.result.records[0].get("n").unwrap().display_string(),
+            query_col(&runtime, "SELECT COUNT(*) AS n FROM records", "n"),
             "79"
         );
-        let row = runtime
-            .execute_query("SELECT id FROM records WHERE value = 'changed'")
-            .unwrap();
-        assert_eq!(row.result.records.len(), 1);
         assert_eq!(
-            row.result.records[0].get("id").unwrap().display_string(),
+            query_one_col(
+                &runtime,
+                "SELECT id FROM records WHERE value = 'changed'",
+                "id"
+            ),
             "10"
         );
-        let explain = runtime
-            .explain_query("SELECT id FROM records WHERE value = 'changed'")
-            .expect("explain recovered index");
-        let mut pending = vec![&explain.logical_plan.root];
-        let mut found_index = false;
-        while let Some(node) = pending.pop() {
-            found_index |= node.operator == "index_seek";
-            pending.extend(&node.children);
-        }
-        assert!(
-            found_index,
-            "recovered query should choose an index seek: {:?}",
-            explain.logical_plan.root
-        );
+        assert_uses_index(&runtime, "SELECT id FROM records WHERE value = 'changed'");
         assert!(runtime
             .execute_query("SELECT id FROM records WHERE value = 'value-20'")
             .unwrap()
@@ -3295,28 +2636,13 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
             .expect("checkpoint recovered store");
         drop(runtime);
         if round == 0 {
-            let pager = Pager::open(
-                destination.join("source.rdb"),
-                PagerConfig {
-                    read_only: true,
-                    create: false,
-                    ..PagerConfig::default()
-                },
-            )
-            .expect("read recovered catalog");
-            let page = pager.read_manifest_page().expect("catalog");
-            let resume = reddb_file::native_resume::decode_catalog_resume(page.content())
-                .unwrap()
-                .expect("resume");
+            let pager = open_ro_pager(&destination.join("source.rdb"));
+            let indices = &catalog_resume(&pager).collections["records"].secondary_indices;
             assert!(
-                resume.collections["records"]
-                    .secondary_indices
-                    .contains_key("record_value"),
+                indices.contains_key("record_value"),
                 "index should be rebuilt before publication"
             );
-            assert!(resume.collections["records"]
-                .secondary_indices
-                .contains_key("record_id"));
+            assert!(indices.contains_key("record_id"));
         }
     }
 
@@ -3345,51 +2671,34 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     std::fs::write(&manifest, manifest_bytes).unwrap();
 
     // A valid page paired with the wrong published digest is also unsafe.
-    let pager = Pager::open(
-        &source,
-        PagerConfig {
-            disk_residency: true,
-            ..PagerConfig::default()
-        },
-    )
-    .expect("open for metadata fault injection");
-    let mut physical = pager.physical_header().unwrap();
-    assert_ne!(physical.manifest_page, 0);
-    physical.manifest_checksum ^= 1;
-    pager.update_physical_header(physical).unwrap();
-    pager.sync().unwrap();
-    drop(pager);
+    let mut physical = {
+        let pager = open_disk_pager(&source);
+        let mut physical = pager.physical_header().unwrap();
+        assert_ne!(physical.manifest_page, 0);
+        physical.manifest_checksum ^= 1;
+        pager.update_physical_header(physical).unwrap();
+        pager.sync().unwrap();
+        physical
+    };
     let rejected = directory.path().join("rejected-metadata");
     assert!(scrub_paged(&source).is_err());
     let err = salvage_paged_indexes(&source, &rejected).expect_err("metadata digest mismatch");
     assert!(err.to_string().contains("metadata"), "{err}");
     assert!(!rejected.exists());
-    let pager = Pager::open(
-        &source,
-        PagerConfig {
-            disk_residency: true,
-            ..PagerConfig::default()
-        },
-    )
-    .expect("restore metadata");
-    physical.manifest_checksum ^= 1;
-    pager.update_physical_header(physical).unwrap();
-    pager.sync().unwrap();
-    drop(pager);
+    {
+        let pager = open_disk_pager(&source);
+        physical.manifest_checksum ^= 1;
+        pager.update_physical_header(physical).unwrap();
+        pager.sync().unwrap();
+    }
 
     // An allocation with unknown ownership must not be silently discarded.
-    let pager = Pager::open(
-        &source,
-        PagerConfig {
-            disk_residency: true,
-            ..PagerConfig::default()
-        },
-    )
-    .expect("allocate unclassified page");
-    let page = pager.allocate_page(PageType::Overflow).unwrap();
-    pager.write_page(page.page_id(), page).unwrap();
-    pager.sync().unwrap();
-    drop(pager);
+    {
+        let pager = open_disk_pager(&source);
+        let page = pager.allocate_page(PageType::Overflow).unwrap();
+        pager.write_page(page.page_id(), page).unwrap();
+        pager.sync().unwrap();
+    }
     let unclassified = std::fs::read(&source).unwrap();
     let rejected = directory.path().join("rejected-unclassified");
     let err = salvage_paged_indexes(&source, &rejected).expect_err("unclassified page");
@@ -3399,18 +2708,7 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
 
     // A second damaged authority must not be silently repaired or omitted
     // from a report that only describes index recovery.
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&source)
-        .unwrap();
-    file.seek(SeekFrom::Start(100)).unwrap();
-    let mut byte = [0];
-    file.read_exact(&mut byte).unwrap();
-    file.seek(SeekFrom::Current(-1)).unwrap();
-    file.write_all(&[byte[0] ^ 1]).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
+    flip_byte_at(&source, 100, 1);
     let damaged_authority = std::fs::read(&source).unwrap();
     let rejected = directory.path().join("rejected-superblock");
     assert!(salvage_paged_indexes(&source, &rejected).is_err());
@@ -3420,47 +2718,24 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
 
 #[test]
 fn salvage_rebuilds_valid_crc_indexes_only_with_intact_generation_authority() {
-    use reddb_server::{RedDBOptions, RedDBRuntime};
     let directory = tempfile::tempdir().expect("directory");
     let source = directory.path().join("source.rdb");
-    {
-        let runtime = RedDBRuntime::with_options(
-            RedDBOptions::persistent(&source)
-                .with_memory_budget(64 * 1024 * 1024)
-                .with_bounded_disk_residency(true),
-        )
-        .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE records (id INT, value TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("CREATE INDEX record_hash ON records (value) USING HASH")
-            .expect("hash index");
-        runtime
-            .execute_query("CREATE INDEX record_tree ON records (id) USING BTREE")
-            .expect("B-tree index");
-        for id in 1..=3 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO records (id, value) VALUES ({id}, 'value-{id}')"
-                ))
-                .expect("row");
-        }
-        runtime.graceful_shutdown(false).expect("checkpoint");
-    }
-    let pager = Pager::open(
+    seed_records_table(
         &source,
-        PagerConfig {
-            read_only: true,
-            create: false,
-            ..PagerConfig::default()
-        },
-    )
-    .expect("read checkpoint");
+        &[
+            "CREATE INDEX record_hash ON records (value) USING HASH",
+            "CREATE INDEX record_tree ON records (id) USING BTREE",
+        ],
+        0,
+        &[
+            "INSERT INTO records (id, value) VALUES (1, 'value-1')",
+            "INSERT INTO records (id, value) VALUES (2, 'value-2')",
+            "INSERT INTO records (id, value) VALUES (3, 'value-3')",
+        ],
+    );
+    let pager = open_ro_pager(&source);
     let catalog = pager.read_manifest_page().expect("catalog");
-    let resume = reddb_file::native_resume::decode_catalog_resume(catalog.content())
-        .expect("resume")
-        .expect("disk catalog");
+    let resume = catalog_resume(&pager);
     let proofs =
         reddb_file::native_store::decode_native_paged_catalog_tree_proofs(catalog.content())
             .expect("proofs")
@@ -3479,8 +2754,8 @@ fn salvage_rebuilds_valid_crc_indexes_only_with_intact_generation_authority() {
             .verify_checksum()
             .expect("fault has a valid CRC");
         let mut damaged = healthy.clone();
-        let offset = root as usize * 16384;
-        damaged[offset..offset + 16384].copy_from_slice(damaged_page.as_bytes());
+        let offset = root as usize * PAGE_BYTES as usize;
+        damaged[offset..offset + PAGE_BYTES as usize].copy_from_slice(damaged_page.as_bytes());
         let input = directory.path().join(format!("{index}.rdb"));
         std::fs::write(&input, &damaged).expect("stale valid-CRC index");
         let scrub = scrub_paged(&input).expect("detect wrong index generation");
@@ -3490,24 +2765,18 @@ fn salvage_rebuilds_valid_crc_indexes_only_with_intact_generation_authority() {
         assert_eq!(report.indexes.len(), 1);
         assert_eq!(report.indexes[0].index, index);
         assert_eq!(std::fs::read(&input).expect("preserved source"), damaged);
-        let options = RedDBOptions::persistent(output.join(format!("{index}.rdb")))
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_bounded_disk_residency(true);
+
+        let options = resident_opts(output.join(format!("{index}.rdb")));
         for _ in 0..2 {
             let runtime =
                 RedDBRuntime::with_options(options.clone()).expect("cold recovered runtime");
             for id in 1..=3 {
-                let result = runtime
-                    .execute_query(&format!(
-                        "SELECT id FROM records WHERE value = 'value-{id}'"
-                    ))
-                    .expect("hash lookup");
-                assert_eq!(result.result.records.len(), 1);
                 assert_eq!(
-                    result.result.records[0]
-                        .get("id")
-                        .expect("id")
-                        .display_string(),
+                    query_one_col(
+                        &runtime,
+                        &format!("SELECT id FROM records WHERE value = 'value-{id}'"),
+                        "id"
+                    ),
                     id.to_string()
                 );
                 let result = runtime
@@ -3516,7 +2785,7 @@ fn salvage_rebuilds_valid_crc_indexes_only_with_intact_generation_authority() {
                 assert_eq!(result.result.records.len(), 1);
                 assert_eq!(
                     result.result.records[0].get("value"),
-                    Some(&reddb_types::Value::text(format!("value-{id}")))
+                    Some(&Value::text(format!("value-{id}")))
                 );
             }
             runtime
@@ -3530,8 +2799,8 @@ fn salvage_rebuilds_valid_crc_indexes_only_with_intact_generation_authority() {
         let mut proof_page = pager.read_page(proof_root).expect("proof node");
         proof_page.as_bytes_mut()[100] ^= 1;
         proof_page.update_checksum();
-        let offset = proof_root as usize * 16384;
-        damaged[offset..offset + 16384].copy_from_slice(proof_page.as_bytes());
+        let offset = proof_root as usize * PAGE_BYTES as usize;
+        damaged[offset..offset + PAGE_BYTES as usize].copy_from_slice(proof_page.as_bytes());
         let input = directory.path().join(format!("{index}-unproven.rdb"));
         std::fs::write(&input, &damaged).expect("damaged proof source");
         let output = directory.path().join(format!("{index}-rejected"));
@@ -3546,93 +2815,59 @@ fn salvage_rebuilds_valid_crc_indexes_only_with_intact_generation_authority() {
 
 #[test]
 fn salvage_rebuilds_a_multi_page_secondary_index_after_leaf_damage() {
-    use reddb_server::{RedDBOptions, RedDBRuntime};
-    use std::io::{Read, Seek, SeekFrom, Write};
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.rdb");
-    let options = RedDBOptions::persistent(&source)
-        .with_memory_budget(64 * 1024 * 1024)
-        .with_bounded_disk_residency(true);
     {
-        let runtime = RedDBRuntime::with_options(options).unwrap();
-        runtime
-            .execute_query("CREATE TABLE records (id INT, value TEXT)")
-            .unwrap();
-        runtime
-            .execute_query("CREATE INDEX record_value ON records (value) USING HASH")
-            .unwrap();
+        let runtime = open_resident(&source);
+        exec_all(
+            &runtime,
+            &[
+                "CREATE TABLE records (id INT, value TEXT)",
+                "CREATE INDEX record_value ON records (value) USING HASH",
+            ],
+        );
         for start in (0..1500).step_by(300) {
             let tuples = (start..start + 300)
                 .map(|id| format!("({id}, 'value-{id:04}')"))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!("INSERT INTO records (id, value) VALUES {tuples}"))
-                .unwrap();
+            exec_all(
+                &runtime,
+                &[&format!("INSERT INTO records (id, value) VALUES {tuples}")],
+            );
         }
         runtime.graceful_shutdown(false).unwrap();
     }
-    let pager = Arc::new(
-        Pager::open(
-            &source,
-            PagerConfig {
-                read_only: true,
-                create: false,
-                ..PagerConfig::default()
-            },
-        )
-        .unwrap(),
-    );
-    let catalog = pager.read_manifest_page().unwrap();
-    let resume = reddb_file::native_resume::decode_catalog_resume(catalog.content())
-        .unwrap()
-        .unwrap();
-    let root = resume.collections["records"].secondary_indices["record_value"].root_page;
-    assert_eq!(
-        pager.read_page(root).unwrap().page_type().unwrap(),
-        PageType::BTreeInterior
-    );
-    let tree = BTree::with_root(Arc::clone(&pager), root);
-    let leaves = structural_leaves(&pager, &tree);
-    assert!(leaves.len() > 1);
-    let leaf = leaves[leaves.len() / 2];
-    drop(tree);
-    drop(pager);
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&source)
-        .unwrap();
-    file.seek(SeekFrom::Start(u64::from(leaf) * 16384 + 100))
-        .unwrap();
-    let mut byte = [0];
-    file.read_exact(&mut byte).unwrap();
-    file.seek(SeekFrom::Current(-1)).unwrap();
-    file.write_all(&[byte[0] ^ 1]).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
+    let leaf = {
+        let pager = Arc::new(open_ro_pager(&source));
+        let root = catalog_resume(&pager).collections["records"].secondary_indices["record_value"]
+            .root_page;
+        assert_eq!(
+            pager.read_page(root).unwrap().page_type().unwrap(),
+            PageType::BTreeInterior
+        );
+        let tree = BTree::with_root(Arc::clone(&pager), root);
+        let leaves = structural_leaves(&pager, &tree);
+        assert!(leaves.len() > 1);
+        leaves[leaves.len() / 2]
+    };
+    damage_page(&source, leaf);
     let before = std::fs::read(&source).unwrap();
     let output = directory.path().join("recovered");
     let report = salvage_paged_indexes(&source, &output).expect("recover multi-page index");
     assert_eq!(report.indexes.len(), 1);
     assert_eq!(std::fs::read(&source).unwrap(), before);
-    let recovered = RedDBOptions::persistent(output.join("source.rdb"))
-        .with_memory_budget(64 * 1024 * 1024)
-        .with_bounded_disk_residency(true);
-    let runtime = RedDBRuntime::with_options(recovered).unwrap();
-    let count = runtime
-        .execute_query("SELECT COUNT(*) AS n FROM records")
-        .unwrap();
+    let runtime = open_resident(output.join("source.rdb"));
     assert_eq!(
-        count.result.records[0].get("n").unwrap().display_string(),
+        query_col(&runtime, "SELECT COUNT(*) AS n FROM records", "n"),
         "1500"
     );
-    let row = runtime
-        .execute_query("SELECT id FROM records WHERE value = 'value-0777'")
-        .unwrap();
-    assert_eq!(row.result.records.len(), 1);
     assert_eq!(
-        row.result.records[0].get("id").unwrap().display_string(),
+        query_one_col(
+            &runtime,
+            "SELECT id FROM records WHERE value = 'value-0777'",
+            "id"
+        ),
         "777"
     );
     runtime.graceful_shutdown(false).unwrap();
@@ -3644,11 +2879,7 @@ fn compact_child_process() {
         return;
     };
     let destination = std::env::var_os("REDDB_COMPACTION_TEST_DESTINATION").expect("destination");
-    compact_paged(
-        std::path::Path::new(&source),
-        std::path::Path::new(&destination),
-    )
-    .expect("child compaction");
+    compact_paged(Path::new(&source), Path::new(&destination)).expect("child compaction");
 }
 
 #[test]
@@ -3696,7 +2927,6 @@ fn compact_process_loss_preserves_original_and_does_not_publish_partial_file() {
 
 #[test]
 fn compact_preserves_overflow_catalog_and_empty_collections() {
-    use reddb_server::storage::UnifiedStore;
     let directory = tempfile::tempdir().expect("directory");
     let source = directory.path().join("source.rdb");
     {
@@ -3781,8 +3011,11 @@ fn compact_preserves_empty_support_scaffolding_but_refuses_hidden_wal() {
     assert!(copied.join("indexes").is_dir());
     assert!(copied.join("snapshots").is_dir());
     std::fs::create_dir_all(support.join("wal")).expect("tiered WAL directory");
-    let wal = reddb_file::unified_wal_path_in(&support, &source);
-    std::fs::write(wal, b"uncheckpointed").expect("hidden WAL");
+    std::fs::write(
+        reddb_file::unified_wal_path_in(&support, &source),
+        b"uncheckpointed",
+    )
+    .expect("hidden WAL");
     let rejected = directory.path().join("rejected");
     assert!(compact_paged(&source, &rejected)
         .expect_err("non-empty support layout")
@@ -3793,23 +3026,15 @@ fn compact_preserves_empty_support_scaffolding_but_refuses_hidden_wal() {
 
 #[test]
 fn compact_retires_legacy_turbo_snapshot_and_cold_opens_vectors() {
-    use reddb_server::{RedDBOptions, RedDBRuntime};
-    use reddb_types::Value;
-
     let directory = tempfile::tempdir().expect("directory");
     let source = directory.path().join("source.rdb");
-    let options = |path| {
-        RedDBOptions::persistent(path)
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_bounded_disk_residency(true)
-    };
     let snapshot = reddb_file::support_dir_for(&source).join("snapshots/embeddings.tv");
-    let legacy_vectors;
-    {
-        let runtime = RedDBRuntime::with_options(options(&source)).expect("runtime");
-        runtime
-            .execute_query("CREATE COLLECTION embeddings KIND vector.turbo DIM 2 METRIC cosine")
-            .expect("turbo collection");
+    let legacy_vectors = {
+        let runtime = open_resident(&source);
+        exec_all(
+            &runtime,
+            &["CREATE COLLECTION embeddings KIND vector.turbo DIM 2 METRIC cosine"],
+        );
         let old = runtime
             .db()
             .vector("embeddings")
@@ -3825,9 +3050,10 @@ fn compact_retires_legacy_turbo_snapshot_and_cold_opens_vectors() {
             .save()
             .expect("new vector");
         runtime.checkpoint().expect("checkpoint");
-        legacy_vectors = vec![(old.raw(), vec![1.0, 0.0])];
+        let v = vec![(old.raw(), vec![1.0, 0.0])];
         runtime.graceful_shutdown(false).expect("shutdown");
-    }
+        v
+    };
     assert_eq!(legacy_vectors.len(), 1, "exercise a stale derived cache");
     std::fs::create_dir_all(snapshot.parent().expect("snapshot directory"))
         .expect("legacy support layout");
@@ -3838,7 +3064,6 @@ fn compact_retires_legacy_turbo_snapshot_and_cold_opens_vectors() {
 
     let destination = directory.path().join("compacted");
     compact_paged(&source, &destination).expect("compact with derived turbo snapshot");
-
     assert_eq!(
         std::fs::read(&source).expect("source retained"),
         source_before
@@ -3855,7 +3080,7 @@ fn compact_retires_legacy_turbo_snapshot_and_cold_opens_vectors() {
         "the compacted generation must rebuild instead of retaining a stale cache"
     );
     for _ in 0..2 {
-        let runtime = RedDBRuntime::with_options(options(&compacted)).expect("cold open compacted");
+        let runtime = open_resident(&compacted);
         let result = runtime
             .execute_query("VECTOR SEARCH embeddings SIMILAR TO [0, 1] MODE APPROXIMATE LIMIT 1")
             .expect("rebuild turbo index from compacted entities");
@@ -4002,11 +3227,7 @@ fn compact_repairs_historical_backlinks_but_refuses_forward_omissions() {
         fixture(&source);
         {
             let pager = Arc::new(Pager::open_default(&source).expect("pager"));
-            let page = pager.read_manifest_page().expect("catalog");
-            let mut offset = reddb_file::METADATA_HEADER_BYTES;
-            let root = reddb_file::decode_native_paged_collection_root(page.content(), &mut offset)
-                .expect("root");
-            let tree = BTree::with_root(Arc::clone(&pager), root.root_page);
+            let tree = BTree::with_root(Arc::clone(&pager), first_root(&pager));
             let leaves = structural_leaves(&pager, &tree);
             assert!(leaves.len() > 3);
             // Historical split: A -> B -> C is intact, but C still points to A.
@@ -4036,11 +3257,7 @@ fn compact_repairs_historical_backlinks_but_refuses_forward_omissions() {
                 .contains("\"repaired_leaf_backlinks\":1"));
             let pager =
                 Arc::new(Pager::open_default(destination.join("source.rdb")).expect("reopen"));
-            let page = pager.read_manifest_page().expect("catalog");
-            let mut offset = reddb_file::METADATA_HEADER_BYTES;
-            let root = reddb_file::decode_native_paged_collection_root(page.content(), &mut offset)
-                .expect("root");
-            let tree = BTree::with_root(Arc::clone(&pager), root.root_page);
+            let tree = BTree::with_root(Arc::clone(&pager), first_root(&pager));
             assert_leaf_links(&pager, &tree);
             for id in 0u64..1000 {
                 assert_eq!(
@@ -4055,29 +3272,25 @@ fn compact_repairs_historical_backlinks_but_refuses_forward_omissions() {
 
 #[test]
 fn compact_relocates_internal_vector_metadata_without_sidecars() {
-    use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
     let directory = tempfile::tempdir().expect("fixture");
     let source = directory.path().join("vectors.rdb");
-    let options = |path| {
+    let options = |path: &Path| {
         RedDBOptions::persistent(path)
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
             .expect("native profile")
-            .with_memory_budget(64 * 1024 * 1024)
+            .with_memory_budget(BUDGET_64M)
             .with_bounded_disk_residency(false)
     };
     {
         let runtime = RedDBRuntime::with_options(options(&source)).expect("runtime");
-        runtime
-            .execute_query("CREATE VECTOR embeddings DIM 2 METRIC cosine")
-            .expect("vector collection");
-        runtime
-            .execute_query(
+        exec_all(
+            &runtime,
+            &[
+                "CREATE VECTOR embeddings DIM 2 METRIC cosine",
                 "INSERT INTO embeddings VECTOR (embedding, content) VALUES ([1, 0], 'kept')",
-            )
-            .expect("vector");
-        runtime
-            .execute_query("VECTOR SEARCH embeddings SIMILAR TO [1,0] LIMIT 1")
-            .expect("build index");
+                "VECTOR SEARCH embeddings SIMILAR TO [1,0] LIMIT 1",
+            ],
+        );
         runtime.checkpoint().expect("checkpoint");
         runtime
             .db()
@@ -4108,7 +3321,7 @@ fn compact_relocates_internal_vector_metadata_without_sidecars() {
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("content"),
-            Some(&reddb_types::Value::text("kept"))
+            Some(&Value::text("kept"))
         );
         runtime
             .graceful_shutdown(false)

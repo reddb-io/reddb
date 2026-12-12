@@ -50,6 +50,55 @@ fn json_ok(command: &str, data: &str) {
     );
 }
 
+fn fail_with(command: &str, json_mode: bool, stderr_prefix: &str, msg: &str) -> ! {
+    if json_mode {
+        json_error(command, msg);
+    }
+    eprintln!("{stderr_prefix}{msg}");
+    std::process::exit(1);
+}
+
+fn fail_error(command: &str, json_mode: bool, msg: &str) -> ! {
+    fail_with(command, json_mode, "error: ", msg)
+}
+
+fn fail_cmd(command: &str, json_mode: bool, msg: &str) -> ! {
+    fail_with(command, json_mode, &format!("{command}: "), msg)
+}
+
+fn fail_cmd_error(command: &str, json_mode: bool, msg: &str) -> ! {
+    fail_with(command, json_mode, &format!("{command} error: "), msg)
+}
+
+fn fail_status(
+    command: &str,
+    json_mode: bool,
+    stderr_prefix: &str,
+    msg: &str,
+    exit_code: i32,
+) -> i32 {
+    if json_mode {
+        json_error(command, msg);
+    }
+    eprintln!("{stderr_prefix}{msg}");
+    exit_code
+}
+
+fn or_fail_error<T, E: std::fmt::Display>(res: Result<T, E>, command: &str, json_mode: bool) -> T {
+    res.unwrap_or_else(|err| fail_error(command, json_mode, &err.to_string()))
+}
+
+fn or_fail_cmd<T, E: std::fmt::Display>(res: Result<T, E>, command: &str, json_mode: bool) -> T {
+    res.unwrap_or_else(|err| fail_cmd(command, json_mode, &err.to_string()))
+}
+
+fn current_thread_rt(err_prefix: &str) -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("{err_prefix}: {err}"))
+}
+
 /// Open a `RedDBRuntime` for the local DML/DDL commands.
 ///
 /// When `--path <file>` is supplied the runtime opens the on-disk
@@ -64,8 +113,8 @@ fn open_local_runtime_with_read_only(
     flags: &HashMap<String, FlagValue>,
     read_only: bool,
 ) -> Result<reddb::RedDBRuntime, String> {
-    match flag_string(flags, "path") {
-        Some(path) if !path.is_empty() => {
+    match flag_nonempty(flags, "path") {
+        Some(path) => {
             let storage_profile = resolve_storage_profile(flags, "local")?;
             let options = reddb::api::RedDBOptions::persistent(&path)
                 .with_read_only(read_only)
@@ -74,7 +123,7 @@ fn open_local_runtime_with_read_only(
                 .map_err(|e| format!("storage profile: {e}"))?;
             reddb::RedDBRuntime::with_options(options).map_err(|e| format!("open {path}: {e}"))
         }
-        _ => reddb::RedDBRuntime::in_memory().map_err(|e| e.to_string()),
+        None => reddb::RedDBRuntime::in_memory().map_err(|e| e.to_string()),
     }
 }
 
@@ -115,83 +164,42 @@ fn run_ephemeral_query(
     use std::path::Path;
 
     if sql.is_empty() {
-        if json_mode {
-            json_error(
-                "query",
-                "Usage: red query <file.csv|file.tsv|file.json|file.ndjson> [more files ...] <sql>",
-            );
-        }
-        eprintln!(
-            "Usage: red query <file.csv|file.tsv|file.json|file.ndjson> [more files ...] <sql>"
+        data_usage_error_with_example(
+            "query",
+            "Usage: red query <file.csv|file.tsv|file.json|file.ndjson> [more files ...] <sql>",
+            "Example: red query users.csv orders.csv \"SELECT * FROM t1 JOIN t2 ON ...\"",
+            json_mode,
         );
-        eprintln!("Example: red query users.csv orders.csv \"SELECT * FROM t1 JOIN t2 ON ...\"");
-        std::process::exit(1);
     }
 
-    let params = collect_query_params(args).unwrap_or_else(|err| {
-        if json_mode {
-            json_error("query", &err);
-        }
-        eprintln!("query: {err}");
-        std::process::exit(1);
-    });
+    let params = or_fail_cmd(collect_query_params(args), "query", json_mode);
 
     let rt = match save_path.as_deref() {
         Some(path) if path.trim().is_empty() => {
-            if json_mode {
-                json_error("query", "--save requires a non-empty path");
-            }
-            eprintln!("query: --save requires a non-empty path");
-            std::process::exit(1);
+            fail_cmd("query", json_mode, "--save requires a non-empty path");
         }
-        Some(_) if dry_run => {
-            // Preview the statement only; do not create the requested save target.
-            reddb::RedDBRuntime::in_memory().unwrap_or_else(|err| {
-                if json_mode {
-                    json_error("query", &err.to_string());
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            })
-        }
-        Some(path) => {
+        Some(path) if !dry_run => {
             if Path::new(path).exists() {
-                if json_mode {
-                    json_error("query", &format!("save target '{path}' already exists"));
-                }
-                eprintln!("query: save target '{path}' already exists");
-                std::process::exit(1);
+                fail_cmd(
+                    "query",
+                    json_mode,
+                    &format!("save target '{path}' already exists"),
+                );
             }
-            reddb::RedDBRuntime::with_options(reddb::api::RedDBOptions::persistent(path))
-                .unwrap_or_else(|err| {
-                    if json_mode {
-                        json_error("query", &err.to_string());
-                    }
-                    eprintln!("error: {err}");
-                    std::process::exit(1);
-                })
+            or_fail_error(
+                reddb::RedDBRuntime::with_options(reddb::api::RedDBOptions::persistent(path)),
+                "query",
+                json_mode,
+            )
         }
-        None => {
-            // Throwaway in-memory store — nothing durable is written.
-            reddb::RedDBRuntime::in_memory().unwrap_or_else(|err| {
-                if json_mode {
-                    json_error("query", &err.to_string());
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            })
-        }
+        _ => or_fail_error(reddb::RedDBRuntime::in_memory(), "query", json_mode),
     };
 
     let paths: Vec<&Path> = files.iter().map(|file| Path::new(file.as_str())).collect();
     if let Err(err) = rt.materialize_data_files(&paths) {
         // Missing, unreadable, or malformed files land here as a
         // didactic message rather than a panic.
-        if json_mode {
-            json_error("query", &err.to_string());
-        }
-        eprintln!("query error: {err}");
-        std::process::exit(1);
+        fail_cmd_error("query", json_mode, &err.to_string());
     }
 
     let preview_sql = dry_run.then(|| format!("EXPLAIN {sql}"));
@@ -240,13 +248,7 @@ fn run_ephemeral_query(
             );
             std::process::exit(0);
         }
-        Err(err) => {
-            if json_mode {
-                json_error("query", &err.to_string());
-            }
-            eprintln!("query error: {err}");
-            std::process::exit(1);
-        }
+        Err(err) => fail_cmd_error("query", json_mode, &err.to_string()),
     }
 }
 
@@ -284,10 +286,8 @@ impl std::fmt::Debug for McpClientOptions {
 fn resolve_mcp_client_options(
     flags: &HashMap<String, FlagValue>,
 ) -> Result<Option<McpClientOptions>, String> {
-    let raw_uri = flag_string(flags, "uri")
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| flag_string(flags, "url").filter(|value| !value.trim().is_empty()))
-        .filter(|value| !value.trim().is_empty())
+    let raw_uri = flag_trimmed(flags, "uri")
+        .or_else(|| flag_trimmed(flags, "url"))
         .or_else(|| env_string("REDDB_MCP_URI"));
     let Some(raw_uri) = raw_uri else {
         return Ok(None);
@@ -296,7 +296,7 @@ fn resolve_mcp_client_options(
     let mut spec = reddb_wire::parse_with_auth(&raw_uri)
         .map_err(|err| format!("mcp URI parse error: {err}"))?;
     if matches!(spec.auth, reddb_wire::ConnectionAuth::Anonymous) {
-        if let Some(token) = flag_string(flags, "token").filter(|value| !value.trim().is_empty()) {
+        if let Some(token) = flag_trimmed(flags, "token") {
             spec.auth = reddb_wire::ConnectionAuth::bearer(token);
         }
     }
@@ -415,11 +415,7 @@ fn validate_mcp_remote_connect(options: &mut McpClientOptions) -> Result<(), Str
     match &options.target {
         reddb_wire::ConnectionTarget::Grpc { endpoint } => {
             let mut client = connect_mcp_grpc(endpoint, &options.auth, options.timeout)?;
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|err| format!("build runtime: {err}"))?;
-            rt.block_on(async {
+            current_thread_rt("build runtime")?.block_on(async {
                 tokio::time::timeout(options.timeout, client.health_status())
                     .await
                     .map_err(|_| "connection timeout".to_string())?
@@ -428,16 +424,9 @@ fn validate_mcp_remote_connect(options: &mut McpClientOptions) -> Result<(), Str
             Ok(())
         }
         reddb_wire::ConnectionTarget::RedWire { host, port, tls } => {
-            let host = host.clone();
-            let port = *port;
-            let tls = *tls;
-            let auth = redwire_auth_from_connection_auth(&options.auth)?;
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|err| format!("build runtime: {err}"))?;
-            rt.block_on(async {
-                let opts = mcp_redwire_connect_options(host, port, tls, auth);
+            let auth = redwire_auth_from_connection_auth(&options.auth);
+            let opts = mcp_redwire_connect_options(host.clone(), *port, *tls, auth);
+            current_thread_rt("build runtime")?.block_on(async {
                 tokio::time::timeout(
                     options.timeout,
                     reddb_client::redwire::RedWireClient::connect(opts),
@@ -481,11 +470,7 @@ fn connect_mcp_grpc(
             return Err("red mcp: gRPC basic/apikey auth codec is not implemented yet".to_string());
         }
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|err| format!("build runtime: {err}"))?;
-    rt.block_on(async {
+    current_thread_rt("build runtime")?.block_on(async {
         tokio::time::timeout(timeout, reddb_client::RedDBClient::connect(endpoint, token))
             .await
             .map_err(|_| "connection timeout".to_string())?
@@ -495,41 +480,31 @@ fn connect_mcp_grpc(
 
 fn redwire_auth_from_connection_auth(
     auth: &reddb_wire::ConnectionAuth,
-) -> Result<reddb_client::redwire::Auth, String> {
+) -> reddb_client::redwire::Auth {
+    use reddb_client::redwire::Auth as Target;
     match auth {
-        reddb_wire::ConnectionAuth::Anonymous => Ok(reddb_client::redwire::Auth::Anonymous),
-        reddb_wire::ConnectionAuth::Bearer(token) => {
-            Ok(reddb_client::redwire::Auth::Bearer(token.clone()))
-        }
-        reddb_wire::ConnectionAuth::Basic { user, pass } => {
-            Ok(reddb_client::redwire::Auth::Basic {
-                user: user.clone(),
-                pass: pass.clone(),
-            })
-        }
-        reddb_wire::ConnectionAuth::ApiKey(key) => {
-            Ok(reddb_client::redwire::Auth::ApiKey(key.clone()))
-        }
+        reddb_wire::ConnectionAuth::Anonymous => Target::Anonymous,
+        reddb_wire::ConnectionAuth::Bearer(token) => Target::Bearer(token.clone()),
+        reddb_wire::ConnectionAuth::Basic { user, pass } => Target::Basic {
+            user: user.clone(),
+            pass: pass.clone(),
+        },
+        reddb_wire::ConnectionAuth::ApiKey(key) => Target::ApiKey(key.clone()),
     }
 }
 
 fn http_auth_from_connection_auth(
     auth: &reddb_wire::ConnectionAuth,
 ) -> reddb_client::connector::http::Auth {
+    use reddb_client::connector::http::Auth as Target;
     match auth {
-        reddb_wire::ConnectionAuth::Anonymous => reddb_client::connector::http::Auth::Anonymous,
-        reddb_wire::ConnectionAuth::Bearer(token) => {
-            reddb_client::connector::http::Auth::Bearer(token.clone())
-        }
-        reddb_wire::ConnectionAuth::Basic { user, pass } => {
-            reddb_client::connector::http::Auth::Basic {
-                user: user.clone(),
-                pass: pass.clone(),
-            }
-        }
-        reddb_wire::ConnectionAuth::ApiKey(key) => {
-            reddb_client::connector::http::Auth::ApiKey(key.clone())
-        }
+        reddb_wire::ConnectionAuth::Anonymous => Target::Anonymous,
+        reddb_wire::ConnectionAuth::Bearer(token) => Target::Bearer(token.clone()),
+        reddb_wire::ConnectionAuth::Basic { user, pass } => Target::Basic {
+            user: user.clone(),
+            pass: pass.clone(),
+        },
+        reddb_wire::ConnectionAuth::ApiKey(key) => Target::ApiKey(key.clone()),
     }
 }
 
@@ -596,17 +571,10 @@ impl RemoteMcpServer {
             "tools/call" => Some(self.handle_tools_call(id, msg.get("params"))),
             "resources/list" => Some(self.handle_resources_list(id)),
             "resources/read" => Some(self.handle_resources_read(id, msg.get("params"))),
-            "ping" => {
-                let mut result = reddb::json::Map::new();
-                result.insert(
-                    "status".to_string(),
-                    reddb::json::Value::String("ok".to_string()),
-                );
-                Some(reddb::mcp::protocol::build_result_message(
-                    id,
-                    reddb::json::Value::Object(result),
-                ))
-            }
+            "ping" => Some(reddb::mcp::protocol::build_result_message(
+                id,
+                reddb::json!({ "status": "ok" }),
+            )),
             _ => Some(reddb::mcp::protocol::build_error_message(
                 id,
                 -32601,
@@ -617,42 +585,20 @@ impl RemoteMcpServer {
 
     fn handle_initialize(&mut self, id: Option<&reddb::json::Value>) -> String {
         self.initialized = true;
-        let mut capabilities = reddb::json::Map::new();
-        let mut tools_cap = reddb::json::Map::new();
-        tools_cap.insert("listChanged".to_string(), reddb::json::Value::Bool(false));
-        capabilities.insert("tools".to_string(), reddb::json::Value::Object(tools_cap));
-        let mut resources_cap = reddb::json::Map::new();
-        resources_cap.insert("subscribe".to_string(), reddb::json::Value::Bool(false));
-        resources_cap.insert("listChanged".to_string(), reddb::json::Value::Bool(false));
-        capabilities.insert(
-            "resources".to_string(),
-            reddb::json::Value::Object(resources_cap),
-        );
-
-        let mut server_info = reddb::json::Map::new();
-        server_info.insert(
-            "name".to_string(),
-            reddb::json::Value::String("reddb-mcp".to_string()),
-        );
-        server_info.insert(
-            "version".to_string(),
-            reddb::json::Value::String(env!("CARGO_PKG_VERSION").to_string()),
-        );
-
-        let mut result = reddb::json::Map::new();
-        result.insert(
-            "protocolVersion".to_string(),
-            reddb::json::Value::String("2024-11-05".to_string()),
-        );
-        result.insert(
-            "capabilities".to_string(),
-            reddb::json::Value::Object(capabilities),
-        );
-        result.insert(
-            "serverInfo".to_string(),
-            reddb::json::Value::Object(server_info),
-        );
-        reddb::mcp::protocol::build_result_message(id, reddb::json::Value::Object(result))
+        let capabilities = reddb::json!({
+            "tools": reddb::json!({ "listChanged": false }),
+            "resources": reddb::json!({ "subscribe": false, "listChanged": false }),
+        });
+        let server_info = reddb::json!({
+            "name": "reddb-mcp",
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        let result = reddb::json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": capabilities,
+            "serverInfo": server_info,
+        });
+        reddb::mcp::protocol::build_result_message(id, result)
     }
 
     fn handle_tools_list(&self, id: Option<&reddb::json::Value>) -> String {
@@ -665,21 +611,14 @@ impl RemoteMcpServer {
                         .permits(reddb::mcp::capability::tool_capability(definition.name))
             })
             .map(|def| {
-                let mut obj = reddb::json::Map::new();
-                obj.insert(
-                    "name".to_string(),
-                    reddb::json::Value::String(def.name.to_string()),
-                );
-                obj.insert(
-                    "description".to_string(),
-                    reddb::json::Value::String(def.descriptor_description()),
-                );
-                obj.insert("inputSchema".to_string(), def.input_schema);
-                obj.insert(
-                    "annotations".to_string(),
-                    reddb::mcp::tools::tool_annotations(def.name, self.capability),
-                );
-                reddb::json::Value::Object(obj)
+                let description = def.descriptor_description();
+                let annotations = reddb::mcp::tools::tool_annotations(def.name, self.capability);
+                reddb::json!({
+                    "name": def.name,
+                    "description": description,
+                    "inputSchema": def.input_schema,
+                    "annotations": annotations,
+                })
             })
             .collect();
         if self
@@ -690,10 +629,7 @@ impl RemoteMcpServer {
         {
             tools_json.push(reddb::mcp::tools::ask_descriptor());
         }
-
-        let mut result = reddb::json::Map::new();
-        result.insert("tools".to_string(), reddb::json::Value::Array(tools_json));
-        reddb::mcp::protocol::build_result_message(id, reddb::json::Value::Object(result))
+        reddb::mcp::protocol::build_result_message(id, reddb::json!({ "tools": tools_json }))
     }
 
     fn supports_remote_tool(name: &str) -> bool {
@@ -724,32 +660,15 @@ impl RemoteMcpServer {
         let resources: Vec<reddb::json::Value> = reddb::mcp::tools::knowledge_resources()
             .iter()
             .map(|res| {
-                let mut obj = reddb::json::Map::new();
-                obj.insert(
-                    "uri".to_string(),
-                    reddb::json::Value::String(res.uri.to_string()),
-                );
-                obj.insert(
-                    "name".to_string(),
-                    reddb::json::Value::String(res.title.to_string()),
-                );
-                obj.insert(
-                    "description".to_string(),
-                    reddb::json::Value::String(res.description.to_string()),
-                );
-                obj.insert(
-                    "mimeType".to_string(),
-                    reddb::json::Value::String(res.mime_type.to_string()),
-                );
-                reddb::json::Value::Object(obj)
+                reddb::json!({
+                    "uri": res.uri,
+                    "name": res.title,
+                    "description": res.description,
+                    "mimeType": res.mime_type,
+                })
             })
             .collect();
-        let mut result = reddb::json::Map::new();
-        result.insert(
-            "resources".to_string(),
-            reddb::json::Value::Array(resources),
-        );
-        reddb::mcp::protocol::build_result_message(id, reddb::json::Value::Object(result))
+        reddb::mcp::protocol::build_result_message(id, reddb::json!({ "resources": resources }))
     }
 
     fn handle_resources_read(
@@ -771,25 +690,13 @@ impl RemoteMcpServer {
                 &format!("unknown resource: {uri}"),
             );
         };
-        let mut contents = reddb::json::Map::new();
-        contents.insert(
-            "uri".to_string(),
-            reddb::json::Value::String(resource.uri.to_string()),
-        );
-        contents.insert(
-            "mimeType".to_string(),
-            reddb::json::Value::String(resource.mime_type.to_string()),
-        );
-        contents.insert(
-            "text".to_string(),
-            reddb::json::Value::String((resource.body)()),
-        );
-        let mut result = reddb::json::Map::new();
-        result.insert(
-            "contents".to_string(),
-            reddb::json::Value::Array(vec![reddb::json::Value::Object(contents)]),
-        );
-        reddb::mcp::protocol::build_result_message(id, reddb::json::Value::Object(result))
+        let text = (resource.body)();
+        let contents = vec![reddb::json!({
+            "uri": resource.uri,
+            "mimeType": resource.mime_type,
+            "text": text,
+        })];
+        reddb::mcp::protocol::build_result_message(id, reddb::json!({ "contents": contents }))
     }
 
     fn handle_tools_call(
@@ -878,11 +785,7 @@ impl RemoteMcpServer {
             reddb_wire::ConnectionTarget::Grpc { endpoint } => {
                 let mut client =
                     connect_mcp_grpc(endpoint, &self.options.auth, self.options.timeout)?;
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|err| format!("build runtime: {err}"))?;
-                rt.block_on(async {
+                current_thread_rt("build runtime")?.block_on(async {
                     let grpc_params = reddb_client::connector::params_to_grpc_values(params);
                     tokio::time::timeout(
                         self.options.timeout,
@@ -907,16 +810,9 @@ impl RemoteMcpServer {
                 }
             }
             reddb_wire::ConnectionTarget::RedWire { host, port, tls } => {
-                let host = host.clone();
-                let port = *port;
-                let tls = *tls;
-                let auth = redwire_auth_from_connection_auth(&self.options.auth)?;
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|err| format!("build runtime: {err}"))?;
-                rt.block_on(async {
-                    let opts = mcp_redwire_connect_options(host, port, tls, auth);
+                let auth = redwire_auth_from_connection_auth(&self.options.auth);
+                let opts = mcp_redwire_connect_options(host.clone(), *port, *tls, auth);
+                current_thread_rt("build runtime")?.block_on(async {
                     let mut client = tokio::time::timeout(
                         self.options.timeout,
                         reddb_client::redwire::RedWireClient::connect(opts),
@@ -1095,22 +991,13 @@ fn mcp_tool_text_result(id: Option<&reddb::json::Value>, result: Result<String, 
         Ok(text) => (text, false),
         Err(err) => (err, true),
     };
-    let mut content = reddb::json::Map::new();
-    content.insert(
-        "type".to_string(),
-        reddb::json::Value::String("text".to_string()),
-    );
-    content.insert("text".to_string(), reddb::json::Value::String(text));
-
-    let mut result_obj = reddb::json::Map::new();
-    result_obj.insert(
-        "content".to_string(),
-        reddb::json::Value::Array(vec![reddb::json::Value::Object(content)]),
-    );
-    if is_error {
-        result_obj.insert("isError".to_string(), reddb::json::Value::Bool(true));
-    }
-    reddb::mcp::protocol::build_result_message(id, reddb::json::Value::Object(result_obj))
+    let content = vec![reddb::json!({ "type": "text", "text": text })];
+    let payload = if is_error {
+        reddb::json!({ "content": content, "isError": true })
+    } else {
+        reddb::json!({ "content": content })
+    };
+    reddb::mcp::protocol::build_result_message(id, payload)
 }
 
 fn has_cli_vault_key() -> bool {
@@ -1172,36 +1059,31 @@ fn collect_query_params(args: &[String]) -> Result<Vec<reddb_client::Value>, Str
             i += 1;
             let v = args
                 .get(i)
-                .ok_or_else(|| "--param/-p requires a value".to_string())?
-                .clone();
-            pairs.push((v, None));
-        } else if let Some(rest) = arg.strip_prefix("--param=") {
+                .ok_or_else(|| "--param/-p requires a value".to_string())?;
+            pairs.push((v.clone(), None));
+        } else if let Some(rest) = arg.strip_prefix("--param=").or_else(|| arg.strip_prefix("-p="))
+        {
             pairs.push((rest.to_string(), None));
-        } else if let Some(rest) = arg.strip_prefix("-p=") {
-            pairs.push((rest.to_string(), None));
-        } else if arg == "--param-type" {
-            i += 1;
-            let ty = args
-                .get(i)
-                .ok_or_else(|| "--param-type requires a value".to_string())?
-                .clone();
-            let last = pairs
+        } else if arg == "--param-type" || arg.starts_with("--param-type=") {
+            let ty = if let Some(rest) = arg.strip_prefix("--param-type=") {
+                rest.to_string()
+            } else {
+                i += 1;
+                args.get(i)
+                    .ok_or_else(|| "--param-type requires a value".to_string())?
+                    .clone()
+            };
+            pairs
                 .last_mut()
-                .ok_or_else(|| "--param-type must follow a --param".to_string())?;
-            last.1 = Some(ty);
-        } else if let Some(rest) = arg.strip_prefix("--param-type=") {
-            let last = pairs
-                .last_mut()
-                .ok_or_else(|| "--param-type must follow a --param".to_string())?;
-            last.1 = Some(rest.to_string());
+                .ok_or_else(|| "--param-type must follow a --param".to_string())?
+                .1 = Some(ty);
         }
         i += 1;
     }
-    let mut out = Vec::with_capacity(pairs.len());
-    for (raw, ty) in pairs {
-        out.push(parse_cli_param(&raw, ty.as_deref())?);
-    }
-    Ok(out)
+    pairs
+        .into_iter()
+        .map(|(raw, ty)| parse_cli_param(&raw, ty.as_deref()))
+        .collect()
 }
 
 /// Map a CLI `--param` token (and optional `--param-type`) into a
@@ -1328,13 +1210,7 @@ fn run_data_command(
     remaining: &[String],
 ) {
     let json_mode = wants_json(flags);
-    let row_format = parse_row_format(flags).unwrap_or_else(|err| {
-        if json_mode {
-            json_error(command, &err);
-        }
-        eprintln!("{command}: {err}");
-        std::process::exit(1);
-    });
+    let row_format = or_fail_cmd(parse_row_format(flags), command, json_mode);
 
     if command == "query" && remaining.len() >= 2 && is_ephemeral_data_file(&remaining[0]) {
         let file_count = remaining
@@ -1352,18 +1228,15 @@ fn run_data_command(
         );
     }
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|err| {
-            eprintln!("{command}: failed to build async runtime: {err}");
-            std::process::exit(1);
-        });
+    let runtime = current_thread_rt("failed to build async runtime").unwrap_or_else(|err| {
+        eprintln!("{command}: {err}");
+        std::process::exit(1);
+    });
     let uri = data_connection_uri(flags, args);
     // `--path` resolves the storage profile/packaging flags + env exactly like
     // the pre-driver `open_local_runtime` did; other targets go through the
     // driver's URI connect.
-    let client_result = match flag_string(flags, "path").filter(|path| !path.is_empty()) {
+    let client_result = match flag_nonempty(flags, "path") {
         Some(path) => resolve_storage_profile(flags, "local")
             .and_then(|profile| {
                 reddb::api::RedDBOptions::persistent(&path)
@@ -1379,32 +1252,20 @@ fn run_data_command(
             .block_on(reddb_client::Reddb::connect(&uri))
             .map_err(|err| err.to_string()),
     };
-    let client = client_result.unwrap_or_else(|err| {
-        if json_mode {
-            json_error(command, &err);
-        }
-        eprintln!("{command}: {err}");
-        std::process::exit(1);
-    });
+    let client = or_fail_cmd(client_result, command, json_mode);
 
     let (result, dry_run): (Result<QueryResult, String>, Option<(&str, String)>) = match command {
         "query" => {
             let sql = remaining.first().map(String::as_str).unwrap_or("");
             if sql.is_empty() {
-                if json_mode {
-                    json_error("query", "Usage: red query [--path file] <sql>");
-                }
-                eprintln!("Usage: red query [--path file] <sql>");
-                eprintln!("Example: red query \"SELECT * FROM users\"");
-                std::process::exit(1);
+                data_usage_error_with_example(
+                    "query",
+                    "Usage: red query [--path file] <sql>",
+                    "Example: red query \"SELECT * FROM users\"",
+                    json_mode,
+                );
             }
-            let params = collect_query_params(args).unwrap_or_else(|err| {
-                if json_mode {
-                    json_error("query", &err);
-                }
-                eprintln!("query: {err}");
-                std::process::exit(1);
-            });
+            let params = or_fail_cmd(collect_query_params(args), "query", json_mode);
             let dry_run = flag_bool(flags, "dry-run");
             let preview = dry_run.then(|| format!("EXPLAIN {sql}"));
             let sql_to_run = preview.as_deref().unwrap_or(sql);
@@ -1428,38 +1289,26 @@ fn run_data_command(
                 );
             }
             let collection = &remaining[0];
-            let parsed: reddb::json::Value =
-                reddb::json::from_str(&remaining[1]).unwrap_or_else(|err| {
-                    if json_mode {
-                        json_error("insert", &format!("invalid JSON: {err}"));
-                    }
-                    eprintln!("invalid JSON: {err}");
-                    std::process::exit(1);
-                });
-            let object = match parsed {
-                reddb::json::Value::Object(map) => map,
-                _ => data_usage_error("insert", "expected a JSON object", json_mode),
+            let parsed: reddb::json::Value = reddb::json::from_str(&remaining[1])
+                .unwrap_or_else(|err| fail_with("insert", json_mode, "", &format!("invalid JSON: {err}")));
+            let reddb::json::Value::Object(object) = parsed else {
+                fail_with("insert", json_mode, "", "expected a JSON object");
             };
             let mut columns = Vec::with_capacity(object.len());
             let mut values = Vec::with_capacity(object.len());
             for (key, value) in object {
                 columns.push(key);
                 values.push(match value {
-                    reddb::json::Value::String(value) => {
-                        format!("'{}'", value.replace('\'', "''"))
+                    reddb::json::Value::String(v) | reddb::json::Value::Decimal(v) => {
+                        format!("'{}'", sql_string_literal(&v))
                     }
-                    reddb::json::Value::Integer(value) => value.to_string(),
-                    reddb::json::Value::Number(value) => value.to_string(),
-                    reddb::json::Value::Decimal(value) => {
-                        format!("'{}'", value.replace('\'', "''"))
-                    }
-                    reddb::json::Value::Bool(value) => value.to_string(),
+                    reddb::json::Value::Integer(v) => v.to_string(),
+                    reddb::json::Value::Number(v) => v.to_string(),
+                    reddb::json::Value::Bool(v) => v.to_string(),
                     reddb::json::Value::Null => "NULL".to_string(),
                     other => format!(
                         "'{}'",
-                        reddb::json::to_string(&other)
-                            .unwrap_or_default()
-                            .replace('\'', "''")
+                        sql_string_literal(&reddb::json::to_string(&other).unwrap_or_default())
                     ),
                 });
             }
@@ -1475,37 +1324,18 @@ fn run_data_command(
                 None,
             )
         }
-        "get" => {
+        "get" | "delete" => {
             if remaining.len() < 2 {
                 data_usage_error_with_example(
-                    "get",
-                    "Usage: red get [--path file] <collection> <id>",
-                    "Example: red get users 42",
+                    command,
+                    &format!("Usage: red {command} [--path file] <collection> <id>"),
+                    &format!("Example: red {command} users 42"),
                     json_mode,
                 );
             }
+            let verb = if command == "get" { "SELECT *" } else { "DELETE" };
             let sql = format!(
-                "SELECT * FROM {} WHERE _entity_id = {}",
-                remaining[0], remaining[1]
-            );
-            (
-                runtime
-                    .block_on(client.query(&sql))
-                    .map_err(|err| err.to_string()),
-                None,
-            )
-        }
-        "delete" => {
-            if remaining.len() < 2 {
-                data_usage_error_with_example(
-                    "delete",
-                    "Usage: red delete [--path file] <collection> <id>",
-                    "Example: red delete users 42",
-                    json_mode,
-                );
-            }
-            let sql = format!(
-                "DELETE FROM {} WHERE _entity_id = {}",
+                "{verb} FROM {} WHERE _entity_id = {}",
                 remaining[0], remaining[1]
             );
             (
@@ -1542,18 +1372,12 @@ fn run_data_command(
             }
             emit_data_result(command, &result, row_format, json_mode, dry_run);
         }
-        Err(err) => {
-            if json_mode {
-                json_error(command, &err);
-            }
-            eprintln!("{command} error: {err}");
-            std::process::exit(1);
-        }
+        Err(err) => fail_cmd_error(command, json_mode, &err),
     }
 }
 
 fn data_connection_uri(flags: &HashMap<String, FlagValue>, args: &[String]) -> String {
-    if let Some(path) = flag_string(flags, "path").filter(|path| !path.is_empty()) {
+    if let Some(path) = flag_nonempty(flags, "path") {
         return format!("file://{path}");
     }
     if cli_flag_supplied(args, "bind", 'b') {
@@ -1585,14 +1409,6 @@ fn data_usage_error_with_example(command: &str, usage: &str, example: &str, json
     }
     eprintln!("{usage}");
     eprintln!("{example}");
-    std::process::exit(1);
-}
-
-fn data_usage_error(command: &str, usage: &str, json_mode: bool) -> ! {
-    if json_mode {
-        json_error(command, usage);
-    }
-    eprintln!("{usage}");
     std::process::exit(1);
 }
 
@@ -1855,35 +1671,18 @@ fn run_cli() {
     let result = parser.parse(&tokens);
 
     // Handle --help with no command or before command detection.
-    if result.flags.get("help").is_some_and(|v| v.is_truthy()) {
-        match command.as_deref() {
-            Some(cmd) => match cli::commands::command_help_text(cmd) {
-                Some(text) => {
-                    print!("{}", text);
-                    return;
-                }
-                None => {
-                    print!("{}", cli::commands::main_help_text());
-                    return;
-                }
-            },
-            None => {
-                print!("{}", cli::commands::main_help_text());
-                return;
-            }
-        }
+    if flag_bool(&result.flags, "help") {
+        let text = command
+            .as_deref()
+            .and_then(cli::commands::command_help_text)
+            .unwrap_or_else(cli::commands::main_help_text);
+        print!("{text}");
+        return;
     }
 
     // Handle --version.
-    if result.flags.get("version").is_some_and(|v| v.is_truthy()) {
-        if wants_json(&result.flags) {
-            json_ok(
-                "version",
-                &format!("{{\"version\":\"{}\"}}", env!("CARGO_PKG_VERSION")),
-            );
-        } else {
-            println!("reddb {}", env!("CARGO_PKG_VERSION"));
-        }
+    if flag_bool(&result.flags, "version") {
+        emit_version(&result.flags);
         return;
     }
 
@@ -1920,9 +1719,9 @@ fn run_cli() {
         "help" => {
             if let Some(cmd_name) = remaining.first() {
                 match cli::commands::command_help_text(cmd_name) {
-                    Some(text) => print!("{}", text),
+                    Some(text) => print!("{text}"),
                     None => {
-                        eprintln!("Unknown command: {}", cmd_name);
+                        eprintln!("Unknown command: {cmd_name}");
                         eprintln!("Run 'red help' for a list of commands.");
                         std::process::exit(1);
                     }
@@ -1932,78 +1731,27 @@ fn run_cli() {
             }
         }
 
-        "version" => {
-            if wants_json(&result.flags) {
-                json_ok(
-                    "version",
-                    &format!("{{\"version\":\"{}\"}}", env!("CARGO_PKG_VERSION")),
-                );
-            } else {
-                println!("reddb {}", env!("CARGO_PKG_VERSION"));
-            }
-        }
+        "version" => emit_version(&result.flags),
 
-        "rest" => match cli::rest::run(remaining, &result.flags, wants_json(&result.flags)) {
-            Ok(output) => println!("{output}"),
-            Err(error) => {
-                if wants_json(&result.flags) {
-                    json_error("rest", &error);
-                }
-                eprintln!("rest: {error}");
-                std::process::exit(1);
-            }
-        },
-        "doctor" => {
-            std::process::exit(run_doctor(&result));
-        }
-
-        "bootstrap" => {
-            std::process::exit(run_bootstrap_command(&result.flags));
-        }
-
-        "server" => {
+        "rest" => {
             let json_mode = wants_json(&result.flags);
-            let config = build_server_config(&result.flags, None).unwrap_or_else(|err| {
-                if json_mode {
-                    json_error("server", &err);
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            });
-            if json_mode {
-                eprintln!("{}", server_command_json("server", &config));
-            }
-            if let Err(err) = run_server(config) {
-                if json_mode {
-                    json_error("server", &err.to_string());
-                }
-                eprintln!("red server: {err}");
-                std::process::exit(server_failure_exit_code(&err));
-            }
+            let output = or_fail_cmd(cli::rest::run(remaining, &result.flags, json_mode), "rest", json_mode);
+            println!("{output}");
         }
+        "doctor" => std::process::exit(run_doctor(&result)),
+        "bootstrap" => std::process::exit(run_bootstrap_command(&result.flags)),
+        "server" => run_server_command("server", &result.flags, None),
 
         "service" => {
             let json_mode = wants_json(&result.flags);
-            let subcommand = remaining.first().map(|s| s.as_str()).unwrap_or("help");
-
-            match subcommand {
+            match remaining.first().map(|s| s.as_str()).unwrap_or("help") {
                 "install" => {
-                    let config =
-                        build_systemd_service_config(&result.flags).unwrap_or_else(|err| {
-                            if json_mode {
-                                json_error("service.install", &err);
-                            }
-                            eprintln!("error: {err}");
-                            std::process::exit(1);
-                        });
-
-                    install_systemd_service(&config).unwrap_or_else(|err| {
-                        if json_mode {
-                            json_error("service.install", &err);
-                        }
-                        eprintln!("error: {err}");
-                        std::process::exit(1);
-                    });
+                    let config = or_fail_error(
+                        build_systemd_service_config(&result.flags),
+                        "service.install",
+                        json_mode,
+                    );
+                    or_fail_error(install_systemd_service(&config), "service.install", json_mode);
 
                     let unit_name = format!("{}.service", config.service_name);
                     if json_mode {
@@ -2019,70 +1767,50 @@ fn run_cli() {
                             ),
                         );
                     } else {
-                        println!("Installed and started {}", unit_name);
-                        println!("Status: systemctl status {}", unit_name);
+                        println!("Installed and started {unit_name}");
+                        println!("Status: systemctl status {unit_name}");
                     }
                 }
                 "print-unit" => {
-                    let config =
-                        build_systemd_service_config(&result.flags).unwrap_or_else(|err| {
-                            if json_mode {
-                                json_error("service.print-unit", &err);
-                            }
-                            eprintln!("error: {err}");
-                            std::process::exit(1);
-                        });
+                    let config = or_fail_error(
+                        build_systemd_service_config(&result.flags),
+                        "service.print-unit",
+                        json_mode,
+                    );
                     let unit = render_systemd_unit(&config);
                     if json_mode {
-                        json_ok("service.print-unit", &format!("{{\"unit\":{:?}}}", unit));
+                        json_ok("service.print-unit", &format!("{{\"unit\":{unit:?}}}"));
                     } else {
                         print!("{unit}");
                     }
                 }
                 _ => {
-                    let help = "Usage: red service <install|print-unit> [flags]\n\nExamples:\n  sudo red service install --binary /usr/local/bin/red --bind 0.0.0.0:5050 --path /var/lib/reddb/data.rdb\n  red service print-unit --http --path /var/lib/reddb/data.rdb --bind 127.0.0.1:5000\n";
                     if json_mode {
                         json_ok("service", "{\"subcommands\":[\"install\",\"print-unit\"]}");
                     } else {
-                        print!("{help}");
+                        print!(concat!(
+                            "Usage: red service <install|print-unit> [flags]\n\n",
+                            "Examples:\n",
+                            "  sudo red service install --binary /usr/local/bin/red --bind 0.0.0.0:5050 --path /var/lib/reddb/data.rdb\n",
+                            "  red service print-unit --http --path /var/lib/reddb/data.rdb --bind 127.0.0.1:5000\n",
+                        ));
                     }
                 }
             }
         }
 
-        "replica" => {
-            let json_mode = wants_json(&result.flags);
-            let config =
-                build_server_config(&result.flags, Some("replica")).unwrap_or_else(|err| {
-                    if json_mode {
-                        json_error("replica", &err);
-                    }
-                    eprintln!("error: {err}");
-                    std::process::exit(1);
-                });
-            if json_mode {
-                eprintln!("{}", server_command_json("replica", &config));
-            }
-            if let Err(err) = run_server(config) {
-                if json_mode {
-                    json_error("replica", &err.to_string());
-                }
-                eprintln!("red replica: {err}");
-                std::process::exit(server_failure_exit_code(&err));
-            }
-        }
+        "replica" => run_server_command("replica", &result.flags, Some("replica")),
 
         "rpc" => {
-            let stdio = result.flags.get("stdio").is_some_and(|v| v.is_truthy());
-            if !stdio {
+            if !flag_bool(&result.flags, "stdio") {
                 eprintln!("Usage: red rpc --stdio [--memory | --temporary | --path file | --connect grpc://host:port]");
                 eprintln!("Only --stdio mode is currently implemented.");
                 std::process::exit(1);
             }
             let memory = flag_bool(&result.flags, "memory");
             let temporary = flag_bool(&result.flags, "temporary");
-            let connect = flag_string(&result.flags, "connect").filter(|arg| !arg.is_empty());
-            let path = flag_string(&result.flags, "path").filter(|arg| !arg.is_empty());
+            let connect = flag_nonempty(&result.flags, "connect");
+            let path = flag_nonempty(&result.flags, "path");
             if [memory, temporary, connect.is_some(), path.is_some()]
                 .into_iter()
                 .filter(|enabled| *enabled)
@@ -2097,22 +1825,19 @@ fn run_cli() {
             // Remote mode: --connect grpc://host:port forwards every
             // JSON-RPC call via tonic. No local engine is opened.
             if let Some(connect) = connect {
-                if !connect.is_empty() {
-                    let token = flag_string(&result.flags, "token").filter(|s| !s.is_empty());
-                    let endpoint = match reddb_wire::parse(&connect) {
-                        Ok(reddb_wire::ConnectionTarget::Grpc { endpoint }) => endpoint,
-                        Ok(_) => {
-                            eprintln!("rpc: --connect requires grpc:// or grpcs://");
-                            std::process::exit(1);
-                        }
-                        Err(err) => {
-                            eprintln!("rpc: invalid --connect URI: {err}");
-                            std::process::exit(1);
-                        }
-                    };
-                    let code = reddb::rpc_stdio::run_remote(&endpoint, token);
-                    std::process::exit(code);
-                }
+                let token = flag_nonempty(&result.flags, "token");
+                let endpoint = match reddb_wire::parse(&connect) {
+                    Ok(reddb_wire::ConnectionTarget::Grpc { endpoint }) => endpoint,
+                    Ok(_) => {
+                        eprintln!("rpc: --connect requires grpc:// or grpcs://");
+                        std::process::exit(1);
+                    }
+                    Err(err) => {
+                        eprintln!("rpc: invalid --connect URI: {err}");
+                        std::process::exit(1);
+                    }
+                };
+                std::process::exit(reddb::rpc_stdio::run_remote(&endpoint, token));
             }
             // Local mode: open the engine in-process (path or memory).
             // The legacy implicit local mode and --temporary both use a temporary file.
@@ -2146,13 +1871,7 @@ fn run_cli() {
             let json_mode = wants_json(&result.flags);
             let explicit_transport =
                 result.flags.contains_key("grpc") || result.flags.contains_key("http");
-            let transport = select_transport(&result.flags).unwrap_or_else(|err| {
-                if json_mode {
-                    json_error("health", &err);
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            });
+            let transport = or_fail_error(select_transport(&result.flags), "health", json_mode);
             let bind_addr = flag_string(&result.flags, "bind").unwrap_or_else(|| {
                 if explicit_transport {
                     transport.default_bind_addr().to_string()
@@ -2180,9 +1899,9 @@ fn run_cli() {
                     std::process::exit(1);
                 }
             } else if ok {
-                println!("ok {} {}", transport_label, bind_addr);
+                println!("ok {transport_label} {bind_addr}");
             } else {
-                eprintln!("unreachable {} {}", transport_label, bind_addr);
+                eprintln!("unreachable {transport_label} {bind_addr}");
                 std::process::exit(1);
             }
         }
@@ -2194,23 +1913,14 @@ fn run_cli() {
             let operations = flag_string(&result.flags, "operations");
             let dry_run = flag_bool(&result.flags, "dry-run");
 
-            let (runtime, client) = operator_http_client(&bind_addr, None).unwrap_or_else(|err| {
-                if json_mode {
-                    json_error("tick", &err);
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            });
+            let (runtime, client) =
+                or_fail_error(operator_http_client(&bind_addr, None), "tick", json_mode);
             let payload = build_tick_payload(operations.as_deref(), dry_run);
-            let body = runtime
-                .block_on(client.post_json("/tick", &payload))
-                .unwrap_or_else(|err| {
-                    if json_mode {
-                        json_error("tick", &err.to_string());
-                    }
-                    eprintln!("error: {err}");
-                    std::process::exit(1);
-                });
+            let body = or_fail_error(
+                runtime.block_on(client.post_json("/tick", &payload)),
+                "tick",
+                json_mode,
+            );
 
             if json_mode {
                 // The body from /tick is already JSON; wrap it in the envelope.
@@ -2220,51 +1930,23 @@ fn run_cli() {
             }
         }
 
-        "migrate-from-redis" => {
-            std::process::exit(run_migrate_from_redis_command(&result.flags));
-        }
-
-        "migrate-pager-zone" => {
-            std::process::exit(run_migrate_pager_zone_command(&result.flags));
-        }
-
-        "compact" => {
-            std::process::exit(run_compact_command(&result.flags));
-        }
-
-        "recover-paged-wal" => {
-            std::process::exit(run_recover_paged_wal_command(&result.flags));
-        }
-
-        "scrub-paged-trees" => {
-            std::process::exit(run_scrub_paged_trees_command(&result.flags));
-        }
-
-        "scrub-paged" => {
-            std::process::exit(run_scrub_paged_command(&result.flags));
-        }
-
+        "migrate-from-redis" => std::process::exit(run_migrate_from_redis_command(&result.flags)),
+        "migrate-pager-zone" => std::process::exit(run_migrate_pager_zone_command(&result.flags)),
+        "compact" => std::process::exit(run_compact_command(&result.flags)),
+        "recover-paged-wal" => std::process::exit(run_recover_paged_wal_command(&result.flags)),
+        "scrub-paged-trees" => std::process::exit(run_scrub_paged_trees_command(&result.flags)),
+        "scrub-paged" => std::process::exit(run_scrub_paged_command(&result.flags)),
         "salvage-paged-indexes" => {
-            std::process::exit(run_salvage_paged_indexes_command(&result.flags));
+            std::process::exit(run_salvage_paged_indexes_command(&result.flags))
         }
-
         "salvage-paged-collections" => {
-            std::process::exit(run_salvage_paged_collections_command(&result.flags));
+            std::process::exit(run_salvage_paged_collections_command(&result.flags))
         }
-
-        "salvage" => {
-            std::process::exit(run_salvage_command(&result.flags));
-        }
+        "salvage" => std::process::exit(run_salvage_command(&result.flags)),
 
         "status" => {
             let json_mode = wants_json(&result.flags);
-            let rt = open_local_runtime(&result.flags).unwrap_or_else(|err| {
-                if json_mode {
-                    json_error("status", &err);
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            });
+            let rt = or_fail_error(open_local_runtime(&result.flags), "status", json_mode);
             let stats = rt.stats();
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2292,29 +1974,22 @@ fn run_cli() {
                     ),
                 );
             } else {
-                println!("uptime_ms:   {}", uptime_ms);
+                println!("uptime_ms:   {uptime_ms}");
                 println!("collections: {}", stats.store.collection_count);
                 println!("entities:    {}", stats.store.total_entities);
                 println!("pid:         {}", stats.system.pid);
                 println!("hostname:    {}", stats.system.hostname);
                 println!("os/arch:     {}/{}", stats.system.os, stats.system.arch);
                 println!(
-                    "seqn_journal: {} (retention={})",
-                    if journal_enabled {
-                        "enabled"
-                    } else {
-                        "disabled"
-                    },
-                    journal_retention,
+                    "seqn_journal: {} (retention={journal_retention})",
+                    if journal_enabled { "enabled" } else { "disabled" },
                 );
-                println!("audit_log:   {}", audit_desc);
-                println!("slow_log:    {}", slow_desc);
+                println!("audit_log:   {audit_desc}");
+                println!("slow_log:    {slow_desc}");
             }
         }
 
-        "inspect" => {
-            run_inspect_command(&result.flags, remaining);
-        }
+        "inspect" => run_inspect_command(&result.flags, remaining),
 
         "mcp" => {
             let capability = reddb::mcp::capability::McpCapability::from_flags(
@@ -2326,36 +2001,15 @@ fn run_cli() {
                     eprintln!("red mcp: {err}");
                     std::process::exit(1);
                 });
-            let url_embedded_target = if let Some(options) = mcp_client_options {
-                match &options.target {
-                    reddb_wire::ConnectionTarget::Memory => {
-                        Some(reddb_wire::ConnectionTarget::Memory)
-                    }
-                    reddb_wire::ConnectionTarget::Temporary => {
-                        Some(reddb_wire::ConnectionTarget::Temporary)
-                    }
-                    reddb_wire::ConnectionTarget::File { path } => {
-                        Some(reddb_wire::ConnectionTarget::File { path: path.clone() })
-                    }
-                    _ => {
-                        let code = run_mcp_remote(options, capability);
-                        std::process::exit(code);
-                    }
-                }
-            } else {
-                None
-            };
-            let path = result
-                .flags
-                .get("path")
-                .map(|v| v.as_str_value())
-                .unwrap_or_default();
+            let url_embedded_target = mcp_client_options.map(|options| match options.target {
+                reddb_wire::ConnectionTarget::Memory
+                | reddb_wire::ConnectionTarget::Temporary
+                | reddb_wire::ConnectionTarget::File { .. } => options.target,
+                _ => std::process::exit(run_mcp_remote(options, capability)),
+            });
             let runtime = match url_embedded_target {
                 Some(reddb_wire::ConnectionTarget::Memory) => {
                     reddb::runtime::RedDBRuntime::memory_only().unwrap()
-                }
-                Some(reddb_wire::ConnectionTarget::Temporary) => {
-                    reddb::runtime::RedDBRuntime::in_memory().unwrap()
                 }
                 Some(reddb_wire::ConnectionTarget::File { path }) => {
                     reddb::runtime::RedDBRuntime::with_options(
@@ -2363,11 +2017,17 @@ fn run_cli() {
                     )
                     .unwrap()
                 }
-                _ if path.is_empty() => reddb::runtime::RedDBRuntime::in_memory().unwrap(),
-                _ => reddb::runtime::RedDBRuntime::with_options(
-                    reddb::api::RedDBOptions::persistent(&path),
-                )
-                .unwrap(),
+                Some(reddb_wire::ConnectionTarget::Temporary) => {
+                    reddb::runtime::RedDBRuntime::in_memory().unwrap()
+                }
+                None => match flag_nonempty(&result.flags, "path") {
+                    Some(path) => reddb::runtime::RedDBRuntime::with_options(
+                        reddb::api::RedDBOptions::persistent(&path),
+                    )
+                    .unwrap(),
+                    None => reddb::runtime::RedDBRuntime::in_memory().unwrap(),
+                },
+                _ => unreachable!(),
             };
             if capability != reddb::mcp::capability::McpCapability::ReadOnly {
                 eprintln!("[reddb] MCP session capability: {capability}");
@@ -2378,18 +2038,12 @@ fn run_cli() {
         }
 
         "acp" => {
-            let path = result
-                .flags
-                .get("path")
-                .map(|value| value.as_str_value())
-                .unwrap_or_default();
-            let runtime = if path.is_empty() {
-                reddb::runtime::RedDBRuntime::in_memory().unwrap()
-            } else {
-                reddb::runtime::RedDBRuntime::with_options(reddb::api::RedDBOptions::persistent(
-                    &path,
-                ))
-                .unwrap()
+            let runtime = match flag_nonempty(&result.flags, "path") {
+                Some(path) => reddb::runtime::RedDBRuntime::with_options(
+                    reddb::api::RedDBOptions::persistent(&path),
+                )
+                .unwrap(),
+                None => reddb::runtime::RedDBRuntime::in_memory().unwrap(),
             };
             reddb::acp::server::AcpServer::new(runtime).run_stdio();
         }
@@ -2411,72 +2065,45 @@ fn run_cli() {
 
             match subcommand {
                 "bootstrap" => {
-                    let user = result
-                        .flags
-                        .get("user")
-                        .map(|v| v.as_str_value())
+                    let user = flag_string(&result.flags, "user")
                         .unwrap_or_else(|| "admin".to_string());
-                    let password = result
-                        .flags
-                        .get("password")
-                        .map(|v| v.as_str_value())
-                        .unwrap_or_else(|| {
-                            if json_mode {
-                                json_error(
-                                    "auth.bootstrap",
-                                    "--password is required for bootstrap",
-                                );
-                            }
-                            eprintln!("error: --password is required for bootstrap");
-                            std::process::exit(1);
-                        });
+                    let password = flag_string(&result.flags, "password").unwrap_or_else(|| {
+                        fail_error(
+                            "auth.bootstrap",
+                            json_mode,
+                            "--password is required for bootstrap",
+                        )
+                    });
 
-                    match auth_store.bootstrap(&user, &password) {
-                        Ok(br) => {
-                            if json_mode {
-                                let cert_json = br
-                                    .certificate
-                                    .as_ref()
-                                    .map(|c| format!("\"{}\"", json_escape(c)))
-                                    .unwrap_or_else(|| "null".to_string());
-                                json_ok(
-                                    "auth.bootstrap",
-                                    &format!(
-                                        "{{\"username\":\"{}\",\"role\":\"{}\",\"api_key\":\"{}\",\"certificate\":{}}}",
-                                        json_escape(&br.user.username),
-                                        json_escape(br.user.role.as_str()),
-                                        json_escape(&br.api_key.key),
-                                        cert_json
-                                    ),
-                                );
-                            } else {
-                                println!(
-                                    "Admin user '{}' created (role: {})",
-                                    br.user.username,
-                                    br.user.role.as_str()
-                                );
-                                println!("API Key: {}", br.api_key.key);
-
-                                if let Some(cert) = br.certificate {
-                                    println!();
-                                    println!(
-                                        "CERTIFICATE (save this — required to unseal the vault):"
-                                    );
-                                    println!("  {}", cert);
-                                    println!();
-                                    println!("Without this certificate, the vault cannot be decrypted after restart.");
-                                } else {
-                                    println!();
-                                    println!("Save this API key — it will not be shown again.");
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            if json_mode {
-                                json_error("auth.bootstrap", &format!("{e}"));
-                            }
-                            eprintln!("error: {e}");
-                            std::process::exit(1);
+                    let br = or_fail_error(
+                        auth_store.bootstrap(&user, &password),
+                        "auth.bootstrap",
+                        json_mode,
+                    );
+                    if json_mode {
+                        json_ok(
+                            "auth.bootstrap",
+                            &format!(
+                                "{{\"username\":\"{}\",\"role\":\"{}\",\"api_key\":\"{}\",\"certificate\":{}}}",
+                                json_escape(&br.user.username),
+                                json_escape(br.user.role.as_str()),
+                                json_escape(&br.api_key.key),
+                                json_optional_string(br.certificate.as_deref()),
+                            ),
+                        );
+                    } else {
+                        println!(
+                            "Admin user '{}' created (role: {})",
+                            br.user.username,
+                            br.user.role.as_str()
+                        );
+                        println!("API Key: {}", br.api_key.key);
+                        if let Some(cert) = br.certificate {
+                            println!(
+                                "\nCERTIFICATE (save this — required to unseal the vault):\n  {cert}\n\nWithout this certificate, the vault cannot be decrypted after restart."
+                            );
+                        } else {
+                            println!("\nSave this API key — it will not be shown again.");
                         }
                     }
                 }
@@ -2487,21 +2114,17 @@ fn run_cli() {
                             "{\"subcommands\":[\"bootstrap\",\"create-user\",\"list-users\",\"login\"],\"message\":\"use a subcommand, e.g. red auth bootstrap --password s3cret!\"}",
                         );
                     } else {
-                        println!("Usage: red auth <subcommand>");
-                        println!();
-                        println!("Subcommands:");
-                        println!(
-                            "  bootstrap    Create the first admin user (only when no users exist)"
-                        );
-                        println!("  create-user  Create a new user (requires admin)");
-                        println!("  list-users   List all users");
-                        println!("  login        Login and get a session token");
-                        println!();
-                        println!("Examples:");
-                        println!("  red auth bootstrap --password s3cret!");
-                        println!(
-                            "  red auth create-user --user alice --password pass --role write"
-                        );
+                        print!(concat!(
+                            "Usage: red auth <subcommand>\n\n",
+                            "Subcommands:\n",
+                            "  bootstrap    Create the first admin user (only when no users exist)\n",
+                            "  create-user  Create a new user (requires admin)\n",
+                            "  list-users   List all users\n",
+                            "  login        Login and get a session token\n\n",
+                            "Examples:\n",
+                            "  red auth bootstrap --password s3cret!\n",
+                            "  red auth create-user --user alice --password pass --role write\n",
+                        ));
                     }
                 }
             }
@@ -2511,11 +2134,11 @@ fn run_cli() {
             let json_mode = wants_json(&result.flags);
             let addr = remaining
                 .first()
-                .map(|s| s.to_string())
+                .cloned()
                 .unwrap_or_else(|| "localhost:6380".to_string());
-            let token = result.flags.get("token").map(|v| v.as_str_value());
+            let token = flag_string(&result.flags, "token");
             let verbose = flag_bool(&result.flags, "verbose");
-            let one_shot_query = result.flags.get("query").map(|v| v.as_str_value());
+            let one_shot_query = flag_string(&result.flags, "query");
 
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -2523,37 +2146,27 @@ fn run_cli() {
                 .expect("tokio runtime");
 
             rt.block_on(async {
-                let mut client = match reddb::client::RedDBClient::connect(&addr, token).await {
-                    Ok(c) => c,
-                    Err(e) => {
-                        if json_mode {
-                            json_error("connect", &format!("Failed to connect to {}: {}", addr, e));
-                        }
-                        eprintln!("Failed to connect to {}: {}", addr, e);
-                        std::process::exit(1);
-                    }
-                };
+                let mut client = reddb::client::RedDBClient::connect(&addr, token)
+                    .await
+                    .unwrap_or_else(|e| {
+                        fail_with(
+                            "connect",
+                            json_mode,
+                            "",
+                            &format!("Failed to connect to {addr}: {e}"),
+                        )
+                    });
 
                 if let Some(query) = one_shot_query {
                     // One-shot mode: execute a single query and exit
-                    match client.query(&query).await {
-                        Ok(json) => {
-                            if json_mode {
-                                json_ok("connect", &json);
-                            } else {
-                                println!(
-                                    "{}",
-                                    reddb_client::repl::display_reply(&query, json, verbose)
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            if json_mode {
-                                json_error("connect", &format!("{}", e));
-                            }
-                            eprintln!("error: {}", e);
-                            std::process::exit(1);
-                        }
+                    let json = or_fail_error(client.query(&query).await, "connect", json_mode);
+                    if json_mode {
+                        json_ok("connect", &json);
+                    } else {
+                        println!(
+                            "{}",
+                            reddb_client::repl::display_reply(&query, json, verbose)
+                        );
                     }
                 } else {
                     // Interactive REPL -- JSON mode not applicable
@@ -2571,23 +2184,11 @@ fn run_cli() {
             // --collection is not provided, every collection in the database
             // is dumped.
             let json_mode = wants_json(&result.flags);
-            let rt = open_local_runtime(&result.flags).unwrap_or_else(|err| {
-                if json_mode {
-                    json_error("dump", &err);
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            });
-            let auth_store = attach_cli_vault(&rt, false).unwrap_or_else(|err| {
-                if json_mode {
-                    json_error("dump", &err);
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            });
+            let rt = or_fail_error(open_local_runtime(&result.flags), "dump", json_mode);
+            let auth_store = or_fail_error(attach_cli_vault(&rt, false), "dump", json_mode);
             let store = rt.db().store();
-            let mut targets: Vec<String> = match flag_string(&result.flags, "collection") {
-                Some(name) if !name.is_empty() => {
+            let mut targets: Vec<String> = match flag_nonempty(&result.flags, "collection") {
+                Some(name) => {
                     let name =
                         reddb_engine::storage::system_collection_names::canonical_or_self(&name)
                             .to_string();
@@ -2599,7 +2200,7 @@ fn run_cli() {
                     }
                     names
                 }
-                _ => store.list_collections(),
+                None => store.list_collections(),
             };
             targets.sort();
             targets.dedup();
@@ -2611,7 +2212,7 @@ fn run_cli() {
                         && !name.starts_with("red.")
                         && !name.starts_with("__red_schema_"))
             });
-            let output_path = flag_string(&result.flags, "output");
+            let output_path = flag_nonempty(&result.flags, "output");
 
             let mut buf = String::new();
             let mut total_rows = 0usize;
@@ -2622,36 +2223,23 @@ fn run_cli() {
                         let mut keys = auth_store.vault_kv_keys();
                         keys.sort();
                         secret_keys = keys.len();
-                        let keys_json = keys
-                            .iter()
-                            .map(|key| reddb::json::Value::String(key.clone()))
-                            .collect();
-                        let mut wrapper = reddb::json::Map::new();
-                        wrapper.insert(
-                            "kind".to_string(),
-                            reddb::json::Value::String("reddb.vault_kv.v1".to_string()),
-                        );
-                        wrapper.insert("encrypted".to_string(), reddb::json::Value::Bool(true));
-                        wrapper.insert("keys".to_string(), reddb::json::Value::Array(keys_json));
-                        wrapper.insert("blob".to_string(), reddb::json::Value::String(blob));
-                        buf.push_str(&reddb::json::Value::Object(wrapper).to_string_compact());
+                        let wrapper = reddb::json!({
+                            "kind": "reddb.vault_kv.v1",
+                            "encrypted": true,
+                            "keys": keys,
+                            "blob": blob,
+                        });
+                        buf.push_str(&wrapper.to_string_compact());
                         buf.push('\n');
                     }
                     Ok(None) => {}
-                    Err(err) => {
-                        if json_mode {
-                            json_error("dump", &err.to_string());
-                        }
-                        eprintln!("dump error: {err}");
-                        std::process::exit(1);
-                    }
+                    Err(err) => fail_cmd_error("dump", json_mode, &err.to_string()),
                 }
             }
 
             for collection in &targets {
-                let manager = match store.get_collection(collection) {
-                    Some(m) => m,
-                    None => continue,
+                let Some(manager) = store.get_collection(collection) else {
+                    continue;
                 };
                 if rt
                     .db()
@@ -2679,7 +2267,7 @@ fn run_cli() {
                         let vault = reddb::auth::vault::Vault::open(pager)
                             .map_err(|error| error.to_string())?;
                         let state = reddb::auth::vault::VaultState {
-                            kv: std::collections::HashMap::from([
+                            kv: HashMap::from([
                                 ("collection".into(), collection.clone()),
                                 ("format_version".into(), store.format_version().to_string()),
                                 ("records".into(), reddb::json!(records).to_string_compact()),
@@ -2714,60 +2302,45 @@ fn run_cli() {
                             row_obj.insert(name.to_string(), value.to_json());
                         }
                     }
-                    let mut wrapper = reddb::json::Map::new();
-                    wrapper.insert(
-                        "collection".to_string(),
-                        reddb::json::Value::String(collection.clone()),
-                    );
-                    wrapper.insert("fields".to_string(), reddb::json::Value::Object(row_obj));
-                    let line = reddb::json::Value::Object(wrapper).to_string_compact();
-                    buf.push_str(&line);
+                    let fields = reddb::json::Value::Object(row_obj);
+                    let wrapper = reddb::json!({
+                        "collection": collection.as_str(),
+                        "fields": fields,
+                    });
+                    buf.push_str(&wrapper.to_string_compact());
                     buf.push('\n');
                     total_rows += 1;
                 }
             }
 
             match output_path {
-                Some(path) if !path.is_empty() => {
+                Some(path) => {
                     if let Err(e) = std::fs::write(&path, &buf) {
-                        if json_mode {
-                            json_error("dump", &format!("write failed: {e}"));
-                        }
-                        eprintln!("write failed: {e}");
-                        std::process::exit(1);
+                        fail_with("dump", json_mode, "", &format!("write failed: {e}"));
                     }
                     if json_mode {
                         json_ok(
                             "dump",
                             &format!(
-                                "{{\"path\":\"{}\",\"rows\":{},\"collections\":{},\"secret_keys\":{}}}",
-                                path,
-                                total_rows,
+                                "{{\"path\":\"{path}\",\"rows\":{total_rows},\"collections\":{},\"secret_keys\":{secret_keys}}}",
                                 targets.len(),
-                                secret_keys
                             ),
                         );
                     } else {
                         println!(
-                            "dumped {} rows from {} collection(s), {} secret key(s) to {}",
-                            total_rows,
+                            "dumped {total_rows} rows from {} collection(s), {secret_keys} secret key(s) to {path}",
                             targets.len(),
-                            secret_keys,
-                            path
                         );
                     }
                 }
-                _ => {
-                    // Stdout stream.
-                    print!("{}", buf);
+                None => {
+                    print!("{buf}");
                     if json_mode {
                         json_ok(
                             "dump",
                             &format!(
-                                "{{\"rows\":{},\"collections\":{},\"secret_keys\":{}}}",
-                                total_rows,
+                                "{{\"rows\":{total_rows},\"collections\":{},\"secret_keys\":{secret_keys}}}",
                                 targets.len(),
-                                secret_keys
                             ),
                         );
                     }
@@ -2783,43 +2356,24 @@ fn run_cli() {
             // --collection flag overrides the embedded collection name,
             // useful for renames or partial imports.
             let json_mode = wants_json(&result.flags);
-            let input_path = match flag_string(&result.flags, "input") {
-                Some(p) if !p.is_empty() => p,
-                _ => {
-                    if json_mode {
-                        json_error("restore", "--input / -i is required");
-                    }
-                    eprintln!("Usage: red restore -i FILE [--collection NAME] [--path DB]");
-                    std::process::exit(1);
+            let Some(input_path) = flag_nonempty(&result.flags, "input") else {
+                if json_mode {
+                    json_error("restore", "--input / -i is required");
                 }
+                eprintln!("Usage: red restore -i FILE [--collection NAME] [--path DB]");
+                std::process::exit(1);
             };
             let override_collection = flag_string(&result.flags, "collection");
 
             let input = std::fs::File::open(&input_path).unwrap_or_else(|e| {
-                if json_mode {
-                    json_error("restore", &format!("read failed: {e}"));
-                }
-                eprintln!("read failed: {e}");
-                std::process::exit(1);
+                fail_with("restore", json_mode, "", &format!("read failed: {e}"))
             });
-
             let config_key_winners = std::fs::File::open(&input_path)
                 .and_then(restored_config_key_winners)
                 .unwrap_or_else(|error| {
-                    if json_mode {
-                        json_error("restore", &format!("read failed: {error}"));
-                    }
-                    eprintln!("read failed: {error}");
-                    std::process::exit(1);
+                    fail_with("restore", json_mode, "", &format!("read failed: {error}"))
                 });
-
-            let rt = open_local_runtime(&result.flags).unwrap_or_else(|err| {
-                if json_mode {
-                    json_error("restore", &err);
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            });
+            let rt = or_fail_error(open_local_runtime(&result.flags), "restore", json_mode);
 
             let mut restored = 0usize;
             let mut errors = 0usize;
@@ -2846,10 +2400,12 @@ fn run_cli() {
                         continue;
                     }
                 };
-                if let reddb::json::Value::Object(map) = &parsed {
-                    if map.get("kind").and_then(|value| value.as_str())
-                        == Some("reddb.vault_entries.v1")
-                    {
+                let reddb::json::Value::Object(map) = &parsed else {
+                    errors += 1;
+                    continue;
+                };
+                match map.get("kind").and_then(|value| value.as_str()) {
+                    Some("reddb.vault_entries.v1") => {
                         let imported = (|| -> Result<usize, String> {
                             if auth_store.is_none() {
                                 auth_store = attach_cli_vault(&rt, true)?;
@@ -2913,31 +2469,28 @@ fn run_cli() {
                         }
                         continue;
                     }
-                    if map.get("kind").and_then(|v| v.as_str()) == Some("reddb.vault_kv.v1") {
+                    Some("reddb.vault_kv.v1") => {
                         let keys: Vec<String> = map
                             .get("keys")
                             .and_then(|value| value.as_array())
                             .map(|values| {
                                 values
                                     .iter()
-                                    .filter_map(|value| value.as_str().map(|s| s.to_string()))
+                                    .filter_map(|value| value.as_str().map(str::to_string))
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let blob = match map.get("blob").and_then(|value| value.as_str()) {
-                            Some(blob) => blob,
-                            None => {
-                                errors += 1;
-                                eprintln!("line {}: missing vault export blob", line_no + 1);
-                                continue;
-                            }
+                        let Some(blob) = map.get("blob").and_then(|value| value.as_str()) else {
+                            errors += 1;
+                            eprintln!("line {}: missing vault export blob", line_no + 1);
+                            continue;
                         };
                         if auth_store.is_none() {
                             match attach_cli_vault(&rt, true) {
                                 Ok(store) => auth_store = store,
                                 Err(err) => {
                                     errors += 1;
-                                    eprintln!("line {}: {}", line_no + 1, err);
+                                    eprintln!("line {}: {err}", line_no + 1);
                                     continue;
                                 }
                             }
@@ -2952,67 +2505,46 @@ fn run_cli() {
                                 Ok(count) => restored_secret_keys += count,
                                 Err(err) => {
                                     errors += 1;
-                                    eprintln!("line {}: vault import failed: {}", line_no + 1, err);
+                                    eprintln!("line {}: vault import failed: {err}", line_no + 1);
                                 }
                             },
                             Err(err) => {
                                 errors += 1;
                                 eprintln!(
-                                    "line {}: vault import failed: {}; importing false placeholders",
-                                    line_no + 1,
-                                    err
+                                    "line {}: vault import failed: {err}; importing false placeholders",
+                                    line_no + 1
                                 );
                                 match auth.vault_kv_try_import_placeholders(&keys) {
                                     Ok(count) => restored_secret_keys += count,
-                                    Err(placeholder_err) => {
-                                        eprintln!(
-                                            "line {}: vault placeholder import failed: {}",
-                                            line_no + 1,
-                                            placeholder_err
-                                        );
-                                    }
+                                    Err(placeholder_err) => eprintln!(
+                                        "line {}: vault placeholder import failed: {placeholder_err}",
+                                        line_no + 1
+                                    ),
                                 }
                             }
                         }
                         continue;
                     }
+                    _ => {}
                 }
-                let (collection, fields) = match &parsed {
-                    reddb::json::Value::Object(map) => {
-                        let embedded_collection = map
-                            .get("collection")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                        let embedded_config = embedded_collection.as_deref().is_some_and(|name| {
-                            reddb_engine::storage::system_collection_names::canonical_or_self(name)
-                                == "red.config"
-                        });
-                        let coll = if embedded_config {
-                            Some("red.config".to_string())
-                        } else {
-                            override_collection.clone().or(embedded_collection)
-                        };
-                        let fields = map.get("fields").cloned();
-                        match (coll, fields) {
-                            (Some(c), Some(f)) => (c, f),
-                            _ => {
-                                errors += 1;
-                                continue;
-                            }
-                        }
-                    }
-                    _ => {
-                        errors += 1;
-                        continue;
-                    }
+                let embedded_collection = map
+                    .get("collection")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let embedded_config = embedded_collection.as_deref().is_some_and(|name| {
+                    reddb_engine::storage::system_collection_names::canonical_or_self(name)
+                        == "red.config"
+                });
+                let coll = if embedded_config {
+                    Some("red.config".to_string())
+                } else {
+                    override_collection.clone().or(embedded_collection)
                 };
-                // Preserve field names and decoded values through the typed runtime entry.
-                let mut obj = match fields {
-                    reddb::json::Value::Object(m) => m,
-                    _ => {
-                        errors += 1;
-                        continue;
-                    }
+                let (Some(collection), Some(reddb::json::Value::Object(mut obj))) =
+                    (coll, map.get("fields").cloned())
+                else {
+                    errors += 1;
+                    continue;
                 };
                 match normalize_restored_config_key(&collection, &mut obj, &config_key_winners) {
                     Ok(true) => {}
@@ -3023,15 +2555,15 @@ fn run_cli() {
                         continue;
                     }
                 }
-                let mut cols = Vec::new();
-                let mut values = Vec::new();
-                let mut invalid = false;
                 if !restore_identifier_is_safe(&collection) {
                     errors += 1;
                     eprintln!("line {}: unsupported collection identifier", line_no + 1);
                     continue;
                 }
-                for (k, v) in obj.iter() {
+                let mut cols = Vec::new();
+                let mut values = Vec::new();
+                let mut invalid = false;
+                for (k, v) in &obj {
                     if !restore_identifier_is_safe(k) {
                         invalid = true;
                         break;
@@ -3040,7 +2572,7 @@ fn run_cli() {
                     match reddb::runtime::query_request::ParamValue::decode_json(v) {
                         Ok(value) => values.push(value.into()),
                         Err(err) => {
-                            eprintln!("line {}: {}", line_no + 1, err);
+                            eprintln!("line {}: {err}", line_no + 1);
                             invalid = true;
                             break;
                         }
@@ -3073,7 +2605,7 @@ fn run_cli() {
                     Ok(_) => restored += 1,
                     Err(e) => {
                         errors += 1;
-                        eprintln!("line {}: {}", line_no + 1, e);
+                        eprintln!("line {}: {e}", line_no + 1);
                     }
                 }
             }
@@ -3094,14 +2626,12 @@ fn run_cli() {
                 json_ok(
                     "restore",
                     &format!(
-                        "{{\"restored\":{},\"secret_keys\":{},\"errors\":{}}}",
-                        restored, restored_secret_keys, errors
+                        "{{\"restored\":{restored},\"secret_keys\":{restored_secret_keys},\"errors\":{errors}}}"
                     ),
                 );
             } else {
                 println!(
-                    "restored {} rows, {} secret key(s) ({} errors)",
-                    restored, restored_secret_keys, errors
+                    "restored {restored} rows, {restored_secret_keys} secret key(s) ({errors} errors)"
                 );
             }
             if errors > 0 {
@@ -3111,162 +2641,138 @@ fn run_cli() {
 
         "pitr-list" => {
             // red pitr-list --snapshot-prefix DIR --wal-prefix DIR
-            //
-            // Enumerate restore points by reading the snapshot archive.
-            // Phase 2.4 uses the LocalBackend adapter so callers point at a
-            // filesystem directory; remote backends (S3/Turso/D1) hook in
-            // the same way once credentials are threaded through the CLI.
             let json_mode = wants_json(&result.flags);
-            let snapshot_prefix = flag_string(&result.flags, "snapshot-prefix")
-                .unwrap_or_else(|| "./data/snapshots".to_string());
-            let wal_prefix = flag_string(&result.flags, "wal-prefix")
-                .unwrap_or_else(|| "./data/wal-archive".to_string());
-
-            let backend = std::sync::Arc::new(reddb::storage::backend::local::LocalBackend)
-                as std::sync::Arc<dyn reddb::storage::backend::RemoteBackend>;
-            let pitr =
-                reddb::storage::wal::PointInTimeRecovery::new(backend, snapshot_prefix, wal_prefix);
-
+            let pitr = open_local_pitr(&result.flags);
             match pitr.list_restore_points() {
-                Ok(points) => {
-                    if json_mode {
-                        let mut out = String::from("[");
-                        for (i, p) in points.iter().enumerate() {
-                            if i > 0 {
-                                out.push(',');
-                            }
-                            out.push_str(&format!(
+                Ok(points) if json_mode => {
+                    let items: Vec<String> = points
+                        .iter()
+                        .map(|p| {
+                            format!(
                                 "{{\"snapshot_id\":{},\"snapshot_time\":{},\"wal_segments\":{},\"latest_recoverable_time\":{}}}",
-                                p.snapshot_id,
-                                p.snapshot_time,
-                                p.wal_segment_count,
-                                p.latest_recoverable_time
-                            ));
-                        }
-                        out.push(']');
-                        json_ok("pitr-list", &out);
-                    } else if points.is_empty() {
-                        println!("no restore points found");
-                    } else {
+                                p.snapshot_id, p.snapshot_time, p.wal_segment_count, p.latest_recoverable_time
+                            )
+                        })
+                        .collect();
+                    json_ok("pitr-list", &format!("[{}]", items.join(",")));
+                }
+                Ok(points) if points.is_empty() => println!("no restore points found"),
+                Ok(points) => {
+                    println!(
+                        "{:<15} {:<24} {:<14} {:<24}",
+                        "snapshot_id",
+                        "snapshot_time (unix ms)",
+                        "wal_segments",
+                        "latest_recoverable_time"
+                    );
+                    for p in &points {
                         println!(
                             "{:<15} {:<24} {:<14} {:<24}",
-                            "snapshot_id",
-                            "snapshot_time (unix ms)",
-                            "wal_segments",
-                            "latest_recoverable_time"
+                            p.snapshot_id,
+                            p.snapshot_time,
+                            p.wal_segment_count,
+                            p.latest_recoverable_time
                         );
-                        for p in &points {
-                            println!(
-                                "{:<15} {:<24} {:<14} {:<24}",
-                                p.snapshot_id,
-                                p.snapshot_time,
-                                p.wal_segment_count,
-                                p.latest_recoverable_time
-                            );
-                        }
                     }
                 }
-                Err(err) => {
-                    if json_mode {
-                        json_error("pitr-list", &err.to_string());
-                    }
-                    eprintln!("pitr-list error: {err}");
-                    std::process::exit(1);
-                }
+                Err(err) => fail_cmd_error("pitr-list", json_mode, &err.to_string()),
             }
         }
 
         "pitr-restore" => {
             // red pitr-restore --target-time UNIX_MS --dest PATH
             //                  --snapshot-prefix DIR --wal-prefix DIR
-            //
-            // Picks the latest snapshot whose `snapshot_time <= target_time`,
-            // downloads it into --dest, then replays WAL segments until
-            // target_time. target_time=0 means "replay everything available".
             let json_mode = wants_json(&result.flags);
-            let target_time: u64 = flag_string(&result.flags, "target-time")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            let dest = match flag_string(&result.flags, "dest") {
-                Some(p) if !p.is_empty() => p,
-                _ => {
-                    if json_mode {
-                        json_error("pitr-restore", "--dest is required");
-                    }
-                    eprintln!(
-                        "Usage: red pitr-restore --dest PATH --target-time MS \
-                               --snapshot-prefix DIR --wal-prefix DIR"
-                    );
-                    std::process::exit(1);
+            let target_time: u64 = flag_parse(&result.flags, "target-time").unwrap_or(0);
+            let Some(dest) = flag_nonempty(&result.flags, "dest") else {
+                if json_mode {
+                    json_error("pitr-restore", "--dest is required");
                 }
+                eprintln!(
+                    "Usage: red pitr-restore --dest PATH --target-time MS \
+                           --snapshot-prefix DIR --wal-prefix DIR"
+                );
+                std::process::exit(1);
             };
-            let snapshot_prefix = flag_string(&result.flags, "snapshot-prefix")
-                .unwrap_or_else(|| "./data/snapshots".to_string());
-            let wal_prefix = flag_string(&result.flags, "wal-prefix")
-                .unwrap_or_else(|| "./data/wal-archive".to_string());
-
-            let backend = std::sync::Arc::new(reddb::storage::backend::local::LocalBackend)
-                as std::sync::Arc<dyn reddb::storage::backend::RemoteBackend>;
-            let pitr =
-                reddb::storage::wal::PointInTimeRecovery::new(backend, snapshot_prefix, wal_prefix);
-
+            let pitr = open_local_pitr(&result.flags);
             match pitr.restore_to(target_time, std::path::Path::new(&dest)) {
-                Ok(res) => {
-                    if json_mode {
-                        json_ok(
-                            "pitr-restore",
-                            &format!(
-                                "{{\"snapshot_used\":{},\"wal_segments_replayed\":{},\"records_applied\":{},\"recovered_to_lsn\":{},\"recovered_to_time\":{}}}",
-                                res.snapshot_used,
-                                res.wal_segments_replayed,
-                                res.records_applied,
-                                res.recovered_to_lsn,
-                                res.recovered_to_time
-                            ),
-                        );
-                    } else {
-                        println!(
-                            "restored to {} at lsn {} (snapshot {}, {} WAL segments, {} records applied)",
-                            res.recovered_to_time,
-                            res.recovered_to_lsn,
-                            res.snapshot_used,
-                            res.wal_segments_replayed,
-                            res.records_applied,
-                        );
-                    }
-                }
-                Err(err) => {
-                    if json_mode {
-                        json_error("pitr-restore", &err.to_string());
-                    }
-                    eprintln!("pitr-restore error: {err}");
-                    std::process::exit(1);
-                }
+                Ok(res) if json_mode => json_ok(
+                    "pitr-restore",
+                    &format!(
+                        "{{\"snapshot_used\":{},\"wal_segments_replayed\":{},\"records_applied\":{},\"recovered_to_lsn\":{},\"recovered_to_time\":{}}}",
+                        res.snapshot_used,
+                        res.wal_segments_replayed,
+                        res.records_applied,
+                        res.recovered_to_lsn,
+                        res.recovered_to_time
+                    ),
+                ),
+                Ok(res) => println!(
+                    "restored to {} at lsn {} (snapshot {}, {} WAL segments, {} records applied)",
+                    res.recovered_to_time,
+                    res.recovered_to_lsn,
+                    res.snapshot_used,
+                    res.wal_segments_replayed,
+                    res.records_applied,
+                ),
+                Err(err) => fail_cmd_error("pitr-restore", json_mode, &err.to_string()),
             }
         }
 
-        "vcs" => {
-            run_vcs_command(&result.flags, remaining);
-        }
-
-        "admin" => {
-            run_admin_command(&result.flags, remaining);
-        }
-
-        "ui" => {
-            run_ui_command(&result.flags, remaining);
-        }
+        "vcs" => run_vcs_command(&result.flags, remaining),
+        "admin" => run_admin_command(&result.flags, remaining),
+        "ui" => run_ui_command(&result.flags, remaining),
 
         _ => {
             if wants_json(&result.flags) {
-                json_error("unknown", &format!("Unknown command: {}", cmd));
+                json_error("unknown", &format!("Unknown command: {cmd}"));
             }
-            eprintln!("Unknown command: {}", cmd);
+            eprintln!("Unknown command: {cmd}");
             eprintln!();
             print!("{}", cli::commands::main_help_text());
             std::process::exit(1);
         }
     }
+}
+
+fn emit_version(flags: &HashMap<String, FlagValue>) {
+    if wants_json(flags) {
+        json_ok(
+            "version",
+            &format!("{{\"version\":\"{}\"}}", env!("CARGO_PKG_VERSION")),
+        );
+    } else {
+        println!("reddb {}", env!("CARGO_PKG_VERSION"));
+    }
+}
+
+fn run_server_command(
+    command: &str,
+    flags: &HashMap<String, FlagValue>,
+    forced_role: Option<&str>,
+) {
+    let json_mode = wants_json(flags);
+    let config = or_fail_error(build_server_config(flags, forced_role), command, json_mode);
+    if json_mode {
+        eprintln!("{}", server_command_json(command, &config));
+    }
+    if let Err(err) = run_server(config) {
+        if json_mode {
+            json_error(command, &err.to_string());
+        }
+        eprintln!("red {command}: {err}");
+        std::process::exit(server_failure_exit_code(&err));
+    }
+}
+
+fn open_local_pitr(flags: &HashMap<String, FlagValue>) -> reddb::storage::wal::PointInTimeRecovery {
+    let snapshot_prefix =
+        flag_string(flags, "snapshot-prefix").unwrap_or_else(|| "./data/snapshots".to_string());
+    let wal_prefix =
+        flag_string(flags, "wal-prefix").unwrap_or_else(|| "./data/wal-archive".to_string());
+    let backend = std::sync::Arc::new(reddb::storage::backend::local::LocalBackend)
+        as std::sync::Arc<dyn reddb::storage::backend::RemoteBackend>;
+    reddb::storage::wal::PointInTimeRecovery::new(backend, snapshot_prefix, wal_prefix)
 }
 
 /// Canonicalize a `file://` URI (or a bare path) to an absolute
@@ -3379,59 +2885,64 @@ async fn wait_for_ui_handoff(server: &reddb::server::ui_auth::HandoffServer) {
 /// up a loopback RedWire-over-WS bridge that serves the UI bundle and the WS
 /// endpoint the served page connects to, opens the browser at it, and tears
 /// the bridge down cleanly on Ctrl-C.
+fn emit_ui_handoff(json_mode: bool, with_auth: bool, deep_link: &str, canonical: &str) {
+    if json_mode {
+        let auth_field = if with_auth {
+            "\"auth\":\"handoff\","
+        } else {
+            ""
+        };
+        json_ok(
+            "ui",
+            &format!(
+                "{{\"dispatch\":\"desktop\",{auth_field}\"deep_link\":\"{}\",\"target\":\"{}\"}}",
+                json_escape(deep_link),
+                json_escape(canonical),
+            ),
+        );
+    } else {
+        println!("red ui: handing off to the desktop app\n  {deep_link}");
+    }
+}
+
 fn run_ui_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
     let json_mode = wants_json(flags);
     let token = flag_string(flags, "token")
         .or_else(|| env_string("RED_UI_TOKEN"))
         .filter(|value| !value.is_empty());
 
-    let uri = match remaining.first() {
-        Some(value) => value.clone(),
-        None => {
-            let msg = "red ui requires a <uri> positional (e.g. file://./data.rdb)";
-            if json_mode {
-                json_error("ui", msg);
-            }
-            eprintln!("error: {msg}");
-            eprintln!("Run 'red ui --help' for usage.");
-            std::process::exit(1);
+    let Some(uri) = remaining.first().cloned() else {
+        let msg = "red ui requires a <uri> positional (e.g. file://./data.rdb)";
+        if json_mode {
+            json_error("ui", msg);
         }
+        eprintln!("error: {msg}");
+        eprintln!("Run 'red ui --help' for usage.");
+        std::process::exit(1);
     };
 
-    // Deep-link dispatch (issue #1046, ADR 0051): the default `red ui <uri>`
-    // (no `--server`) prefers the installed desktop app via the `redui://`
-    // scheme and only falls back to the served browser bridge when no handler
-    // is registered. `--server` forces the browser path; `--desktop` forces
-    // the desktop path. The decision + canonical deep-link string live behind
-    // a testable seam in `reddb::server::ui_deeplink`.
+    // Deep-link dispatch (issue #1046, ADR 0051): default prefers the native
+    // desktop app via `redui://`, falling back to the browser bridge unless
+    // `--server` or `--desktop` forces a path.
     let mode = reddb::server::ui_deeplink::DispatchMode::from_flags(
         flag_bool(flags, "server"),
         flag_bool(flags, "desktop"),
     );
     if mode != reddb::server::ui_deeplink::DispatchMode::Server {
-        let cwd = std::env::current_dir().unwrap_or_else(|err| {
-            let msg = format!("resolve current directory: {err}");
-            if json_mode {
-                json_error("ui", &msg);
-            }
-            eprintln!("error: {msg}");
-            std::process::exit(1);
-        });
-        let canonical = reddb::server::ui_deeplink::canonicalize_target_uri(&uri, &cwd)
-            .unwrap_or_else(|err| {
-                if json_mode {
-                    json_error("ui", &err);
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            });
+        let cwd = or_fail_error(
+            std::env::current_dir().map_err(|err| format!("resolve current directory: {err}")),
+            "ui",
+            json_mode,
+        );
+        let canonical = or_fail_error(
+            reddb::server::ui_deeplink::canonicalize_target_uri(&uri, &cwd),
+            "ui",
+            json_mode,
+        );
         let env = reddb::server::ui_deeplink::OsDeepLinkEnv;
         if let Some(token) = token.clone() {
             if reddb::server::ui_deeplink::DeepLinkEnv::handler_registered(&env) {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("tokio runtime");
+                let rt = current_thread_rt("tokio runtime").expect("tokio runtime");
                 let handoff = rt.block_on(async {
                     let server = reddb::server::ui_auth::spawn_handoff_server(token)
                         .await
@@ -3451,187 +2962,114 @@ fn run_ui_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
                     server.shutdown().await;
                     Ok::<_, String>(deep_link)
                 });
-                let deep_link = handoff.unwrap_or_else(|err| {
-                    let msg = format!("deep-link dispatch: {err}");
-                    if json_mode {
-                        json_error("ui", &msg);
-                    }
-                    eprintln!("error: {msg}");
-                    std::process::exit(1);
-                });
-                if json_mode {
-                    json_ok(
-                        "ui",
-                        &format!(
-                            "{{\"dispatch\":\"desktop\",\"auth\":\"handoff\",\"deep_link\":\"{}\",\"target\":\"{}\"}}",
-                            json_escape(&deep_link),
-                            json_escape(&canonical),
-                        ),
-                    );
-                } else {
-                    println!("red ui: handing off to the desktop app");
-                    println!("  {deep_link}");
-                }
+                let deep_link = or_fail_error(
+                    handoff.map_err(|err| format!("deep-link dispatch: {err}")),
+                    "ui",
+                    json_mode,
+                );
+                emit_ui_handoff(json_mode, true, &deep_link, &canonical);
                 return;
             }
         }
         match reddb::server::ui_deeplink::dispatch(mode, &canonical, &env) {
             Ok(reddb::server::ui_deeplink::DispatchOutcome::HandedOff { deep_link }) => {
-                if json_mode {
-                    json_ok(
-                        "ui",
-                        &format!(
-                            "{{\"dispatch\":\"desktop\",\"deep_link\":\"{}\",\"target\":\"{}\"}}",
-                            json_escape(&deep_link),
-                            json_escape(&canonical),
-                        ),
-                    );
-                } else {
-                    println!("red ui: handing off to the desktop app");
-                    println!("  {deep_link}");
-                }
+                emit_ui_handoff(json_mode, false, &deep_link, &canonical);
                 return;
             }
-            Ok(reddb::server::ui_deeplink::DispatchOutcome::DesktopNotInstalled) => {
-                let msg = "no redui:// handler registered; the desktop app is not installed. \
-                           Install it from https://reddb.io/download, or run \
-                           `red ui --server <uri>` to use the browser.";
-                if json_mode {
-                    json_error("ui", msg);
-                }
-                eprintln!("error: {msg}");
-                std::process::exit(1);
-            }
+            Ok(reddb::server::ui_deeplink::DispatchOutcome::DesktopNotInstalled) => fail_error(
+                "ui",
+                json_mode,
+                "no redui:// handler registered; the desktop app is not installed. \
+                 Install it from https://reddb.io/download, or run \
+                 `red ui --server <uri>` to use the browser.",
+            ),
             Ok(reddb::server::ui_deeplink::DispatchOutcome::ServeBrowser { upsell }) => {
                 if upsell && !json_mode {
-                    // Auto fallback: nudge the native shell, then serve.
                     eprintln!(
                         "note: desktop app not installed — serving the browser UI. \
                          Install it from https://reddb.io/download for a faster native shell."
                     );
                 }
-                // Fall through to the served browser-bridge path below.
             }
-            Err(err) => {
-                let msg = format!("deep-link dispatch: {err}");
-                if json_mode {
-                    json_error("ui", &msg);
-                }
-                eprintln!("error: {msg}");
-                std::process::exit(1);
-            }
+            Err(err) => fail_error("ui", json_mode, &format!("deep-link dispatch: {err}")),
         }
     }
 
     // Classify the target: `file://` / bare path → embedded engine;
-    // `red://` / `reds://` → remote RedWire endpoint fronted by the
-    // bridge (issue #1044, ADR 0047 / 0049). Either way the served UI
-    // only ever talks to the loopback WS endpoint.
-    let target = reddb::server::ui_bridge::classify_ui_target(&uri).unwrap_or_else(|err| {
-        if json_mode {
-            json_error("ui", &err);
-        }
-        eprintln!("error: {err}");
-        std::process::exit(1);
-    });
+    // `red://` / `reds://` → remote RedWire endpoint fronted by the bridge.
+    let target = or_fail_error(
+        reddb::server::ui_bridge::classify_ui_target(&uri),
+        "ui",
+        json_mode,
+    );
 
-    // `target_label` is what we report as the bridged target; `backend`
-    // is what the bridge fronts.
     let (target_label, backend) = match target {
         reddb::server::ui_bridge::UiTarget::File => {
-            let file_uri = canonicalize_file_uri(&uri).unwrap_or_else(|err| {
-                if json_mode {
-                    json_error("ui", &err);
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            });
+            let file_uri = or_fail_error(canonicalize_file_uri(&uri), "ui", json_mode);
             let db_path = file_uri
                 .strip_prefix("file://")
                 .unwrap_or(&file_uri)
                 .to_string();
-            let runtime =
+            let runtime = or_fail_error(
                 reddb::RedDBRuntime::with_options(reddb::api::RedDBOptions::persistent(&db_path))
-                    .unwrap_or_else(|err| {
-                        let msg = format!("open {db_path}: {err}");
-                        if json_mode {
-                            json_error("ui", &msg);
-                        }
-                        eprintln!("error: {msg}");
-                        std::process::exit(1);
-                    });
-            let server = reddb::server::RedDBServer::new(runtime);
-            (file_uri, UiBackend::Embedded(Box::new(server)))
+                    .map_err(|err| format!("open {db_path}: {err}")),
+                "ui",
+                json_mode,
+            );
+            (
+                file_uri,
+                UiBackend::Embedded(Box::new(reddb::server::RedDBServer::new(runtime))),
+            )
         }
         reddb::server::ui_bridge::UiTarget::Remote(spec) => {
-            // Optional `--tls-ca <pem>` is trusted on top of the webpki
-            // system roots for a self-signed / private-CA `reds://` target.
-            let ca_pem = match flag_string(flags, "tls-ca").filter(|v| !v.is_empty()) {
-                Some(path) => match std::fs::read(&path) {
-                    Ok(bytes) => Some(bytes),
-                    Err(err) => {
-                        let msg = format!("read --tls-ca {path}: {err}");
-                        if json_mode {
-                            json_error("ui", &msg);
-                        }
-                        eprintln!("error: {msg}");
-                        std::process::exit(1);
-                    }
-                },
-                None => None,
-            };
-            let target = reddb::server::ui_bridge::RemoteRedwireTarget {
-                host: spec.host,
-                port: spec.port,
-                tls: spec.tls,
-                ca_pem,
-            };
-            (uri.clone(), UiBackend::Remote(target))
+            let ca_pem = flag_nonempty(flags, "tls-ca").map(|path| {
+                or_fail_error(
+                    std::fs::read(&path).map_err(|err| format!("read --tls-ca {path}: {err}")),
+                    "ui",
+                    json_mode,
+                )
+            });
+            (
+                uri.clone(),
+                UiBackend::Remote(reddb::server::ui_bridge::RemoteRedwireTarget {
+                    host: spec.host,
+                    port: spec.port,
+                    tls: spec.tls,
+                    ca_pem,
+                }),
+            )
         }
         reddb::server::ui_bridge::UiTarget::Direct { ws_url } => {
             if token.is_some() {
-                let msg = "red ui --token cannot be injected for red+ws:// direct targets; \
-                           use red:// or reds:// so the loopback bridge can hold the token";
-                if json_mode {
-                    json_error("ui", msg);
-                }
-                eprintln!("error: {msg}");
-                std::process::exit(1);
+                fail_error(
+                    "ui",
+                    json_mode,
+                    "red ui --token cannot be injected for red+ws:// direct targets; \
+                     use red:// or reds:// so the loopback bridge can hold the token",
+                );
             }
-            // ADR 0047: browser-reachable WS target — no loopback relay.
-            // Serve the UI bundle locally and let the browser connect
-            // directly to ws_url (already a wss:// or ws:// URL).
             (uri.clone(), UiBackend::Direct { ws_url })
         }
     };
 
-    let ui_dir = if let Some(explicit) = flag_string(flags, "ui-dir").filter(|v| !v.is_empty()) {
-        // Explicit --ui-dir: use as-is (no download).
-        Some(PathBuf::from(explicit))
-    } else {
-        // No --ui-dir: resolve the pinned bundle from the local cache,
-        // downloading it on first use (ADR 0050 / issue #1043).
-        let cache_root = reddb::server::ui_bundle_resolver::reddb_user_cache_root()
-            .unwrap_or_else(|_| std::env::temp_dir().join("reddb"));
-        match reddb::server::ui_bundle_resolver::resolve_ui_bundle(
-            &cache_root,
-            &reddb::server::ui_bundle_resolver::HttpFetcher,
-        ) {
-            Ok(bundle_dir) => Some(bundle_dir),
-            Err(err) => {
-                let msg = format!("fetch red-ui bundle: {err}");
-                if json_mode {
-                    json_error("ui", &msg);
-                }
-                eprintln!("error: {msg}");
-                std::process::exit(1);
-            }
+    let ui_dir = Some(match flag_nonempty(flags, "ui-dir") {
+        Some(explicit) => PathBuf::from(explicit),
+        None => {
+            let cache_root = reddb::server::ui_bundle_resolver::reddb_user_cache_root()
+                .unwrap_or_else(|_| std::env::temp_dir().join("reddb"));
+            or_fail_error(
+                reddb::server::ui_bundle_resolver::resolve_ui_bundle(
+                    &cache_root,
+                    &reddb::server::ui_bundle_resolver::HttpFetcher,
+                )
+                .map_err(|err| format!("fetch red-ui bundle: {err}")),
+                "ui",
+                json_mode,
+            )
         }
-    };
-    let port = flag_string(flags, "port")
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(0);
-    let no_browser = flag_bool(flags, "no-browser") || env_truthy("RED_UI_NO_BROWSER");
+    });
+    let port = flag_parse(flags, "port").unwrap_or(0);
+    let no_browser = flag_bool_or_env(flags, "no-browser", "RED_UI_NO_BROWSER");
 
     let auth_mode = reddb::server::ui_auth::UiAuthMode::resolve(token.is_some(), false);
     let config = reddb::server::ui_bridge::UiBridgeConfig {
@@ -3658,17 +3096,11 @@ fn run_ui_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
                 reddb::server::ui_bridge::spawn_direct_ui_server(ws_url, config).await
             }
         };
-        let bridge = match spawn_result {
-            Ok(bridge) => bridge,
-            Err(err) => {
-                let msg = format!("start ui bridge: {err}");
-                if json_mode {
-                    json_error("ui", &msg);
-                }
-                eprintln!("error: {msg}");
-                std::process::exit(1);
-            }
-        };
+        let bridge = or_fail_error(
+            spawn_result.map_err(|err| format!("start ui bridge: {err}")),
+            "ui",
+            json_mode,
+        );
 
         let ui_url = bridge.ui_url();
         let ws_url = bridge.ws_url();
@@ -3706,192 +3138,169 @@ fn run_ui_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
 fn run_migrate_from_redis_command(flags: &HashMap<String, FlagValue>) -> i32 {
     let json_mode = wants_json(flags);
     let dry_run = flag_bool(flags, "dry-run");
-    let phase = flag_string(flags, "phase")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "dry-run".to_string());
-    let namespace = flag_string(flags, "namespace")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "redis-migration".to_string());
-
-    if phase == "dual-write" {
-        let msg = "red migrate-from-redis does not own the dual-write shadow phase; use the documented application-owned helper pattern in docs/legacy/guides/migrate-redis-to-blob-cache.md";
-        if json_mode {
-            json_error("migrate-from-redis", msg);
-        }
-        eprintln!("migrate-from-redis: {msg}");
-        return 2;
-    }
-
-    if phase != "dry-run" {
-        let msg =
-            format!("unsupported migration phase '{phase}'; supported phases: dry-run, dual-write");
-        if json_mode {
-            json_error("migrate-from-redis", &msg);
-        }
-        eprintln!("migrate-from-redis: {msg}");
-        return 2;
-    }
-
-    if !dry_run {
-        let msg =
-            "only --dry-run is supported; dual-write must stay in the application-owned helper";
-        if json_mode {
-            json_error("migrate-from-redis", msg);
-        }
-        eprintln!("migrate-from-redis: {msg}");
-        return 2;
-    }
-
-    let redis_url = match flag_string(flags, "redis-url").filter(|value| !value.is_empty()) {
-        Some(value) => value,
-        None => {
-            let msg = "--redis-url is required for migrate-from-redis --dry-run";
-            if json_mode {
-                json_error("migrate-from-redis", msg);
-            }
-            eprintln!("migrate-from-redis: {msg}");
-            return 2;
-        }
+    let phase = flag_nonempty(flags, "phase").unwrap_or_else(|| "dry-run".to_string());
+    let namespace = flag_nonempty(flags, "namespace").unwrap_or_else(|| "redis-migration".to_string());
+    let fail = |msg: &str, code: i32| {
+        fail_status("migrate-from-redis", json_mode, "migrate-from-redis: ", msg, code)
     };
 
+    if phase == "dual-write" {
+        return fail(
+            "red migrate-from-redis does not own the dual-write shadow phase; use the documented application-owned helper pattern in docs/legacy/guides/migrate-redis-to-blob-cache.md",
+            2,
+        );
+    }
+    if phase != "dry-run" {
+        return fail(
+            &format!("unsupported migration phase '{phase}'; supported phases: dry-run, dual-write"),
+            2,
+        );
+    }
+    if !dry_run {
+        return fail(
+            "only --dry-run is supported; dual-write must stay in the application-owned helper",
+            2,
+        );
+    }
+    let Some(redis_url) = flag_nonempty(flags, "redis-url") else {
+        return fail("--redis-url is required for migrate-from-redis --dry-run", 2);
+    };
     if let Err(err) = validate_redis_tcp_connectivity(&redis_url) {
-        let msg = format!("Redis connectivity check failed: {err}");
-        if json_mode {
-            json_error("migrate-from-redis", &msg);
-        }
-        eprintln!("migrate-from-redis: {msg}");
-        return 1;
+        return fail(&format!("Redis connectivity check failed: {err}"), 1);
     }
-
     if let Err(err) = open_local_runtime(flags) {
-        let msg = format!("RedDB connectivity check failed: {err}");
-        if json_mode {
-            json_error("migrate-from-redis", &msg);
-        }
-        eprintln!("migrate-from-redis: {msg}");
-        return 1;
+        return fail(&format!("RedDB connectivity check failed: {err}"), 1);
     }
 
-    let data = format!(
-        "{{\"mode\":\"dry-run\",\"redis_reachable\":true,\"reddb_reachable\":true,\"namespace\":\"{}\",\"entries_scanned\":0,\"entries_written\":0,\"mismatch_count\":0}}",
-        json_escape(&namespace)
-    );
     if json_mode {
-        json_ok("migrate-from-redis", &data);
+        json_ok(
+            "migrate-from-redis",
+            &format!(
+                "{{\"mode\":\"dry-run\",\"redis_reachable\":true,\"reddb_reachable\":true,\"namespace\":\"{}\",\"entries_scanned\":0,\"entries_written\":0,\"mismatch_count\":0}}",
+                json_escape(&namespace)
+            ),
+        );
     } else {
-        println!("migrate-from-redis dry-run ok");
-        println!("redis_reachable: true");
-        println!("reddb_reachable: true");
-        println!("namespace: {}", namespace);
-        println!("entries_scanned: 0");
-        println!("entries_written: 0");
-        println!("mismatch_count: 0");
+        println!(
+            "migrate-from-redis dry-run ok\nredis_reachable: true\nreddb_reachable: true\nnamespace: {namespace}\nentries_scanned: 0\nentries_written: 0\nmismatch_count: 0"
+        );
     }
     0
 }
 
-fn run_compact_command(flags: &HashMap<String, FlagValue>) -> i32 {
+fn run_paged_dir_op<R, E: std::fmt::Display>(
+    cmd: &str,
+    flags: &HashMap<String, FlagValue>,
+    op: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<R, E>,
+    machine_json: impl FnOnce(&R) -> String,
+    human: impl FnOnce(&R) -> String,
+) -> i32 {
     let json_mode = wants_json(flags);
-    let result = (|| {
-        let source = flag_string(flags, "source")
-            .filter(|value| !value.is_empty())
-            .ok_or("--source is required")?;
-        let destination = flag_string(flags, "destination-dir")
-            .filter(|value| !value.is_empty())
-            .ok_or("--destination-dir is required and must not exist")?;
-        reddb_server::storage::compact::compact_paged(
-            std::path::Path::new(&source),
-            std::path::Path::new(&destination),
-        )
-    })();
-    match result {
+    let prefix = format!("{cmd}: ");
+    let Some(source) = flag_nonempty(flags, "source") else {
+        return fail_status(cmd, json_mode, &prefix, "--source is required", 1);
+    };
+    let Some(destination) = flag_nonempty(flags, "destination-dir") else {
+        return fail_status(
+            cmd,
+            json_mode,
+            &prefix,
+            "--destination-dir is required and must not exist",
+            1,
+        );
+    };
+    match op(std::path::Path::new(&source), std::path::Path::new(&destination)) {
         Ok(report) => {
             if json_mode {
-                json_ok("compact", &report.machine_json());
+                json_ok(cmd, &machine_json(&report));
             } else {
-                println!("Compacted {} -> {} bytes; verified {} records across {} trees. Source preserved.",
-                    report.source_bytes, report.destination_bytes, report.records, report.trees);
+                println!("{}", human(&report));
             }
             0
         }
-        Err(error) => {
-            if json_mode {
-                json_error("compact", &error.to_string());
-            } else {
-                eprintln!("compact: {error}");
-            }
-            1
-        }
+        Err(error) => fail_status(cmd, json_mode, &prefix, &error.to_string(), 1),
     }
 }
 
+fn run_compact_command(flags: &HashMap<String, FlagValue>) -> i32 {
+    run_paged_dir_op(
+        "compact",
+        flags,
+        reddb_server::storage::compact::compact_paged,
+        |r| r.machine_json(),
+        |r| {
+            format!(
+                "Compacted {} -> {} bytes; verified {} records across {} trees. Source preserved.",
+                r.source_bytes, r.destination_bytes, r.records, r.trees
+            )
+        },
+    )
+}
+
 fn run_recover_paged_wal_command(flags: &HashMap<String, FlagValue>) -> i32 {
-    let json_mode = wants_json(flags);
-    let result = (|| {
-        let source = flag_string(flags, "source")
-            .filter(|value| !value.is_empty())
-            .ok_or("--source is required")?;
-        let destination = flag_string(flags, "destination-dir")
-            .filter(|value| !value.is_empty())
-            .ok_or("--destination-dir is required and must not exist")?;
-        if flag_bool(flags, "reconcile-legacy-runtime-catalogs") {
-            reddb_server::storage::compact::recover_paged_wal_reconciling_legacy_runtime_catalogs(
-                std::path::Path::new(&source),
-                std::path::Path::new(&destination),
-            )
-        } else {
-            reddb_server::storage::compact::recover_paged_wal(
-                std::path::Path::new(&source),
-                std::path::Path::new(&destination),
-            )
-        }
-    })();
-    match result {
-        Ok(report) => {
-            if json_mode {
-                json_ok("recover-paged-wal", &report.machine_json());
+    let reconcile = flag_bool(flags, "reconcile-legacy-runtime-catalogs");
+    run_paged_dir_op(
+        "recover-paged-wal",
+        flags,
+        |src, dst| {
+            if reconcile {
+                reddb_server::storage::compact::recover_paged_wal_reconciling_legacy_runtime_catalogs(
+                    src, dst,
+                )
             } else {
-                println!(
-                    "Replayed WAL on a preserved copy and verified {} records. Source preserved.",
-                    report.records
-                );
+                reddb_server::storage::compact::recover_paged_wal(src, dst)
             }
-            0
-        }
-        Err(error) => {
-            if json_mode {
-                json_error("recover-paged-wal", &error.to_string());
-            } else {
-                eprintln!("recover-paged-wal: {error}");
-            }
-            1
-        }
+        },
+        |r| r.machine_json(),
+        |r| {
+            format!(
+                "Replayed WAL on a preserved copy and verified {} records. Source preserved.",
+                r.records
+            )
+        },
+    )
+}
+
+fn scrub_findings_to_json(
+    findings: &[reddb_server::storage::compact::PagedTreeFinding],
+) -> Vec<reddb::json::Value> {
+    findings
+        .iter()
+        .map(|finding| {
+            reddb::json!({
+                "collection": finding.collection.clone(),
+                "tree": finding.tree.clone(),
+                "root_page": finding.root_page,
+                "reason": finding.reason.clone(),
+            })
+        })
+        .collect()
+}
+
+fn print_scrub_findings(findings: &[reddb_server::storage::compact::PagedTreeFinding]) {
+    for finding in findings {
+        println!(
+            "{} / {} (root {}): {}",
+            finding.collection, finding.tree, finding.root_page, finding.reason
+        );
     }
 }
 
 fn run_scrub_paged_trees_command(flags: &HashMap<String, FlagValue>) -> i32 {
     let json_mode = wants_json(flags);
-    let result = (|| {
-        let source = flag_string(flags, "source")
-            .filter(|value| !value.is_empty())
-            .ok_or("--source is required")?;
-        reddb_server::storage::compact::scrub_paged_trees(std::path::Path::new(&source))
-    })();
-    match result {
+    let Some(source) = flag_nonempty(flags, "source") else {
+        return fail_status(
+            "scrub-paged-trees",
+            json_mode,
+            "scrub-paged-trees: ",
+            "--source is required",
+            1,
+        );
+    };
+    match reddb_server::storage::compact::scrub_paged_trees(std::path::Path::new(&source)) {
         Ok(report) => {
             if json_mode {
-                let findings: Vec<_> = report
-                    .findings
-                    .iter()
-                    .map(|finding| {
-                        reddb::json!({
-                            "collection": finding.collection.clone(),
-                            "tree": finding.tree.clone(),
-                            "root_page": finding.root_page,
-                            "reason": finding.reason.clone(),
-                        })
-                    })
-                    .collect();
+                let findings = scrub_findings_to_json(&report.findings);
                 let value = reddb::json!({
                     "scope": "paged_trees_only",
                     "trees_verified": report.trees_verified,
@@ -3907,52 +3316,29 @@ fn run_scrub_paged_trees_command(flags: &HashMap<String, FlagValue>) -> i32 {
                     report.findings.len()
                 );
                 println!("Vault, physical assets, logical index correctness and replica state were not checked.");
-                for finding in &report.findings {
-                    println!(
-                        "{} / {} (root {}): {}",
-                        finding.collection, finding.tree, finding.root_page, finding.reason
-                    );
-                }
+                print_scrub_findings(&report.findings);
             }
-            if report.findings.is_empty() {
-                0
-            } else {
-                1
-            }
+            if report.findings.is_empty() { 0 } else { 1 }
         }
-        Err(error) => {
-            if json_mode {
-                json_error("scrub-paged-trees", &error.to_string());
-            } else {
-                eprintln!("scrub-paged-trees: {error}");
-            }
-            1
-        }
+        Err(error) => fail_status(
+            "scrub-paged-trees",
+            json_mode,
+            "scrub-paged-trees: ",
+            &error.to_string(),
+            1,
+        ),
     }
 }
 
 fn run_scrub_paged_command(flags: &HashMap<String, FlagValue>) -> i32 {
     let json_mode = wants_json(flags);
-    let result = (|| {
-        let source = flag_string(flags, "source")
-            .filter(|value| !value.is_empty())
-            .ok_or("--source is required")?;
-        reddb_server::storage::compact::scrub_paged(std::path::Path::new(&source))
-    })();
-    match result {
+    let Some(source) = flag_nonempty(flags, "source") else {
+        return fail_status("scrub-paged", json_mode, "scrub-paged: ", "--source is required", 1);
+    };
+    match reddb_server::storage::compact::scrub_paged(std::path::Path::new(&source)) {
         Ok(report) => {
             if json_mode {
-                let findings: Vec<_> = report
-                    .trees
-                    .findings
-                    .iter()
-                    .map(|finding| {
-                        reddb::json!({
-                            "collection": finding.collection.clone(), "tree": finding.tree.clone(),
-                            "root_page": finding.root_page, "reason": finding.reason.clone(),
-                        })
-                    })
-                    .collect();
+                let findings = scrub_findings_to_json(&report.trees.findings);
                 let value = reddb::json!({
                     "scope": "supported_offline_paged_layout",
                     "trees_verified": report.trees.trees_verified,
@@ -3973,12 +3359,7 @@ fn run_scrub_paged_command(flags: &HashMap<String, FlagValue>) -> i32 {
                     report.unclassified_pages
                 );
                 println!("Checksums do not establish that every page is the latest published generation.");
-                for finding in &report.trees.findings {
-                    println!(
-                        "{} / {} (root {}): {}",
-                        finding.collection, finding.tree, finding.root_page, finding.reason
-                    );
-                }
+                print_scrub_findings(&report.trees.findings);
             }
             if report.trees.findings.is_empty()
                 && report.assets_verified
@@ -3989,103 +3370,59 @@ fn run_scrub_paged_command(flags: &HashMap<String, FlagValue>) -> i32 {
                 1
             }
         }
-        Err(error) => {
-            if json_mode {
-                json_error("scrub-paged", &error.to_string());
-            } else {
-                eprintln!("scrub-paged: {error}");
-            }
-            1
-        }
+        Err(error) => fail_status(
+            "scrub-paged",
+            json_mode,
+            "scrub-paged: ",
+            &error.to_string(),
+            1,
+        ),
     }
 }
 
 fn run_salvage_paged_indexes_command(flags: &HashMap<String, FlagValue>) -> i32 {
-    let json_mode = wants_json(flags);
-    let result = (|| {
-        let source = flag_string(flags, "source")
-            .filter(|value| !value.is_empty())
-            .ok_or("--source is required")?;
-        let destination = flag_string(flags, "destination-dir")
-            .filter(|value| !value.is_empty())
-            .ok_or("--destination-dir is required and must not exist")?;
-        reddb_server::storage::compact::salvage_paged_indexes(
-            std::path::Path::new(&source),
-            std::path::Path::new(&destination),
-        )
-    })();
-    match result {
-        Ok(report) => {
-            if json_mode {
-                json_ok("salvage-paged-indexes", &report.machine_json());
-            } else {
-                println!("Recovered verified trees into a new directory; {} secondary indexes were discarded for rebuilding. See salvage.json.", report.indexes.len());
-            }
-            0
-        }
-        Err(error) => {
-            if json_mode {
-                json_error("salvage-paged-indexes", &error.to_string());
-            } else {
-                eprintln!("salvage-paged-indexes: {error}");
-            }
-            1
-        }
-    }
+    run_paged_dir_op(
+        "salvage-paged-indexes",
+        flags,
+        reddb_server::storage::compact::salvage_paged_indexes,
+        |r| r.machine_json(),
+        |r| {
+            format!(
+                "Recovered verified trees into a new directory; {} secondary indexes were discarded for rebuilding. See salvage.json.",
+                r.indexes.len()
+            )
+        },
+    )
 }
 
 fn run_salvage_paged_collections_command(flags: &HashMap<String, FlagValue>) -> i32 {
-    let json_mode = wants_json(flags);
-    let result = (|| {
-        let source = flag_string(flags, "source")
-            .filter(|value| !value.is_empty())
-            .ok_or("--source is required")?;
-        let destination = flag_string(flags, "destination-dir")
-            .filter(|value| !value.is_empty())
-            .ok_or("--destination-dir is required and must not exist")?;
-        reddb_server::storage::compact::salvage_paged_collections(
-            std::path::Path::new(&source),
-            std::path::Path::new(&destination),
-        )
-    })();
-    match result {
-        Ok(report) => {
-            if json_mode {
-                json_ok("salvage-paged-collections", &report.machine_json());
-            } else {
-                println!("Recovered verified collection records; {} collections had damaged pages. Lost record counts and identity high-water marks are unknown. The output is fenced read-only; export verified data into a new store. See salvage.json.", report.collections.len());
-            }
-            0
-        }
-        Err(error) => {
-            if json_mode {
-                json_error("salvage-paged-collections", &error.to_string());
-            } else {
-                eprintln!("salvage-paged-collections: {error}");
-            }
-            1
-        }
-    }
+    run_paged_dir_op(
+        "salvage-paged-collections",
+        flags,
+        reddb_server::storage::compact::salvage_paged_collections,
+        |r| r.machine_json(),
+        |r| {
+            format!(
+                "Recovered verified collection records; {} collections had damaged pages. Lost record counts and identity high-water marks are unknown. The output is fenced read-only; export verified data into a new store. See salvage.json.",
+                r.collections.len()
+            )
+        },
+    )
 }
 
 fn run_salvage_command(flags: &HashMap<String, FlagValue>) -> i32 {
     let json_mode = wants_json(flags);
-    let Some(source) = flag_string(flags, "source").filter(|value| !value.is_empty()) else {
-        let msg = "--source is required for salvage";
-        if json_mode {
-            json_error("salvage", msg);
-        }
-        eprintln!("salvage: {msg}");
-        return 2;
+    let Some(source) = flag_nonempty(flags, "source") else {
+        return fail_status("salvage", json_mode, "salvage: ", "--source is required for salvage", 2);
     };
-    let Some(destination) = flag_string(flags, "destination").filter(|value| !value.is_empty())
-    else {
-        let msg = "--destination is required for salvage";
-        if json_mode {
-            json_error("salvage", msg);
-        }
-        eprintln!("salvage: {msg}");
-        return 2;
+    let Some(destination) = flag_nonempty(flags, "destination") else {
+        return fail_status(
+            "salvage",
+            json_mode,
+            "salvage: ",
+            "--destination is required for salvage",
+            2,
+        );
     };
 
     match reddb_file::salvage_embedded_store(&source, &destination) {
@@ -4093,35 +3430,27 @@ fn run_salvage_command(flags: &HashMap<String, FlagValue>) -> i32 {
             if json_mode {
                 match report.machine_json() {
                     Ok(data) => json_ok("salvage", &data),
-                    Err(err) => {
-                        json_error("salvage", &err.to_string());
-                    }
+                    Err(err) => json_error("salvage", &err.to_string()),
                 }
             } else {
                 println!("{}", report.human_summary());
             }
             0
         }
-        Err(err) => {
-            let msg = err.to_string();
-            if json_mode {
-                json_error("salvage", &msg);
-            }
-            eprintln!("salvage: {msg}");
-            1
-        }
+        Err(err) => fail_status("salvage", json_mode, "salvage: ", &err.to_string(), 1),
     }
 }
 
 fn run_migrate_pager_zone_command(flags: &HashMap<String, FlagValue>) -> i32 {
     let json_mode = wants_json(flags);
-    let Some(path) = flag_string(flags, "path").filter(|value| !value.is_empty()) else {
-        let msg = "--path is required for migrate-pager-zone";
-        if json_mode {
-            json_error("migrate-pager-zone", msg);
-        }
-        eprintln!("migrate-pager-zone: {msg}");
-        return 2;
+    let Some(path) = flag_nonempty(flags, "path") else {
+        return fail_status(
+            "migrate-pager-zone",
+            json_mode,
+            "migrate-pager-zone: ",
+            "--path is required for migrate-pager-zone",
+            2,
+        );
     };
 
     match reddb::pager_zone_migration::migrate_to_zoned(std::path::Path::new(&path)) {
@@ -4147,14 +3476,13 @@ fn run_migrate_pager_zone_command(flags: &HashMap<String, FlagValue>) -> i32 {
             }
             0
         }
-        Err(err) => {
-            let msg = err.to_string();
-            if json_mode {
-                json_error("migrate-pager-zone", &msg);
-            }
-            eprintln!("migrate-pager-zone: {msg}");
-            1
-        }
+        Err(err) => fail_status(
+            "migrate-pager-zone",
+            json_mode,
+            "migrate-pager-zone: ",
+            &err.to_string(),
+            1,
+        ),
     }
 }
 
@@ -4206,37 +3534,36 @@ fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
         match vcs_impact::run(flags, &args) {
             Ok(text) if json_mode => json_ok("vcs.impact", &text),
             Ok(text) => print!("{text}"),
-            Err(error) => {
-                if json_mode {
-                    json_error("vcs.impact", &error);
-                }
-                eprintln!("vcs impact error: {error}");
-                std::process::exit(1);
-            }
+            Err(error) => fail_with("vcs.impact", json_mode, "vcs impact error: ", &error),
         }
         return;
     }
 
-    let rt = match open_local_runtime(flags) {
-        Ok(rt) => rt,
-        Err(err) => {
-            if json_mode {
-                json_error("vcs", &err);
-            }
-            eprintln!("vcs error: {err}");
-            std::process::exit(1);
-        }
-    };
-
-    let connection_id = flag_string(flags, "connection")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(1);
+    let rt = open_local_runtime(flags)
+        .unwrap_or_else(|err| fail_cmd_error("vcs", json_mode, &err));
+    let connection_id = flag_parse(flags, "connection").unwrap_or(1);
     let author = reddb::application::Author {
         name: flag_string(flags, "author").unwrap_or_else(|| "reddb".to_string()),
         email: flag_string(flags, "email").unwrap_or_else(|| "reddb@localhost".to_string()),
     };
-
     let vcs = reddb::application::VcsUseCases::new(&rt);
+    let ref_json = |name: &str, target: &str| {
+        format!(
+            "{{\"name\":\"{}\",\"target\":\"{}\"}}",
+            json_escape(name),
+            json_escape(target)
+        )
+    };
+    let format_refs = |refs: Vec<reddb::application::Ref>| -> String {
+        if json_mode {
+            let items: Vec<String> = refs.iter().map(|r| ref_json(&r.name, &r.target)).collect();
+            format!("[{}]", items.join(","))
+        } else {
+            refs.into_iter()
+                .map(|r| format!("{}\t{}\n", r.name, r.target))
+                .collect()
+        }
+    };
 
     let outcome: Result<String, String> = match subcommand {
         "commit" => {
@@ -4253,11 +3580,16 @@ fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
             })
             .map(|c| {
                 if json_mode {
+                    let parents: Vec<String> = c
+                        .parents
+                        .iter()
+                        .map(|p| format!("\"{}\"", json_escape(p)))
+                        .collect();
                     format!(
-                        "{{\"hash\":\"{}\",\"height\":{},\"parents\":{}}}",
+                        "{{\"hash\":\"{}\",\"height\":{},\"parents\":[{}]}}",
                         json_escape(&c.hash),
                         c.height,
-                        format_args!("[{}]", c.parents.iter().map(|p| format!("\"{}\"", json_escape(p))).collect::<Vec<_>>().join(","))
+                        parents.join(",")
                     )
                 } else {
                     format!("commit {}\nHeight {}\nMessage: {}\n", c.hash, c.height, c.message)
@@ -4273,42 +3605,16 @@ fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
                     from: flag_string(flags, "from"),
                     connection_id,
                 })
-            .map(|r| {
-                if json_mode {
-                    format!(
-                        "{{\"name\":\"{}\",\"target\":\"{}\"}}",
-                        json_escape(&r.name),
-                        json_escape(&r.target)
-                    )
-                } else {
-                    format!("branch {} -> {}\n", r.name, r.target)
-                }
-            })
-            .map_err(|e| e.to_string()),
-        },
-        "branches" => {
-            vcs.branch_list()
-                .map(|refs| {
+                .map(|r| {
                     if json_mode {
-                        let items: Vec<String> = refs
-                            .iter()
-                            .map(|r| format!(
-                                "{{\"name\":\"{}\",\"target\":\"{}\"}}",
-                                json_escape(&r.name),
-                                json_escape(&r.target)
-                            ))
-                            .collect();
-                        format!("[{}]", items.join(","))
+                        ref_json(&r.name, &r.target)
                     } else {
-                        let mut out = String::new();
-                        for r in refs {
-                            out.push_str(&format!("{}\t{}\n", r.name, r.target));
-                        }
-                        out
+                        format!("branch {} -> {}\n", r.name, r.target)
                     }
                 })
-                .map_err(|e| e.to_string())
-        }
+                .map_err(|e| e.to_string()),
+        },
+        "branches" => vcs.branch_list().map(format_refs).map_err(|e| e.to_string()),
         "tag" => match args.first() {
             None => Err("usage: red vcs tag <name> [target]".to_string()),
             Some(name) => {
@@ -4322,129 +3628,96 @@ fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
                     target,
                     annotation: None,
                 })
-            .map(|r| {
-                if json_mode {
-                    format!(
-                        "{{\"name\":\"{}\",\"target\":\"{}\"}}",
-                        json_escape(&r.name),
-                        json_escape(&r.target)
-                    )
-                } else {
-                    format!("tag {} -> {}\n", r.name, r.target)
-                }
-            })
-            .map_err(|e| e.to_string())
-            }
-        },
-        "tags" => {
-            vcs.tag_list()
-                .map(|refs| {
+                .map(|r| {
                     if json_mode {
-                        let items: Vec<String> = refs
-                            .iter()
-                            .map(|r| format!(
-                                "{{\"name\":\"{}\",\"target\":\"{}\"}}",
-                                json_escape(&r.name),
-                                json_escape(&r.target)
-                            ))
-                            .collect();
-                        format!("[{}]", items.join(","))
+                        ref_json(&r.name, &r.target)
                     } else {
-                        let mut out = String::new();
-                        for r in refs {
-                            out.push_str(&format!("{}\t{}\n", r.name, r.target));
-                        }
-                        out
+                        format!("tag {} -> {}\n", r.name, r.target)
                     }
                 })
                 .map_err(|e| e.to_string())
-        }
+            }
+        },
+        "tags" => vcs.tag_list().map(format_refs).map_err(|e| e.to_string()),
         "checkout" => match args.first() {
             None => Err("usage: red vcs checkout <branch|tag|commit>".to_string()),
             Some(target) => {
                 let target = target.to_string();
-                let kind = if target.len() == 64
-                    && target.chars().all(|c| c.is_ascii_hexdigit())
-                {
-                    reddb::application::CheckoutTarget::Commit(target.clone())
+                let kind = if target.len() == 64 && target.chars().all(|c| c.is_ascii_hexdigit()) {
+                    reddb::application::CheckoutTarget::Commit(target)
                 } else if target.starts_with("refs/tags/") {
-                    reddb::application::CheckoutTarget::Tag(target.clone())
+                    reddb::application::CheckoutTarget::Tag(target)
                 } else {
-                    reddb::application::CheckoutTarget::Branch(target.clone())
+                    reddb::application::CheckoutTarget::Branch(target)
                 };
                 vcs.checkout(reddb::application::CheckoutInput {
                     connection_id,
                     target: kind,
                     force: false,
                 })
-            .map(|r| {
-                if json_mode {
-                    format!("{{\"ref\":\"{}\"}}", json_escape(&r.name))
-                } else {
-                    format!("switched to {}\n", r.name)
-                }
-            })
-            .map_err(|e| e.to_string())
+                .map(|r| {
+                    if json_mode {
+                        format!("{{\"ref\":\"{}\"}}", json_escape(&r.name))
+                    } else {
+                        format!("switched to {}\n", r.name)
+                    }
+                })
+                .map_err(|e| e.to_string())
             }
         },
-        "merge" => {
-            let from_opt = args
-                .first()
-                .map(|s| s.to_string())
-                .or_else(|| flag_string(flags, "from"));
-            let Some(from) = from_opt else {
-                return emit_vcs_result(
-                    &rt,
-                    "merge",
-                    json_mode,
-                    Err("usage: red vcs merge <branch>".to_string()),
-                );
-            };
-            let strategy = if flag_bool(flags, "ff-only") {
-                reddb::application::MergeStrategy::FastForwardOnly
-            } else if flag_bool(flags, "no-ff") {
-                reddb::application::MergeStrategy::NoFastForward
-            } else {
-                reddb::application::MergeStrategy::Auto
-            };
-            vcs.merge(reddb::application::MergeInput {
-                connection_id,
-                from,
-                opts: reddb::application::MergeOpts {
-                    strategy,
-                    message: flag_string(flags, "message"),
-                    abort_on_conflict: false,
-                },
-                author,
-            })
-            .map(|outcome| {
-                if json_mode {
-                    format!(
-                        "{{\"fast_forward\":{},\"conflicts\":{},\"commit\":{}}}",
-                        outcome.fast_forward,
-                        outcome.conflicts.len(),
-                        outcome
-                            .merge_commit
-                            .as_ref()
-                            .map(|c| format!("\"{}\"", json_escape(&c.hash)))
-                            .unwrap_or_else(|| "null".to_string())
-                    )
-                } else if outcome.fast_forward {
-                    "fast-forward\n".to_string()
+        "merge" => match args
+            .first()
+            .map(|s| s.to_string())
+            .or_else(|| flag_string(flags, "from"))
+        {
+            None => Err("usage: red vcs merge <branch>".to_string()),
+            Some(from) => {
+                let strategy = if flag_bool(flags, "ff-only") {
+                    reddb::application::MergeStrategy::FastForwardOnly
+                } else if flag_bool(flags, "no-ff") {
+                    reddb::application::MergeStrategy::NoFastForward
                 } else {
-                    format!(
-                        "merged (non-ff)\ncommit {}\nmerge_state {}\n",
-                        outcome.merge_commit.as_ref().map(|c| c.hash.as_str()).unwrap_or("?"),
-                        outcome.merge_state_id.as_deref().unwrap_or("?")
-                    )
-                }
-            })
-            .map_err(|e| e.to_string())
-        }
+                    reddb::application::MergeStrategy::Auto
+                };
+                vcs.merge(reddb::application::MergeInput {
+                    connection_id,
+                    from,
+                    opts: reddb::application::MergeOpts {
+                        strategy,
+                        message: flag_string(flags, "message"),
+                        abort_on_conflict: false,
+                    },
+                    author,
+                })
+                .map(|outcome| {
+                    if json_mode {
+                        format!(
+                            "{{\"fast_forward\":{},\"conflicts\":{},\"commit\":{}}}",
+                            outcome.fast_forward,
+                            outcome.conflicts.len(),
+                            json_optional_string(
+                                outcome.merge_commit.as_ref().map(|c| c.hash.as_str())
+                            ),
+                        )
+                    } else if outcome.fast_forward {
+                        "fast-forward\n".to_string()
+                    } else {
+                        format!(
+                            "merged (non-ff)\ncommit {}\nmerge_state {}\n",
+                            outcome
+                                .merge_commit
+                                .as_ref()
+                                .map(|c| c.hash.as_str())
+                                .unwrap_or("?"),
+                            outcome.merge_state_id.as_deref().unwrap_or("?")
+                        )
+                    }
+                })
+                .map_err(|e| e.to_string())
+            }
+        },
         "log" => {
-            let limit = flag_string(flags, "limit")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(20);
+            let limit = flag_parse(flags, "limit").unwrap_or(20);
             vcs.log(reddb::application::LogInput {
                 connection_id,
                 range: reddb::application::LogRange {
@@ -4459,80 +3732,67 @@ fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
                 if json_mode {
                     let items: Vec<String> = commits
                         .iter()
-                        .map(|c| format!(
-                            "{{\"hash\":\"{}\",\"height\":{},\"message\":\"{}\",\"author\":\"{}\"}}",
-                            json_escape(&c.hash),
-                            c.height,
-                            json_escape(&c.message),
-                            json_escape(&c.author.name)
-                        ))
+                        .map(|c| {
+                            format!(
+                                "{{\"hash\":\"{}\",\"height\":{},\"message\":\"{}\",\"author\":\"{}\"}}",
+                                json_escape(&c.hash),
+                                c.height,
+                                json_escape(&c.message),
+                                json_escape(&c.author.name)
+                            )
+                        })
                         .collect();
                     format!("[{}]", items.join(","))
                 } else {
-                    let mut out = String::new();
-                    for c in commits {
-                        out.push_str(&format!(
-                            "commit {}\nAuthor: {} <{}>\n\n    {}\n\n",
-                            c.hash, c.author.name, c.author.email, c.message
-                        ));
-                    }
-                    out
+                    commits
+                        .into_iter()
+                        .map(|c| {
+                            format!(
+                                "commit {}\nAuthor: {} <{}>\n\n    {}\n\n",
+                                c.hash, c.author.name, c.author.email, c.message
+                            )
+                        })
+                        .collect()
                 }
             })
             .map_err(|e| e.to_string())
         }
-        "status" => {
-            vcs.status(reddb::application::StatusInput { connection_id })
-                .map(|s| {
-                    if json_mode {
-                        format!(
-                            "{{\"head_ref\":{},\"head_commit\":{},\"detached\":{}}}",
-                            s.head_ref.as_deref().map(|r| format!("\"{}\"", json_escape(r))).unwrap_or_else(|| "null".to_string()),
-                            s.head_commit.as_deref().map(|h| format!("\"{}\"", json_escape(h))).unwrap_or_else(|| "null".to_string()),
-                            s.detached
-                        )
-                    } else {
-                        format!(
-                            "On branch {}\nHead commit {}\n",
-                            s.head_ref.as_deref().unwrap_or("(detached)"),
-                            s.head_commit.as_deref().unwrap_or("(none)")
-                        )
-                    }
-                })
-                .map_err(|e| e.to_string())
-        }
-        "lca" => {
-            let (Some(a), Some(b)) = (args.first(), args.get(1)) else {
-                return emit_vcs_result(
-                    &rt,
-                    "lca",
-                    json_mode,
-                    Err("usage: red vcs lca <a> <b>".to_string()),
-                );
-            };
-            vcs.lca(a, b)
+        "status" => vcs
+            .status(reddb::application::StatusInput { connection_id })
+            .map(|s| {
+                if json_mode {
+                    format!(
+                        "{{\"head_ref\":{},\"head_commit\":{},\"detached\":{}}}",
+                        json_optional_string(s.head_ref.as_deref()),
+                        json_optional_string(s.head_commit.as_deref()),
+                        s.detached
+                    )
+                } else {
+                    format!(
+                        "On branch {}\nHead commit {}\n",
+                        s.head_ref.as_deref().unwrap_or("(detached)"),
+                        s.head_commit.as_deref().unwrap_or("(none)")
+                    )
+                }
+            })
+            .map_err(|e| e.to_string()),
+        "lca" => match (args.first(), args.get(1)) {
+            (Some(a), Some(b)) => vcs
+                .lca(a, b)
                 .map(|hash| {
                     if json_mode {
-                        format!(
-                            "{{\"lca\":{}}}",
-                            hash.as_ref().map(|h| format!("\"{}\"", json_escape(h))).unwrap_or_else(|| "null".to_string())
-                        )
+                        format!("{{\"lca\":{}}}", json_optional_string(hash.as_deref()))
                     } else {
-                        hash.map(|h| format!("{h}\n")).unwrap_or_else(|| "(no common ancestor)\n".to_string())
+                        hash.map(|h| format!("{h}\n"))
+                            .unwrap_or_else(|| "(no common ancestor)\n".to_string())
                     }
                 })
-                .map_err(|e| e.to_string())
-        }
-        "resolve" => {
-            let Some(spec) = args.first() else {
-                return emit_vcs_result(
-                    &rt,
-                    "resolve",
-                    json_mode,
-                    Err("usage: red vcs resolve <ref|hash|prefix>".to_string()),
-                );
-            };
-            vcs.resolve_commitish(spec)
+                .map_err(|e| e.to_string()),
+            _ => Err("usage: red vcs lca <a> <b>".to_string()),
+        },
+        "resolve" => match args.first() {
+            Some(spec) => vcs
+                .resolve_commitish(spec)
                 .map(|hash| {
                     if json_mode {
                         format!("{{\"hash\":\"{}\"}}", json_escape(&hash))
@@ -4540,8 +3800,9 @@ fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
                         format!("{hash}\n")
                     }
                 })
-                .map_err(|e| e.to_string())
-        }
+                .map_err(|e| e.to_string()),
+            None => Err("usage: red vcs resolve <ref|hash|prefix>".to_string()),
+        },
         "versioned" => {
             let action = args.first().copied().unwrap_or("list");
             match action {
@@ -4557,44 +3818,30 @@ fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
                         } else if list.is_empty() {
                             "(no versioned collections)\n".to_string()
                         } else {
-                            list.into_iter()
-                                .map(|s| format!("{s}\n"))
-                                .collect::<String>()
+                            list.into_iter().map(|s| format!("{s}\n")).collect()
                         }
                     })
                     .map_err(|e| e.to_string()),
-                "on" | "enable" | "add" => match args.get(1) {
-                    None => Err("usage: red vcs versioned on <collection>".to_string()),
-                    Some(coll) => vcs
-                        .set_versioned(coll, true)
-                        .map(|()| {
-                            if json_mode {
-                                format!(
-                                    "{{\"collection\":\"{}\",\"versioned\":true}}",
-                                    json_escape(coll)
-                                )
-                            } else {
-                                format!("opted in: {coll}\n")
-                            }
-                        })
-                        .map_err(|e| e.to_string()),
-                },
-                "off" | "disable" | "remove" => match args.get(1) {
-                    None => Err("usage: red vcs versioned off <collection>".to_string()),
-                    Some(coll) => vcs
-                        .set_versioned(coll, false)
-                        .map(|()| {
-                            if json_mode {
-                                format!(
-                                    "{{\"collection\":\"{}\",\"versioned\":false}}",
-                                    json_escape(coll)
-                                )
-                            } else {
-                                format!("opted out: {coll}\n")
-                            }
-                        })
-                        .map_err(|e| e.to_string()),
-                },
+                "on" | "enable" | "add" | "off" | "disable" | "remove" => {
+                    let enable = matches!(action, "on" | "enable" | "add");
+                    let (usage_verb, text_verb) = if enable { ("on", "in") } else { ("off", "out") };
+                    match args.get(1) {
+                        None => Err(format!("usage: red vcs versioned {usage_verb} <collection>")),
+                        Some(coll) => vcs
+                            .set_versioned(coll, enable)
+                            .map(|()| {
+                                if json_mode {
+                                    format!(
+                                        "{{\"collection\":\"{}\",\"versioned\":{enable}}}",
+                                        json_escape(coll)
+                                    )
+                                } else {
+                                    format!("opted {text_verb}: {coll}\n")
+                                }
+                            })
+                            .map_err(|e| e.to_string()),
+                    }
+                }
                 "check" => match args.get(1) {
                     None => Err("usage: red vcs versioned check <collection>".to_string()),
                     Some(coll) => vcs
@@ -4602,9 +3849,8 @@ fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
                         .map(|b| {
                             if json_mode {
                                 format!(
-                                    "{{\"collection\":\"{}\",\"versioned\":{}}}",
-                                    json_escape(coll),
-                                    b
+                                    "{{\"collection\":\"{}\",\"versioned\":{b}}}",
+                                    json_escape(coll)
                                 )
                             } else if b {
                                 format!("{coll}: versioned\n")
@@ -4620,35 +3866,30 @@ fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
                 )),
             }
         }
-        "reset" => {
-            let Some(target) = args.first() else {
-                return emit_vcs_result(
-                    &rt,
-                    "reset",
-                    json_mode,
-                    Err("usage: red vcs reset <ref|hash> [--mode soft|mixed|hard]".to_string()),
-                );
-            };
-            let mode_str = flag_string(flags, "mode").unwrap_or_else(|| "mixed".to_string());
-            let mode = match mode_str.as_str() {
-                "soft" => reddb::application::ResetMode::Soft,
-                "hard" => reddb::application::ResetMode::Hard,
-                _ => reddb::application::ResetMode::Mixed,
-            };
-            vcs.reset(reddb::application::ResetInput {
-                connection_id,
-                target: target.to_string(),
-                mode,
-            })
-            .map(|()| {
-                if json_mode {
-                    "{\"ok\":true}".to_string()
-                } else {
-                    format!("reset ({mode_str}) to {target}\n")
-                }
-            })
-            .map_err(|e| e.to_string())
-        }
+        "reset" => match args.first() {
+            None => Err("usage: red vcs reset <ref|hash> [--mode soft|mixed|hard]".to_string()),
+            Some(target) => {
+                let mode_str = flag_string(flags, "mode").unwrap_or_else(|| "mixed".to_string());
+                let mode = match mode_str.as_str() {
+                    "soft" => reddb::application::ResetMode::Soft,
+                    "hard" => reddb::application::ResetMode::Hard,
+                    _ => reddb::application::ResetMode::Mixed,
+                };
+                vcs.reset(reddb::application::ResetInput {
+                    connection_id,
+                    target: target.to_string(),
+                    mode,
+                })
+                .map(|()| {
+                    if json_mode {
+                        "{\"ok\":true}".to_string()
+                    } else {
+                        format!("reset ({mode_str}) to {target}\n")
+                    }
+                })
+                .map_err(|e| e.to_string())
+            }
+        },
         _ => Err(format!(
             "Unknown vcs subcommand `{subcommand}`\n\n\
              Usage: red vcs <commit|branch|branches|tag|tags|checkout|merge|reset|log|status|lca|resolve|versioned|impact> [args] [flags]\n"
@@ -4666,83 +3907,56 @@ fn emit_vcs_result(
 ) {
     checkpoint_local_runtime(rt);
     match outcome {
-        Ok(text) => {
-            if json_mode {
-                json_ok(&format!("vcs.{subcommand}"), &text);
-            } else {
-                print!("{text}");
-            }
-        }
-        Err(err) => {
-            if json_mode {
-                json_error(&format!("vcs.{subcommand}"), &err);
-            }
-            eprintln!("vcs {subcommand} error: {err}");
-            std::process::exit(1);
-        }
+        Ok(text) if json_mode => json_ok(&format!("vcs.{subcommand}"), &text),
+        Ok(text) => print!("{text}"),
+        Err(err) => fail_with(
+            &format!("vcs.{subcommand}"),
+            json_mode,
+            &format!("vcs {subcommand} error: "),
+            &err,
+        ),
     }
 }
 
 /// Identify the command name from raw args (first non-flag argument).
 fn identify_command(args: &[String]) -> Option<String> {
-    for arg in args {
-        if arg == "--" {
-            break;
-        }
-        if !arg.starts_with('-') {
-            return Some(arg.clone());
-        }
-    }
-    None
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .find(|arg| !arg.starts_with('-'))
+        .cloned()
 }
 
 /// Build the completion tree for runtime tab-completion.
 #[allow(clippy::type_complexity)]
 fn build_completion_tree() -> Vec<(String, Vec<(String, Vec<String>)>)> {
-    vec![
-        ("server".to_string(), vec![]),
-        ("service".to_string(), vec![]),
-        ("replica".to_string(), vec![]),
-        ("query".to_string(), vec![]),
-        ("insert".to_string(), vec![]),
-        ("get".to_string(), vec![]),
-        ("delete".to_string(), vec![]),
-        ("tick".to_string(), vec![]),
-        ("migrate-from-redis".to_string(), vec![]),
-        ("migrate-pager-zone".to_string(), vec![]),
-        ("salvage".to_string(), vec![]),
-        ("compact".to_string(), vec![]),
-        ("recover-paged-wal".to_string(), vec![]),
-        ("scrub-paged-trees".to_string(), vec![]),
-        ("scrub-paged".to_string(), vec![]),
-        ("salvage-paged-indexes".to_string(), vec![]),
-        ("salvage-paged-collections".to_string(), vec![]),
-        ("health".to_string(), vec![]),
-        (
-            "admin".to_string(),
-            vec![
-                (
-                    "collections".to_string(),
-                    vec![
-                        "list".to_string(),
-                        "show".to_string(),
-                        "stats".to_string(),
-                        "drop".to_string(),
-                        "truncate".to_string(),
-                    ],
-                ),
-                ("indices".to_string(), vec!["list".to_string()]),
-                ("policies".to_string(), vec!["list".to_string()]),
-                ("query".to_string(), vec![]),
-                ("cache".to_string(), vec![]),
-            ],
-        ),
-        ("status".to_string(), vec![]),
-        ("mcp".to_string(), vec![]),
-        ("acp".to_string(), vec![]),
-        ("connect".to_string(), vec![]),
-        ("version".to_string(), vec![]),
+    let leaf = |name: &str| (name.to_string(), vec![]);
+    let mut tree: Vec<_> = [
+        "server", "service", "replica", "query", "insert", "get", "delete", "tick",
+        "migrate-from-redis", "migrate-pager-zone", "salvage", "compact",
+        "recover-paged-wal", "scrub-paged-trees", "scrub-paged",
+        "salvage-paged-indexes", "salvage-paged-collections", "health",
     ]
+    .into_iter()
+    .map(leaf)
+    .collect();
+    tree.push((
+        "admin".to_string(),
+        vec![
+            (
+                "collections".to_string(),
+                ["list", "show", "stats", "drop", "truncate"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            ),
+            ("indices".to_string(), vec!["list".to_string()]),
+            ("policies".to_string(), vec!["list".to_string()]),
+            ("query".to_string(), vec![]),
+            ("cache".to_string(), vec![]),
+        ],
+    ));
+    tree.extend(["status", "mcp", "acp", "connect", "version"].into_iter().map(leaf));
+    tree
 }
 
 /// Extract the TCP port from a bind-address string (`0.0.0.0:5050`,
@@ -4758,55 +3972,38 @@ fn build_server_config(
 ) -> Result<ServerCommandConfig, String> {
     let grpc_flag = flag_bool(flags, "grpc");
     let http_flag = flag_bool(flags, "http");
-    let explicit_grpc_bind_from_flag =
-        flag_string(flags, "grpc-bind").filter(|value| !value.is_empty());
+    let explicit_grpc_bind_from_flag = flag_nonempty(flags, "grpc-bind");
     let explicit_grpc_bind_from_env = env_string("REDDB_GRPC_BIND_ADDR");
     let explicit_grpc_bind = explicit_grpc_bind_from_flag
         .clone()
-        .or(explicit_grpc_bind_from_env.clone());
-    let explicit_http_bind_from_flag =
-        flag_string(flags, "http-bind").filter(|value| !value.is_empty());
+        .or_else(|| explicit_grpc_bind_from_env.clone());
+    let explicit_http_bind_from_flag = flag_nonempty(flags, "http-bind");
     let explicit_http_bind_from_env = env_string("REDDB_HTTP_BIND_ADDR");
     let explicit_http_bind = explicit_http_bind_from_flag
         .clone()
-        .or(explicit_http_bind_from_env.clone());
-    let legacy_bind_from_flag = flag_string(flags, "bind").filter(|value| !value.is_empty());
-    let legacy_bind_from_env = if explicit_grpc_bind.is_none() && explicit_http_bind.is_none() {
-        env_string("REDDB_BIND_ADDR")
-    } else {
-        None
-    };
-    let legacy_bind = flag_string(flags, "bind")
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            if explicit_grpc_bind.is_none() && explicit_http_bind.is_none() {
-                env_string("REDDB_BIND_ADDR")
-            } else {
-                None
-            }
-        });
-    let explicit_wire_bind_from_flag =
-        flag_string(flags, "wire-bind").filter(|value| !value.is_empty());
+        .or_else(|| explicit_http_bind_from_env.clone());
+    let legacy_bind_from_flag = flag_nonempty(flags, "bind");
+    let legacy_bind_from_env = (explicit_grpc_bind.is_none() && explicit_http_bind.is_none())
+        .then(|| env_string("REDDB_BIND_ADDR"))
+        .flatten();
+    let legacy_bind = legacy_bind_from_flag
+        .clone()
+        .or_else(|| legacy_bind_from_env.clone());
+    let explicit_wire_bind_from_flag = flag_nonempty(flags, "wire-bind");
     let explicit_wire_bind_from_env = env_string("REDDB_WIRE_BIND_ADDR");
     let mut wire_bind_addr = explicit_wire_bind_from_flag
         .clone()
-        .or(explicit_wire_bind_from_env.clone());
-    let wire_tls_bind_addr = flag_string(flags, "wire-tls-bind").filter(|v| !v.is_empty());
+        .or_else(|| explicit_wire_bind_from_env.clone());
+    let wire_tls_bind_addr = flag_nonempty(flags, "wire-tls-bind");
     // Plaintext/TLS wire-port collision (follow-up to #1588, found via
-    // reddb-io/rio-lair#255): the release Docker image bakes
-    // `REDDB_WIRE_BIND_ADDR=0.0.0.0:5050` as a default, so a container
-    // started with `--wire-tls-bind [::]:5050` (and no `--wire-bind`)
-    // would spin up an env-derived plaintext listener that wins the port
-    // and non-fatally kills the TLS listener — TLS clients get a reset
-    // while the server reports healthy. The explicit CLI TLS flag owns
-    // the port: suppress the env-derived plaintext default when both
-    // target the same port. Two explicit *flags* on one port stay a hard
-    // error — that is an operator contradiction, not an image default.
+    // reddb-io/rio-lair#255): suppress the env-derived plaintext default when
+    // an explicit CLI `--wire-tls-bind` targets the same port; two explicit
+    // flags on one port remain a hard error.
     if let (Some(tls_addr), Some(wire_addr)) = (&wire_tls_bind_addr, &wire_bind_addr) {
-        let same_port = match (bind_addr_port(tls_addr), bind_addr_port(wire_addr)) {
-            (Some(a), Some(b)) => a == b,
-            _ => false,
-        };
+        let same_port = matches!(
+            (bind_addr_port(tls_addr), bind_addr_port(wire_addr)),
+            (Some(a), Some(b)) if a == b
+        );
         if same_port {
             if explicit_wire_bind_from_flag.is_some() {
                 return Err(format!(
@@ -4820,7 +4017,7 @@ fn build_server_config(
             wire_bind_addr = None;
         }
     }
-    let pg_bind_addr = flag_string(flags, "pg-bind").filter(|v| !v.is_empty());
+    let pg_bind_addr = flag_nonempty(flags, "pg-bind");
     let router_bind_addr = if explicit_grpc_bind.is_none()
         && explicit_http_bind.is_none()
         && wire_bind_addr.is_none()
@@ -4842,12 +4039,11 @@ fn build_server_config(
         || explicit_grpc_bind.is_some()
         || explicit_http_bind.is_some()
         || legacy_bind.is_some();
-    let (grpc_bind_addr, http_bind_addr) = if router_bind_addr.is_some() {
+    let (grpc_bind_addr, http_bind_addr) = if router_bind_addr.is_some() || !should_resolve_grpc_http
+    {
         (None, None)
-    } else if should_resolve_grpc_http {
-        resolve_server_binds(flags)?
     } else {
-        (None, None)
+        resolve_server_binds(flags)?
     };
     let legacy_bind_explicit = legacy_bind_from_flag.is_some() || legacy_bind_from_env.is_some();
     let grpc_bind_explicit = explicit_grpc_bind_from_flag.is_some()
@@ -4864,77 +4060,9 @@ fn build_server_config(
         flag_bool(flags, "no-auth") || flag_bool(flags, "dev") || env_truthy("REDDB_NO_AUTH");
     validate_auth_bootstrap_env_for_cluster_shape(bootstrap.topology, storage_profile, no_auth)?;
 
-    let workers = flag_string(flags, "workers").and_then(|v| v.parse::<usize>().ok());
-
-    let wire_tls_cert = flag_string(flags, "wire-tls-cert")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let wire_tls_key = flag_string(flags, "wire-tls-key")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-
-    // Phase 6 logging: assemble the TelemetryConfig from --log-* flags,
-    // falling back to a path-derived default when flags are absent.
     let telemetry = build_telemetry_config(flags, path.as_deref());
-
-    // gRPC TLS knobs come exclusively via env (REDDB_GRPC_TLS_BIND /
-    // REDDB_GRPC_TLS_CERT / REDDB_GRPC_TLS_KEY / REDDB_GRPC_TLS_CLIENT_CA,
-    // each with the standard `_FILE` companion). The CLI surface stays
-    // unchanged for now; flags can be added later without breaking the
-    // env-driven path.
-    let grpc_tls_bind_addr = std::env::var("REDDB_GRPC_TLS_BIND")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    let grpc_tls_cert = std::env::var("REDDB_GRPC_TLS_CERT")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from);
-    let grpc_tls_key = std::env::var("REDDB_GRPC_TLS_KEY")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from);
-    let grpc_tls_client_ca = std::env::var("REDDB_GRPC_TLS_CLIENT_CA")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from);
-
-    // HTTP TLS knobs. CLI flags win; otherwise read REDDB_HTTP_TLS_*
-    // (each with the standard `_FILE` companion expanded earlier in
-    // boot via `expand_file_env`).
-    let http_tls_bind_addr = flag_string(flags, "http-tls-bind")
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            std::env::var("REDDB_HTTP_TLS_BIND")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        });
-    let http_tls_cert = flag_string(flags, "http-tls-cert")
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            std::env::var("REDDB_HTTP_TLS_CERT")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .map(PathBuf::from);
-    let http_tls_key = flag_string(flags, "http-tls-key")
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            std::env::var("REDDB_HTTP_TLS_KEY")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .map(PathBuf::from);
-    let http_tls_client_ca = flag_string(flags, "http-tls-client-ca")
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            std::env::var("REDDB_HTTP_TLS_CLIENT_CA")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .map(PathBuf::from);
-    let ws_allowed_origins = flag_string(flags, "ws-allowed-origins")
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| flag_string(flags, "ws-allowed-origin").filter(|v| !v.trim().is_empty()))
+    let ws_allowed_origins = flag_trimmed(flags, "ws-allowed-origins")
+        .or_else(|| flag_trimmed(flags, "ws-allowed-origin"))
         .or_else(|| env_string("REDDB_WS_ALLOWED_ORIGINS"))
         .or_else(|| env_string("RED_WS_ALLOWED_ORIGINS"))
         .map(|raw| reddb::service_cli::parse_ws_allowed_origins(&raw))
@@ -4949,46 +4077,46 @@ fn build_server_config(
         router_bind_explicit: legacy_bind_explicit,
         grpc_bind_addr,
         grpc_bind_explicit,
-        grpc_tls_bind_addr,
-        grpc_tls_cert,
-        grpc_tls_key,
-        grpc_tls_client_ca,
+        grpc_tls_bind_addr: env_trimmed("REDDB_GRPC_TLS_BIND"),
+        grpc_tls_cert: env_trimmed("REDDB_GRPC_TLS_CERT").map(PathBuf::from),
+        grpc_tls_key: env_trimmed("REDDB_GRPC_TLS_KEY").map(PathBuf::from),
+        grpc_tls_client_ca: env_trimmed("REDDB_GRPC_TLS_CLIENT_CA").map(PathBuf::from),
         http_bind_addr,
         http_bind_explicit,
-        http_tls_bind_addr,
-        http_tls_cert,
-        http_tls_key,
-        http_tls_client_ca,
+        http_tls_bind_addr: flag_or_env_trimmed(flags, "http-tls-bind", "REDDB_HTTP_TLS_BIND"),
+        http_tls_cert: flag_or_env_trimmed(flags, "http-tls-cert", "REDDB_HTTP_TLS_CERT")
+            .map(PathBuf::from),
+        http_tls_key: flag_or_env_trimmed(flags, "http-tls-key", "REDDB_HTTP_TLS_KEY")
+            .map(PathBuf::from),
+        http_tls_client_ca: flag_or_env_trimmed(
+            flags,
+            "http-tls-client-ca",
+            "REDDB_HTTP_TLS_CLIENT_CA",
+        )
+        .map(PathBuf::from),
         ws_allowed_origins,
         wire_bind_addr,
         wire_bind_explicit: explicit_wire_bind_from_flag.is_some()
             || explicit_wire_bind_from_env.is_some(),
         wire_tls_bind_addr,
-        wire_tls_cert,
-        wire_tls_key,
+        wire_tls_cert: flag_nonempty(flags, "wire-tls-cert").map(PathBuf::from),
+        wire_tls_key: flag_nonempty(flags, "wire-tls-key").map(PathBuf::from),
         pg_bind_addr,
         create_if_missing: !flag_bool(flags, "no-create-if-missing"),
         bounded_disk_residency: flag_bool(flags, "bounded-disk-residency"),
         read_only: flag_bool(flags, "read-only"),
         role,
-        primary_addr: flag_string(flags, "primary-addr")
-            .filter(|value| !value.is_empty())
-            .or_else(|| env_string("REDDB_PRIMARY_ADDR")),
+        primary_addr: flag_or_env(flags, "primary-addr", "REDDB_PRIMARY_ADDR"),
         storage_profile,
-        auth: flag_bool(flags, "auth") || env_truthy("REDDB_AUTH"),
-        require_auth: flag_bool(flags, "require-auth") || env_truthy("REDDB_REQUIRE_AUTH"),
-        vault: flag_bool(flags, "vault") || env_truthy("REDDB_VAULT"),
+        auth: flag_bool_or_env(flags, "auth", "REDDB_AUTH"),
+        require_auth: flag_bool_or_env(flags, "require-auth", "REDDB_REQUIRE_AUTH"),
+        vault: flag_bool_or_env(flags, "vault", "REDDB_VAULT"),
         no_auth,
-        workers,
+        workers: flag_parse(flags, "workers"),
         telemetry: Some(telemetry),
         http_limits_cli,
-        // `red server --ui` (#1047, ADR 0051): serve the pinned red-ui
-        // bundle on the HTTP surface. `--ui-dir <DIR>` overrides the
-        // resolved/cached bundle with an explicit directory.
         ui: flag_bool(flags, "ui"),
-        ui_dir: flag_string(flags, "ui-dir")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from),
+        ui_dir: flag_nonempty(flags, "ui-dir").map(PathBuf::from),
         bootstrap,
     })
 }
@@ -5026,7 +4154,7 @@ fn validate_auth_bootstrap_env_for_cluster_shape(
     ];
     if let Some(var) = bootstrap_vars
         .iter()
-        .find(|var| std::env::var(var).is_ok_and(|value| !value.trim().is_empty()))
+        .find(|var| env_trimmed(var).is_some())
     {
         return Err(format!(
             "{var} is not supported in cluster-shaped boots yet; cluster auth bootstrap needs a concrete writer/volume owner. Use --no-auth for anonymous cluster-shaped boot, or bootstrap auth after the cluster writer path exists."
@@ -5038,35 +4166,29 @@ fn validate_auth_bootstrap_env_for_cluster_shape(
 
 fn build_bootstrap_config(flags: &HashMap<String, FlagValue>) -> Result<BootstrapConfig, String> {
     Ok(BootstrapConfig {
-        preset: flag_string(flags, "bootstrap-preset")
-            .filter(|value| !value.is_empty())
-            .or_else(|| env_string("REDDB_BOOTSTRAP_PRESET"))
+        preset: flag_or_env(flags, "bootstrap-preset", "REDDB_BOOTSTRAP_PRESET")
             .or_else(|| env_string("REDDB_PRESET")),
-        manifest: flag_string(flags, "bootstrap-manifest")
-            .filter(|value| !value.is_empty())
-            .or_else(|| env_string("REDDB_BOOTSTRAP_MANIFEST"))
+        manifest: flag_or_env(flags, "bootstrap-manifest", "REDDB_BOOTSTRAP_MANIFEST")
             .map(PathBuf::from),
-        admin_username: flag_string(flags, "bootstrap-admin").filter(|value| !value.is_empty()),
+        admin_username: flag_nonempty(flags, "bootstrap-admin"),
         admin_password: flag_or_file_secret(
             flags,
             "bootstrap-admin-password",
             "bootstrap-admin-password-file",
         )?,
-        cloud_head_admin: flag_string(flags, "cloud-head-admin").filter(|value| !value.is_empty()),
+        cloud_head_admin: flag_nonempty(flags, "cloud-head-admin"),
         cloud_head_admin_password: flag_or_file_secret(
             flags,
             "cloud-head-admin-password",
             "cloud-head-admin-password-file",
         )?,
-        customer_admin: flag_string(flags, "customer-admin").filter(|value| !value.is_empty()),
+        customer_admin: flag_nonempty(flags, "customer-admin"),
         customer_admin_password: flag_or_file_secret(
             flags,
             "customer-admin-password",
             "customer-admin-password-file",
         )?,
-        cert_out: flag_string(flags, "bootstrap-cert-out")
-            .filter(|value| !value.is_empty())
-            .or_else(|| env_string("REDDB_BOOTSTRAP_CERT_OUT"))
+        cert_out: flag_or_env(flags, "bootstrap-cert-out", "REDDB_BOOTSTRAP_CERT_OUT")
             .map(PathBuf::from),
     })
 }
@@ -5076,9 +4198,7 @@ fn flag_or_file_secret(
     value_flag: &str,
     file_flag: &str,
 ) -> Result<Option<String>, String> {
-    let inline = flag_string(flags, value_flag).filter(|value| !value.is_empty());
-    let file = flag_string(flags, file_flag).filter(|value| !value.is_empty());
-    match (inline, file) {
+    match (flag_nonempty(flags, value_flag), flag_nonempty(flags, file_flag)) {
         (Some(_), Some(_)) => Err(format!(
             "--{value_flag} and --{file_flag} cannot both be set"
         )),
@@ -5102,7 +4222,7 @@ fn resolve_storage_profile(
     role: &str,
 ) -> Result<reddb::storage::StorageProfileSelection, String> {
     let forced_role =
-        matches!(role, "standalone" | "primary" | "replica" | "witness").then(|| role);
+        matches!(role, "standalone" | "primary" | "replica" | "witness").then_some(role);
     Ok(resolve_operational_bootstrap_without_topology_env(flags, forced_role)?.storage_profile)
 }
 
@@ -5133,25 +4253,16 @@ fn operational_bootstrap_input(
 ) -> reddb::operational_bootstrap::OperationalBootstrapInput {
     reddb::operational_bootstrap::OperationalBootstrapInput {
         forced_role: forced_role.map(str::to_string),
-        role_flag: flag_string(flags, "role").filter(|value| !value.is_empty()),
+        role_flag: flag_nonempty(flags, "role"),
         topology: None,
         node_role: None,
-        storage_preset: flag_string(flags, "storage-preset")
-            .filter(|value| !value.is_empty())
-            .or_else(|| env_string("REDDB_STORAGE_PRESET")),
-        storage_profile: flag_string(flags, "storage-profile")
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                env_string("REDDB_STORAGE_PROFILE").or_else(|| env_string("REDDB_DEPLOY_PROFILE"))
-            }),
-        storage_packaging: flag_string(flags, "storage-packaging")
-            .filter(|value| !value.is_empty())
-            .or_else(|| env_string("REDDB_STORAGE_PACKAGING")),
-        replica_count: flag_string(flags, "replica-count")
-            .filter(|value| !value.is_empty())
-            .or_else(|| env_string("REDDB_REPLICA_COUNT")),
-        managed_backup: flag_bool(flags, "managed-backup") || env_truthy("REDDB_MANAGED_BACKUP"),
-        wal_retention: flag_bool(flags, "wal-retention") || env_truthy("REDDB_WAL_RETENTION"),
+        storage_preset: flag_or_env(flags, "storage-preset", "REDDB_STORAGE_PRESET"),
+        storage_profile: flag_or_env(flags, "storage-profile", "REDDB_STORAGE_PROFILE")
+            .or_else(|| env_string("REDDB_DEPLOY_PROFILE")),
+        storage_packaging: flag_or_env(flags, "storage-packaging", "REDDB_STORAGE_PACKAGING"),
+        replica_count: flag_or_env(flags, "replica-count", "REDDB_REPLICA_COUNT"),
+        managed_backup: flag_bool_or_env(flags, "managed-backup", "REDDB_MANAGED_BACKUP"),
+        wal_retention: flag_bool_or_env(flags, "wal-retention", "REDDB_WAL_RETENTION"),
         config_file_path: None,
     }
 }
@@ -5168,96 +4279,70 @@ fn build_http_limits_cli_input(
         validate_max_inflight_per_principal, validate_retry_after_secs,
     };
 
-    fn parse_usize_validated<V>(
-        source: &str,
-        raw: Option<String>,
-        validate: V,
-    ) -> Result<Option<usize>, String>
+    fn parse_validated<T, V>(source: &str, raw: Option<String>, validate: &V) -> Result<Option<T>, String>
     where
-        V: Fn(usize) -> Result<usize, String>,
+        T: std::str::FromStr,
+        T::Err: std::fmt::Display,
+        V: Fn(T) -> Result<T, String>,
     {
         let Some(raw) = raw else {
             return Ok(None);
         };
-        let parsed: usize = raw
+        let parsed: T = raw
             .trim()
             .parse()
             .map_err(|err| format!("{source}: invalid integer `{raw}`: {err}"))?;
-        let validated = validate(parsed).map_err(|err| format!("{source}: {err}"))?;
-        Ok(Some(validated))
+        validate(parsed)
+            .map(Some)
+            .map_err(|err| format!("{source}: {err}"))
     }
 
-    fn parse_u64_validated<V>(
-        source: &str,
-        raw: Option<String>,
+    fn parse_pair<T, V>(
+        flags: &HashMap<String, FlagValue>,
+        flag: &str,
+        env: &str,
         validate: V,
-    ) -> Result<Option<u64>, String>
+    ) -> Result<(Option<T>, Option<T>), String>
     where
-        V: Fn(u64) -> Result<u64, String>,
+        T: std::str::FromStr,
+        T::Err: std::fmt::Display,
+        V: Fn(T) -> Result<T, String>,
     {
-        let Some(raw) = raw else {
-            return Ok(None);
-        };
-        let parsed: u64 = raw
-            .trim()
-            .parse()
-            .map_err(|err| format!("{source}: invalid integer `{raw}`: {err}"))?;
-        let validated = validate(parsed).map_err(|err| format!("{source}: {err}"))?;
-        Ok(Some(validated))
+        let flag_source = format!("--{flag}");
+        Ok((
+            parse_validated(&flag_source, flag_nonempty(flags, flag), &validate)?,
+            parse_validated(env, env_string(env), &validate)?,
+        ))
     }
 
-    let max_handlers_flag = parse_usize_validated(
-        "--http-max-handlers",
-        flag_string(flags, "http-max-handlers").filter(|v| !v.is_empty()),
-        validate_max_handlers,
-    )?;
-    let max_handlers_env = parse_usize_validated(
+    let (max_handlers_flag, max_handlers_env) = parse_pair(
+        flags,
+        "http-max-handlers",
         "REDDB_HTTP_MAX_HANDLERS",
-        env_string("REDDB_HTTP_MAX_HANDLERS"),
         validate_max_handlers,
     )?;
-
-    let execution_workers_flag = parse_usize_validated(
-        "--http-execution-workers",
-        flag_string(flags, "http-execution-workers").filter(|value| !value.is_empty()),
-        validate_execution_workers,
-    )?;
-    let execution_workers_env = parse_usize_validated(
+    let (execution_workers_flag, execution_workers_env) = parse_pair(
+        flags,
+        "http-execution-workers",
         "REDDB_HTTP_EXECUTION_WORKERS",
-        env_string("REDDB_HTTP_EXECUTION_WORKERS"),
         validate_execution_workers,
     )?;
-
-    let handler_timeout_ms_flag = parse_u64_validated(
-        "--http-handler-timeout-ms",
-        flag_string(flags, "http-handler-timeout-ms").filter(|v| !v.is_empty()),
-        validate_handler_timeout_ms,
-    )?;
-    let handler_timeout_ms_env = parse_u64_validated(
+    let (handler_timeout_ms_flag, handler_timeout_ms_env) = parse_pair(
+        flags,
+        "http-handler-timeout-ms",
         "REDDB_HTTP_HANDLER_TIMEOUT_MS",
-        env_string("REDDB_HTTP_HANDLER_TIMEOUT_MS"),
         validate_handler_timeout_ms,
     )?;
-
-    let retry_after_secs_flag = parse_u64_validated(
-        "--http-retry-after-secs",
-        flag_string(flags, "http-retry-after-secs").filter(|v| !v.is_empty()),
-        validate_retry_after_secs,
-    )?;
-    let retry_after_secs_env = parse_u64_validated(
+    let (retry_after_secs_flag, retry_after_secs_env) = parse_pair(
+        flags,
+        "http-retry-after-secs",
         "REDDB_HTTP_RETRY_AFTER_SECS",
-        env_string("REDDB_HTTP_RETRY_AFTER_SECS"),
         validate_retry_after_secs,
     )?;
-
-    let max_inflight_per_principal_flag = parse_usize_validated(
-        "--http-max-inflight-per-principal",
-        flag_string(flags, "http-max-inflight-per-principal").filter(|v| !v.is_empty()),
-        validate_max_inflight_per_principal,
-    )?;
-    let max_inflight_per_principal_env = parse_usize_validated(
+    let (max_inflight_per_principal_flag, max_inflight_per_principal_env) = parse_pair(
+        flags,
+        "http-max-inflight-per-principal",
         "REDDB_HTTP_MAX_INFLIGHT_PER_PRINCIPAL",
-        env_string("REDDB_HTTP_MAX_INFLIGHT_PER_PRINCIPAL"),
         validate_max_inflight_per_principal,
     )?;
 
@@ -5281,7 +4366,7 @@ fn build_telemetry_config(
 ) -> reddb::telemetry::TelemetryConfig {
     let mut base = reddb::service_cli::default_telemetry_for_path(db_path);
 
-    if let Some(dir) = flag_string(flags, "log-dir").filter(|v| !v.is_empty()) {
+    if let Some(dir) = flag_nonempty(flags, "log-dir") {
         base.log_dir = Some(PathBuf::from(dir));
         base.log_dir_explicit = true;
     }
@@ -5289,21 +4374,21 @@ fn build_telemetry_config(
         base.log_dir = None;
         base.log_file_disabled = true;
     }
-    if let Some(level) = flag_string(flags, "log-level").filter(|v| !v.is_empty()) {
+    if let Some(level) = flag_nonempty(flags, "log-level") {
         base.level_filter = level;
         base.level_explicit = true;
     }
-    if let Some(fmt) = flag_string(flags, "log-format").filter(|v| !v.is_empty()) {
-        if let Some(parsed) = reddb::telemetry::LogFormat::parse(&fmt) {
-            base.format = parsed;
-            base.format_explicit = true;
-        }
+    if let Some(parsed) =
+        flag_nonempty(flags, "log-format").and_then(|fmt| reddb::telemetry::LogFormat::parse(&fmt))
+    {
+        base.format = parsed;
+        base.format_explicit = true;
     }
-    if let Some(prefix) = flag_string(flags, "log-file-prefix").filter(|v| !v.is_empty()) {
+    if let Some(prefix) = flag_nonempty(flags, "log-file-prefix") {
         base.file_prefix = prefix;
         base.file_prefix_explicit = true;
     }
-    if let Some(keep) = flag_string(flags, "log-keep-days").and_then(|v| v.parse::<u16>().ok()) {
+    if let Some(keep) = flag_parse(flags, "log-keep-days") {
         base.rotation_keep_days = keep;
         base.rotation_keep_days_explicit = true;
     }
@@ -5316,15 +4401,14 @@ fn build_systemd_service_config(
 ) -> Result<SystemdServiceConfig, String> {
     let grpc_flag = flag_bool(flags, "grpc");
     let http_flag = flag_bool(flags, "http");
-    let legacy_bind = flag_string(flags, "bind").filter(|value| !value.is_empty());
-    let explicit_grpc_bind = flag_string(flags, "grpc-bind").filter(|value| !value.is_empty());
-    let explicit_http_bind = flag_string(flags, "http-bind").filter(|value| !value.is_empty());
+    let legacy_bind = flag_nonempty(flags, "bind");
+    let explicit_grpc_bind = flag_nonempty(flags, "grpc-bind");
+    let explicit_http_bind = flag_nonempty(flags, "http-bind");
     let router_bind_addr =
         if explicit_grpc_bind.is_none() && explicit_http_bind.is_none() && !grpc_flag && !http_flag
         {
             Some(
                 legacy_bind
-                    .clone()
                     .unwrap_or_else(|| reddb::service_cli::DEFAULT_ROUTER_BIND_ADDR.to_string()),
             )
         } else {
@@ -5335,27 +4419,21 @@ fn build_systemd_service_config(
     } else {
         resolve_server_binds(flags)?
     };
-    let binary_path = flag_string(flags, "binary")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/usr/local/bin/red"));
-    let data_path = flag_string(flags, "path")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/var/lib/reddb/data.rdb"));
+    let path_or = |key: &str, default: &str| {
+        flag_nonempty(flags, key)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(default))
+    };
+    let str_or = |key: &str, default: &str| {
+        flag_nonempty(flags, key).unwrap_or_else(|| default.to_string())
+    };
 
     Ok(SystemdServiceConfig {
-        service_name: flag_string(flags, "service-name")
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "reddb".to_string()),
-        binary_path,
-        run_user: flag_string(flags, "user")
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "reddb".to_string()),
-        run_group: flag_string(flags, "group")
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "reddb".to_string()),
-        data_path,
+        service_name: str_or("service-name", "reddb"),
+        binary_path: path_or("binary", "/usr/local/bin/red"),
+        run_user: str_or("user", "reddb"),
+        run_group: str_or("group", "reddb"),
+        data_path: path_or("path", "/var/lib/reddb/data.rdb"),
         router_bind_addr,
         grpc_bind_addr,
         http_bind_addr,
@@ -5367,21 +4445,13 @@ fn resolve_server_binds(
 ) -> Result<(Option<String>, Option<String>), String> {
     let grpc = flag_bool(flags, "grpc");
     let http = flag_bool(flags, "http");
-    let mut grpc_bind = flag_string(flags, "grpc-bind")
-        .filter(|value| !value.is_empty())
-        .or_else(|| env_string("REDDB_GRPC_BIND_ADDR"));
-    let mut http_bind = flag_string(flags, "http-bind")
-        .filter(|value| !value.is_empty())
-        .or_else(|| env_string("REDDB_HTTP_BIND_ADDR"));
-    let legacy_bind = flag_string(flags, "bind")
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            if grpc_bind.is_none() && http_bind.is_none() {
-                env_string("REDDB_BIND_ADDR")
-            } else {
-                None
-            }
-        });
+    let mut grpc_bind = flag_or_env(flags, "grpc-bind", "REDDB_GRPC_BIND_ADDR");
+    let mut http_bind = flag_or_env(flags, "http-bind", "REDDB_HTTP_BIND_ADDR");
+    let legacy_bind = flag_nonempty(flags, "bind").or_else(|| {
+        (grpc_bind.is_none() && http_bind.is_none())
+            .then(|| env_string("REDDB_BIND_ADDR"))
+            .flatten()
+    });
 
     if legacy_bind.is_some() && (grpc_bind.is_some() || http_bind.is_some()) {
         return Err("use either --bind or the explicit --grpc-bind/--http-bind flags".to_string());
@@ -5414,10 +4484,7 @@ fn resolve_server_binds(
 }
 
 fn select_transport(flags: &HashMap<String, FlagValue>) -> Result<ServerTransport, String> {
-    let grpc = flag_bool(flags, "grpc");
-    let http = flag_bool(flags, "http");
-
-    match (grpc, http) {
+    match (flag_bool(flags, "grpc"), flag_bool(flags, "http")) {
         (true, true) => Err("use only one of --grpc or --http".to_string()),
         (false, true) => Ok(ServerTransport::Http),
         _ => Ok(ServerTransport::Grpc),
@@ -5425,14 +4492,23 @@ fn select_transport(flags: &HashMap<String, FlagValue>) -> Result<ServerTranspor
 }
 
 fn flag_bool(flags: &HashMap<String, FlagValue>, name: &str) -> bool {
-    flags
-        .get(name)
-        .map(|value| value.is_truthy())
-        .unwrap_or(false)
+    flags.get(name).is_some_and(FlagValue::is_truthy)
 }
 
 fn flag_string(flags: &HashMap<String, FlagValue>, name: &str) -> Option<String> {
-    flags.get(name).map(|value| value.as_str_value())
+    flags.get(name).map(FlagValue::as_str_value)
+}
+
+fn flag_nonempty(flags: &HashMap<String, FlagValue>, name: &str) -> Option<String> {
+    flag_string(flags, name).filter(|value| !value.is_empty())
+}
+
+fn flag_trimmed(flags: &HashMap<String, FlagValue>, name: &str) -> Option<String> {
+    flag_string(flags, name).filter(|value| !value.trim().is_empty())
+}
+
+fn flag_parse<T: std::str::FromStr>(flags: &HashMap<String, FlagValue>, name: &str) -> Option<T> {
+    flag_string(flags, name).and_then(|value| value.parse().ok())
 }
 
 fn admin_token_from_flags_or_env(flags: &HashMap<String, FlagValue>) -> Option<String> {
@@ -5445,20 +4521,40 @@ fn env_string(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
+fn env_trimmed(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
 fn env_truthy(name: &str) -> bool {
-    env_string(name)
-        .map(|value| {
-            matches!(
-                value.to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    env_string(name).is_some_and(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn flag_or_env(flags: &HashMap<String, FlagValue>, flag: &str, env: &str) -> Option<String> {
+    flag_nonempty(flags, flag).or_else(|| env_string(env))
+}
+
+fn flag_or_env_trimmed(
+    flags: &HashMap<String, FlagValue>,
+    flag: &str,
+    env: &str,
+) -> Option<String> {
+    flag_nonempty(flags, flag).or_else(|| env_trimmed(env))
+}
+
+fn flag_bool_or_env(flags: &HashMap<String, FlagValue>, flag: &str, env: &str) -> bool {
+    flag_bool(flags, flag) || env_truthy(env)
 }
 
 fn resolve_server_path(flags: &HashMap<String, FlagValue>) -> Option<String> {
     let env_path = env_string("REDDB_DATA_PATH");
-    match flag_string(flags, "path").filter(|value| !value.is_empty()) {
+    match flag_nonempty(flags, "path") {
         Some(path) if path == "./data/reddb.rdb" => env_path.or(Some(path)),
         Some(path) => Some(path),
         None => env_path,
@@ -5513,84 +4609,58 @@ fn build_tick_payload(operations: Option<&str>, dry_run: bool) -> JsonValue {
 /// `.meta.json` sidecar for tiers that no longer emit it.
 fn run_inspect_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
     let json_mode = wants_json(flags);
-    let subcommand = remaining.first().map(|s| s.as_str()).unwrap_or("");
-
-    if subcommand != "catalog" {
-        let msg = "Usage: red inspect catalog --path <FILE> [--at <SEQ>]";
-        if json_mode {
-            json_error("inspect", msg);
-        }
-        eprintln!("{msg}");
-        std::process::exit(1);
+    if remaining.first().map(String::as_str).unwrap_or("") != "catalog" {
+        fail_with(
+            "inspect",
+            json_mode,
+            "",
+            "Usage: red inspect catalog --path <FILE> [--at <SEQ>]",
+        );
     }
 
-    let path = match flag_string(flags, "path").filter(|p| !p.is_empty()) {
-        Some(p) => p,
-        None => {
-            let msg = "inspect catalog requires --path <FILE>";
-            if json_mode {
-                json_error("inspect.catalog", msg);
-            }
-            eprintln!("error: {msg}");
-            std::process::exit(1);
-        }
+    let Some(path) = flag_nonempty(flags, "path") else {
+        fail_error("inspect.catalog", json_mode, "inspect catalog requires --path <FILE>");
     };
 
     let data_path = PathBuf::from(&path);
-    let at_seq = flag_string(flags, "at")
-        .filter(|v| !v.is_empty())
-        .map(|v| v.parse::<u64>())
-        .transpose();
-    let at_seq = match at_seq {
-        Ok(opt) => opt,
-        Err(err) => {
-            let msg = format!("--at must be a non-negative integer: {err}");
-            if json_mode {
-                json_error("inspect.catalog", &msg);
-            }
-            eprintln!("error: {msg}");
-            std::process::exit(1);
-        }
-    };
+    let at_seq = or_fail_error(
+        flag_nonempty(flags, "at")
+            .map(|v| {
+                v.parse::<u64>()
+                    .map_err(|err| format!("--at must be a non-negative integer: {err}"))
+            })
+            .transpose(),
+        "inspect.catalog",
+        json_mode,
+    );
 
     let metadata = match at_seq {
         Some(seq) => {
             let journal_path =
                 reddb::PhysicalMetadataFile::metadata_journal_path_for(&data_path, seq);
             if !journal_path.exists() {
-                let msg = format!(
-                    "catalog snapshot for seq={seq} not available (journal missing: {})",
-                    journal_path.display()
+                fail_error(
+                    "inspect.catalog",
+                    json_mode,
+                    &format!(
+                        "catalog snapshot for seq={seq} not available (journal missing: {})",
+                        journal_path.display()
+                    ),
                 );
-                if json_mode {
-                    json_error("inspect.catalog", &msg);
-                }
-                eprintln!("error: {msg}");
-                std::process::exit(1);
             }
-            match reddb::PhysicalMetadataFile::load_from_binary_path(&journal_path) {
-                Ok(meta) => meta,
-                Err(err) => {
-                    let msg = format!("failed to load journal {}: {err}", journal_path.display());
-                    if json_mode {
-                        json_error("inspect.catalog", &msg);
-                    }
-                    eprintln!("error: {msg}");
-                    std::process::exit(1);
-                }
-            }
+            or_fail_error(
+                reddb::PhysicalMetadataFile::load_from_binary_path(&journal_path)
+                    .map_err(|err| format!("failed to load journal {}: {err}", journal_path.display())),
+                "inspect.catalog",
+                json_mode,
+            )
         }
-        None => match reddb::PhysicalMetadataFile::load_for_data_path(&data_path) {
-            Ok(meta) => meta,
-            Err(err) => {
-                let msg = format!("failed to load catalog for {path}: {err}");
-                if json_mode {
-                    json_error("inspect.catalog", &msg);
-                }
-                eprintln!("error: {msg}");
-                std::process::exit(1);
-            }
-        },
+        None => or_fail_error(
+            reddb::PhysicalMetadataFile::load_for_data_path(&data_path)
+                .map_err(|err| format!("failed to load catalog for {path}: {err}")),
+            "inspect.catalog",
+            json_mode,
+        ),
     };
 
     let pretty = metadata.to_json_value().to_string_pretty();
@@ -5609,10 +4679,7 @@ fn operator_http_client(
     bind: &str,
     token: Option<&str>,
 ) -> Result<(tokio::runtime::Runtime, HttpClient), String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|err| format!("failed to build async runtime: {err}"))?;
+    let runtime = current_thread_rt("failed to build async runtime")?;
     let base_url = if bind.contains("://") {
         bind.trim_end_matches('/').to_string()
     } else {
@@ -5650,13 +4717,11 @@ impl OperatorClient {
     /// Terminates the process when the handle cannot be built at all.
     fn get(&self, command: &str, json_mode: bool) -> &(tokio::runtime::Runtime, HttpClient) {
         self.handle.get_or_init(|| {
-            operator_http_client(&self.bind, self.token.as_deref()).unwrap_or_else(|err| {
-                if json_mode {
-                    json_error(command, &err);
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            })
+            or_fail_error(
+                operator_http_client(&self.bind, self.token.as_deref()),
+                command,
+                json_mode,
+            )
         })
     }
 }
@@ -5672,8 +4737,9 @@ fn run_admin_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
     match subcommand {
         "cache" => run_admin_cache_command(&client, json_mode, &args),
         "collections" => run_admin_collections_command(flags, &client, json_mode, &args),
-        "indices" => run_admin_indices_command(flags, &client, json_mode, &args),
-        "policies" => run_admin_policies_command(flags, &client, json_mode, &args),
+        "indices" | "policies" => {
+            run_admin_catalog_list_command(subcommand, flags, &client, json_mode, &args)
+        }
         "query" => run_admin_query_command(flags, &client, json_mode, &args),
         _ => {
             if json_mode {
@@ -5682,24 +4748,22 @@ fn run_admin_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
                     "{\"subcommands\":[\"cache\",\"collections\",\"indices\",\"policies\",\"query\"],\"message\":\"use a subcommand, e.g. red admin collections list\"}",
                 );
             } else {
-                println!("Usage: red admin <subcommand>");
-                println!();
-                println!("Subcommands:");
-                println!("  cache        Blob cache admin operations");
-                println!("  collections  Collection catalog queries via red.collections/red.columns/red.stats");
-                println!("  indices      Index catalog queries via red.indices");
-                println!("  policies     Policy catalog queries via red.policies");
-                println!("  query        Run a native SQL catalog query via /query");
-                println!();
-                println!("Flags:");
-                println!("  --bind <addr>   Server HTTP address (default: 127.0.0.1:5000, env: REDDB_BIND_ADDR)");
-                println!("  --token <tok>   Admin bearer token (env: RED_ADMIN_TOKEN)");
-                println!("  --json          JSON output");
-                println!("  --csv           CSV output for tabular commands");
-                println!("  --limit <n>     Limit rows for list/stats/query commands");
-                println!(
-                    "  --no-color      Accepted for compatibility; admin output is never colored"
-                );
+                print!(concat!(
+                    "Usage: red admin <subcommand>\n\n",
+                    "Subcommands:\n",
+                    "  cache        Blob cache admin operations\n",
+                    "  collections  Collection catalog queries via red.collections/red.columns/red.stats\n",
+                    "  indices      Index catalog queries via red.indices\n",
+                    "  policies     Policy catalog queries via red.policies\n",
+                    "  query        Run a native SQL catalog query via /query\n\n",
+                    "Flags:\n",
+                    "  --bind <addr>   Server HTTP address (default: 127.0.0.1:5000, env: REDDB_BIND_ADDR)\n",
+                    "  --token <tok>   Admin bearer token (env: RED_ADMIN_TOKEN)\n",
+                    "  --json          JSON output\n",
+                    "  --csv           CSV output for tabular commands\n",
+                    "  --limit <n>     Limit rows for list/stats/query commands\n",
+                    "  --no-color      Accepted for compatibility; admin output is never colored\n",
+                ));
             }
         }
     }
@@ -5721,7 +4785,7 @@ fn run_admin_collections_command(
             if !flag_bool(flags, "include-internal") {
                 filters.push("internal = false".to_string());
             }
-            if let Some(model) = flag_string(flags, "type").filter(|value| !value.is_empty()) {
+            if let Some(model) = flag_nonempty(flags, "type") {
                 filters.push(format!("model = '{}'", sql_string_literal(&model)));
             }
             let mut sql = "SELECT * FROM red.collections".to_string();
@@ -5787,11 +4851,7 @@ fn run_admin_collections_command(
                 client,
                 &sql,
                 name,
-                if subcommand == "drop" {
-                    "dropped"
-                } else {
-                    "truncated"
-                },
+                if subcommand == "drop" { "dropped" } else { "truncated" },
                 json_mode,
             );
         }
@@ -5802,82 +4862,51 @@ fn run_admin_collections_command(
                     "{\"subcommands\":[\"list\",\"show\",\"stats\",\"drop\",\"truncate\"]}",
                 );
             } else {
-                println!("Usage: red admin collections <list|show|stats|drop|truncate> [args]");
-                println!();
-                println!("Subcommands:");
-                println!("  list [--type table|queue|vector|document|timeseries|graph|kv] [--include-internal]");
-                println!("  show <name>");
-                println!("  stats [<name>]");
-                println!("  drop <name> [--if-exists] [--yes]");
-                println!("  truncate <name> [--if-exists]");
-                println!();
-                println!("Flags: --json --csv --limit <n> --no-color --bind <addr> --token <tok>");
+                print!(concat!(
+                    "Usage: red admin collections <list|show|stats|drop|truncate> [args]\n\n",
+                    "Subcommands:\n",
+                    "  list [--type table|queue|vector|document|timeseries|graph|kv] [--include-internal]\n",
+                    "  show <name>\n",
+                    "  stats [<name>]\n",
+                    "  drop <name> [--if-exists] [--yes]\n",
+                    "  truncate <name> [--if-exists]\n\n",
+                    "Flags: --json --csv --limit <n> --no-color --bind <addr> --token <tok>\n",
+                ));
             }
         }
     }
 }
 
-fn run_admin_indices_command(
+fn run_admin_catalog_list_command(
+    group: &str,
     flags: &HashMap<String, FlagValue>,
     client: &OperatorClient,
     json_mode: bool,
     args: &[&str],
 ) {
     if args.first().copied().unwrap_or("help") != "list" {
-        admin_catalog_usage("indices", json_mode);
+        if json_mode {
+            json_ok(&format!("admin.{group}"), "{\"subcommands\":[\"list\"]}");
+        } else {
+            println!("Usage: red admin {group} list [--collection <name>]");
+            println!("Flags: --json --csv --limit <n> --no-color --bind <addr> --token <tok>");
+        }
         return;
     }
-    let mut sql = "SELECT * FROM red.indices".to_string();
-    if let Some(collection) = flag_string(flags, "collection").filter(|value| !value.is_empty()) {
+    let mut sql = format!("SELECT * FROM red.{group}");
+    if let Some(collection) = flag_nonempty(flags, "collection") {
         sql.push_str(" WHERE collection = '");
         sql.push_str(&sql_string_literal(&collection));
         sql.push('\'');
     }
     push_limit(&mut sql, flags);
     emit_admin_query_result(
-        "admin.indices.list",
+        &format!("admin.{group}.list"),
         client,
         &sql,
         admin_output_format(flags, json_mode),
         json_mode,
     );
-}
-
-fn run_admin_policies_command(
-    flags: &HashMap<String, FlagValue>,
-    client: &OperatorClient,
-    json_mode: bool,
-    args: &[&str],
-) {
-    if args.first().copied().unwrap_or("help") != "list" {
-        admin_catalog_usage("policies", json_mode);
-        return;
-    }
-    let mut sql = "SELECT * FROM red.policies".to_string();
-    if let Some(collection) = flag_string(flags, "collection").filter(|value| !value.is_empty()) {
-        sql.push_str(" WHERE collection = '");
-        sql.push_str(&sql_string_literal(&collection));
-        sql.push('\'');
-    }
-    push_limit(&mut sql, flags);
-    emit_admin_query_result(
-        "admin.policies.list",
-        client,
-        &sql,
-        admin_output_format(flags, json_mode),
-        json_mode,
-    );
-}
-
-/// Usage block for the single-subcommand catalog groups (`indices`,
-/// `policies`). `--json` gets the machine envelope, not the human text.
-fn admin_catalog_usage(group: &str, json_mode: bool) {
-    if json_mode {
-        json_ok(&format!("admin.{group}"), "{\"subcommands\":[\"list\"]}");
-        return;
-    }
-    println!("Usage: red admin {group} list [--collection <name>]");
-    println!("Flags: --json --csv --limit <n> --no-color --bind <addr> --token <tok>");
 }
 
 fn run_admin_query_command(
@@ -5929,10 +4958,7 @@ fn sql_string_literal(value: &str) -> String {
 }
 
 fn push_limit(sql: &mut String, flags: &HashMap<String, FlagValue>) {
-    let Some(limit) = flag_string(flags, "limit")
-        .filter(|value| !value.is_empty())
-        .and_then(|value| value.parse::<u64>().ok())
-    else {
+    let Some(limit) = flag_parse::<u64>(flags, "limit") else {
         return;
     };
     if !sql.to_ascii_lowercase().contains(" limit ") {
@@ -5949,18 +4975,10 @@ fn emit_admin_query_result(
     json_mode: bool,
 ) {
     let (runtime, http) = client.get(command, json_mode);
-    match runtime.block_on(http.query(sql)) {
-        Ok(result) => std::io::stdout()
-            .write_all(&format_query_result(&result, format))
-            .expect("write stdout"),
-        Err(err) => {
-            if json_mode {
-                json_error(command, &err.to_string());
-            }
-            eprintln!("error: {err}");
-            std::process::exit(1);
-        }
-    }
+    let result = or_fail_error(runtime.block_on(http.query(sql)), command, json_mode);
+    std::io::stdout()
+        .write_all(&format_query_result(&result, format))
+        .expect("write stdout");
 }
 
 fn emit_admin_collection_show(
@@ -5972,40 +4990,23 @@ fn emit_admin_collection_show(
     let (runtime, http) = client.get("admin.collections.show", json_mode);
     let escaped = sql_string_literal(name);
     let queries = [
-        (
-            "collection",
-            format!("SELECT * FROM red.collections WHERE name = '{escaped}'"),
-        ),
-        (
-            "schema",
-            format!("SELECT * FROM red.columns WHERE collection = '{escaped}'"),
-        ),
-        (
-            "indices",
-            format!("SELECT * FROM red.indices WHERE collection = '{escaped}'"),
-        ),
-        (
-            "policies",
-            format!("SELECT * FROM red.policies WHERE collection = '{escaped}'"),
-        ),
-        (
-            "stats",
-            format!("SELECT * FROM red.stats WHERE collection = '{escaped}'"),
-        ),
+        ("collection", format!("SELECT * FROM red.collections WHERE name = '{escaped}'")),
+        ("schema", format!("SELECT * FROM red.columns WHERE collection = '{escaped}'")),
+        ("indices", format!("SELECT * FROM red.indices WHERE collection = '{escaped}'")),
+        ("policies", format!("SELECT * FROM red.policies WHERE collection = '{escaped}'")),
+        ("stats", format!("SELECT * FROM red.stats WHERE collection = '{escaped}'")),
     ];
-    let mut sections = Vec::new();
-    for (label, sql) in queries {
-        match runtime.block_on(http.query(&sql)) {
-            Ok(result) => sections.push((label, result)),
-            Err(err) => {
-                if json_mode {
-                    json_error("admin.collections.show", &err.to_string());
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            }
-        }
-    }
+    let sections: Vec<_> = queries
+        .into_iter()
+        .map(|(label, sql)| {
+            let result = or_fail_error(
+                runtime.block_on(http.query(&sql)),
+                "admin.collections.show",
+                json_mode,
+            );
+            (label, result)
+        })
+        .collect();
 
     if format == RowFormat::Json {
         print!("{{");
@@ -6094,34 +5095,31 @@ fn admin_execute_ddl_command(
     json_mode: bool,
 ) {
     let (runtime, http) = client.get(command, json_mode);
-    match runtime.block_on(http.query(sql)) {
-        Ok(result) => {
-            if json_mode {
-                println!(
-                    "{{\"ok\":true,\"command\":\"{command}\",\"collection\":\"{}\",\"affected_rows\":{}}}",
-                    json_escape(name),
-                    result.affected,
-                );
-            } else {
-                println!(
-                    "Collection '{name}' {verb}. ({} rows affected)",
-                    result.affected
-                );
-            }
-        }
-        Err(err) => {
-            if json_mode {
-                json_error(command, &err.to_string());
-            }
-            eprintln!("error: {err}");
-            std::process::exit(1);
-        }
+    let result = or_fail_error(runtime.block_on(http.query(sql)), command, json_mode);
+    if json_mode {
+        println!(
+            "{{\"ok\":true,\"command\":\"{command}\",\"collection\":\"{}\",\"affected_rows\":{}}}",
+            json_escape(name),
+            result.affected,
+        );
+    } else {
+        println!(
+            "Collection '{name}' {verb}. ({} rows affected)",
+            result.affected
+        );
     }
 }
+
 fn run_admin_cache_command(client: &OperatorClient, json_mode: bool, args: &[&str]) {
     let subcommand = args.first().copied().unwrap_or("help");
     let sub_args = args.get(1..).unwrap_or_default();
     let command = format!("admin.cache.{subcommand}");
+    let find_arg = |name: &str| {
+        sub_args
+            .windows(2)
+            .find(|pair| pair[0] == name)
+            .map(|pair| pair[1])
+    };
     // Text mode announces what happened before echoing the server body.
     let mut prelude: Option<String> = None;
     let result = match subcommand {
@@ -6145,76 +5143,40 @@ fn run_admin_cache_command(client: &OperatorClient, json_mode: bool, args: &[&st
             runtime.block_on(http.post_json("/admin/blob_cache/flush_namespace", &body))
         }
         "sweep" => {
-            let value = |name: &str| {
-                sub_args
-                    .windows(2)
-                    .find(|pair| pair[0] == name)
-                    .and_then(|pair| pair[1].parse::<u64>().ok())
-            };
             let mut fields = Vec::new();
-            if let Some(limit) = value("--limit-entries") {
-                fields.push(("limit_entries", JsonValue::number(limit as f64)));
-            }
-            if let Some(limit) = value("--limit-millis") {
-                fields.push(("limit_millis", JsonValue::number(limit as f64)));
+            for (flag, field) in [
+                ("--limit-entries", "limit_entries"),
+                ("--limit-millis", "limit_millis"),
+            ] {
+                if let Some(limit) = find_arg(flag).and_then(|v| v.parse::<u64>().ok()) {
+                    fields.push((field, JsonValue::number(limit as f64)));
+                }
             }
             prelude = Some("sweep complete".to_string());
             let (runtime, http) = client.get(&command, json_mode);
             runtime.block_on(http.post_json("/admin/blob_cache/sweep", &JsonValue::object(fields)))
         }
         "compare-and-set" => {
-            let value = |name: &str| {
-                sub_args
-                    .windows(2)
-                    .find(|pair| pair[0] == name)
-                    .map(|pair| pair[1])
+            const USAGE: &str =
+                "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE";
+            let require = |opt: Option<&str>, msg: &str| {
+                opt.unwrap_or_else(|| admin_usage_error(&command, msg, USAGE, json_mode))
             };
-            let namespace = value("--namespace").unwrap_or_else(|| {
-                admin_usage_error(
-                    "admin.cache.compare-and-set",
-                    "--namespace is required",
-                    "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE",
-                    json_mode,
-                )
-            });
-            let key = value("--key").unwrap_or_else(|| {
-                admin_usage_error(
-                    "admin.cache.compare-and-set",
-                    "--key is required",
-                    "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE",
-                    json_mode,
-                )
-            });
-            let new_version = value("--new-version")
-                .and_then(|value| value.parse::<u64>().ok())
+            let namespace = require(find_arg("--namespace"), "--namespace is required");
+            let key = require(find_arg("--key"), "--key is required");
+            let new_version = find_arg("--new-version")
+                .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or_else(|| {
-                    admin_usage_error(
-                        "admin.cache.compare-and-set",
-                        "--new-version (u64) is required",
-                        "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE",
-                        json_mode,
-                    )
+                    admin_usage_error(&command, "--new-version (u64) is required", USAGE, json_mode)
                 });
-            let value_path = value("--value").unwrap_or_else(|| {
-                admin_usage_error(
-                    "admin.cache.compare-and-set",
-                    "--value FILE is required",
-                    "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE",
-                    json_mode,
-                )
-            });
-            let bytes = std::fs::read(value_path).unwrap_or_else(|err| {
-                if json_mode {
-                    json_error(
-                        "admin.cache.compare-and-set",
-                        &format!("failed to read {value_path}: {err}"),
-                    );
-                }
-                eprintln!("error: failed to read {value_path}: {err}");
-                std::process::exit(1);
-            });
-            let expected_version =
-                value("--expected-version").and_then(|value| value.parse::<u64>().ok());
+            let value_path = require(find_arg("--value"), "--value FILE is required");
+            let bytes = or_fail_error(
+                std::fs::read(value_path)
+                    .map_err(|err| format!("failed to read {value_path}: {err}")),
+                &command,
+                json_mode,
+            );
+            let expected_version = find_arg("--expected-version").and_then(|v| v.parse::<u64>().ok());
             let (runtime, http) = client.get(&command, json_mode);
             runtime.block_on(http.blob_cache_compare_and_set(
                 namespace,
@@ -6231,34 +5193,27 @@ fn run_admin_cache_command(client: &OperatorClient, json_mode: bool, args: &[&st
                     "{\"subcommands\":[\"stats\",\"flush-namespace\",\"sweep\",\"compare-and-set\"]}",
                 );
             } else {
-                println!("Usage: red admin cache <subcommand>");
-                println!();
-                println!("Subcommands:");
-                println!("  stats                          GET /admin/blob_cache/stats");
-                println!("  flush-namespace <ns>           POST /admin/blob_cache/flush_namespace");
-                println!("  sweep [--limit-entries N]      POST /admin/blob_cache/sweep");
-                println!("        [--limit-millis N]");
-                println!("  compare-and-set                POST /admin/cache/compare-and-set");
-                println!("    --namespace ns --key k");
-                println!("    --new-version V --value <file>");
-                println!("    [--expected-version V]");
-                println!();
-                println!("Env vars:");
-                println!("  REDDB_BIND_ADDR   Server HTTP address (overrides --bind)");
-                println!("  RED_ADMIN_TOKEN   Admin bearer token (overrides --token)");
+                print!(concat!(
+                    "Usage: red admin cache <subcommand>\n\n",
+                    "Subcommands:\n",
+                    "  stats                          GET /admin/blob_cache/stats\n",
+                    "  flush-namespace <ns>           POST /admin/blob_cache/flush_namespace\n",
+                    "  sweep [--limit-entries N]      POST /admin/blob_cache/sweep\n",
+                    "        [--limit-millis N]\n",
+                    "  compare-and-set                POST /admin/cache/compare-and-set\n",
+                    "    --namespace ns --key k\n",
+                    "    --new-version V --value <file>\n",
+                    "    [--expected-version V]\n\n",
+                    "Env vars:\n",
+                    "  REDDB_BIND_ADDR   Server HTTP address (overrides --bind)\n",
+                    "  RED_ADMIN_TOKEN   Admin bearer token (overrides --token)\n",
+                ));
             }
             return;
         }
     };
 
-    let body = result.unwrap_or_else(|err| {
-        if json_mode {
-            json_error(&command, &err.to_string());
-        }
-        eprintln!("error: {err}");
-        std::process::exit(1);
-    });
-
+    let body = or_fail_error(result, &command, json_mode);
     if json_mode {
         print!("{body}");
         return;
@@ -6303,7 +5258,7 @@ fn format_cache_stats_pretty(body: &str) -> String {
         let mut out = format!("{:<30} {}\n{}\n", "Metric", "Value", "-".repeat(50));
         for (key, label) in fields {
             if let Some(val) = obj.get(*key) {
-                out.push_str(&format!("{:<30} {}\n", label, val));
+                out.push_str(&format!("{label:<30} {val}\n"));
             }
         }
         out
@@ -6311,6 +5266,7 @@ fn format_cache_stats_pretty(body: &str) -> String {
         format!("{body}\n")
     }
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum DoctorSeverity {
     Ok,
@@ -6341,20 +5297,24 @@ struct DoctorCheck {
     detail: String,
 }
 
-/// Pull a numeric metric line out of a Prometheus exposition body.
-/// Returns the first match for `metric_name<labels?> <value>`.
-fn parse_prom_metric(body: &str, metric_name: &str) -> Option<f64> {
+fn parse_prom_metric_matching(body: &str, metric_name: &str, label_needle: Option<&str>) -> Option<f64> {
     for line in body.lines() {
         if line.starts_with('#') || line.is_empty() {
             continue;
         }
         let head = line.split_whitespace().next()?;
         let name = head.split('{').next().unwrap_or(head);
-        if name == metric_name {
+        if name == metric_name && label_needle.is_none_or(|needle| head.contains(needle)) {
             return line.split_whitespace().last().and_then(|v| v.parse().ok());
         }
     }
     None
+}
+
+/// Pull a numeric metric line out of a Prometheus exposition body.
+/// Returns the first match for `metric_name<labels?> <value>`.
+fn parse_prom_metric(body: &str, metric_name: &str) -> Option<f64> {
+    parse_prom_metric_matching(body, metric_name, None)
 }
 
 fn parse_prom_metric_with_label(
@@ -6364,44 +5324,19 @@ fn parse_prom_metric_with_label(
     label_value: &str,
 ) -> Option<f64> {
     let needle = format!("{label_key}=\"{label_value}\"");
-    for line in body.lines() {
-        if line.starts_with('#') || line.is_empty() {
-            continue;
-        }
-        let head = line.split_whitespace().next()?;
-        let name = head.split('{').next().unwrap_or(head);
-        if name == metric_name && head.contains(&needle) {
-            return line.split_whitespace().last().and_then(|v| v.parse().ok());
-        }
-    }
-    None
+    parse_prom_metric_matching(body, metric_name, Some(&needle))
 }
 
-/// PLAN.md Phase 5.5 — `red doctor`: hit /admin/status + /metrics
-/// against a running server, evaluate operator thresholds, print a
-/// rollup, and exit 0/1/2. The check set covers the signals
-/// dashboards alert on (backup age, WAL archive lag, lease state,
-/// replica apply health).
 /// Dispatcher for `red bootstrap`. Returns the process exit code.
 fn run_bootstrap_command(flags: &HashMap<String, FlagValue>) -> i32 {
     use reddb::cli::bootstrap::{render_success, run, BootstrapArgs};
 
     let json_mode = wants_json(flags);
-
-    let path = match flag_string(flags, "path").filter(|s| !s.is_empty()) {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let msg = "bootstrap requires --path <FILE>";
-            if json_mode {
-                json_error("bootstrap", msg);
-            }
-            eprintln!("error: {msg}");
-            return 2;
-        }
+    let Some(path) = flag_nonempty(flags, "path").map(PathBuf::from) else {
+        return fail_status("bootstrap", json_mode, "error: ", "bootstrap requires --path <FILE>", 2);
     };
 
-    let username = flag_string(flags, "username")
-        .filter(|s| !s.is_empty())
+    let username = flag_nonempty(flags, "username")
         .or_else(|| std::env::var("REDDB_USERNAME").ok())
         .unwrap_or_default();
 
@@ -6409,7 +5344,7 @@ fn run_bootstrap_command(flags: &HashMap<String, FlagValue>) -> i32 {
         path,
         vault: flag_bool(flags, "vault"),
         username,
-        password: flag_string(flags, "password").filter(|s| !s.is_empty()),
+        password: flag_nonempty(flags, "password"),
         password_stdin: flag_bool(flags, "password-stdin"),
         print_certificate: flag_bool(flags, "print-certificate"),
         json: json_mode,
@@ -6417,10 +5352,7 @@ fn run_bootstrap_command(flags: &HashMap<String, FlagValue>) -> i32 {
 
     match run(args) {
         Ok(outcome) => {
-            // BootstrapArgs is moved into run(); rebuild a thin view
-            // for render_success. Keeping this local avoids cloning
-            // the password into the outcome.
-            let render_args = reddb::cli::bootstrap::BootstrapArgs {
+            let render_args = BootstrapArgs {
                 path: PathBuf::new(),
                 vault: true,
                 username: outcome.username.clone(),
@@ -6432,68 +5364,57 @@ fn run_bootstrap_command(flags: &HashMap<String, FlagValue>) -> i32 {
             render_success(&outcome, &render_args);
             0
         }
-        Err(err) => {
-            if json_mode {
-                json_error("bootstrap", &err);
-            }
-            eprintln!("bootstrap error: {err}");
-            1
-        }
+        Err(err) => fail_status("bootstrap", json_mode, "bootstrap error: ", &err, 1),
     }
 }
 
+/// `red doctor`: hit /admin/status + /metrics against a running server,
+/// evaluate operator thresholds, print a rollup, and exit 0/1/2.
 fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
     let json_mode = wants_json(&result.flags);
     let bind = flag_string(&result.flags, "bind").unwrap_or_else(|| "127.0.0.1:5000".to_string());
     let token = admin_token_from_flags_or_env(&result.flags);
 
-    let backup_warn: f64 = flag_string(&result.flags, "backup-age-warn-secs")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(600.0);
-    let backup_crit: f64 = flag_string(&result.flags, "backup-age-crit-secs")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(3600.0);
-    let wal_warn: f64 = flag_string(&result.flags, "wal-lag-warn")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1000.0);
-    let wal_crit: f64 = flag_string(&result.flags, "wal-lag-crit")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(10000.0);
+    let flag_f64 = |key: &str, default: f64| flag_parse(&result.flags, key).unwrap_or(default);
+    let backup_warn = flag_f64("backup-age-warn-secs", 600.0);
+    let backup_crit = flag_f64("backup-age-crit-secs", 3600.0);
+    let wal_warn = flag_f64("wal-lag-warn", 1000.0);
+    let wal_crit = flag_f64("wal-lag-crit", 10000.0);
 
     let mut checks: Vec<DoctorCheck> = Vec::new();
+    let mut push = |name: &'static str, severity: DoctorSeverity, detail: String| {
+        checks.push(DoctorCheck { name, severity, detail });
+    };
+    let threshold = |val: f64, warn: f64, crit: f64| {
+        if val >= crit {
+            DoctorSeverity::Crit
+        } else if val >= warn {
+            DoctorSeverity::Warn
+        } else {
+            DoctorSeverity::Ok
+        }
+    };
     let driver = operator_http_client(&bind, token.as_deref());
 
-    // 1) Server reachability via /metrics (also catches admin-token
-    // misconfiguration since /metrics is gated when token is set), so the
-    // probe reports the HTTP status rather than a generic request failure.
+    // 1) Server reachability via /metrics.
     let metrics = match &driver {
         Ok((runtime, client)) => match runtime.block_on(client.get_text_with_status("/metrics")) {
             Ok((200, body)) => Some(body),
             Ok((status, _)) => {
-                checks.push(DoctorCheck {
-                    name: "reachability",
-                    severity: DoctorSeverity::Crit,
-                    detail: format!(
-                        "GET /metrics returned HTTP {status} (token mismatch or service down)"
-                    ),
-                });
+                push(
+                    "reachability",
+                    DoctorSeverity::Crit,
+                    format!("GET /metrics returned HTTP {status} (token mismatch or service down)"),
+                );
                 None
             }
             Err(err) => {
-                checks.push(DoctorCheck {
-                    name: "reachability",
-                    severity: DoctorSeverity::Crit,
-                    detail: format!("connect to {bind} failed: {err}"),
-                });
+                push("reachability", DoctorSeverity::Crit, format!("connect to {bind} failed: {err}"));
                 None
             }
         },
         Err(err) => {
-            checks.push(DoctorCheck {
-                name: "reachability",
-                severity: DoctorSeverity::Crit,
-                detail: format!("connect to {bind} failed: {err}"),
-            });
+            push("reachability", DoctorSeverity::Crit, format!("connect to {bind} failed: {err}"));
             None
         }
     };
@@ -6509,79 +5430,49 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
             })
     });
     if status_json.is_none() {
-        checks.push(DoctorCheck {
-            name: "admin_status",
-            severity: DoctorSeverity::Warn,
-            detail: "GET /admin/status not parseable; downstream checks rely on /metrics only"
-                .to_string(),
-        });
+        push(
+            "admin_status",
+            DoctorSeverity::Warn,
+            "GET /admin/status not parseable; downstream checks rely on /metrics only".to_string(),
+        );
     }
 
-    // 3) Backup age.
+    // 3) Backup age, 4) WAL archive lag, 8) Normal-KV counters.
     if let Some(body) = &metrics {
         if let Some(age) = parse_prom_metric(body, "reddb_backup_age_seconds") {
-            let sev = if age >= backup_crit {
-                DoctorSeverity::Crit
-            } else if age >= backup_warn {
-                DoctorSeverity::Warn
-            } else {
-                DoctorSeverity::Ok
-            };
-            checks.push(DoctorCheck {
-                name: "backup_age",
-                severity: sev,
-                detail: format!(
-                    "{age:.0}s since last successful backup (warn={backup_warn}s crit={backup_crit}s)"
-                ),
-            });
+            push(
+                "backup_age",
+                threshold(age, backup_warn, backup_crit),
+                format!("{age:.0}s since last successful backup (warn={backup_warn}s crit={backup_crit}s)"),
+            );
         } else {
-            checks.push(DoctorCheck {
-                name: "backup_age",
-                severity: DoctorSeverity::Warn,
-                detail: "no successful backup recorded yet (reddb_backup_age_seconds absent)"
-                    .to_string(),
-            });
+            push(
+                "backup_age",
+                DoctorSeverity::Warn,
+                "no successful backup recorded yet (reddb_backup_age_seconds absent)".to_string(),
+            );
         }
-    }
-
-    // 4) WAL archive lag.
-    if let Some(body) = &metrics {
         if let Some(lag) = parse_prom_metric(body, "reddb_wal_archive_lag_records") {
-            let sev = if lag >= wal_crit {
-                DoctorSeverity::Crit
-            } else if lag >= wal_warn {
-                DoctorSeverity::Warn
-            } else {
-                DoctorSeverity::Ok
-            };
-            checks.push(DoctorCheck {
-                name: "wal_archive_lag",
-                severity: sev,
-                detail: format!(
+            push(
+                "wal_archive_lag",
+                threshold(lag, wal_warn, wal_crit),
+                format!(
                     "{lag:.0} records between current LSN and last archived (warn={wal_warn} crit={wal_crit})"
                 ),
-            });
+            );
         }
     }
 
-    // 5) Writer lease state — `not_held` is critical when the role is
-    // primary (silent split-brain risk). `not_required` is fine.
+    // 5) Writer lease state, 6) Replica apply health, 7) Read-only flag.
     if let Some(json) = &status_json {
         if let Some(lease) = json.get("writer_lease").and_then(|v| v.as_str()) {
-            let sev = match lease {
-                "not_held" => DoctorSeverity::Crit,
-                _ => DoctorSeverity::Ok,
+            let sev = if lease == "not_held" {
+                DoctorSeverity::Crit
+            } else {
+                DoctorSeverity::Ok
             };
-            checks.push(DoctorCheck {
-                name: "writer_lease",
-                severity: sev,
-                detail: format!("lease state: {lease}"),
-            });
+            push("writer_lease", sev, format!("lease state: {lease}"));
         }
-    }
-
-    // 6) Replica apply health (replica only).
-    if let Some(json) = &status_json {
         if let Some(health) = json
             .get("replica")
             .and_then(|v| v.get("apply_health"))
@@ -6592,46 +5483,35 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
                 "stalled_gap" | "divergence" => DoctorSeverity::Crit,
                 _ => DoctorSeverity::Warn,
             };
-            checks.push(DoctorCheck {
-                name: "replica_apply_health",
-                severity: sev,
-                detail: format!("replica apply state: {health}"),
-            });
+            push("replica_apply_health", sev, format!("replica apply state: {health}"));
+        }
+        if json.get("read_only").and_then(|v| v.as_bool()) == Some(true) {
+            push(
+                "read_only",
+                DoctorSeverity::Warn,
+                "instance is read-only; writes will be rejected".to_string(),
+            );
         }
     }
 
-    // 7) Read-only flag — informational. Surfaces as warn so an
-    // operator that didn't expect it sees it.
-    if let Some(json) = &status_json {
-        if let Some(true) = json.get("read_only").and_then(|v| v.as_bool()) {
-            checks.push(DoctorCheck {
-                name: "read_only",
-                severity: DoctorSeverity::Warn,
-                detail: "instance is read-only; writes will be rejected".to_string(),
-            });
-        }
-    }
-
-    // 8) Normal-KV operation counters — exposed as an OK check so
-    // `red doctor` output carries the same operator snapshot as /stats.
+    // 8) Normal-KV operation counters.
     if let Some(body) = &metrics {
-        let puts =
-            parse_prom_metric_with_label(body, "reddb_kv_ops_total", "verb", "put").unwrap_or(0.0);
-        let gets =
-            parse_prom_metric_with_label(body, "reddb_kv_ops_total", "verb", "get").unwrap_or(0.0);
-        let deletes = parse_prom_metric_with_label(body, "reddb_kv_ops_total", "verb", "delete")
-            .unwrap_or(0.0);
-        let incrs =
-            parse_prom_metric_with_label(body, "reddb_kv_ops_total", "verb", "incr").unwrap_or(0.0);
+        let kv = |verb: &str| {
+            parse_prom_metric_with_label(body, "reddb_kv_ops_total", "verb", verb).unwrap_or(0.0)
+        };
+        let puts = kv("put");
+        let gets = kv("get");
+        let deletes = kv("delete");
+        let incrs = kv("incr");
         let watch_active = parse_prom_metric(body, "reddb_kv_watch_streams_active").unwrap_or(0.0);
         let watch_drops = parse_prom_metric(body, "reddb_kv_watch_drops_total").unwrap_or(0.0);
-        checks.push(DoctorCheck {
-            name: "kv_stats",
-            severity: DoctorSeverity::Ok,
-            detail: format!(
+        push(
+            "kv_stats",
+            DoctorSeverity::Ok,
+            format!(
                 "puts={puts:.0} gets={gets:.0} deletes={deletes:.0} incrs={incrs:.0} watch_active={watch_active:.0} watch_drops={watch_drops:.0}"
             ),
-        });
+        );
     }
 
     let worst = checks
@@ -6641,20 +5521,21 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
         .unwrap_or(DoctorSeverity::Ok);
 
     if json_mode {
-        let mut buf = String::from("{\"checks\":[");
-        for (i, c) in checks.iter().enumerate() {
-            if i > 0 {
-                buf.push(',');
-            }
-            buf.push_str(&format!(
-                "{{\"name\":\"{}\",\"severity\":\"{}\",\"detail\":\"{}\"}}",
-                json_escape(c.name),
-                c.severity.label(),
-                json_escape(&c.detail)
-            ));
-        }
-        buf.push_str(&format!("],\"worst\":\"{}\"}}", worst.label()));
-        json_ok("doctor", &buf);
+        let items: Vec<String> = checks
+            .iter()
+            .map(|c| {
+                format!(
+                    "{{\"name\":\"{}\",\"severity\":\"{}\",\"detail\":\"{}\"}}",
+                    json_escape(c.name),
+                    c.severity.label(),
+                    json_escape(&c.detail)
+                )
+            })
+            .collect();
+        json_ok(
+            "doctor",
+            &format!("{{\"checks\":[{}],\"worst\":\"{}\"}}", items.join(","), worst.label()),
+        );
     } else {
         for c in &checks {
             let icon = match c.severity {
@@ -6678,127 +5559,48 @@ mod tests {
     use std::sync::{mpsc, Mutex, OnceLock};
     use std::thread;
 
-    struct OneReadThenPanic {
-        emitted: bool,
-    }
-
-    impl Read for OneReadThenPanic {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            assert!(!self.emitted, "restore input was read eagerly");
-            let line = b"{\"collection\":\"items\",\"fields\":{\"id\":\"1\"}}\n";
-            assert!(buf.len() >= line.len());
-            buf[..line.len()].copy_from_slice(line);
-            self.emitted = true;
-            Ok(line.len())
-        }
-    }
-
-    #[test]
-    fn restore_input_is_consumed_incrementally() {
-        let reader = OneReadThenPanic { emitted: false };
-        let mut lines = restore_input_lines(reader);
-
-        assert_eq!(
-            lines.next().expect("first line").expect("read line"),
-            r#"{"collection":"items","fields":{"id":"1"}}"#,
-        );
-    }
-
-    struct OneConfigLineThenError {
-        emitted: bool,
-    }
-
-    impl Read for OneConfigLineThenError {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.emitted {
-                return Err(io::Error::other("synthetic restore read failure"));
-            }
-            let line =
-                b"{\"collection\":\"red.config\",\"fields\":{\"key\":\"red.auth.enabled\"}}\n";
-            assert!(buf.len() >= line.len());
-            buf[..line.len()].copy_from_slice(line);
-            self.emitted = true;
-            Ok(line.len())
-        }
-    }
-
-    #[test]
-    fn restore_config_collision_scan_fails_closed_on_read_error() {
-        let error = restored_config_key_winners(OneConfigLineThenError { emitted: false })
-            .expect_err("a partial collision scan must not permit restore writes");
-
-        assert_eq!(error.kind(), io::ErrorKind::Other);
-        assert_eq!(error.to_string(), "synthetic restore read failure");
-    }
-
-    #[test]
-    fn doctor_parses_simple_metric_line() {
-        let body = "\
-# HELP reddb_uptime_seconds Seconds since boot.\n\
-# TYPE reddb_uptime_seconds gauge\n\
-reddb_uptime_seconds 12345.6\n";
-        assert_eq!(
-            parse_prom_metric(body, "reddb_uptime_seconds"),
-            Some(12345.6)
-        );
-    }
-
-    #[test]
-    fn doctor_parses_metric_with_labels() {
-        let body = "\
-# HELP reddb_writer_lease_state ...\n\
-# TYPE reddb_writer_lease_state gauge\n\
-reddb_writer_lease_state{state=\"held\"} 1\n";
-        assert_eq!(
-            parse_prom_metric(body, "reddb_writer_lease_state"),
-            Some(1.0)
-        );
-    }
-
-    #[test]
-    fn doctor_parses_metric_with_specific_label() {
-        let body = "\
-reddb_kv_ops_total{verb=\"put\"} 2\n\
-reddb_kv_ops_total{verb=\"get\"} 3\n";
-        assert_eq!(
-            parse_prom_metric_with_label(body, "reddb_kv_ops_total", "verb", "get"),
-            Some(3.0)
-        );
-    }
-
-    #[test]
-    fn doctor_returns_first_match_when_multiple_label_sets() {
-        let body = "\
-reddb_replica_lag_records{replica_id=\"a\"} 100\n\
-reddb_replica_lag_records{replica_id=\"b\"} 250\n";
-        assert_eq!(
-            parse_prom_metric(body, "reddb_replica_lag_records"),
-            Some(100.0)
-        );
-    }
-
-    #[test]
-    fn doctor_misses_unknown_metric() {
-        let body = "reddb_uptime_seconds 1\n";
-        assert_eq!(parse_prom_metric(body, "reddb_does_not_exist"), None);
-    }
-
-    #[test]
-    fn doctor_skips_help_and_type_lines() {
-        let body = "\
-# HELP reddb_uptime_seconds Time since boot.\n\
-# TYPE reddb_uptime_seconds gauge\n";
-        assert_eq!(parse_prom_metric(body, "reddb_uptime_seconds"), None);
-    }
-
-    #[test]
-    fn doctor_severity_orders_ok_warn_crit() {
-        assert!(DoctorSeverity::Ok < DoctorSeverity::Warn);
-        assert!(DoctorSeverity::Warn < DoctorSeverity::Crit);
-        assert_eq!(DoctorSeverity::Ok.exit_code(), 0);
-        assert_eq!(DoctorSeverity::Warn.exit_code(), 1);
-        assert_eq!(DoctorSeverity::Crit.exit_code(), 2);
-    }
+    const BIND_ENVS: &[&str] = &[
+        "REDDB_BIND_ADDR",
+        "REDDB_GRPC_BIND_ADDR",
+        "REDDB_HTTP_BIND_ADDR",
+        "REDDB_WIRE_BIND_ADDR",
+        "REDDB_DATA_PATH",
+        "REDDB_VAULT",
+    ];
+    const STORAGE_ENVS: &[&str] = &[
+        "REDDB_STORAGE_PRESET",
+        "REDDB_STORAGE_PROFILE",
+        "REDDB_DEPLOY_PROFILE",
+        "REDDB_STORAGE_PACKAGING",
+        "REDDB_REPLICA_COUNT",
+        "REDDB_MANAGED_BACKUP",
+        "REDDB_WAL_RETENTION",
+        "REDDB_TOPOLOGY",
+        "REDDB_NODE_ROLE",
+        "REDDB_PRIMARY_ADDR",
+        "REDDB_CONFIG_FILE",
+    ];
+    const AUTH_BOOTSTRAP_ENVS: &[&str] = &[
+        "REDDB_AUTH",
+        "REDDB_REQUIRE_AUTH",
+        "REDDB_VAULT",
+        "REDDB_PRESET",
+        "REDDB_BOOTSTRAP_PRESET",
+        "REDDB_BOOTSTRAP_MANIFEST",
+        "REDDB_USERNAME",
+        "REDDB_USERNAME_FILE",
+        "REDDB_PASSWORD",
+        "REDDB_PASSWORD_FILE",
+        "REDDB_WS_ALLOWED_ORIGINS",
+        "RED_WS_ALLOWED_ORIGINS",
+    ];
+    const HTTP_LIMIT_ENVS: &[&str] = &[
+        "REDDB_HTTP_MAX_HANDLERS",
+        "REDDB_HTTP_EXECUTION_WORKERS",
+        "REDDB_HTTP_HANDLER_TIMEOUT_MS",
+        "REDDB_HTTP_RETRY_AFTER_SECS",
+        "REDDB_HTTP_MAX_INFLIGHT_PER_PRINCIPAL",
+    ];
 
     fn bool_flag(value: bool) -> FlagValue {
         FlagValue::Bool(value)
@@ -6806,6 +5608,181 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
 
     fn str_flag(value: &str) -> FlagValue {
         FlagValue::Str(value.to_string())
+    }
+
+    fn flags_of(entries: &[(&str, FlagValue)]) -> HashMap<String, FlagValue> {
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect()
+    }
+
+    fn parse_cmd(cmd: &str, raw: &[&str]) -> cli::schema::SchemaResult {
+        let args: Vec<String> = raw.iter().map(|s| (*s).to_string()).collect();
+        let tokens = cli::token::tokenize(&args);
+        let parser = cli::schema::SchemaParser::new(cli::commands::flags_for_command(Some(cmd)));
+        let result = parser.parse(&tokens);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        result
+    }
+
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, &str)]) -> Self {
+            let mut dedup = BTreeMap::new();
+            for (key, value) in vars {
+                dedup.insert(*key, *value);
+            }
+            let saved = dedup
+                .into_iter()
+                .map(|(key, value)| {
+                    let prev = std::env::var(key).ok();
+                    unsafe { std::env::set_var(key, value) };
+                    (key, prev)
+                })
+                .collect();
+            Self { saved }
+        }
+
+        fn clear(keys: &[&'static str]) -> Self {
+            let mut dedup = BTreeMap::new();
+            for key in keys {
+                dedup.insert(*key, ());
+            }
+            let saved = dedup
+                .into_keys()
+                .map(|key| {
+                    let prev = std::env::var(key).ok();
+                    unsafe { std::env::remove_var(key) };
+                    (key, prev)
+                })
+                .collect();
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..).rev() {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(key, value) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
+            }
+        }
+    }
+
+    fn with_env<R>(
+        clear: &[&'static str],
+        set: &[(&'static str, &str)],
+        f: impl FnOnce() -> R,
+    ) -> R {
+        let _lock = env_lock().lock().unwrap();
+        let _clear = EnvGuard::clear(clear);
+        let _set = EnvGuard::set(set);
+        f()
+    }
+
+    fn with_server_env<R>(set: &[(&'static str, &str)], f: impl FnOnce() -> R) -> R {
+        let _lock = env_lock().lock().unwrap();
+        let _c1 = EnvGuard::clear(BIND_ENVS);
+        let _c2 = EnvGuard::clear(STORAGE_ENVS);
+        let _c3 = EnvGuard::clear(AUTH_BOOTSTRAP_ENVS);
+        let _set = EnvGuard::set(set);
+        f()
+    }
+
+    struct MockRestoreReader {
+        line: &'static [u8],
+        emitted: bool,
+        error_on_second: Option<&'static str>,
+    }
+
+    impl Read for MockRestoreReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.emitted {
+                if let Some(msg) = self.error_on_second {
+                    return Err(io::Error::other(msg));
+                }
+                panic!("restore input was read eagerly");
+            }
+            assert!(buf.len() >= self.line.len());
+            buf[..self.line.len()].copy_from_slice(self.line);
+            self.emitted = true;
+            Ok(self.line.len())
+        }
+    }
+
+    #[test]
+    fn restore_input_incremental_and_collision_scan_fail_closed() {
+        let mut lines = restore_input_lines(MockRestoreReader {
+            line: b"{\"collection\":\"items\",\"fields\":{\"id\":\"1\"}}\n",
+            emitted: false,
+            error_on_second: None,
+        });
+        assert_eq!(
+            lines.next().expect("first line").expect("read line"),
+            r#"{"collection":"items","fields":{"id":"1"}}"#,
+        );
+
+        let error = restored_config_key_winners(MockRestoreReader {
+            line: b"{\"collection\":\"red.config\",\"fields\":{\"key\":\"red.auth.enabled\"}}\n",
+            emitted: false,
+            error_on_second: Some("synthetic restore read failure"),
+        })
+        .expect_err("a partial collision scan must not permit restore writes");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "synthetic restore read failure");
+    }
+
+    #[test]
+    fn doctor_metric_parsing_and_severity_ordering() {
+        let cases = [
+            (
+                "# HELP reddb_uptime_seconds Seconds since boot.\n# TYPE reddb_uptime_seconds gauge\nreddb_uptime_seconds 12345.6\n",
+                "reddb_uptime_seconds",
+                Some(12345.6),
+            ),
+            (
+                "# HELP reddb_writer_lease_state ...\n# TYPE reddb_writer_lease_state gauge\nreddb_writer_lease_state{state=\"held\"} 1\n",
+                "reddb_writer_lease_state",
+                Some(1.0),
+            ),
+            (
+                "reddb_replica_lag_records{replica_id=\"a\"} 100\nreddb_replica_lag_records{replica_id=\"b\"} 250\n",
+                "reddb_replica_lag_records",
+                Some(100.0),
+            ),
+            ("reddb_uptime_seconds 1\n", "reddb_does_not_exist", None),
+            (
+                "# HELP reddb_uptime_seconds Time since boot.\n# TYPE reddb_uptime_seconds gauge\n",
+                "reddb_uptime_seconds",
+                None,
+            ),
+        ];
+        for (body, name, expected) in cases {
+            assert_eq!(parse_prom_metric(body, name), expected, "metric={name}");
+        }
+
+        let kv_body = "reddb_kv_ops_total{verb=\"put\"} 2\nreddb_kv_ops_total{verb=\"get\"} 3\n";
+        assert_eq!(
+            parse_prom_metric_with_label(kv_body, "reddb_kv_ops_total", "verb", "get"),
+            Some(3.0)
+        );
+
+        assert!(DoctorSeverity::Ok < DoctorSeverity::Warn);
+        assert!(DoctorSeverity::Warn < DoctorSeverity::Crit);
+        assert_eq!(DoctorSeverity::Ok.exit_code(), 0);
+        assert_eq!(DoctorSeverity::Warn.exit_code(), 1);
+        assert_eq!(DoctorSeverity::Crit.exit_code(), 2);
     }
 
     #[test]
@@ -6823,10 +5800,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         drop(pager);
         reddb::pager_zone_migration::revert_to_sidecars(&path).unwrap();
 
-        let flags = HashMap::from([(
-            "path".to_string(),
-            str_flag(path.to_string_lossy().as_ref()),
-        )]);
+        let flags = flags_of(&[("path", str_flag(path.to_string_lossy().as_ref()))]);
         assert_eq!(run_migrate_pager_zone_command(&flags), 0);
         assert!(path.with_extension("rdb.pre-migration").exists());
         assert!(!PathBuf::from(format!("{}-hdr", path.display())).exists());
@@ -6837,178 +5811,115 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
-
     #[test]
-    fn query_params_accept_short_p_alias() {
-        let args = vec![
-            "query".to_string(),
-            "SELECT $1, $2".to_string(),
-            "-p".to_string(),
-            "42".to_string(),
-            "-p=alice".to_string(),
-        ];
+    fn query_short_p_param_parsing() {
+        let args: Vec<String> = ["query", "SELECT $1, $2", "-p", "42", "-p=alice"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         let params = collect_query_params(&args).unwrap();
         assert_eq!(params[0], reddb_client::Value::Int(42));
         assert_eq!(params[1], reddb_client::Value::Text("alice".to_string()));
+
+        let parsed = parse_cmd("query", &["query", "SELECT $1", "-p", "42", "--path", "/tmp/data.rdb"]);
+        assert_eq!(parsed.flags.get("path").unwrap().as_str_value(), "/tmp/data.rdb");
+        assert_eq!(parsed.flags.get("param").unwrap().as_str_value(), "42");
     }
 
     #[test]
-    fn query_short_p_parses_as_param_not_path() {
-        let args = vec![
-            "query".to_string(),
-            "SELECT $1".to_string(),
-            "-p".to_string(),
-            "42".to_string(),
-            "--path".to_string(),
-            "/tmp/data.rdb".to_string(),
+    fn mcp_client_options_resolution_and_timeouts() {
+        with_env(&["REDDB_MCP_URI", "REDDB_MCP_TIMEOUT_S"], &[], || {
+            assert!(resolve_mcp_client_options(&HashMap::new()).unwrap().is_none());
+            let legacy_path = flags_of(&[("path", str_flag("/tmp/reddb-legacy.rdb"))]);
+            assert!(resolve_mcp_client_options(&legacy_path).unwrap().is_none());
+        });
+
+        with_env(
+            &["REDDB_MCP_TIMEOUT_S"],
+            &[("REDDB_MCP_URI", "file:///tmp/reddb-env.rdb")],
+            || {
+                let opts = resolve_mcp_client_options(&HashMap::new()).unwrap().unwrap();
+                assert!(matches!(
+                    opts.target,
+                    reddb_wire::ConnectionTarget::File { ref path }
+                        if path == &PathBuf::from("/tmp/reddb-env.rdb")
+                ));
+            },
+        );
+
+        with_env(&[], &[("REDDB_MCP_URI", "red://env.example:5050")], || {
+            let flags = flags_of(&[
+                ("uri", str_flag("file:///tmp/reddb-agent.rdb")),
+                ("url", str_flag("reds://url.example:5050")),
+            ]);
+            let opts = resolve_mcp_client_options(&flags).unwrap().unwrap();
+            assert!(matches!(
+                opts.target,
+                reddb_wire::ConnectionTarget::File { ref path }
+                    if path == &PathBuf::from("/tmp/reddb-agent.rdb")
+            ));
+        });
+
+        with_env(
+            &["REDDB_MCP_TIMEOUT_S"],
+            &[("REDDB_MCP_URI", "https://env.example:443")],
+            || {
+                let flags = flags_of(&[("url", str_flag("reds://user:pass@cli.example:5050"))]);
+                let opts = resolve_mcp_client_options(&flags).unwrap().unwrap();
+                assert_eq!(opts.redacted_uri, "reds://<redacted>:<redacted>@cli.example:5050");
+                assert_eq!(opts.timeout, Duration::from_secs(20));
+            },
+        );
+
+        with_env(
+            &[],
+            &[
+                ("REDDB_MCP_URI", "https://user:pass@env.example:443"),
+                ("REDDB_MCP_TIMEOUT_S", "7"),
+            ],
+            || {
+                let opts = resolve_mcp_client_options(&HashMap::new()).unwrap().unwrap();
+                assert_eq!(opts.redacted_uri, "https://<redacted>:<redacted>@env.example:443");
+                assert_eq!(opts.timeout, Duration::from_secs(7));
+
+                let override_flags = flags_of(&[("url", str_flag("https://user:pass@h?timeout=3"))]);
+                let opts = resolve_mcp_client_options(&override_flags).unwrap().unwrap();
+                assert_eq!(opts.timeout, Duration::from_secs(3));
+            },
+        );
+    }
+
+    #[test]
+    fn mcp_client_options_security_and_transport_validation() {
+        let rejected = [
+            (
+                flags_of(&[
+                    ("url", str_flag("http://host:5000")),
+                    ("token", str_flag("secret-token-1")),
+                ]),
+                "bearer token requires TLS",
+                Some("secret-token-1"),
+            ),
+            (
+                flags_of(&[("url", str_flag("http://secret-api-key@host:5000"))]),
+                "API key requires TLS",
+                Some("secret-api-key"),
+            ),
+            (
+                flags_of(&[("url", str_flag("https://db.example"))]),
+                "remote MCP requires credentials",
+                None,
+            ),
         ];
-        let tokens = cli::token::tokenize(&args);
-        let parser =
-            cli::schema::SchemaParser::new(cli::commands::flags_for_command(Some("query")));
-        let result = parser.parse(&tokens);
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
-        assert_eq!(
-            result.flags.get("path").unwrap().as_str_value(),
-            "/tmp/data.rdb"
-        );
-        assert_eq!(result.flags.get("param").unwrap().as_str_value(), "42");
-    }
+        for (flags, expected, redacted) in rejected {
+            let err = resolve_mcp_client_options(&flags).unwrap_err();
+            assert!(err.contains(expected), "{err}");
+            if let Some(secret) = redacted {
+                assert!(!err.contains(secret), "{err}");
+            }
+        }
 
-    #[test]
-    fn mcp_without_uri_or_env_uses_legacy_runtime_fallback() {
-        let _lock = env_lock().lock().unwrap();
-        let _clear = EnvGuard::clear(&["REDDB_MCP_URI"]);
-
-        assert!(resolve_mcp_client_options(&HashMap::new())
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
-    fn mcp_uri_reads_env_file_target() {
-        let _lock = env_lock().lock().unwrap();
-        let _env = EnvGuard::set(&[("REDDB_MCP_URI", "file:///tmp/reddb-env.rdb")]);
-
-        let options = resolve_mcp_client_options(&HashMap::new())
-            .unwrap()
-            .unwrap();
-
-        assert!(matches!(
-            options.target,
-            reddb_wire::ConnectionTarget::File { ref path }
-                if path == &PathBuf::from("/tmp/reddb-env.rdb")
-        ));
-    }
-
-    #[test]
-    fn mcp_uri_prefers_flag_over_url_and_env() {
-        let _lock = env_lock().lock().unwrap();
-        let _env = EnvGuard::set(&[("REDDB_MCP_URI", "red://env.example:5050")]);
-        let flags = HashMap::from([
-            ("uri".to_string(), str_flag("file:///tmp/reddb-agent.rdb")),
-            ("url".to_string(), str_flag("reds://url.example:5050")),
-        ]);
-
-        let options = resolve_mcp_client_options(&flags).unwrap().unwrap();
-
-        assert!(matches!(
-            options.target,
-            reddb_wire::ConnectionTarget::File { ref path }
-                if path == &PathBuf::from("/tmp/reddb-agent.rdb")
-        ));
-    }
-
-    #[test]
-    fn mcp_path_fallback_does_not_mask_uri_resolution() {
-        let _lock = env_lock().lock().unwrap();
-        let _clear = EnvGuard::clear(&["REDDB_MCP_URI"]);
-        let mut flags = HashMap::new();
-        flags.insert("path".to_string(), str_flag("/tmp/reddb-legacy.rdb"));
-
-        assert!(resolve_mcp_client_options(&flags).unwrap().is_none());
-    }
-
-    #[test]
-    fn mcp_url_flag_wins_over_env_and_defaults_timeout() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[("REDDB_MCP_URI", "https://env.example:443")]);
-        let flags = HashMap::from([(
-            "url".to_string(),
-            str_flag("reds://user:pass@cli.example:5050"),
-        )]);
-
-        let options = resolve_mcp_client_options(&flags).unwrap().unwrap();
-
-        assert_eq!(
-            options.redacted_uri,
-            "reds://<redacted>:<redacted>@cli.example:5050"
-        );
-        assert_eq!(options.timeout, Duration::from_secs(20));
-    }
-
-    #[test]
-    fn mcp_url_env_is_used_when_flag_absent_and_timeout_env_overrides_default() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[
-            ("REDDB_MCP_URI", "https://user:pass@env.example:443"),
-            ("REDDB_MCP_TIMEOUT_S", "7"),
-        ]);
-
-        let options = resolve_mcp_client_options(&HashMap::new())
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(
-            options.redacted_uri,
-            "https://<redacted>:<redacted>@env.example:443"
-        );
-        assert_eq!(options.timeout, Duration::from_secs(7));
-    }
-
-    #[test]
-    fn mcp_url_query_timeout_overrides_env_timeout() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[("REDDB_MCP_TIMEOUT_S", "7")]);
-        let flags = HashMap::from([("url".to_string(), str_flag("https://user:pass@h?timeout=3"))]);
-
-        let options = resolve_mcp_client_options(&flags).unwrap().unwrap();
-
-        assert_eq!(options.timeout, Duration::from_secs(3));
-    }
-
-    #[test]
-    fn mcp_bearer_token_rejects_cleartext_and_redacts_error() {
-        let flags = HashMap::from([
-            ("url".to_string(), str_flag("http://host:5000")),
-            ("token".to_string(), str_flag("secret-token-1")),
-        ]);
-
-        let err = resolve_mcp_client_options(&flags).unwrap_err();
-
-        assert!(err.contains("bearer token requires TLS"), "{err}");
-        assert!(!err.contains("secret-token-1"), "{err}");
-    }
-
-    #[test]
-    fn mcp_api_key_rejects_cleartext_and_redacts_error() {
-        let flags = HashMap::from([(
-            "url".to_string(),
-            str_flag("http://secret-api-key@host:5000"),
-        )]);
-
-        let err = resolve_mcp_client_options(&flags).unwrap_err();
-
-        assert!(err.contains("API key requires TLS"), "{err}");
-        assert!(!err.contains("secret-api-key"), "{err}");
-    }
-
-    #[test]
-    fn mcp_http_basic_auth_is_rejected_before_dispatch() {
-        let mut options = McpClientOptions {
+        let mut basic = McpClientOptions {
             redacted_uri: "https://<redacted>:<redacted>@db.example".to_string(),
             target: reddb_wire::ConnectionTarget::Http {
                 base_url: "https://db.example".to_string(),
@@ -7019,19 +5930,10 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             },
             timeout: Duration::from_secs(1),
         };
+        let err = validate_mcp_remote_connect(&mut basic).unwrap_err();
+        assert!(err.contains("HTTP Basic authentication is not supported"), "{err}");
+        assert!(!err.contains("alice") && !err.contains("secret"), "{err}");
 
-        let err = validate_mcp_remote_connect(&mut options).unwrap_err();
-
-        assert!(
-            err.contains("HTTP Basic authentication is not supported"),
-            "{err}"
-        );
-        assert!(!err.contains("alice"), "{err}");
-        assert!(!err.contains("secret"), "{err}");
-    }
-
-    #[test]
-    fn mcp_redwire_connect_options_honor_secure_scheme() {
         let secure = mcp_redwire_connect_options(
             "db.example".to_string(),
             5050,
@@ -7039,71 +5941,13 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             reddb_client::redwire::Auth::Anonymous,
         );
         assert!(secure.tls.is_some(), "reds:// must install a TLS config");
-
         let cleartext = mcp_redwire_connect_options(
             "localhost".to_string(),
             5050,
             false,
             reddb_client::redwire::Auth::Anonymous,
         );
-        assert!(
-            cleartext.tls.is_none(),
-            "red:// must remain explicit plaintext"
-        );
-    }
-
-    #[test]
-    fn mcp_remote_uri_requires_credentials() {
-        let flags = HashMap::from([("url".to_string(), str_flag("https://db.example"))]);
-
-        let error = resolve_mcp_client_options(&flags).unwrap_err();
-
-        assert!(error.contains("remote MCP requires credentials"), "{error}");
-    }
-
-    fn assert_anonymous_remote_mcp_tools_are_denied(tool_names: &[&str]) {
-        let options = McpClientOptions {
-            redacted_uri: "https://db.example".to_string(),
-            target: reddb_wire::ConnectionTarget::Http {
-                base_url: "https://db.example".to_string(),
-            },
-            auth: reddb_wire::ConnectionAuth::Anonymous,
-            timeout: Duration::from_secs(1),
-        };
-        let server = RemoteMcpServer::new(options, reddb::mcp::capability::McpCapability::ReadOnly);
-
-        for tool_name in tool_names {
-            let mut params = reddb::json::Map::new();
-            params.insert(
-                "name".to_string(),
-                reddb::json::Value::String((*tool_name).to_string()),
-            );
-            params.insert(
-                "arguments".to_string(),
-                reddb::json::Value::Object(reddb::json::Map::new()),
-            );
-            let params = reddb::json::Value::Object(params);
-            let response =
-                server.handle_tools_call(Some(&reddb::json::Value::Number(1.0)), Some(&params));
-            let parsed: reddb::json::Value = reddb::json::from_str(&response).unwrap();
-            let result = parsed.get("result").expect("MCP result");
-            assert_eq!(
-                result.get("isError").and_then(reddb::json::Value::as_bool),
-                Some(true),
-                "anonymous remote call unexpectedly reached {tool_name}: {response}"
-            );
-            let text = result
-                .get("content")
-                .and_then(reddb::json::Value::as_array)
-                .and_then(|content| content.first())
-                .and_then(|item| item.get("text"))
-                .and_then(reddb::json::Value::as_str)
-                .expect("MCP error text");
-            assert!(
-                text.contains("remote MCP requires credentials"),
-                "unexpected denial for {tool_name}: {text}"
-            );
-        }
+        assert!(cleartext.tls.is_none(), "red:// must remain explicit plaintext");
     }
 
     fn remote_mcp_http_server(
@@ -7147,19 +5991,17 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
                 response_body.len(),
                 response_body
             );
-            stream
-                .write_all(response.as_bytes())
-                .expect("write remote MCP response");
+            stream.write_all(response.as_bytes()).expect("write remote MCP response");
         });
         (format!("http://{address}"), request_rx, handle)
     }
 
-    fn authenticated_remote_mcp(base_url: String) -> RemoteMcpServer {
+    fn remote_mcp(base_url: String, auth: reddb_wire::ConnectionAuth) -> RemoteMcpServer {
         RemoteMcpServer::new(
             McpClientOptions {
                 redacted_uri: base_url.clone(),
                 target: reddb_wire::ConnectionTarget::Http { base_url },
-                auth: reddb_wire::ConnectionAuth::bearer("session-token"),
+                auth,
                 timeout: Duration::from_secs(2),
             },
             reddb::mcp::capability::McpCapability::ReadOnly,
@@ -7171,89 +6013,58 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         name: &str,
         arguments: reddb::json::Value,
     ) -> reddb::json::Value {
-        let params = json_object([
-            ("name", reddb::json::Value::String(name.to_string())),
-            ("arguments", arguments),
-        ]);
+        let params = reddb::json!({ "name": name, "arguments": arguments });
         let response =
             server.handle_tools_call(Some(&reddb::json::Value::Number(1.0)), Some(&params));
         reddb::json::from_str(&response).expect("valid MCP tool response")
     }
 
-    fn json_object<const N: usize>(entries: [(&str, reddb::json::Value); N]) -> reddb::json::Value {
-        reddb::json::Value::Object(
-            entries
-                .into_iter()
-                .map(|(key, value)| (key.to_string(), value))
-                .collect(),
-        )
-    }
-
     fn remote_mcp_result_text(response: &reddb::json::Value) -> &str {
         response
             .get("result")
-            .and_then(|result| result.get("content"))
+            .and_then(|r| r.get("content"))
             .and_then(reddb::json::Value::as_array)
-            .and_then(|content| content.first())
+            .and_then(|c| c.first())
             .and_then(|item| item.get("text"))
             .and_then(reddb::json::Value::as_str)
             .expect("MCP result text")
     }
 
-    #[test]
-    fn remote_mcp_ask_uses_the_callers_authenticated_http_session() {
-        let response_body = r#"{"ok":true,"result":{"records":[{"answer":"Only the permitted rows","sources_flat":[{"urn":"urn:row:1","payload":"allowed"}],"citations":[],"validation":{"ok":true,"warnings":[],"errors":[]},"cost_usd":0.001}]}}"#;
-        let (base_url, request_rx, handle) = remote_mcp_http_server(response_body);
-        let server = authenticated_remote_mcp(base_url);
-        let arguments = json_object([(
-            "question",
-            reddb::json::Value::String("who owns passport O'Reilly?".to_string()),
-        )]);
+    fn remote_mcp_is_error(response: &reddb::json::Value) -> Option<bool> {
+        response
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(reddb::json::Value::as_bool)
+    }
 
+    #[test]
+    fn remote_mcp_ask_and_metadata_http_forwarding() {
+        let ask_body = r#"{"ok":true,"result":{"records":[{"answer":"Only the permitted rows","sources_flat":[{"urn":"urn:row:1","payload":"allowed"}],"citations":[],"validation":{"ok":true,"warnings":[],"errors":[]},"cost_usd":0.001}]}}"#;
+        let (base_url, request_rx, handle) = remote_mcp_http_server(ask_body);
+        let server = remote_mcp(base_url, reddb_wire::ConnectionAuth::bearer("session-token"));
         let response = remote_mcp_tool_call(
             &server,
             reddb::runtime::ai::mcp_ask_tool::TOOL_NAME,
-            arguments,
+            reddb::json!({ "question": "who owns passport O'Reilly?" }),
         );
-
-        assert_eq!(
-            response
-                .get("result")
-                .and_then(|result| result.get("isError"))
-                .and_then(reddb::json::Value::as_bool),
-            None,
-            "{response:?}"
-        );
+        assert_eq!(remote_mcp_is_error(&response), None, "{response:?}");
         let answer: reddb::json::Value =
             reddb::json::from_str(remote_mcp_result_text(&response)).expect("canonical ASK JSON");
         assert_eq!(
             answer.get("answer").and_then(reddb::json::Value::as_str),
             Some("Only the permitted rows")
         );
-        assert!(
-            answer
-                .get("sources_flat")
-                .and_then(reddb::json::Value::as_array)
-                .is_some(),
-            "{answer:?}"
-        );
-        assert!(
-            answer
-                .get("validation")
-                .and_then(|validation| validation.get("warnings"))
-                .and_then(reddb::json::Value::as_array)
-                .is_some(),
-            "{answer:?}"
-        );
-
+        assert!(answer.get("sources_flat").and_then(reddb::json::Value::as_array).is_some());
+        assert!(answer
+            .get("validation")
+            .and_then(|v| v.get("warnings"))
+            .and_then(reddb::json::Value::as_array)
+            .is_some());
         let request = request_rx.recv().expect("captured ASK request");
         let (headers, body) = request.split_once("\r\n\r\n").expect("HTTP request");
-        assert!(
-            headers
-                .lines()
-                .any(|line| line.eq_ignore_ascii_case("authorization: Bearer session-token")),
-            "{headers}"
-        );
+        assert!(headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("authorization: Bearer session-token")));
         let body: serde_json::Value = serde_json::from_str(body).expect("ASK request JSON");
         assert_eq!(
             body.get("query").and_then(serde_json::Value::as_str),
@@ -7261,42 +6072,26 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         );
         assert!(!body.to_string().contains("session-token"));
         handle.join().expect("remote MCP fixture");
-    }
 
-    #[test]
-    fn remote_mcp_metadata_discovery_uses_bound_parameters() {
-        let response_body = r#"{"ok":true,"result":{"records":[]}}"#;
-        let (base_url, request_rx, handle) = remote_mcp_http_server(response_body);
-        let server = authenticated_remote_mcp(base_url);
+        let (base_url, request_rx, handle) =
+            remote_mcp_http_server(r#"{"ok":true,"result":{"records":[]}}"#);
+        let server = remote_mcp(base_url, reddb_wire::ConnectionAuth::bearer("session-token"));
         let crafted_name = "people' OR collection = 'secret";
-        let arguments = json_object([(
-            "collection",
-            reddb::json::Value::String(crafted_name.to_string()),
-        )]);
-
-        let response = remote_mcp_tool_call(&server, "reddb_describe_collection", arguments);
-
-        assert_eq!(
-            response
-                .get("result")
-                .and_then(|result| result.get("isError"))
-                .and_then(reddb::json::Value::as_bool),
-            None,
-            "{response:?}"
+        let response = remote_mcp_tool_call(
+            &server,
+            "reddb_describe_collection",
+            reddb::json!({ "collection": crafted_name }),
         );
+        assert_eq!(remote_mcp_is_error(&response), None, "{response:?}");
         let request = request_rx.recv().expect("captured metadata request");
         let (_, body) = request.split_once("\r\n\r\n").expect("HTTP request");
         let body: serde_json::Value = serde_json::from_str(body).expect("metadata request JSON");
-        let query = body
-            .get("query")
-            .and_then(serde_json::Value::as_str)
-            .expect("metadata query");
-        assert!(query.contains("collection = $1"), "{query}");
-        assert!(!query.contains(crafted_name), "{query}");
+        let query = body.get("query").and_then(serde_json::Value::as_str).expect("metadata query");
+        assert!(query.contains("collection = $1") && !query.contains(crafted_name), "{query}");
         assert_eq!(
             body.get("params")
                 .and_then(serde_json::Value::as_array)
-                .and_then(|params| params.first())
+                .and_then(|p| p.first())
                 .and_then(serde_json::Value::as_str),
             Some(crafted_name)
         );
@@ -7304,7 +6099,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
     }
 
     #[test]
-    fn remote_mcp_collection_names_keep_the_legacy_array_contract() {
+    fn remote_mcp_surface_normalization_read_only_and_anonymous_denial() {
         for response in [
             r#"{"ok":true,"result":{"records":[{"name":"people"},{"name":"visits"}]}}"#,
             r#"{"records":[{"values":{"name":"people"}},{"values":{"name":"visits"}}]}"#,
@@ -7313,1152 +6108,589 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
                 &normalize_remote_collection_names(response).expect("collection names"),
             )
             .expect("names JSON");
+            assert_eq!(names.as_array().map(|v| v.len()), Some(2));
             assert_eq!(
-                names.as_array().map(|values| values.len()),
-                Some(2),
-                "response: {response}"
-            );
-            assert_eq!(
-                names
-                    .as_array()
-                    .and_then(|names| names.first())
-                    .and_then(reddb::json::Value::as_str),
+                names.as_array().and_then(|n| n.first()).and_then(reddb::json::Value::as_str),
                 Some("people")
             );
         }
-    }
 
-    #[test]
-    fn remote_mcp_read_only_mode_rejects_mutation_before_connecting() {
-        let server = authenticated_remote_mcp("http://127.0.0.1:1".to_string());
-        let arguments = json_object([(
-            "sql",
-            reddb::json::Value::String("DROP TABLE customers".to_string()),
-        )]);
-
-        let response = remote_mcp_tool_call(&server, "reddb_query", arguments);
-
-        assert_eq!(
-            response
-                .get("result")
-                .and_then(|result| result.get("isError"))
-                .and_then(reddb::json::Value::as_bool),
-            Some(true),
-            "{response:?}"
+        let authed = remote_mcp(
+            "http://127.0.0.1:1".to_string(),
+            reddb_wire::ConnectionAuth::bearer("session-token"),
         );
-        assert!(
-            remote_mcp_result_text(&response).contains("read-only"),
-            "{response:?}"
+        let mutation = remote_mcp_tool_call(
+            &authed,
+            "reddb_query",
+            reddb::json!({ "sql": "DROP TABLE customers" }),
         );
-    }
+        assert_eq!(remote_mcp_is_error(&mutation), Some(true), "{mutation:?}");
+        assert!(remote_mcp_result_text(&mutation).contains("read-only"), "{mutation:?}");
 
-    #[test]
-    fn remote_mcp_only_advertises_implemented_tools() {
-        let server = authenticated_remote_mcp("http://127.0.0.1:1".to_string());
-        let response = server.handle_tools_list(Some(&reddb::json::Value::Number(1.0)));
-        let response: reddb::json::Value =
-            reddb::json::from_str(&response).expect("valid MCP tools/list response");
-        let names: Vec<&str> = response
+        let tools_raw = authed.handle_tools_list(Some(&reddb::json::Value::Number(1.0)));
+        let tools_json: reddb::json::Value = reddb::json::from_str(&tools_raw).unwrap();
+        let names: Vec<&str> = tools_json
             .get("result")
-            .and_then(|result| result.get("tools"))
+            .and_then(|r| r.get("tools"))
             .and_then(reddb::json::Value::as_array)
             .expect("MCP tools")
             .iter()
             .filter_map(|tool| tool.get("name").and_then(reddb::json::Value::as_str))
             .collect();
-
-        assert!(names.contains(&"reddb_query"), "{names:?}");
-        assert!(names.contains(&"reddb_collections"), "{names:?}");
-        assert!(names.contains(&"reddb_catalog"), "{names:?}");
-        assert!(names.contains(&"reddb_describe_collection"), "{names:?}");
-        assert!(names.contains(&"reddb_find_field"), "{names:?}");
-        assert!(names.contains(&reddb::runtime::ai::mcp_ask_tool::TOOL_NAME));
+        for expected in [
+            "reddb_query",
+            "reddb_collections",
+            "reddb_catalog",
+            "reddb_describe_collection",
+            "reddb_find_field",
+            reddb::runtime::ai::mcp_ask_tool::TOOL_NAME,
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
         assert!(!names.contains(&"reddb_vault_unseal"), "{names:?}");
-    }
 
-    #[test]
-    fn anonymous_remote_mcp_rejects_every_vault_tool() {
-        assert_anonymous_remote_mcp_tools_are_denied(&[
+        let anon = remote_mcp(
+            "https://db.example".to_string(),
+            reddb_wire::ConnectionAuth::Anonymous,
+        );
+        for tool_name in [
             "reddb_vault_get",
             "reddb_vault_put",
             "reddb_vault_unseal",
-        ]);
-    }
-
-    #[test]
-    fn anonymous_remote_mcp_rejects_every_auth_tool() {
-        assert_anonymous_remote_mcp_tools_are_denied(&[
             "reddb_auth_bootstrap",
             "reddb_auth_create_user",
             "reddb_auth_login",
             "reddb_auth_create_api_key",
             "reddb_auth_list_users",
-        ]);
-    }
-
-    struct EnvGuard {
-        saved: Vec<(&'static str, Option<String>)>,
-    }
-
-    impl EnvGuard {
-        fn set(vars: &[(&'static str, &str)]) -> Self {
-            let mut saved = Vec::new();
-            let mut dedup = BTreeMap::new();
-            for (key, value) in vars {
-                dedup.insert(*key, *value);
-            }
-            for (key, value) in dedup {
-                saved.push((key, std::env::var(key).ok()));
-                unsafe {
-                    std::env::set_var(key, value);
-                }
-            }
-            Self { saved }
-        }
-
-        fn clear(keys: &[&'static str]) -> Self {
-            let mut saved = Vec::new();
-            let mut dedup = BTreeMap::new();
-            for key in keys {
-                dedup.insert(*key, ());
-            }
-            for (key, _) in dedup {
-                saved.push((key, std::env::var(key).ok()));
-                unsafe {
-                    std::env::remove_var(key);
-                }
-            }
-            Self { saved }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (key, value) in self.saved.drain(..).rev() {
-                match value {
-                    Some(value) => unsafe {
-                        std::env::set_var(key, value);
-                    },
-                    None => unsafe {
-                        std::env::remove_var(key);
-                    },
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn admin_token_reads_file_env_and_flag_wins() {
-        let _lock = env_lock().lock().unwrap();
-        let dir =
-            std::env::temp_dir().join(format!("reddb-admin-token-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("token");
-        std::fs::write(&path, "file-token\n").unwrap();
-        let _clear = EnvGuard::clear(&["RED_ADMIN_TOKEN", "RED_ADMIN_TOKEN_FILE"]);
-        let path_str = path.to_string_lossy().to_string();
-        let _file = EnvGuard::set(&[("RED_ADMIN_TOKEN_FILE", path_str.as_str())]);
-
-        assert_eq!(
-            admin_token_from_flags_or_env(&HashMap::new()).as_deref(),
-            Some("file-token")
-        );
-
-        let mut flags = HashMap::new();
-        flags.insert("token".to_string(), str_flag("flag-token"));
-        assert_eq!(
-            admin_token_from_flags_or_env(&flags).as_deref(),
-            Some("flag-token")
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn resolve_server_binds_defaults_to_grpc() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_BIND_ADDR",
-            "REDDB_GRPC_BIND_ADDR",
-            "REDDB_HTTP_BIND_ADDR",
-            "REDDB_WIRE_BIND_ADDR",
-            "REDDB_VAULT",
-        ]);
-        let flags = HashMap::new();
-        let (grpc_bind, http_bind) = resolve_server_binds(&flags).unwrap();
-        assert_eq!(
-            grpc_bind.as_deref(),
-            Some(reddb::service_cli::ServerTransport::Grpc.default_bind_addr())
-        );
-        assert_eq!(http_bind, None);
-    }
-
-    #[test]
-    fn resolve_server_binds_supports_dual_stack_defaults() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_BIND_ADDR",
-            "REDDB_GRPC_BIND_ADDR",
-            "REDDB_HTTP_BIND_ADDR",
-            "REDDB_WIRE_BIND_ADDR",
-            "REDDB_VAULT",
-        ]);
-        let flags = HashMap::from([
-            ("grpc".to_string(), bool_flag(true)),
-            ("http".to_string(), bool_flag(true)),
-        ]);
-        let (grpc_bind, http_bind) = resolve_server_binds(&flags).unwrap();
-        assert_eq!(
-            grpc_bind.as_deref(),
-            Some(reddb::service_cli::ServerTransport::Grpc.default_bind_addr())
-        );
-        assert_eq!(
-            http_bind.as_deref(),
-            Some(reddb::service_cli::ServerTransport::Http.default_bind_addr())
-        );
-    }
-
-    #[test]
-    fn resolve_server_binds_rejects_ambiguous_legacy_bind() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_BIND_ADDR",
-            "REDDB_GRPC_BIND_ADDR",
-            "REDDB_HTTP_BIND_ADDR",
-            "REDDB_WIRE_BIND_ADDR",
-            "REDDB_VAULT",
-        ]);
-        let flags = HashMap::from([
-            ("grpc".to_string(), bool_flag(true)),
-            ("http".to_string(), bool_flag(true)),
-            ("bind".to_string(), str_flag("0.0.0.0:9999")),
-        ]);
-        let error = resolve_server_binds(&flags).unwrap_err();
-        assert!(error.contains("--bind is ambiguous"));
-    }
-
-    #[test]
-    fn resolve_server_binds_accepts_explicit_dual_addresses() {
-        let flags = HashMap::from([
-            ("grpc-bind".to_string(), str_flag("0.0.0.0:55055")),
-            ("http-bind".to_string(), str_flag("0.0.0.0:5000")),
-        ]);
-        let (grpc_bind, http_bind) = resolve_server_binds(&flags).unwrap();
-        assert_eq!(grpc_bind.as_deref(), Some("0.0.0.0:55055"));
-        assert_eq!(http_bind.as_deref(), Some("0.0.0.0:5000"));
-    }
-
-    #[test]
-    fn build_http_limits_flag_overrides_env() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[
-            ("REDDB_HTTP_MAX_HANDLERS", "99"),
-            ("REDDB_HTTP_EXECUTION_WORKERS", "12"),
-            ("REDDB_HTTP_HANDLER_TIMEOUT_MS", "7000"),
-            ("REDDB_HTTP_RETRY_AFTER_SECS", "9"),
-        ]);
-        let flags = HashMap::from([
-            ("http-max-handlers".to_string(), str_flag("16")),
-            ("http-execution-workers".to_string(), str_flag("4")),
-            ("http-handler-timeout-ms".to_string(), str_flag("5000")),
-            ("http-retry-after-secs".to_string(), str_flag("3")),
-        ]);
-        let limits = build_http_limits_cli_input(&flags).unwrap();
-        assert_eq!(limits.max_handlers_flag, Some(16));
-        assert_eq!(limits.execution_workers_flag, Some(4));
-        assert_eq!(limits.handler_timeout_ms_flag, Some(5_000));
-        assert_eq!(limits.retry_after_secs_flag, Some(3));
-        assert_eq!(limits.max_handlers_env, Some(99));
-        assert_eq!(limits.execution_workers_env, Some(12));
-        assert_eq!(limits.handler_timeout_ms_env, Some(7_000));
-        assert_eq!(limits.retry_after_secs_env, Some(9));
-    }
-
-    #[test]
-    fn build_http_limits_rejects_zero_cap_flag() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&["REDDB_HTTP_MAX_HANDLERS"]);
-        let flags = HashMap::from([("http-max-handlers".to_string(), str_flag("0"))]);
-        let err = build_http_limits_cli_input(&flags).unwrap_err();
-        assert!(err.contains("--http-max-handlers"), "got: {err}");
-        assert!(err.contains(">= 1"), "got: {err}");
-    }
-
-    #[test]
-    fn build_http_limits_rejects_zero_execution_workers_flag() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&["REDDB_HTTP_EXECUTION_WORKERS"]);
-        let flags = HashMap::from([("http-execution-workers".to_string(), str_flag("0"))]);
-        let err = build_http_limits_cli_input(&flags).unwrap_err();
-        assert!(err.contains("--http-execution-workers"), "got: {err}");
-        assert!(err.contains(">= 1"), "got: {err}");
-    }
-
-    #[test]
-    fn build_http_limits_rejects_too_short_timeout_flag() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&["REDDB_HTTP_HANDLER_TIMEOUT_MS"]);
-        let flags = HashMap::from([("http-handler-timeout-ms".to_string(), str_flag("10"))]);
-        let err = build_http_limits_cli_input(&flags).unwrap_err();
-        assert!(err.contains("handler_timeout_ms"), "got: {err}");
-    }
-
-    #[test]
-    fn build_http_limits_rejects_out_of_range_retry_after_flag() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&["REDDB_HTTP_RETRY_AFTER_SECS"]);
-        let flags = HashMap::from([("http-retry-after-secs".to_string(), str_flag("99"))]);
-        let err = build_http_limits_cli_input(&flags).unwrap_err();
-        assert!(err.contains("retry_after_secs"), "got: {err}");
-        assert!(err.contains("[1, 30]"), "got: {err}");
-    }
-
-    #[test]
-    fn build_http_limits_rejects_garbage_env() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[("REDDB_HTTP_MAX_HANDLERS", "not-a-number")]);
-        let flags: HashMap<String, FlagValue> = HashMap::new();
-        let err = build_http_limits_cli_input(&flags).unwrap_err();
-        assert!(err.contains("REDDB_HTTP_MAX_HANDLERS"), "got: {err}");
-    }
-
-    #[test]
-    fn build_server_config_defaults_to_router_on_5050() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_BIND_ADDR",
-            "REDDB_GRPC_BIND_ADDR",
-            "REDDB_HTTP_BIND_ADDR",
-            "REDDB_WIRE_BIND_ADDR",
-            "REDDB_VAULT",
-        ]);
-        let flags = HashMap::new();
-        let config = build_server_config(&flags, None).unwrap();
-        assert_eq!(
-            config.router_bind_addr.as_deref(),
-            Some(reddb::service_cli::DEFAULT_ROUTER_BIND_ADDR)
-        );
-        assert_eq!(config.grpc_bind_addr, None);
-        assert_eq!(config.http_bind_addr, None);
-        assert_eq!(config.wire_bind_addr, None);
-    }
-
-    #[test]
-    fn build_server_config_defaults_ui_off() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_BIND_ADDR",
-            "REDDB_GRPC_BIND_ADDR",
-            "REDDB_HTTP_BIND_ADDR",
-            "REDDB_WIRE_BIND_ADDR",
-        ]);
-        let config = build_server_config(&HashMap::new(), None).unwrap();
-        assert!(!config.ui, "--ui is off by default");
-        assert_eq!(config.ui_dir, None);
-    }
-
-    #[test]
-    fn build_server_config_threads_ui_flags() {
-        // `red server --ui --ui-dir <dir>` (issue #1047): the flag enables
-        // the served bundle and the explicit directory overrides the
-        // resolved/cached pinned bundle.
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_BIND_ADDR",
-            "REDDB_GRPC_BIND_ADDR",
-            "REDDB_HTTP_BIND_ADDR",
-            "REDDB_WIRE_BIND_ADDR",
-        ]);
-        let flags = HashMap::from([
-            ("ui".to_string(), bool_flag(true)),
-            ("ui-dir".to_string(), str_flag("/srv/red-ui/dist")),
-        ]);
-        let config = build_server_config(&flags, None).unwrap();
-        assert!(config.ui);
-        assert_eq!(
-            config.ui_dir.as_deref(),
-            Some(std::path::Path::new("/srv/red-ui/dist"))
-        );
-    }
-
-    #[test]
-    fn build_server_config_threads_ws_allowed_origins() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_BIND_ADDR",
-            "REDDB_GRPC_BIND_ADDR",
-            "REDDB_HTTP_BIND_ADDR",
-            "REDDB_WIRE_BIND_ADDR",
-            "REDDB_WS_ALLOWED_ORIGINS",
-            "RED_WS_ALLOWED_ORIGINS",
-        ]);
-        let default_cfg = build_server_config(&HashMap::new(), None).unwrap();
-        assert!(default_cfg.ws_allowed_origins.is_empty());
-
-        let flags = HashMap::from([(
-            "ws-allowed-origins".to_string(),
-            str_flag("https://app.example.com, https://admin.example.com"),
-        )]);
-        let cfg = build_server_config(&flags, None).unwrap();
-        assert_eq!(
-            cfg.ws_allowed_origins,
-            vec![
-                "https://app.example.com".to_string(),
-                "https://admin.example.com".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn build_server_config_maps_legacy_bind_to_router_when_no_transport_is_selected() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_BIND_ADDR",
-            "REDDB_GRPC_BIND_ADDR",
-            "REDDB_HTTP_BIND_ADDR",
-            "REDDB_WIRE_BIND_ADDR",
-        ]);
-        let flags = HashMap::from([("bind".to_string(), str_flag("0.0.0.0:5050"))]);
-        let config = build_server_config(&flags, None).unwrap();
-        assert_eq!(config.router_bind_addr.as_deref(), Some("0.0.0.0:5050"));
-        assert_eq!(config.grpc_bind_addr, None);
-        assert_eq!(config.http_bind_addr, None);
-    }
-
-    #[test]
-    fn build_server_config_uses_docker_env_defaults() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[
-            ("REDDB_DATA_PATH", "/data/data.rdb"),
-            ("REDDB_WIRE_BIND_ADDR", "0.0.0.0:5050"),
-            ("REDDB_GRPC_BIND_ADDR", "0.0.0.0:55055"),
-            ("REDDB_HTTP_BIND_ADDR", "0.0.0.0:5000"),
-            ("REDDB_VAULT", "true"),
-        ]);
-
-        let flags = HashMap::from([("path".to_string(), str_flag("./data/reddb.rdb"))]);
-        let config = build_server_config(&flags, None).unwrap();
-
-        assert_eq!(
-            config.path.as_deref(),
-            Some(std::path::Path::new("/data/data.rdb"))
-        );
-        assert_eq!(config.router_bind_addr, None);
-        assert_eq!(config.wire_bind_addr.as_deref(), Some("0.0.0.0:5050"));
-        assert_eq!(config.grpc_bind_addr.as_deref(), Some("0.0.0.0:55055"));
-        assert_eq!(config.http_bind_addr.as_deref(), Some("0.0.0.0:5000"));
-        assert!(config.vault);
-    }
-
-    // reddb-io/rio-lair#255 — the Docker image's REDDB_WIRE_BIND_ADDR
-    // default must lose the port to an explicit --wire-tls-bind instead
-    // of booting a plaintext listener that kills the TLS one.
-    #[test]
-    fn build_server_config_suppresses_env_wire_bind_when_wire_tls_flag_owns_the_port() {
-        let _lock = env_lock().lock().unwrap();
-        let _cleared = EnvGuard::clear(&[
-            "REDDB_BIND_ADDR",
-            "REDDB_GRPC_BIND_ADDR",
-            "REDDB_HTTP_BIND_ADDR",
-        ]);
-        let _guard = EnvGuard::set(&[("REDDB_WIRE_BIND_ADDR", "0.0.0.0:5050")]);
-        let flags = HashMap::from([
-            ("http-bind".to_string(), str_flag("[::]:5055")),
-            ("grpc-bind".to_string(), str_flag("[::]:5555")),
-            ("wire-tls-bind".to_string(), str_flag("[::]:5050")),
-        ]);
-        let config = build_server_config(&flags, None).unwrap();
-        assert_eq!(config.wire_bind_addr, None);
-        assert_eq!(config.wire_tls_bind_addr.as_deref(), Some("[::]:5050"));
-    }
-
-    #[test]
-    fn build_server_config_keeps_env_wire_bind_when_ports_differ_from_wire_tls() {
-        let _lock = env_lock().lock().unwrap();
-        let _cleared = EnvGuard::clear(&[
-            "REDDB_BIND_ADDR",
-            "REDDB_GRPC_BIND_ADDR",
-            "REDDB_HTTP_BIND_ADDR",
-        ]);
-        let _guard = EnvGuard::set(&[("REDDB_WIRE_BIND_ADDR", "0.0.0.0:5050")]);
-        let flags = HashMap::from([("wire-tls-bind".to_string(), str_flag("[::]:5051"))]);
-        let config = build_server_config(&flags, None).unwrap();
-        assert_eq!(config.wire_bind_addr.as_deref(), Some("0.0.0.0:5050"));
-        assert_eq!(config.wire_tls_bind_addr.as_deref(), Some("[::]:5051"));
-    }
-
-    #[test]
-    fn build_server_config_rejects_explicit_wire_and_wire_tls_flags_on_same_port() {
-        let _lock = env_lock().lock().unwrap();
-        let _cleared = EnvGuard::clear(&[
-            "REDDB_BIND_ADDR",
-            "REDDB_GRPC_BIND_ADDR",
-            "REDDB_HTTP_BIND_ADDR",
-            "REDDB_WIRE_BIND_ADDR",
-        ]);
-        let flags = HashMap::from([
-            ("wire-bind".to_string(), str_flag("0.0.0.0:5050")),
-            ("wire-tls-bind".to_string(), str_flag("[::]:5050")),
-        ]);
-        let err = build_server_config(&flags, None).unwrap_err();
-        assert!(
-            err.contains("same port"),
-            "expected a same-port error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn build_server_config_prefers_cli_flags_over_env_defaults() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[
-            ("REDDB_DATA_PATH", "/data/data.rdb"),
-            ("REDDB_GRPC_BIND_ADDR", "0.0.0.0:55055"),
-            ("REDDB_HTTP_BIND_ADDR", "0.0.0.0:5000"),
-        ]);
-
-        let flags = HashMap::from([
-            ("path".to_string(), str_flag("/tmp/override.rdb")),
-            ("http-bind".to_string(), str_flag("127.0.0.1:18080")),
-        ]);
-        let config = build_server_config(&flags, None).unwrap();
-
-        assert_eq!(
-            config.path.as_deref(),
-            Some(std::path::Path::new("/tmp/override.rdb"))
-        );
-        assert_eq!(config.grpc_bind_addr.as_deref(), Some("0.0.0.0:55055"));
-        assert_eq!(config.http_bind_addr.as_deref(), Some("127.0.0.1:18080"));
-    }
-
-    #[test]
-    fn build_server_config_reads_auth_and_bootstrap_env() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[
-            ("REDDB_AUTH", "true"),
-            ("REDDB_REQUIRE_AUTH", "true"),
-            ("REDDB_VAULT", "true"),
-            ("REDDB_BOOTSTRAP_PRESET", "production"),
-            ("REDDB_BOOTSTRAP_MANIFEST", "/etc/reddb/bootstrap.json"),
-        ]);
-
-        let config = build_server_config(&HashMap::new(), None).unwrap();
-
-        assert!(config.auth);
-        assert!(config.require_auth);
-        assert!(config.vault);
-        assert_eq!(config.bootstrap.preset.as_deref(), Some("production"));
-        assert_eq!(
-            config.bootstrap.manifest.as_deref(),
-            Some(std::path::Path::new("/etc/reddb/bootstrap.json"))
-        );
-    }
-
-    #[test]
-    fn build_server_config_prefers_cli_bootstrap_preset_over_env() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[("REDDB_BOOTSTRAP_PRESET", "production")]);
-        let flags = HashMap::from([
-            ("bootstrap-preset".to_string(), str_flag("cloud")),
-            ("bootstrap-admin".to_string(), str_flag("head")),
-            (
-                "bootstrap-admin-password".to_string(),
-                str_flag("head-pass"),
-            ),
-            ("customer-admin".to_string(), str_flag("customer")),
-            (
-                "customer-admin-password".to_string(),
-                str_flag("customer-pass"),
-            ),
-        ]);
-
-        let config = build_server_config(&flags, None).unwrap();
-
-        assert_eq!(config.bootstrap.preset.as_deref(), Some("cloud"));
-        assert_eq!(config.bootstrap.admin_username.as_deref(), Some("head"));
-        assert_eq!(
-            config.bootstrap.admin_password.as_deref(),
-            Some("head-pass")
-        );
-        assert_eq!(config.bootstrap.customer_admin.as_deref(), Some("customer"));
-        assert_eq!(
-            config.bootstrap.customer_admin_password.as_deref(),
-            Some("customer-pass")
-        );
-    }
-
-    #[test]
-    fn build_server_config_defaults_primary_role_to_dev_primary_replica_profile() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_STORAGE_PRESET",
-            "REDDB_STORAGE_PROFILE",
-            "REDDB_DEPLOY_PROFILE",
-            "REDDB_STORAGE_PACKAGING",
-            "REDDB_REPLICA_COUNT",
-            "REDDB_MANAGED_BACKUP",
-            "REDDB_WAL_RETENTION",
-            "REDDB_TOPOLOGY",
-            "REDDB_NODE_ROLE",
-            "REDDB_PRIMARY_ADDR",
-        ]);
-        let flags = HashMap::from([("role".to_string(), str_flag("primary"))]);
-        let config = build_server_config(&flags, None).unwrap();
-        assert_eq!(
-            config.storage_profile.deploy_profile,
-            reddb::storage::DeployProfile::PrimaryReplica
-        );
-        assert_eq!(
-            config.storage_profile.packaging,
-            reddb::storage::StoragePackaging::SingleFile
-        );
-    }
-
-    #[test]
-    fn build_server_config_uses_topology_env_for_storage_default() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[
-            ("REDDB_TOPOLOGY", "serverless"),
-            ("REDDB_NODE_ROLE", "serverless"),
-        ]);
-        let _clear = EnvGuard::clear(&[
-            "REDDB_STORAGE_PRESET",
-            "REDDB_STORAGE_PROFILE",
-            "REDDB_DEPLOY_PROFILE",
-            "REDDB_STORAGE_PACKAGING",
-            "REDDB_REPLICA_COUNT",
-            "REDDB_MANAGED_BACKUP",
-            "REDDB_WAL_RETENTION",
-            "REDDB_PRESET",
-            "REDDB_BOOTSTRAP_MANIFEST",
-            "REDDB_USERNAME",
-            "REDDB_USERNAME_FILE",
-            "REDDB_PASSWORD",
-            "REDDB_PASSWORD_FILE",
-            "REDDB_PRIMARY_ADDR",
-        ]);
-
-        let config = build_server_config(&HashMap::new(), None).unwrap();
-
-        assert_eq!(config.role, "standalone");
-        assert_eq!(
-            config.storage_profile.deploy_profile,
-            reddb::storage::DeployProfile::Serverless
-        );
-    }
-
-    #[test]
-    fn operational_bootstrap_uses_config_file_env() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[("REDDB_CONFIG_FILE", "/etc/reddb/custom.json")]);
-        let _clear = EnvGuard::clear(&[
-            "REDDB_TOPOLOGY",
-            "REDDB_NODE_ROLE",
-            "REDDB_STORAGE_PRESET",
-            "REDDB_STORAGE_PROFILE",
-            "REDDB_DEPLOY_PROFILE",
-            "REDDB_STORAGE_PACKAGING",
-            "REDDB_REPLICA_COUNT",
-            "REDDB_MANAGED_BACKUP",
-            "REDDB_WAL_RETENTION",
-        ]);
-
-        let plan = resolve_operational_bootstrap(&HashMap::new(), None).unwrap();
-
-        assert_eq!(plan.config_file_path, "/etc/reddb/custom.json");
-    }
-
-    #[test]
-    fn build_server_config_uses_node_role_env_for_primary_replica() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[
-            ("REDDB_TOPOLOGY", "primary-replica"),
-            ("REDDB_NODE_ROLE", "replica"),
-        ]);
-        let _clear = EnvGuard::clear(&[
-            "REDDB_STORAGE_PRESET",
-            "REDDB_STORAGE_PROFILE",
-            "REDDB_DEPLOY_PROFILE",
-            "REDDB_STORAGE_PACKAGING",
-            "REDDB_REPLICA_COUNT",
-            "REDDB_MANAGED_BACKUP",
-            "REDDB_WAL_RETENTION",
-            "REDDB_PRIMARY_ADDR",
-        ]);
-
-        let config = build_server_config(&HashMap::new(), None).unwrap();
-
-        assert_eq!(config.role, "replica");
-        assert_eq!(config.primary_addr.as_deref(), None);
-        assert_eq!(
-            config.storage_profile.deploy_profile,
-            reddb::storage::DeployProfile::PrimaryReplica
-        );
-    }
-
-    #[test]
-    fn build_server_config_reads_primary_addr_env_for_replica() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[
-            ("REDDB_TOPOLOGY", "primary-replica"),
-            ("REDDB_NODE_ROLE", "replica"),
-            ("REDDB_PRIMARY_ADDR", "http://primary:55055"),
-        ]);
-        let _clear = EnvGuard::clear(&[
-            "REDDB_STORAGE_PRESET",
-            "REDDB_STORAGE_PROFILE",
-            "REDDB_DEPLOY_PROFILE",
-            "REDDB_STORAGE_PACKAGING",
-            "REDDB_REPLICA_COUNT",
-            "REDDB_MANAGED_BACKUP",
-            "REDDB_WAL_RETENTION",
-        ]);
-
-        let config = build_server_config(&HashMap::new(), None).unwrap();
-
-        assert_eq!(config.role, "replica");
-        assert_eq!(config.primary_addr.as_deref(), Some("http://primary:55055"));
-    }
-
-    #[test]
-    fn build_server_config_keeps_cluster_member_on_standalone_process_role() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[
-            ("REDDB_TOPOLOGY", "cluster"),
-            ("REDDB_NODE_ROLE", "cluster-member"),
-        ]);
-        let _clear = EnvGuard::clear(&[
-            "REDDB_STORAGE_PRESET",
-            "REDDB_STORAGE_PROFILE",
-            "REDDB_DEPLOY_PROFILE",
-            "REDDB_STORAGE_PACKAGING",
-            "REDDB_REPLICA_COUNT",
-            "REDDB_MANAGED_BACKUP",
-            "REDDB_WAL_RETENTION",
-            "REDDB_PRIMARY_ADDR",
-        ]);
-
-        let config = build_server_config(&HashMap::new(), None).unwrap();
-
-        assert_eq!(config.role, "standalone");
-        assert_eq!(
-            config.storage_profile.deploy_profile,
-            reddb::storage::DeployProfile::Cluster
-        );
-    }
-
-    #[test]
-    fn build_server_config_rejects_cluster_auth_bootstrap_env() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[
-            ("REDDB_TOPOLOGY", "cluster"),
-            ("REDDB_NODE_ROLE", "cluster-member"),
-            ("REDDB_PRESET", "production"),
-            ("REDDB_USERNAME", "ops"),
-            ("REDDB_PASSWORD", "hunter2"),
-        ]);
-        let _clear = EnvGuard::clear(&[
-            "REDDB_STORAGE_PRESET",
-            "REDDB_STORAGE_PROFILE",
-            "REDDB_DEPLOY_PROFILE",
-            "REDDB_STORAGE_PACKAGING",
-            "REDDB_REPLICA_COUNT",
-            "REDDB_MANAGED_BACKUP",
-            "REDDB_WAL_RETENTION",
-        ]);
-
-        let err = build_server_config(&HashMap::new(), None).unwrap_err();
-
-        assert!(err.contains("REDDB_PRESET"), "got: {err}");
-        assert!(err.contains("cluster-shaped boots"), "got: {err}");
-        assert!(err.contains("writer/volume owner"), "got: {err}");
-    }
-
-    #[test]
-    fn build_server_config_rejects_auth_bootstrap_env_with_cluster_storage_preset() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[
-            ("REDDB_STORAGE_PRESET", "cluster"),
-            ("REDDB_BOOTSTRAP_MANIFEST", "/etc/reddb/bootstrap.json"),
-        ]);
-        let _clear = EnvGuard::clear(&[
-            "REDDB_TOPOLOGY",
-            "REDDB_NODE_ROLE",
-            "REDDB_STORAGE_PROFILE",
-            "REDDB_DEPLOY_PROFILE",
-            "REDDB_STORAGE_PACKAGING",
-            "REDDB_REPLICA_COUNT",
-            "REDDB_MANAGED_BACKUP",
-            "REDDB_WAL_RETENTION",
-            "REDDB_PRESET",
-            "REDDB_USERNAME",
-            "REDDB_USERNAME_FILE",
-            "REDDB_PASSWORD",
-            "REDDB_PASSWORD_FILE",
-        ]);
-
-        let err = build_server_config(&HashMap::new(), None).unwrap_err();
-
-        assert!(err.contains("REDDB_BOOTSTRAP_MANIFEST"), "got: {err}");
-        assert!(err.contains("cluster-shaped boots"), "got: {err}");
-    }
-
-    #[test]
-    fn build_server_config_allows_cluster_bootstrap_env_under_no_auth() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[
-            ("REDDB_TOPOLOGY", "cluster"),
-            ("REDDB_NODE_ROLE", "cluster-member"),
-            ("REDDB_PRESET", "production"),
-            ("REDDB_USERNAME", "ops"),
-            ("REDDB_PASSWORD", "hunter2"),
-        ]);
-        let _clear = EnvGuard::clear(&[
-            "REDDB_STORAGE_PRESET",
-            "REDDB_STORAGE_PROFILE",
-            "REDDB_DEPLOY_PROFILE",
-            "REDDB_STORAGE_PACKAGING",
-            "REDDB_REPLICA_COUNT",
-            "REDDB_MANAGED_BACKUP",
-            "REDDB_WAL_RETENTION",
-        ]);
-        let flags = HashMap::from([("no-auth".to_string(), bool_flag(true))]);
-
-        let config = build_server_config(&flags, None).unwrap();
-
-        assert_eq!(config.role, "standalone");
-        assert!(config.no_auth);
-        assert_eq!(
-            config.storage_profile.deploy_profile,
-            reddb::storage::DeployProfile::Cluster
-        );
-    }
-
-    #[test]
-    fn build_server_config_accepts_production_ha_storage_preset() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_STORAGE_PRESET",
-            "REDDB_STORAGE_PROFILE",
-            "REDDB_DEPLOY_PROFILE",
-            "REDDB_STORAGE_PACKAGING",
-            "REDDB_REPLICA_COUNT",
-            "REDDB_MANAGED_BACKUP",
-            "REDDB_WAL_RETENTION",
-            "REDDB_TOPOLOGY",
-            "REDDB_NODE_ROLE",
-            "REDDB_PRIMARY_ADDR",
-        ]);
-        let flags = HashMap::from([(
-            "storage-preset".to_string(),
-            str_flag("primary-replica-production-ha"),
-        )]);
-        let config = build_server_config(&flags, None).unwrap();
-        assert_eq!(
-            config.storage_profile.deploy_profile,
-            reddb::storage::DeployProfile::PrimaryReplica
-        );
-        assert_eq!(
-            config.storage_profile.packaging,
-            reddb::storage::StoragePackaging::OperationalDirectory
-        );
-        assert_eq!(config.storage_profile.replica_count, 2);
-    }
-
-    #[test]
-    fn build_server_config_rejects_primary_replica_backup_single_file() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_STORAGE_PRESET",
-            "REDDB_STORAGE_PROFILE",
-            "REDDB_DEPLOY_PROFILE",
-            "REDDB_STORAGE_PACKAGING",
-            "REDDB_REPLICA_COUNT",
-            "REDDB_MANAGED_BACKUP",
-            "REDDB_WAL_RETENTION",
-            "REDDB_TOPOLOGY",
-            "REDDB_NODE_ROLE",
-        ]);
-        let flags = HashMap::from([
-            ("storage-profile".to_string(), str_flag("primary-replica")),
-            ("storage-packaging".to_string(), str_flag("single-file")),
-            ("managed-backup".to_string(), bool_flag(true)),
-        ]);
-        let err = build_server_config(&flags, None).unwrap_err();
-        assert!(err.contains("production primary-replica"), "got: {err}");
-        assert!(err.contains("operational-directory"), "got: {err}");
-    }
-
-    #[test]
-    fn build_server_config_rejects_cluster_single_file() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_STORAGE_PRESET",
-            "REDDB_STORAGE_PROFILE",
-            "REDDB_DEPLOY_PROFILE",
-            "REDDB_STORAGE_PACKAGING",
-            "REDDB_REPLICA_COUNT",
-            "REDDB_MANAGED_BACKUP",
-            "REDDB_WAL_RETENTION",
-            "REDDB_TOPOLOGY",
-            "REDDB_NODE_ROLE",
-        ]);
-        let flags = HashMap::from([
-            ("storage-profile".to_string(), str_flag("cluster")),
-            ("storage-packaging".to_string(), str_flag("single-file")),
-        ]);
-        let err = build_server_config(&flags, None).unwrap_err();
-        assert!(err.contains("cluster"), "got: {err}");
-        assert!(err.contains("embedded single-file"), "got: {err}");
-    }
-
-    #[test]
-    fn parser_default_path_yields_to_docker_env_path() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::set(&[
-            ("REDDB_DATA_PATH", "/data/data.rdb"),
-            ("REDDB_WIRE_BIND_ADDR", "0.0.0.0:5050"),
-            ("REDDB_GRPC_BIND_ADDR", "0.0.0.0:55055"),
-            ("REDDB_HTTP_BIND_ADDR", "0.0.0.0:5000"),
-        ]);
-
-        let args = vec!["server".to_string()];
-        let tokens = cli::token::tokenize(&args);
-        let parser =
-            cli::schema::SchemaParser::new(cli::commands::flags_for_command(Some("server")));
-        let result = parser.parse(&tokens);
-        assert!(result.errors.is_empty());
-
-        let config = build_server_config(&result.flags, None).unwrap();
-        assert_eq!(
-            config.path.as_deref(),
-            Some(std::path::Path::new("/data/data.rdb"))
-        );
-        assert_eq!(config.wire_bind_addr.as_deref(), Some("0.0.0.0:5050"));
-        assert_eq!(config.grpc_bind_addr.as_deref(), Some("0.0.0.0:55055"));
-        assert_eq!(config.http_bind_addr.as_deref(), Some("0.0.0.0:5000"));
-    }
-
-    #[test]
-    fn parser_accepts_pg_bind_and_no_log_file_server_flags() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_BIND_ADDR",
-            "REDDB_GRPC_BIND_ADDR",
-            "REDDB_HTTP_BIND_ADDR",
-            "REDDB_WIRE_BIND_ADDR",
-        ]);
-
-        let args = vec![
-            "server".to_string(),
-            "--pg-bind".to_string(),
-            "127.0.0.1:55432".to_string(),
-            "--no-log-file".to_string(),
-        ];
-        let tokens = cli::token::tokenize(&args);
-        let parser =
-            cli::schema::SchemaParser::new(cli::commands::flags_for_command(Some("server")));
-        let result = parser.parse(&tokens);
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
-
-        let config = build_server_config(&result.flags, None).unwrap();
-        assert_eq!(config.pg_bind_addr.as_deref(), Some("127.0.0.1:55432"));
-        assert_eq!(config.router_bind_addr, None);
-        assert_eq!(config.grpc_bind_addr, None);
-        assert_eq!(config.http_bind_addr, None);
-        assert!(
-            config
-                .telemetry
-                .as_ref()
-                .expect("telemetry config")
-                .log_file_disabled
-        );
-    }
-
-    #[test]
-    fn parser_threads_explicit_disk_residency_into_server_config() {
-        let _lock = env_lock().lock().unwrap();
-        for enabled in [false, true] {
-            let mut args = vec!["server".to_string()];
-            if enabled {
-                args.push("--bounded-disk-residency".to_string());
-            }
-            let tokens = cli::token::tokenize(&args);
-            let parser =
-                cli::schema::SchemaParser::new(cli::commands::flags_for_command(Some("server")));
-            let result = parser.parse(&tokens);
-            assert!(result.errors.is_empty(), "{:?}", result.errors);
+        ] {
+            let response = remote_mcp_tool_call(&anon, tool_name, reddb::json!({}));
             assert_eq!(
-                build_server_config(&result.flags, None)
-                    .unwrap()
-                    .bounded_disk_residency,
-                enabled
+                remote_mcp_is_error(&response),
+                Some(true),
+                "anonymous remote call unexpectedly reached {tool_name}: {response:?}"
+            );
+            assert!(
+                remote_mcp_result_text(&response).contains("remote MCP requires credentials"),
+                "unexpected denial for {tool_name}"
             );
         }
     }
 
     #[test]
-    fn parser_accepts_first_boot_server_flags() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_AUTH",
-            "REDDB_REQUIRE_AUTH",
-            "REDDB_VAULT",
-            "REDDB_BOOTSTRAP_PRESET",
-            "REDDB_PRESET",
-        ]);
+    fn admin_token_reads_file_env_and_flag_wins() {
+        let dir =
+            std::env::temp_dir().join(format!("reddb-admin-token-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("token");
+        std::fs::write(&path, "file-token\n").unwrap();
+        let path_str = path.to_string_lossy().to_string();
 
-        let args = vec![
-            "server".to_string(),
-            "--auth".to_string(),
-            "--require-auth".to_string(),
-            "--vault".to_string(),
-            "--bootstrap-preset".to_string(),
-            "cloud".to_string(),
-            "--cloud-head-admin".to_string(),
-            "head".to_string(),
-            "--cloud-head-admin-password".to_string(),
-            "head-pass".to_string(),
-            "--customer-admin".to_string(),
-            "customer".to_string(),
-            "--customer-admin-password".to_string(),
-            "customer-pass".to_string(),
+        with_env(
+            &["RED_ADMIN_TOKEN", "RED_ADMIN_TOKEN_FILE"],
+            &[("RED_ADMIN_TOKEN_FILE", path_str.as_str())],
+            || {
+                assert_eq!(
+                    admin_token_from_flags_or_env(&HashMap::new()).as_deref(),
+                    Some("file-token")
+                );
+                let flags = flags_of(&[("token", str_flag("flag-token"))]);
+                assert_eq!(
+                    admin_token_from_flags_or_env(&flags).as_deref(),
+                    Some("flag-token")
+                );
+            },
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_server_binds_cases() {
+        let grpc_default = reddb::service_cli::ServerTransport::Grpc.default_bind_addr();
+        let http_default = reddb::service_cli::ServerTransport::Http.default_bind_addr();
+        with_env(BIND_ENVS, &[], || {
+            assert_eq!(
+                resolve_server_binds(&HashMap::new()).unwrap(),
+                (Some(grpc_default.to_string()), None)
+            );
+            let dual = flags_of(&[("grpc", bool_flag(true)), ("http", bool_flag(true))]);
+            assert_eq!(
+                resolve_server_binds(&dual).unwrap(),
+                (Some(grpc_default.to_string()), Some(http_default.to_string()))
+            );
+            let ambiguous = flags_of(&[
+                ("grpc", bool_flag(true)),
+                ("http", bool_flag(true)),
+                ("bind", str_flag("0.0.0.0:9999")),
+            ]);
+            assert!(resolve_server_binds(&ambiguous)
+                .unwrap_err()
+                .contains("--bind is ambiguous"));
+            let explicit = flags_of(&[
+                ("grpc-bind", str_flag("0.0.0.0:55055")),
+                ("http-bind", str_flag("0.0.0.0:5000")),
+            ]);
+            assert_eq!(
+                resolve_server_binds(&explicit).unwrap(),
+                (Some("0.0.0.0:55055".to_string()), Some("0.0.0.0:5000".to_string()))
+            );
+        });
+    }
+
+    #[test]
+    fn build_http_limits_flag_env_and_validation() {
+        with_env(
+            HTTP_LIMIT_ENVS,
+            &[
+                ("REDDB_HTTP_MAX_HANDLERS", "99"),
+                ("REDDB_HTTP_EXECUTION_WORKERS", "12"),
+                ("REDDB_HTTP_HANDLER_TIMEOUT_MS", "7000"),
+                ("REDDB_HTTP_RETRY_AFTER_SECS", "9"),
+            ],
+            || {
+                let flags = flags_of(&[
+                    ("http-max-handlers", str_flag("16")),
+                    ("http-execution-workers", str_flag("4")),
+                    ("http-handler-timeout-ms", str_flag("5000")),
+                    ("http-retry-after-secs", str_flag("3")),
+                ]);
+                let limits = build_http_limits_cli_input(&flags).unwrap();
+                assert_eq!(limits.max_handlers_flag, Some(16));
+                assert_eq!(limits.execution_workers_flag, Some(4));
+                assert_eq!(limits.handler_timeout_ms_flag, Some(5_000));
+                assert_eq!(limits.retry_after_secs_flag, Some(3));
+                assert_eq!(limits.max_handlers_env, Some(99));
+                assert_eq!(limits.execution_workers_env, Some(12));
+                assert_eq!(limits.handler_timeout_ms_env, Some(7_000));
+                assert_eq!(limits.retry_after_secs_env, Some(9));
+            },
+        );
+
+        let flag_rejects: &[(&str, &str, &[&str])] = &[
+            ("http-max-handlers", "0", &["--http-max-handlers", ">= 1"]),
+            ("http-execution-workers", "0", &["--http-execution-workers", ">= 1"]),
+            ("http-handler-timeout-ms", "10", &["handler_timeout_ms"]),
+            ("http-retry-after-secs", "99", &["retry_after_secs", "[1, 30]"]),
         ];
-        let tokens = cli::token::tokenize(&args);
-        let parser =
-            cli::schema::SchemaParser::new(cli::commands::flags_for_command(Some("server")));
-        let result = parser.parse(&tokens);
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        with_env(HTTP_LIMIT_ENVS, &[], || {
+            for &(flag, val, needles) in flag_rejects {
+                let err = build_http_limits_cli_input(&flags_of(&[(flag, str_flag(val))]))
+                    .unwrap_err();
+                for needle in needles {
+                    assert!(err.contains(needle), "flag={flag} err={err}");
+                }
+            }
+        });
 
-        let config = build_server_config(&result.flags, None).unwrap();
-        assert!(config.auth);
-        assert!(config.require_auth);
-        assert!(config.vault);
-        assert_eq!(config.bootstrap.preset.as_deref(), Some("cloud"));
-        assert_eq!(config.bootstrap.cloud_head_admin.as_deref(), Some("head"));
-        assert_eq!(
-            config.bootstrap.cloud_head_admin_password.as_deref(),
-            Some("head-pass")
+        with_env(
+            HTTP_LIMIT_ENVS,
+            &[("REDDB_HTTP_MAX_HANDLERS", "not-a-number")],
+            || {
+                let err = build_http_limits_cli_input(&HashMap::new()).unwrap_err();
+                assert!(err.contains("REDDB_HTTP_MAX_HANDLERS"), "got: {err}");
+            },
         );
-        assert_eq!(config.bootstrap.customer_admin.as_deref(), Some("customer"));
     }
 
     #[test]
-    fn build_systemd_service_config_defaults_to_router_on_5050() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_BIND_ADDR",
-            "REDDB_GRPC_BIND_ADDR",
-            "REDDB_HTTP_BIND_ADDR",
-            "REDDB_WIRE_BIND_ADDR",
-        ]);
-        let flags = HashMap::new();
-        let config = build_systemd_service_config(&flags).unwrap();
-        assert_eq!(
-            config.router_bind_addr.as_deref(),
-            Some(reddb::service_cli::DEFAULT_ROUTER_BIND_ADDR)
+    fn build_server_config_binds_ui_and_wire_tls_cases() {
+        with_server_env(&[], || {
+            let def = build_server_config(&HashMap::new(), None).unwrap();
+            assert_eq!(
+                def.router_bind_addr.as_deref(),
+                Some(reddb::service_cli::DEFAULT_ROUTER_BIND_ADDR)
+            );
+            assert_eq!((def.grpc_bind_addr, def.http_bind_addr, def.wire_bind_addr), (None, None, None));
+            assert!(!def.ui && def.ui_dir.is_none());
+            assert!(def.ws_allowed_origins.is_empty());
+
+            let ui = build_server_config(
+                &flags_of(&[("ui", bool_flag(true)), ("ui-dir", str_flag("/srv/red-ui/dist"))]),
+                None,
+            )
+            .unwrap();
+            assert!(ui.ui);
+            assert_eq!(ui.ui_dir.as_deref(), Some(std::path::Path::new("/srv/red-ui/dist")));
+
+            let ws = build_server_config(
+                &flags_of(&[(
+                    "ws-allowed-origins",
+                    str_flag("https://app.example.com, https://admin.example.com"),
+                )]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                ws.ws_allowed_origins,
+                vec!["https://app.example.com", "https://admin.example.com"]
+            );
+
+            let legacy =
+                build_server_config(&flags_of(&[("bind", str_flag("0.0.0.0:5050"))]), None).unwrap();
+            assert_eq!(legacy.router_bind_addr.as_deref(), Some("0.0.0.0:5050"));
+            assert_eq!((legacy.grpc_bind_addr, legacy.http_bind_addr), (None, None));
+
+            let collision = build_server_config(
+                &flags_of(&[
+                    ("wire-bind", str_flag("0.0.0.0:5050")),
+                    ("wire-tls-bind", str_flag("[::]:5050")),
+                ]),
+                None,
+            )
+            .unwrap_err();
+            assert!(collision.contains("same port"), "got: {collision}");
+        });
+
+        with_server_env(
+            &[
+                ("REDDB_DATA_PATH", "/data/data.rdb"),
+                ("REDDB_WIRE_BIND_ADDR", "0.0.0.0:5050"),
+                ("REDDB_GRPC_BIND_ADDR", "0.0.0.0:55055"),
+                ("REDDB_HTTP_BIND_ADDR", "0.0.0.0:5000"),
+                ("REDDB_VAULT", "true"),
+            ],
+            || {
+                let docker = build_server_config(
+                    &flags_of(&[("path", str_flag("./data/reddb.rdb"))]),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(docker.path.as_deref(), Some(std::path::Path::new("/data/data.rdb")));
+                assert_eq!(docker.router_bind_addr, None);
+                assert_eq!(docker.wire_bind_addr.as_deref(), Some("0.0.0.0:5050"));
+                assert_eq!(docker.grpc_bind_addr.as_deref(), Some("0.0.0.0:55055"));
+                assert_eq!(docker.http_bind_addr.as_deref(), Some("0.0.0.0:5000"));
+                assert!(docker.vault);
+
+                let cli_override = build_server_config(
+                    &flags_of(&[
+                        ("path", str_flag("/tmp/override.rdb")),
+                        ("http-bind", str_flag("127.0.0.1:18080")),
+                    ]),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    cli_override.path.as_deref(),
+                    Some(std::path::Path::new("/tmp/override.rdb"))
+                );
+                assert_eq!(cli_override.grpc_bind_addr.as_deref(), Some("0.0.0.0:55055"));
+                assert_eq!(cli_override.http_bind_addr.as_deref(), Some("127.0.0.1:18080"));
+            },
         );
-        assert_eq!(config.grpc_bind_addr, None);
-        assert_eq!(config.http_bind_addr, None);
+
+        // reddb-io/rio-lair#255: env wire bind loses same port to explicit --wire-tls-bind
+        // but survives when ports differ.
+        with_server_env(&[("REDDB_WIRE_BIND_ADDR", "0.0.0.0:5050")], || {
+            let suppressed = build_server_config(
+                &flags_of(&[
+                    ("http-bind", str_flag("[::]:5055")),
+                    ("grpc-bind", str_flag("[::]:5555")),
+                    ("wire-tls-bind", str_flag("[::]:5050")),
+                ]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(suppressed.wire_bind_addr, None);
+            assert_eq!(suppressed.wire_tls_bind_addr.as_deref(), Some("[::]:5050"));
+
+            let distinct = build_server_config(
+                &flags_of(&[("wire-tls-bind", str_flag("[::]:5051"))]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(distinct.wire_bind_addr.as_deref(), Some("0.0.0.0:5050"));
+            assert_eq!(distinct.wire_tls_bind_addr.as_deref(), Some("[::]:5051"));
+        });
     }
 
     #[test]
-    fn build_systemd_service_config_keeps_explicit_http_bind() {
-        let _lock = env_lock().lock().unwrap();
-        let _guard = EnvGuard::clear(&[
-            "REDDB_BIND_ADDR",
-            "REDDB_GRPC_BIND_ADDR",
-            "REDDB_HTTP_BIND_ADDR",
-            "REDDB_WIRE_BIND_ADDR",
-        ]);
-        let flags = HashMap::from([("http-bind".to_string(), str_flag("0.0.0.0:5000"))]);
-        let config = build_systemd_service_config(&flags).unwrap();
-        assert_eq!(config.router_bind_addr, None);
-        assert_eq!(config.grpc_bind_addr, None);
-        assert_eq!(config.http_bind_addr.as_deref(), Some("0.0.0.0:5000"));
+    fn build_server_config_auth_bootstrap_and_storage_cases() {
+        use reddb::storage::{DeployProfile, StoragePackaging};
+
+        with_server_env(
+            &[
+                ("REDDB_AUTH", "true"),
+                ("REDDB_REQUIRE_AUTH", "true"),
+                ("REDDB_VAULT", "true"),
+                ("REDDB_BOOTSTRAP_PRESET", "production"),
+                ("REDDB_BOOTSTRAP_MANIFEST", "/etc/reddb/bootstrap.json"),
+            ],
+            || {
+                let cfg = build_server_config(&HashMap::new(), None).unwrap();
+                assert!(cfg.auth && cfg.require_auth && cfg.vault);
+                assert_eq!(cfg.bootstrap.preset.as_deref(), Some("production"));
+                assert_eq!(
+                    cfg.bootstrap.manifest.as_deref(),
+                    Some(std::path::Path::new("/etc/reddb/bootstrap.json"))
+                );
+
+                let cli = build_server_config(
+                    &flags_of(&[
+                        ("bootstrap-preset", str_flag("cloud")),
+                        ("bootstrap-admin", str_flag("head")),
+                        ("bootstrap-admin-password", str_flag("head-pass")),
+                        ("customer-admin", str_flag("customer")),
+                        ("customer-admin-password", str_flag("customer-pass")),
+                    ]),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(cli.bootstrap.preset.as_deref(), Some("cloud"));
+                assert_eq!(cli.bootstrap.admin_username.as_deref(), Some("head"));
+                assert_eq!(cli.bootstrap.admin_password.as_deref(), Some("head-pass"));
+                assert_eq!(cli.bootstrap.customer_admin.as_deref(), Some("customer"));
+                assert_eq!(cli.bootstrap.customer_admin_password.as_deref(), Some("customer-pass"));
+            },
+        );
+
+        with_server_env(&[], || {
+            let primary = build_server_config(&flags_of(&[("role", str_flag("primary"))]), None)
+                .unwrap();
+            assert_eq!(primary.storage_profile.deploy_profile, DeployProfile::PrimaryReplica);
+            assert_eq!(primary.storage_profile.packaging, StoragePackaging::SingleFile);
+
+            let ha = build_server_config(
+                &flags_of(&[("storage-preset", str_flag("primary-replica-production-ha"))]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(ha.storage_profile.deploy_profile, DeployProfile::PrimaryReplica);
+            assert_eq!(ha.storage_profile.packaging, StoragePackaging::OperationalDirectory);
+            assert_eq!(ha.storage_profile.replica_count, 2);
+
+            let err = build_server_config(
+                &flags_of(&[
+                    ("storage-profile", str_flag("primary-replica")),
+                    ("storage-packaging", str_flag("single-file")),
+                    ("managed-backup", bool_flag(true)),
+                ]),
+                None,
+            )
+            .unwrap_err();
+            assert!(err.contains("production primary-replica") && err.contains("operational-directory"), "{err}");
+
+            let err = build_server_config(
+                &flags_of(&[
+                    ("storage-profile", str_flag("cluster")),
+                    ("storage-packaging", str_flag("single-file")),
+                ]),
+                None,
+            )
+            .unwrap_err();
+            assert!(err.contains("cluster") && err.contains("embedded single-file"), "{err}");
+        });
+
+        with_server_env(
+            &[("REDDB_TOPOLOGY", "serverless"), ("REDDB_NODE_ROLE", "serverless")],
+            || {
+                let cfg = build_server_config(&HashMap::new(), None).unwrap();
+                assert_eq!(cfg.role, "standalone");
+                assert_eq!(cfg.storage_profile.deploy_profile, DeployProfile::Serverless);
+            },
+        );
+
+        with_server_env(&[("REDDB_CONFIG_FILE", "/etc/reddb/custom.json")], || {
+            let plan = resolve_operational_bootstrap(&HashMap::new(), None).unwrap();
+            assert_eq!(plan.config_file_path, "/etc/reddb/custom.json");
+        });
+
+        with_server_env(
+            &[("REDDB_TOPOLOGY", "primary-replica"), ("REDDB_NODE_ROLE", "replica")],
+            || {
+                let cfg = build_server_config(&HashMap::new(), None).unwrap();
+                assert_eq!(cfg.role, "replica");
+                assert_eq!(cfg.primary_addr, None);
+                assert_eq!(cfg.storage_profile.deploy_profile, DeployProfile::PrimaryReplica);
+            },
+        );
+
+        with_server_env(
+            &[
+                ("REDDB_TOPOLOGY", "primary-replica"),
+                ("REDDB_NODE_ROLE", "replica"),
+                ("REDDB_PRIMARY_ADDR", "http://primary:55055"),
+            ],
+            || {
+                let cfg = build_server_config(&HashMap::new(), None).unwrap();
+                assert_eq!(cfg.role, "replica");
+                assert_eq!(cfg.primary_addr.as_deref(), Some("http://primary:55055"));
+            },
+        );
+
+        with_server_env(
+            &[("REDDB_TOPOLOGY", "cluster"), ("REDDB_NODE_ROLE", "cluster-member")],
+            || {
+                let cfg = build_server_config(&HashMap::new(), None).unwrap();
+                assert_eq!(cfg.role, "standalone");
+                assert_eq!(cfg.storage_profile.deploy_profile, DeployProfile::Cluster);
+            },
+        );
+
+        with_server_env(
+            &[
+                ("REDDB_TOPOLOGY", "cluster"),
+                ("REDDB_NODE_ROLE", "cluster-member"),
+                ("REDDB_PRESET", "production"),
+                ("REDDB_USERNAME", "ops"),
+                ("REDDB_PASSWORD", "hunter2"),
+            ],
+            || {
+                let err = build_server_config(&HashMap::new(), None).unwrap_err();
+                assert!(
+                    err.contains("REDDB_PRESET")
+                        && err.contains("cluster-shaped boots")
+                        && err.contains("writer/volume owner"),
+                    "got: {err}"
+                );
+                let ok = build_server_config(&flags_of(&[("no-auth", bool_flag(true))]), None)
+                    .unwrap();
+                assert_eq!(ok.role, "standalone");
+                assert!(ok.no_auth);
+                assert_eq!(ok.storage_profile.deploy_profile, DeployProfile::Cluster);
+            },
+        );
+
+        with_server_env(
+            &[
+                ("REDDB_STORAGE_PRESET", "cluster"),
+                ("REDDB_BOOTSTRAP_MANIFEST", "/etc/reddb/bootstrap.json"),
+            ],
+            || {
+                let err = build_server_config(&HashMap::new(), None).unwrap_err();
+                assert!(
+                    err.contains("REDDB_BOOTSTRAP_MANIFEST") && err.contains("cluster-shaped boots"),
+                    "got: {err}"
+                );
+            },
+        );
     }
 
-    // Prior art: the client URI parser test module.
-    // ----------------------------------------------------------------
+    #[test]
+    fn parser_server_and_systemd_config_cases() {
+        with_server_env(
+            &[
+                ("REDDB_DATA_PATH", "/data/data.rdb"),
+                ("REDDB_WIRE_BIND_ADDR", "0.0.0.0:5050"),
+                ("REDDB_GRPC_BIND_ADDR", "0.0.0.0:55055"),
+                ("REDDB_HTTP_BIND_ADDR", "0.0.0.0:5000"),
+            ],
+            || {
+                let cfg = build_server_config(&parse_cmd("server", &["server"]).flags, None).unwrap();
+                assert_eq!(cfg.path.as_deref(), Some(std::path::Path::new("/data/data.rdb")));
+                assert_eq!(cfg.wire_bind_addr.as_deref(), Some("0.0.0.0:5050"));
+                assert_eq!(cfg.grpc_bind_addr.as_deref(), Some("0.0.0.0:55055"));
+                assert_eq!(cfg.http_bind_addr.as_deref(), Some("0.0.0.0:5000"));
+            },
+        );
+
+        with_server_env(&[], || {
+            let pg = build_server_config(
+                &parse_cmd("server", &["server", "--pg-bind", "127.0.0.1:55432", "--no-log-file"])
+                    .flags,
+                None,
+            )
+            .unwrap();
+            assert_eq!(pg.pg_bind_addr.as_deref(), Some("127.0.0.1:55432"));
+            assert_eq!((pg.router_bind_addr, pg.grpc_bind_addr, pg.http_bind_addr), (None, None, None));
+            assert!(pg.telemetry.as_ref().expect("telemetry config").log_file_disabled);
+
+            for enabled in [false, true] {
+                let args: &[&str] = if enabled {
+                    &["server", "--bounded-disk-residency"]
+                } else {
+                    &["server"]
+                };
+                assert_eq!(
+                    build_server_config(&parse_cmd("server", args).flags, None)
+                        .unwrap()
+                        .bounded_disk_residency,
+                    enabled
+                );
+            }
+
+            let boot = build_server_config(
+                &parse_cmd(
+                    "server",
+                    &[
+                        "server",
+                        "--auth",
+                        "--require-auth",
+                        "--vault",
+                        "--bootstrap-preset",
+                        "cloud",
+                        "--cloud-head-admin",
+                        "head",
+                        "--cloud-head-admin-password",
+                        "head-pass",
+                        "--customer-admin",
+                        "customer",
+                        "--customer-admin-password",
+                        "customer-pass",
+                    ],
+                )
+                .flags,
+                None,
+            )
+            .unwrap();
+            assert!(boot.auth && boot.require_auth && boot.vault);
+            assert_eq!(boot.bootstrap.preset.as_deref(), Some("cloud"));
+            assert_eq!(boot.bootstrap.cloud_head_admin.as_deref(), Some("head"));
+            assert_eq!(boot.bootstrap.cloud_head_admin_password.as_deref(), Some("head-pass"));
+            assert_eq!(boot.bootstrap.customer_admin.as_deref(), Some("customer"));
+
+            let def_sys = build_systemd_service_config(&HashMap::new()).unwrap();
+            assert_eq!(
+                def_sys.router_bind_addr.as_deref(),
+                Some(reddb::service_cli::DEFAULT_ROUTER_BIND_ADDR)
+            );
+            assert_eq!((def_sys.grpc_bind_addr, def_sys.http_bind_addr), (None, None));
+
+            let http_sys = build_systemd_service_config(&flags_of(&[(
+                "http-bind",
+                str_flag("0.0.0.0:5000"),
+            )]))
+            .unwrap();
+            assert_eq!((http_sys.router_bind_addr, http_sys.grpc_bind_addr), (None, None));
+            assert_eq!(http_sys.http_bind_addr.as_deref(), Some("0.0.0.0:5000"));
+        });
+    }
 
     #[test]
-    fn file_uri_relative_is_resolved_to_absolute() {
-        let out = canonicalize_file_uri("file://./relative.rdb").expect("canonicalizes");
-        assert!(
-            out.starts_with("file:///"),
-            "relative target must become an absolute file:/// URI, got {out}"
-        );
-        assert!(
-            out.ends_with("/relative.rdb"),
-            "the file name must be preserved, got {out}"
-        );
-        // Resolved against the real cwd → matches it exactly.
+    fn canonicalize_file_uri_cases() {
         let cwd = std::env::current_dir().unwrap();
-        assert_eq!(out, format!("file://{}/relative.rdb", cwd.display()));
-    }
-
-    #[test]
-    fn file_uri_bare_relative_path_is_resolved() {
-        // A bare path (no scheme) is accepted and resolved the same way.
-        let out = canonicalize_file_uri("./data/x.rdb").expect("canonicalizes");
-        let cwd = std::env::current_dir().unwrap();
-        assert_eq!(out, format!("file://{}/data/x.rdb", cwd.display()));
-    }
-
-    #[test]
-    fn file_uri_absolute_is_preserved_and_normalized() {
+        let rel = canonicalize_file_uri("file://./relative.rdb").expect("canonicalizes");
+        assert!(rel.starts_with("file:///") && rel.ends_with("/relative.rdb"), "{rel}");
+        assert_eq!(rel, format!("file://{}/relative.rdb", cwd.display()));
         assert_eq!(
-            canonicalize_file_uri("file:///var/lib/reddb/data.rdb").unwrap(),
-            "file:///var/lib/reddb/data.rdb"
+            canonicalize_file_uri("./data/x.rdb").expect("canonicalizes"),
+            format!("file://{}/data/x.rdb", cwd.display())
         );
-        // `.` and `..` segments fold lexically without touching disk.
-        assert_eq!(
-            canonicalize_file_uri("file:///var/lib/../lib/./reddb/data.rdb").unwrap(),
-            "file:///var/lib/reddb/data.rdb"
-        );
-    }
-
-    #[test]
-    fn file_uri_empty_path_is_rejected() {
+        for input in [
+            "file:///var/lib/reddb/data.rdb",
+            "file:///var/lib/../lib/./reddb/data.rdb",
+        ] {
+            assert_eq!(
+                canonicalize_file_uri(input).unwrap(),
+                "file:///var/lib/reddb/data.rdb"
+            );
+        }
         assert!(canonicalize_file_uri("file://").is_err());
     }
 
-    // --- admin cache stats text output ---
-
     #[test]
-    fn format_cache_stats_pretty_renders_header_and_known_fields() {
-        let body = r#"{"ok":true,"hits":10,"misses":2,"entries":5,"bytes_in_use":1024}"#;
-        let out = format_cache_stats_pretty(body);
-        assert!(out.contains("Metric"), "missing header row");
-        assert!(out.contains("Value"), "missing header row");
-        assert!(out.contains("Hits"), "missing Hits row");
-        assert!(out.contains("10"), "missing hits value");
-        assert!(out.contains("Misses"), "missing Misses row");
-        assert!(out.contains("2"), "missing misses value");
-        assert!(out.contains("Entries"), "missing Entries row");
-        assert!(out.contains("L1 bytes in use"), "missing bytes_in_use row");
-        // fields absent from JSON are silently omitted
+    fn format_cache_stats_pretty_cases() {
+        let out = format_cache_stats_pretty(
+            r#"{"ok":true,"hits":10,"misses":2,"entries":5,"bytes_in_use":1024}"#,
+        );
+        for needle in ["Metric", "Value", "Hits", "10", "Misses", "2", "Entries", "L1 bytes in use"] {
+            assert!(out.contains(needle), "missing {needle}");
+        }
         assert!(!out.contains("Evictions"), "unexpected Evictions row");
-    }
-
-    #[test]
-    fn format_cache_stats_pretty_falls_back_to_raw_on_invalid_json() {
-        let body = "not json at all";
-        let out = format_cache_stats_pretty(body);
-        assert_eq!(out.trim(), "not json at all");
-    }
-
-    #[test]
-    fn format_cache_stats_pretty_renders_separator_line() {
-        let body = r#"{"hits":0}"#;
-        let out = format_cache_stats_pretty(body);
-        assert!(out.contains("--------------------------------------------------"));
-    }
-
-    #[test]
-    fn format_cache_stats_pretty_aligns_metric_and_value_columns() {
-        let body = r#"{"hits":10,"misses":2}"#;
+        assert_eq!(format_cache_stats_pretty("not json at all").trim(), "not json at all");
+        assert!(format_cache_stats_pretty(r#"{"hits":0}"#)
+            .contains("--------------------------------------------------"));
         assert_eq!(
-            format_cache_stats_pretty(body),
+            format_cache_stats_pretty(r#"{"hits":10,"misses":2}"#),
             format!(
                 "{:<30} {}\n{}\n{:<30} {}\n{:<30} {}\n",
                 "Metric",
@@ -8472,40 +6704,24 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         );
     }
 
-    // --- admin catalog output format (driver-rendered) ---
-
     fn sample_admin_result() -> QueryResult {
+        let row = |name: &str, model: &str, internal: bool| {
+            vec![
+                ("name".to_string(), reddb_client::ValueOut::String(name.to_string())),
+                ("model".to_string(), reddb_client::ValueOut::String(model.to_string())),
+                ("internal".to_string(), reddb_client::ValueOut::Bool(internal)),
+            ]
+        };
         QueryResult {
             statement: "SELECT * FROM red.collections".to_string(),
             affected: 0,
-            columns: vec![
-                "name".to_string(),
-                "model".to_string(),
-                "internal".to_string(),
-            ],
+            columns: vec!["name".into(), "model".into(), "internal".into()],
             rows: vec![
-                admin_row("users", "table", false),
-                admin_row("red.collections", "table", true),
+                row("users", "table", false),
+                row("red.collections", "table", true),
             ],
             notice: None,
         }
-    }
-
-    fn admin_row(name: &str, model: &str, internal: bool) -> Vec<(String, reddb_client::ValueOut)> {
-        vec![
-            (
-                "name".to_string(),
-                reddb_client::ValueOut::String(name.to_string()),
-            ),
-            (
-                "model".to_string(),
-                reddb_client::ValueOut::String(model.to_string()),
-            ),
-            (
-                "internal".to_string(),
-                reddb_client::ValueOut::Bool(internal),
-            ),
-        ]
     }
 
     fn rendered(result: &QueryResult, format: RowFormat) -> String {
@@ -8513,10 +6729,11 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
     }
 
     #[test]
-    fn admin_table_renders_aligned_plain_columns() {
-        let out = rendered(&sample_admin_result(), RowFormat::Table);
+    fn admin_query_result_formatting_cases() {
+        let sample = sample_admin_result();
+        let table = rendered(&sample, RowFormat::Table);
         assert_eq!(
-            out,
+            table,
             concat!(
                 "name             model  internal\n",
                 "---------------  -----  --------\n",
@@ -8524,44 +6741,27 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
                 "red.collections  table  true\n",
             )
         );
-        assert!(!out.contains('\u{1b}'), "admin table must not emit ANSI");
-    }
+        assert!(!table.contains('\u{1b}'), "admin table must not emit ANSI");
 
-    #[test]
-    fn admin_rows_json_outputs_bare_array_for_jq() {
-        let out = rendered(&sample_admin_result(), RowFormat::Json);
-        assert!(out.starts_with('['));
-        assert!(out.contains(r#""name":"users""#));
-        assert!(!out.contains(r#""ok""#));
-    }
+        let json = rendered(&sample, RowFormat::Json);
+        assert!(json.starts_with('[') && json.contains(r#""name":"users""#) && !json.contains(r#""ok""#));
 
-    #[test]
-    fn admin_csv_escapes_commas_and_quotes() {
-        let result = QueryResult {
+        let csv_result = QueryResult {
             statement: "SELECT * FROM red.collections".to_string(),
             affected: 0,
-            columns: vec!["name".to_string(), "model".to_string()],
+            columns: vec!["name".into(), "model".into()],
             rows: vec![vec![
-                (
-                    "name".to_string(),
-                    reddb_client::ValueOut::String("weird,\"name\"".to_string()),
-                ),
-                (
-                    "model".to_string(),
-                    reddb_client::ValueOut::String("table".to_string()),
-                ),
+                ("name".into(), reddb_client::ValueOut::String("weird,\"name\"".into())),
+                ("model".into(), reddb_client::ValueOut::String("table".into())),
             ]],
             notice: None,
         };
         assert_eq!(
-            rendered(&result, RowFormat::Csv),
+            rendered(&csv_result, RowFormat::Csv),
             "name,model\n\"weird,\"\"name\"\"\",table\n"
         );
-    }
 
-    #[test]
-    fn admin_section_csv_carries_a_leading_section_column() {
-        let sectioned = with_section_column("schema", &sample_admin_result());
+        let sectioned = with_section_column("schema", &sample);
         assert_eq!(
             rendered(&sectioned, RowFormat::Csv),
             concat!(
@@ -8570,15 +6770,11 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
                 "schema,red.collections,table,true\n",
             )
         );
-    }
 
-    #[test]
-    fn admin_section_csv_infers_columns_when_the_response_omits_them() {
-        let mut result = sample_admin_result();
-        result.columns.clear();
-        let sectioned = with_section_column("stats", &result);
+        let mut inferred = sample;
+        inferred.columns.clear();
         assert_eq!(
-            sectioned.columns,
+            with_section_column("stats", &inferred).columns,
             vec!["section", "name", "model", "internal"]
         );
     }

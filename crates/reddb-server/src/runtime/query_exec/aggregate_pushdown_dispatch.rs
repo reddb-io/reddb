@@ -104,10 +104,7 @@ pub(super) fn try_execute_pushdown_aggregate(
     }
 
     // ── Build the AST the planner consumes ──────────────────────
-    let ast = AggregateQueryAst {
-        group_by_output_name: group_column.to_owned(),
-        aggregates,
-    };
+    let ast = AggregateQueryAst { aggregates };
 
     // Fold each input while scanning: O(groups * aggregate slots) retained
     // state instead of O(rows * aggregate slots) temporary input storage.

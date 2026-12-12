@@ -250,353 +250,159 @@ pub fn build(inputs: &Inputs<'_>) -> Value {
 mod tests {
     use super::*;
 
-    fn provider_openai() -> ProviderSelection {
-        ProviderSelection {
-            name: "openai".to_string(),
-            model: "gpt-4o-mini".to_string(),
-            supports_citations: true,
-            supports_seed: true,
-        }
+    fn prov(name: &str, model: &str, supports_citations: bool, supports_seed: bool) -> ProviderSelection {
+        ProviderSelection { name: name.into(), model: model.into(), supports_citations, supports_seed }
     }
-
-    fn provider_anthropic() -> ProviderSelection {
-        ProviderSelection {
-            name: "anthropic".to_string(),
-            model: "claude-opus-4-7".to_string(),
-            supports_citations: true,
-            supports_seed: false,
-        }
-    }
+    fn provider_openai() -> ProviderSelection { prov("openai", "gpt-4o-mini", true, true) }
+    fn provider_anthropic() -> ProviderSelection { prov("anthropic", "claude-opus-4-7", true, false) }
 
     fn default_buckets() -> Vec<BucketPlan> {
-        vec![
-            BucketPlan {
-                bucket: "bm25".to_string(),
-                top_k: 20,
-                min_score: 0.0,
-            },
-            BucketPlan {
-                bucket: "vector".to_string(),
-                top_k: 20,
-                min_score: 0.7,
-            },
-            BucketPlan {
-                bucket: "graph".to_string(),
-                top_k: 20,
-                min_score: 0.0,
-            },
-        ]
+        [("bm25", 0.0), ("vector", 0.7), ("graph", 0.0)].into_iter().map(|(b, min_score)| BucketPlan { bucket: b.into(), top_k: 20, min_score }).collect()
     }
 
-    fn fixture<'a>(
-        provider: &'a ProviderSelection,
-        retrieval: &'a [BucketPlan],
-        sources: &'a [PlannedSource],
-        determinism: Determinism,
-    ) -> Inputs<'a> {
+    fn fixture<'a>(provider: &'a ProviderSelection, retrieval: &'a [BucketPlan], sources: &'a [PlannedSource], determinism: Determinism) -> Inputs<'a> {
         Inputs {
-            question: "what changed last week?",
-            mode: Mode::Strict,
-            retrieval,
-            fusion_limit: 20,
-            fusion_k_constant: 60,
-            depth: 2,
-            sources,
-            provider,
-            determinism,
-            estimated_cost: EstimatedCost {
-                prompt_tokens: 1500,
-                max_completion_tokens: 1024,
-            },
+            question: "what changed last week?", mode: Mode::Strict, retrieval,
+            fusion_limit: 20, fusion_k_constant: 60, depth: 2, sources, provider, determinism,
+            estimated_cost: EstimatedCost { prompt_tokens: 1500, max_completion_tokens: 1024 },
         }
+    }
+
+    fn build_default() -> Value {
+        let (p, b) = (provider_openai(), default_buckets());
+        build(&fixture(&p, &b, &[], Determinism::default()))
     }
 
     #[test]
     fn build_emits_pinned_top_level_keys() {
-        let p = provider_openai();
-        let b = default_buckets();
-        let v = build(&fixture(&p, &b, &[], Determinism::default()));
-        let obj = v.as_object().expect("top-level object");
-        let keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
-        assert_eq!(
-            keys,
-            vec![
-                "depth",
-                "determinism",
-                "estimated_cost",
-                "fusion",
-                "mode",
-                "provider",
-                "question",
-                "retrieval",
-                "sources",
-            ]
-        );
+        let v = build_default();
+        let keys: Vec<_> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["depth", "determinism", "estimated_cost", "fusion", "mode", "provider", "question", "retrieval", "sources"]);
     }
 
     #[test]
     fn build_is_deterministic_across_calls() {
-        let p = provider_openai();
-        let b = default_buckets();
-        let s = vec![PlannedSource {
-            urn: "urn:reddb:row:1".to_string(),
-            rrf_score: 0.0327,
-        }];
-        let d = Determinism {
-            temperature: Some(0.0),
-            seed: Some(12345),
-        };
-        let a = build(&fixture(&p, &b, &s, d));
-        let b2 = build(&fixture(&p, &b, &s, d));
-        assert_eq!(a.to_string_compact(), b2.to_string_compact());
+        let (p, b) = (provider_openai(), default_buckets());
+        let s = vec![PlannedSource { urn: "urn:reddb:row:1".into(), rrf_score: 0.0327 }];
+        let d = Determinism { temperature: Some(0.0), seed: Some(12345) };
+        assert_eq!(build(&fixture(&p, &b, &s, d)).to_string_compact(), build(&fixture(&p, &b, &s, d)).to_string_compact());
     }
 
     #[test]
     fn mode_serializes_as_lowercase_words() {
-        let p = provider_openai();
-        let b = default_buckets();
-        let mut inp = fixture(&p, &b, &[], Determinism::default());
-        inp.mode = Mode::Lenient;
-        let v = build(&inp);
-        assert_eq!(v.get("mode").and_then(|x| x.as_str()), Some("lenient"));
-        let mut inp2 = fixture(&p, &b, &[], Determinism::default());
-        inp2.mode = Mode::Strict;
-        let v2 = build(&inp2);
-        assert_eq!(v2.get("mode").and_then(|x| x.as_str()), Some("strict"));
+        let (p, b) = (provider_openai(), default_buckets());
+        for (mode, exp) in [(Mode::Lenient, "lenient"), (Mode::Strict, "strict")] {
+            let mut inp = fixture(&p, &b, &[], Determinism::default());
+            inp.mode = mode;
+            assert_eq!(build(&inp).get("mode").and_then(Value::as_str), Some(exp));
+        }
     }
 
     #[test]
     fn determinism_omits_seed_when_provider_does_not_support_it() {
-        // Anthropic-style: temperature only, no seed. The audit row
-        // (#402) records only what the provider got — EXPLAIN does the
-        // same, so an operator reading the plan can immediately see
-        // that SEED has no effect on this provider.
-        let p = provider_anthropic();
-        let b = default_buckets();
-        let d = Determinism {
-            temperature: Some(0.0),
-            seed: None,
-        };
-        let v = build(&fixture(&p, &b, &[], d));
-        let det = v.get("determinism").and_then(|x| x.as_object()).unwrap();
-        assert!(det.contains_key("temperature"));
-        assert!(!det.contains_key("seed"));
+        let (p, b) = (provider_anthropic(), default_buckets());
+        let v = build(&fixture(&p, &b, &[], Determinism { temperature: Some(0.0), seed: None }));
+        let det = v.get("determinism").and_then(Value::as_object).unwrap();
+        assert!(det.contains_key("temperature") && !det.contains_key("seed"));
     }
 
     #[test]
     fn determinism_omits_temperature_for_local_class_providers() {
-        // Local endpoints take no temperature at all (per #396). The
-        // EXPLAIN row must reflect that — a present `temperature: 0.0`
-        // would be a lie.
-        let p = ProviderSelection {
-            name: "local".to_string(),
-            model: "ggml".to_string(),
-            supports_citations: false,
-            supports_seed: false,
-        };
-        let b = default_buckets();
-        let d = Determinism {
-            temperature: None,
-            seed: None,
-        };
-        let v = build(&fixture(&p, &b, &[], d));
-        let det = v.get("determinism").and_then(|x| x.as_object()).unwrap();
-        assert!(det.is_empty());
+        let (p, b) = (prov("local", "ggml", false, false), default_buckets());
+        let v = build(&fixture(&p, &b, &[], Determinism { temperature: None, seed: None }));
+        assert!(v.get("determinism").and_then(Value::as_object).unwrap().is_empty());
     }
 
     #[test]
     fn seed_zero_is_preserved_distinct_from_none() {
-        // Same guard `DeterminismDecider` and `AnswerCacheKey` pin:
-        // `Some(0)` is a real value, not a "no seed" sentinel.
-        let p = provider_openai();
-        let b = default_buckets();
-        let d = Determinism {
-            temperature: Some(0.0),
-            seed: Some(0),
-        };
-        let v = build(&fixture(&p, &b, &[], d));
-        let det = v.get("determinism").and_then(|x| x.as_object()).unwrap();
-        assert!(det.contains_key("seed"));
-        assert_eq!(det.get("seed").and_then(|x| x.as_u64()), Some(0));
+        let (p, b) = (provider_openai(), default_buckets());
+        let v = build(&fixture(&p, &b, &[], Determinism { temperature: Some(0.0), seed: Some(0) }));
+        let det = v.get("determinism").and_then(Value::as_object).unwrap();
+        assert_eq!(det.get("seed").and_then(Value::as_u64), Some(0));
     }
 
     #[test]
     fn retrieval_preserves_input_order_per_bucket() {
-        // Bucket order is meaningful — RRF doesn't care, but a reader
-        // scanning the plan expects bm25, vector, graph in the order
-        // the wiring layer hands them in.
-        let p = provider_openai();
-        let b = default_buckets();
-        let v = build(&fixture(&p, &b, &[], Determinism::default()));
-        let buckets = v.get("retrieval").and_then(|x| x.as_array()).unwrap();
-        let names: Vec<&str> = buckets
-            .iter()
-            .map(|b| b.get("bucket").and_then(|x| x.as_str()).unwrap())
-            .collect();
+        let v = build_default();
+        let names: Vec<_> = v.get("retrieval").and_then(Value::as_array).unwrap().iter().map(|b| b.get("bucket").and_then(Value::as_str).unwrap()).collect();
         assert_eq!(names, vec!["bm25", "vector", "graph"]);
     }
 
     #[test]
     fn retrieval_carries_per_bucket_min_score() {
-        // BM25 0.4 and cosine 0.7 are different scales — RRF (#398)
-        // applies the floor per-bucket. EXPLAIN must surface the same
-        // per-bucket floor or it would mislead a reader debugging
-        // `MIN_SCORE`.
-        let p = provider_openai();
-        let b = default_buckets();
-        let v = build(&fixture(&p, &b, &[], Determinism::default()));
-        let buckets = v.get("retrieval").and_then(|x| x.as_array()).unwrap();
-        let vector = &buckets[1];
-        let v_score = vector.get("min_score").and_then(|x| x.as_f64()).unwrap();
-        // f32 → f64 widening is lossy below the decimal — compare with
-        // an epsilon rather than pinning the widened bit pattern.
+        let v = build_default();
+        let buckets = v.get("retrieval").and_then(Value::as_array).unwrap();
+        let v_score = buckets[1].get("min_score").and_then(Value::as_f64).unwrap();
         assert!((v_score - 0.7).abs() < 1e-6, "got {v_score}");
-        let bm25 = &buckets[0];
-        assert_eq!(bm25.get("min_score").and_then(|x| x.as_f64()), Some(0.0));
+        assert_eq!(buckets[0].get("min_score").and_then(Value::as_f64), Some(0.0));
     }
 
     #[test]
     fn sources_emit_one_indexed_rank() {
-        let p = provider_openai();
-        let b = default_buckets();
-        let s = vec![
-            PlannedSource {
-                urn: "urn:a".to_string(),
-                rrf_score: 0.05,
-            },
-            PlannedSource {
-                urn: "urn:b".to_string(),
-                rrf_score: 0.04,
-            },
-            PlannedSource {
-                urn: "urn:c".to_string(),
-                rrf_score: 0.03,
-            },
-        ];
+        let (p, b) = (provider_openai(), default_buckets());
+        let s: Vec<_> = [("urn:a", 0.05), ("urn:b", 0.04), ("urn:c", 0.03)].into_iter().map(|(u, rrf_score)| PlannedSource { urn: u.into(), rrf_score }).collect();
         let v = build(&fixture(&p, &b, &s, Determinism::default()));
-        let arr = v.get("sources").and_then(|x| x.as_array()).unwrap();
-        let ranks: Vec<u64> = arr
-            .iter()
-            .map(|s| s.get("rank").and_then(|x| x.as_u64()).unwrap())
-            .collect();
+        let ranks: Vec<_> = v.get("sources").and_then(Value::as_array).unwrap().iter().map(|x| x.get("rank").and_then(Value::as_u64).unwrap()).collect();
         assert_eq!(ranks, vec![1, 2, 3]);
     }
 
     #[test]
     fn sources_preserve_input_order() {
-        // The caller passes sources in their post-RRF rank order;
-        // EXPLAIN must not re-sort them. Pinning here keeps the wiring
-        // slice free to assume `inputs.sources[0]` is rank 1.
-        let p = provider_openai();
-        let b = default_buckets();
-        let s = vec![
-            PlannedSource {
-                urn: "urn:z".to_string(),
-                rrf_score: 0.05,
-            },
-            PlannedSource {
-                urn: "urn:a".to_string(),
-                rrf_score: 0.04,
-            },
-        ];
+        let (p, b) = (provider_openai(), default_buckets());
+        let s: Vec<_> = [("urn:z", 0.05), ("urn:a", 0.04)].into_iter().map(|(u, rrf_score)| PlannedSource { urn: u.into(), rrf_score }).collect();
         let v = build(&fixture(&p, &b, &s, Determinism::default()));
-        let arr = v.get("sources").and_then(|x| x.as_array()).unwrap();
-        let urns: Vec<&str> = arr
-            .iter()
-            .map(|s| s.get("urn").and_then(|x| x.as_str()).unwrap())
-            .collect();
+        let urns: Vec<_> = v.get("sources").and_then(Value::as_array).unwrap().iter().map(|x| x.get("urn").and_then(Value::as_str).unwrap()).collect();
         assert_eq!(urns, vec!["urn:z", "urn:a"]);
     }
 
     #[test]
     fn empty_sources_is_well_formed() {
-        // No retrieval matches → empty array, not missing key.
-        let p = provider_openai();
-        let b = default_buckets();
-        let v = build(&fixture(&p, &b, &[], Determinism::default()));
-        let arr = v.get("sources").and_then(|x| x.as_array()).unwrap();
-        assert!(arr.is_empty());
+        assert!(build_default().get("sources").and_then(Value::as_array).unwrap().is_empty());
     }
 
     #[test]
     fn empty_retrieval_is_well_formed() {
-        // A future single-bucket variant (e.g. text-only) might pass
-        // zero buckets in some path — empty is still valid JSON.
         let p = provider_openai();
-        let v = build(&fixture(&p, &[], &[], Determinism::default()));
-        let arr = v.get("retrieval").and_then(|x| x.as_array()).unwrap();
-        assert!(arr.is_empty());
+        assert!(build(&fixture(&p, &[], &[], Determinism::default())).get("retrieval").and_then(Value::as_array).unwrap().is_empty());
     }
 
     #[test]
     fn fusion_section_pins_rrf_and_k_constant() {
-        // RRF k=60 is the Cormack 2009 baseline #398 already pins;
-        // EXPLAIN surfaces it so an operator can confirm what's used.
-        let p = provider_openai();
-        let b = default_buckets();
-        let v = build(&fixture(&p, &b, &[], Determinism::default()));
-        let fusion = v.get("fusion").and_then(|x| x.as_object()).unwrap();
-        assert_eq!(
-            fusion.get("algorithm").and_then(|x| x.as_str()),
-            Some("rrf")
-        );
-        assert_eq!(fusion.get("k_constant").and_then(|x| x.as_u64()), Some(60));
-        assert_eq!(fusion.get("limit").and_then(|x| x.as_u64()), Some(20));
+        let v = build_default();
+        let f = v.get("fusion").and_then(Value::as_object).unwrap();
+        assert_eq!((f.get("algorithm").and_then(Value::as_str), f.get("k_constant").and_then(Value::as_u64), f.get("limit").and_then(Value::as_u64)), (Some("rrf"), Some(60), Some(20)));
     }
 
     #[test]
     fn provider_section_carries_capability_flags() {
-        let p = provider_anthropic();
-        let b = default_buckets();
+        let (p, b) = (provider_anthropic(), default_buckets());
         let v = build(&fixture(&p, &b, &[], Determinism::default()));
-        let prov = v.get("provider").and_then(|x| x.as_object()).unwrap();
-        assert_eq!(prov.get("name").and_then(|x| x.as_str()), Some("anthropic"));
-        assert_eq!(
-            prov.get("supports_citations").and_then(|x| x.as_bool()),
-            Some(true)
-        );
-        assert_eq!(
-            prov.get("supports_seed").and_then(|x| x.as_bool()),
-            Some(false)
-        );
+        let pr = v.get("provider").and_then(Value::as_object).unwrap();
+        assert_eq!((pr.get("name").and_then(Value::as_str), pr.get("supports_citations").and_then(Value::as_bool), pr.get("supports_seed").and_then(Value::as_bool)), (Some("anthropic"), Some(true), Some(false)));
     }
 
     #[test]
     fn estimated_cost_pins_keys_and_values() {
-        let p = provider_openai();
-        let b = default_buckets();
-        let v = build(&fixture(&p, &b, &[], Determinism::default()));
-        let c = v.get("estimated_cost").and_then(|x| x.as_object()).unwrap();
-        let keys: Vec<&str> = c.keys().map(|k| k.as_str()).collect();
-        assert_eq!(keys, vec!["max_completion_tokens", "prompt_tokens"]);
-        assert_eq!(c.get("prompt_tokens").and_then(|x| x.as_u64()), Some(1500));
-        assert_eq!(
-            c.get("max_completion_tokens").and_then(|x| x.as_u64()),
-            Some(1024)
-        );
+        let v = build_default();
+        let c = v.get("estimated_cost").and_then(Value::as_object).unwrap();
+        assert_eq!(c.keys().map(String::as_str).collect::<Vec<_>>(), vec!["max_completion_tokens", "prompt_tokens"]);
+        assert_eq!((c.get("prompt_tokens").and_then(Value::as_u64), c.get("max_completion_tokens").and_then(Value::as_u64)), (Some(1500), Some(1024)));
     }
 
     #[test]
     fn question_is_passed_through_verbatim() {
-        // No truncation, no normalisation. Operators paste questions
-        // back into the next ASK call from EXPLAIN output, so byte
-        // equality is the contract.
-        let p = provider_openai();
-        let b = default_buckets();
+        let (p, b) = (provider_openai(), default_buckets());
         let mut inp = fixture(&p, &b, &[], Determinism::default());
         let q = "weird \"quotes\" + newlines\nstill ok?";
         inp.question = q;
-        let v = build(&inp);
-        assert_eq!(v.get("question").and_then(|x| x.as_str()), Some(q));
+        assert_eq!(build(&inp).get("question").and_then(Value::as_str), Some(q));
     }
 
     #[test]
     fn depth_is_pass_through_u32() {
-        let p = provider_openai();
-        let b = default_buckets();
+        let (p, b) = (provider_openai(), default_buckets());
         let mut inp = fixture(&p, &b, &[], Determinism::default());
         inp.depth = 5;
-        let v = build(&inp);
-        assert_eq!(v.get("depth").and_then(|x| x.as_u64()), Some(5));
+        assert_eq!(build(&inp).get("depth").and_then(Value::as_u64), Some(5));
     }
 }

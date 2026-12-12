@@ -551,7 +551,7 @@ impl WeightedPlacementPlanner {
         ownership: &ShardOwnershipCatalog,
         signals: &impl PlacementSignals,
     ) -> RebalancePlan {
-        let mut state = ClusterState::observe(membership, ownership, signals, &self.policy);
+        let mut state = ClusterState::observe(membership, ownership, signals);
         let (replica_replacements, warnings) =
             state.plan_failure_domain_spread(membership, ownership, signals);
         let mut moves = state.plan_capacity_moves(&self.policy);
@@ -621,7 +621,7 @@ struct ClusterState {
     /// Simulated read/write load per member.
     load: BTreeMap<NodeIdentity, u64>,
     /// Ranges already scheduled to move — never moved twice in one plan.
-    moved: std::collections::BTreeSet<(CollectionId, RangeId)>,
+    moved: BTreeSet<(CollectionId, RangeId)>,
 }
 
 #[derive(Clone, Copy)]
@@ -635,7 +635,6 @@ impl ClusterState {
         membership: &MembershipCatalog,
         ownership: &ShardOwnershipCatalog,
         signals: &impl PlacementSignals,
-        _policy: &PlacementPolicy,
     ) -> Self {
         let mut weighted_capacity = BTreeMap::new();
         let mut eligible = Vec::new();
@@ -653,7 +652,7 @@ impl ClusterState {
             eligible.push(id);
         }
 
-        let eligible_set: std::collections::BTreeSet<&NodeIdentity> = eligible.iter().collect();
+        let eligible_set: BTreeSet<&NodeIdentity> = eligible.iter().collect();
 
         let mut ranges = BTreeMap::new();
         let mut owner_of = BTreeMap::new();
@@ -697,7 +696,7 @@ impl ClusterState {
             origin_owner,
             used,
             load,
-            moved: std::collections::BTreeSet::new(),
+            moved: BTreeSet::new(),
         }
     }
 
@@ -1003,21 +1002,11 @@ fn copy_domains_except(
     domain_key: &str,
     signals: &impl PlacementSignals,
 ) -> BTreeSet<String> {
-    let mut domains = BTreeSet::new();
-    if range.owner() != excluded {
-        if let Some(domain) = signals.member_attribute(range.owner(), domain_key) {
-            domains.insert(domain.to_string());
-        }
-    }
-    for replica in range.replicas() {
-        if replica == excluded {
-            continue;
-        }
-        if let Some(domain) = signals.member_attribute(replica, domain_key) {
-            domains.insert(domain.to_string());
-        }
-    }
-    domains
+    std::iter::once(range.owner())
+        .chain(range.replicas())
+        .filter(|node| *node != excluded)
+        .filter_map(|node| signals.member_attribute(node, domain_key).map(str::to_string))
+        .collect()
 }
 
 fn select_spread_replacement(
@@ -1048,7 +1037,9 @@ fn select_spread_replacement(
 mod tests {
     use super::*;
     use crate::cluster::membership::{ClusterId, ClusterMember, MemberKind};
-    use crate::cluster::ownership::{PlacementMetadata, RangeBounds, RangeOwnership, ShardKeyMode};
+    use crate::cluster::ownership::{
+        PlacementMetadata, RangeBound, RangeBounds, RangeOwnership, ShardKeyMode,
+    };
     use std::collections::HashMap;
 
     fn ident(cn: &str) -> NodeIdentity {
@@ -1059,28 +1050,22 @@ mod tests {
         CollectionId::new(name).unwrap()
     }
 
-    fn data_member(cn: &str) -> ClusterMember {
-        ClusterMember::joined_empty(ident(cn), MemberKind::Data)
-    }
-
     fn membership(members: &[&str]) -> MembershipCatalog {
         MembershipCatalog::new(
             ClusterId::new("cluster-x").unwrap(),
-            members.iter().map(|m| data_member(m)),
+            members
+                .iter()
+                .map(|m| ClusterMember::joined_empty(ident(m), MemberKind::Data)),
         )
     }
 
-    /// A catalog of `n` single-owner ranges in `orders`, assigning range `i` to
-    /// `owners[i]`. Each range is a distinct hash partition so they never overlap.
     fn catalog(owners: &[&str]) -> (ShardOwnershipCatalog, CollectionId) {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
         for (i, owner) in owners.iter().enumerate() {
-            let lower = vec![i as u8];
-            let upper = vec![i as u8 + 1];
             let bounds = RangeBounds::new(
-                crate::cluster::ownership::RangeBound::key(lower),
-                crate::cluster::ownership::RangeBound::key(upper),
+                RangeBound::key(vec![i as u8]),
+                RangeBound::key(vec![i as u8 + 1]),
             )
             .unwrap();
             catalog
@@ -1119,8 +1104,6 @@ mod tests {
         (catalog, orders)
     }
 
-    /// A scripted [`PlacementSignals`]: per-member capacity (defaulting to a
-    /// uniform disk) and per-range load keyed by range id.
     struct FakeSignals {
         default_capacity: MemberCapacity,
         capacity: HashMap<NodeIdentity, MemberCapacity>,
@@ -1139,39 +1122,30 @@ mod tests {
                 default_bytes,
             }
         }
-
         fn with_capacity(mut self, cn: &str, cap: MemberCapacity) -> Self {
             self.capacity.insert(ident(cn), cap);
             self
         }
-
-        fn with_load(mut self, range_id: u64, load: RangeLoad) -> Self {
-            self.load.insert(range_id, load);
+        fn with_load(mut self, range_id: u64, bytes_used: u64, read_ops: u64, write_ops: u64) -> Self {
+            self.load.insert(range_id, RangeLoad { bytes_used, read_ops, write_ops });
             self
         }
-
-        fn with_member_attribute(mut self, cn: &str, key: &str, value: &str) -> Self {
-            self.member_attributes
-                .insert((ident(cn), key.to_string()), value.to_string());
+        fn with_attr(mut self, cn: &str, key: &str, value: &str) -> Self {
+            self.member_attributes.insert((ident(cn), key.to_string()), value.to_string());
             self
         }
     }
 
     impl PlacementSignals for FakeSignals {
         fn member_capacity(&self, member: &NodeIdentity) -> MemberCapacity {
-            self.capacity
-                .get(member)
-                .copied()
-                .unwrap_or(self.default_capacity)
+            self.capacity.get(member).copied().unwrap_or(self.default_capacity)
         }
-
-        fn range_load(&self, _collection: &CollectionId, range_id: RangeId) -> RangeLoad {
+        fn range_load(&self, _: &CollectionId, range_id: RangeId) -> RangeLoad {
             self.load
                 .get(&range_id.value())
                 .copied()
                 .unwrap_or_else(|| RangeLoad::idle(self.default_bytes))
         }
-
         fn member_attribute(&self, member: &NodeIdentity, key: &str) -> Option<&str> {
             self.member_attributes
                 .get(&(member.clone(), key.to_string()))
@@ -1179,208 +1153,161 @@ mod tests {
         }
     }
 
-    // --- weighted capacity model -----------------------------------------
-
     #[test]
-    fn weighted_capacity_scales_disk_by_operator_weight() {
-        // Neutral weight places strictly by disk.
+    fn weighted_capacity_homogeneous_balance_skew_and_scoped_authority() {
         assert_eq!(MemberCapacity::with_disk(1_000).weighted_capacity(), 1_000);
-        // A 2.0x operator weight doubles the placement weight; 0.5x halves it.
         assert_eq!(MemberCapacity::new(1_000, 200).weighted_capacity(), 2_000);
         assert_eq!(MemberCapacity::new(1_000, 50).weighted_capacity(), 500);
-        // No disk -> not placeable.
-        assert!(!MemberCapacity::with_disk(0).is_placeable());
-        assert!(MemberCapacity::with_disk(1).is_placeable());
-    }
+        assert!(!MemberCapacity::with_disk(0).is_placeable() && MemberCapacity::with_disk(1).is_placeable());
 
-    // --- acceptance scenario: homogeneous placement ----------------------
-
-    #[test]
-    fn homogeneous_cluster_is_balanced_and_plans_nothing() {
-        // Three members, equal disk, three equal-sized ranges one each: already
-        // perfectly balanced, so the planner proposes no move.
         let planner = WeightedPlacementPlanner::default();
-        let members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
-        let (catalog, _orders) = catalog(&["CN=node-a", "CN=node-b", "CN=node-c"]);
-        let signals = FakeSignals::uniform(1_000_000, 100);
+        let members3 = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
+        let sig = FakeSignals::uniform(1_000_000, 100);
 
-        let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(plan.is_empty(), "balanced homogeneous cluster is a no-op");
-    }
+        // Balanced homogeneous cluster is a no-op.
+        let (balanced, _) = catalog(&["CN=node-a", "CN=node-b", "CN=node-c"]);
+        assert!(planner.plan_rebalance(&members3, &balanced, &sig).is_empty());
 
-    #[test]
-    fn homogeneous_cluster_with_skew_spreads_ranges() {
-        // All three ranges sit on node-a while node-b and node-c are empty. With
-        // equal capacity the fair share is one range each, so the planner moves two
-        // ranges off node-a.
-        let planner = WeightedPlacementPlanner::default();
-        let members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
-        let (catalog, _orders) = catalog(&["CN=node-a", "CN=node-a", "CN=node-a"]);
-        let signals = FakeSignals::uniform(1_000_000, 100);
-
-        let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert_eq!(
-            plan.capacity_moves().count(),
-            2,
-            "two ranges move off node-a"
-        );
+        // Skewed homogeneous cluster spreads 2 ranges off node-a to both node-b and node-c.
+        let (skewed, _) = catalog(&["CN=node-a", "CN=node-a", "CN=node-a"]);
+        let plan = planner.plan_rebalance(&members3, &skewed, &sig);
+        assert_eq!(plan.capacity_moves().count(), 2);
         for mv in plan.capacity_moves() {
-            assert_eq!(mv.from, ident("CN=node-a"));
+            assert_eq!((&mv.from, mv.reason), (&ident("CN=node-a"), MoveReason::CapacityBalance));
             assert_ne!(mv.to, ident("CN=node-a"));
-            assert_eq!(mv.reason, MoveReason::CapacityBalance);
         }
-        // node-b and node-c each receive exactly one range.
-        let targets: std::collections::BTreeSet<_> =
-            plan.capacity_moves().map(|m| m.to.clone()).collect();
-        assert_eq!(targets.len(), 2);
-    }
+        assert_eq!(plan.capacity_moves().map(|m| m.to.clone()).collect::<BTreeSet<_>>().len(), 2);
 
-    #[test]
-    fn scoped_plan_identifies_the_collection_group_placement_authority() {
-        let planner = WeightedPlacementPlanner::default();
-        let members = membership(&["CN=node-a", "CN=node-b"]);
-        let (catalog, _orders) = catalog(&["CN=node-a", "CN=node-a", "CN=node-a"]);
-        let signals = FakeSignals::uniform(1_000, 100);
+        // Scoped plan attaches the CollectionGroupPlacementAuthority.
         let mut authorities = PlacementAuthorityCatalog::new();
         let group = CollectionGroupId::new("commerce").unwrap();
-        let authority = CollectionGroupPlacementAuthority::new(
-            group.clone(),
-            ident("CN=pa-commerce"),
-            [collection("orders"), collection("payments")],
-        )
-        .unwrap();
-        authorities.register(authority).unwrap();
-
-        let plan = planner
-            .plan_rebalance_scoped(&members, &catalog, &signals, &authorities)
+        authorities
+            .register(
+                CollectionGroupPlacementAuthority::new(
+                    group.clone(),
+                    ident("CN=pa-commerce"),
+                    [collection("orders"), collection("payments")],
+                )
+                .unwrap(),
+            )
             .unwrap();
-
-        assert!(
-            !plan.moves.is_empty(),
-            "skewed ownership should plan movement"
-        );
-        for planned in &plan.moves {
-            assert_eq!(planned.placement_authority.collection_group(), &group);
+        let scoped = planner
+            .plan_rebalance_scoped(&membership(&["CN=node-a", "CN=node-b"]), &skewed, &FakeSignals::uniform(1_000, 100), &authorities)
+            .unwrap();
+        assert!(!scoped.moves.is_empty());
+        for planned in &scoped.moves {
             assert_eq!(
-                planned.placement_authority.authority(),
-                &ident("CN=pa-commerce")
+                (
+                    planned.placement_authority.collection_group(),
+                    planned.placement_authority.authority(),
+                    &planned.movement.collection,
+                ),
+                (&group, &ident("CN=pa-commerce"), &collection("orders"))
             );
-            assert_eq!(planned.movement.collection, collection("orders"));
         }
     }
 
-    // --- acceptance scenario: heterogeneous disk weights -----------------
-
     #[test]
-    fn heterogeneous_disk_weights_apportion_by_capacity() {
-        // node-big advertises 4x the disk of node-small. Six equal ranges all start
-        // on node-small; fair shares are big≈4.8, small≈1.2 ranges, so the planner
-        // moves the bulk onto node-big.
+    fn heterogeneous_disk_operator_weight_expansion_and_pure_planning() {
         let planner = WeightedPlacementPlanner::default();
-        let members = membership(&["CN=node-big", "CN=node-small"]);
-        let (catalog, _orders) = catalog(&[
-            "CN=node-small",
-            "CN=node-small",
-            "CN=node-small",
-            "CN=node-small",
-            "CN=node-small",
-            "CN=node-small",
-        ]);
-        let signals = FakeSignals::uniform(1_000, 100)
+
+        // 4x disk difference pulls 4..=5 of 6 ranges onto node-big.
+        let (c_het, _) = catalog(&["CN=node-small"; 6]);
+        let het_sig = FakeSignals::uniform(1_000, 100)
             .with_capacity("CN=node-big", MemberCapacity::with_disk(4_000))
             .with_capacity("CN=node-small", MemberCapacity::with_disk(1_000));
-
-        let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(!plan.no_moves(), "imbalanced cluster must plan moves");
-        // Every move goes from small to big, and big ends with ~4-5 of the 6 ranges.
-        let to_big = plan
-            .capacity_moves()
-            .filter(|m| m.to == ident("CN=node-big"))
-            .count();
-        assert!(
-            (4..=5).contains(&to_big),
-            "node-big should receive ~4/5 of 6 ranges, got {to_big}"
-        );
-        for mv in plan.capacity_moves() {
-            assert_eq!(mv.from, ident("CN=node-small"));
-            assert_eq!(mv.to, ident("CN=node-big"));
+        let het_plan = planner.plan_rebalance(&membership(&["CN=node-big", "CN=node-small"]), &c_het, &het_sig);
+        assert!(!het_plan.no_moves());
+        let to_big = het_plan.capacity_moves().filter(|m| m.to == ident("CN=node-big")).count();
+        assert!((4..=5).contains(&to_big));
+        for mv in het_plan.capacity_moves() {
+            assert_eq!((&mv.from, &mv.to), (&ident("CN=node-small"), &ident("CN=node-big")));
         }
-    }
 
-    #[test]
-    fn operator_weight_biases_placement_without_more_disk() {
-        // Same disk on both, but node-pref carries a 3x operator weight, so it
-        // deserves the larger share of four ranges that all start on node-plain.
-        let planner = WeightedPlacementPlanner::default();
-        let members = membership(&["CN=node-pref", "CN=node-plain"]);
-        let (catalog, _orders) = catalog(&[
-            "CN=node-plain",
-            "CN=node-plain",
-            "CN=node-plain",
-            "CN=node-plain",
-        ]);
-        let signals = FakeSignals::uniform(1_000, 100)
+        // 3x operator weight biases placement without extra disk.
+        let (c_w, _) = catalog(&["CN=node-plain"; 4]);
+        let w_sig = FakeSignals::uniform(1_000, 100)
             .with_capacity("CN=node-pref", MemberCapacity::new(1_000, 300));
-
-        let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        let to_pref = plan
+        let to_pref = planner
+            .plan_rebalance(&membership(&["CN=node-pref", "CN=node-plain"]), &c_w, &w_sig)
             .capacity_moves()
             .filter(|m| m.to == ident("CN=node-pref"))
             .count();
-        assert!(
-            to_pref >= 2,
-            "higher operator weight pulls more ranges, got {to_pref}"
-        );
+        assert!(to_pref >= 2);
+
+        // Expanding disk raises placement weight and next-plan share without mutating catalog.
+        let members2 = membership(&["CN=node-a", "CN=node-b"]);
+        let (c_exp, orders) = catalog(&["CN=node-a"; 6]);
+        let before_to_b = planner
+            .plan_rebalance(
+                &members2,
+                &c_exp,
+                &FakeSignals::uniform(1_000, 100)
+                    .with_capacity("CN=node-a", MemberCapacity::with_disk(3_000))
+                    .with_capacity("CN=node-b", MemberCapacity::with_disk(1_000)),
+            )
+            .capacity_moves()
+            .filter(|m| m.to == ident("CN=node-b"))
+            .count();
+        let expanded = MemberCapacity::with_disk(8_000);
+        assert!(expanded.weighted_capacity() > MemberCapacity::with_disk(1_000).weighted_capacity());
+        let after_to_b = planner
+            .plan_rebalance(
+                &members2,
+                &c_exp,
+                &FakeSignals::uniform(1_000, 100)
+                    .with_capacity("CN=node-a", MemberCapacity::with_disk(3_000))
+                    .with_capacity("CN=node-b", expanded),
+            )
+            .capacity_moves()
+            .filter(|m| m.to == ident("CN=node-b"))
+            .count();
+        assert!(after_to_b > before_to_b);
+        for i in 1..=6 {
+            assert_eq!(c_exp.range(&orders, RangeId::new(i)).unwrap().owner(), &ident("CN=node-a"));
+        }
+
+        // Snapshot before/after planning proves zero mutation.
+        let (c_snap, o_snap) = catalog(&["CN=node-a"; 4]);
+        let snap: Vec<_> = (1..=4)
+            .map(|i| {
+                let r = c_snap.range(&o_snap, RangeId::new(i)).unwrap();
+                (r.owner().clone(), r.epoch(), r.version())
+            })
+            .collect();
+        assert!(!planner.plan_rebalance(&members2, &c_snap, &FakeSignals::uniform(1_000, 100)).no_moves());
+        for (i, expected) in snap.iter().enumerate() {
+            let r = c_snap.range(&o_snap, RangeId::new(i as u64 + 1)).unwrap();
+            assert_eq!(&(r.owner().clone(), r.epoch(), r.version()), expected);
+        }
     }
 
     #[test]
-    fn failure_domain_spread_wins_over_marginal_weight_difference() {
+    fn failure_domain_spread_replaces_warns_and_restores_on_join() {
         let planner = WeightedPlacementPlanner::default();
-        let members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
-        let placement =
-            PlacementMetadata::with_replication_factor(2).with_attribute("failure_domain", "zone");
-        let (catalog, _orders) = catalog_with_replicas("CN=node-a", &["CN=node-b"], placement);
-        let signals = FakeSignals::uniform(1_000, 100)
+        let placement = PlacementMetadata::with_replication_factor(2).with_attribute("failure_domain", "zone");
+        let (cat, _) = catalog_with_replicas("CN=node-a", &["CN=node-b"], placement);
+
+        // Spread wins over marginal weight difference when distinct zone is present.
+        let sig = FakeSignals::uniform(1_000, 100)
             .with_capacity("CN=node-b", MemberCapacity::new(1_000, 110))
             .with_capacity("CN=node-c", MemberCapacity::new(1_000, 100))
-            .with_member_attribute("CN=node-a", "zone", "zone-1")
-            .with_member_attribute("CN=node-b", "zone", "zone-1")
-            .with_member_attribute("CN=node-c", "zone", "zone-2");
-
-        let plan = planner.plan_rebalance(&members, &catalog, &signals);
-
-        assert_eq!(plan.replica_replacements.len(), 1);
-        let replacement = &plan.replica_replacements[0];
-        assert_eq!(replacement.collection, collection("orders"));
-        assert_eq!(replacement.range_id, RangeId::new(1));
-        assert_eq!(replacement.replace, ident("CN=node-b"));
-        assert_eq!(replacement.with, ident("CN=node-c"));
-        assert!(
-            plan.warnings.is_empty(),
-            "satisfiable spread is not degraded"
-        );
-    }
-
-    #[test]
-    fn unsatisfiable_failure_domain_spread_warns_and_keeps_coplacement() {
-        let planner = WeightedPlacementPlanner::default();
-        let members = membership(&["CN=node-a", "CN=node-b"]);
-        let placement =
-            PlacementMetadata::with_replication_factor(2).with_attribute("failure_domain", "zone");
-        let (catalog, _orders) = catalog_with_replicas("CN=node-a", &["CN=node-b"], placement);
-        let signals = FakeSignals::uniform(1_000, 100)
-            .with_member_attribute("CN=node-a", "zone", "zone-1")
-            .with_member_attribute("CN=node-b", "zone", "zone-1");
-
-        let plan = planner.plan_rebalance(&members, &catalog, &signals);
-
-        assert!(
-            plan.replica_replacements.is_empty(),
-            "no distinct-domain member exists"
-        );
-        assert_eq!(plan.warnings.len(), 1);
+            .with_attr("CN=node-a", "zone", "zone-1")
+            .with_attr("CN=node-b", "zone", "zone-1")
+            .with_attr("CN=node-c", "zone", "zone-2");
+        let plan = planner.plan_rebalance(&membership(&["CN=node-a", "CN=node-b", "CN=node-c"]), &cat, &sig);
+        assert!(plan.warnings.is_empty() && plan.replica_replacements.len() == 1);
+        let rep = &plan.replica_replacements[0];
         assert_eq!(
-            plan.warnings[0],
+            (&rep.collection, rep.range_id, &rep.replace, &rep.with),
+            (&collection("orders"), RangeId::new(1), &ident("CN=node-b"), &ident("CN=node-c"))
+        );
+
+        // Unsatisfiable spread warns loudly and restores once distinct-zone member joins.
+        let before = planner.plan_rebalance(&membership(&["CN=node-a", "CN=node-b"]), &cat, &sig);
+        assert!(before.replica_replacements.is_empty() && before.warnings.len() == 1);
+        assert_eq!(
+            before.warnings[0],
             PlacementWarning::UnsatisfiedFailureDomainSpread {
                 collection: collection("orders"),
                 range_id: RangeId::new(1),
@@ -1388,284 +1315,57 @@ mod tests {
                 domain_value: "zone-1".to_string(),
             }
         );
-        let warning = plan.warnings[0].to_string();
-        assert!(
-            warning.contains("orders/1"),
-            "warning names range: {warning}"
-        );
-        assert!(
-            warning.contains("zone=zone-1"),
-            "warning names violated domain: {warning}"
-        );
+        let msg = before.warnings[0].to_string();
+        assert!(msg.contains("orders/1") && msg.contains("zone=zone-1"));
+
+        let after = planner.plan_rebalance(&membership(&["CN=node-a", "CN=node-b", "CN=node-c"]), &cat, &sig);
+        assert!(after.warnings.is_empty() && after.replica_replacements.len() == 1);
+        assert_eq!((&after.replica_replacements[0].replace, &after.replica_replacements[0].with), (&ident("CN=node-b"), &ident("CN=node-c")));
     }
 
     #[test]
-    fn failure_domain_spread_is_restored_after_distinct_domain_join() {
+    fn hotspot_relief_even_traffic_draining_and_single_member_edges() {
         let planner = WeightedPlacementPlanner::default();
-        let placement =
-            PlacementMetadata::with_replication_factor(2).with_attribute("failure_domain", "zone");
-        let (catalog, _orders) = catalog_with_replicas("CN=node-a", &["CN=node-b"], placement);
-        let signals = FakeSignals::uniform(1_000, 100)
-            .with_member_attribute("CN=node-a", "zone", "zone-1")
-            .with_member_attribute("CN=node-b", "zone", "zone-1")
-            .with_member_attribute("CN=node-c", "zone", "zone-2");
+        let members3 = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
 
-        let before_join =
-            planner.plan_rebalance(&membership(&["CN=node-a", "CN=node-b"]), &catalog, &signals);
-        assert!(before_join.replica_replacements.is_empty());
-        assert_eq!(before_join.warnings.len(), 1);
-
-        let after_join = planner.plan_rebalance(
-            &membership(&["CN=node-a", "CN=node-b", "CN=node-c"]),
-            &catalog,
-            &signals,
-        );
-
-        assert!(after_join.warnings.is_empty());
-        assert_eq!(after_join.replica_replacements.len(), 1);
-        assert_eq!(
-            after_join.replica_replacements[0].replace,
-            ident("CN=node-b")
-        );
-        assert_eq!(after_join.replica_replacements[0].with, ident("CN=node-c"));
-    }
-
-    // --- acceptance scenario: capacity expansion -------------------------
-
-    #[test]
-    fn expanding_disk_changes_weight_and_next_plan_without_moving_data() {
-        // Start heterogeneous: node-a small, node-b large, all six ranges on node-a.
-        let planner = WeightedPlacementPlanner::default();
-        let members = membership(&["CN=node-a", "CN=node-b"]);
-        let (catalog, orders) = catalog(&[
-            "CN=node-a",
-            "CN=node-a",
-            "CN=node-a",
-            "CN=node-a",
-            "CN=node-a",
-            "CN=node-a",
-        ]);
-
-        // Before expansion: node-b has only modest disk, so it receives a modest
-        // share.
-        let before_signals = FakeSignals::uniform(1_000, 100)
-            .with_capacity("CN=node-a", MemberCapacity::with_disk(3_000))
-            .with_capacity("CN=node-b", MemberCapacity::with_disk(1_000));
-        let before = planner.plan_rebalance(&members, &catalog, &before_signals);
-        let before_to_b = before
-            .capacity_moves()
-            .filter(|m| m.to == ident("CN=node-b"))
-            .count();
-
-        // Operator expands node-b's disk 8x. Its placement weight jumps...
-        let small = MemberCapacity::with_disk(1_000);
-        let expanded = MemberCapacity::with_disk(8_000);
-        assert!(
-            expanded.weighted_capacity() > small.weighted_capacity(),
-            "expanding disk raises placement weight",
-        );
-        let after_signals = FakeSignals::uniform(1_000, 100)
-            .with_capacity("CN=node-a", MemberCapacity::with_disk(3_000))
-            .with_capacity("CN=node-b", expanded);
-        let after = planner.plan_rebalance(&members, &catalog, &after_signals);
-        let after_to_b = after
-            .capacity_moves()
-            .filter(|m| m.to == ident("CN=node-b"))
-            .count();
-
-        // ...so the *next* plan apportions more ranges to node-b than before.
-        assert!(
-            after_to_b > before_to_b,
-            "expanded disk pulls more ranges on the next plan ({before_to_b} -> {after_to_b})",
-        );
-
-        // But planning never moved data: the catalog still shows all six ranges on
-        // node-a. Data only relocates when a transition plan is executed.
-        for i in 1..=6 {
-            let range = catalog.range(&orders, RangeId::new(i)).unwrap();
-            assert_eq!(
-                range.owner(),
-                &ident("CN=node-a"),
-                "range {i} stayed on node-a; planning moved nothing",
-            );
-        }
-    }
-
-    // --- acceptance scenario: hotspot signal influence -------------------
-
-    #[test]
-    fn hotspot_traffic_identifies_secondary_candidate() {
-        // Capacity is *balanced* — node-a owns two ranges but has twice the disk,
-        // so every member sits exactly on its fair share and the primary pass
-        // proposes nothing. Yet range 1 on node-a serves a huge read/write load (a
-        // small, read-hammered range) while the others are quiet. The secondary
-        // signal flags it as a hotspot and, because node-a also carries other
-        // traffic and a quiet member has both load and capacity headroom, proposes
-        // spreading it.
-        let planner = WeightedPlacementPlanner::default();
-        let members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
-        // node-a owns ranges 1 and 2; node-b owns 3; node-c owns 4.
-        let (catalog, _orders) = catalog(&["CN=node-a", "CN=node-a", "CN=node-b", "CN=node-c"]);
-        // node-a has 2x disk so its fair share covers both its ranges (40 bytes);
-        // node-b and node-c each match their single 20-byte range.
-        let signals = FakeSignals::uniform(0, 0)
+        // Balanced capacity + hot small range on node-a triggers secondary hotspot relief.
+        let (c_hot, _) = catalog(&["CN=node-a", "CN=node-a", "CN=node-b", "CN=node-c"]);
+        let hot_sig = FakeSignals::uniform(0, 0)
             .with_capacity("CN=node-a", MemberCapacity::with_disk(2_000))
             .with_capacity("CN=node-b", MemberCapacity::with_disk(1_000))
             .with_capacity("CN=node-c", MemberCapacity::with_disk(1_000))
-            // The hot range is tiny on disk but hammered; node-a keeps real
-            // residual traffic on range 2.
-            .with_load(
-                1,
-                RangeLoad {
-                    bytes_used: 2,
-                    read_ops: 1_000,
-                    write_ops: 1_000,
-                },
-            )
-            .with_load(
-                2,
-                RangeLoad {
-                    bytes_used: 38,
-                    read_ops: 300,
-                    write_ops: 0,
-                },
-            )
-            .with_load(
-                3,
-                RangeLoad {
-                    bytes_used: 20,
-                    read_ops: 100,
-                    write_ops: 0,
-                },
-            )
-            .with_load(
-                4,
-                RangeLoad {
-                    bytes_used: 20,
-                    read_ops: 100,
-                    write_ops: 0,
-                },
-            );
-
-        let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        // Capacity is balanced, so no capacity-balance move is proposed.
-        assert_eq!(plan.capacity_moves().count(), 0, "capacity is balanced");
-        // Range 1 is identified as a hotspot, attributed to its real owner.
-        assert_eq!(plan.hotspots.len(), 1, "the hot range is surfaced");
-        assert_eq!(plan.hotspots[0].range_id, RangeId::new(1));
-        assert_eq!(plan.hotspots[0].owner, ident("CN=node-a"));
-        assert_eq!(plan.hotspots[0].traffic, 2_000);
-        // And a hotspot-relief move spreads it off node-a onto the quietest member.
-        let relief: Vec<_> = plan.hotspot_moves().collect();
-        assert_eq!(relief.len(), 1, "a relief move is planned");
-        assert_eq!(relief[0].range_id, RangeId::new(1));
-        assert_eq!(relief[0].from, ident("CN=node-a"));
+            .with_load(1, 2, 1_000, 1_000)
+            .with_load(2, 38, 300, 0)
+            .with_load(3, 20, 100, 0)
+            .with_load(4, 20, 100, 0);
+        let plan = planner.plan_rebalance(&members3, &c_hot, &hot_sig);
+        assert_eq!((plan.capacity_moves().count(), plan.hotspots.len()), (0, 1));
         assert_eq!(
-            relief[0].to,
-            ident("CN=node-b"),
-            "quietest target, tie -> lowest id"
+            (plan.hotspots[0].range_id, &plan.hotspots[0].owner, plan.hotspots[0].traffic),
+            (RangeId::new(1), &ident("CN=node-a"), 2_000)
         );
-        assert_eq!(relief[0].reason, MoveReason::HotspotRelief);
-    }
-
-    #[test]
-    fn no_hotspot_when_traffic_is_even() {
-        // Balanced capacity (one range each, equal disk) and equal traffic: nothing
-        // is a hotspot and the secondary signal proposes nothing.
-        let planner = WeightedPlacementPlanner::default();
-        let members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
-        let (catalog, _orders) = catalog(&["CN=node-a", "CN=node-b", "CN=node-c"]);
-        let signals = FakeSignals::uniform(1_000_000, 100)
-            .with_load(
-                1,
-                RangeLoad {
-                    bytes_used: 10,
-                    read_ops: 100,
-                    write_ops: 100,
-                },
-            )
-            .with_load(
-                2,
-                RangeLoad {
-                    bytes_used: 10,
-                    read_ops: 100,
-                    write_ops: 100,
-                },
-            )
-            .with_load(
-                3,
-                RangeLoad {
-                    bytes_used: 10,
-                    read_ops: 100,
-                    write_ops: 100,
-                },
-            );
-
-        let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(plan.is_empty(), "balanced, even-traffic cluster is a no-op");
-    }
-
-    // --- acceptance scenario: no implicit data movement ------------------
-
-    #[test]
-    fn planning_never_mutates_the_catalog() {
-        // A deliberately skewed cluster yields a non-empty plan, yet the ownership
-        // catalog is byte-for-byte identical before and after planning: the planner
-        // only *describes* moves, it never performs them.
-        let planner = WeightedPlacementPlanner::default();
-        let members = membership(&["CN=node-a", "CN=node-b"]);
-        let (catalog, orders) = catalog(&["CN=node-a", "CN=node-a", "CN=node-a", "CN=node-a"]);
-        let signals = FakeSignals::uniform(1_000, 100);
-
-        // Snapshot every range's owner/epoch/version before planning.
-        let before: Vec<_> = (1..=4)
-            .map(|i| {
-                let r = catalog.range(&orders, RangeId::new(i)).unwrap();
-                (r.owner().clone(), r.epoch(), r.version())
-            })
-            .collect();
-
-        let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(!plan.no_moves(), "skewed cluster does plan moves");
-
-        // The catalog is unchanged: same owners, same epochs, same versions.
-        for (i, snap) in before.iter().enumerate() {
-            let r = catalog.range(&orders, RangeId::new(i as u64 + 1)).unwrap();
-            assert_eq!(&(r.owner().clone(), r.epoch(), r.version()), snap);
-        }
-    }
-
-    #[test]
-    fn draining_owner_ranges_are_left_to_the_drain_flow() {
-        // node-a is draining (not placement-eligible). Its ranges are not moved by
-        // the rebalancer — drain owns evacuating them — so no plan targets or
-        // sources it for placement balancing.
-        let planner = WeightedPlacementPlanner::default();
-        let mut members = membership(&["CN=node-a", "CN=node-b"]);
-        members.begin_drain(&ident("CN=node-a"));
-        let (catalog, _orders) = catalog(&["CN=node-a", "CN=node-a", "CN=node-a"]);
-        let signals = FakeSignals::uniform(1_000, 100);
-
-        let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        // node-a's ranges are not movable here, and node-b is the only eligible
-        // member, so there is nothing to balance.
-        assert!(
-            plan.no_moves(),
-            "draining owner's ranges are not rebalanced"
+        let relief: Vec<_> = plan.hotspot_moves().collect();
+        assert_eq!(relief.len(), 1);
+        assert_eq!(
+            (relief[0].range_id, &relief[0].from, &relief[0].to, relief[0].reason),
+            (RangeId::new(1), &ident("CN=node-a"), &ident("CN=node-b"), MoveReason::HotspotRelief)
         );
-    }
 
-    #[test]
-    fn single_member_cluster_plans_nothing() {
-        let planner = WeightedPlacementPlanner::default();
-        let members = membership(&["CN=node-a"]);
-        let (catalog, _orders) = catalog(&["CN=node-a", "CN=node-a"]);
-        let signals = FakeSignals::uniform(1_000, 100);
+        // Even traffic produces no hotspot or moves.
+        let (c_even, _) = catalog(&["CN=node-a", "CN=node-b", "CN=node-c"]);
+        let even_sig = FakeSignals::uniform(1_000_000, 100)
+            .with_load(1, 10, 100, 100)
+            .with_load(2, 10, 100, 100)
+            .with_load(3, 10, 100, 100);
+        assert!(planner.plan_rebalance(&members3, &c_even, &even_sig).is_empty());
 
-        let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(
-            plan.no_moves(),
-            "nowhere to move ranges in a one-member cluster"
-        );
+        // Draining owner ranges are left to drain; single-member cluster plans nothing.
+        let mut draining_members = membership(&["CN=node-a", "CN=node-b"]);
+        draining_members.begin_drain(&ident("CN=node-a"));
+        let (c_drain, _) = catalog(&["CN=node-a"; 3]);
+        assert!(planner.plan_rebalance(&draining_members, &c_drain, &FakeSignals::uniform(1_000, 100)).no_moves());
+
+        let (c_one, _) = catalog(&["CN=node-a"; 2]);
+        assert!(planner.plan_rebalance(&membership(&["CN=node-a"]), &c_one, &FakeSignals::uniform(1_000, 100)).no_moves());
     }
 }

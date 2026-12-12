@@ -14,12 +14,12 @@
 //! download — proving the contract "normal test commands do not
 //! require live HuggingFace network access" for the `local` provider.
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::{in_memory_runtime as rt, spawn_http_server_for as spawn_http_server};
+use crate::support;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,7 +30,6 @@ use reddb::runtime::ai::local_embedding::{
     clear_local_embedding_backend_for_tests, install_local_embedding_backend,
     LocalEmbeddingBackend, LocalEmbeddingRequest,
 };
-use reddb::server::RedDBServer;
 use reddb::{RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 
@@ -79,10 +78,6 @@ impl Drop for EnvGuard {
     }
 }
 
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
 fn register_installed_local_model(rt: &RedDBRuntime, name: &str, dimensions: u32) {
     let key = format!("ai.models.{name}");
     let payload = format!(
@@ -109,14 +104,6 @@ impl LocalEmbeddingBackend for FixedBackend {
         *self.calls.lock().unwrap() += 1;
         Ok(request.inputs.iter().map(|_| self.vector.clone()).collect())
     }
-}
-
-fn spawn_http_server(rt: RedDBRuntime) -> String {
-    let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr");
-    server.serve_in_background_on(listener);
-    addr.to_string()
 }
 
 fn post_json(addr: &str, path: &str, body: &str) -> (u16, String) {

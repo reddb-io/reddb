@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
+use crate::application::json_input::{parse_f32_array_json_value, parse_u64_json_value};
 use crate::application::ports::RuntimeEntityPort;
-use crate::json::{parse_json, to_vec as json_to_vec, Map, Value as JsonValue};
+use crate::json::{to_vec as json_to_vec, Map, Value as JsonValue};
 use crate::storage::unified::devx::refs::{NodeRef, TableRef, VectorRef};
 use crate::storage::unified::{Metadata, MetadataValue, RefTarget, SparseVector, VectorData};
 use crate::storage::{EntityId, UnifiedEntity};
@@ -9,6 +10,27 @@ use crate::{RedDBError, RedDBResult};
 use reddb_types::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+const TREE_METADATA_PREFIX: &str = "red.tree.";
+const TREE_CHILD_EDGE_LABEL: &str = "TREE_CHILD";
+
+pub(crate) fn ensure_non_tree_reserved_metadata_key(key: &str) -> RedDBResult<()> {
+    if key.starts_with(TREE_METADATA_PREFIX) {
+        return Err(RedDBError::Query(format!(
+            "metadata key '{key}' is reserved for managed trees"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_non_tree_structural_edge_label(label: &str) -> RedDBResult<()> {
+    if label.eq_ignore_ascii_case(TREE_CHILD_EDGE_LABEL) {
+        return Err(RedDBError::Query(format!(
+            "edge label '{TREE_CHILD_EDGE_LABEL}' is reserved for managed trees"
+        )));
+    }
+    Ok(())
+}
 
 pub(crate) struct AutocommitUpdate {
     manager: Arc<crate::storage::transaction::snapshot::SnapshotManager>,
@@ -310,42 +332,18 @@ impl<'a, P: RuntimeEntityPort + ?Sized> EntityUseCases<'a, P> {
         Self { runtime }
     }
 
-    pub fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput> {
-        self.runtime.create_row(input)
-    }
-
-    pub fn create_rows_batch(
-        &self,
-        input: CreateRowsBatchInput,
-    ) -> RedDBResult<Vec<CreateEntityOutput>> {
-        self.runtime.create_rows_batch(input)
-    }
-
-    pub fn create_node(&self, input: CreateNodeInput) -> RedDBResult<CreateEntityOutput> {
-        self.runtime.create_node(input)
-    }
-
-    pub fn create_edge(&self, input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput> {
-        self.runtime.create_edge(input)
-    }
-
-    pub fn create_vector(&self, input: CreateVectorInput) -> RedDBResult<CreateEntityOutput> {
-        self.runtime.create_vector(input)
-    }
-
-    pub fn create_document(&self, input: CreateDocumentInput) -> RedDBResult<CreateEntityOutput> {
-        self.runtime.create_document(input)
-    }
-
-    pub fn create_kv(&self, input: CreateKvInput) -> RedDBResult<CreateEntityOutput> {
-        self.runtime.create_kv(input)
-    }
-
-    pub fn create_timeseries_point(
-        &self,
-        input: CreateTimeSeriesPointInput,
-    ) -> RedDBResult<CreateEntityOutput> {
-        self.runtime.create_timeseries_point(input)
+    delegate_use_case_methods! {
+        pub fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput>;
+        pub fn create_rows_batch(&self, input: CreateRowsBatchInput) -> RedDBResult<Vec<CreateEntityOutput>>;
+        pub fn create_node(&self, input: CreateNodeInput) -> RedDBResult<CreateEntityOutput>;
+        pub fn create_edge(&self, input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput>;
+        pub fn create_vector(&self, input: CreateVectorInput) -> RedDBResult<CreateEntityOutput>;
+        pub fn create_document(&self, input: CreateDocumentInput) -> RedDBResult<CreateEntityOutput>;
+        pub fn create_kv(&self, input: CreateKvInput) -> RedDBResult<CreateEntityOutput>;
+        pub fn create_timeseries_point(&self, input: CreateTimeSeriesPointInput) -> RedDBResult<CreateEntityOutput>;
+        pub fn delete_kv(&self, collection: &str, key: &str) -> RedDBResult<bool>;
+        pub fn patch => patch_entity(&self, input: PatchEntityInput) -> RedDBResult<CreateEntityOutput>;
+        pub fn delete => delete_entity(&self, input: DeleteEntityInput) -> RedDBResult<DeleteEntityOutput>;
     }
 
     /// KV read for the user-facing surfaces (REST `kvs`, MCP). `red.config`
@@ -355,18 +353,6 @@ impl<'a, P: RuntimeEntityPort + ?Sized> EntityUseCases<'a, P> {
     pub fn get_kv(&self, collection: &str, key: &str) -> RedDBResult<Option<(Value, EntityId)>> {
         crate::runtime::impl_kv::reject_red_config_kv(collection)?;
         self.runtime.get_kv(collection, key)
-    }
-
-    pub fn delete_kv(&self, collection: &str, key: &str) -> RedDBResult<bool> {
-        self.runtime.delete_kv(collection, key)
-    }
-
-    pub fn patch(&self, input: PatchEntityInput) -> RedDBResult<CreateEntityOutput> {
-        self.runtime.patch_entity(input)
-    }
-
-    pub fn delete(&self, input: DeleteEntityInput) -> RedDBResult<DeleteEntityOutput> {
-        self.runtime.delete_entity(input)
     }
 }
 
@@ -495,68 +481,49 @@ pub(crate) fn apply_patch_operations_to_vector_fields(
         return Ok(());
     }
 
-    let mut vector_target = JsonValue::Object({
-        let mut object = Map::new();
-        object.insert(
-            "dense".to_string(),
-            JsonValue::Array(
-                vector
-                    .dense
-                    .iter()
-                    .map(|value| JsonValue::Number(*value as f64))
-                    .collect(),
-            ),
-        );
-        object.insert(
+    let num_array = |iter: &[f32]| -> JsonValue {
+        JsonValue::Array(iter.iter().map(|v| JsonValue::Number(*v as f64)).collect())
+    };
+    let mut vector_target = JsonValue::Object(Map::from([
+        ("dense".to_string(), num_array(&vector.dense)),
+        (
             "sparse".to_string(),
             vector.sparse.as_ref().map_or(JsonValue::Null, |sparse| {
-                let mut object = Map::new();
-                object.insert(
-                    "indices".to_string(),
-                    JsonValue::Array(
-                        sparse
-                            .indices
-                            .iter()
-                            .map(|value| JsonValue::Number(*value as f64))
-                            .collect(),
+                JsonValue::Object(Map::from([
+                    (
+                        "indices".to_string(),
+                        JsonValue::Array(
+                            sparse
+                                .indices
+                                .iter()
+                                .map(|v| JsonValue::Number(*v as f64))
+                                .collect(),
+                        ),
                     ),
-                );
-                object.insert(
-                    "values".to_string(),
-                    JsonValue::Array(
-                        sparse
-                            .values
-                            .iter()
-                            .map(|value| JsonValue::Number(*value as f64))
-                            .collect(),
+                    ("values".to_string(), num_array(&sparse.values)),
+                    (
+                        "dimension".to_string(),
+                        JsonValue::Number(sparse.dimension as f64),
                     ),
-                );
-                object.insert(
-                    "dimension".to_string(),
-                    JsonValue::Number(sparse.dimension as f64),
-                );
-                JsonValue::Object(object)
+                ]))
             }),
-        );
-        object.insert(
+        ),
+        (
             "content".to_string(),
-            match vector.content.as_ref() {
-                Some(value) => JsonValue::String(value.clone()),
-                None => JsonValue::Null,
-            },
-        );
-        object
-    });
+            vector
+                .content
+                .as_ref()
+                .map_or(JsonValue::Null, |v| JsonValue::String(v.clone())),
+        ),
+    ]));
 
-    let touched_dense = operations
-        .iter()
-        .any(|operation| operation.path.first().is_some_and(|key| key == "dense"));
-    let touched_sparse = operations
-        .iter()
-        .any(|operation| operation.path.first().is_some_and(|key| key == "sparse"));
-    let touched_content = operations
-        .iter()
-        .any(|operation| operation.path.first().is_some_and(|key| key == "content"));
+    let touches = |target: &str| {
+        operations
+            .iter()
+            .any(|op| op.path.first().is_some_and(|key| key == target))
+    };
+    let (touched_dense, touched_sparse, touched_content) =
+        (touches("dense"), touches("sparse"), touches("content"));
 
     apply_patch_operations_to_json(&mut vector_target, operations)
         .map_err(|error| RedDBError::Query(format!("patch fields failed: {error}")))?;
@@ -573,7 +540,7 @@ pub(crate) fn apply_patch_operations_to_vector_fields(
                 "field 'dense' cannot be unset".to_string(),
             ));
         };
-        vector.dense = parse_patch_f32_vector(value, "dense")?;
+        vector.dense = parse_f32_array_json_value(value, "dense", true)?;
     }
 
     if touched_content {
@@ -630,23 +597,21 @@ fn metadata_value_to_json(value: &MetadataValue) -> JsonValue {
         MetadataValue::Int(value) => JsonValue::Number(*value as f64),
         MetadataValue::Float(value) => JsonValue::Number(*value),
         MetadataValue::String(value) => JsonValue::String(value.clone()),
-        MetadataValue::Bytes(value) => {
-            let mut object = Map::new();
-            object.insert(
+        MetadataValue::Bytes(value) => JsonValue::Object(Map::from([
+            (
                 "__redb_type".to_string(),
                 JsonValue::String("bytes".to_string()),
-            );
-            object.insert(
+            ),
+            (
                 "value".to_string(),
                 JsonValue::Array(
                     value
                         .iter()
-                        .map(|value| JsonValue::Number(*value as f64))
+                        .map(|v| JsonValue::Number(*v as f64))
                         .collect(),
                 ),
-            );
-            JsonValue::Object(object)
-        }
+            ),
+        ])),
         MetadataValue::Array(values) => {
             JsonValue::Array(values.iter().map(metadata_value_to_json).collect())
         }
@@ -657,22 +622,15 @@ fn metadata_value_to_json(value: &MetadataValue) -> JsonValue {
                 .collect(),
         ),
         MetadataValue::Timestamp(value) => JsonValue::Number(*value as f64),
-        MetadataValue::Geo { lat, lon } => {
-            let mut object = Map::new();
-            object.insert(
+        MetadataValue::Geo { lat, lon } => JsonValue::Object(Map::from([
+            (
                 "__redb_type".to_string(),
                 JsonValue::String("geo".to_string()),
-            );
-            object.insert("lat".to_string(), JsonValue::Number(*lat));
-            object.insert("lon".to_string(), JsonValue::Number(*lon));
-            JsonValue::Object(object)
-        }
+            ),
+            ("lat".to_string(), JsonValue::Number(*lat)),
+            ("lon".to_string(), JsonValue::Number(*lon)),
+        ])),
         MetadataValue::Reference(value) => {
-            let mut object = Map::new();
-            object.insert(
-                "__redb_type".to_string(),
-                JsonValue::String("reference".to_string()),
-            );
             let (kind, collection, id) = match value {
                 RefTarget::TableRow { table, row_id } => ("table_row", table.as_str(), *row_id),
                 RefTarget::Node {
@@ -692,21 +650,25 @@ fn metadata_value_to_json(value: &MetadataValue) -> JsonValue {
                     entity_id,
                 } => ("entity", collection.as_str(), entity_id.raw()),
             };
-            object.insert("kind".to_string(), JsonValue::String(kind.to_string()));
-            object.insert(
-                "collection".to_string(),
-                JsonValue::String(collection.to_string()),
-            );
-            object.insert("id".to_string(), JsonValue::Number(id as f64));
-            JsonValue::Object(object)
+            JsonValue::Object(Map::from([
+                (
+                    "__redb_type".to_string(),
+                    JsonValue::String("reference".to_string()),
+                ),
+                ("kind".to_string(), JsonValue::String(kind.to_string())),
+                (
+                    "collection".to_string(),
+                    JsonValue::String(collection.to_string()),
+                ),
+                ("id".to_string(), JsonValue::Number(id as f64)),
+            ]))
         }
-        MetadataValue::References(values) => {
-            let mut object = Map::new();
-            object.insert(
+        MetadataValue::References(values) => JsonValue::Object(Map::from([
+            (
                 "__redb_type".to_string(),
                 JsonValue::String("references".to_string()),
-            );
-            object.insert(
+            ),
+            (
                 "values".to_string(),
                 JsonValue::Array(
                     values
@@ -714,9 +676,8 @@ fn metadata_value_to_json(value: &MetadataValue) -> JsonValue {
                         .map(|r| metadata_value_to_json(&MetadataValue::Reference(r.clone())))
                         .collect(),
                 ),
-            );
-            JsonValue::Object(object)
-        }
+            ),
+        ])),
     }
 }
 
@@ -835,7 +796,7 @@ fn parse_metadata_reference(object: &Map<String, JsonValue>) -> RedDBResult<RefT
     let id = object
         .get("id")
         .ok_or_else(|| RedDBError::Query("metadata reference requires 'id'".to_string()))?;
-    let id = parse_patch_u64_value(id, "id")?;
+    let id = parse_u64_json_value(id, "id")?;
 
     let target = match kind {
         "table_row" | "table" => RefTarget::table(collection.to_string(), id),
@@ -868,47 +829,6 @@ fn parse_metadata_reference_value(value: &JsonValue) -> RedDBResult<RefTarget> {
     parse_metadata_reference(object)
 }
 
-fn parse_patch_u64_value(value: &JsonValue, field: &str) -> RedDBResult<u64> {
-    let Some(value) = value.as_f64() else {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be a number"
-        )));
-    };
-    if value.is_sign_negative() {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' cannot be negative"
-        )));
-    }
-    if value.fract().abs() > f64::EPSILON {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be an integer"
-        )));
-    }
-    if value > u64::MAX as f64 {
-        return Err(RedDBError::Query(format!("field '{field}' is too large")));
-    }
-    Ok(value as u64)
-}
-
-fn parse_patch_f32_vector(value: &JsonValue, field: &str) -> RedDBResult<Vec<f32>> {
-    let values = value
-        .as_array()
-        .ok_or_else(|| RedDBError::Query(format!("field '{field}' must be an array")))?;
-    let mut out = Vec::with_capacity(values.len());
-    for value in values {
-        let number = value.as_f64().ok_or_else(|| {
-            RedDBError::Query(format!("field '{field}' must contain only numbers"))
-        })?;
-        out.push(number as f32);
-    }
-    if out.is_empty() {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' cannot be empty"
-        )));
-    }
-    Ok(out)
-}
-
 fn parse_sparse_index_array(value: &JsonValue, field: &str) -> RedDBResult<Vec<u32>> {
     let values = value
         .as_array()
@@ -933,10 +853,6 @@ fn parse_sparse_index_array(value: &JsonValue, field: &str) -> RedDBResult<Vec<u
     Ok(out)
 }
 
-fn parse_sparse_value_array(value: &JsonValue, field: &str) -> RedDBResult<Vec<f32>> {
-    parse_patch_f32_vector(value, field)
-}
-
 fn parse_sparse_vector_value(value: &JsonValue) -> RedDBResult<Option<SparseVector>> {
     match value {
         JsonValue::Null => Ok(None),
@@ -947,11 +863,12 @@ fn parse_sparse_vector_value(value: &JsonValue) -> RedDBResult<Option<SparseVect
                 })?,
                 "sparse.indices",
             )?;
-            let values = parse_sparse_value_array(
+            let values = parse_f32_array_json_value(
                 object.get("values").ok_or_else(|| {
                     RedDBError::Query("sparse metadata requires 'values'".to_string())
                 })?,
                 "sparse.values",
+                true,
             )?;
             if indices.len() != values.len() {
                 return Err(RedDBError::Query(
@@ -1057,62 +974,37 @@ fn apply_patch_json_unset(target: &mut JsonValue, path: &[String]) -> Result<(),
     Ok(())
 }
 
-fn format_mac(bytes: &[u8; 6]) -> String {
-    bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<Vec<_>>()
-        .join(":")
-}
-
 #[cfg(test)]
 mod damage_vector_tests {
     use super::*;
 
-    fn s(n: &str) -> String {
-        n.to_string()
+    fn row(fields: &[(&str, Value)]) -> Vec<(String, Value)> {
+        fields.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect()
     }
 
     #[test]
     fn identical_rows_produce_empty_vector() {
-        let old = vec![
-            (s("name"), Value::text(s("alice"))),
-            (s("age"), Value::Integer(30)),
-        ];
-        let new = old.clone();
-        let dv = row_damage_vector(&old, &new);
+        let old = row(&[("name", Value::text("alice")), ("age", Value::Integer(30))]);
+        let dv = row_damage_vector(&old, &old);
         assert!(dv.is_empty());
         assert!(dv.touched_columns().is_empty());
     }
 
     #[test]
     fn detects_changed_column_only() {
-        let old = vec![
-            (s("name"), Value::text(s("alice"))),
-            (s("age"), Value::Integer(30)),
-        ];
-        let new = vec![
-            (s("name"), Value::text(s("alice"))),
-            (s("age"), Value::Integer(31)),
-        ];
+        let old = row(&[("name", Value::text("alice")), ("age", Value::Integer(30))]);
+        let new = row(&[("name", Value::text("alice")), ("age", Value::Integer(31))]);
         let dv = row_damage_vector(&old, &new);
         assert_eq!(dv.changed.len(), 1);
         assert_eq!(dv.changed[0].0, "age");
-        assert!(dv.added.is_empty());
-        assert!(dv.removed.is_empty());
+        assert!(dv.added.is_empty() && dv.removed.is_empty());
         assert_eq!(dv.touched_columns(), vec!["age"]);
     }
 
     #[test]
     fn detects_added_and_removed_columns() {
-        let old = vec![
-            (s("name"), Value::text(s("alice"))),
-            (s("nickname"), Value::text(s("al"))),
-        ];
-        let new = vec![
-            (s("name"), Value::text(s("alice"))),
-            (s("email"), Value::text(s("a@x.com"))),
-        ];
+        let old = row(&[("name", Value::text("alice")), ("nickname", Value::text("al"))]);
+        let new = row(&[("name", Value::text("alice")), ("email", Value::text("a@x.com"))]);
         let dv = row_damage_vector(&old, &new);
         assert!(dv.changed.is_empty());
         assert_eq!(dv.added.len(), 1);
@@ -1123,35 +1015,17 @@ mod damage_vector_tests {
 
     #[test]
     fn field_order_does_not_affect_diff() {
-        // `(name, age)` and `(age, name)` with identical values should
-        // diff as empty — column order is a presentation concern.
-        let old = vec![
-            (s("name"), Value::text(s("bob"))),
-            (s("age"), Value::Integer(42)),
-        ];
-        let new = vec![
-            (s("age"), Value::Integer(42)),
-            (s("name"), Value::text(s("bob"))),
-        ];
+        let old = row(&[("name", Value::text("bob")), ("age", Value::Integer(42))]);
+        let new = row(&[("age", Value::Integer(42)), ("name", Value::text("bob"))]);
         assert!(row_damage_vector(&old, &new).is_empty());
     }
 
     #[test]
     fn mixed_changed_added_removed() {
-        let old = vec![
-            (s("a"), Value::Integer(1)),
-            (s("b"), Value::Integer(2)),
-            (s("gone"), Value::text(s("x"))),
-        ];
-        let new = vec![
-            (s("a"), Value::Integer(10)),     // changed
-            (s("b"), Value::Integer(2)),      // unchanged
-            (s("new"), Value::Boolean(true)), // added
-        ];
+        let old = row(&[("a", Value::Integer(1)), ("b", Value::Integer(2)), ("gone", Value::text("x"))]);
+        let new = row(&[("a", Value::Integer(10)), ("b", Value::Integer(2)), ("new", Value::Boolean(true))]);
         let dv = row_damage_vector(&old, &new);
-        assert_eq!(dv.changed.len(), 1);
-        assert_eq!(dv.added.len(), 1);
-        assert_eq!(dv.removed.len(), 1);
+        assert_eq!((dv.changed.len(), dv.added.len(), dv.removed.len()), (1, 1, 1));
         let mut touched: Vec<&str> = dv.touched_columns();
         touched.sort();
         assert_eq!(touched, vec!["a", "gone", "new"]);

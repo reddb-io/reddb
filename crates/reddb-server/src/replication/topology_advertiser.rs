@@ -71,11 +71,7 @@ impl TopologyAuthGate {
     /// should receive the full topology. `false` collapses the
     /// advertiser output to primary-only per ADR 0008 §3.
     pub fn allows(auth: &AuthResult) -> bool {
-        match auth {
-            AuthResult::Authenticated { .. } => true,
-            AuthResult::Anonymous => false,
-            AuthResult::Denied(_) => false,
-        }
+        matches!(auth, AuthResult::Authenticated { .. })
     }
 }
 
@@ -144,23 +140,18 @@ impl TopologyAdvertiser {
         primary_current_lsn: u64,
         lag: &LagConfig,
     ) -> Topology {
-        // ADR 0008 §3: anonymous / denied → primary-only.
-        if !TopologyAuthGate::allows(auth) {
-            return Topology {
-                epoch,
-                primary: primary_endpoint,
-                replicas: Vec::new(),
-            };
-        }
-
-        let infos = replicas
-            .iter()
-            .map(|r| replica_to_info(r, primary_current_lsn, lag))
-            .collect();
+        let replicas = if TopologyAuthGate::allows(auth) {
+            replicas
+                .iter()
+                .map(|r| replica_to_info(r, primary_current_lsn, lag))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Topology {
             epoch,
             primary: primary_endpoint,
-            replicas: infos,
+            replicas,
         }
     }
 }
@@ -191,13 +182,7 @@ fn replica_to_info(state: &ReplicaState, primary_lsn: u64, lag: &LagConfig) -> R
 }
 
 fn is_healthy(state: &ReplicaState, lag: &LagConfig) -> bool {
-    let last_seen = state.last_seen_at_unix_ms;
-    if lag.now_unix_ms < last_seen {
-        // Clock skew — treat the most recent ack as fresh rather
-        // than flag a healthy replica as stale.
-        return true;
-    }
-    (lag.now_unix_ms - last_seen) <= lag.replica_timeout_ms
+    lag.now_unix_ms.saturating_sub(state.last_seen_at_unix_ms) <= lag.replica_timeout_ms
 }
 
 fn compute_lag_ms(state: &ReplicaState, primary_lsn: u64, lag: &LagConfig) -> u32 {
@@ -205,69 +190,40 @@ fn compute_lag_ms(state: &ReplicaState, primary_lsn: u64, lag: &LagConfig) -> u3
     if lag_records == 0 {
         return 0;
     }
-    let Some(rate) = lag.records_per_ms else {
-        // Issue spec: not estimable → u32::MAX.
+    let Some(rate) = lag.records_per_ms.filter(|r| r.is_finite() && *r > 0.0) else {
         return u32::MAX;
     };
-    if rate <= 0.0 || !rate.is_finite() {
-        return u32::MAX;
-    }
     let ms = (lag_records as f64) / rate;
-    if !ms.is_finite() || ms < 0.0 {
-        return u32::MAX;
+    if !ms.is_finite() || ms < 0.0 || ms >= u32::MAX as f64 {
+        u32::MAX
+    } else {
+        ms.round() as u32
     }
-    if ms >= u32::MAX as f64 {
-        return u32::MAX;
-    }
-    ms.round() as u32
 }
-
-// ---------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::middleware::AuthSource;
-    use crate::auth::Role;
+    use crate::auth::{Role, UserId};
 
-    // -----------------------------------------------------------
-    // Auth-context fixtures: the four canonical principals from
-    // ADR 0008 (anonymous, tenant, operator, admin). The gate is
-    // role-blind today — ADR §1 says one capability, not a role
-    // ladder — so all three authenticated principals collapse to
-    // "has capability". We still keep the fixtures distinct so
-    // future capability-engine integration can override per-role
-    // behaviour without rewriting the test matrix.
-    // -----------------------------------------------------------
+    const NOW_MS: u128 = 1_700_000_000_000;
 
-    fn anonymous() -> AuthResult {
-        AuthResult::Anonymous
+    fn authed(principal: UserId, role: Role) -> AuthResult {
+        AuthResult::Authenticated {
+            principal,
+            role,
+            source: AuthSource::Password,
+        }
     }
-
     fn tenant() -> AuthResult {
-        AuthResult::Authenticated {
-            principal: crate::auth::UserId::scoped("tenant", "alice"),
-            role: Role::Read,
-            source: AuthSource::Password,
-        }
+        authed(UserId::scoped("tenant", "alice"), Role::Read)
     }
-
     fn operator() -> AuthResult {
-        AuthResult::Authenticated {
-            principal: crate::auth::UserId::platform("operator-bob"),
-            role: Role::Write,
-            source: AuthSource::Password,
-        }
+        authed(UserId::platform("operator-bob"), Role::Write)
     }
-
     fn admin() -> AuthResult {
-        AuthResult::Authenticated {
-            principal: crate::auth::UserId::platform("admin-root"),
-            role: Role::Admin,
-            source: AuthSource::Password,
-        }
+        authed(UserId::platform("admin-root"), Role::Admin)
     }
 
     fn primary_ep() -> Endpoint {
@@ -277,12 +233,7 @@ mod tests {
         }
     }
 
-    fn replica(id: &str, region: Option<&str>, last_seen_offset_ms: i128) -> ReplicaState {
-        // last_seen_offset_ms is measured against `lag_now_ms()` —
-        // negative values mean "older than now", positive means
-        // "in the future" (clock skew test).
-        let now = lag_now_ms();
-        let last_seen = (now as i128 + last_seen_offset_ms).max(0) as u128;
+    fn replica(id: &str, region: Option<&str>, offset_ms: i128) -> ReplicaState {
         ReplicaState {
             id: id.to_string(),
             last_acked_lsn: 100,
@@ -290,53 +241,19 @@ mod tests {
             last_durable_lsn: 100,
             apply_error_count: 0,
             divergence_count: 0,
-            connected_at_unix_ms: now,
-            last_seen_at_unix_ms: last_seen,
+            connected_at_unix_ms: NOW_MS,
+            last_seen_at_unix_ms: (NOW_MS as i128 + offset_ms).max(0) as u128,
             region: region.map(String::from),
             rebootstrapping: false,
         }
-    }
-
-    fn lag_now_ms() -> u128 {
-        // Pinned clock so health computations are deterministic.
-        1_700_000_000_000
     }
 
     fn lag_default() -> LagConfig {
         LagConfig {
             replica_timeout_ms: DEFAULT_REPLICA_TIMEOUT_MS,
             records_per_ms: None,
-            now_unix_ms: lag_now_ms(),
+            now_unix_ms: NOW_MS,
         }
-    }
-
-    // -----------------------------------------------------------
-    // Auth gate (predicate-only, separate from the advertiser).
-    // -----------------------------------------------------------
-
-    #[test]
-    fn topology_advertiser_gate_allows_authenticated() {
-        assert!(TopologyAuthGate::allows(&tenant()));
-        assert!(TopologyAuthGate::allows(&operator()));
-        assert!(TopologyAuthGate::allows(&admin()));
-    }
-
-    #[test]
-    fn topology_advertiser_gate_blocks_anonymous_and_denied() {
-        assert!(!TopologyAuthGate::allows(&anonymous()));
-        assert!(!TopologyAuthGate::allows(&AuthResult::Denied(
-            "nope".into()
-        )));
-    }
-
-    // -----------------------------------------------------------
-    // Auth × registry-shape matrix (issue spec §"Tests" first
-    // bullet). 4 principals × 3 shapes (empty, 1 replica,
-    // multi-region).
-    // -----------------------------------------------------------
-
-    fn shape_empty() -> Vec<ReplicaState> {
-        Vec::new()
     }
 
     fn shape_one() -> Vec<ReplicaState> {
@@ -352,34 +269,9 @@ mod tests {
     }
 
     #[test]
-    fn topology_advertiser_anonymous_gets_primary_only() {
-        // ADR 0008 §3: every shape collapses to primary-only for
-        // the unauthenticated caller — including the multi-region
-        // case where the disclosure-leak risk is highest.
-        for shape in [shape_empty(), shape_one(), shape_multi_region()] {
-            let topo = TopologyAdvertiser::advertise(
-                &shape,
-                &anonymous(),
-                42,
-                primary_ep(),
-                500,
-                &lag_default(),
-            );
-            assert_eq!(topo.epoch, 42);
-            assert_eq!(topo.primary, primary_ep());
-            assert!(
-                topo.replicas.is_empty(),
-                "anonymous must never see replicas, got {:?}",
-                topo.replicas
-            );
-        }
-    }
-
-    #[test]
-    fn topology_advertiser_authenticated_gets_full_list() {
-        // All three authenticated principals see every replica —
-        // the gate is capability-driven, not role-driven (ADR §1).
+    fn topology_advertiser_auth_gate_and_matrix() {
         for ctx in [tenant(), operator(), admin()] {
+            assert!(TopologyAuthGate::allows(&ctx));
             let topo = TopologyAdvertiser::advertise(
                 &shape_multi_region(),
                 &ctx,
@@ -388,177 +280,74 @@ mod tests {
                 500,
                 &lag_default(),
             );
-            assert_eq!(topo.epoch, 7);
-            assert_eq!(topo.replicas.len(), 3);
+            assert_eq!((topo.epoch, topo.replicas.len()), (7, 3));
             let regions: Vec<&str> = topo.replicas.iter().map(|r| r.region.as_str()).collect();
-            assert!(regions.contains(&"us-east-1"));
-            assert!(regions.contains(&"us-west-2"));
-            assert!(regions.contains(&"eu-central-1"));
+            assert_eq!(regions, vec!["us-east-1", "us-west-2", "eu-central-1"]);
         }
+
+        for denied in [AuthResult::Anonymous, AuthResult::Denied("nope".into())] {
+            assert!(!TopologyAuthGate::allows(&denied));
+            for shape in [Vec::new(), shape_one(), shape_multi_region()] {
+                let topo = TopologyAdvertiser::advertise(
+                    &shape,
+                    &denied,
+                    42,
+                    primary_ep(),
+                    500,
+                    &lag_default(),
+                );
+                assert_eq!((topo.epoch, topo.primary, topo.replicas.is_empty()), (42, primary_ep(), true));
+            }
+        }
+
+        let empty = TopologyAdvertiser::advertise(&[], &admin(), 1, primary_ep(), 0, &lag_default());
+        assert!(empty.replicas.is_empty() && empty.primary == primary_ep());
     }
 
     #[test]
-    fn topology_advertiser_authenticated_empty_registry_returns_no_replicas() {
-        let topo = TopologyAdvertiser::advertise(
-            &shape_empty(),
-            &admin(),
-            1,
-            primary_ep(),
-            0,
-            &lag_default(),
-        );
-        assert!(topo.replicas.is_empty());
-        assert_eq!(topo.primary, primary_ep());
-    }
+    fn topology_advertiser_health_lag_and_epoch_propagation() {
+        // Recent ack healthy, stale ack unhealthy.
+        for (seen_age, expected_healthy) in [(100, true), (DEFAULT_REPLICA_TIMEOUT_MS + 1, false)] {
+            let mut shape = shape_one();
+            shape[0].last_seen_at_unix_ms = NOW_MS - seen_age;
+            let topo = TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 100, &lag_default());
+            assert_eq!(topo.replicas[0].healthy, expected_healthy);
+        }
 
-    #[test]
-    fn topology_advertiser_denied_collapses_to_primary_only() {
-        let topo = TopologyAdvertiser::advertise(
-            &shape_multi_region(),
-            &AuthResult::Denied("invalid token".into()),
-            9,
-            primary_ep(),
-            500,
-            &lag_default(),
-        );
-        assert!(topo.replicas.is_empty());
-    }
+        // Lag: unknown rate -> u32::MAX, caught up -> 0, valid rate -> ms, zero rate -> u32::MAX.
+        for (acked, rate, expected_lag) in [
+            (50, None, u32::MAX),
+            (500, None, 0),
+            (400, Some(10.0), 10),
+            (50, Some(0.0), u32::MAX),
+        ] {
+            let mut shape = shape_one();
+            shape[0].last_acked_lsn = acked;
+            let lag = LagConfig { records_per_ms: rate, ..lag_default() };
+            let topo = TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 500, &lag);
+            assert_eq!(topo.replicas[0].lag_ms, expected_lag);
+        }
 
-    // -----------------------------------------------------------
-    // Health: ack window flips healthy.
-    // -----------------------------------------------------------
-
-    #[test]
-    fn topology_advertiser_recent_ack_is_healthy() {
-        let mut shape = shape_one();
-        shape[0].last_seen_at_unix_ms = lag_now_ms() - 100;
-        let topo =
-            TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 100, &lag_default());
-        assert!(topo.replicas[0].healthy);
-    }
-
-    #[test]
-    fn topology_advertiser_stale_ack_is_unhealthy() {
-        let mut shape = shape_one();
-        // Older than the timeout — flip to unhealthy.
-        shape[0].last_seen_at_unix_ms = lag_now_ms() - DEFAULT_REPLICA_TIMEOUT_MS - 1;
-        let topo =
-            TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 100, &lag_default());
-        assert!(!topo.replicas[0].healthy);
-    }
-
-    // -----------------------------------------------------------
-    // Lag: degrades gracefully to u32::MAX when no estimate.
-    // -----------------------------------------------------------
-
-    #[test]
-    fn topology_advertiser_lag_unknown_reports_u32_max() {
-        let mut shape = shape_one();
-        shape[0].last_acked_lsn = 50;
-        let topo =
-            TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 500, &lag_default());
-        assert_eq!(topo.replicas[0].lag_ms, u32::MAX);
-    }
-
-    #[test]
-    fn topology_advertiser_lag_zero_when_replica_caught_up() {
-        let mut shape = shape_one();
-        shape[0].last_acked_lsn = 500;
-        let topo =
-            TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 500, &lag_default());
-        assert_eq!(topo.replicas[0].lag_ms, 0);
-    }
-
-    #[test]
-    fn topology_advertiser_lag_uses_progress_estimate_when_provided() {
-        let mut shape = shape_one();
-        shape[0].last_acked_lsn = 400;
-        let lag = LagConfig {
-            records_per_ms: Some(10.0), // 10 records/ms → 100 records = 10 ms
-            ..lag_default()
-        };
-        let topo = TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 500, &lag);
-        assert_eq!(topo.replicas[0].lag_ms, 10);
-    }
-
-    #[test]
-    fn topology_advertiser_lag_zero_rate_falls_back_to_u32_max() {
-        // A degenerate rate (0 or negative) cannot produce a finite
-        // ms estimate; the advertiser must not divide by zero.
-        let mut shape = shape_one();
-        shape[0].last_acked_lsn = 50;
-        let lag = LagConfig {
-            records_per_ms: Some(0.0),
-            ..lag_default()
-        };
-        let topo = TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 500, &lag);
-        assert_eq!(topo.replicas[0].lag_ms, u32::MAX);
-    }
-
-    // -----------------------------------------------------------
-    // Epoch monotonicity: the advertiser is a pure function of the
-    // epoch the caller passes — registry-change accounting belongs
-    // to PrimaryReplication. The spec's "register, unregister, ack
-    // timeout flipping healthy" assertions reduce to "the caller
-    // is expected to bump the epoch on those events; the advertiser
-    // surfaces what it gets". We pin the contract here so a future
-    // refactor doesn't accidentally swallow the epoch.
-    // -----------------------------------------------------------
-
-    #[test]
-    fn topology_advertiser_propagates_epoch_verbatim() {
+        // Epoch propagated verbatim.
         for epoch in [0, 1, 42, u64::MAX] {
-            let topo = TopologyAdvertiser::advertise(
-                &shape_one(),
-                &admin(),
-                epoch,
-                primary_ep(),
-                100,
-                &lag_default(),
-            );
+            let topo = TopologyAdvertiser::advertise(&shape_one(), &admin(), epoch, primary_ep(), 100, &lag_default());
             assert_eq!(topo.epoch, epoch);
         }
     }
 
-    // -----------------------------------------------------------
-    // Both transports invoke the advertiser; bytes match the
-    // canonical encoder (#166). This is a server-internal sanity
-    // check — the byte-for-byte round-trip across transports is
-    // pinned by `reddb-grpc-proto::topology_tests` and
-    // `reddb-wire::topology::tests`.
-    // -----------------------------------------------------------
-
     #[test]
-    fn topology_advertiser_output_round_trips_through_canonical_encoder() {
-        use reddb_wire::topology::{decode_topology, encode_topology};
-        let topo = TopologyAdvertiser::advertise(
-            &shape_multi_region(),
-            &admin(),
-            13,
-            primary_ep(),
-            500,
-            &lag_default(),
-        );
-        let bytes = encode_topology(&topo);
-        let decoded = decode_topology(&bytes).expect("decode").expect("v1");
-        assert_eq!(decoded, topo);
-    }
+    fn topology_advertiser_round_trips_canonical_and_hello_ack_encoders() {
+        use reddb_wire::topology::{
+            decode_topology, decode_topology_from_hello_ack, encode_topology,
+            encode_topology_for_hello_ack,
+        };
+        let topo = TopologyAdvertiser::advertise(&shape_multi_region(), &admin(), 13, primary_ep(), 500, &lag_default());
+        assert_eq!(decode_topology(&encode_topology(&topo)).unwrap().unwrap(), topo);
 
-    #[test]
-    fn topology_advertiser_output_round_trips_through_hello_ack_wrapper() {
-        use reddb_wire::topology::{decode_topology_from_hello_ack, encode_topology_for_hello_ack};
-        let topo = TopologyAdvertiser::advertise(
-            &shape_multi_region(),
-            &operator(),
-            21,
-            primary_ep(),
-            500,
-            &lag_default(),
+        let topo2 = TopologyAdvertiser::advertise(&shape_multi_region(), &operator(), 21, primary_ep(), 500, &lag_default());
+        assert_eq!(
+            decode_topology_from_hello_ack(&encode_topology_for_hello_ack(&topo2)).unwrap().unwrap(),
+            topo2
         );
-        let field = encode_topology_for_hello_ack(&topo);
-        let decoded = decode_topology_from_hello_ack(&field)
-            .expect("decode")
-            .expect("v1");
-        assert_eq!(decoded, topo);
     }
 }

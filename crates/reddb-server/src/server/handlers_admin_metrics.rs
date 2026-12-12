@@ -3,32 +3,83 @@
 use super::*;
 use crate::runtime::lifecycle::Phase;
 use crate::server::handlers_admin::sanitize_label;
+use std::fmt::{Display, Write as _};
+
+fn prom_header(body: &mut String, name: &str, kind: &str, help: &str) {
+    let _ = writeln!(body, "# HELP {name} {help}");
+    let _ = writeln!(body, "# TYPE {name} {kind}");
+}
+
+fn prom_metric(body: &mut String, name: &str, kind: &str, help: &str, value: impl Display) {
+    prom_header(body, name, kind, help);
+    let _ = writeln!(body, "{name} {value}");
+}
+
+fn prom_labeled(
+    body: &mut String,
+    name: &str,
+    kind: &str,
+    help: &str,
+    labels: &str,
+    value: impl Display,
+) {
+    prom_header(body, name, kind, help);
+    let _ = writeln!(body, "{name}{{{labels}}} {value}");
+}
+
+fn prom_gauge(body: &mut String, name: &str, help: &str, value: impl Display) {
+    prom_metric(body, name, "gauge", help, value);
+}
+
+fn prom_counter(body: &mut String, name: &str, help: &str, value: impl Display) {
+    prom_metric(body, name, "counter", help, value);
+}
+
+fn prom_series_table<V: Display>(
+    body: &mut String,
+    name: &str,
+    kind: &str,
+    help: &str,
+    label_key: &str,
+    rows: &[(&str, V)],
+) {
+    prom_header(body, name, kind, help);
+    for (label_val, value) in rows {
+        let _ = writeln!(body, "{name}{{{label_key}=\"{label_val}\"}} {value}");
+    }
+}
+
+fn prom_replica_series(
+    body: &mut String,
+    name: &str,
+    kind: &str,
+    help: &str,
+    replicas: &[crate::replication::primary::ReplicaState],
+    value_fn: impl Fn(&crate::replication::primary::ReplicaState) -> u64,
+) {
+    prom_header(body, name, kind, help);
+    for r in replicas {
+        let _ = writeln!(
+            body,
+            "{name}{{replica_id=\"{}\"}} {}",
+            sanitize_label(&r.id),
+            value_fn(r)
+        );
+    }
+}
 
 impl RedDBServer {
     /// `GET /metrics` — Prometheus / OpenMetrics exposition.
-    ///
-    /// Initial metric set (PLAN.md Phase 5.1) covers the
-    /// orchestrator-relevant signals: uptime, health phase, read-
-    /// only state, replication role, last-backup outcome, on-disk
-    /// size when known. Counters that need request-path
-    /// instrumentation (ops_total, query_duration_seconds_bucket)
-    /// land in a follow-up commit so this endpoint can ship today
-    /// against the existing data sources.
     pub(crate) fn handle_metrics(&self) -> HttpResponse {
-        use std::fmt::Write;
         let lifecycle = self.runtime.lifecycle();
         let phase = lifecycle.phase();
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = crate::auth::now_ms() as u64;
         let uptime_secs = (now_ms.saturating_sub(lifecycle.started_at_ms()) as f64) / 1000.0;
         let cold_start_secs = lifecycle
             .ready_at_ms()
             .map(|ready_ms| (ready_ms.saturating_sub(lifecycle.started_at_ms()) as f64) / 1000.0);
         let health_status: u8 = match phase {
-            Phase::Stopped => 0,
-            Phase::Starting | Phase::ShuttingDown => 0,
+            Phase::Stopped | Phase::Starting | Phase::ShuttingDown => 0,
             Phase::Draining => 1,
             Phase::Ready => 2,
         };
@@ -51,142 +102,96 @@ impl RedDBServer {
         let metrics_ingest = runtime_stats.metrics_ingest;
 
         let mut body = String::with_capacity(1024);
-        let _ = writeln!(
-            body,
-            "# HELP reddb_uptime_seconds Seconds since the runtime was constructed."
+        prom_gauge(&mut body, "reddb_uptime_seconds", "Seconds since the runtime was constructed.", uptime_secs);
+        prom_gauge(&mut body, "reddb_health_status", "0=down/starting, 1=degraded/draining, 2=ready.", health_status);
+        prom_labeled(
+            &mut body,
+            "reddb_phase",
+            "gauge",
+            "Lifecycle phase as a labeled gauge (always 1; phase in label).",
+            &format!("phase=\"{}\"", phase.as_str()),
+            1,
         );
-        let _ = writeln!(body, "# TYPE reddb_uptime_seconds gauge");
-        let _ = writeln!(body, "reddb_uptime_seconds {}", uptime_secs);
-
-        let _ = writeln!(
-            body,
-            "# HELP reddb_health_status 0=down/starting, 1=degraded/draining, 2=ready."
+        prom_gauge(
+            &mut body,
+            "reddb_read_only",
+            "1 when public mutations are gated, 0 otherwise.",
+            u8::from(read_only),
         );
-        let _ = writeln!(body, "# TYPE reddb_health_status gauge");
-        let _ = writeln!(body, "reddb_health_status {}", health_status);
-
-        let _ = writeln!(
-            body,
-            "# HELP reddb_phase Lifecycle phase as a labeled gauge (always 1; phase in label)."
+        prom_labeled(
+            &mut body,
+            "reddb_replication_role",
+            "gauge",
+            "Replication role of this instance.",
+            &format!("role=\"{role}\""),
+            1,
         );
-        let _ = writeln!(body, "# TYPE reddb_phase gauge");
-        let _ = writeln!(body, "reddb_phase{{phase=\"{}\"}} 1", phase.as_str());
 
-        let _ = writeln!(
-            body,
-            "# HELP reddb_read_only 1 when public mutations are gated, 0 otherwise."
-        );
-        let _ = writeln!(body, "# TYPE reddb_read_only gauge");
-        let _ = writeln!(body, "reddb_read_only {}", if read_only { 1 } else { 0 });
-
-        let _ = writeln!(
-            body,
-            "# HELP reddb_replication_role Replication role of this instance."
-        );
-        let _ = writeln!(body, "# TYPE reddb_replication_role gauge");
-        let _ = writeln!(body, "reddb_replication_role{{role=\"{}\"}} 1", role);
-
-        // PLAN.md Phase 5 / W6 — serverless writer lease state.
-        // `not_required` for instances that opted out of lease fencing;
-        // `held` / `not_held` for instances behind the fence so dashboards
-        // can alert on lease loss without scraping logs.
         let lease_state = self.runtime.write_gate().lease_state();
-        let _ = writeln!(
-            body,
-            "# HELP reddb_writer_lease_state Serverless writer-lease gate state (label)."
-        );
-        let _ = writeln!(body, "# TYPE reddb_writer_lease_state gauge");
-        let _ = writeln!(
-            body,
-            "reddb_writer_lease_state{{state=\"{}\"}} 1",
-            lease_state.label()
+        prom_labeled(
+            &mut body,
+            "reddb_writer_lease_state",
+            "gauge",
+            "Serverless writer-lease gate state (label).",
+            &format!("state=\"{}\"", lease_state.label()),
+            1,
         );
 
-        // PLAN.md Phase 5.1 — backup + WAL archive lag.
-        // These are the SRE signals an orchestrator alerts on when a
-        // serverless instance is healthy on the surface but its DR
-        // posture has degraded silently.
+        // Backup + WAL archive lag.
         let backup_status = self.runtime.backup_status();
         if let Some(last) = backup_status.last_backup.as_ref() {
-            let last_ts_secs = (last.timestamp as f64) / 1000.0;
-            let _ = writeln!(
-                body,
-                "# HELP reddb_backup_last_success_timestamp_seconds Unix ts (s) of the most recent successful backup."
+            prom_gauge(
+                &mut body,
+                "reddb_backup_last_success_timestamp_seconds",
+                "Unix ts (s) of the most recent successful backup.",
+                (last.timestamp as f64) / 1000.0,
             );
-            let _ = writeln!(
-                body,
-                "# TYPE reddb_backup_last_success_timestamp_seconds gauge"
+            prom_gauge(
+                &mut body,
+                "reddb_backup_age_seconds",
+                "Seconds since last successful backup.",
+                (now_ms.saturating_sub(last.timestamp) as f64) / 1000.0,
             );
-            let _ = writeln!(
-                body,
-                "reddb_backup_last_success_timestamp_seconds {}",
-                last_ts_secs
-            );
-            let age_secs = ((now_ms.saturating_sub(last.timestamp)) as f64) / 1000.0;
-            let _ = writeln!(
-                body,
-                "# HELP reddb_backup_age_seconds Seconds since last successful backup."
-            );
-            let _ = writeln!(body, "# TYPE reddb_backup_age_seconds gauge");
-            let _ = writeln!(body, "reddb_backup_age_seconds {}", age_secs);
-            let _ = writeln!(
-                body,
-                "# HELP reddb_backup_last_duration_seconds Wall-clock duration of the most recent backup."
-            );
-            let _ = writeln!(body, "# TYPE reddb_backup_last_duration_seconds gauge");
-            let _ = writeln!(
-                body,
-                "reddb_backup_last_duration_seconds {}",
-                (last.duration_ms as f64) / 1000.0
+            prom_gauge(
+                &mut body,
+                "reddb_backup_last_duration_seconds",
+                "Wall-clock duration of the most recent backup.",
+                (last.duration_ms as f64) / 1000.0,
             );
         }
-        let _ = writeln!(
-            body,
-            "# HELP reddb_backup_failures_total Total backup failures since process start."
+        prom_counter(
+            &mut body,
+            "reddb_backup_failures_total",
+            "Total backup failures since process start.",
+            backup_status.total_failures,
         );
-        let _ = writeln!(body, "# TYPE reddb_backup_failures_total counter");
-        let _ = writeln!(
-            body,
-            "reddb_backup_failures_total {}",
-            backup_status.total_failures
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_backup_total_total Total successful backups since process start."
-        );
-        let _ = writeln!(body, "# TYPE reddb_backup_total_total counter");
-        let _ = writeln!(
-            body,
-            "reddb_backup_total_total {}",
-            backup_status.total_backups
+        prom_counter(
+            &mut body,
+            "reddb_backup_total_total",
+            "Total successful backups since process start.",
+            backup_status.total_backups,
         );
 
-        // WAL archive lag — distance between the engine's current LSN
-        // and the last archived LSN. Operators alert when this grows
-        // unbounded; it means archive uploads are failing or paused
-        // (e.g. backend unreachable, lease lost).
         let (current_lsn, last_archived_lsn) = self.runtime.wal_archive_progress();
-        let lag = current_lsn.saturating_sub(last_archived_lsn);
-        let _ = writeln!(
-            body,
-            "# HELP reddb_wal_current_lsn Current local LSN (most recent record visible to writers)."
+        prom_gauge(
+            &mut body,
+            "reddb_wal_current_lsn",
+            "Current local LSN (most recent record visible to writers).",
+            current_lsn,
         );
-        let _ = writeln!(body, "# TYPE reddb_wal_current_lsn gauge");
-        let _ = writeln!(body, "reddb_wal_current_lsn {}", current_lsn);
-        let _ = writeln!(
-            body,
-            "# HELP reddb_wal_last_archived_lsn LSN of the most recently archived WAL segment."
+        prom_gauge(
+            &mut body,
+            "reddb_wal_last_archived_lsn",
+            "LSN of the most recently archived WAL segment.",
+            last_archived_lsn,
         );
-        let _ = writeln!(body, "# TYPE reddb_wal_last_archived_lsn gauge");
-        let _ = writeln!(body, "reddb_wal_last_archived_lsn {}", last_archived_lsn);
-        let _ = writeln!(
-            body,
-            "# HELP reddb_wal_archive_lag_records Records between current LSN and last archived LSN."
+        prom_gauge(
+            &mut body,
+            "reddb_wal_archive_lag_records",
+            "Records between current LSN and last archived LSN.",
+            current_lsn.saturating_sub(last_archived_lsn),
         );
-        let _ = writeln!(body, "# TYPE reddb_wal_archive_lag_records gauge");
-        let _ = writeln!(body, "reddb_wal_archive_lag_records {}", lag);
-        // Checkpoints that left a large table a scan held unpublished keep
-        // the WAL for it instead of copying the table with writers waiting.
+
         let deferrals = self.runtime.db().store().checkpoint_deferral_stats();
         for (name, kind, help, value) in [
             (
@@ -214,378 +219,211 @@ impl RedDBServer {
                 deferrals.retained_wal_bytes,
             ),
         ] {
-            let _ = writeln!(body, "# HELP {name} {help}");
-            let _ = writeln!(body, "# TYPE {name} {kind}");
-            let _ = writeln!(body, "{name} {value}");
+            prom_metric(&mut body, name, kind, help, value);
         }
+
         if let Some(archive) = self.runtime.serverless_wal_archive() {
             write_serverless_archive_metrics(&mut body, archive);
         }
-        let primary_replica_retention_result = self.runtime.primary_replica_wal_retention_plan();
-        let primary_replica_retention_error = u8::from(primary_replica_retention_result.is_err());
-        let primary_replica_retention = primary_replica_retention_result.ok().flatten();
-        let retained_bytes = primary_replica_retention
-            .as_ref()
-            .map(|plan| plan.retained_bytes_before_prune)
-            .unwrap_or(0);
-        let retained_bytes_after_prune = primary_replica_retention
-            .as_ref()
-            .map(|plan| plan.retained_bytes_after_prune)
-            .unwrap_or(0);
-        let oldest_required_lsn = primary_replica_retention
-            .as_ref()
-            .and_then(|plan| plan.oldest_required_lsn)
-            .unwrap_or(0);
-        let removable_segments = primary_replica_retention
-            .as_ref()
-            .map(|plan| plan.removable_segments.len())
-            .unwrap_or(0);
-        let _ = writeln!(
-            body,
-            "# HELP reddb_primary_replica_wal_retained_bytes Bytes currently retained in primary-replica WAL segments before pruning."
-        );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_primary_replica_wal_retained_bytes gauge"
-        );
-        let _ = writeln!(
-            body,
-            "reddb_primary_replica_wal_retained_bytes {}",
-            retained_bytes
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_primary_replica_wal_retained_after_prune_bytes Bytes expected to remain in primary-replica WAL segments after pruning eligible files."
-        );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_primary_replica_wal_retained_after_prune_bytes gauge"
-        );
-        let _ = writeln!(
-            body,
-            "reddb_primary_replica_wal_retained_after_prune_bytes {}",
-            retained_bytes_after_prune
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_primary_replica_wal_oldest_required_lsn Oldest LSN still required by replication slots; zero means unavailable."
-        );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_primary_replica_wal_oldest_required_lsn gauge"
-        );
-        let _ = writeln!(
-            body,
-            "reddb_primary_replica_wal_oldest_required_lsn {}",
-            oldest_required_lsn
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_primary_replica_wal_removable_segments Primary-replica WAL segment files eligible for pruning."
-        );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_primary_replica_wal_removable_segments gauge"
-        );
-        let _ = writeln!(
-            body,
-            "reddb_primary_replica_wal_removable_segments {}",
-            removable_segments
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_primary_replica_wal_retention_error 1 when primary-replica WAL retention metrics could not be computed."
-        );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_primary_replica_wal_retention_error gauge"
-        );
-        let _ = writeln!(
-            body,
-            "reddb_primary_replica_wal_retention_error {}",
-            primary_replica_retention_error
-        );
 
-        let _ = writeln!(
-            body,
-            "# HELP reddb_metrics_remote_write_samples_accepted_total Metrics remote-write samples accepted since process start."
+        let retention_res = self.runtime.primary_replica_wal_retention_plan();
+        let retention_error = u8::from(retention_res.is_err());
+        let retention = retention_res.ok().flatten();
+        for (name, help, value) in [
+            (
+                "reddb_primary_replica_wal_retained_bytes",
+                "Bytes currently retained in primary-replica WAL segments before pruning.",
+                retention.as_ref().map_or(0, |p| p.retained_bytes_before_prune),
+            ),
+            (
+                "reddb_primary_replica_wal_retained_after_prune_bytes",
+                "Bytes expected to remain in primary-replica WAL segments after pruning eligible files.",
+                retention.as_ref().map_or(0, |p| p.retained_bytes_after_prune),
+            ),
+            (
+                "reddb_primary_replica_wal_oldest_required_lsn",
+                "Oldest LSN still required by replication slots; zero means unavailable.",
+                retention.as_ref().and_then(|p| p.oldest_required_lsn).unwrap_or(0),
+            ),
+            (
+                "reddb_primary_replica_wal_removable_segments",
+                "Primary-replica WAL segment files eligible for pruning.",
+                retention.as_ref().map_or(0, |p| p.removable_segments.len() as u64),
+            ),
+            (
+                "reddb_primary_replica_wal_retention_error",
+                "1 when primary-replica WAL retention metrics could not be computed.",
+                u64::from(retention_error),
+            ),
+        ] {
+            prom_gauge(&mut body, name, help, value);
+        }
+
+        for (name, help, value) in [
+            (
+                "reddb_metrics_remote_write_samples_accepted_total",
+                "Metrics remote-write samples accepted since process start.",
+                metrics_ingest.samples_accepted,
+            ),
+            (
+                "reddb_metrics_remote_write_series_accepted_total",
+                "Metrics remote-write series accepted since process start.",
+                metrics_ingest.series_accepted,
+            ),
+            (
+                "reddb_metrics_remote_write_samples_rejected_total",
+                "Metrics remote-write samples rejected since process start.",
+                metrics_ingest.samples_rejected,
+            ),
+            (
+                "reddb_metrics_remote_write_series_rejected_total",
+                "Metrics remote-write series rejected since process start.",
+                metrics_ingest.series_rejected,
+            ),
+        ] {
+            prom_counter(&mut body, name, help, value);
+        }
+        prom_labeled(
+            &mut body,
+            "reddb_metrics_remote_write_series_rejected_by_reason_total",
+            "counter",
+            "Metrics remote-write series rejected since process start by reason.",
+            "reason=\"cardinality_budget\"",
+            metrics_ingest.series_rejected_cardinality_budget,
         );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_metrics_remote_write_samples_accepted_total counter"
+        prom_header(
+            &mut body,
+            "reddb_metrics_tenant_activity_total",
+            "counter",
+            "Metrics adapter requests by tenant, namespace, and operation since process start.",
         );
-        let _ = writeln!(
-            body,
-            "reddb_metrics_remote_write_samples_accepted_total {}",
-            metrics_ingest.samples_accepted
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_metrics_remote_write_series_accepted_total Metrics remote-write series accepted since process start."
-        );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_metrics_remote_write_series_accepted_total counter"
-        );
-        let _ = writeln!(
-            body,
-            "reddb_metrics_remote_write_series_accepted_total {}",
-            metrics_ingest.series_accepted
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_metrics_remote_write_samples_rejected_total Metrics remote-write samples rejected since process start."
-        );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_metrics_remote_write_samples_rejected_total counter"
-        );
-        let _ = writeln!(
-            body,
-            "reddb_metrics_remote_write_samples_rejected_total {}",
-            metrics_ingest.samples_rejected
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_metrics_remote_write_series_rejected_total Metrics remote-write series rejected since process start."
-        );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_metrics_remote_write_series_rejected_total counter"
-        );
-        let _ = writeln!(
-            body,
-            "reddb_metrics_remote_write_series_rejected_total {}",
-            metrics_ingest.series_rejected
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_metrics_remote_write_series_rejected_by_reason_total Metrics remote-write series rejected since process start by reason."
-        );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_metrics_remote_write_series_rejected_by_reason_total counter"
-        );
-        let _ = writeln!(
-            body,
-            "reddb_metrics_remote_write_series_rejected_by_reason_total{{reason=\"cardinality_budget\"}} {}",
-            metrics_ingest.series_rejected_cardinality_budget
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_metrics_tenant_activity_total Metrics adapter requests by tenant, namespace, and operation since process start."
-        );
-        let _ = writeln!(body, "# TYPE reddb_metrics_tenant_activity_total counter");
-        for activity in self.runtime.metrics_tenant_activity_snapshot() {
+        for a in self.runtime.metrics_tenant_activity_snapshot() {
             let _ = writeln!(
                 body,
                 "reddb_metrics_tenant_activity_total{{tenant=\"{}\",namespace=\"{}\",operation=\"{}\"}} {}",
-                sanitize_label(&activity.tenant),
-                sanitize_label(&activity.namespace),
-                sanitize_label(&activity.operation),
-                activity.count
+                sanitize_label(&a.tenant),
+                sanitize_label(&a.namespace),
+                sanitize_label(&a.operation),
+                a.count
             );
         }
 
-        // PLAN.md Phase 11.4 — per-replica lag visibility. Emitted
-        // when this primary has registered replicas; replicas that
-        // haven't ack'd anything yet (`last_acked_lsn == 0`) still
-        // show up so dashboards can detect "registered but stuck".
+        // Per-replica lag visibility.
         let replicas = self.runtime.primary_replica_snapshots();
-        let _ = writeln!(
-            body,
-            "# HELP reddb_replica_count Currently registered replicas."
-        );
-        let _ = writeln!(body, "# TYPE reddb_replica_count gauge");
-        let _ = writeln!(body, "reddb_replica_count {}", replicas.len());
+        prom_gauge(&mut body, "reddb_replica_count", "Currently registered replicas.", replicas.len());
         if !replicas.is_empty() {
             let replica_lag_budget_secs = std::env::var("RED_SLO_REPLICA_LAG_BUDGET_SECONDS")
                 .ok()
-                .and_then(|value| value.parse::<f64>().ok())
-                .filter(|value| value.is_finite() && *value >= 0.0)
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
                 .unwrap_or(60.0);
-            let _ = writeln!(
-                body,
-                "# HELP reddb_replica_ack_lsn Most recent LSN acked by each replica."
+            prom_replica_series(
+                &mut body,
+                "reddb_replica_ack_lsn",
+                "gauge",
+                "Most recent LSN acked by each replica.",
+                &replicas,
+                |r| r.last_acked_lsn,
             );
-            let _ = writeln!(body, "# TYPE reddb_replica_ack_lsn gauge");
+            prom_replica_series(
+                &mut body,
+                "reddb_replica_applied_lsn",
+                "gauge",
+                "Most recent LSN applied by each replica.",
+                &replicas,
+                |r| r.last_acked_lsn,
+            );
+            prom_replica_series(
+                &mut body,
+                "reddb_replica_durable_lsn",
+                "gauge",
+                "Most recent LSN durably persisted by each replica.",
+                &replicas,
+                |r| r.last_durable_lsn,
+            );
+            prom_replica_series(
+                &mut body,
+                "reddb_replica_lag_records",
+                "gauge",
+                "Real LSN distance from last sent LSN to applied LSN.",
+                &replicas,
+                |r| r.last_sent_lsn.saturating_sub(r.last_acked_lsn),
+            );
+            prom_replica_series(
+                &mut body,
+                "reddb_replica_divergence_total",
+                "counter",
+                "Replica-reported WAL divergence errors since process start.",
+                &replicas,
+                |r| r.divergence_count,
+            );
+            prom_header(
+                &mut body,
+                "reddb_replica_lag_seconds",
+                "gauge",
+                "Wall-clock seconds since the replica was last seen.",
+            );
+            prom_header(
+                &mut body,
+                "reddb_slo_lag_budget_remaining_seconds",
+                "gauge",
+                "Remaining per-replica lag budget; negative means SLO breach.",
+            );
             for r in &replicas {
+                let lag_secs =
+                    ((now_ms as u128).saturating_sub(r.last_seen_at_unix_ms) as f64) / 1000.0;
+                let id = sanitize_label(&r.id);
+                let _ = writeln!(body, "reddb_replica_lag_seconds{{replica_id=\"{id}\"}} {lag_secs}");
                 let _ = writeln!(
                     body,
-                    "reddb_replica_ack_lsn{{replica_id=\"{}\"}} {}",
-                    sanitize_label(&r.id),
-                    r.last_acked_lsn
-                );
-            }
-            let _ = writeln!(
-                body,
-                "# HELP reddb_replica_applied_lsn Most recent LSN applied by each replica."
-            );
-            let _ = writeln!(body, "# TYPE reddb_replica_applied_lsn gauge");
-            for r in &replicas {
-                let _ = writeln!(
-                    body,
-                    "reddb_replica_applied_lsn{{replica_id=\"{}\"}} {}",
-                    sanitize_label(&r.id),
-                    r.last_acked_lsn
-                );
-            }
-            let _ = writeln!(
-                body,
-                "# HELP reddb_replica_durable_lsn Most recent LSN durably persisted by each replica."
-            );
-            let _ = writeln!(body, "# TYPE reddb_replica_durable_lsn gauge");
-            for r in &replicas {
-                let _ = writeln!(
-                    body,
-                    "reddb_replica_durable_lsn{{replica_id=\"{}\"}} {}",
-                    sanitize_label(&r.id),
-                    r.last_durable_lsn
-                );
-            }
-            let _ = writeln!(
-                body,
-                "# HELP reddb_replica_lag_records Real LSN distance from last sent LSN to applied LSN."
-            );
-            let _ = writeln!(body, "# TYPE reddb_replica_lag_records gauge");
-            for r in &replicas {
-                let _ = writeln!(
-                    body,
-                    "reddb_replica_lag_records{{replica_id=\"{}\"}} {}",
-                    sanitize_label(&r.id),
-                    r.last_sent_lsn.saturating_sub(r.last_acked_lsn)
-                );
-            }
-            let _ = writeln!(
-                body,
-                "# HELP reddb_replica_divergence_total Replica-reported WAL divergence errors since process start."
-            );
-            let _ = writeln!(body, "# TYPE reddb_replica_divergence_total counter");
-            for r in &replicas {
-                let _ = writeln!(
-                    body,
-                    "reddb_replica_divergence_total{{replica_id=\"{}\"}} {}",
-                    sanitize_label(&r.id),
-                    r.divergence_count
-                );
-            }
-            let _ = writeln!(
-                body,
-                "# HELP reddb_replica_lag_seconds Wall-clock seconds since the replica was last seen."
-            );
-            let _ = writeln!(body, "# TYPE reddb_replica_lag_seconds gauge");
-            let _ = writeln!(
-                body,
-                "# HELP reddb_slo_lag_budget_remaining_seconds Remaining per-replica lag budget; negative means SLO breach."
-            );
-            let _ = writeln!(body, "# TYPE reddb_slo_lag_budget_remaining_seconds gauge");
-            for r in &replicas {
-                let lag_ms = (now_ms as u128).saturating_sub(r.last_seen_at_unix_ms);
-                let lag_secs = (lag_ms as f64) / 1000.0;
-                let _ = writeln!(
-                    body,
-                    "reddb_replica_lag_seconds{{replica_id=\"{}\"}} {}",
-                    sanitize_label(&r.id),
-                    lag_secs
-                );
-                let _ = writeln!(
-                    body,
-                    "reddb_slo_lag_budget_remaining_seconds{{replica_id=\"{}\"}} {}",
-                    sanitize_label(&r.id),
+                    "reddb_slo_lag_budget_remaining_seconds{{replica_id=\"{id}\"}} {}",
                     replica_lag_budget_secs - lag_secs
                 );
             }
         }
 
-        // Issue #826 — write-admission flow control on in-quorum replica
-        // lag. Refresh from the live registry so the scrape reflects the
-        // current throttle decision, then export the gate state, the soft
-        // target, and the observed in-quorum lag. Emitted on every primary
-        // scrape (even when disabled) so dashboards can chart engage/release.
+        // Write-admission flow control on in-quorum replica lag (#826).
         self.runtime.refresh_replication_flow_control();
         let flow = self.runtime.write_gate().flow_control();
-        let _ = writeln!(
-            body,
-            "# HELP reddb_replication_flow_control_throttled 1 when write admission is throttled by in-quorum replica lag."
+        prom_gauge(
+            &mut body,
+            "reddb_replication_flow_control_throttled",
+            "1 when write admission is throttled by in-quorum replica lag.",
+            u8::from(flow.is_throttled()),
         );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_replication_flow_control_throttled gauge"
+        prom_gauge(
+            &mut body,
+            "reddb_replication_flow_control_soft_target_lsn",
+            "Soft target lag (LSN records) above which writes throttle; 0 disables.",
+            flow.soft_target_lsn(),
         );
-        let _ = writeln!(
-            body,
-            "reddb_replication_flow_control_throttled {}",
-            u8::from(flow.is_throttled())
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_replication_flow_control_soft_target_lsn Soft target lag (LSN records) above which writes throttle; 0 disables."
-        );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_replication_flow_control_soft_target_lsn gauge"
-        );
-        let _ = writeln!(
-            body,
-            "reddb_replication_flow_control_soft_target_lsn {}",
-            flow.soft_target_lsn()
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_replication_flow_control_in_quorum_lag_lsn Most recent max lag (LSN records) across in-quorum replicas; excludes async read-replicas."
-        );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_replication_flow_control_in_quorum_lag_lsn gauge"
-        );
-        let _ = writeln!(
-            body,
-            "reddb_replication_flow_control_in_quorum_lag_lsn {}",
-            flow.observed_lag_lsn()
+        prom_gauge(
+            &mut body,
+            "reddb_replication_flow_control_in_quorum_lag_lsn",
+            "Most recent max lag (LSN records) across in-quorum replicas; excludes async read-replicas.",
+            flow.observed_lag_lsn(),
         );
 
-        // Issue #839 — full-resync / re-bootstrap counter is the primary
-        // operator alert signal. A healthy cluster re-bootstraps rarely;
-        // any sustained rise means slots are invalidated faster than
-        // replicas keep up. The partial-resync counter is emitted beside
-        // it so an alert can distinguish a benign reconnect storm (partial
-        // climbing, full flat) from genuine slot loss.
-        let _ = writeln!(
-            body,
-            "# HELP reddb_replication_full_resync_total Pulls that forced a replica full re-bootstrap since process start."
+        // Full / partial resync counters (#839) and reconnects (#1243).
+        prom_counter(
+            &mut body,
+            "reddb_replication_full_resync_total",
+            "Pulls that forced a replica full re-bootstrap since process start.",
+            self.runtime.replication_full_resync_count(),
         );
-        let _ = writeln!(body, "# TYPE reddb_replication_full_resync_total counter");
-        let _ = writeln!(
-            body,
-            "reddb_replication_full_resync_total {}",
-            self.runtime.replication_full_resync_count()
+        prom_counter(
+            &mut body,
+            "reddb_replication_partial_resync_total",
+            "Pulls served as an incremental partial resync since process start.",
+            self.runtime.replication_partial_resync_count(),
         );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_replication_partial_resync_total Pulls served as an incremental partial resync since process start."
-        );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_replication_partial_resync_total counter"
-        );
-        let _ = writeln!(
-            body,
-            "reddb_replication_partial_resync_total {}",
-            self.runtime.replication_partial_resync_count()
-        );
-
-        // Issue #1243 (PRD #1237 Phase B) — primary↔replica reconnect
-        // counter. A reconnect is a link that was healthy, dropped, and
-        // recovered; the initial connect is not counted. The series is
-        // dimensioned by this node's own stable `replica_id` (a bounded
-        // identity, ADR 0060 §4) and never carries the primary's address,
-        // URL, or any credential (ADR 0060 §5). Resets to 0 on restart.
         let replica_id = self.runtime.replication_replica_id();
-        let _ = writeln!(
-            body,
-            "# HELP reddb_replication_reconnects_total Primary<->replica link reconnects since process start (initial connect excluded)."
+        prom_header(
+            &mut body,
+            "reddb_replication_reconnects_total",
+            "counter",
+            "Primary<->replica link reconnects since process start (initial connect excluded).",
         );
-        let _ = writeln!(body, "# TYPE reddb_replication_reconnects_total counter");
         if replica_id.is_empty() {
             let _ = writeln!(
                 body,
@@ -601,16 +439,13 @@ impl RedDBServer {
             );
         }
 
-        // PLAN.md Phase 11.5 — replica apply error counters and
-        // current health label. Counters are global across the
-        // instance lifetime; the health label reflects whatever the
-        // replica loop last persisted (`ok`, `connecting`, `gap`,
-        // `divergence`, `apply_error`, `stalled_gap`).
-        let _ = writeln!(
-            body,
-            "# HELP reddb_replica_apply_errors_total Replica WAL apply errors since process start, by replica or local error kind."
+        // Replica apply error counters, health, and throughput (#1242).
+        prom_header(
+            &mut body,
+            "reddb_replica_apply_errors_total",
+            "counter",
+            "Replica WAL apply errors since process start, by replica or local error kind.",
         );
-        let _ = writeln!(body, "# TYPE reddb_replica_apply_errors_total counter");
         for r in &replicas {
             let _ = writeln!(
                 body,
@@ -622,183 +457,132 @@ impl RedDBServer {
         for (kind, count) in self.runtime.replica_apply_error_counts() {
             let _ = writeln!(
                 body,
-                "reddb_replica_apply_errors_total{{kind=\"{}\"}} {}",
-                kind.label(),
-                count
+                "reddb_replica_apply_errors_total{{kind=\"{}\"}} {count}",
+                kind.label()
             );
         }
         if let Some(health) = self.runtime.replica_apply_health() {
-            let _ = writeln!(
-                body,
-                "# HELP reddb_replica_apply_health Replica apply state (label, value=1)."
-            );
-            let _ = writeln!(body, "# TYPE reddb_replica_apply_health gauge");
-            let _ = writeln!(
-                body,
-                "reddb_replica_apply_health{{state=\"{}\"}} 1",
-                sanitize_label(&health)
+            prom_labeled(
+                &mut body,
+                "reddb_replica_apply_health",
+                "gauge",
+                "Replica apply state (label, value=1).",
+                &format!("state=\"{}\"", sanitize_label(&health)),
+                1,
             );
         }
-        // Issue #1242 — WAL apply throughput counters. Both are monotonic
-        // within one process lifetime and reset to 0 on restart; readers
-        // that track rate must detect a reset (new < prior) as a restart.
-        // Bounded by replica/node identity per the Phase 0 cardinality
-        // contract (ADR 0060): single-instance counters, no per-label fan-out.
         let (apply_bytes, apply_records) = self.runtime.replica_apply_throughput_counts();
-        let _ = writeln!(
-            body,
-            "# HELP reddb_replication_apply_bytes_total Entity-payload bytes applied from the primary WAL since process start (insert/update payload; refresh payload; deletes contribute 0)."
+        prom_counter(
+            &mut body,
+            "reddb_replication_apply_bytes_total",
+            "Entity-payload bytes applied from the primary WAL since process start (insert/update payload; refresh payload; deletes contribute 0).",
+            apply_bytes,
         );
-        let _ = writeln!(body, "# TYPE reddb_replication_apply_bytes_total counter");
-        let _ = writeln!(body, "reddb_replication_apply_bytes_total {apply_bytes}");
-        let _ = writeln!(
-            body,
-            "# HELP reddb_replication_apply_records_total Logical WAL records successfully applied from the primary since process start."
-        );
-        let _ = writeln!(body, "# TYPE reddb_replication_apply_records_total counter");
-        let _ = writeln!(
-            body,
-            "reddb_replication_apply_records_total {apply_records}"
+        prom_counter(
+            &mut body,
+            "reddb_replication_apply_records_total",
+            "Logical WAL records successfully applied from the primary since process start.",
+            apply_records,
         );
 
-        // PLAN.md Phase 4.4 — per-caller quota rejections. Empty
-        // when the quota is unconfigured or no caller has been
-        // throttled yet. Opportunistic eviction here keeps the
-        // rejection map bounded on long-lived processes.
+        // Per-caller quota rejections.
         self.runtime.quota_bucket().evict_idle();
         let rejections = self.runtime.quota_bucket().rejection_snapshot();
         if !rejections.is_empty() {
-            let _ = writeln!(
-                body,
-                "# HELP reddb_quota_rejected_total Requests rejected by per-caller QPS quota."
+            prom_header(
+                &mut body,
+                "reddb_quota_rejected_total",
+                "counter",
+                "Requests rejected by per-caller QPS quota.",
             );
-            let _ = writeln!(body, "# TYPE reddb_quota_rejected_total counter");
             for (principal, count) in &rejections {
                 let _ = writeln!(
                     body,
-                    "reddb_quota_rejected_total{{principal=\"{}\"}} {}",
-                    sanitize_label(principal),
-                    count
+                    "reddb_quota_rejected_total{{principal=\"{}\"}} {count}",
+                    sanitize_label(principal)
                 );
             }
         }
 
-        // Password logins refused by the login token buckets, before any
-        // Argon2 verification or ledger append.
+        // Login rate limiter + failed-login guard.
         if let Some(auth_store) = self.auth_store.as_ref() {
+            use crate::auth::login_guard::LoginGuardCounter as C;
             use crate::auth::login_rate_limit::LoginRateScope;
             let limiter = auth_store.login_rate_limiter();
-            let _ = writeln!(
-                body,
-                "# HELP reddb_auth_login_rate_limited_total Password logins refused by the login rate limit, by bucket scope."
+            prom_series_table(
+                &mut body,
+                "reddb_auth_login_rate_limited_total",
+                "counter",
+                "Password logins refused by the login rate limit, by bucket scope.",
+                "scope",
+                &[
+                    (LoginRateScope::Principal.as_str(), limiter.rejected_total(LoginRateScope::Principal)),
+                    (LoginRateScope::Source.as_str(), limiter.rejected_total(LoginRateScope::Source)),
+                ],
             );
-            let _ = writeln!(body, "# TYPE reddb_auth_login_rate_limited_total counter");
-            for scope in [LoginRateScope::Principal, LoginRateScope::Source] {
-                let _ = writeln!(
-                    body,
-                    "reddb_auth_login_rate_limited_total{{scope=\"{}\"}} {}",
-                    scope.as_str(),
-                    limiter.rejected_total(scope)
-                );
-            }
-
-            // Failed-login guard: refusals, failures, bans started and
-            // in force. See `crate::auth::login_guard`.
-            use crate::auth::login_guard::LoginGuardCounter as C;
             let guard = auth_store.login_guard();
-            let _ = writeln!(
-                body,
-                "# HELP reddb_auth_login_guard_refused_total Logins refused by the failed-login guard before any credential check, by scope."
+            prom_series_table(
+                &mut body,
+                "reddb_auth_login_guard_refused_total",
+                "counter",
+                "Logins refused by the failed-login guard before any credential check, by scope.",
+                "scope",
+                &[
+                    ("source_ban", guard.counter(C::RefusedSourceBan)),
+                    ("account_delay", guard.counter(C::RefusedAccountDelay)),
+                    ("account_lock", guard.counter(C::RefusedAccountLock)),
+                ],
             );
-            let _ = writeln!(body, "# TYPE reddb_auth_login_guard_refused_total counter");
-            for (scope, counter) in [
-                ("source_ban", C::RefusedSourceBan),
-                ("account_delay", C::RefusedAccountDelay),
-                ("account_lock", C::RefusedAccountLock),
-            ] {
-                let _ = writeln!(
-                    body,
-                    "reddb_auth_login_guard_refused_total{{scope=\"{scope}\"}} {}",
-                    guard.counter(counter)
-                );
-            }
-            let _ = writeln!(
-                body,
-                "# HELP reddb_auth_login_failures_total Failed password and SCRAM logins recorded by the failed-login guard."
+            prom_counter(
+                &mut body,
+                "reddb_auth_login_failures_total",
+                "Failed password and SCRAM logins recorded by the failed-login guard.",
+                guard.counter(C::Failures),
             );
-            let _ = writeln!(body, "# TYPE reddb_auth_login_failures_total counter");
-            let _ = writeln!(
-                body,
-                "reddb_auth_login_failures_total {}",
-                guard.counter(C::Failures)
-            );
-            let _ = writeln!(
-                body,
-                "# HELP reddb_auth_login_bans_total Bans started by repeated failed logins, by kind."
-            );
-            let _ = writeln!(body, "# TYPE reddb_auth_login_bans_total counter");
             let source_bans = guard.counter(C::SourceBans);
             let recidive_bans = guard.counter(C::RecidiveBans);
-            for (kind, value) in [
-                ("source", source_bans.saturating_sub(recidive_bans)),
-                ("source_recidive", recidive_bans),
-                ("account_lock", guard.counter(C::AccountLocks)),
-            ] {
-                let _ = writeln!(
-                    body,
-                    "reddb_auth_login_bans_total{{kind=\"{kind}\"}} {value}"
-                );
-            }
-            let _ = writeln!(
-                body,
-                "# HELP reddb_auth_login_ban_audits_suppressed_total Bans not written to the control-event ledger because of the ban audit rate limit."
+            prom_series_table(
+                &mut body,
+                "reddb_auth_login_bans_total",
+                "counter",
+                "Bans started by repeated failed logins, by kind.",
+                "kind",
+                &[
+                    ("source", source_bans.saturating_sub(recidive_bans)),
+                    ("source_recidive", recidive_bans),
+                    ("account_lock", guard.counter(C::AccountLocks)),
+                ],
             );
-            let _ = writeln!(
-                body,
-                "# TYPE reddb_auth_login_ban_audits_suppressed_total counter"
-            );
-            let _ = writeln!(
-                body,
-                "reddb_auth_login_ban_audits_suppressed_total {}",
-                guard.counter(C::BanAuditsSuppressed)
+            prom_counter(
+                &mut body,
+                "reddb_auth_login_ban_audits_suppressed_total",
+                "Bans not written to the control-event ledger because of the ban audit rate limit.",
+                guard.counter(C::BanAuditsSuppressed),
             );
             let (banned_sources, locked_accounts) = guard.active_bans();
             let (tracked_sources, tracked_accounts) = guard.tracked_keys();
-            let _ = writeln!(
-                body,
-                "# HELP reddb_auth_login_bans_active Bans in force now, by scope."
+            prom_series_table(
+                &mut body,
+                "reddb_auth_login_bans_active",
+                "gauge",
+                "Bans in force now, by scope.",
+                "scope",
+                &[("source", banned_sources as u64), ("account", locked_accounts as u64)],
             );
-            let _ = writeln!(body, "# TYPE reddb_auth_login_bans_active gauge");
-            let _ = writeln!(
-                body,
-                "reddb_auth_login_bans_active{{scope=\"source\"}} {banned_sources}"
+            prom_series_table(
+                &mut body,
+                "reddb_auth_login_guard_tracked_keys",
+                "gauge",
+                "Entries held by the failed-login guard, by scope.",
+                "scope",
+                &[("source", tracked_sources as u64), ("account", tracked_accounts as u64)],
             );
-            let _ = writeln!(
-                body,
-                "reddb_auth_login_bans_active{{scope=\"account\"}} {locked_accounts}"
+            prom_header(
+                &mut body,
+                "reddb_auth_login_settings_invalid_env",
+                "gauge",
+                "Login-protection environment variables with an invalid value (key locked at its default), by key.",
             );
-            let _ = writeln!(
-                body,
-                "# HELP reddb_auth_login_guard_tracked_keys Entries held by the failed-login guard, by scope."
-            );
-            let _ = writeln!(body, "# TYPE reddb_auth_login_guard_tracked_keys gauge");
-            let _ = writeln!(
-                body,
-                "reddb_auth_login_guard_tracked_keys{{scope=\"source\"}} {tracked_sources}"
-            );
-            let _ = writeln!(
-                body,
-                "reddb_auth_login_guard_tracked_keys{{scope=\"account\"}} {tracked_accounts}"
-            );
-
-            // Login-protection environment variables set to an invalid
-            // value: the key is locked at its default, and an operator
-            // should know their lock is not what they wrote.
-            let _ = writeln!(
-                body,
-                "# HELP reddb_auth_login_settings_invalid_env Login-protection environment variables with an invalid value (key locked at its default), by key."
-            );
-            let _ = writeln!(body, "# TYPE reddb_auth_login_settings_invalid_env gauge");
             for setting in auth_store.login_settings().iter() {
                 if setting.source == crate::auth::login_config::SettingSource::EnvInvalid {
                     let _ = writeln!(
@@ -810,163 +594,100 @@ impl RedDBServer {
             }
         }
 
-        // A physical collection under a retired spelling (e.g. `red_config`
-        // from before the red.config rename) is no longer migrated. Boot logs
-        // an error; this gauge lets an operator alert on it.
-        let _ = writeln!(
-            body,
-            "# HELP reddb_storage_retired_collection_present Physical collections under a retired name that this release no longer migrates (1 = present; upgrade through the last migrating release)."
-        );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_storage_retired_collection_present gauge"
+        // Retired collection spellings.
+        prom_header(
+            &mut body,
+            "reddb_storage_retired_collection_present",
+            "gauge",
+            "Physical collections under a retired name that this release no longer migrates (1 = present; upgrade through the last migrating release).",
         );
         let present = self.runtime.db().store().retired_collections_present();
         for &(retired, _, _) in reddb_engine::storage::system_collection_names::RETIRED_NAMES {
             let _ = writeln!(
                 body,
-                "reddb_storage_retired_collection_present{{collection=\"{}\"}} {}",
-                retired,
+                "reddb_storage_retired_collection_present{{collection=\"{retired}\"}} {}",
                 u8::from(present.contains(&retired))
             );
         }
 
-        // PLAN.md Phase 11.4 — commit waiter outcome counters and
-        // last-wait gauge. Operators alert when `timed_out` rises
-        // (policy too tight or replicas stalled) and watch the
-        // last-wait gauge for p95 trends.
+        // Commit waiter + watermark + policy.
         let (reached, timed_out, not_required, last_micros) =
             self.runtime.commit_waiter_metrics_snapshot();
-        let _ = writeln!(
-            body,
-            "# HELP reddb_commit_wait_total Commit-wait outcomes by kind."
+        prom_series_table(
+            &mut body,
+            "reddb_commit_wait_total",
+            "counter",
+            "Commit-wait outcomes by kind.",
+            "outcome",
+            &[("reached", reached), ("timed_out", timed_out), ("not_required", not_required)],
         );
-        let _ = writeln!(body, "# TYPE reddb_commit_wait_total counter");
-        let _ = writeln!(
-            body,
-            "reddb_commit_wait_total{{outcome=\"reached\"}} {}",
-            reached
+        prom_gauge(
+            &mut body,
+            "reddb_commit_wait_last_seconds",
+            "Wall-clock seconds of the most recent commit wait.",
+            (last_micros as f64) / 1_000_000.0,
         );
-        let _ = writeln!(
-            body,
-            "reddb_commit_wait_total{{outcome=\"timed_out\"}} {}",
-            timed_out
+        prom_gauge(
+            &mut body,
+            "reddb_commit_watermark_lsn",
+            "Highest LSN durable on the active synchronous commit quorum.",
+            self.runtime.commit_watermark(),
         );
-        let _ = writeln!(
-            body,
-            "reddb_commit_wait_total{{outcome=\"not_required\"}} {}",
-            not_required
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_commit_wait_last_seconds Wall-clock seconds of the most recent commit wait."
-        );
-        let _ = writeln!(body, "# TYPE reddb_commit_wait_last_seconds gauge");
-        let _ = writeln!(
-            body,
-            "reddb_commit_wait_last_seconds {}",
-            (last_micros as f64) / 1_000_000.0
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_commit_watermark_lsn Highest LSN durable on the active synchronous commit quorum."
-        );
-        let _ = writeln!(body, "# TYPE reddb_commit_watermark_lsn gauge");
-        let _ = writeln!(
-            body,
-            "reddb_commit_watermark_lsn {}",
-            self.runtime.commit_watermark()
+        prom_labeled(
+            &mut body,
+            "reddb_primary_commit_policy",
+            "gauge",
+            "Active commit policy on the primary.",
+            &format!("policy=\"{}\"", self.runtime.commit_policy().label()),
+            1,
         );
 
-        // PLAN.md Phase 11.4 — declared commit policy as a labeled
-        // gauge so dashboards can confirm what the operator pinned.
-        // The default `local` is emitted even when no replication is
-        // configured, so the metric is always present.
-        let policy = self.runtime.commit_policy();
-        let _ = writeln!(
-            body,
-            "# HELP reddb_primary_commit_policy Active commit policy on the primary."
-        );
-        let _ = writeln!(body, "# TYPE reddb_primary_commit_policy gauge");
-        let _ = writeln!(
-            body,
-            "reddb_primary_commit_policy{{policy=\"{}\"}} 1",
-            policy.label()
-        );
-
-        // BlobCacheStats is process-wide. Use an explicit aggregate label
-        // instead of attributing application-cache traffic to the internal
-        // SQL result-cache namespace.
+        // BlobCacheStats (process-wide aggregate label `__all__`).
         let blob_ns = "__all__";
-        let _ = writeln!(
-            body,
-            "# HELP reddb_cache_blob_get_total Aggregate Blob Cache get outcomes."
+        prom_header(&mut body, "reddb_cache_blob_get_total", "counter", "Aggregate Blob Cache get outcomes.");
+        for (result, val) in [
+            ("hit_l1", result_blob_stats.hits()),
+            ("hit_l2", 0),
+            ("miss", result_blob_stats.misses()),
+        ] {
+            let _ = writeln!(
+                body,
+                "reddb_cache_blob_get_total{{namespace=\"{blob_ns}\",result=\"{result}\"}} {val}"
+            );
+        }
+        prom_header(&mut body, "reddb_cache_blob_put_total", "counter", "Aggregate Blob Cache put outcomes.");
+        for (outcome, val) in [
+            ("ok", result_blob_stats.insertions()),
+            ("version_mismatch", result_blob_stats.version_mismatches()),
+            ("too_large", 0),
+            ("metadata_too_large", 0),
+        ] {
+            let _ = writeln!(
+                body,
+                "reddb_cache_blob_put_total{{namespace=\"{blob_ns}\",outcome=\"{outcome}\"}} {val}"
+            );
+        }
+        prom_header(
+            &mut body,
+            "reddb_cache_blob_invalidate_total",
+            "counter",
+            "Aggregate Blob Cache invalidations by kind.",
         );
-        let _ = writeln!(body, "# TYPE reddb_cache_blob_get_total counter");
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_get_total{{namespace=\"{}\",result=\"hit_l1\"}} {}",
-            blob_ns,
-            result_blob_stats.hits()
-        );
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_get_total{{namespace=\"{}\",result=\"hit_l2\"}} 0",
-            blob_ns
-        );
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_get_total{{namespace=\"{}\",result=\"miss\"}} {}",
-            blob_ns,
-            result_blob_stats.misses()
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_cache_blob_put_total Aggregate Blob Cache put outcomes."
-        );
-        let _ = writeln!(body, "# TYPE reddb_cache_blob_put_total counter");
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_put_total{{namespace=\"{}\",outcome=\"ok\"}} {}",
-            blob_ns,
-            result_blob_stats.insertions()
-        );
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_put_total{{namespace=\"{}\",outcome=\"version_mismatch\"}} {}",
-            blob_ns,
-            result_blob_stats.version_mismatches()
-        );
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_put_total{{namespace=\"{}\",outcome=\"too_large\"}} 0",
-            blob_ns
-        );
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_put_total{{namespace=\"{}\",outcome=\"metadata_too_large\"}} 0",
-            blob_ns
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_cache_blob_invalidate_total Aggregate Blob Cache invalidations by kind."
-        );
-        let _ = writeln!(body, "# TYPE reddb_cache_blob_invalidate_total counter");
         for (kind, count) in [
             ("all", result_blob_stats.invalidations()),
             ("namespace", result_blob_stats.namespace_flushes()),
         ] {
             let _ = writeln!(
                 body,
-                "reddb_cache_blob_invalidate_total{{namespace=\"{}\",kind=\"{}\"}} {}",
-                blob_ns, kind, count
+                "reddb_cache_blob_invalidate_total{{namespace=\"{blob_ns}\",kind=\"{kind}\"}} {count}"
             );
         }
-        let _ = writeln!(
-            body,
-            "# HELP reddb_cache_blob_evict_total Aggregate Blob Cache evictions by reason."
+        prom_header(
+            &mut body,
+            "reddb_cache_blob_evict_total",
+            "counter",
+            "Aggregate Blob Cache evictions by reason.",
         );
-        let _ = writeln!(body, "# TYPE reddb_cache_blob_evict_total counter");
         for (reason, count) in [
             ("capacity", result_blob_stats.evictions()),
             ("expiry", result_blob_stats.expirations()),
@@ -974,653 +695,430 @@ impl RedDBServer {
         ] {
             let _ = writeln!(
                 body,
-                "reddb_cache_blob_evict_total{{namespace=\"{}\",reason=\"{}\"}} {}",
-                blob_ns, reason, count
+                "reddb_cache_blob_evict_total{{namespace=\"{blob_ns}\",reason=\"{reason}\"}} {count}"
             );
         }
-        let _ = writeln!(
-            body,
-            "# HELP reddb_cache_blob_l1_bytes_in_use Estimated resident L1 bytes currently used by Blob Cache."
+        let ns_label = format!("namespace=\"{blob_ns}\"");
+        prom_labeled(
+            &mut body,
+            "reddb_cache_blob_l1_bytes_in_use",
+            "gauge",
+            "Estimated resident L1 bytes currently used by Blob Cache.",
+            &ns_label,
+            result_blob_stats.bytes_in_use(),
         );
-        let _ = writeln!(body, "# TYPE reddb_cache_blob_l1_bytes_in_use gauge");
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_l1_bytes_in_use{{namespace=\"{}\"}} {}",
-            blob_ns,
-            result_blob_stats.bytes_in_use()
+        prom_gauge(
+            &mut body,
+            "reddb_cache_blob_l1_bytes_max",
+            "Configured estimated L1 memory limit after the process memory-budget cap.",
+            result_blob_stats.l1_bytes_max(),
         );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_cache_blob_l1_bytes_max Configured estimated L1 memory limit after the process memory-budget cap."
+        prom_gauge(
+            &mut body,
+            "reddb_cache_blob_namespace_bytes_max",
+            "Configured estimated L1 memory limit per namespace.",
+            result_blob_stats.namespace_bytes_max(),
         );
-        let _ = writeln!(body, "# TYPE reddb_cache_blob_l1_bytes_max gauge");
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_l1_bytes_max {}",
-            result_blob_stats.l1_bytes_max()
+        prom_labeled(
+            &mut body,
+            "reddb_cache_blob_l1_entries",
+            "gauge",
+            "Aggregate L1 entries currently held by Blob Cache.",
+            &ns_label,
+            result_blob_stats.entries(),
         );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_cache_blob_namespace_bytes_max Configured estimated L1 memory limit per namespace."
+        prom_gauge(
+            &mut body,
+            "reddb_cache_blob_namespaces",
+            "Current Blob Cache namespaces.",
+            result_blob_stats.namespaces(),
         );
-        let _ = writeln!(body, "# TYPE reddb_cache_blob_namespace_bytes_max gauge");
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_namespace_bytes_max {}",
-            result_blob_stats.namespace_bytes_max()
+        prom_gauge(
+            &mut body,
+            "reddb_cache_blob_namespaces_max",
+            "Configured namespace limit.",
+            result_blob_stats.max_namespaces(),
         );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_cache_blob_l1_entries Aggregate L1 entries currently held by Blob Cache."
+        prom_labeled(
+            &mut body,
+            "reddb_cache_blob_l2_bytes_in_use",
+            "gauge",
+            "Aggregate L2 bytes currently used by Blob Cache.",
+            &ns_label,
+            result_blob_stats.l2_bytes_in_use(),
         );
-        let _ = writeln!(body, "# TYPE reddb_cache_blob_l1_entries gauge");
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_l1_entries{{namespace=\"{}\"}} {}",
-            blob_ns,
-            result_blob_stats.entries()
+        prom_labeled(
+            &mut body,
+            "reddb_cache_blob_l2_full_rejections_total",
+            "counter",
+            "Blob Cache puts rejected because L2 is full.",
+            &ns_label,
+            result_blob_stats.l2_full_rejections(),
         );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_cache_blob_namespaces Current Blob Cache namespaces."
-        );
-        let _ = writeln!(body, "# TYPE reddb_cache_blob_namespaces gauge");
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_namespaces {}",
-            result_blob_stats.namespaces()
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_cache_blob_namespaces_max Configured namespace limit."
-        );
-        let _ = writeln!(body, "# TYPE reddb_cache_blob_namespaces_max gauge");
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_namespaces_max {}",
-            result_blob_stats.max_namespaces()
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_cache_blob_l2_bytes_in_use Aggregate L2 bytes currently used by Blob Cache."
-        );
-        let _ = writeln!(body, "# TYPE reddb_cache_blob_l2_bytes_in_use gauge");
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_l2_bytes_in_use{{namespace=\"{}\"}} {}",
-            blob_ns,
-            result_blob_stats.l2_bytes_in_use()
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_cache_blob_l2_full_rejections_total Blob Cache puts rejected because L2 is full."
-        );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_cache_blob_l2_full_rejections_total counter"
-        );
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_l2_full_rejections_total{{namespace=\"{}\"}} {}",
-            blob_ns,
-            result_blob_stats.l2_full_rejections()
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_cache_blob_version_mismatch_total Aggregate Blob Cache CAS version mismatches."
-        );
-        let _ = writeln!(
-            body,
-            "# TYPE reddb_cache_blob_version_mismatch_total counter"
-        );
-        let _ = writeln!(
-            body,
-            "reddb_cache_blob_version_mismatch_total{{namespace=\"{}\"}} {}",
-            blob_ns,
-            result_blob_stats.version_mismatches()
+        prom_labeled(
+            &mut body,
+            "reddb_cache_blob_version_mismatch_total",
+            "counter",
+            "Aggregate Blob Cache CAS version mismatches.",
+            &ns_label,
+            result_blob_stats.version_mismatches(),
         );
 
-        let _ = writeln!(
-            body,
-            "# HELP reddb_kv_ops_total Normal-KV operations since process start."
+        // Normal-KV counters and gauges.
+        prom_series_table(
+            &mut body,
+            "reddb_kv_ops_total",
+            "counter",
+            "Normal-KV operations since process start.",
+            "verb",
+            &[
+                ("put", kv_stats.puts),
+                ("get", kv_stats.gets),
+                ("delete", kv_stats.deletes),
+                ("incr", kv_stats.incrs),
+            ],
         );
-        let _ = writeln!(body, "# TYPE reddb_kv_ops_total counter");
-        for (verb, count) in [
-            ("put", kv_stats.puts),
-            ("get", kv_stats.gets),
-            ("delete", kv_stats.deletes),
-            ("incr", kv_stats.incrs),
-        ] {
-            let _ = writeln!(body, "reddb_kv_ops_total{{verb=\"{}\"}} {}", verb, count);
-        }
-        let _ = writeln!(
-            body,
-            "# HELP reddb_kv_cas_total Normal-KV CAS outcomes since process start."
+        prom_series_table(
+            &mut body,
+            "reddb_kv_cas_total",
+            "counter",
+            "Normal-KV CAS outcomes since process start.",
+            "outcome",
+            &[("success", kv_stats.cas_success), ("conflict", kv_stats.cas_conflict)],
         );
-        let _ = writeln!(body, "# TYPE reddb_kv_cas_total counter");
-        let _ = writeln!(
-            body,
-            "reddb_kv_cas_total{{outcome=\"success\"}} {}",
-            kv_stats.cas_success
+        prom_gauge(&mut body, "reddb_kv_watch_streams_active", "Active normal-KV WATCH streams.", kv_stats.watch_streams_active);
+        prom_counter(
+            &mut body,
+            "reddb_kv_watch_events_emitted_total",
+            "Normal-KV WATCH events emitted since process start.",
+            kv_stats.watch_events_emitted,
         );
-        let _ = writeln!(
-            body,
-            "reddb_kv_cas_total{{outcome=\"conflict\"}} {}",
-            kv_stats.cas_conflict
+        prom_counter(
+            &mut body,
+            "reddb_kv_watch_drops_total",
+            "Normal-KV WATCH events dropped by bounded subscriber buffers.",
+            kv_stats.watch_drops,
         );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_kv_watch_streams_active Active normal-KV WATCH streams."
-        );
-        let _ = writeln!(body, "# TYPE reddb_kv_watch_streams_active gauge");
-        let _ = writeln!(
-            body,
-            "reddb_kv_watch_streams_active {}",
-            kv_stats.watch_streams_active
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_kv_watch_events_emitted_total Normal-KV WATCH events emitted since process start."
-        );
-        let _ = writeln!(body, "# TYPE reddb_kv_watch_events_emitted_total counter");
-        let _ = writeln!(
-            body,
-            "reddb_kv_watch_events_emitted_total {}",
-            kv_stats.watch_events_emitted
-        );
-        let _ = writeln!(
-            body,
-            "# HELP reddb_kv_watch_drops_total Normal-KV WATCH events dropped by bounded subscriber buffers."
-        );
-        let _ = writeln!(body, "# TYPE reddb_kv_watch_drops_total counter");
-        let _ = writeln!(body, "reddb_kv_watch_drops_total {}", kv_stats.watch_drops);
 
-        let _ = writeln!(
-            body,
-            "# HELP reddb_db_size_bytes On-disk size of the primary database file."
-        );
-        let _ = writeln!(body, "# TYPE reddb_db_size_bytes gauge");
-        let _ = writeln!(body, "reddb_db_size_bytes {}", db_size_bytes);
-
+        prom_gauge(&mut body, "reddb_db_size_bytes", "On-disk size of the primary database file.", db_size_bytes);
         if let Some(pager) = self.runtime.db().store().pager() {
-            let total_pages = pager.page_count().unwrap_or(0);
-            let free_pages = pager.free_page_count().unwrap_or(0);
-            let _ = writeln!(
-                body,
-                "# HELP reddb_storage_pages Physical pages by allocation state."
+            prom_series_table(
+                &mut body,
+                "reddb_storage_pages",
+                "gauge",
+                "Physical pages by allocation state.",
+                "state",
+                &[
+                    ("total", pager.page_count().unwrap_or(0)),
+                    ("free", pager.free_page_count().unwrap_or(0)),
+                ],
             );
-            let _ = writeln!(body, "# TYPE reddb_storage_pages gauge");
-            let _ = writeln!(body, "reddb_storage_pages{{state=\"total\"}} {total_pages}");
-            let _ = writeln!(body, "reddb_storage_pages{{state=\"free\"}} {free_pages}");
         }
 
+        // TTL sweeper telemetry.
         let retention = self.runtime.retention_sweeper_snapshot();
-        let ttl_rows_swept = retention.iter().fold(0u64, |total, (_, state)| {
-            total.saturating_add(state.ttl_rows_swept_total)
-        });
-        let ttl_pending = retention.iter().fold(0u64, |total, (_, state)| {
-            total.saturating_add(state.ttl_pending_estimate)
-        });
-        let ttl_last_duration_ms = retention
-            .iter()
-            .map(|(_, state)| state.ttl_last_sweep_duration_ms)
-            .max()
-            .unwrap_or(0);
-        let _ = writeln!(
-            body,
-            "# HELP reddb_ttl_rows_swept_total Individual-TTL rows reclaimed since process start."
-        );
-        let _ = writeln!(body, "# TYPE reddb_ttl_rows_swept_total counter");
-        let _ = writeln!(body, "reddb_ttl_rows_swept_total {ttl_rows_swept}");
-        let _ = writeln!(
-            body,
-            "# HELP reddb_ttl_pending_sweep_estimate Conservative due-TTL backlog signal."
-        );
-        let _ = writeln!(body, "# TYPE reddb_ttl_pending_sweep_estimate gauge");
-        let _ = writeln!(body, "reddb_ttl_pending_sweep_estimate {ttl_pending}");
-        let _ = writeln!(
-            body,
-            "# HELP reddb_ttl_last_sweep_duration_seconds Longest latest per-collection TTL sweep."
-        );
-        let _ = writeln!(body, "# TYPE reddb_ttl_last_sweep_duration_seconds gauge");
-        let _ = writeln!(
-            body,
-            "reddb_ttl_last_sweep_duration_seconds {}",
-            ttl_last_duration_ms as f64 / 1_000.0
+        let ttl_rows_swept = retention.iter().fold(0u64, |t, (_, s)| t.saturating_add(s.ttl_rows_swept_total));
+        let ttl_pending = retention.iter().fold(0u64, |t, (_, s)| t.saturating_add(s.ttl_pending_estimate));
+        let ttl_last_duration_ms = retention.iter().map(|(_, s)| s.ttl_last_sweep_duration_ms).max().unwrap_or(0);
+        prom_counter(&mut body, "reddb_ttl_rows_swept_total", "Individual-TTL rows reclaimed since process start.", ttl_rows_swept);
+        prom_gauge(&mut body, "reddb_ttl_pending_sweep_estimate", "Conservative due-TTL backlog signal.", ttl_pending);
+        prom_gauge(
+            &mut body,
+            "reddb_ttl_last_sweep_duration_seconds",
+            "Longest latest per-collection TTL sweep.",
+            ttl_last_duration_ms as f64 / 1_000.0,
         );
 
         if let Some(secs) = cold_start_secs {
-            let _ = writeln!(
-                body,
-                "# HELP reddb_cold_start_duration_seconds Seconds from process start to /health/ready 200."
+            prom_gauge(
+                &mut body,
+                "reddb_cold_start_duration_seconds",
+                "Seconds from process start to /health/ready 200.",
+                secs,
             );
-            let _ = writeln!(body, "# TYPE reddb_cold_start_duration_seconds gauge");
-            let _ = writeln!(body, "reddb_cold_start_duration_seconds {}", secs);
         }
-
-        // PLAN.md Phase 9.1 — per-phase cold-start breakdown.
-        // Operators use this to identify which phase dominates the
-        // cold-start budget (restore, WAL replay, index warmup).
-        // Phases that haven't fired yet are simply absent — no zero
-        // entries to confuse alert rules.
         let phases = lifecycle.cold_start_phases().durations_ms();
         if !phases.is_empty() {
-            let _ = writeln!(
-                body,
-                "# HELP reddb_cold_start_phase_seconds Per-phase cold-start duration."
-            );
-            let _ = writeln!(body, "# TYPE reddb_cold_start_phase_seconds gauge");
+            prom_header(&mut body, "reddb_cold_start_phase_seconds", "gauge", "Per-phase cold-start duration.");
             for (name, dur_ms) in phases {
                 let _ = writeln!(
                     body,
-                    "reddb_cold_start_phase_seconds{{phase=\"{}\"}} {}",
-                    name,
+                    "reddb_cold_start_phase_seconds{{phase=\"{name}\"}} {}",
                     (dur_ms as f64) / 1000.0
                 );
             }
         }
 
-        // Operator-imposed limits (PLAN.md Phase 4.1). Emitted as
-        // gauges so external dashboards can graph headroom against
-        // current usage. `0` means "no cap pinned at boot"; we
-        // still emit it so absence vs presence is unambiguous.
+        // Operator-imposed limits.
         let limits = self.runtime.resource_limits();
         if let Some(v) = limits.max_db_size_bytes {
-            let _ = writeln!(
-                body,
-                "# HELP reddb_limit_db_size_bytes Operator-pinned cap on the primary DB file size."
+            prom_gauge(
+                &mut body,
+                "reddb_limit_db_size_bytes",
+                "Operator-pinned cap on the primary DB file size.",
+                v,
             );
-            let _ = writeln!(body, "# TYPE reddb_limit_db_size_bytes gauge");
-            let _ = writeln!(body, "reddb_limit_db_size_bytes {}", v);
         }
-        if let Some(v) = limits.max_connections {
-            let _ = writeln!(body, "# TYPE reddb_limit_connections gauge");
-            let _ = writeln!(body, "reddb_limit_connections {}", v);
-        }
-        if let Some(v) = limits.max_qps {
-            let _ = writeln!(body, "# TYPE reddb_limit_qps gauge");
-            let _ = writeln!(body, "reddb_limit_qps {}", v);
-        }
-        if let Some(v) = limits.max_batch_size {
-            let _ = writeln!(body, "# TYPE reddb_limit_batch_size gauge");
-            let _ = writeln!(body, "reddb_limit_batch_size {}", v);
-        }
-        if let Some(v) = limits.max_memory_bytes {
-            let _ = writeln!(body, "# TYPE reddb_limit_memory_bytes gauge");
-            let _ = writeln!(body, "reddb_limit_memory_bytes {}", v);
+        for (name, val) in [
+            ("reddb_limit_connections", limits.max_connections.map(|v| v as u64)),
+            ("reddb_limit_qps", limits.max_qps.map(|v| v as u64)),
+            ("reddb_limit_batch_size", limits.max_batch_size.map(|v| v as u64)),
+            ("reddb_limit_memory_bytes", limits.max_memory_bytes),
+        ] {
+            if let Some(v) = val {
+                let _ = writeln!(body, "# TYPE {name} gauge\n{name} {v}");
+            }
         }
 
-        // Queue lifecycle counters — slice 10 of issue #527 / ADR-0017.
-        // Process-local counters per (queue, group, mode); the
-        // pending gauge is scraped live from `red.queue.meta` so it
-        // cannot drift from the source of truth. Cardinality is
-        // bounded by the catalog: only queues/groups the operator
-        // already created appear here.
+        // Queue lifecycle + WAIT telemetry (#527, #729).
         {
-            let queue_telemetry = self.runtime.queue_telemetry_snapshot();
-            let _ = writeln!(
-                body,
-                "# HELP queue_delivered_total Messages handed to a consumer (per queue/group/mode)."
+            let qt = self.runtime.queue_telemetry_snapshot();
+            for (name, help, samples) in [
+                (
+                    "queue_delivered_total",
+                    "Messages handed to a consumer (per queue/group/mode).",
+                    &qt.delivered,
+                ),
+                (
+                    "queue_acked_total",
+                    "Messages acknowledged (per queue/group/mode).",
+                    &qt.acked,
+                ),
+            ] {
+                prom_header(&mut body, name, "counter", help);
+                for ((queue, group, mode), n) in samples {
+                    let _ = writeln!(
+                        body,
+                        "{name}{{queue=\"{}\",group=\"{}\",mode=\"{}\"}} {n}",
+                        sanitize_label(queue),
+                        sanitize_label(group),
+                        sanitize_label(mode)
+                    );
+                }
+            }
+            prom_header(
+                &mut body,
+                "queue_nacked_total",
+                "counter",
+                "Messages negatively-acknowledged (per queue/group/mode/outcome).",
             );
-            let _ = writeln!(body, "# TYPE queue_delivered_total counter");
-            for ((queue, group, mode), n) in &queue_telemetry.delivered {
+            for ((queue, group, mode, outcome), n) in &qt.nacked {
                 let _ = writeln!(
                     body,
-                    "queue_delivered_total{{queue=\"{}\",group=\"{}\",mode=\"{}\"}} {}",
+                    "queue_nacked_total{{queue=\"{}\",group=\"{}\",mode=\"{}\",outcome=\"{outcome}\"}} {n}",
                     sanitize_label(queue),
                     sanitize_label(group),
-                    sanitize_label(mode),
-                    n
+                    sanitize_label(mode)
                 );
             }
-            let _ = writeln!(
-                body,
-                "# HELP queue_acked_total Messages acknowledged (per queue/group/mode)."
+            prom_header(
+                &mut body,
+                "queue_pending_gauge",
+                "gauge",
+                "In-flight (delivered, not yet acked) messages per queue/group.",
             );
-            let _ = writeln!(body, "# TYPE queue_acked_total counter");
-            for ((queue, group, mode), n) in &queue_telemetry.acked {
+            for ((queue, group), n) in &self.runtime.queue_pending_counts() {
                 let _ = writeln!(
                     body,
-                    "queue_acked_total{{queue=\"{}\",group=\"{}\",mode=\"{}\"}} {}",
+                    "queue_pending_gauge{{queue=\"{}\",group=\"{}\"}} {n}",
                     sanitize_label(queue),
-                    sanitize_label(group),
-                    sanitize_label(mode),
-                    n
+                    sanitize_label(group)
                 );
             }
-            let _ = writeln!(
-                body,
-                "# HELP queue_nacked_total Messages negatively-acknowledged (per queue/group/mode/outcome)."
-            );
-            let _ = writeln!(body, "# TYPE queue_nacked_total counter");
-            for ((queue, group, mode, outcome), n) in &queue_telemetry.nacked {
-                let _ = writeln!(
-                    body,
-                    "queue_nacked_total{{queue=\"{}\",group=\"{}\",mode=\"{}\",outcome=\"{}\"}} {}",
-                    sanitize_label(queue),
-                    sanitize_label(group),
-                    sanitize_label(mode),
-                    outcome,
-                    n
-                );
+            for (name, help, samples) in [
+                (
+                    "queue_wait_started_total",
+                    "QUEUE READ ... WAIT lifecycles that entered the park loop.",
+                    &qt.wait_started,
+                ),
+                (
+                    "queue_wait_woken_total",
+                    "QUEUE READ ... WAIT lifecycles that resolved by wake + delivery.",
+                    &qt.wait_woken,
+                ),
+                (
+                    "queue_wait_timed_out_total",
+                    "QUEUE READ ... WAIT lifecycles that resolved by WAIT budget expiry.",
+                    &qt.wait_timed_out,
+                ),
+                (
+                    "queue_wait_cancelled_total",
+                    "QUEUE READ ... WAIT lifecycles that resolved by registry cancellation.",
+                    &qt.wait_cancelled,
+                ),
+            ] {
+                prom_header(&mut body, name, "counter", help);
+                for ((scope, queue), n) in samples {
+                    let _ = writeln!(
+                        body,
+                        "{name}{{queue=\"{}\",scope=\"{}\"}} {n}",
+                        sanitize_label(queue),
+                        sanitize_label(scope)
+                    );
+                }
             }
-            let pending = self.runtime.queue_pending_counts();
-            let _ = writeln!(
-                body,
-                "# HELP queue_pending_gauge In-flight (delivered, not yet acked) messages per queue/group."
-            );
-            let _ = writeln!(body, "# TYPE queue_pending_gauge gauge");
-            for ((queue, group), n) in &pending {
-                let _ = writeln!(
-                    body,
-                    "queue_pending_gauge{{queue=\"{}\",group=\"{}\"}} {}",
-                    sanitize_label(queue),
-                    sanitize_label(group),
-                    n
-                );
-            }
-
-            // QUEUE READ … WAIT telemetry — slice D of PRD #718 (#729).
-            // One started increment per park lifecycle; exactly one
-            // terminal outcome (woken/timed_out/cancelled) per started.
-            // Labels are (queue, scope) where scope is the registry
-            // scope key — today the tenant id, empty in single-tenant.
-            let render_wait_counter =
-                |body: &mut String, name: &str, help: &str, samples: &[((String, String), u64)]| {
-                    let _ = writeln!(body, "# HELP {} {}", name, help);
-                    let _ = writeln!(body, "# TYPE {} counter", name);
-                    for ((scope, queue), n) in samples {
-                        let _ = writeln!(
-                            body,
-                            "{}{{queue=\"{}\",scope=\"{}\"}} {}",
-                            name,
-                            sanitize_label(queue),
-                            sanitize_label(scope),
-                            n
-                        );
-                    }
-                };
-            render_wait_counter(
+            prom_header(
                 &mut body,
-                "queue_wait_started_total",
-                "QUEUE READ ... WAIT lifecycles that entered the park loop.",
-                &queue_telemetry.wait_started,
+                "queue_wait_duration_ms",
+                "histogram",
+                "Wall-clock duration of QUEUE READ ... WAIT park lifecycles, milliseconds.",
             );
-            render_wait_counter(
-                &mut body,
-                "queue_wait_woken_total",
-                "QUEUE READ ... WAIT lifecycles that resolved by wake + delivery.",
-                &queue_telemetry.wait_woken,
-            );
-            render_wait_counter(
-                &mut body,
-                "queue_wait_timed_out_total",
-                "QUEUE READ ... WAIT lifecycles that resolved by WAIT budget expiry.",
-                &queue_telemetry.wait_timed_out,
-            );
-            render_wait_counter(
-                &mut body,
-                "queue_wait_cancelled_total",
-                "QUEUE READ ... WAIT lifecycles that resolved by registry cancellation.",
-                &queue_telemetry.wait_cancelled,
-            );
-
-            let _ = writeln!(
-                body,
-                "# HELP queue_wait_duration_ms Wall-clock duration of QUEUE READ ... WAIT park lifecycles, milliseconds."
-            );
-            let _ = writeln!(body, "# TYPE queue_wait_duration_ms histogram");
-            for ((scope, queue), hist) in &queue_telemetry.wait_duration {
+            for ((scope, queue), hist) in &qt.wait_duration {
+                let (q, s) = (sanitize_label(queue), sanitize_label(scope));
                 for (i, upper) in crate::runtime::queue_telemetry::WAIT_DURATION_BUCKETS_MS
                     .iter()
                     .enumerate()
                 {
                     let count = hist.bucket_counts.get(i).copied().unwrap_or(0);
-                    let _ = writeln!(
-                        body,
-                        "queue_wait_duration_ms_bucket{{queue=\"{}\",scope=\"{}\",le=\"{}\"}} {}",
-                        sanitize_label(queue),
-                        sanitize_label(scope),
-                        upper,
-                        count
-                    );
+                    let _ = writeln!(body, "queue_wait_duration_ms_bucket{{queue=\"{q}\",scope=\"{s}\",le=\"{upper}\"}} {count}");
                 }
-                let _ = writeln!(
-                    body,
-                    "queue_wait_duration_ms_bucket{{queue=\"{}\",scope=\"{}\",le=\"+Inf\"}} {}",
-                    sanitize_label(queue),
-                    sanitize_label(scope),
-                    hist.count
-                );
-                let _ = writeln!(
-                    body,
-                    "queue_wait_duration_ms_sum{{queue=\"{}\",scope=\"{}\"}} {}",
-                    sanitize_label(queue),
-                    sanitize_label(scope),
-                    hist.sum_ms
-                );
-                let _ = writeln!(
-                    body,
-                    "queue_wait_duration_ms_count{{queue=\"{}\",scope=\"{}\"}} {}",
-                    sanitize_label(queue),
-                    sanitize_label(scope),
-                    hist.count
-                );
+                let _ = writeln!(body, "queue_wait_duration_ms_bucket{{queue=\"{q}\",scope=\"{s}\",le=\"+Inf\"}} {}", hist.count);
+                let _ = writeln!(body, "queue_wait_duration_ms_sum{{queue=\"{q}\",scope=\"{s}\"}} {}", hist.sum_ms);
+                let _ = writeln!(body, "queue_wait_duration_ms_count{{queue=\"{q}\",scope=\"{s}\"}} {}", hist.count);
             }
         }
 
-        // Concurrent claim counters — issue #1457. Labels are bounded to
-        // collection + model; no predicate values, ids, or query text enter
-        // metric cardinality.
+        // Concurrent claim counters (#1457).
         {
-            let claim_telemetry = self.runtime.claim_telemetry_snapshot();
-            let render_claim_counter =
-                |body: &mut String, name: &str, help: &str, samples: &[((String, String), u64)]| {
-                    let _ = writeln!(body, "# HELP {} {}", name, help);
-                    let _ = writeln!(body, "# TYPE {} counter", name);
-                    for ((collection, model), n) in samples {
-                        let _ = writeln!(
-                            body,
-                            "{}{{collection=\"{}\",model=\"{}\"}} {}",
-                            name,
-                            sanitize_label(collection),
-                            sanitize_label(model),
-                            n
-                        );
-                    }
-                };
-            render_claim_counter(
-                &mut body,
-                "reddb_claim_attempts_total",
-                "UPDATE ... CLAIM statements attempted since process start.",
-                &claim_telemetry.attempts,
-            );
-            render_claim_counter(
-                &mut body,
-                "reddb_claim_successful_total",
-                "Rows successfully claimed by UPDATE ... CLAIM since process start.",
-                &claim_telemetry.successful,
-            );
-            render_claim_counter(
-                &mut body,
-                "reddb_claim_misses_total",
-                "UPDATE ... CLAIM statements that found no claimable rows since process start.",
-                &claim_telemetry.misses,
-            );
-            render_claim_counter(
-                &mut body,
-                "reddb_claim_skipped_locked_candidates_total",
-                "UPDATE ... CLAIM candidates skipped because another claim held the lock.",
-                &claim_telemetry.skipped_locked,
-            );
+            let ct = self.runtime.claim_telemetry_snapshot();
+            for (name, help, samples) in [
+                (
+                    "reddb_claim_attempts_total",
+                    "UPDATE ... CLAIM statements attempted since process start.",
+                    &ct.attempts,
+                ),
+                (
+                    "reddb_claim_successful_total",
+                    "Rows successfully claimed by UPDATE ... CLAIM since process start.",
+                    &ct.successful,
+                ),
+                (
+                    "reddb_claim_misses_total",
+                    "UPDATE ... CLAIM statements that found no claimable rows since process start.",
+                    &ct.misses,
+                ),
+                (
+                    "reddb_claim_skipped_locked_candidates_total",
+                    "UPDATE ... CLAIM candidates skipped because another claim held the lock.",
+                    &ct.skipped_locked,
+                ),
+            ] {
+                prom_header(&mut body, name, "counter", help);
+                for ((collection, model), n) in samples {
+                    let _ = writeln!(
+                        body,
+                        "{name}{{collection=\"{}\",model=\"{}\"}} {n}",
+                        sanitize_label(collection),
+                        sanitize_label(model)
+                    );
+                }
+            }
         }
 
-        // Query latency histogram — issue #1241. Bounded to the `kind`
-        // dimension (ADR 0060 §4); no SQL/collection/tenant/user labels.
-        // Only kinds with a real sample are emitted (honesty rule §6).
+        // Query latency histogram (#1241).
         {
             let latency = self.runtime.query_latency_snapshot();
             if !latency.is_empty() {
-                let _ = writeln!(
-                    body,
-                    "# HELP reddb_query_duration_seconds Query execution latency by kind, seconds."
+                prom_header(
+                    &mut body,
+                    "reddb_query_duration_seconds",
+                    "histogram",
+                    "Query execution latency by kind, seconds.",
                 );
-                let _ = writeln!(body, "# TYPE reddb_query_duration_seconds histogram");
                 for hist in &latency {
+                    let kind = sanitize_label(hist.kind);
                     for (i, le) in
                         crate::runtime::query_latency_telemetry::QUERY_DURATION_BUCKETS_SECONDS
                             .iter()
                             .enumerate()
                     {
                         let count = hist.bucket_counts.get(i).copied().unwrap_or(0);
-                        let _ = writeln!(
-                            body,
-                            "reddb_query_duration_seconds_bucket{{kind=\"{}\",le=\"{}\"}} {}",
-                            sanitize_label(hist.kind),
-                            le,
-                            count
-                        );
+                        let _ = writeln!(body, "reddb_query_duration_seconds_bucket{{kind=\"{kind}\",le=\"{le}\"}} {count}");
                     }
-                    let _ = writeln!(
-                        body,
-                        "reddb_query_duration_seconds_bucket{{kind=\"{}\",le=\"+Inf\"}} {}",
-                        sanitize_label(hist.kind),
-                        hist.count
-                    );
-                    let _ = writeln!(
-                        body,
-                        "reddb_query_duration_seconds_sum{{kind=\"{}\"}} {}",
-                        sanitize_label(hist.kind),
-                        hist.sum_seconds
-                    );
-                    let _ = writeln!(
-                        body,
-                        "reddb_query_duration_seconds_count{{kind=\"{}\"}} {}",
-                        sanitize_label(hist.kind),
-                        hist.count
-                    );
+                    let _ = writeln!(body, "reddb_query_duration_seconds_bucket{{kind=\"{kind}\",le=\"+Inf\"}} {}", hist.count);
+                    let _ = writeln!(body, "reddb_query_duration_seconds_sum{{kind=\"{kind}\"}} {}", hist.sum_seconds);
+                    let _ = writeln!(body, "reddb_query_duration_seconds_count{{kind=\"{kind}\"}} {}", hist.count);
                 }
             }
         }
 
-        // Per-node load telemetry — issue #1245 (ADR 0060 §2 "node samples").
-        // `node_id` = hostname; budget = cluster member count (one per process).
-        // Gauge and counters only — no per-client, per-query, or per-collection
-        // labels (ADR 0060 §4 cardinality rule).
+        // Per-node load telemetry (#1245).
         {
             let load = self.runtime.node_load_snapshot();
-            let node_id = &runtime_stats.system.hostname;
-            let active = load.active_queries.max(0);
-            let _ = writeln!(
-                body,
-                "# HELP reddb_node_active_queries Current number of queries executing on this node."
+            let node_label = format!("node_id=\"{}\"", sanitize_label(&runtime_stats.system.hostname));
+            prom_labeled(
+                &mut body,
+                "reddb_node_active_queries",
+                "gauge",
+                "Current number of queries executing on this node.",
+                &node_label,
+                load.active_queries.max(0),
             );
-            let _ = writeln!(body, "# TYPE reddb_node_active_queries gauge");
-            let _ = writeln!(
-                body,
-                "reddb_node_active_queries{{node_id=\"{}\"}} {}",
-                sanitize_label(node_id),
-                active
+            prom_labeled(
+                &mut body,
+                "reddb_node_connects_total",
+                "counter",
+                "Lifetime pool acquisitions on this node (connection churn numerator).",
+                &node_label,
+                load.connects_total,
             );
-            let _ = writeln!(
-                body,
-                "# HELP reddb_node_connects_total Lifetime pool acquisitions on this node (connection churn numerator)."
-            );
-            let _ = writeln!(body, "# TYPE reddb_node_connects_total counter");
-            let _ = writeln!(
-                body,
-                "reddb_node_connects_total{{node_id=\"{}\"}} {}",
-                sanitize_label(node_id),
-                load.connects_total
-            );
-            let _ = writeln!(
-                body,
-                "# HELP reddb_node_disconnects_total Lifetime pool releases on this node (connection churn denominator)."
-            );
-            let _ = writeln!(body, "# TYPE reddb_node_disconnects_total counter");
-            let _ = writeln!(
-                body,
-                "reddb_node_disconnects_total{{node_id=\"{}\"}} {}",
-                sanitize_label(node_id),
-                load.disconnects_total
+            prom_labeled(
+                &mut body,
+                "reddb_node_disconnects_total",
+                "counter",
+                "Lifetime pool releases on this node (connection churn denominator).",
+                &node_label,
+                load.disconnects_total,
             );
         }
 
-        self.runtime
-            .node_load_telemetry()
-            .render_ingress_metrics(&mut body);
+        self.runtime.node_load_telemetry().render_ingress_metrics(&mut body);
 
-        // Events outbox metrics — issue #299
+        // Events outbox metrics (#299).
         {
             use crate::runtime::impl_queue::{
                 EVENTS_DLQ_TOTAL, EVENTS_DRAIN_RETRIES_TOTAL, EVENTS_ENQUEUED_TOTAL,
             };
-            let enqueued = EVENTS_ENQUEUED_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
-            let retries = EVENTS_DRAIN_RETRIES_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
-            let dlq_total = EVENTS_DLQ_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
-
-            let _ = writeln!(
-                body,
-                "# HELP reddb_events_enqueued_total Total events successfully pushed to target queues."
+            use std::sync::atomic::Ordering;
+            prom_counter(
+                &mut body,
+                "reddb_events_enqueued_total",
+                "Total events successfully pushed to target queues.",
+                EVENTS_ENQUEUED_TOTAL.load(Ordering::Relaxed),
             );
-            let _ = writeln!(body, "# TYPE reddb_events_enqueued_total counter");
-            let _ = writeln!(body, "reddb_events_enqueued_total {enqueued}");
-
-            let _ = writeln!(
-                body,
-                "# HELP reddb_events_drain_retries_total Total event push failures that triggered DLQ routing."
+            prom_labeled(
+                &mut body,
+                "reddb_events_drain_retries_total",
+                "counter",
+                "Total event push failures that triggered DLQ routing.",
+                "reason=\"queue_full\"",
+                EVENTS_DRAIN_RETRIES_TOTAL.load(Ordering::Relaxed),
             );
-            let _ = writeln!(body, "# TYPE reddb_events_drain_retries_total counter");
-            let _ = writeln!(
-                body,
-                "reddb_events_drain_retries_total{{reason=\"queue_full\"}} {retries}"
+            prom_counter(
+                &mut body,
+                "reddb_events_dlq_total",
+                "Total events routed to dead-letter queues.",
+                EVENTS_DLQ_TOTAL.load(Ordering::Relaxed),
             );
-
-            let _ = writeln!(
-                body,
-                "# HELP reddb_events_dlq_total Total events routed to dead-letter queues."
-            );
-            let _ = writeln!(body, "# TYPE reddb_events_dlq_total counter");
-            let _ = writeln!(body, "reddb_events_dlq_total {dlq_total}");
         }
 
-        // AI provider and embedding metrics — issue #280.
+        // AI provider and embedding metrics (#280).
         crate::runtime::ai::metrics::render_ai_metrics(&mut body);
 
-        // Result / graph-analytics cache counters — issue #802. Stable
-        // names match the METRIC_RESULT_CACHE_* constants in `runtime`.
+        // Result / graph-analytics cache counters (#802).
         {
             let (hits, misses, evicts) = self.runtime.result_cache_metrics();
-            let _ = writeln!(
-                body,
-                "# HELP reddb_result_cache_hit_total Result cache hits (incl. graph-analytics TVFs)."
-            );
-            let _ = writeln!(body, "# TYPE reddb_result_cache_hit_total counter");
-            let _ = writeln!(body, "reddb_result_cache_hit_total {hits}");
-            let _ = writeln!(
-                body,
-                "# HELP reddb_result_cache_miss_total Result cache misses (cold computes)."
-            );
-            let _ = writeln!(body, "# TYPE reddb_result_cache_miss_total counter");
-            let _ = writeln!(body, "reddb_result_cache_miss_total {misses}");
-            let _ = writeln!(
-                body,
-                "# HELP reddb_result_cache_evict_total Result cache entries evicted by capacity."
-            );
-            let _ = writeln!(body, "# TYPE reddb_result_cache_evict_total counter");
-            let _ = writeln!(body, "reddb_result_cache_evict_total {evicts}");
+            prom_counter(&mut body, "reddb_result_cache_hit_total", "Result cache hits (incl. graph-analytics TVFs).", hits);
+            prom_counter(&mut body, "reddb_result_cache_miss_total", "Result cache misses (cold computes).", misses);
+            prom_counter(&mut body, "reddb_result_cache_evict_total", "Result cache entries evicted by capacity.", evicts);
         }
 
-        // HTTP admission and synchronous-execution metrics.
+        // HTTP admission, synchronous-execution, and request/error volume metrics (#1239).
         self.http_metrics().render_with_execution(
             &mut body,
             self.http_limiter(),
             self.execution_admission(),
         );
-
-        // Issue #1239 — HTTP request/error volume by method, matched route
-        // template, and status class. Read from the operational telemetry
-        // substrate; this surface only shapes it (ADR 0017 boundary).
         self.http_request_metrics().render(&mut body);
 
         HttpResponse {
@@ -1637,11 +1135,10 @@ fn write_serverless_archive_metrics(
     body: &mut String,
     archive: &crate::runtime::serverless_wal_archive::ServerlessWalArchive,
 ) {
-    use std::fmt::Write as _;
     use std::sync::atomic::Ordering;
     let status = archive.status();
     let metrics = &archive.metrics;
-    let gauges: [(&str, &str, String); 9] = [
+    for (name, help, value) in [
         (
             "reddb_serverless_wal_archive_lag_seconds",
             "Age of the oldest committed WAL frame not yet in object storage.",
@@ -1680,65 +1177,25 @@ fn write_serverless_archive_metrics(
         (
             "reddb_serverless_generation_wal_lsn",
             "Archive-stream LSN included in the current generation.",
-            metrics
-                .generation_wal_lsn
-                .load(Ordering::Acquire)
-                .to_string(),
+            metrics.generation_wal_lsn.load(Ordering::Acquire).to_string(),
         ),
         (
             "reddb_serverless_restore_duration_seconds",
             "Duration of the generation restore at boot.",
-            format!(
-                "{:.3}",
-                metrics.restore_duration_ms.load(Ordering::Acquire) as f64 / 1000.0
-            ),
+            format!("{:.3}", metrics.restore_duration_ms.load(Ordering::Acquire) as f64 / 1000.0),
         ),
-    ];
-    for (name, help, value) in gauges {
-        let _ = writeln!(body, "# HELP {name} {help}");
-        let _ = writeln!(body, "# TYPE {name} gauge");
-        let _ = writeln!(body, "{name} {value}");
+    ] {
+        prom_gauge(body, name, help, value);
     }
-    let counters: [(&str, &str, &std::sync::atomic::AtomicU64); 7] = [
-        (
-            "reddb_serverless_wal_archive_segments_total",
-            "WAL segments uploaded.",
-            &metrics.segments_uploaded_total,
-        ),
-        (
-            "reddb_serverless_wal_archive_bytes_total",
-            "WAL segment bytes uploaded.",
-            &metrics.bytes_uploaded_total,
-        ),
-        (
-            "reddb_serverless_object_put_requests_total",
-            "Object-store PUT requests (R2 Class A) issued by archive and generations.",
-            &metrics.put_requests_total,
-        ),
-        (
-            "reddb_serverless_wal_archive_upload_errors_total",
-            "Failed WAL segment uploads (retried).",
-            &metrics.upload_errors_total,
-        ),
-        (
-            "reddb_serverless_wal_archive_lag_over_bound_total",
-            "Times the archive lag crossed the RPO bound.",
-            &metrics.lag_over_bound_total,
-        ),
-        (
-            "reddb_serverless_generations_published_total",
-            "Physical generations made current.",
-            &metrics.generations_published_total,
-        ),
-        (
-            "reddb_serverless_generation_errors_total",
-            "Failed generation publications.",
-            &metrics.generation_errors_total,
-        ),
-    ];
-    for (name, help, value) in counters {
-        let _ = writeln!(body, "# HELP {name} {help}");
-        let _ = writeln!(body, "# TYPE {name} counter");
-        let _ = writeln!(body, "{name} {}", value.load(Ordering::Acquire));
+    for (name, help, value) in [
+        ("reddb_serverless_wal_archive_segments_total", "WAL segments uploaded.", &metrics.segments_uploaded_total),
+        ("reddb_serverless_wal_archive_bytes_total", "WAL segment bytes uploaded.", &metrics.bytes_uploaded_total),
+        ("reddb_serverless_object_put_requests_total", "Object-store PUT requests (R2 Class A) issued by archive and generations.", &metrics.put_requests_total),
+        ("reddb_serverless_wal_archive_upload_errors_total", "Failed WAL segment uploads (retried).", &metrics.upload_errors_total),
+        ("reddb_serverless_wal_archive_lag_over_bound_total", "Times the archive lag crossed the RPO bound.", &metrics.lag_over_bound_total),
+        ("reddb_serverless_generations_published_total", "Physical generations made current.", &metrics.generations_published_total),
+        ("reddb_serverless_generation_errors_total", "Failed generation publications.", &metrics.generation_errors_total),
+    ] {
+        prom_counter(body, name, help, value.load(Ordering::Acquire));
     }
 }

@@ -1,5 +1,6 @@
 //! Issue #1569: VCS read surface through RQL virtual tables.
 
+use crate::support::text_ref as text;
 use reddb::application::{
     Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, CreateTagInput,
     VcsUseCases,
@@ -36,13 +37,6 @@ fn commit(rt: &RedDBRuntime, conn: u64, msg: &str) -> String {
         })
         .expect("commit")
         .hash
-}
-
-fn text<'a>(record: &'a UnifiedRecord, field: &str) -> &'a str {
-    match record.get(field) {
-        Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected text field {field}, got {other:?} in {record:?}"),
-    }
 }
 
 fn integer(record: &UnifiedRecord, field: &str) -> i64 {

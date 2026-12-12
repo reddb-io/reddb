@@ -471,30 +471,26 @@ mod tests {
     const ENV: &str = "REDDB_EMBEDDED_RDB_CRASH_AT";
 
     fn trace_for(seed: u64) -> Vec<u8> {
-        let context = SimulationContext::with_buggify_ppm(seed, 1_000_000);
-        let guard = context.install();
-        assert!(crate::buggify!(ENV, "wal_after_frame_write"));
-        assert!(crate::buggify!(ENV, "wal_after_frame_sync"));
-        assert!(crate::buggify!(ENV, "wal_after_superblock_write"));
+        let guard = SimulationContext::with_buggify_ppm(seed, 1_000_000).install();
+        for p in ["wal_after_frame_write", "wal_after_frame_sync", "wal_after_superblock_write"] {
+            assert!(crate::buggify!(ENV, p));
+        }
         guard.trace()
     }
 
     #[test]
     fn same_seed_produces_byte_identical_buggify_trace() {
-        let first = trace_for(0x5EED);
-        let second = trace_for(0x5EED);
-        assert_eq!(first, second);
+        assert_eq!(trace_for(0x5EED), trace_for(0x5EED));
     }
 
     #[test]
     fn buggify_can_fire_at_named_crash_boundary() {
-        let context = SimulationContext::with_buggify_ppm(123, 1_000_000);
-        let guard = context.install();
+        let guard = SimulationContext::with_buggify_ppm(123, 1_000_000).install();
         assert!(crate::buggify!(ENV, "snapshot_after_manifest_write"));
         let trace = String::from_utf8(guard.trace()).unwrap();
-        assert!(trace.contains("env=REDDB_EMBEDDED_RDB_CRASH_AT"));
-        assert!(trace.contains("point=snapshot_after_manifest_write"));
-        assert!(trace.contains("fired=true"));
+        for needle in ["env=REDDB_EMBEDDED_RDB_CRASH_AT", "point=snapshot_after_manifest_write", "fired=true"] {
+            assert!(trace.contains(needle));
+        }
     }
 
     #[test]
@@ -516,173 +512,115 @@ mod tests {
             assert_eq!(crate::buggify_fault!(class, 0, 64), None);
         }
         assert!(guard.fault_log().is_empty());
-        // An unarmed class draws nothing, so it cannot perturb the seed stream.
-        assert!(!String::from_utf8(guard.trace())
-            .unwrap()
-            .contains("env=REDDB_DST_FAULT"));
+        assert!(!String::from_utf8(guard.trace()).unwrap().contains("env=REDDB_DST_FAULT"));
     }
 
     #[test]
     fn each_class_is_individually_triggerable_by_name_and_ppm() {
         for armed in FaultClass::ALL {
-            let guard = SimulationContext::new(99)
-                .with_fault_class(armed, 1_000_000)
-                .install();
+            let guard = SimulationContext::new(99).with_fault_class(armed, 1_000_000).install();
             for class in FaultClass::ALL {
                 let decision = crate::buggify_fault!(class, SECTOR_BYTES + 8, 64);
                 if class == armed {
-                    let decision = decision.unwrap_or_else(|| panic!("{armed} must fire at 1e6"));
-                    assert_eq!(decision.class(), armed);
+                    assert_eq!(decision.unwrap_or_else(|| panic!("{armed} must fire at 1e6")).class(), armed);
                 } else {
-                    assert_eq!(
-                        decision, None,
-                        "{class} must stay off while {armed} is armed"
-                    );
+                    assert_eq!(decision, None, "{class} must stay off while {armed} is armed");
                 }
             }
-            let trace = String::from_utf8(guard.trace()).unwrap();
-            assert!(trace.contains(&format!("point={armed}")));
+            assert!(String::from_utf8(guard.trace()).unwrap().contains(&format!("point={armed}")));
         }
     }
 
     #[test]
     fn a_torn_write_crossing_a_sector_is_cut_at_a_sector_boundary() {
-        let guard = SimulationContext::new(5)
-            .with_fault_class(FaultClass::TornWrite, 1_000_000)
-            .install();
-        // Spans sectors 0..=2, so the cut must land on 512 or 1024.
+        let _guard = SimulationContext::new(5).with_fault_class(FaultClass::TornWrite, 1_000_000).install();
         let offset = 8;
-        let Some(FaultDecision::TornWrite { persisted }) =
-            crate::buggify_fault!(FaultClass::TornWrite, offset, 1_200)
-        else {
-            panic!("torn_write must fire at 1e6")
-        };
-        assert!(
-            (offset + persisted) % SECTOR_BYTES == 0,
-            "cut at {persisted}"
-        );
+        let Some(FaultDecision::TornWrite { persisted }) = crate::buggify_fault!(FaultClass::TornWrite, offset, 1_200)
+        else { panic!("torn_write must fire at 1e6") };
+        assert!((offset + persisted) % SECTOR_BYTES == 0, "cut at {persisted}");
         assert!(persisted < 1_200, "a torn write always loses bytes");
-        drop(guard);
     }
 
     #[test]
     fn a_torn_write_inside_one_sector_is_cut_at_a_strict_byte_prefix() {
-        let _guard = SimulationContext::new(6)
-            .with_fault_class(FaultClass::TornWrite, 1_000_000)
-            .install();
-        // A 48-byte WAL frame never crosses a sector: sub-sector tearing.
-        let Some(FaultDecision::TornWrite { persisted }) =
-            crate::buggify_fault!(FaultClass::TornWrite, 64, 48)
-        else {
-            panic!("torn_write must fire at 1e6")
-        };
+        let _guard = SimulationContext::new(6).with_fault_class(FaultClass::TornWrite, 1_000_000).install();
+        let Some(FaultDecision::TornWrite { persisted }) = crate::buggify_fault!(FaultClass::TornWrite, 64, 48)
+        else { panic!("torn_write must fire at 1e6") };
         assert!(persisted < 48, "a torn write always loses bytes");
     }
 
     #[test]
     fn a_misdirected_write_lands_a_whole_number_of_sectors_away() {
-        let _guard = SimulationContext::new(11)
-            .with_fault_class(FaultClass::MisdirectedWrite, 1_000_000)
-            .install();
+        let _guard = SimulationContext::new(11).with_fault_class(FaultClass::MisdirectedWrite, 1_000_000).install();
         for offset in [0, 64, 4_096, 10_000] {
             let Some(FaultDecision::MisdirectedWrite { actual_offset }) =
                 crate::buggify_fault!(FaultClass::MisdirectedWrite, offset, 64)
-            else {
-                panic!("misdirected_write must fire at 1e6")
-            };
-            assert_ne!(actual_offset, offset, "the write must land elsewhere");
+            else { panic!("misdirected_write must fire at 1e6") };
+            assert_ne!(actual_offset, offset);
             assert_eq!(actual_offset.abs_diff(offset) % SECTOR_BYTES, 0);
         }
     }
 
     #[test]
     fn bit_rot_targets_a_byte_inside_the_read_region() {
-        let _guard = SimulationContext::new(13)
-            .with_fault_class(FaultClass::BitRot, 1_000_000)
-            .install();
+        let _guard = SimulationContext::new(13).with_fault_class(FaultClass::BitRot, 1_000_000).install();
         for _ in 0..32 {
             let Some(FaultDecision::BitRot { byte_offset, bit }) =
                 crate::buggify_fault!(FaultClass::BitRot, 100, 40)
-            else {
-                panic!("bit_rot must fire at 1e6")
-            };
-            assert!((100..140).contains(&byte_offset));
-            assert!(bit < 8);
+            else { panic!("bit_rot must fire at 1e6") };
+            assert!((100..140).contains(&byte_offset) && bit < 8);
         }
     }
 
     #[test]
     fn the_fault_log_records_class_file_offset_and_length() {
-        let guard = SimulationContext::new(21)
-            .with_fault_class(FaultClass::LostWrite, 1_000_000)
-            .install();
-        let decision = crate::buggify_fault!(FaultClass::LostWrite, 4_096, 512)
-            .expect("lost_write must fire at 1e6");
+        let guard = SimulationContext::new(21).with_fault_class(FaultClass::LostWrite, 1_000_000).install();
+        let decision = crate::buggify_fault!(FaultClass::LostWrite, 4_096, 512).expect("lost_write must fire at 1e6");
         crate::dst::record_fault(FaultRecord::new("/db/wal.log", 4_096, 512, decision));
-
         let log = guard.fault_log();
         assert_eq!(log.len(), 1);
-        assert_eq!(log[0].class, FaultClass::LostWrite);
-        assert_eq!(log[0].file, "/db/wal.log");
-        assert_eq!(log[0].offset, 4_096);
-        assert_eq!(log[0].length, 512);
-        assert_eq!(
-            guard.fault_log_lines(),
-            "class=lost_write file=/db/wal.log offset=4096 length=512\n"
-        );
+        assert_eq!((log[0].class, log[0].file.as_str(), log[0].offset, log[0].length), (FaultClass::LostWrite, "/db/wal.log", 4_096, 512));
+        assert_eq!(guard.fault_log_lines(), "class=lost_write file=/db/wal.log offset=4096 length=512\n");
     }
 
     #[test]
     fn same_seed_produces_an_identical_fault_schedule() {
-        fn schedule(seed: u64) -> Vec<String> {
-            let mut context = SimulationContext::new(seed);
-            for class in FaultClass::ALL {
-                context = context.with_fault_class(class, 300_000);
-            }
-            let guard = context.install();
+        let schedule = |seed| {
+            let ctx = FaultClass::ALL.into_iter().fold(SimulationContext::new(seed), |c, cl| c.with_fault_class(cl, 300_000));
+            let guard = ctx.install();
             for step in 0..64u64 {
                 for class in FaultClass::ALL {
                     let offset = step * 97;
-                    if let Some(decision) = crate::buggify_fault!(class, offset, 64) {
-                        crate::dst::record_fault(FaultRecord::new(
-                            "/db/wal.log",
-                            offset,
-                            64,
-                            decision,
-                        ));
+                    if let Some(d) = crate::buggify_fault!(class, offset, 64) {
+                        crate::dst::record_fault(FaultRecord::new("/db/wal.log", offset, 64, d));
                     }
                 }
             }
-            guard.fault_log().iter().map(ToString::to_string).collect()
-        }
-
+            guard.fault_log().iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
         let first = schedule(0xDEAD);
-        assert!(!first.is_empty(), "the sweep must inject something");
-        assert_eq!(first, schedule(0xDEAD), "same seed → same fault schedule");
-        assert_ne!(first, schedule(0xBEEF), "different seeds must diverge");
+        assert!(!first.is_empty());
+        assert_eq!(first, schedule(0xDEAD));
+        assert_ne!(first, schedule(0xBEEF));
     }
 
     #[test]
     fn fault_classes_compose_with_the_crash_knob_deterministically() {
-        fn run(seed: u64) -> Vec<u8> {
+        let run = |seed| {
             let guard = SimulationContext::with_buggify_ppm(seed, 500_000)
                 .with_fault_class(FaultClass::TornWrite, 400_000)
                 .install();
             for _ in 0..32 {
-                let _crashed = crate::buggify!(ENV, "wal_after_frame_write");
-                if let Some(decision) = crate::buggify_fault!(FaultClass::TornWrite, 64, 48) {
-                    crate::dst::record_fault(FaultRecord::new("/db/wal.log", 64, 48, decision));
+                let _ = crate::buggify!(ENV, "wal_after_frame_write");
+                if let Some(d) = crate::buggify_fault!(FaultClass::TornWrite, 64, 48) {
+                    crate::dst::record_fault(FaultRecord::new("/db/wal.log", 64, 48, d));
                 }
             }
             let mut out = guard.trace();
             out.extend_from_slice(guard.fault_log_lines().as_bytes());
             out
-        }
-        assert_eq!(
-            run(1234),
-            run(1234),
-            "crash + torn_write must replay exactly"
-        );
+        };
+        assert_eq!(run(1234), run(1234));
     }
 
     #[test]
@@ -692,20 +630,10 @@ mod tests {
         }
     }
 
-    /// The `buggify_fault!` posture matches `buggify!`: debug builds consult the
-    /// installed context, release builds compile the call away to `None`, so no
-    /// production write path can be perturbed. Written to hold under both
-    /// profiles, which also type-checks the release arm of the macro.
     #[test]
     fn the_fault_macro_is_release_inert() {
-        let _guard = SimulationContext::new(3)
-            .with_fault_class(FaultClass::LostWrite, 1_000_000)
-            .install();
+        let _guard = SimulationContext::new(3).with_fault_class(FaultClass::LostWrite, 1_000_000).install();
         let fired = crate::buggify_fault!(FaultClass::LostWrite, 0, 8);
-        if cfg!(debug_assertions) {
-            assert_eq!(fired, Some(FaultDecision::LostWrite));
-        } else {
-            assert_eq!(fired, None, "release builds must never inject a fault");
-        }
+        assert_eq!(fired, if cfg!(debug_assertions) { Some(FaultDecision::LostWrite) } else { None });
     }
 }

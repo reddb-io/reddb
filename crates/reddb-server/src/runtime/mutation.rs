@@ -117,6 +117,56 @@ impl<'rt> MutationEngine<'rt> {
         self
     }
 
+    fn with_write_topology<T, R>(
+        &self,
+        collection: String,
+        input: T,
+        needs_auto_id: impl Fn(&str, &T) -> bool,
+        f: impl FnOnce(String, T, RowIndexTopologyGuard<'_>) -> RedDBResult<R>,
+    ) -> RedDBResult<R> {
+        let topology_lock = self
+            .runtime
+            .index_store_ref()
+            .collection_topology_lock(&collection);
+        loop {
+            let constraint_lock =
+                crate::application::collection_contract_enforcer::row_constraint_lock(
+                    self.runtime,
+                    &collection,
+                );
+            let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+            let read_guard = topology_lock.read();
+            let topology_guard = if needs_auto_id(&collection, &input) {
+                // Never upgrade in place: another first writer or DDL may be waiting.
+                drop(read_guard);
+                RowIndexTopologyGuard::Write(topology_lock.write())
+            } else {
+                RowIndexTopologyGuard::Read(read_guard)
+            };
+            if constraint_lock.is_none()
+                && self.runtime.index_store_ref().has_unique_index(&collection)
+            {
+                // UNIQUE appeared while we waited. Retry in constraint -> topology order.
+                drop(topology_guard);
+                continue;
+            }
+            return f(collection, input, topology_guard);
+        }
+    }
+
+    fn resolve_writer_xid(&self, versioned: bool) -> u64 {
+        match self.runtime.current_xid() {
+            Some(xid) => xid,
+            None if versioned => {
+                let manager = self.runtime.snapshot_manager();
+                let xid = manager.begin();
+                manager.commit(xid);
+                xid
+            }
+            None => self.runtime.snapshot_manager().allocate_committed_xid(),
+        }
+    }
+
     /// Dispatch to the right kernel by batch size.
     pub(crate) fn apply(
         &self,
@@ -149,90 +199,50 @@ impl<'rt> MutationEngine<'rt> {
     ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         let needs_publication_fence = self.runtime.vcs_is_versioned(&collection)?
             || self.runtime.participates_in_foreign_key(&collection);
-        // Public-mutation gate (PLAN.md W1). Every public path that
-        // creates rows funnels through `apply`, so a single check here
-        // covers SQL `INSERT`, gRPC `Insert`/`BulkInsert`, HTTP
-        // `POST /collections/X`, and the native-wire equivalent. The
-        // replica internal apply path uses `LogicalChangeApplier`,
-        // which talks to the store directly and never enters this
-        // method, so legitimate replica catch-up is unaffected.
         self.runtime
             .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.runtime
             .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &collection)?;
         self.enforce_tenant_scope(&collection, &mut rows)?;
         self.enforce_insert_rls(&collection, &rows)?;
-
-        // Synchronous content-moderation gate (#1274, ADR 0057). For a
-        // collection that declares a `MODERATE (... sync = true)` policy,
-        // every declared text field of every row is screened BEFORE the
-        // durable commit below. A reject refuses the whole write (no row
-        // persists); a provider-down outcome either quarantines the row
-        // (fail-open default — commit hidden, re-moderate async) or blocks
-        // the write (fail-closed opt-in). The gate may inject the reserved
-        // moderation marker field into a row's `fields`, so it runs before
-        // the entity build in the kernels.
         self.runtime
             .apply_sync_moderation_gate(&collection, &mut rows)?;
 
-        let topology_lock = self
-            .runtime
-            .index_store_ref()
-            .collection_topology_lock(&collection);
-        loop {
-            let constraint_lock =
-                crate::application::collection_contract_enforcer::row_constraint_lock(
-                    self.runtime,
-                    &collection,
-                );
-            let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
-            let read_guard = topology_lock.read();
-            let topology_guard = if rows.first().is_some_and(|row| {
-                self.runtime.index_store_ref().needs_auto_id_index(
-                    &collection,
-                    &row.fields,
-                    self.store.config().auto_index_id,
+        let auto_index_id = self.store.config().auto_index_id;
+        self.with_write_topology(
+            collection,
+            rows,
+            |collection, rows| {
+                rows.first().is_some_and(|row| {
+                    self.runtime.index_store_ref().needs_auto_id_index(
+                        collection,
+                        &row.fields,
+                        auto_index_id,
+                    )
+                })
+            },
+            |collection, rows, topology_guard| {
+                self.apply_with_topology(
+                    collection,
+                    rows,
+                    needs_publication_fence,
+                    topology_guard,
+                    defer_wal_wait && !needs_publication_fence,
                 )
-            }) {
-                // Never upgrade while retaining a shared guard: another first
-                // writer or DDL may be waiting. Re-estimate under exclusivity.
-                drop(read_guard);
-                RowIndexTopologyGuard::Write(topology_lock.write())
-            } else {
-                RowIndexTopologyGuard::Read(read_guard)
-            };
-            if constraint_lock.is_none()
-                && self.runtime.index_store_ref().has_unique_index(&collection)
-            {
-                // UNIQUE may have appeared while we waited for topology.
-                // Retry in constraint -> topology order before validating keys.
-                drop(topology_guard);
-                continue;
-            }
-            return self.apply_with_topology(
-                collection,
-                rows,
-                needs_publication_fence,
-                topology_guard,
-                defer_wal_wait && !needs_publication_fence,
-            );
-        }
+            },
+        )
     }
 
     /// Direct columnar batch insert kernel for uniform pre-normalized table
-    /// batches (PGWire `COPY ... FROM STDIN`). Avoids `Vec<(String, Value)>`
-    /// materialization, full-row `field_snapshots` cloning, and per-row
-    /// `EntityId` atomic increments while upholding all write-gate, privilege,
-    /// lock-order, unique-index, memory-admission, FK, index, and CDC invariants.
+    /// batches (PGWire `COPY ... FROM STDIN`).
     pub(crate) fn apply_columnar(
         &self,
         collection: String,
         schema: Arc<Vec<String>>,
         rows: Vec<Vec<Value>>,
     ) -> RedDBResult<MutationResult> {
-        let n = rows.len();
-        if n == 0 {
-            return Ok(MutationResult { ids: Vec::new() });
+        if rows.is_empty() {
+            return Ok(MutationResult::empty());
         }
         let has_fk = self.runtime.participates_in_foreign_key(&collection);
         self.runtime
@@ -240,45 +250,19 @@ impl<'rt> MutationEngine<'rt> {
         self.runtime
             .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &collection)?;
 
-        let topology_lock = self
-            .runtime
-            .index_store_ref()
-            .collection_topology_lock(&collection);
-        loop {
-            let constraint_lock =
-                crate::application::collection_contract_enforcer::row_constraint_lock(
-                    self.runtime,
-                    &collection,
-                );
-            let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
-            let read_guard = topology_lock.read();
-            let topology_guard = if self
-                .runtime
-                .index_store_ref()
-                .needs_auto_id_index_for_schema(
-                    &collection,
-                    &schema,
-                    self.store.config().auto_index_id,
-                ) {
-                drop(read_guard);
-                RowIndexTopologyGuard::Write(topology_lock.write())
-            } else {
-                RowIndexTopologyGuard::Read(read_guard)
-            };
-            if constraint_lock.is_none()
-                && self.runtime.index_store_ref().has_unique_index(&collection)
-            {
-                drop(topology_guard);
-                continue;
-            }
-            return self.apply_columnar_with_topology(
-                collection,
-                schema,
-                rows,
-                has_fk,
-                topology_guard,
-            );
-        }
+        let auto_index_id = self.store.config().auto_index_id;
+        self.with_write_topology(
+            collection,
+            schema,
+            |collection, schema| {
+                self.runtime
+                    .index_store_ref()
+                    .needs_auto_id_index_for_schema(collection, schema, auto_index_id)
+            },
+            |collection, schema, topology_guard| {
+                self.apply_columnar_with_topology(collection, schema, rows, has_fk, topology_guard)
+            },
+        )
     }
 
     fn apply_columnar_with_topology(
@@ -667,31 +651,9 @@ impl<'rt> MutationEngine<'rt> {
             &row.vector_links,
         );
 
-        // MVCC xmin stamping (#30).
-        //
-        // Inside a BEGIN-wrapped transaction the writer reuses its
-        // tx xid; outside (autocommit) we draw a "born committed" xid
-        // from the snapshot manager's pool. Pool xids skip the
-        // active-set insert/remove pair entirely — a pool refill costs
-        // one `fetch_add(BATCH)` per `AUTOCOMMIT_POOL_BATCH` writes
-        // instead of two `state.write()` lock acquisitions per write.
-        // Visibility is identical: the legacy `begin()/commit()` pair
-        // also leaves the xid out of `active` and `aborted` by the
-        // time `insert_auto` runs, so concurrent readers see the same
-        // row state either way (see `SnapshotManager::allocate_committed_xid`).
-        // xmin=0 is no longer emitted for freshly-written rows.
         let versioned = self.runtime.vcs_is_versioned(&collection)?;
         let branch_publication = versioned.then(|| self.store.vault_publication_lock.lock());
-        let writer_xid = match self.runtime.current_xid() {
-            Some(xid) => xid,
-            None if versioned => {
-                let manager = self.runtime.snapshot_manager();
-                let xid = manager.begin();
-                manager.commit(xid);
-                xid
-            }
-            None => self.runtime.snapshot_manager().allocate_committed_xid(),
-        };
+        let writer_xid = self.resolve_writer_xid(versioned);
         entity.set_xmin(writer_xid);
         if versioned {
             self.runtime.stamp_vcs_creation(&collection, &mut entity)?;
@@ -862,24 +824,9 @@ impl<'rt> MutationEngine<'rt> {
         };
         let mut entities: Vec<UnifiedEntity> = Vec::with_capacity(n);
 
-        // Resolve the writer xid once — every entity in this batch
-        // shares it. Inside a tx we reuse the active xid; in
-        // autocommit we draw a pool-backed pre-committed xid so every
-        // row in the batch lands with a single coherent xmin (#30
-        // single-statement single-xid invariant). Pool semantics match
-        // the previous `begin()/commit()` pair — see `append_one`.
         let versioned = self.runtime.vcs_is_versioned(&collection)?;
         let branch_publication = versioned.then(|| self.store.vault_publication_lock.lock());
-        let current_xid = match self.runtime.current_xid() {
-            Some(xid) => xid,
-            None if versioned => {
-                let manager = self.runtime.snapshot_manager();
-                let xid = manager.begin();
-                manager.commit(xid);
-                xid
-            }
-            None => self.runtime.snapshot_manager().allocate_committed_xid(),
-        };
+        let current_xid = self.resolve_writer_xid(versioned);
 
         // If this collection has no context index enabled AND no row
         // carries node/vector links, the per-row `store.get(id)` in the
@@ -1232,30 +1179,34 @@ pub(crate) fn enforce_tenant_fields(
         return Ok(());
     };
     let active_tenant = crate::runtime::execution_context::current_tenant();
+    let missing_err = || {
+        RedDBError::Query(format!(
+            "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'"
+        ))
+    };
+    let mismatch_err = |active: &str| {
+        RedDBError::Query(format!(
+            "tenant discriminator '{tenant_column}' must match active tenant '{active}'"
+        ))
+    };
     if let Some((root, tail)) = tenant_column.split_once('.') {
-        let existing = fields
+        match fields
             .iter_mut()
-            .find(|(name, _)| name.eq_ignore_ascii_case(root));
-        match existing {
+            .find(|(name, _)| name.eq_ignore_ascii_case(root))
+        {
             Some((_, value))
                 if crate::runtime::impl_dml_support::dotted_tail_already_set(value, tail) =>
             {
                 if let Some(active) = active_tenant.as_deref() {
-                    let explicit =
-                        crate::runtime::impl_dml_support::dotted_tenant_text(value, tail)?;
-                    if explicit.as_deref() != Some(active) {
-                        return Err(RedDBError::Query(format!(
-                            "tenant discriminator '{tenant_column}' must match active tenant '{active}'"
-                        )));
+                    if crate::runtime::impl_dml_support::dotted_tenant_text(value, tail)?.as_deref()
+                        != Some(active)
+                    {
+                        return Err(mismatch_err(active));
                     }
                 }
             }
             Some((_, value)) => {
-                let Some(active) = active_tenant.as_deref() else {
-                    return Err(RedDBError::Query(format!(
-                        "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'"
-                    )));
-                };
+                let active = active_tenant.as_deref().ok_or_else(missing_err)?;
                 *value = crate::runtime::impl_dml_support::merge_dotted_tenant(
                     value.clone(),
                     tail,
@@ -1263,11 +1214,7 @@ pub(crate) fn enforce_tenant_fields(
                 )?;
             }
             None => {
-                let Some(active) = active_tenant.as_deref() else {
-                    return Err(RedDBError::Query(format!(
-                        "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'"
-                    )));
-                };
+                let active = active_tenant.as_deref().ok_or_else(missing_err)?;
                 fields.push((
                     root.to_string(),
                     crate::runtime::impl_dml_support::merge_dotted_tenant(
@@ -1287,22 +1234,13 @@ pub(crate) fn enforce_tenant_fields(
     {
         Some(index) => {
             if let Some(active) = active_tenant.as_deref() {
-                match &fields[index].1 {
-                    Value::Text(value) if value.as_ref() == active => {}
-                    _ => {
-                        return Err(RedDBError::Query(format!(
-                            "tenant discriminator '{tenant_column}' must match active tenant '{active}'"
-                        )))
-                    }
+                if !matches!(&fields[index].1, Value::Text(v) if v.as_ref() == active) {
+                    return Err(mismatch_err(active));
                 }
             }
         }
         None => {
-            let Some(active) = active_tenant.as_deref() else {
-                return Err(RedDBError::Query(format!(
-                    "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'"
-                )));
-            };
+            let active = active_tenant.as_deref().ok_or_else(missing_err)?;
             fields.push((tenant_column, Value::text(active)));
         }
     }
@@ -1310,6 +1248,31 @@ pub(crate) fn enforce_tenant_fields(
 }
 
 impl crate::RedDBRuntime {
+    fn enabled_subscriptions_for(
+        &self,
+        collection: &str,
+        op: Option<crate::catalog::SubscriptionOperation>,
+    ) -> (
+        Option<Arc<crate::physical::CollectionContract>>,
+        Vec<crate::catalog::SubscriptionDescriptor>,
+    ) {
+        let Some(contract) = self.db().collection_contract_arc(collection) else {
+            return (None, Vec::new());
+        };
+        let subs = contract
+            .subscriptions
+            .iter()
+            .filter(|s| {
+                s.enabled
+                    && op.is_none_or(|wanted| {
+                        s.ops_filter.is_empty() || s.ops_filter.contains(&wanted)
+                    })
+            })
+            .cloned()
+            .collect();
+        (Some(contract), subs)
+    }
+
     pub(crate) fn emit_insert_events_for_collection(
         &self,
         collection: &str,
@@ -1326,71 +1289,58 @@ impl crate::RedDBRuntime {
                 lsns.len()
             )));
         }
-
-        let Some(contract) = self.db().collection_contract_arc(collection) else {
-            return Ok(());
-        };
-        let subscriptions = contract
-            .subscriptions
-            .iter()
-            .filter(|subscription| {
-                subscription.enabled
-                    && (subscription.ops_filter.is_empty()
-                        || subscription
-                            .ops_filter
-                            .contains(&crate::catalog::SubscriptionOperation::Insert))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let (_, subscriptions) = self.enabled_subscriptions_for(
+            collection,
+            Some(crate::catalog::SubscriptionOperation::Insert),
+        );
         if subscriptions.is_empty() {
             return Ok(());
         }
-
         let store = self.db().store();
         for (&id, &lsn) in ids.iter().zip(lsns) {
-            let Some(entity) = store.get(collection, id) else {
-                continue;
-            };
+            let Some(entity) = store.get(collection, id) else { continue };
             let after = table_row_after_json(&entity);
             let item_kind = event_item_kind_for_entity(self, collection, &entity);
-            for subscription in &subscriptions {
-                if !entity_passes_where_filter(subscription, &entity, collection) {
+            let raw_id = entity.logical_id().raw();
+            let subject_id = after
+                .get("id")
+                .cloned()
+                .unwrap_or(JsonValue::Number(raw_id as f64));
+            let event_id =
+                deterministic_event_id(collection, &json_id_for_hash(&subject_id), lsn, "insert");
+            for sub in &subscriptions {
+                if !entity_passes_where_filter(sub, &entity, collection) {
                     continue;
                 }
-                let payload = insert_event_payload(
+                let payload = encode_row_event_payload(
+                    &event_id,
+                    "insert",
                     collection,
-                    entity.logical_id().raw(),
+                    raw_id,
                     item_kind,
+                    subject_id.clone(),
                     lsn,
-                    &after,
-                    subscription.redact_fields.as_slice(),
+                    false,
+                    JsonValue::Null,
+                    redact_json_object(after.clone(), &sub.redact_fields),
+                    "insert",
                 )?;
-                self.enqueue_event_payload(
-                    &effective_queue_name(subscription),
-                    Value::Json(payload),
-                )?;
+                self.enqueue_event_payload(&effective_queue_name(sub), Value::Json(payload))?;
             }
         }
         Ok(())
     }
 
-    /// Returns true when `collection` has at least one enabled DELETE subscription.
-    /// Used to decide whether pre-delete snapshots need to be captured.
     pub(crate) fn collection_has_delete_subscriptions(&self, collection: &str) -> bool {
-        let Some(contract) = self.db().collection_contract_arc(collection) else {
-            return false;
-        };
-        contract.subscriptions.iter().any(|s| {
-            s.enabled
-                && (s.ops_filter.is_empty()
-                    || s.ops_filter
-                        .contains(&crate::catalog::SubscriptionOperation::Delete))
-        })
+        !self
+            .enabled_subscriptions_for(
+                collection,
+                Some(crate::catalog::SubscriptionOperation::Delete),
+            )
+            .1
+            .is_empty()
     }
 
-    /// Emit one UPDATE event per applied mutation into each matching subscription queue.
-    /// `before` comes from `applied.pre_mutation_fields` and `after` from the updated entity.
-    /// Only changed fields (`modified_columns`) appear in the payload.
     pub(crate) fn emit_update_events_for_collection(
         &self,
         collection: &str,
@@ -1400,118 +1350,97 @@ impl crate::RedDBRuntime {
         if applied.is_empty() {
             return Ok(());
         }
-
-        let Some(contract) = self.db().collection_contract_arc(collection) else {
-            return Ok(());
-        };
-        let subscriptions = contract
-            .subscriptions
-            .iter()
-            .filter(|s| {
-                s.enabled
-                    && (s.ops_filter.is_empty()
-                        || s.ops_filter
-                            .contains(&crate::catalog::SubscriptionOperation::Update))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let (_, subscriptions) = self.enabled_subscriptions_for(
+            collection,
+            Some(crate::catalog::SubscriptionOperation::Update),
+        );
         if subscriptions.is_empty() {
             return Ok(());
         }
-
         for (mutation, &lsn) in applied.iter().zip(lsns) {
             let before = build_update_before_json(mutation);
             let after = build_update_after_json(mutation);
             let item_kind = event_item_kind_for_entity(self, collection, &mutation.entity);
-            for subscription in &subscriptions {
-                if !entity_passes_where_filter(subscription, &mutation.entity, collection) {
+            let raw_id = mutation.entity.logical_id().raw();
+            let id_json = JsonValue::Number(raw_id as f64);
+            let event_id =
+                deterministic_event_id(collection, &json_id_for_hash(&id_json), lsn, "update");
+            for sub in &subscriptions {
+                if !entity_passes_where_filter(sub, &mutation.entity, collection) {
                     continue;
                 }
-                let payload = update_event_payload(
+                let payload = encode_row_event_payload(
+                    &event_id,
+                    "update",
                     collection,
-                    mutation.entity.logical_id().raw(),
+                    raw_id,
                     item_kind,
+                    id_json.clone(),
                     lsn,
-                    &before,
-                    &after,
-                    subscription.redact_fields.as_slice(),
+                    false,
+                    redact_json_object(before.clone(), &sub.redact_fields),
+                    redact_json_object(after.clone(), &sub.redact_fields),
+                    "update",
                 )?;
-                self.enqueue_event_payload(
-                    &effective_queue_name(subscription),
-                    Value::Json(payload),
-                )?;
+                self.enqueue_event_payload(&effective_queue_name(sub), Value::Json(payload))?;
             }
         }
         Ok(())
     }
 
-    /// Emit one DELETE event per deleted entity into each matching subscription queue.
-    /// `pre_images` maps entity_id → the row snapshot captured before deletion.
     pub(crate) fn emit_delete_events_for_collection(
         &self,
         collection: &str,
         deleted_ids: &[EntityId],
         lsns: &[u64],
-        pre_images: &std::collections::HashMap<u64, crate::json::Value>,
+        pre_images: &HashMap<u64, JsonValue>,
     ) -> RedDBResult<()> {
         if deleted_ids.is_empty() {
             return Ok(());
         }
-
-        let Some(contract) = self.db().collection_contract_arc(collection) else {
+        let (Some(contract), subscriptions) = self.enabled_subscriptions_for(
+            collection,
+            Some(crate::catalog::SubscriptionOperation::Delete),
+        ) else {
             return Ok(());
         };
-        let subscriptions = contract
-            .subscriptions
-            .iter()
-            .filter(|s| {
-                s.enabled
-                    && (s.ops_filter.is_empty()
-                        || s.ops_filter
-                            .contains(&crate::catalog::SubscriptionOperation::Delete))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
         if subscriptions.is_empty() {
             return Ok(());
         }
-
         let kind = match contract.declared_model {
             crate::catalog::CollectionModel::Document => "document",
             crate::catalog::CollectionModel::Kv | crate::catalog::CollectionModel::Vault => "kv",
             _ => "row",
         };
         for (&id, &lsn) in deleted_ids.iter().zip(lsns) {
-            let before = pre_images
-                .get(&id.raw())
-                .cloned()
-                .unwrap_or(crate::json::Value::Null);
-            for subscription in &subscriptions {
-                if !json_passes_where_filter(subscription, &before) {
+            let before = pre_images.get(&id.raw()).cloned().unwrap_or(JsonValue::Null);
+            let id_json = JsonValue::Number(id.raw() as f64);
+            let event_id =
+                deterministic_event_id(collection, &json_id_for_hash(&id_json), lsn, "delete");
+            for sub in &subscriptions {
+                if !json_passes_where_filter(sub, &before) {
                     continue;
                 }
-                let payload = delete_event_payload(
+                let payload = encode_row_event_payload(
+                    &event_id,
+                    "delete",
                     collection,
                     id.raw(),
-                    lsn,
                     kind,
-                    &before,
-                    subscription.redact_fields.as_slice(),
+                    id_json.clone(),
+                    lsn,
+                    false,
+                    redact_json_object(before.clone(), &sub.redact_fields),
+                    JsonValue::Null,
+                    "delete",
                 )?;
-                self.enqueue_event_payload(
-                    &effective_queue_name(subscription),
-                    Value::Json(payload),
-                )?;
+                self.enqueue_event_payload(&effective_queue_name(sub), Value::Json(payload))?;
             }
         }
         Ok(())
     }
 }
 
-/// Returns the effective queue name for event routing.
-/// Per-tenant subscriptions are namespaced as `{tenant}__{target_queue}` when a
-/// tenant context is active; cluster-wide (`all_tenants`) subscriptions always
-/// use the bare queue name.
 pub(crate) fn effective_queue_name(
     subscription: &crate::catalog::SubscriptionDescriptor,
 ) -> String {
@@ -1542,90 +1471,57 @@ pub(crate) fn backfill_event_payload(
     subscription_id: &str,
     redact_fields: &[String],
 ) -> RedDBResult<(String, Vec<u8>)> {
-    let mut object = JsonMap::new();
     let subject_id = after
         .get("id")
         .cloned()
         .unwrap_or(JsonValue::Number(raw_entity_id as f64));
     let event_id = backfill_event_id(collection, &subject_id, subscription_id);
-    object.insert("event_id".to_string(), JsonValue::String(event_id.clone()));
-    object.insert("op".to_string(), JsonValue::String("insert".to_string()));
-    object.insert(
-        "collection".to_string(),
-        JsonValue::String(collection.to_string()),
-    );
-    insert_event_item_identity(&mut object, raw_entity_id, "row");
-    object.insert("id".to_string(), subject_id);
-    object.insert(
-        "ts".to_string(),
-        JsonValue::Number(current_unix_ms() as f64),
-    );
-    object.insert("lsn".to_string(), JsonValue::Number(0.0));
-    object.insert(
-        "tenant".to_string(),
-        crate::runtime::impl_core::current_tenant()
-            .map(JsonValue::String)
-            .unwrap_or(JsonValue::Null),
-    );
-    object.insert("synthetic".to_string(), JsonValue::Bool(true));
-    object.insert("before".to_string(), JsonValue::Null);
-    object.insert(
-        "after".to_string(),
+    let bytes = encode_row_event_payload(
+        &event_id,
+        "insert",
+        collection,
+        raw_entity_id,
+        "row",
+        subject_id,
+        0,
+        true,
+        JsonValue::Null,
         redact_json_object(after.clone(), redact_fields),
-    );
-    let bytes = crate::json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| RedDBError::Internal(format!("encode backfill event payload: {err}")))?;
+        "backfill",
+    )?;
     Ok((event_id, bytes))
 }
 
-fn insert_event_payload(
+#[allow(clippy::too_many_arguments)]
+fn encode_row_event_payload(
+    event_id: &str,
+    op: &str,
     collection: &str,
-    id: u64,
+    rid: u64,
     kind: &str,
+    id: JsonValue,
     lsn: u64,
-    after: &JsonValue,
-    redact_fields: &[String],
+    synthetic: bool,
+    before: JsonValue,
+    after: JsonValue,
+    err_label: &str,
 ) -> RedDBResult<Vec<u8>> {
-    let mut object = JsonMap::new();
-    let subject_id = after
-        .get("id")
-        .cloned()
-        .unwrap_or(JsonValue::Number(id as f64));
-    let subject_id_for_hash = json_id_for_hash(&subject_id);
-    object.insert(
-        "event_id".to_string(),
-        JsonValue::String(deterministic_event_id(
-            collection,
-            &subject_id_for_hash,
-            lsn,
-            "insert",
-        )),
-    );
-    object.insert("op".to_string(), JsonValue::String("insert".to_string()));
-    object.insert(
-        "collection".to_string(),
-        JsonValue::String(collection.to_string()),
-    );
-    insert_event_item_identity(&mut object, id, kind);
-    object.insert("id".to_string(), subject_id);
-    object.insert(
-        "ts".to_string(),
-        JsonValue::Number(current_unix_ms() as f64),
-    );
-    object.insert("lsn".to_string(), JsonValue::Number(lsn as f64));
-    object.insert(
-        "tenant".to_string(),
-        crate::runtime::impl_core::current_tenant()
-            .map(JsonValue::String)
-            .unwrap_or(JsonValue::Null),
-    );
-    object.insert("before".to_string(), JsonValue::Null);
-    object.insert(
-        "after".to_string(),
-        redact_json_object(after.clone(), redact_fields),
-    );
-    crate::json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| RedDBError::Internal(format!("encode insert event payload: {err}")))
+    let payload = crate::presentation::json_obj! {
+        "event_id": event_id,
+        "op": op,
+        "collection": collection,
+        "rid": rid,
+        "kind": kind,
+        "id": id,
+        "ts": current_unix_ms(),
+        "lsn": lsn,
+        "tenant": crate::runtime::impl_core::current_tenant(),
+        if synthetic => "synthetic": true,
+        "before": before,
+        "after": after,
+    };
+    crate::json::to_vec(&payload)
+        .map_err(|err| RedDBError::Internal(format!("encode {err_label} event payload: {err}")))
 }
 
 fn deterministic_event_id(collection: &str, id: &str, lsn: u64, op: &str) -> String {
@@ -1637,11 +1533,6 @@ fn deterministic_event_id(collection: &str, id: &str, lsn: u64, op: &str) -> Str
     hasher.update(&lsn.to_le_bytes());
     hasher.update(op.as_bytes());
     hex::encode(hasher.finalize())
-}
-
-fn insert_event_item_identity(object: &mut JsonMap<String, JsonValue>, rid: u64, kind: &str) {
-    object.insert("rid".to_string(), JsonValue::Number(rid as f64));
-    object.insert("kind".to_string(), JsonValue::String(kind.to_string()));
 }
 
 fn event_item_kind_for_entity(
@@ -1758,21 +1649,12 @@ pub(super) fn build_table_entity(
     )
 }
 
-/// Build a columnar `UnifiedEntity` sharing an already-built `Arc<Vec<String>>`
-/// schema without allocating a per-row `HashMap`.
-fn build_table_entity_columnar(
-    store: &UnifiedStore,
-    table: Arc<str>,
-    schema: Arc<Vec<String>>,
-    columns: Vec<Value>,
+fn attach_cross_refs(
+    entity: &mut UnifiedEntity,
+    id: EntityId,
     node_links: &[NodeRef],
     vector_links: &[VectorRef],
-) -> UnifiedEntity {
-    let id = store.next_entity_id();
-    let kind = EntityKind::TableRow { table, row_id: 0 };
-    let mut row = RowData::new(columns);
-    row.schema = Some(schema);
-    let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row));
+) {
     for node_ref in node_links {
         entity.add_cross_ref(CrossRef::new(
             id,
@@ -1789,6 +1671,21 @@ fn build_table_entity_columnar(
             RefType::RowToVector,
         ));
     }
+}
+
+fn build_table_entity_columnar(
+    store: &UnifiedStore,
+    table: Arc<str>,
+    schema: Arc<Vec<String>>,
+    columns: Vec<Value>,
+    node_links: &[NodeRef],
+    vector_links: &[VectorRef],
+) -> UnifiedEntity {
+    let id = store.next_entity_id();
+    let mut row = RowData::new(columns);
+    row.schema = Some(schema);
+    let mut entity = UnifiedEntity::new(id, EntityKind::TableRow { table, row_id: 0 }, EntityData::Row(row));
+    attach_cross_refs(&mut entity, id, node_links, vector_links);
     entity
 }
 
@@ -1886,36 +1783,10 @@ fn build_table_entity_shared(
         row_id: 0, // assigned by SegmentManager::bulk_insert
     };
 
-    // Only populate the `named` HashMap — `SegmentManager::bulk_insert`
-    // converts named→columnar for the entire batch under a single
-    // shared schema. The earlier path also cloned every value into
-    // `columns` here, which was 15 Value clones per 15-col row =
-    // 375 000 wasted clones on a 25k typed_insert bulk. Verified
-    // with a follow-up bench that this dedup does NOT regress any
-    // read scenario — the fake "9k select_point" was a stale-binary
-    // illusion, not a real regression caused by this change.
     let mut row = RowData::new(Vec::new());
     row.named = Some(Box::new(fields.into_iter().collect()));
-
     let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row));
-
-    for node_ref in node_links {
-        entity.add_cross_ref(CrossRef::new(
-            id,
-            node_ref.node_id,
-            node_ref.collection.clone(),
-            RefType::RowToNode,
-        ));
-    }
-    for vector_ref in vector_links {
-        entity.add_cross_ref(CrossRef::new(
-            id,
-            vector_ref.vector_id,
-            vector_ref.collection.clone(),
-            RefType::RowToVector,
-        ));
-    }
-
+    attach_cross_refs(&mut entity, id, node_links, vector_links);
     entity
 }
 
@@ -1997,200 +1868,60 @@ fn build_update_after_json(
     JsonValue::Object(object)
 }
 
-fn update_event_payload(
+fn emit_collection_lifecycle_event(
+    runtime: &crate::RedDBRuntime,
     collection: &str,
-    id: u64,
-    kind: &str,
-    lsn: u64,
-    before: &JsonValue,
-    after: &JsonValue,
-    redact_fields: &[String],
-) -> RedDBResult<Vec<u8>> {
-    let mut object = JsonMap::new();
-    let id_json = JsonValue::Number(id as f64);
-    let subject_id_for_hash = json_id_for_hash(&id_json);
-    object.insert(
-        "event_id".to_string(),
-        JsonValue::String(deterministic_event_id(
-            collection,
-            &subject_id_for_hash,
-            lsn,
-            "update",
-        )),
-    );
-    object.insert("op".to_string(), JsonValue::String("update".to_string()));
-    object.insert(
-        "collection".to_string(),
-        JsonValue::String(collection.to_string()),
-    );
-    insert_event_item_identity(&mut object, id, kind);
-    object.insert("id".to_string(), id_json);
-    object.insert(
-        "ts".to_string(),
-        JsonValue::Number(current_unix_ms() as f64),
-    );
-    object.insert("lsn".to_string(), JsonValue::Number(lsn as f64));
-    object.insert(
-        "tenant".to_string(),
-        crate::runtime::impl_core::current_tenant()
-            .map(JsonValue::String)
-            .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "before".to_string(),
-        redact_json_object(before.clone(), redact_fields),
-    );
-    object.insert(
-        "after".to_string(),
-        redact_json_object(after.clone(), redact_fields),
-    );
-    crate::json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| RedDBError::Internal(format!("encode update event payload: {err}")))
+    op: &str,
+    count_field: &str,
+    count: u64,
+) -> RedDBResult<()> {
+    let (_, subscriptions) = runtime.enabled_subscriptions_for(collection, None);
+    if subscriptions.is_empty() {
+        return Ok(());
+    }
+    let lsn = runtime.cdc_emit(
+        crate::replication::cdc::ChangeOperation::Delete,
+        collection,
+        0,
+        op,
+    )?;
+    for sub in &subscriptions {
+        let mut map = crate::presentation::json_map! {
+            "event_id": deterministic_event_id(collection, op, lsn, op),
+            "op": op,
+            "collection": collection,
+            "ts": current_unix_ms(),
+            "lsn": lsn,
+            "tenant": crate::runtime::impl_core::current_tenant(),
+        };
+        map.insert(count_field.to_string(), JsonValue::Number(count as f64));
+        let payload = crate::json::to_vec(&JsonValue::Object(map))
+            .map_err(|err| RedDBError::Internal(format!("encode {op} event payload: {err}")))?;
+        runtime.enqueue_event_payload(&effective_queue_name(sub), Value::Json(payload))?;
+    }
+    Ok(())
 }
 
-/// Emit exactly one `truncate` event per enabled subscription.
-///
-/// Called from `execute_truncate` before the rows are wiped so the count is
-/// still accurate. Collections without any enabled subscription are a no-op.
 pub(crate) fn emit_truncate_event_for_collection(
     runtime: &crate::RedDBRuntime,
     collection: &str,
     entities_count: u64,
 ) -> crate::RedDBResult<()> {
-    let Some(contract) = runtime.db().collection_contract_arc(collection) else {
-        return Ok(());
-    };
-    let subscriptions: Vec<_> = contract
-        .subscriptions
-        .iter()
-        .filter(|s| s.enabled)
-        .cloned()
-        .collect();
-    if subscriptions.is_empty() {
-        return Ok(());
-    }
-    let lsn = runtime.cdc_emit(
-        crate::replication::cdc::ChangeOperation::Delete,
-        collection,
-        0,
-        "truncate",
-    )?;
-    for subscription in &subscriptions {
-        let payload = truncate_event_payload(collection, lsn, entities_count)?;
-        runtime.enqueue_event_payload(&effective_queue_name(subscription), Value::Json(payload))?;
-    }
-    Ok(())
+    emit_collection_lifecycle_event(runtime, collection, "truncate", "entities_count", entities_count)
 }
 
-/// Emit exactly one `collection_dropped` event per enabled subscription.
-///
-/// Called from the DROP path **before** the collection storage and contract
-/// are removed. The subscription entries are then stripped from the contract
-/// that will be persisted (they cease to be relevant once the source is
-/// gone), but the target queue is preserved so consumers can drain.
 pub(crate) fn emit_collection_dropped_event_for_collection(
     runtime: &crate::RedDBRuntime,
     collection: &str,
     final_entities_count: u64,
 ) -> crate::RedDBResult<()> {
-    let Some(contract) = runtime.db().collection_contract_arc(collection) else {
-        return Ok(());
-    };
-    let subscriptions: Vec<_> = contract
-        .subscriptions
-        .iter()
-        .filter(|s| s.enabled)
-        .cloned()
-        .collect();
-    if subscriptions.is_empty() {
-        return Ok(());
-    }
-    let lsn = runtime.cdc_emit(
-        crate::replication::cdc::ChangeOperation::Delete,
+    emit_collection_lifecycle_event(
+        runtime,
         collection,
-        0,
         "collection_dropped",
-    )?;
-    for subscription in &subscriptions {
-        let payload = collection_dropped_event_payload(collection, lsn, final_entities_count)?;
-        runtime.enqueue_event_payload(&effective_queue_name(subscription), Value::Json(payload))?;
-    }
-    Ok(())
-}
-
-fn truncate_event_payload(collection: &str, lsn: u64, entities_count: u64) -> RedDBResult<Vec<u8>> {
-    let mut object = JsonMap::new();
-    object.insert(
-        "event_id".to_string(),
-        JsonValue::String(deterministic_event_id(
-            collection, "truncate", lsn, "truncate",
-        )),
-    );
-    object.insert("op".to_string(), JsonValue::String("truncate".to_string()));
-    object.insert(
-        "collection".to_string(),
-        JsonValue::String(collection.to_string()),
-    );
-    object.insert(
-        "ts".to_string(),
-        JsonValue::Number(current_unix_ms() as f64),
-    );
-    object.insert("lsn".to_string(), JsonValue::Number(lsn as f64));
-    object.insert(
-        "tenant".to_string(),
-        crate::runtime::impl_core::current_tenant()
-            .map(JsonValue::String)
-            .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "entities_count".to_string(),
-        JsonValue::Number(entities_count as f64),
-    );
-    crate::json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| RedDBError::Internal(format!("encode truncate event payload: {err}")))
-}
-
-fn collection_dropped_event_payload(
-    collection: &str,
-    lsn: u64,
-    final_entities_count: u64,
-) -> RedDBResult<Vec<u8>> {
-    let mut object = JsonMap::new();
-    object.insert(
-        "event_id".to_string(),
-        JsonValue::String(deterministic_event_id(
-            collection,
-            "collection_dropped",
-            lsn,
-            "collection_dropped",
-        )),
-    );
-    object.insert(
-        "op".to_string(),
-        JsonValue::String("collection_dropped".to_string()),
-    );
-    object.insert(
-        "collection".to_string(),
-        JsonValue::String(collection.to_string()),
-    );
-    object.insert(
-        "ts".to_string(),
-        JsonValue::Number(current_unix_ms() as f64),
-    );
-    object.insert("lsn".to_string(), JsonValue::Number(lsn as f64));
-    object.insert(
-        "tenant".to_string(),
-        crate::runtime::impl_core::current_tenant()
-            .map(JsonValue::String)
-            .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "final_entities_count".to_string(),
-        JsonValue::Number(final_entities_count as f64),
-    );
-    crate::json::to_vec(&JsonValue::Object(object)).map_err(|err| {
-        RedDBError::Internal(format!("encode collection_dropped event payload: {err}"))
-    })
+        "final_entities_count",
+        final_entities_count,
+    )
 }
 
 // ── #297: WHERE filter evaluation ────────────────────────────────────────────
@@ -2329,53 +2060,6 @@ fn compare_json_to_store_value(
             }
         }
     }
-}
-
-fn delete_event_payload(
-    collection: &str,
-    id: u64,
-    lsn: u64,
-    kind: &str,
-    before: &JsonValue,
-    redact_fields: &[String],
-) -> RedDBResult<Vec<u8>> {
-    let mut object = JsonMap::new();
-    let id_json = JsonValue::Number(id as f64);
-    let subject_id_for_hash = json_id_for_hash(&id_json);
-    object.insert(
-        "event_id".to_string(),
-        JsonValue::String(deterministic_event_id(
-            collection,
-            &subject_id_for_hash,
-            lsn,
-            "delete",
-        )),
-    );
-    object.insert("op".to_string(), JsonValue::String("delete".to_string()));
-    object.insert(
-        "collection".to_string(),
-        JsonValue::String(collection.to_string()),
-    );
-    insert_event_item_identity(&mut object, id, kind);
-    object.insert("id".to_string(), id_json);
-    object.insert(
-        "ts".to_string(),
-        JsonValue::Number(current_unix_ms() as f64),
-    );
-    object.insert("lsn".to_string(), JsonValue::Number(lsn as f64));
-    object.insert(
-        "tenant".to_string(),
-        crate::runtime::impl_core::current_tenant()
-            .map(JsonValue::String)
-            .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "before".to_string(),
-        redact_json_object(before.clone(), redact_fields),
-    );
-    object.insert("after".to_string(), JsonValue::Null);
-    crate::json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| RedDBError::Internal(format!("encode delete event payload: {err}")))
 }
 
 #[cfg(test)]

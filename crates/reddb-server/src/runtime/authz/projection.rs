@@ -255,30 +255,8 @@ impl RedDBRuntime {
         self.collect_join_projection_columns(join, &projections, &mut by_table)?;
 
         for (table, columns) in by_table {
-            let query = TableQuery {
-                table,
-                source: None,
-                alias: None,
-                select_items: Vec::new(),
-                columns: columns.into_iter().map(Projection::Column).collect(),
-                where_expr: None,
-                filter: None,
-                group_by_exprs: Vec::new(),
-                group_by: Vec::new(),
-                having_expr: None,
-                having: None,
-                order_by: Vec::new(),
-                limit: None,
-                limit_param: None,
-                offset: None,
-                offset_param: None,
-                expand: None,
-                as_of: None,
-                sessionize: None,
-                distinct: false,
-                distinct_on: Vec::new(),
-                grouping_sets: Vec::new(),
-            };
+            let mut query = TableQuery::new(&table);
+            query.columns = columns.into_iter().map(Projection::Column).collect();
             self.check_table_column_projection_authz(&query, frame)?;
         }
         Ok(())

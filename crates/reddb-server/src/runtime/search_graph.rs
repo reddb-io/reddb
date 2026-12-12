@@ -622,321 +622,128 @@ impl RedDBRuntime {
 mod tests {
     use super::*;
     use crate::application::SearchContextInput;
+    use crate::storage::memory_pools::MemoryPool;
 
-    fn memory_fixture(
-        degree: usize,
-        payload_bytes: usize,
-        sealed: bool,
-    ) -> (RedDBRuntime, UnifiedEntity) {
-        let runtime = RedDBRuntime::with_options(
-            RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
-        )
-        .expect("runtime");
-        let store = runtime.db().store();
+    fn headroom(rt: &RedDBRuntime) -> u64 {
+        rt.refresh_memory_accounting();
+        rt.memory_budget().resolved_bytes - rt.memory_accounting().total_used_bytes()
+    }
+
+    fn reserve<'a>(rt: &'a RedDBRuntime, bytes: u64, label: &str) -> crate::runtime::memory_admission::MemoryReservation<'a> {
+        rt.admit_non_evictable_growth(MemoryPool::IndexMemory, label, bytes).expect(label)
+    }
+
+    fn seal_links(store: &crate::storage::unified::UnifiedStore, sealed: bool) {
+        if sealed {
+            store.get_collection("links").expect("collection").force_seal().expect("seal");
+        }
+    }
+
+    fn single_scored(seed: UnifiedEntity) -> HashMap<u64, (UnifiedEntity, f32, DiscoveryMethod, String)> {
+        HashMap::from([(seed.id.raw(), (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()))])
+    }
+
+    fn node(id: EntityId, label: &str, props: HashMap<String, Value>) -> UnifiedEntity {
+        UnifiedEntity::graph_node(id, label, "Node", props)
+    }
+
+    fn edge(id: EntityId, label: &str, from: impl Into<String>, to: impl Into<String>, props: HashMap<String, Value>) -> UnifiedEntity {
+        UnifiedEntity::graph_edge(id, label, from, to, 1.0, props)
+    }
+
+    fn memory_fixture(degree: usize, payload_bytes: usize, sealed: bool) -> (RedDBRuntime, UnifiedEntity) {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024)).expect("runtime");
+        let store = rt.db().store();
         store.get_or_create_collection("links");
-        let seed =
-            UnifiedEntity::graph_node(store.next_entity_id(), "seed", "Node", HashMap::new());
+        let seed = node(store.next_entity_id(), "seed", HashMap::new());
         store.insert("links", seed.clone()).expect("seed");
         for _ in 0..degree {
             let id = store.next_entity_id();
-            store
-                .insert(
-                    "links",
-                    UnifiedEntity::graph_node(
-                        id,
-                        "neighbor",
-                        "Node",
-                        HashMap::from([("body".into(), Value::text("x".repeat(payload_bytes)))]),
-                    ),
-                )
-                .expect("node");
-            store
-                .insert(
-                    "links",
-                    UnifiedEntity::graph_edge(
-                        store.next_entity_id(),
-                        "step",
-                        seed.id.raw().to_string(),
-                        id.raw().to_string(),
-                        1.0,
-                        HashMap::new(),
-                    ),
-                )
-                .expect("edge");
+            store.insert("links", node(id, "neighbor", HashMap::from([("body".into(), Value::text("x".repeat(payload_bytes)))]))).expect("node");
+            store.insert("links", edge(store.next_entity_id(), "step", seed.id.raw().to_string(), id.raw().to_string(), HashMap::new())).expect("edge");
         }
-        if sealed {
-            store
-                .get_collection("links")
-                .expect("collection")
-                .force_seal()
-                .expect("seal");
-        }
-        (runtime, seed)
+        seal_links(&store, sealed);
+        (rt, seed)
     }
 
     #[test]
     fn graph_memory_denies_high_degree_and_large_payload_then_releases_credits() {
-        use crate::storage::memory_pools::MemoryPool;
         for sealed in [false, true] {
             for (degree, payload, allowance) in [(2048, 0, 16 * 1024), (1, 256 * 1024, 64 * 1024)] {
-                let (runtime, seed) = memory_fixture(degree, payload, sealed);
-                runtime.refresh_memory_accounting();
-                let headroom = runtime.memory_budget().resolved_bytes
-                    - runtime.memory_accounting().total_used_bytes();
-                let held = runtime
-                    .admit_non_evictable_growth(
-                        MemoryPool::IndexMemory,
-                        "competing writer",
-                        headroom - allowance,
-                    )
-                    .expect("writer reservation");
-                let make_scored = || {
-                    HashMap::from([(
-                        seed.id.raw(),
-                        (
-                            seed.clone(),
-                            1.0,
-                            DiscoveryMethod::GlobalScan,
-                            "links".into(),
-                        ),
-                    )])
-                };
-                let mut scored = make_scored();
-                let error = runtime
-                    .search_context_expand_graph(
-                        &mut scored,
-                        None,
-                        1,
-                        1,
-                        0.0,
-                        &mut GraphMemory::new(&runtime),
-                        &mut HashMap::new(),
-                    )
-                    .expect_err("graph must fit");
-                assert!(error.to_string().contains("over budget"), "{error}");
-                assert_eq!(
-                    scored.len(),
-                    1,
-                    "preparation fails before publishing a neighbor"
-                );
-                let reclaimed = runtime
-                    .admit_non_evictable_growth(
-                        MemoryPool::IndexMemory,
-                        "failed query released all credits",
-                        allowance,
-                    )
-                    .expect("no leaked query credits");
+                let (rt, seed) = memory_fixture(degree, payload, sealed);
+                let hr = headroom(&rt);
+                let held = reserve(&rt, hr - allowance, "competing writer");
+                let mut scored = single_scored(seed.clone());
+                let err = rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut GraphMemory::new(&rt), &mut HashMap::new()).expect_err("graph must fit");
+                assert!(err.to_string().contains("over budget"), "{err}");
+                assert_eq!(scored.len(), 1);
+                let reclaimed = reserve(&rt, allowance, "failed query released all credits");
                 drop((reclaimed, held));
-                let mut memory = GraphMemory::new(&runtime);
-                let mut scored = make_scored();
-                assert_eq!(
-                    runtime
-                        .search_context_expand_graph(
-                            &mut scored,
-                            None,
-                            1,
-                            1,
-                            0.0,
-                            &mut memory,
-                            &mut HashMap::new()
-                        )
-                        .expect("retry"),
-                    1
-                );
-                assert_eq!(scored.len(), 2, "edge allowance is unchanged");
-                assert!(
-                    runtime
-                        .admit_non_evictable_growth(
-                            MemoryPool::IndexMemory,
-                            "results still owned",
-                            headroom
-                        )
-                        .is_err(),
-                    "query retains its reservation"
-                );
-                drop((scored, memory));
-                let _returned = runtime
-                    .admit_non_evictable_growth(MemoryPool::IndexMemory, "finished query", headroom)
-                    .expect("query completion returns credits");
+                let mut mem = GraphMemory::new(&rt);
+                let mut scored = single_scored(seed);
+                assert_eq!(rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut mem, &mut HashMap::new()).expect("retry"), 1);
+                assert_eq!(scored.len(), 2);
+                assert!(rt.admit_non_evictable_growth(MemoryPool::IndexMemory, "results still owned", hr).is_err());
+                drop((scored, mem));
+                let _returned = reserve(&rt, hr, "finished query");
             }
         }
     }
 
     #[test]
     fn graph_batches_reuse_payload_headroom_across_high_degree() {
-        use crate::storage::memory_pools::MemoryPool;
         for sealed in [false, true] {
-            let (runtime, seed) = memory_fixture(0, 0, false);
-            let store = runtime.db().store();
+            let (rt, seed) = memory_fixture(0, 0, false);
+            let store = rt.db().store();
             let neighbor_id = store.next_entity_id();
-            store
-                .insert(
-                    "links",
-                    UnifiedEntity::graph_node(neighbor_id, "neighbor", "Node", HashMap::new()),
-                )
-                .expect("neighbor");
+            store.insert("links", node(neighbor_id, "neighbor", HashMap::new())).expect("neighbor");
             let payload = Value::text("x".repeat(4096));
-            let edges = (0..2048)
-                .map(|_| {
-                    UnifiedEntity::graph_edge(
-                        store.next_entity_id(),
-                        "step",
-                        seed.id.raw().to_string(),
-                        neighbor_id.raw().to_string(),
-                        1.0,
-                        HashMap::from([("body".into(), payload.clone())]),
-                    )
-                })
-                .collect();
+            let edges = (0..2048).map(|_| edge(store.next_entity_id(), "step", seed.id.raw().to_string(), neighbor_id.raw().to_string(), HashMap::from([("body".into(), payload.clone())]))).collect();
             store.bulk_insert("links", edges).expect("parallel edges");
-            if sealed {
-                store
-                    .get_collection("links")
-                    .expect("collection")
-                    .force_seal()
-                    .expect("seal");
-            }
-            runtime.refresh_memory_accounting();
-            let headroom = runtime.memory_budget().resolved_bytes
-                - runtime.memory_accounting().total_used_bytes();
-            let held = runtime
-                .admit_non_evictable_growth(
-                    MemoryPool::IndexMemory,
-                    "competing query",
-                    headroom - 4 * 1024 * 1024,
-                )
-                .expect("leave bounded scratch");
-            let mut scored = HashMap::from([(
-                seed.id.raw(),
-                (
-                    seed.clone(),
-                    1.0,
-                    DiscoveryMethod::GlobalScan,
-                    "links".into(),
-                ),
-            )]);
-            let mut memory = GraphMemory::new(&runtime);
-            assert_eq!(
-                runtime
-                    .search_context_expand_graph(
-                        &mut scored,
-                        None,
-                        1,
-                        1,
-                        0.0,
-                        &mut memory,
-                        &mut HashMap::new()
-                    )
-                    .expect("batch payloads must reuse headroom"),
-                1
-            );
+            seal_links(&store, sealed);
+            let hr = headroom(&rt);
+            let held = reserve(&rt, hr - 4 * 1024 * 1024, "competing query");
+            let mut scored = single_scored(seed);
+            let mut mem = GraphMemory::new(&rt);
+            assert_eq!(rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut mem, &mut HashMap::new()).expect("reuse"), 1);
             assert_eq!(scored.len(), 2);
             assert!(scored.contains_key(&neighbor_id.raw()));
-            drop((scored, memory, held));
-            let _returned = runtime
-                .admit_non_evictable_growth(
-                    MemoryPool::IndexMemory,
-                    "all query credits returned",
-                    headroom,
-                )
-                .expect("no leaked batch credits");
+            drop((scored, mem, held));
+            let _returned = reserve(&rt, hr, "all query credits returned");
         }
     }
 
     #[test]
     fn graph_ordered_dedup_preserves_visible_collection_precedence_across_batches() {
         for mode in ["hidden", "denied", "visible"] {
-            let (runtime, _) = memory_fixture(0, 0, false);
-            let store = runtime.db().store();
-            for collection in ["earlier_edges", "later_edges", "nodes"] {
-                store.get_or_create_collection(collection);
-            }
-            for id in [100, 200, 300] {
-                store
-                    .insert(
-                        "nodes",
-                        UnifiedEntity::graph_node(
-                            EntityId::new(id),
-                            "node",
-                            "Node",
-                            HashMap::new(),
-                        ),
-                    )
-                    .expect("node");
-            }
+            let (rt, _) = memory_fixture(0, 0, false);
+            let store = rt.db().store();
+            for c in ["earlier_edges", "later_edges", "nodes"] { store.get_or_create_collection(c); }
+            for id in [100, 200, 300] { store.insert("nodes", node(EntityId::new(id), "node", HashMap::new())).expect("node"); }
             for id in 1..=255 {
-                let mut edge = UnifiedEntity::graph_edge(
-                    EntityId::new(id),
-                    "hidden",
-                    "100",
-                    "200",
-                    1.0,
-                    HashMap::new(),
-                );
-                edge.xmax = 1;
-                store.insert("earlier_edges", edge).expect("hidden prefix");
+                let mut e = edge(EntityId::new(id), "hidden", "100", "200", HashMap::new());
+                e.xmax = 1;
+                store.insert("earlier_edges", e).expect("hidden prefix");
             }
-            let mut first = UnifiedEntity::graph_edge(
-                EntityId::new(1000),
-                "earlier_edges",
-                "100",
-                "200",
-                1.0,
-                HashMap::new(),
-            );
-            if mode == "hidden" {
-                first.xmax = 1;
-            }
-            store
-                .insert("earlier_edges", first)
-                .expect("first copy at batch boundary");
-            store
-                .insert(
-                    "later_edges",
-                    UnifiedEntity::graph_edge(
-                        EntityId::new(1000),
-                        "later_edges",
-                        "100",
-                        "300",
-                        1.0,
-                        HashMap::new(),
-                    ),
-                )
-                .expect("later copy");
+            let mut first = edge(EntityId::new(1000), "earlier_edges", "100", "200", HashMap::new());
+            if mode == "hidden" { first.xmax = 1; }
+            store.insert("earlier_edges", first).expect("first");
+            store.insert("later_edges", edge(EntityId::new(1000), "later_edges", "100", "300", HashMap::new())).expect("later");
             if mode == "denied" {
-                for query in [
-                    "CREATE POLICY edges ON EDGES OF earlier_edges USING (false)",
-                    "ALTER TABLE earlier_edges ENABLE ROW LEVEL SECURITY",
-                ] {
-                    runtime
-                        .execute_query(query)
-                        .expect("deny first visible copy");
+                for q in ["CREATE POLICY edges ON EDGES OF earlier_edges USING (false)", "ALTER TABLE earlier_edges ENABLE ROW LEVEL SECURITY"] {
+                    rt.execute_query(q).expect("policy");
                 }
             }
-            let mut memory = GraphMemory::new(&runtime);
-            let mut hydrated = HashMap::new();
-            let mut policies = HashMap::new();
+            let mut mem = GraphMemory::new(&rt);
+            let (mut hydrated, mut policies) = (HashMap::new(), HashMap::new());
             let mut graph = SearchGraphRead {
-                runtime: &runtime,
-                store: store.as_ref(),
-                snapshot: None,
+                runtime: &rt, store: store.as_ref(), snapshot: None,
                 collections: vec!["earlier_edges".into(), "later_edges".into(), "nodes".into()],
-                nodes: HashMap::new(),
-                endpoints: HashMap::new(),
-                adjacency: HashMap::new(),
+                nodes: HashMap::new(), endpoints: HashMap::new(), adjacency: HashMap::new(),
             };
-            let neighbors = graph
-                .neighbors("100", 1, &mut hydrated, &mut memory, &mut policies)
-                .expect("ordered read");
-            let actual: Vec<_> = neighbors
-                .iter()
-                .map(|neighbor| neighbor.logical_id.as_str())
-                .collect();
-            let expected = match mode {
-                "hidden" => vec!["300"],
-                "denied" => vec![],
-                _ => vec!["200"],
-            };
+            let neighbors = graph.neighbors("100", 1, &mut hydrated, &mut mem, &mut policies).expect("ordered read");
+            let actual: Vec<_> = neighbors.iter().map(|n| n.logical_id.as_str()).collect();
+            let expected = match mode { "hidden" => vec!["300"], "denied" => vec![], _ => vec!["200"] };
             assert_eq!(actual, expected, "first copy is {mode}");
         }
     }
@@ -944,76 +751,22 @@ mod tests {
     #[test]
     fn graph_ordered_dedup_counts_alias_edges_once_and_parallel_edges_separately() {
         for sealed in [false, true] {
-            let (runtime, _) = memory_fixture(0, 0, false);
-            let store = runtime.db().store();
-            let seed =
-                UnifiedEntity::graph_node(EntityId::new(100), "source", "Node", HashMap::new());
+            let (rt, _) = memory_fixture(0, 0, false);
+            let store = rt.db().store();
+            let seed = node(EntityId::new(100), "source", HashMap::new());
             store.insert("links", seed.clone()).expect("source");
-            let mut alias =
-                UnifiedEntity::graph_node(EntityId::new(101), "old source", "Node", HashMap::new());
+            let mut alias = node(EntityId::new(101), "old source", HashMap::new());
             alias.set_logical_id(EntityId::new(100));
             alias.xmax = 1;
-            store.insert("links", alias).expect("retained alias");
-            for id in [200, 300] {
-                store
-                    .insert(
-                        "links",
-                        UnifiedEntity::graph_node(
-                            EntityId::new(id),
-                            "neighbor",
-                            "Node",
-                            HashMap::new(),
-                        ),
-                    )
-                    .expect("destination");
-            }
+            store.insert("links", alias).expect("alias");
+            for id in [200, 300] { store.insert("links", node(EntityId::new(id), "neighbor", HashMap::new())).expect("dest"); }
             for (id, to) in [(2000, "101"), (2001, "200"), (2002, "200"), (2003, "300")] {
-                store
-                    .insert(
-                        "links",
-                        UnifiedEntity::graph_edge(
-                            EntityId::new(id),
-                            "step",
-                            "100",
-                            to,
-                            1.0,
-                            HashMap::new(),
-                        ),
-                    )
-                    .expect("edge");
+                store.insert("links", edge(EntityId::new(id), "step", "100", to, HashMap::new())).expect("edge");
             }
-            if sealed {
-                store
-                    .get_collection("links")
-                    .expect("collection")
-                    .force_seal()
-                    .expect("seal");
-            }
-            for (max_edges, expected) in [
-                (2, vec![100, 200]),
-                (3, vec![100, 200]),
-                (4, vec![100, 200, 300]),
-            ] {
-                let mut scored = HashMap::from([(
-                    100,
-                    (
-                        seed.clone(),
-                        1.0,
-                        DiscoveryMethod::GlobalScan,
-                        "links".into(),
-                    ),
-                )]);
-                runtime
-                    .search_context_expand_graph(
-                        &mut scored,
-                        None,
-                        1,
-                        max_edges,
-                        0.0,
-                        &mut GraphMemory::new(&runtime),
-                        &mut HashMap::new(),
-                    )
-                    .expect("alias-aware expansion");
+            seal_links(&store, sealed);
+            for (max_edges, expected) in [(2, vec![100, 200]), (3, vec![100, 200]), (4, vec![100, 200, 300])] {
+                let mut scored = single_scored(seed.clone());
+                rt.search_context_expand_graph(&mut scored, None, 1, max_edges, 0.0, &mut GraphMemory::new(&rt), &mut HashMap::new()).expect("expand");
                 let mut actual: Vec<_> = scored.keys().copied().collect();
                 actual.sort_unstable();
                 assert_eq!(actual, expected, "allowance {max_edges}, sealed {sealed}");
@@ -1023,856 +776,311 @@ mod tests {
 
     #[test]
     fn graph_ordered_dedup_fits_high_degree_without_an_id_set() {
-        use crate::storage::memory_pools::MemoryPool;
         for sealed in [false, true] {
-            let (runtime, _) = memory_fixture(0, 0, false);
-            let store = runtime.db().store();
-            let seed =
-                UnifiedEntity::graph_node(EntityId::new(100), "source", "Node", HashMap::new());
-            store
-                .insert("links", seed.clone())
-                .expect("explicit source");
-            store
-                .insert(
-                    "links",
-                    UnifiedEntity::graph_node(
-                        EntityId::new(200),
-                        "destination",
-                        "Node",
-                        HashMap::new(),
-                    ),
-                )
-                .expect("destination");
-            let edges = (1000..33768)
-                .map(|id| {
-                    UnifiedEntity::graph_edge(
-                        EntityId::new(id),
-                        "step",
-                        "100",
-                        "200",
-                        1.0,
-                        HashMap::new(),
-                    )
-                })
-                .collect();
-            store
-                .bulk_insert("links", edges)
-                .expect("32768 parallel edges");
-            if sealed {
-                store
-                    .get_collection("links")
-                    .expect("collection")
-                    .force_seal()
-                    .expect("seal");
-            }
-            runtime.refresh_memory_accounting();
-            let headroom = runtime.memory_budget().resolved_bytes
-                - runtime.memory_accounting().total_used_bytes();
-            let held = runtime
-                .admit_non_evictable_growth(
-                    MemoryPool::IndexMemory,
-                    "competing query",
-                    headroom - 512 * 1024,
-                )
-                .expect("leave merge scratch");
-            let mut scored = HashMap::from([(
-                100,
-                (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
-            )]);
-            let mut memory = GraphMemory::new(&runtime);
-            assert_eq!(
-                runtime
-                    .search_context_expand_graph(
-                        &mut scored,
-                        None,
-                        1,
-                        1,
-                        0.0,
-                        &mut memory,
-                        &mut HashMap::new(),
-                    )
-                    .expect("deduplication must not retain every incident ID"),
-                1
-            );
+            let (rt, _) = memory_fixture(0, 0, false);
+            let store = rt.db().store();
+            let seed = node(EntityId::new(100), "source", HashMap::new());
+            store.insert("links", seed.clone()).expect("source");
+            store.insert("links", node(EntityId::new(200), "destination", HashMap::new())).expect("dest");
+            let edges = (1000..33768).map(|id| edge(EntityId::new(id), "step", "100", "200", HashMap::new())).collect();
+            store.bulk_insert("links", edges).expect("32768 parallel edges");
+            seal_links(&store, sealed);
+            let hr = headroom(&rt);
+            let held = reserve(&rt, hr - 512 * 1024, "competing query");
+            let mut scored = single_scored(seed);
+            let mut mem = GraphMemory::new(&rt);
+            assert_eq!(rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut mem, &mut HashMap::new()).expect("dedup"), 1);
             assert_eq!(scored.len(), 2);
             assert!(scored.contains_key(&200));
-            drop((scored, memory, held));
-            let _returned = runtime
-                .admit_non_evictable_growth(
-                    MemoryPool::IndexMemory,
-                    "all query credits returned",
-                    headroom,
-                )
-                .expect("no leaked merge credits");
+            drop((scored, mem, held));
+            let _returned = reserve(&rt, hr, "all query credits returned");
         }
     }
 
     #[test]
     fn graph_candidate_selection_fits_high_degree_and_skips_unselected_payloads() {
-        use crate::storage::memory_pools::MemoryPool;
         for sealed in [false, true] {
-            let (runtime, _) = memory_fixture(0, 0, false);
-            let store = runtime.db().store();
-            let seed =
-                UnifiedEntity::graph_node(EntityId::new(100), "seed", "Node", HashMap::new());
-            store
-                .insert("links", seed.clone())
-                .expect("explicit source identity");
+            let (rt, _) = memory_fixture(0, 0, false);
+            let store = rt.db().store();
+            let seed = node(EntityId::new(100), "seed", HashMap::new());
+            store.insert("links", seed.clone()).expect("source");
             for (id, payload) in [(9, 2 * 1024 * 1024), (10, 0)] {
-                store
-                    .insert(
-                        "links",
-                        UnifiedEntity::graph_node(
-                            EntityId::new(id),
-                            "neighbor",
-                            "Node",
-                            HashMap::from([("body".into(), Value::text("x".repeat(payload)))]),
-                        ),
-                    )
-                    .expect("node");
+                store.insert("links", node(EntityId::new(id), "neighbor", HashMap::from([("body".into(), Value::text("x".repeat(payload)))]))).expect("node");
             }
-            let edges = (0..8192)
-                .map(|index| {
-                    UnifiedEntity::graph_edge(
-                        EntityId::new(1000 + index),
-                        "step",
-                        seed.id.raw().to_string(),
-                        if index == 8191 { "10" } else { "9" },
-                        1.0,
-                        HashMap::new(),
-                    )
-                })
-                .collect();
-            store
-                .bulk_insert("links", edges)
-                .expect("parallel edges with late lexical winner");
-            if sealed {
-                store
-                    .get_collection("links")
-                    .expect("collection")
-                    .force_seal()
-                    .expect("seal");
-            }
-            runtime.refresh_memory_accounting();
-            let headroom = runtime.memory_budget().resolved_bytes
-                - runtime.memory_accounting().total_used_bytes();
-            let held = runtime
-                .admit_non_evictable_growth(
-                    MemoryPool::IndexMemory,
-                    "competing query",
-                    headroom - 1024 * 1024,
-                )
-                .expect("leave candidate scratch");
-            let mut scored = HashMap::from([(
-                seed.id.raw(),
-                (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
-            )]);
-            let mut memory = GraphMemory::new(&runtime);
-            assert_eq!(
-                runtime
-                    .search_context_expand_graph(
-                        &mut scored,
-                        None,
-                        1,
-                        1,
-                        0.0,
-                        &mut memory,
-                        &mut HashMap::new(),
-                    )
-                    .expect("bounded selection must fit without cloning the unselected payload"),
-                1
-            );
+            let edges = (0..8192).map(|i| edge(EntityId::new(1000 + i), "step", seed.id.raw().to_string(), if i == 8191 { "10" } else { "9" }, HashMap::new())).collect();
+            store.bulk_insert("links", edges).expect("parallel edges");
+            seal_links(&store, sealed);
+            let hr = headroom(&rt);
+            let held = reserve(&rt, hr - 1024 * 1024, "competing query");
+            let mut scored = single_scored(seed);
+            let mut mem = GraphMemory::new(&rt);
+            assert_eq!(rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut mem, &mut HashMap::new()).expect("select"), 1);
             assert_eq!(scored.len(), 2);
-            assert!(scored.contains_key(&10));
-            assert!(!scored.contains_key(&9));
-            drop((scored, memory, held));
-            let _returned = runtime
-                .admit_non_evictable_growth(
-                    MemoryPool::IndexMemory,
-                    "all query credits returned",
-                    headroom,
-                )
-                .expect("no leaked candidate credits");
+            assert!(scored.contains_key(&10) && !scored.contains_key(&9));
+            drop((scored, mem, held));
+            let _returned = reserve(&rt, hr, "all query credits returned");
         }
     }
 
     #[test]
     fn graph_candidate_eviction_reuses_authorized_payload_credits() {
-        use crate::storage::memory_pools::MemoryPool;
         for sealed in [false, true] {
             for (degree, payload) in [(64, 32 * 1024), (1, 200 * 1024)] {
-                let (runtime, _) = memory_fixture(0, 0, false);
-                let store = runtime.db().store();
-                let seed =
-                    UnifiedEntity::graph_node(EntityId::new(100), "seed", "Node", HashMap::new());
-                store
-                    .insert("links", seed.clone())
-                    .expect("explicit source identity");
-                for index in 0..degree {
-                    let id = 10000 + degree - 1 - index;
-                    store
-                        .insert(
-                            "links",
-                            UnifiedEntity::graph_node(
-                                EntityId::new(id),
-                                "neighbor",
-                                "Node",
-                                HashMap::from([
-                                    ("body".into(), Value::text("x".repeat(payload))),
-                                    ("allowed".into(), Value::Boolean(id % 3 != 0)),
-                                ]),
-                            ),
-                        )
-                        .expect("node");
-                    store
-                        .insert(
-                            "links",
-                            UnifiedEntity::graph_edge(
-                                EntityId::new(20000 + index),
-                                "step",
-                                seed.id.raw().to_string(),
-                                id.to_string(),
-                                1.0,
-                                HashMap::new(),
-                            ),
-                        )
-                        .expect("edge with increasingly competitive destination");
+                let (rt, _) = memory_fixture(0, 0, false);
+                let store = rt.db().store();
+                let seed = node(EntityId::new(100), "seed", HashMap::new());
+                store.insert("links", seed.clone()).expect("source");
+                for i in 0..degree {
+                    let id = 10000 + degree - 1 - i;
+                    store.insert("links", node(EntityId::new(id), "neighbor", HashMap::from([
+                        ("body".into(), Value::text("x".repeat(payload))),
+                        ("allowed".into(), Value::Boolean(id % 3 != 0)),
+                    ]))).expect("node");
+                    store.insert("links", edge(EntityId::new(20000 + i), "step", seed.id.raw().to_string(), id.to_string(), HashMap::new())).expect("edge");
                 }
-                for query in [
-                "CREATE POLICY nodes ON NODES OF links USING (label = 'seed' OR properties.allowed = true)",
-                "CREATE POLICY edges ON EDGES OF links USING (true)",
-                "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
-            ] {
-                runtime.execute_query(query).expect("policy");
-            }
-                if sealed {
-                    store
-                        .get_collection("links")
-                        .expect("collection")
-                        .force_seal()
-                        .expect("seal");
-                }
-                runtime.refresh_memory_accounting();
-                let headroom = runtime.memory_budget().resolved_bytes
-                    - runtime.memory_accounting().total_used_bytes();
-                let held = runtime
-                    .admit_non_evictable_growth(
-                        MemoryPool::IndexMemory,
-                        "competing query",
-                        headroom - 512 * 1024,
-                    )
-                    .expect("leave replacement scratch");
-                let mut scored = HashMap::from([(
-                    seed.id.raw(),
-                    (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
-                )]);
-                let mut memory = GraphMemory::new(&runtime);
-                assert_eq!(
-                    runtime
-                        .search_context_expand_graph(
-                            &mut scored,
-                            None,
-                            1,
-                            1,
-                            0.0,
-                            &mut memory,
-                            &mut HashMap::new(),
-                        )
-                        .expect("displaced policy payloads must release credits"),
-                    1
-                );
+                for q in [
+                    "CREATE POLICY nodes ON NODES OF links USING (label = 'seed' OR properties.allowed = true)",
+                    "CREATE POLICY edges ON EDGES OF links USING (true)",
+                    "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
+                ] { rt.execute_query(q).expect("policy"); }
+                seal_links(&store, sealed);
+                let hr = headroom(&rt);
+                let held = reserve(&rt, hr - 512 * 1024, "competing query");
+                let mut scored = single_scored(seed);
+                let mut mem = GraphMemory::new(&rt);
+                assert_eq!(rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut mem, &mut HashMap::new()).expect("evict"), 1);
                 assert_eq!(scored.len(), 2);
                 assert!(scored.contains_key(&10000));
-                drop((scored, memory, held));
-                let _returned = runtime
-                    .admit_non_evictable_growth(
-                        MemoryPool::IndexMemory,
-                        "all query credits returned",
-                        headroom,
-                    )
-                    .expect("no leaked policy payload credits");
+                drop((scored, mem, held));
+                let _returned = reserve(&rt, hr, "all query credits returned");
             }
         }
     }
 
     #[test]
     fn graph_candidate_policy_change_cannot_return_a_truncated_success() {
-        let (runtime, _) = memory_fixture(0, 0, false);
-        let store = runtime.db().store();
-        store
-            .insert(
-                "links",
-                UnifiedEntity::graph_node(EntityId::new(11), "destination", "Node", HashMap::new()),
-            )
-            .expect("destination");
+        let (rt, _) = memory_fixture(0, 0, false);
+        let store = rt.db().store();
+        store.insert("links", node(EntityId::new(11), "destination", HashMap::new())).expect("dest");
         let graph = SearchGraphRead {
-            runtime: &runtime,
-            store: store.as_ref(),
-            snapshot: None,
-            collections: vec!["links".into()],
-            nodes: HashMap::new(),
-            endpoints: HashMap::new(),
-            adjacency: HashMap::new(),
+            runtime: &rt, store: store.as_ref(), snapshot: None, collections: vec!["links".into()],
+            nodes: HashMap::new(), endpoints: HashMap::new(), adjacency: HashMap::new(),
         };
-        let mut memory = GraphMemory::new(&runtime);
-        let mut selection = SearchGraphSelection::new(1, &memory);
-        selection.admit_slot().expect("candidate slot");
-        let mut candidate_memory = memory.scratch();
-        candidate_memory.entry::<()>(45).expect("candidate strings");
-        let mut hydrated = HashMap::new();
-        let mut policies = HashMap::new();
-        selection
-            .consider(
-                &graph,
-                SearchGraphCandidate {
-                    neighbor: SearchGraphNeighbor {
-                        logical_id: "11".into(),
-                        edge_id: 1000,
-                        collection: "links".into(),
-                        physical_id: EntityId::new(11),
-                    },
-                    _memory: candidate_memory,
-                },
-                EntityId::new(1000),
-                &mut hydrated,
-                &mut memory,
-                &mut policies,
-            )
-            .expect("unrestricted candidate");
-        for query in [
-            "CREATE POLICY nodes ON NODES OF links USING (false)",
-            "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
-        ] {
-            runtime
-                .execute_query(query)
-                .expect("concurrent policy change");
+        let mut mem = GraphMemory::new(&rt);
+        let mut sel = SearchGraphSelection::new(1, &mem);
+        sel.admit_slot().expect("slot");
+        let mut cm = mem.scratch();
+        cm.entry::<()>(45).expect("strings");
+        let (mut hydrated, mut policies) = (HashMap::new(), HashMap::new());
+        sel.consider(&graph, SearchGraphCandidate {
+            neighbor: SearchGraphNeighbor { logical_id: "11".into(), edge_id: 1000, collection: "links".into(), physical_id: EntityId::new(11) },
+            _memory: cm,
+        }, EntityId::new(1000), &mut hydrated, &mut mem, &mut policies).expect("unrestricted");
+        for q in ["CREATE POLICY nodes ON NODES OF links USING (false)", "ALTER TABLE links ENABLE ROW LEVEL SECURITY"] {
+            rt.execute_query(q).expect("policy");
         }
-        let error = selection
-            .finish(&graph, &mut hydrated, &mut memory, &mut policies)
-            .err()
-            .expect("invalidated prefix must fail");
-        assert!(error.to_string().contains("graph candidate changed"));
+        let err = sel.finish(&graph, &mut hydrated, &mut mem, &mut policies).err().expect("invalidated prefix");
+        assert!(err.to_string().contains("graph candidate changed"));
         assert!(hydrated.is_empty());
     }
 
     #[test]
     fn graph_cached_adjacency_preserves_authorized_edge_allowance() {
         for sealed in [false, true] {
-            let (runtime, _) = memory_fixture(0, 0, false);
-            let store = runtime.db().store();
+            let (rt, _) = memory_fixture(0, 0, false);
+            let store = rt.db().store();
             let mut seeds = HashMap::new();
             for (id, allowed) in [(2, true), (10, false), (11, true), (100, true), (200, true)] {
-                let entity = UnifiedEntity::graph_node(
-                    EntityId::new(id),
-                    "node",
-                    "Node",
-                    HashMap::from([("allowed".into(), Value::Boolean(allowed))]),
-                );
+                let entity = node(EntityId::new(id), "node", HashMap::from([("allowed".into(), Value::Boolean(allowed))]));
                 store.insert("links", entity.clone()).expect("node");
-                if id >= 100 {
-                    seeds.insert(
-                        id,
-                        (entity, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
-                    );
-                }
+                if id >= 100 { seeds.insert(id, (entity, 1.0, DiscoveryMethod::GlobalScan, "links".into())); }
             }
-            // Physical order differs from lexical logical order. The denied
-            // endpoint sorts first, then the self-loop, two parallel edges,
-            // and node 2 (which sorts after node 11).
-            for (index, (from, to)) in [
-                (100, 2),
-                (100, 11),
-                (100, 10),
-                (100, 11),
-                (100, 100),
-                (200, 100),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                store
-                    .insert(
-                        "links",
-                        UnifiedEntity::graph_edge(
-                            EntityId::new(1000 + u64::try_from(index).expect("small edge index")),
-                            "step",
-                            from.to_string(),
-                            to.to_string(),
-                            1.0,
-                            HashMap::new(),
-                        ),
-                    )
-                    .expect("edge");
+            for (i, (from, to)) in [(100, 2), (100, 11), (100, 10), (100, 11), (100, 100), (200, 100)].into_iter().enumerate() {
+                store.insert("links", edge(EntityId::new(1000 + i as u64), "step", from.to_string(), to.to_string(), HashMap::new())).expect("edge");
             }
-            for query in [
+            for q in [
                 "CREATE POLICY nodes ON NODES OF links USING (properties.allowed = true)",
                 "CREATE POLICY edges ON EDGES OF links USING (true)",
                 "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
-            ] {
-                runtime.execute_query(query).expect("policy");
-            }
-            if sealed {
-                store
-                    .get_collection("links")
-                    .expect("collection")
-                    .force_seal()
-                    .expect("seal");
-            }
-            for (max_edges, expected) in [
-                (1, vec![100, 200]),
-                (2, vec![11, 100, 200]),
-                (3, vec![11, 100, 200]),
-                (4, vec![2, 11, 100, 200]),
-            ] {
+            ] { rt.execute_query(q).expect("policy"); }
+            seal_links(&store, sealed);
+            for (max_edges, expected) in [(1, vec![100, 200]), (2, vec![11, 100, 200]), (3, vec![11, 100, 200]), (4, vec![2, 11, 100, 200])] {
                 let mut scored = seeds.clone();
-                runtime
-                    .search_context_expand_graph(
-                        &mut scored,
-                        None,
-                        2,
-                        max_edges,
-                        0.0,
-                        &mut GraphMemory::new(&runtime),
-                        &mut HashMap::new(),
-                    )
-                    .expect("ordered expansion with cached source revisits");
+                rt.search_context_expand_graph(&mut scored, None, 2, max_edges, 0.0, &mut GraphMemory::new(&rt), &mut HashMap::new()).expect("expand");
                 let mut actual: Vec<_> = scored.keys().copied().collect();
                 actual.sort_unstable();
-                assert_eq!(
-                    actual, expected,
-                    "edge allowance {max_edges}, sealed {sealed}"
-                );
-                for id in [100, 200] {
-                    assert!(matches!(scored[&id].2, DiscoveryMethod::GlobalScan));
-                }
-                if max_edges >= 2 {
-                    assert_eq!(scored[&11].1, 0.7);
-                }
+                assert_eq!(actual, expected, "allowance {max_edges}, sealed {sealed}");
+                for id in [100, 200] { assert!(matches!(scored[&id].2, DiscoveryMethod::GlobalScan)); }
+                if max_edges >= 2 { assert_eq!(scored[&11].1, 0.7); }
             }
         }
     }
 
     #[test]
     fn graph_adjacency_reuses_headroom_across_high_degree_seeds() {
-        use crate::storage::memory_pools::MemoryPool;
         for sealed in [false, true] {
-            let (runtime, _) = memory_fixture(0, 0, false);
-            let store = runtime.db().store();
-            let mut scored = HashMap::new();
-            let mut expected = Vec::new();
+            let (rt, _) = memory_fixture(0, 0, false);
+            let store = rt.db().store();
+            let (mut scored, mut expected) = (HashMap::new(), Vec::new());
             for _ in 0..8 {
-                let seed = UnifiedEntity::graph_node(
-                    store.next_entity_id(),
-                    "source",
-                    "Node",
-                    HashMap::new(),
-                );
-                let neighbor = UnifiedEntity::graph_node(
-                    store.next_entity_id(),
-                    "destination",
-                    "Node",
-                    HashMap::new(),
-                );
+                let seed = node(store.next_entity_id(), "source", HashMap::new());
+                let neighbor = node(store.next_entity_id(), "destination", HashMap::new());
                 store.insert("links", seed.clone()).expect("source");
-                store
-                    .insert("links", neighbor.clone())
-                    .expect("destination");
-                let edges = (0..2048)
-                    .map(|_| {
-                        UnifiedEntity::graph_edge(
-                            store.next_entity_id(),
-                            "step",
-                            seed.id.raw().to_string(),
-                            neighbor.id.raw().to_string(),
-                            1.0,
-                            HashMap::new(),
-                        )
-                    })
-                    .collect();
-                store.bulk_insert("links", edges).expect("parallel edges");
+                store.insert("links", neighbor.clone()).expect("dest");
+                let edges = (0..2048).map(|_| edge(store.next_entity_id(), "step", seed.id.raw().to_string(), neighbor.id.raw().to_string(), HashMap::new())).collect();
+                store.bulk_insert("links", edges).expect("edges");
                 expected.push(neighbor.id.raw());
-                scored.insert(
-                    seed.id.raw(),
-                    (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
-                );
+                scored.insert(seed.id.raw(), (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()));
             }
-            if sealed {
-                store
-                    .get_collection("links")
-                    .expect("collection")
-                    .force_seal()
-                    .expect("seal");
-            }
-            runtime.refresh_memory_accounting();
-            let headroom = runtime.memory_budget().resolved_bytes
-                - runtime.memory_accounting().total_used_bytes();
-            let held = runtime
-                .admit_non_evictable_growth(
-                    MemoryPool::IndexMemory,
-                    "competing query",
-                    headroom - 2 * 1024 * 1024,
-                )
-                .expect("leave adjacency scratch");
-            let mut memory = GraphMemory::new(&runtime);
-            assert_eq!(
-                runtime
-                    .search_context_expand_graph(
-                        &mut scored,
-                        None,
-                        1,
-                        1,
-                        0.0,
-                        &mut memory,
-                        &mut HashMap::new(),
-                    )
-                    .expect("discarded adjacency must release query credits"),
-                8
-            );
+            seal_links(&store, sealed);
+            let hr = headroom(&rt);
+            let held = reserve(&rt, hr - 2 * 1024 * 1024, "competing query");
+            let mut mem = GraphMemory::new(&rt);
+            assert_eq!(rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut mem, &mut HashMap::new()).expect("reuse"), 8);
             assert_eq!(scored.len(), 16);
             assert!(expected.iter().all(|id| scored.contains_key(id)));
-            drop((scored, memory, held));
-            let _returned = runtime
-                .admit_non_evictable_growth(
-                    MemoryPool::IndexMemory,
-                    "all query credits returned",
-                    headroom,
-                )
-                .expect("no leaked adjacency credits");
+            drop((scored, mem, held));
+            let _returned = reserve(&rt, hr, "all query credits returned");
         }
     }
 
     #[test]
     fn graph_batch_scopes_share_small_query_headroom() {
-        use crate::storage::memory_pools::MemoryPool;
         for allowance in [64 * 1024, 130 * 1024] {
-            let (runtime, seed) = memory_fixture(1, 0, false);
-            runtime.refresh_memory_accounting();
-            let headroom = runtime.memory_budget().resolved_bytes
-                - runtime.memory_accounting().total_used_bytes();
-            let held = runtime
-                .admit_non_evictable_growth(
-                    MemoryPool::IndexMemory,
-                    "other query",
-                    headroom - allowance,
-                )
-                .expect("small query allowance");
-            let mut scored = HashMap::from([(
-                seed.id.raw(),
-                (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
-            )]);
-            assert_eq!(
-                runtime
-                    .search_context_expand_graph(
-                        &mut scored,
-                        None,
-                        1,
-                        1,
-                        0.0,
-                        &mut GraphMemory::new(&runtime),
-                        &mut HashMap::new()
-                    )
-                    .expect("nested scopes share credits"),
-                1
-            );
+            let (rt, seed) = memory_fixture(1, 0, false);
+            let held = reserve(&rt, headroom(&rt) - allowance, "other query");
+            let mut scored = single_scored(seed);
+            assert_eq!(rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut GraphMemory::new(&rt), &mut HashMap::new()).expect("nested"), 1);
             drop((scored, held));
         }
     }
 
     #[test]
     fn graph_scratch_unwind_refunds_query_credits_without_releasing_active_scopes() {
-        use crate::storage::memory_pools::MemoryPool;
-        let (runtime, _) = memory_fixture(0, 0, false);
-        runtime.refresh_memory_accounting();
-        let headroom =
-            runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();
-        let held = runtime
-            .admit_non_evictable_growth(
-                MemoryPool::IndexMemory,
-                "other operation",
-                headroom - 64 * 1024,
-            )
-            .expect("query allowance");
-        let mut memory = GraphMemory::new(&runtime);
-        memory.admit(16 * 1024).expect("retained results");
-        let mut active = memory.scratch();
-        active.admit(16 * 1024).expect("live temporary buffer");
+        let (rt, _) = memory_fixture(0, 0, false);
+        let hr = headroom(&rt);
+        let held = reserve(&rt, hr - 64 * 1024, "other operation");
+        let mut mem = GraphMemory::new(&rt);
+        mem.admit(16 * 1024).expect("retained");
+        let mut active = mem.scratch();
+        active.admit(16 * 1024).expect("active");
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut temporary = memory.scratch();
-            temporary.admit(32 * 1024).expect("remaining credits");
-            assert!(
-                memory.admit(1).is_err(),
-                "active temporary credits cannot be reused"
-            );
+            let mut temp = mem.scratch();
+            temp.admit(32 * 1024).expect("remaining");
+            assert!(mem.admit(1).is_err());
             panic!("cancel temporary work");
         }));
         assert!(failed.is_err());
-        memory
-            .admit(32 * 1024)
-            .expect("only unwound scope credits return");
-        assert!(memory.admit(1).is_err(), "active scope remains charged");
+        mem.admit(32 * 1024).expect("unwound returned");
+        assert!(mem.admit(1).is_err());
         drop(active);
-        memory
-            .admit(16 * 1024)
-            .expect("last scope returns its credits");
-        drop((memory, held));
-        let _returned = runtime
-            .admit_non_evictable_growth(MemoryPool::IndexMemory, "finished query", headroom)
-            .expect("runtime guard finally released");
+        mem.admit(16 * 1024).expect("last scope returned");
+        drop((mem, held));
+        let _returned = reserve(&rt, hr, "finished query");
     }
 
     #[test]
     fn graph_memory_error_reaches_public_context_search() {
-        use crate::storage::memory_pools::MemoryPool;
-        let (runtime, _) = memory_fixture(128, 0, false);
-        let request = SearchContextInput {
-            query: "seed".into(),
-            field: None,
-            vector: None,
-            collections: Some(vec!["links".into()]),
-            limit: Some(2),
-            graph_depth: Some(1),
-            graph_max_edges: Some(1),
-            max_cross_refs: None,
-            follow_cross_refs: Some(false),
-            expand_graph: Some(true),
-            global_scan: Some(true),
-            reindex: Some(false),
-            min_score: None,
+        let (rt, _) = memory_fixture(128, 0, false);
+        let req = SearchContextInput {
+            query: "seed".into(), field: None, vector: None, collections: Some(vec!["links".into()]),
+            limit: Some(2), graph_depth: Some(1), graph_max_edges: Some(1), max_cross_refs: None,
+            follow_cross_refs: Some(false), expand_graph: Some(true), global_scan: Some(true),
+            reindex: Some(false), min_score: None,
         };
-        runtime.refresh_memory_accounting();
-        let headroom =
-            runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();
-        let held = runtime
-            .admit_non_evictable_growth(
-                MemoryPool::IndexMemory,
-                "competing operation",
-                headroom - 4096,
-            )
-            .expect("reserve");
-        let error = runtime
-            .search_context(request.clone())
-            .expect_err("no partial public result");
-        assert!(error.to_string().contains("over budget"), "{error}");
+        let held = reserve(&rt, headroom(&rt) - 4096, "competing operation");
+        assert!(rt.search_context(req.clone()).expect_err("denied").to_string().contains("over budget"));
         drop(held);
-        let result = runtime
-            .search_context(request)
-            .expect("retry public search");
-        assert_eq!(result.graph.nodes.len(), 2);
-        assert_eq!(result.summary.expanded_via_graph, 1);
+        let res = rt.search_context(req).expect("retry");
+        assert_eq!(res.graph.nodes.len(), 2);
+        assert_eq!(res.summary.expanded_via_graph, 1);
     }
 
     #[test]
     fn graph_memory_admits_variable_identity_and_reference_payloads_before_clone() {
-        use crate::storage::memory_pools::MemoryPool;
         use crate::storage::unified::entity::{CrossRef, RefType};
         for reference in [false, true] {
-            let (runtime, _) = memory_fixture(0, 0, false);
-            let store = runtime.db().store();
+            let (rt, _) = memory_fixture(0, 0, false);
+            let store = rt.db().store();
             let id = store.next_entity_id();
-            let mut node = UnifiedEntity::graph_node(
-                id,
-                if reference {
-                    "neighbor".into()
-                } else {
-                    "n".repeat(256 * 1024)
-                },
-                "Node",
-                HashMap::new(),
-            );
-            if reference {
-                node.add_cross_ref(CrossRef::new(
-                    id,
-                    id,
-                    "c".repeat(256 * 1024),
-                    RefType::RelatedTo,
-                ));
-            }
-            store.insert("links", node).expect("payload");
-            runtime.refresh_memory_accounting();
-            let headroom = runtime.memory_budget().resolved_bytes
-                - runtime.memory_accounting().total_used_bytes();
-            let held = runtime
-                .admit_non_evictable_growth(
-                    MemoryPool::IndexMemory,
-                    "other query",
-                    headroom - 64 * 1024,
-                )
-                .expect("reserve");
-            assert!(GraphMemory::new(&runtime)
-                .entity(store.as_ref(), "links", id)
-                .is_err());
+            let label = if reference { "neighbor".into() } else { "n".repeat(256 * 1024) };
+            let mut n = node(id, &label, HashMap::new());
+            if reference { n.add_cross_ref(CrossRef::new(id, id, "c".repeat(256 * 1024), RefType::RelatedTo)); }
+            store.insert("links", n).expect("payload");
+            let held = reserve(&rt, headroom(&rt) - 64 * 1024, "other query");
+            assert!(GraphMemory::new(&rt).entity(store.as_ref(), "links", id).is_err());
             drop(held);
-            assert!(GraphMemory::new(&runtime)
-                .entity(store.as_ref(), "links", id)
-                .expect("payload now fits")
-                .is_some());
+            assert!(GraphMemory::new(&rt).entity(store.as_ref(), "links", id).expect("fits").is_some());
         }
     }
 
     #[test]
     fn concurrent_graph_queries_share_headroom_and_unwind_returns_it() {
-        let (runtime, _) = memory_fixture(0, 0, false);
-        runtime.refresh_memory_accounting();
-        let headroom =
-            runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();
+        let (rt, _) = memory_fixture(0, 0, false);
+        let hr = usize::try_from(headroom(&rt)).expect("headroom");
         let barrier = std::sync::Barrier::new(2);
         let admitted = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..2 {
-                let runtime = runtime.clone();
-                let barrier = &barrier;
-                let admitted = &admitted;
+                let (rt, barrier, admitted) = (rt.clone(), &barrier, &admitted);
                 scope.spawn(move || {
-                    let mut memory = GraphMemory::new(&runtime);
+                    let mut mem = GraphMemory::new(&rt);
                     barrier.wait();
-                    if memory
-                        .admit(usize::try_from(headroom).expect("headroom fits usize"))
-                        .is_ok()
-                    {
-                        admitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    if mem.admit(hr).is_ok() { admitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
                     barrier.wait();
                 });
             }
         });
         assert_eq!(admitted.load(std::sync::atomic::Ordering::Relaxed), 1);
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut memory = GraphMemory::new(&runtime);
-            memory
-                .admit(usize::try_from(headroom).expect("headroom"))
-                .expect("all credits reusable");
+            let mut mem = GraphMemory::new(&rt);
+            mem.admit(hr).expect("reusable");
             panic!("query unwind");
         }));
         assert!(unwound.is_err());
-        GraphMemory::new(&runtime)
-            .admit(usize::try_from(headroom).expect("headroom"))
-            .expect("unwind releases all credits");
+        GraphMemory::new(&rt).admit(hr).expect("unwind releases all credits");
     }
 
     #[test]
     fn expansion_propagates_budget_failure_and_scope_recovers() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let store = runtime.db().store();
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let store = rt.db().store();
         store.get_or_create_collection("links");
-        let id = store.next_entity_id();
-        let node = UnifiedEntity::graph_node(id, "seed", "Node", HashMap::new());
-        store.insert("links", node.clone()).expect("seed");
-        let mut scored = HashMap::from([(
-            id.raw(),
-            (node, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
-        )]);
+        let seed = node(store.next_entity_id(), "seed", HashMap::new());
+        store.insert("links", seed.clone()).expect("seed");
+        let mut scored = single_scored(seed);
         let mut policies = HashMap::new();
         {
             let _budget = function_budget::Scope::enter(1, 10_000).expect("budget");
-            let error = runtime
-                .search_context_expand_graph(
-                    &mut scored,
-                    None,
-                    3,
-                    20,
-                    0.0,
-                    &mut GraphMemory::new(&runtime),
-                    &mut policies,
-                )
-                .expect_err("indexed expansion exceeds budget");
-            assert!(
-                error.to_string().contains("execution work_max exceeded"),
-                "{error}"
-            );
+            let err = rt.search_context_expand_graph(&mut scored, None, 3, 20, 0.0, &mut GraphMemory::new(&rt), &mut policies).expect_err("exceeds");
+            assert!(err.to_string().contains("execution work_max exceeded"), "{err}");
         }
-        assert_eq!(
-            runtime
-                .search_context_expand_graph(
-                    &mut scored,
-                    None,
-                    3,
-                    20,
-                    0.0,
-                    &mut GraphMemory::new(&runtime),
-                    &mut policies
-                )
-                .expect("scope restored"),
-            0
-        );
+        assert_eq!(rt.search_context_expand_graph(&mut scored, None, 3, 20, 0.0, &mut GraphMemory::new(&rt), &mut policies).expect("restored"), 0);
     }
 
     #[test]
     fn indexed_expansion_budget_ignores_unreachable_graph() {
         for sealed in [false, true] {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
-            let store = runtime.db().store();
+            let rt = RedDBRuntime::in_memory().expect("runtime");
+            let store = rt.db().store();
             store.get_or_create_collection("links");
-            let seed_id = store.next_entity_id();
-            let seed = UnifiedEntity::graph_node(seed_id, "seed", "Node", HashMap::new());
+            let (seed_id, neighbor_id) = (store.next_entity_id(), store.next_entity_id());
+            let seed = node(seed_id, "seed", HashMap::new());
             store.insert("links", seed.clone()).expect("seed");
-            let neighbor_id = store.next_entity_id();
-            store
-                .insert(
-                    "links",
-                    UnifiedEntity::graph_node(neighbor_id, "neighbor", "Node", HashMap::new()),
-                )
-                .expect("neighbor");
-            store
-                .insert(
-                    "links",
-                    UnifiedEntity::graph_edge(
-                        store.next_entity_id(),
-                        "step",
-                        seed_id.raw().to_string(),
-                        neighbor_id.raw().to_string(),
-                        1.0,
-                        HashMap::new(),
-                    ),
-                )
-                .expect("edge");
-            let mut unrelated = Vec::new();
+            store.insert("links", node(neighbor_id, "neighbor", HashMap::new())).expect("neighbor");
+            store.insert("links", edge(store.next_entity_id(), "step", seed_id.raw().to_string(), neighbor_id.raw().to_string(), HashMap::new())).expect("edge");
+            let mut unrelated = Vec::with_capacity(8192);
             for _ in 0..4096 {
                 let id = store.next_entity_id();
-                unrelated.push(UnifiedEntity::graph_node(
-                    id,
-                    "orphan",
-                    "Node",
-                    HashMap::new(),
-                ));
-                unrelated.push(UnifiedEntity::graph_edge(
-                    store.next_entity_id(),
-                    "isolated",
-                    id.raw().to_string(),
-                    id.raw().to_string(),
-                    1.0,
-                    HashMap::new(),
-                ));
+                unrelated.push(node(id, "orphan", HashMap::new()));
+                unrelated.push(edge(store.next_entity_id(), "isolated", id.raw().to_string(), id.raw().to_string(), HashMap::new()));
             }
-            store
-                .bulk_insert("links", unrelated)
-                .expect("unreachable graph");
-            if sealed {
-                store
-                    .get_collection("links")
-                    .expect("collection")
-                    .force_seal()
-                    .expect("seal");
-            }
-            let mut scored = HashMap::from([(
-                seed_id.raw(),
-                (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
-            )]);
+            store.bulk_insert("links", unrelated).expect("unreachable");
+            seal_links(&store, sealed);
+            let mut scored = single_scored(seed);
             let scope = BTreeSet::from(["links".into()]);
             let _budget = function_budget::Scope::enter(128, 10_000).expect("budget");
-            assert_eq!(
-                runtime
-                    .search_context_expand_graph(
-                        &mut scored,
-                        Some(&scope),
-                        1,
-                        2,
-                        0.0,
-                        &mut GraphMemory::new(&runtime),
-                        &mut HashMap::new(),
-                    )
-                    .expect("unrelated entities do not consume candidate budget"),
-                1
-            );
+            assert_eq!(rt.search_context_expand_graph(&mut scored, Some(&scope), 1, 2, 0.0, &mut GraphMemory::new(&rt), &mut HashMap::new()).expect("budget"), 1);
             assert!(scored.contains_key(&neighbor_id.raw()));
         }
     }

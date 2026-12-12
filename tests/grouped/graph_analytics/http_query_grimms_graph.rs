@@ -1,9 +1,7 @@
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::post_query_json as post_query;
+use crate::support;
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::net::TcpListener;
 
 use reddb::server::RedDBServer;
 use serde_json::{json, Value};
@@ -15,45 +13,6 @@ fn spawn_http_server() -> (support::TempDbFile, String) {
     let addr = listener.local_addr().expect("local addr");
     server.serve_in_background_on(listener);
     (db, addr.to_string())
-}
-
-fn post_query(addr: &str, query: &str) -> Value {
-    let body = json!({ "query": query }).to_string();
-    let request = format!(
-        "POST /query HTTP/1.1\r\n\
-         Host: localhost\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\
-         \r\n\
-         {}",
-        body.len(),
-        body
-    );
-
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("set write timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
-
-    let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
-    assert!(
-        response.starts_with("HTTP/1.1 200"),
-        "expected 200 for query {query:?}, got:\n{response}"
-    );
-    let body = response
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body)
-        .expect("HTTP response has body");
-    let parsed: Value = serde_json::from_str(body).expect("json body");
-    assert_eq!(parsed.get("ok").and_then(Value::as_bool), Some(true));
-    parsed
 }
 
 fn records(response: &Value) -> &[Value] {

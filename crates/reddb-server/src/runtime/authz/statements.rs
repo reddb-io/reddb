@@ -9,22 +9,99 @@ use super::super::execution_context::{
 use super::super::*;
 use super::policy_columns::*;
 
+fn grant_object_resource(
+    kind: &reddb_rql::ast::GrantObjectKind,
+    obj: &reddb_rql::ast::GrantObject,
+) -> crate::auth::privileges::Resource {
+    use crate::auth::privileges::Resource;
+    use reddb_rql::ast::GrantObjectKind;
+    match kind {
+        GrantObjectKind::Table => Resource::Table {
+            schema: obj.schema.clone(),
+            table: obj.name.clone(),
+        },
+        GrantObjectKind::Schema => Resource::Schema(obj.name.clone()),
+        GrantObjectKind::Database => Resource::Database,
+        GrantObjectKind::Function => Resource::Function {
+            schema: obj.schema.clone(),
+            name: obj.name.clone(),
+        },
+    }
+}
+
+fn grant_principal_from_ast(
+    principal: &reddb_rql::ast::GrantPrincipalRef,
+) -> crate::auth::privileges::GrantPrincipal {
+    use crate::auth::privileges::GrantPrincipal;
+    use crate::auth::UserId;
+    use reddb_rql::ast::GrantPrincipalRef;
+    match principal {
+        GrantPrincipalRef::Public => GrantPrincipal::Public,
+        GrantPrincipalRef::Group(g) => GrantPrincipal::Group(g.clone()),
+        GrantPrincipalRef::User { tenant, name } => {
+            GrantPrincipal::User(UserId::from_parts(tenant.as_deref(), name))
+        }
+    }
+}
+
+fn iam_select_result(
+    query: &str,
+    statement: &'static str,
+    result: crate::storage::query::unified::UnifiedResult,
+) -> RuntimeQueryResult {
+    RuntimeQueryResult {
+        query: query.to_string(),
+        mode: reddb_rql::modes::QueryMode::Sql,
+        statement,
+        engine: "iam-policies",
+        result,
+        affected_rows: 0,
+        statement_type: "select",
+        bookmark: None,
+        notice: None,
+    }
+}
+
 impl RedDBRuntime {
+    fn require_auth_store(&self) -> RedDBResult<std::sync::Arc<crate::auth::store::AuthStore>> {
+        self.inner
+            .auth_store
+            .read()
+            .clone()
+            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))
+    }
+
+    fn with_policy_mutation_control<T>(
+        &self,
+        tenant: Option<&str>,
+        f: impl FnOnce(&str, &crate::auth::store::PolicyMutationControl<'_>) -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        let (actor_name, actor_role) = current_auth_identity()
+            .unwrap_or_else(|| ("anonymous".to_string(), crate::auth::Role::Read));
+        let actor = crate::auth::UserId::from_parts(tenant, &actor_name);
+        let eval_ctx = runtime_iam_context(actor_role, tenant);
+        let event_ctx = self.policy_mutation_control_ctx(&actor, tenant);
+        let ledger = self.inner.control_event_ledger.read();
+        let control = crate::auth::store::PolicyMutationControl {
+            ctx: &event_ctx,
+            ledger: ledger.as_ref(),
+            config: self.inner.control_event_config,
+            registry: Some(self.inner.config_registry.as_ref()),
+            actor: &actor,
+            eval_ctx: &eval_ctx,
+        };
+        f(&actor_name, &control)
+    }
+
     pub(crate) fn execute_grant_statement(
         &self,
         query: &str,
         stmt: &reddb_rql::ast::GrantStmt,
     ) -> RedDBResult<RuntimeQueryResult> {
-        use crate::auth::privileges::{Action, GrantPrincipal, Resource};
+        use crate::auth::privileges::{Action, GrantPrincipal};
         use crate::auth::UserId;
-        use reddb_rql::ast::{GrantObjectKind, GrantPrincipalRef};
 
-        let auth_store = self
-            .inner
-            .auth_store
-            .read()
-            .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+        let auth_store = self.require_auth_store()?;
 
         // Granter identity + role.
         let (gname, grole) = current_auth_identity().ok_or_else(|| {
@@ -46,31 +123,11 @@ impl RedDBRuntime {
             }
         }
 
-        // Audit emit (printed; structured emission is Agent #4's lane).
         let mut applied = 0usize;
         for obj in &stmt.objects {
-            let resource = match stmt.object_kind {
-                GrantObjectKind::Table => Resource::Table {
-                    schema: obj.schema.clone(),
-                    table: obj.name.clone(),
-                },
-                GrantObjectKind::Schema => Resource::Schema(obj.name.clone()),
-                GrantObjectKind::Database => Resource::Database,
-                GrantObjectKind::Function => Resource::Function {
-                    schema: obj.schema.clone(),
-                    name: obj.name.clone(),
-                },
-            };
+            let resource = grant_object_resource(&stmt.object_kind, obj);
             for principal in &stmt.principals {
-                let p = match principal {
-                    GrantPrincipalRef::Public => GrantPrincipal::Public,
-                    GrantPrincipalRef::Group(g) => GrantPrincipal::Group(g.clone()),
-                    GrantPrincipalRef::User { tenant, name } => {
-                        GrantPrincipal::User(UserId::from_parts(tenant.as_deref(), name))
-                    }
-                };
-                // Tenant of the grant follows the granter's tenant
-                // (cross-tenant guard inside `AuthStore::grant`).
+                let p = grant_principal_from_ast(principal);
                 let tenant = granter.tenant.clone();
                 auth_store
                     .grant(
@@ -84,9 +141,6 @@ impl RedDBRuntime {
                     )
                     .map_err(|e| RedDBError::Query(e.to_string()))?;
 
-                // IAM policy translation: every GRANT also lands as a
-                // synthetic `_grant_<id>` policy attached to the
-                // principal so the new evaluator sees it.
                 if let Some(policy) =
                     grant_to_iam_policy(&p, &resource, &actions, tenant.as_deref())
                 {
@@ -133,16 +187,10 @@ impl RedDBRuntime {
         query: &str,
         stmt: &reddb_rql::ast::RevokeStmt,
     ) -> RedDBResult<RuntimeQueryResult> {
-        use crate::auth::privileges::{Action, GrantPrincipal, Resource};
+        use crate::auth::privileges::Action;
         use crate::auth::UserId;
-        use reddb_rql::ast::{GrantObjectKind, GrantPrincipalRef};
 
-        let auth_store = self
-            .inner
-            .auth_store
-            .read()
-            .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+        let auth_store = self.require_auth_store()?;
 
         let (gname, grole) = current_auth_identity().ok_or_else(|| {
             RedDBError::Query("REVOKE requires an authenticated principal".to_string())
@@ -161,26 +209,9 @@ impl RedDBRuntime {
 
         let mut total_removed = 0usize;
         for obj in &stmt.objects {
-            let resource = match stmt.object_kind {
-                GrantObjectKind::Table => Resource::Table {
-                    schema: obj.schema.clone(),
-                    table: obj.name.clone(),
-                },
-                GrantObjectKind::Schema => Resource::Schema(obj.name.clone()),
-                GrantObjectKind::Database => Resource::Database,
-                GrantObjectKind::Function => Resource::Function {
-                    schema: obj.schema.clone(),
-                    name: obj.name.clone(),
-                },
-            };
+            let resource = grant_object_resource(&stmt.object_kind, obj);
             for principal in &stmt.principals {
-                let p = match principal {
-                    GrantPrincipalRef::Public => GrantPrincipal::Public,
-                    GrantPrincipalRef::Group(g) => GrantPrincipal::Group(g.clone()),
-                    GrantPrincipalRef::User { tenant, name } => {
-                        GrantPrincipal::User(UserId::from_parts(tenant.as_deref(), name))
-                    }
-                };
+                let p = grant_principal_from_ast(principal);
                 let removed = auth_store
                     .revoke(&granter, granter_role, &p, &resource, &actions)
                     .map_err(|e| RedDBError::Query(e.to_string()))?;
@@ -204,12 +235,7 @@ impl RedDBRuntime {
         query: &str,
         stmt: &reddb_rql::ast::CreateUserStmt,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let auth_store = self
-            .inner
-            .auth_store
-            .read()
-            .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+        let auth_store = self.require_auth_store()?;
 
         let (_, grole) = current_auth_identity().ok_or_else(|| {
             RedDBError::Query("CREATE USER requires an authenticated principal".to_string())
@@ -258,16 +284,10 @@ impl RedDBRuntime {
         query: &str,
         stmt: &reddb_rql::ast::AlterUserStmt,
     ) -> RedDBResult<RuntimeQueryResult> {
-        use crate::auth::privileges::UserAttributes;
         use crate::auth::UserId;
         use reddb_rql::ast::AlterUserAttribute;
 
-        let auth_store = self
-            .inner
-            .auth_store
-            .read()
-            .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+        let auth_store = self.require_auth_store()?;
 
         let (_, grole) = current_auth_identity().ok_or_else(|| {
             RedDBError::Query("ALTER USER requires an authenticated principal".to_string())
@@ -397,17 +417,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         use crate::auth::policies::Policy;
 
-        let auth_store = self
-            .inner
-            .auth_store
-            .read()
-            .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
-
-        // Parse + validate. The kernel rejects oversize / bad shape /
-        // bad action keywords. If the supplied id differs from the JSON
-        // id, override it with the SQL-provided id (the JSON id is
-        // optional context — the SQL DDL form is authoritative).
+        let auth_store = self.require_auth_store()?;
         let mut policy = Policy::from_json_str(json)
             .map_err(|e| RedDBError::Query(format!("policy parse: {e}")))?;
         if policy.id != id {
@@ -426,25 +436,13 @@ impl RedDBRuntime {
             }
             policy.tenant = Some(tenant.clone());
         }
-        let (actor_name, actor_role) = current_auth_identity()
-            .unwrap_or_else(|| ("anonymous".to_string(), crate::auth::Role::Read));
-        let actor = crate::auth::UserId::from_parts(tenant.as_deref(), &actor_name);
-        let eval_ctx = runtime_iam_context(actor_role, tenant.as_deref());
-        let event_ctx = self.policy_mutation_control_ctx(&actor, tenant.as_deref());
-        let ledger = self.inner.control_event_ledger.read();
-        let control = crate::auth::store::PolicyMutationControl {
-            ctx: &event_ctx,
-            ledger: ledger.as_ref(),
-            config: self.inner.control_event_config,
-            registry: Some(self.inner.config_registry.as_ref()),
-            actor: &actor,
-            eval_ctx: &eval_ctx,
-        };
-        auth_store
-            .put_policy_with_control_events(policy, &control)
-            .map_err(|e| RedDBError::Query(e.to_string()))?;
+        let principal = self.with_policy_mutation_control(tenant.as_deref(), |actor, control| {
+            auth_store
+                .put_policy_with_control_events(policy, control)
+                .map_err(|e| RedDBError::Query(e.to_string()))?;
+            Ok(actor.to_string())
+        })?;
 
-        let principal = actor_name;
         tracing::info!(
             target: "audit",
             principal = %principal,
@@ -473,12 +471,7 @@ impl RedDBRuntime {
         query: &str,
         id: &str,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let auth_store = self
-            .inner
-            .auth_store
-            .read()
-            .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+        let auth_store = self.require_auth_store()?;
         let tenant = current_tenant();
         if let Some(tenant) = &tenant {
             if auth_store
@@ -490,25 +483,13 @@ impl RedDBRuntime {
                 ));
             }
         }
-        let (actor_name, actor_role) = current_auth_identity()
-            .unwrap_or_else(|| ("anonymous".to_string(), crate::auth::Role::Read));
-        let actor = crate::auth::UserId::from_parts(tenant.as_deref(), &actor_name);
-        let eval_ctx = runtime_iam_context(actor_role, tenant.as_deref());
-        let event_ctx = self.policy_mutation_control_ctx(&actor, tenant.as_deref());
-        let ledger = self.inner.control_event_ledger.read();
-        let control = crate::auth::store::PolicyMutationControl {
-            ctx: &event_ctx,
-            ledger: ledger.as_ref(),
-            config: self.inner.control_event_config,
-            registry: Some(self.inner.config_registry.as_ref()),
-            actor: &actor,
-            eval_ctx: &eval_ctx,
-        };
-        auth_store
-            .delete_policy_with_control_events(id, &control)
-            .map_err(|e| RedDBError::Query(e.to_string()))?;
+        let principal = self.with_policy_mutation_control(tenant.as_deref(), |actor, control| {
+            auth_store
+                .delete_policy_with_control_events(id, control)
+                .map_err(|e| RedDBError::Query(e.to_string()))?;
+            Ok(actor.to_string())
+        })?;
 
-        let principal = actor_name;
         tracing::info!(
             target: "audit",
             principal = %principal,
@@ -532,30 +513,25 @@ impl RedDBRuntime {
         ))
     }
 
-    pub(crate) fn execute_attach_policy(
+    fn execute_policy_attachment(
         &self,
         query: &str,
         policy_id: &str,
         principal: &reddb_rql::ast::PolicyPrincipalRef,
+        attach: bool,
     ) -> RedDBResult<RuntimeQueryResult> {
         use crate::auth::store::PrincipalRef;
         use crate::auth::UserId;
         use reddb_rql::ast::PolicyPrincipalRef;
 
-        let auth_store = self
-            .inner
-            .auth_store
-            .read()
-            .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+        let auth_store = self.require_auth_store()?;
+        let tenant = current_tenant();
         let p = match principal {
-            PolicyPrincipalRef::User(u) => PrincipalRef::User(UserId::from_parts(
-                u.tenant.as_deref().or(current_tenant().as_deref()),
-                &u.username,
-            )),
+            PolicyPrincipalRef::User(u) => {
+                PrincipalRef::User(UserId::from_parts(u.tenant.as_deref().or(tenant.as_deref()), &u.username))
+            }
             PolicyPrincipalRef::Group(g) => PrincipalRef::Group(g.clone()),
         };
-        let tenant = current_tenant();
         if let (Some(actor_tenant), PrincipalRef::User(user)) = (&tenant, &p) {
             if user.tenant.as_ref() != Some(actor_tenant) {
                 return Err(RedDBError::Query(
@@ -575,35 +551,44 @@ impl RedDBRuntime {
             }
         }
         let pretty_target = principal_label(principal);
-        let (actor_name, actor_role) = current_auth_identity()
-            .unwrap_or_else(|| ("anonymous".to_string(), crate::auth::Role::Read));
-        let actor = crate::auth::UserId::from_parts(tenant.as_deref(), &actor_name);
-        let eval_ctx = runtime_iam_context(actor_role, tenant.as_deref());
-        let event_ctx = self.policy_mutation_control_ctx(&actor, tenant.as_deref());
-        let ledger = self.inner.control_event_ledger.read();
-        let control = crate::auth::store::PolicyMutationControl {
-            ctx: &event_ctx,
-            ledger: ledger.as_ref(),
-            config: self.inner.control_event_config,
-            registry: Some(self.inner.config_registry.as_ref()),
-            actor: &actor,
-            eval_ctx: &eval_ctx,
-        };
-        auth_store
-            .attach_policy_with_control_events(p, policy_id, &control)
-            .map_err(|e| RedDBError::Query(e.to_string()))?;
+        let principal_str =
+            self.with_policy_mutation_control(tenant.as_deref(), |actor, control| {
+                let res = if attach {
+                    auth_store.attach_policy_with_control_events(p, policy_id, control)
+                } else {
+                    auth_store.detach_policy_with_control_events(p, policy_id, control)
+                };
+                res.map_err(|e| RedDBError::Query(e.to_string()))?;
+                Ok(actor.to_string())
+            })?;
 
-        let principal_str = actor_name;
+        let (iam_action, audit_kind, log_msg, stmt_kind, verb) = if attach {
+            (
+                "iam:policy.attach",
+                "iam/policy.attach",
+                "ATTACH POLICY applied",
+                "attach_policy",
+                "attached to",
+            )
+        } else {
+            (
+                "iam:policy.detach",
+                "iam/policy.detach",
+                "DETACH POLICY applied",
+                "detach_policy",
+                "detached from",
+            )
+        };
         tracing::info!(
             target: "audit",
             principal = %principal_str,
-            action = "iam:policy.attach",
+            action = iam_action,
             matched_policy_id = %policy_id,
             target = %pretty_target,
-            "ATTACH POLICY applied"
+            "{log_msg}"
         );
         self.inner.audit_log.record(
-            "iam/policy.attach",
+            audit_kind,
             &principal_str,
             &pretty_target,
             "ok",
@@ -613,9 +598,18 @@ impl RedDBRuntime {
         self.invalidate_result_cache();
         Ok(RuntimeQueryResult::ok_message(
             query.to_string(),
-            &format!("policy `{policy_id}` attached to {pretty_target}"),
-            "attach_policy",
+            &format!("policy `{policy_id}` {verb} {pretty_target}"),
+            stmt_kind,
         ))
+    }
+
+    pub(crate) fn execute_attach_policy(
+        &self,
+        query: &str,
+        policy_id: &str,
+        principal: &reddb_rql::ast::PolicyPrincipalRef,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        self.execute_policy_attachment(query, policy_id, principal, true)
     }
 
     pub(crate) fn execute_detach_policy(
@@ -624,84 +618,7 @@ impl RedDBRuntime {
         policy_id: &str,
         principal: &reddb_rql::ast::PolicyPrincipalRef,
     ) -> RedDBResult<RuntimeQueryResult> {
-        use crate::auth::store::PrincipalRef;
-        use crate::auth::UserId;
-        use reddb_rql::ast::PolicyPrincipalRef;
-
-        let auth_store = self
-            .inner
-            .auth_store
-            .read()
-            .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
-        let p = match principal {
-            PolicyPrincipalRef::User(u) => PrincipalRef::User(UserId::from_parts(
-                u.tenant.as_deref().or(current_tenant().as_deref()),
-                &u.username,
-            )),
-            PolicyPrincipalRef::Group(g) => PrincipalRef::Group(g.clone()),
-        };
-        let tenant = current_tenant();
-        if let (Some(actor_tenant), PrincipalRef::User(user)) = (&tenant, &p) {
-            if user.tenant.as_ref() != Some(actor_tenant) {
-                return Err(RedDBError::Query(
-                    "tenant policy administrators cannot attach or detach policies across tenants"
-                        .into(),
-                ));
-            }
-        }
-        if let Some(tenant) = &tenant {
-            if auth_store
-                .get_policy(policy_id)
-                .is_some_and(|policy| policy.tenant.as_ref() != Some(tenant))
-            {
-                return Err(RedDBError::Query(
-                    "tenant administrators can attach or detach only tenant-owned policies".into(),
-                ));
-            }
-        }
-        let pretty_target = principal_label(principal);
-        let (actor_name, actor_role) = current_auth_identity()
-            .unwrap_or_else(|| ("anonymous".to_string(), crate::auth::Role::Read));
-        let actor = crate::auth::UserId::from_parts(tenant.as_deref(), &actor_name);
-        let eval_ctx = runtime_iam_context(actor_role, tenant.as_deref());
-        let event_ctx = self.policy_mutation_control_ctx(&actor, tenant.as_deref());
-        let ledger = self.inner.control_event_ledger.read();
-        let control = crate::auth::store::PolicyMutationControl {
-            ctx: &event_ctx,
-            ledger: ledger.as_ref(),
-            config: self.inner.control_event_config,
-            registry: Some(self.inner.config_registry.as_ref()),
-            actor: &actor,
-            eval_ctx: &eval_ctx,
-        };
-        auth_store
-            .detach_policy_with_control_events(p, policy_id, &control)
-            .map_err(|e| RedDBError::Query(e.to_string()))?;
-
-        let principal_str = actor_name;
-        tracing::info!(
-            target: "audit",
-            principal = %principal_str,
-            action = "iam:policy.detach",
-            matched_policy_id = %policy_id,
-            target = %pretty_target,
-            "DETACH POLICY applied"
-        );
-        self.inner.audit_log.record(
-            "iam/policy.detach",
-            &principal_str,
-            &pretty_target,
-            "ok",
-            crate::json::Value::Null,
-        );
-
-        self.invalidate_result_cache();
-        Ok(RuntimeQueryResult::ok_message(
-            query.to_string(),
-            &format!("policy `{policy_id}` detached from {pretty_target}"),
-            "detach_policy",
-        ))
+        self.execute_policy_attachment(query, policy_id, principal, false)
     }
 
     pub(crate) fn execute_show_policies(
@@ -715,12 +632,7 @@ impl RedDBRuntime {
         use reddb_types::Value as SchemaValue;
         use std::sync::Arc;
 
-        let auth_store = self
-            .inner
-            .auth_store
-            .read()
-            .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+        let auth_store = self.require_auth_store()?;
 
         let pols = match filter {
             None => auth_store.list_policies(),
@@ -775,17 +687,7 @@ impl RedDBRuntime {
         }
         let mut result = crate::storage::query::unified::UnifiedResult::empty();
         result.records = records;
-        Ok(RuntimeQueryResult {
-            query: query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "show_policies",
-            engine: "iam-policies",
-            result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        Ok(iam_select_result(query, "show_policies", result))
     }
 
     pub(crate) fn execute_show_effective_permissions(
@@ -799,12 +701,7 @@ impl RedDBRuntime {
         use reddb_types::Value as SchemaValue;
         use std::sync::Arc;
 
-        let auth_store = self
-            .inner
-            .auth_store
-            .read()
-            .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+        let auth_store = self.require_auth_store()?;
         let id = UserId::from_parts(
             user.tenant.as_deref().or(current_tenant().as_deref()),
             &user.username,
@@ -854,17 +751,7 @@ impl RedDBRuntime {
         }
         let mut result = crate::storage::query::unified::UnifiedResult::empty();
         result.records = records;
-        Ok(RuntimeQueryResult {
-            query: query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "show_effective_permissions",
-            engine: "iam-policies",
-            result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        Ok(iam_select_result(query, "show_effective_permissions", result))
     }
 
     pub(crate) fn execute_lint_policy(
@@ -878,17 +765,10 @@ impl RedDBRuntime {
         use reddb_types::Value as SchemaValue;
         use std::sync::Arc;
 
-        // Resolve the policy text. `JSON` source lints the literal
-        // verbatim; `Id` source fetches the stored document so
-        // operators can lint a policy by name without rebuilding the
-        // JSON from `SHOW POLICY`.
         let policy_text = match source {
             LintPolicySource::Json(text) => text.clone(),
             LintPolicySource::Id(id) => {
-                let auth_store =
-                    self.inner.auth_store.read().clone().ok_or_else(|| {
-                        RedDBError::Query("auth store not configured".to_string())
-                    })?;
+                let auth_store = self.require_auth_store()?;
                 let policy = auth_store
                     .get_policy(id)
                     .ok_or_else(|| RedDBError::Query(format!("policy `{id}` not found")))?;
@@ -952,17 +832,7 @@ impl RedDBRuntime {
             COLUMNS.iter().map(|c| c.to_string()).collect(),
         );
         result.records = records;
-        Ok(RuntimeQueryResult {
-            query: query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "lint_policy",
-            engine: "iam-policies",
-            result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        Ok(iam_select_result(query, "lint_policy", result))
     }
 
     /// `MIGRATE POLICY MODE TO '<target>' [DRY RUN]` — flip the install
@@ -999,12 +869,7 @@ impl RedDBRuntime {
             )));
         }
 
-        let auth_store = self
-            .inner
-            .auth_store
-            .read()
-            .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+        let auth_store = self.require_auth_store()?;
 
         // Resource enumeration: every existing collection probed as
         // `table:<name>`. This is the realistic resource surface for
@@ -1124,17 +989,7 @@ impl RedDBRuntime {
             COLUMNS.iter().map(|c| c.to_string()).collect(),
         );
         result.records = records;
-        Ok(RuntimeQueryResult {
-            query: query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "migrate_policy_mode",
-            engine: "iam-policies",
-            result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        Ok(iam_select_result(query, "migrate_policy_mode", result))
     }
 
     pub(crate) fn execute_simulate_policy(
@@ -1151,12 +1006,7 @@ impl RedDBRuntime {
         use reddb_types::Value as SchemaValue;
         use std::sync::Arc;
 
-        let auth_store = self
-            .inner
-            .auth_store
-            .read()
-            .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+        let auth_store = self.require_auth_store()?;
         let id = UserId::from_parts(
             user.tenant.as_deref().or(current_tenant().as_deref()),
             &user.username,
@@ -1206,17 +1056,7 @@ impl RedDBRuntime {
         );
         let mut result = crate::storage::query::unified::UnifiedResult::empty();
         result.records = vec![rec];
-        Ok(RuntimeQueryResult {
-            query: query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "simulate_policy",
-            engine: "iam-policies",
-            result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        Ok(iam_select_result(query, "simulate_policy", result))
     }
 }
 

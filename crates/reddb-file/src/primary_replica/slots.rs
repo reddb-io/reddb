@@ -1,6 +1,6 @@
 use super::*;
 
-use serde_json::{Map as JsonMap, Value as JsonValue};
+use serde_json::{json, Value as JsonValue};
 
 const REPLICATION_SLOT_CATALOG_VERSION_V1: u16 = 1;
 const REPLICATION_SLOT_CATALOG_VERSION_V2: u16 = 2;
@@ -26,15 +26,9 @@ impl ReplicationDurability {
     pub fn is_satisfied(self, commit_lsn: u64, acks: &[ReplicaAck]) -> bool {
         match self {
             Self::Async => true,
-            Self::RemoteWrite { quorum } => {
-                count_matching_acks(acks, |ack| ack.written_lsn >= commit_lsn) >= quorum
-            }
-            Self::RemoteFlush { quorum } => {
-                count_matching_acks(acks, |ack| ack.flushed_lsn >= commit_lsn) >= quorum
-            }
-            Self::RemoteApply { quorum } => {
-                count_matching_acks(acks, |ack| ack.applied_lsn >= commit_lsn) >= quorum
-            }
+            Self::RemoteWrite { quorum } => count_matching_acks(acks, |a| a.written_lsn >= commit_lsn) >= quorum,
+            Self::RemoteFlush { quorum } => count_matching_acks(acks, |a| a.flushed_lsn >= commit_lsn) >= quorum,
+            Self::RemoteApply { quorum } => count_matching_acks(acks, |a| a.applied_lsn >= commit_lsn) >= quorum,
         }
     }
 }
@@ -90,7 +84,7 @@ impl ReplicaAck {
             || self.flushed_lsn > self.written_lsn
             || self.written_lsn > self.received_lsn
         {
-            return Err(RdbFileError::InvalidOperation(format!(
+            return Err(invalid(format!(
                 "replica {} ack positions are not ordered",
                 self.replica_id
             )));
@@ -173,13 +167,13 @@ impl ReplicationSlot {
 
     pub fn update_ack(&mut self, ack: &ReplicaAck) -> RdbFileResult<()> {
         if self.replica_id != ack.replica_id {
-            return Err(RdbFileError::InvalidOperation(format!(
+            return Err(invalid(format!(
                 "ack for replica {} does not match slot {}",
                 ack.replica_id, self.replica_id
             )));
         }
         if self.timeline != ack.timeline {
-            return Err(RdbFileError::InvalidOperation(format!(
+            return Err(invalid(format!(
                 "ack timeline {} does not match slot timeline {}",
                 ack.timeline.0, self.timeline.0
             )));
@@ -213,7 +207,7 @@ impl ReplicationSlotCatalog {
 
     pub fn upsert(&mut self, slot: ReplicationSlot) -> RdbFileResult<()> {
         if slot.timeline != self.timeline {
-            return Err(RdbFileError::InvalidOperation(format!(
+            return Err(invalid(format!(
                 "slot timeline {} does not match catalog timeline {}",
                 slot.timeline.0, self.timeline.0
             )));
@@ -269,14 +263,15 @@ impl ReplicationSlotCatalog {
     }
 
     pub fn encode(&self) -> RdbFileResult<Vec<u8>> {
-        let mut out = Vec::new();
-        out.extend_from_slice(REPLICATION_SLOT_CATALOG_MAGIC);
-        put_u16(&mut out, REPLICATION_SLOT_CATALOG_VERSION_V2);
+        let mut out = begin_frame(
+            REPLICATION_SLOT_CATALOG_MAGIC,
+            REPLICATION_SLOT_CATALOG_VERSION_V2,
+        );
         put_u64(&mut out, self.timeline.0);
         put_u32(&mut out, self.slots.len() as u32);
         for slot in &self.slots {
             if slot.timeline != self.timeline {
-                return Err(RdbFileError::InvalidOperation(format!(
+                return Err(invalid(format!(
                     "slot timeline {} does not match catalog timeline {}",
                     slot.timeline.0, self.timeline.0
                 )));
@@ -296,74 +291,52 @@ impl ReplicationSlotCatalog {
             );
             put_optional_u128(&mut out, slot.invalidated_at_unix_ms);
         }
-        let checksum = crc32(&out);
-        put_u32(&mut out, checksum);
-        Ok(out)
+        Ok(finish_frame(out))
     }
 
     pub fn encode_legacy_json(&self) -> RdbFileResult<Vec<u8>> {
-        let slots_json = self
+        let slots_json: Vec<JsonValue> = self
             .slots
             .iter()
             .map(|slot| {
-                let mut object = JsonMap::new();
-                object.insert("id".to_string(), JsonValue::String(slot.replica_id.clone()));
-                object.insert(
-                    "restart_lsn".to_string(),
-                    JsonValue::Number(slot.restart_lsn.into()),
-                );
-                object.insert(
-                    "confirmed_lsn".to_string(),
-                    JsonValue::Number(slot.confirmed_lsn().into()),
-                );
-                object.insert(
-                    "last_seen_at_unix_ms".to_string(),
-                    JsonValue::Number(u128_to_json_u64(slot.last_seen_at_unix_ms).into()),
-                );
+                let mut val = json!({
+                    "id": slot.replica_id,
+                    "restart_lsn": slot.restart_lsn,
+                    "confirmed_lsn": slot.confirmed_lsn(),
+                    "last_seen_at_unix_ms": u128_to_json_u64(slot.last_seen_at_unix_ms),
+                });
+                let obj = val.as_object_mut().expect("json object");
                 if let Some(reason) = slot.invalidation_reason {
-                    object.insert(
-                        "invalidation_reason".to_string(),
-                        JsonValue::String(reason.as_str().to_string()),
-                    );
+                    obj.insert("invalidation_reason".into(), JsonValue::from(reason.as_str()));
                 }
                 if let Some(invalidated_at) = slot.invalidated_at_unix_ms {
-                    object.insert(
-                        "invalidated_at_unix_ms".to_string(),
-                        JsonValue::Number(u128_to_json_u64(invalidated_at).into()),
+                    obj.insert(
+                        "invalidated_at_unix_ms".into(),
+                        JsonValue::from(u128_to_json_u64(invalidated_at)),
                     );
                 }
-                JsonValue::Object(object)
+                val
             })
             .collect();
-        let mut root = JsonMap::new();
-        root.insert("slots".to_string(), JsonValue::Array(slots_json));
-        serde_json::to_vec_pretty(&JsonValue::Object(root))
-            .map_err(|err| RdbFileError::InvalidOperation(format!("encode legacy slots: {err}")))
+        serde_json::to_vec_pretty(&json!({ "slots": slots_json }))
+            .map_err(|err| invalid(format!("encode legacy slots: {err}")))
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        verify_checksum(bytes, "replication slot catalog")?;
-        let payload_end = bytes.len() - CHECKSUM_LEN;
-        let mut cursor = 0usize;
-        expect_magic(
-            bytes,
-            &mut cursor,
-            payload_end,
-            REPLICATION_SLOT_CATALOG_MAGIC,
-            "replication slot catalog",
-        )?;
-        let version = take_u16(bytes, &mut cursor, payload_end)?;
+        let (mut cursor, payload_end, version) =
+            open_frame_any_version(bytes, REPLICATION_SLOT_CATALOG_MAGIC, "replication slot catalog")?;
         if !matches!(
             version,
             REPLICATION_SLOT_CATALOG_VERSION_V1 | REPLICATION_SLOT_CATALOG_VERSION_V2
         ) {
-            return Err(RdbFileError::InvalidOperation(format!(
+            return Err(invalid(format!(
                 "unsupported replication slot catalog version {version}"
             )));
         }
         let timeline = TimelineId(take_u64(bytes, &mut cursor, payload_end)?);
         let count = take_u32(bytes, &mut cursor, payload_end)? as usize;
         let mut catalog = Self::new(timeline);
+        let is_v2 = version >= REPLICATION_SLOT_CATALOG_VERSION_V2;
         for _ in 0..count {
             let replica_id = take_string(bytes, &mut cursor, payload_end)?;
             let restart_lsn = take_u64(bytes, &mut cursor, payload_end)?;
@@ -371,28 +344,24 @@ impl ReplicationSlotCatalog {
             let confirmed_flush_lsn = take_u64(bytes, &mut cursor, payload_end)?;
             let confirmed_apply_lsn = take_u64(bytes, &mut cursor, payload_end)?;
             let active = take_u8(bytes, &mut cursor, payload_end)? != 0;
-            let last_seen_at_unix_ms = if version >= REPLICATION_SLOT_CATALOG_VERSION_V2 {
-                take_u128(bytes, &mut cursor, payload_end)?
+            let (last_seen_at_unix_ms, invalidation_reason, invalidated_at_unix_ms) = if is_v2 {
+                (
+                    take_u128(bytes, &mut cursor, payload_end)?,
+                    take_optional_string(bytes, &mut cursor, payload_end)?
+                        .and_then(|r| ReplicationSlotInvalidationCause::parse(&r)),
+                    take_optional_u128(bytes, &mut cursor, payload_end)?,
+                )
             } else {
-                0
-            };
-            let invalidation_reason = if version >= REPLICATION_SLOT_CATALOG_VERSION_V2 {
-                take_optional_string(bytes, &mut cursor, payload_end)?
-                    .and_then(|reason| ReplicationSlotInvalidationCause::parse(&reason))
-            } else if active {
-                None
-            } else {
-                Some(ReplicationSlotInvalidationCause::Horizon)
-            };
-            let invalidated_at_unix_ms = if version >= REPLICATION_SLOT_CATALOG_VERSION_V2 {
-                take_optional_u128(bytes, &mut cursor, payload_end)?
-            } else {
-                None
+                (
+                    0,
+                    (!active).then_some(ReplicationSlotInvalidationCause::Horizon),
+                    None,
+                )
             };
             if confirmed_apply_lsn > confirmed_flush_lsn
                 || confirmed_flush_lsn > confirmed_write_lsn
             {
-                return Err(RdbFileError::InvalidOperation(format!(
+                return Err(invalid(format!(
                     "slot {replica_id} positions are not ordered"
                 )));
             }
@@ -414,50 +383,40 @@ impl ReplicationSlotCatalog {
     }
 
     pub fn decode_legacy_json(bytes: &[u8], now_ms: u128) -> RdbFileResult<Self> {
-        let value: JsonValue = serde_json::from_slice(bytes).map_err(|err| {
-            RdbFileError::InvalidOperation(format!("decode legacy replication slots: {err}"))
-        })?;
+        let value: JsonValue = serde_json::from_slice(bytes)
+            .map_err(|err| invalid(format!("decode legacy replication slots: {err}")))?;
         let mut catalog = Self::new(TimelineId::initial());
-        let slots = value
+        for entry in value
             .get("slots")
             .and_then(JsonValue::as_array)
             .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        for value in slots {
-            let Some(object) = value.as_object() else {
+            .unwrap_or(&[])
+        {
+            let Some(object) = entry.as_object() else { continue };
+            let (Some(id), Some(restart_lsn), Some(confirmed_lsn)) = (
+                object.get("id").and_then(JsonValue::as_str),
+                object.get("restart_lsn").and_then(JsonValue::as_u64),
+                object.get("confirmed_lsn").and_then(JsonValue::as_u64),
+            ) else {
                 continue;
             };
-            let Some(id) = object.get("id").and_then(JsonValue::as_str) else {
-                continue;
-            };
-            let Some(restart_lsn) = object.get("restart_lsn").and_then(JsonValue::as_u64) else {
-                continue;
-            };
-            let Some(confirmed_lsn) = object.get("confirmed_lsn").and_then(JsonValue::as_u64)
-            else {
-                continue;
-            };
-            let last_seen_at_unix_ms = object
-                .get("last_seen_at_unix_ms")
-                .and_then(JsonValue::as_u64)
-                .map(u128::from)
-                .unwrap_or(now_ms);
             let invalidation_reason = object
                 .get("invalidation_reason")
                 .and_then(JsonValue::as_str)
                 .and_then(ReplicationSlotInvalidationCause::parse);
-            let invalidated_at_unix_ms = object
+            let mut slot = ReplicationSlot::new(id, TimelineId::initial(), restart_lsn);
+            slot.confirmed_write_lsn = confirmed_lsn.max(restart_lsn);
+            slot.last_seen_at_unix_ms = object
+                .get("last_seen_at_unix_ms")
+                .and_then(JsonValue::as_u64)
+                .map(u128::from)
+                .unwrap_or(now_ms);
+            slot.active = invalidation_reason.is_none();
+            slot.invalidation_reason = invalidation_reason;
+            slot.invalidated_at_unix_ms = object
                 .get("invalidated_at_unix_ms")
                 .and_then(JsonValue::as_u64)
                 .map(u128::from);
-            let mut slot = ReplicationSlot::new(id.to_string(), TimelineId::initial(), restart_lsn);
-            slot.confirmed_write_lsn = confirmed_lsn.max(restart_lsn);
-            slot.confirmed_flush_lsn = restart_lsn;
-            slot.confirmed_apply_lsn = restart_lsn;
-            slot.last_seen_at_unix_ms = last_seen_at_unix_ms;
-            slot.active = invalidation_reason.is_none();
-            slot.invalidation_reason = invalidation_reason;
-            slot.invalidated_at_unix_ms = invalidated_at_unix_ms;
             catalog.upsert(slot)?;
         }
         Ok(catalog)

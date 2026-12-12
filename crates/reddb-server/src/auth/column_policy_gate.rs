@@ -84,28 +84,31 @@ pub struct ColumnAccessRequest {
 }
 
 impl ColumnAccessRequest {
-    pub fn select(
+    fn for_action(
+        action: &str,
         table: impl Into<String>,
         columns: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         Self {
-            action: "select".to_string(),
+            action: action.to_string(),
             schema: None,
             table: table.into(),
             columns: columns.into_iter().map(Into::into).collect(),
         }
     }
 
+    pub fn select(
+        table: impl Into<String>,
+        columns: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self::for_action("select", table, columns)
+    }
+
     pub fn update(
         table: impl Into<String>,
         columns: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
-        Self {
-            action: "update".to_string(),
-            schema: None,
-            table: table.into(),
-            columns: columns.into_iter().map(Into::into).collect(),
-        }
+        Self::for_action("update", table, columns)
     }
 
     pub fn with_schema(mut self, schema: impl Into<String>) -> Self {
@@ -202,23 +205,21 @@ impl<'a> ColumnPolicyGate<'a> {
         request: &ColumnAccessRequest,
         ctx: &EvalContext,
     ) -> ColumnPolicyOutcome {
-        let mut table_resource = ResourceRef::new("table", request.table_resource_name());
-        if let Some(tenant) = ctx.current_tenant.as_deref() {
-            table_resource = table_resource.with_tenant(tenant.to_string());
-        }
-
+        let scoped = |kind: &str, name: String| {
+            let r = ResourceRef::new(kind, name);
+            match ctx.current_tenant.as_deref() {
+                Some(tenant) => r.with_tenant(tenant),
+                None => r,
+            }
+        };
+        let table_resource = scoped("table", request.table_resource_name());
         let table_decision =
             iam_policies::evaluate(self.policies, &request.action, &table_resource, ctx);
-
         let columns = request
             .columns
             .iter()
             .map(|column| {
-                let column_ref = request.column_ref(column);
-                let mut resource = ResourceRef::new("column", column_ref.column_resource_name());
-                if let Some(tenant) = ctx.current_tenant.as_deref() {
-                    resource = resource.with_tenant(tenant.to_string());
-                }
+                let resource = scoped("column", request.column_ref(column).column_resource_name());
                 let raw_decision =
                     iam_policies::evaluate(self.policies, &request.action, &resource, ctx);
                 let effective = effective_column_decision(&table_decision, &raw_decision);
@@ -230,7 +231,6 @@ impl<'a> ColumnPolicyGate<'a> {
                 }
             })
             .collect();
-
         ColumnPolicyOutcome {
             table_resource,
             table_decision,
@@ -267,32 +267,26 @@ mod tests {
     use crate::auth::policies::{compile_action, Effect, ResourcePattern, Statement};
 
     fn policy(id: &str, effect: Effect, actions: &[&str], resources: &[&str]) -> Policy {
-        let statements = vec![Statement {
-            sid: Some(id.to_string()),
-            effect,
-            actions: actions.iter().map(|a| compile_action(a)).collect(),
-            resources: resources
-                .iter()
-                .map(|r| {
-                    if *r == "*" {
-                        ResourcePattern::Wildcard
-                    } else if r.contains('*') {
-                        ResourcePattern::Glob((*r).to_string())
-                    } else {
-                        let (kind, name) = r.split_once(':').unwrap();
-                        ResourcePattern::Exact {
-                            kind: kind.to_string(),
-                            name: name.to_string(),
-                        }
-                    }
-                })
-                .collect(),
-            condition: None,
-        }];
         Policy {
             id: id.to_string(),
             version: 1,
-            statements,
+            statements: vec![Statement {
+                sid: Some(id.to_string()),
+                effect,
+                actions: actions.iter().map(|a| compile_action(a)).collect(),
+                resources: resources
+                    .iter()
+                    .map(|r| match *r {
+                        "*" => ResourcePattern::Wildcard,
+                        g if g.contains('*') => ResourcePattern::Glob(g.to_string()),
+                        exact => {
+                            let (kind, name) = exact.split_once(':').unwrap();
+                            ResourcePattern::Exact { kind: kind.into(), name: name.into() }
+                        }
+                    })
+                    .collect(),
+                condition: None,
+            }],
             tenant: None,
             created_at: 0,
             updated_at: 0,
@@ -302,54 +296,28 @@ mod tests {
     #[test]
     fn default_column_decision_inherits_table_allow() {
         let allow_table = policy("allow_table", Effect::Allow, &["select"], &["table:users"]);
-        let policies = [&allow_table];
-        let gate = ColumnPolicyGate::new(&policies);
-        let request = ColumnAccessRequest::select("users", ["id", "name"]);
-
-        let outcome = gate.evaluate(&request, &EvalContext::default());
-
+        let outcome = ColumnPolicyGate::new(&[&allow_table])
+            .evaluate(&ColumnAccessRequest::select("users", ["id", "name"]), &EvalContext::default());
         assert!(outcome.allowed());
-        assert_eq!(
-            outcome.columns[0].effective,
-            ColumnDecisionEffect::InheritedTableAllow
-        );
+        assert_eq!(outcome.columns[0].effective, ColumnDecisionEffect::InheritedTableAllow);
     }
 
     #[test]
     fn explicit_column_deny_overrides_table_allow() {
         let allow_table = policy("allow_table", Effect::Allow, &["select"], &["table:users"]);
-        let deny_email = policy(
-            "deny_email",
-            Effect::Deny,
-            &["select"],
-            &["column:users.email"],
-        );
-        let policies = [&allow_table, &deny_email];
-        let gate = ColumnPolicyGate::new(&policies);
-        let request = ColumnAccessRequest::select("users", ["id", "email"]);
-
-        let outcome = gate.evaluate(&request, &EvalContext::default());
-
+        let deny_email = policy("deny_email", Effect::Deny, &["select"], &["column:users.email"]);
+        let outcome = ColumnPolicyGate::new(&[&allow_table, &deny_email])
+            .evaluate(&ColumnAccessRequest::select("users", ["id", "email"]), &EvalContext::default());
         assert!(!outcome.allowed());
         let denied = outcome.first_denied_column().unwrap();
-        assert_eq!(denied.column, "email");
-        assert_eq!(denied.effective, ColumnDecisionEffect::Denied);
+        assert_eq!((denied.column.as_str(), denied.effective), ("email", ColumnDecisionEffect::Denied));
     }
 
     #[test]
     fn column_allow_does_not_bypass_missing_table_allow() {
-        let allow_column = policy(
-            "allow_email",
-            Effect::Allow,
-            &["select"],
-            &["column:users.email"],
-        );
-        let policies = [&allow_column];
-        let gate = ColumnPolicyGate::new(&policies);
-        let request = ColumnAccessRequest::select("users", ["email"]);
-
-        let outcome = gate.evaluate(&request, &EvalContext::default());
-
+        let allow_column = policy("allow_email", Effect::Allow, &["select"], &["column:users.email"]);
+        let outcome = ColumnPolicyGate::new(&[&allow_column])
+            .evaluate(&ColumnAccessRequest::select("users", ["email"]), &EvalContext::default());
         assert!(!outcome.allowed());
         assert!(matches!(outcome.table_decision, Decision::DefaultDeny));
         assert_eq!(outcome.columns[0].effective, ColumnDecisionEffect::Allowed);
@@ -357,30 +325,14 @@ mod tests {
 
     #[test]
     fn tenant_context_uses_existing_policy_resource_matching() {
-        let allow_table = policy(
-            "allow_tenant_table",
-            Effect::Allow,
-            &["select"],
-            &["table:orders"],
-        );
-        let deny_email = policy(
-            "deny_tenant_email",
-            Effect::Deny,
-            &["select"],
-            &["column:orders.email"],
-        );
-        let policies = [&allow_table, &deny_email];
-        let gate = ColumnPolicyGate::new(&policies);
-        let ctx = EvalContext {
-            current_tenant: Some("acme".to_string()),
-            ..EvalContext::default()
-        };
-
-        let outcome = gate.evaluate(&ColumnAccessRequest::select("orders", ["email"]), &ctx);
-
+        let allow_table = policy("allow_tenant_table", Effect::Allow, &["select"], &["table:orders"]);
+        let deny_email = policy("deny_tenant_email", Effect::Deny, &["select"], &["column:orders.email"]);
+        let ctx = EvalContext { current_tenant: Some("acme".into()), ..EvalContext::default() };
+        let outcome = ColumnPolicyGate::new(&[&allow_table, &deny_email])
+            .evaluate(&ColumnAccessRequest::select("orders", ["email"]), &ctx);
         assert!(!outcome.allowed());
         assert_eq!(outcome.table_resource.tenant.as_deref(), Some("acme"));
-        assert_eq!(outcome.columns[0].resource.name, "orders.email".to_string());
+        assert_eq!(outcome.columns[0].resource.name, "orders.email");
     }
 
     #[test]

@@ -547,11 +547,7 @@ impl WindowExecutor {
 
             WindowFuncType::Rank => {
                 // Rank = position of first row in current peer group + 1
-                let current_group = peer_groups[row_idx];
-                let first_in_group = peer_groups
-                    .iter()
-                    .position(|&g| g == current_group)
-                    .unwrap();
+                let first_in_group = Self::peer_group_start(peer_groups, row_idx);
                 Value::Integer((first_in_group + 1) as i64)
             }
 
@@ -573,7 +569,7 @@ impl WindowExecutor {
                 let mut row = 0;
                 let mut bucket = 1;
                 for i in 0..n {
-                    let size = bucket_size + if i < remainder { 1 } else { 0 };
+                    let size = bucket_size + usize::from(i < remainder);
                     if row_idx < row + size {
                         bucket = i + 1;
                         break;
@@ -588,123 +584,63 @@ impl WindowExecutor {
                 if partition_size <= 1 {
                     return Value::Float(0.0);
                 }
-                let current_group = peer_groups[row_idx];
-                let first_in_group = peer_groups
-                    .iter()
-                    .position(|&g| g == current_group)
-                    .unwrap();
-                let rank = first_in_group as f64;
-                Value::Float(rank / (partition_size - 1) as f64)
+                let first_in_group = Self::peer_group_start(peer_groups, row_idx);
+                Value::Float(first_in_group as f64 / (partition_size - 1) as f64)
             }
 
             WindowFuncType::CumeDist => {
                 // count of rows <= current row / partition_size
                 let current_group = peer_groups[row_idx];
-                // Count all rows up to and including current peer group
                 let count = peer_groups.iter().filter(|&&g| g <= current_group).count();
                 Value::Float(count as f64 / partition_size as f64)
             }
 
             // Value functions
             WindowFuncType::FirstValue(var) => {
-                // Get frame bounds
-                let (start, _) = Self::get_frame_bounds(
-                    row_idx,
-                    partition_size,
-                    peer_groups,
-                    &func.window.frame,
-                );
-                partition
-                    .get(start)
-                    .and_then(|b| b.binding.get(var))
-                    .cloned()
-                    .unwrap_or(Value::Null)
+                let (start, _) =
+                    Self::get_frame_bounds(row_idx, partition_size, peer_groups, &func.window.frame);
+                Self::row_var_or(partition, Some(start), var, None)
             }
 
             WindowFuncType::LastValue(var) => {
-                let (_, end) = Self::get_frame_bounds(
-                    row_idx,
-                    partition_size,
-                    peer_groups,
-                    &func.window.frame,
-                );
-                // End is exclusive, so use end - 1
-                if end > 0 {
-                    partition
-                        .get(end - 1)
-                        .and_then(|b| b.binding.get(var))
-                        .cloned()
-                        .unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                }
+                let (_, end) =
+                    Self::get_frame_bounds(row_idx, partition_size, peer_groups, &func.window.frame);
+                Self::row_var_or(partition, end.checked_sub(1), var, None)
             }
 
             WindowFuncType::NthValue(var, n) => {
-                let (start, end) = Self::get_frame_bounds(
-                    row_idx,
-                    partition_size,
-                    peer_groups,
-                    &func.window.frame,
-                );
+                let (start, end) =
+                    Self::get_frame_bounds(row_idx, partition_size, peer_groups, &func.window.frame);
                 let n = *n as usize;
-                if n == 0 {
-                    return Value::Null;
-                }
-                let target_idx = start + n - 1;
-                if target_idx < end {
-                    partition
-                        .get(target_idx)
-                        .and_then(|b| b.binding.get(var))
-                        .cloned()
-                        .unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                }
+                let target = (n > 0).then(|| start + n - 1).filter(|&idx| idx < end);
+                Self::row_var_or(partition, target, var, None)
             }
 
-            WindowFuncType::Lag(var, offset, default) => {
-                let offset = *offset as usize;
-                if row_idx >= offset {
-                    partition
-                        .get(row_idx - offset)
-                        .and_then(|b| b.binding.get(var))
-                        .cloned()
-                        .unwrap_or_else(|| default.clone().unwrap_or(Value::Null))
-                } else {
-                    default.clone().unwrap_or(Value::Null)
-                }
-            }
+            WindowFuncType::Lag(var, offset, default) => Self::row_var_or(
+                partition,
+                row_idx.checked_sub(*offset as usize),
+                var,
+                default.as_ref(),
+            ),
 
             WindowFuncType::Lead(var, offset, default) => {
-                let offset = *offset as usize;
-                let target = row_idx + offset;
-                if target < partition_size {
-                    partition
-                        .get(target)
-                        .and_then(|b| b.binding.get(var))
-                        .cloned()
-                        .unwrap_or_else(|| default.clone().unwrap_or(Value::Null))
-                } else {
-                    default.clone().unwrap_or(Value::Null)
-                }
+                let target = row_idx + *offset as usize;
+                Self::row_var_or(
+                    partition,
+                    (target < partition_size).then_some(target),
+                    var,
+                    default.as_ref(),
+                )
             }
 
             // Aggregate functions
             WindowFuncType::Aggregate(agg_name, var) => {
-                let (start, end) = Self::get_frame_bounds(
-                    row_idx,
-                    partition_size,
-                    peer_groups,
-                    &func.window.frame,
-                );
+                let (start, end) =
+                    Self::get_frame_bounds(row_idx, partition_size, peer_groups, &func.window.frame);
 
                 if let Some(mut aggregator) = create_aggregator(agg_name) {
-                    for i in start..end {
-                        if let Some(binding) = partition.get(i) {
-                            let value = binding.binding.get(var);
-                            aggregator.accumulate(value);
-                        }
+                    for binding in partition.get(start..end).into_iter().flatten() {
+                        aggregator.accumulate(binding.binding.get(var));
                     }
                     aggregator.finalize()
                 } else {
@@ -712,6 +648,26 @@ impl WindowExecutor {
                 }
             }
         }
+    }
+
+    fn peer_group_start(peer_groups: &[usize], row_idx: usize) -> usize {
+        let group = peer_groups[row_idx];
+        peer_groups
+            .iter()
+            .position(|&g| g == group)
+            .unwrap_or(row_idx)
+    }
+
+    fn row_var_or(
+        partition: &[IndexedBinding],
+        idx: Option<usize>,
+        var: &Var,
+        default: Option<&Value>,
+    ) -> Value {
+        idx.and_then(|i| partition.get(i))
+            .and_then(|b| b.binding.get(var))
+            .cloned()
+            .unwrap_or_else(|| default.cloned().unwrap_or(Value::Null))
     }
 
     /// Get frame bounds (start, end) for current row
@@ -722,91 +678,61 @@ impl WindowExecutor {
         peer_groups: &[usize],
         frame: &FrameSpec,
     ) -> (usize, usize) {
-        let start = match &frame.start {
-            FrameBound::UnboundedPreceding => 0,
-            FrameBound::CurrentRow => {
-                match frame.frame_type {
-                    FrameType::Rows => row_idx,
-                    FrameType::Range | FrameType::Groups => {
-                        // Start of current peer group
-                        let group = peer_groups[row_idx];
-                        peer_groups
-                            .iter()
-                            .position(|&g| g == group)
-                            .unwrap_or(row_idx)
-                    }
-                }
+        let current_group = peer_groups[row_idx];
+        let start = match (&frame.start, frame.frame_type) {
+            (FrameBound::UnboundedPreceding, _) => 0,
+            (FrameBound::UnboundedFollowing, _) => partition_size,
+            (FrameBound::CurrentRow, FrameType::Rows) => row_idx,
+            (FrameBound::CurrentRow, FrameType::Range | FrameType::Groups) => {
+                Self::peer_group_start(peer_groups, row_idx)
             }
-            FrameBound::Preceding(n) => {
-                match frame.frame_type {
-                    FrameType::Rows => row_idx.saturating_sub(*n as usize),
-                    FrameType::Groups => {
-                        // n groups preceding
-                        let current_group = peer_groups[row_idx];
-                        let target_group = current_group.saturating_sub(*n as usize);
-                        peer_groups
-                            .iter()
-                            .position(|&g| g == target_group)
-                            .unwrap_or(0)
-                    }
-                    FrameType::Range => row_idx.saturating_sub(*n as usize),
-                }
+            (FrameBound::Preceding(n), FrameType::Groups) => {
+                let target = current_group.saturating_sub(*n as usize);
+                peer_groups.iter().position(|&g| g == target).unwrap_or(0)
             }
-            FrameBound::Following(n) => match frame.frame_type {
-                FrameType::Rows => (row_idx + *n as usize).min(partition_size),
-                FrameType::Groups => {
-                    let current_group = peer_groups[row_idx];
-                    let target_group = current_group + *n as usize;
-                    peer_groups
-                        .iter()
-                        .position(|&g| g >= target_group)
-                        .unwrap_or(partition_size)
-                }
-                FrameType::Range => (row_idx + *n as usize).min(partition_size),
-            },
-            FrameBound::UnboundedFollowing => partition_size,
+            (FrameBound::Preceding(n), FrameType::Rows | FrameType::Range) => {
+                row_idx.saturating_sub(*n as usize)
+            }
+            (FrameBound::Following(n), FrameType::Groups) => {
+                let target = current_group + *n as usize;
+                peer_groups
+                    .iter()
+                    .position(|&g| g >= target)
+                    .unwrap_or(partition_size)
+            }
+            (FrameBound::Following(n), FrameType::Rows | FrameType::Range) => {
+                (row_idx + *n as usize).min(partition_size)
+            }
         };
 
-        let end = match &frame.end {
-            FrameBound::UnboundedFollowing => partition_size,
-            FrameBound::CurrentRow => {
-                match frame.frame_type {
-                    FrameType::Rows => row_idx + 1,
-                    FrameType::Range | FrameType::Groups => {
-                        // End of current peer group (exclusive)
-                        let group = peer_groups[row_idx];
-                        peer_groups
-                            .iter()
-                            .position(|&g| g > group)
-                            .unwrap_or(partition_size)
-                    }
-                }
+        let end = match (&frame.end, frame.frame_type) {
+            (FrameBound::UnboundedFollowing, _) => partition_size,
+            (FrameBound::UnboundedPreceding, _) => 0,
+            (FrameBound::CurrentRow, FrameType::Rows) => row_idx + 1,
+            (FrameBound::CurrentRow, FrameType::Range | FrameType::Groups) => peer_groups
+                .iter()
+                .position(|&g| g > current_group)
+                .unwrap_or(partition_size),
+            (FrameBound::Preceding(n), FrameType::Groups) => {
+                let target = current_group.saturating_sub(*n as usize);
+                peer_groups
+                    .iter()
+                    .position(|&g| g > target)
+                    .unwrap_or(partition_size)
             }
-            FrameBound::Preceding(n) => match frame.frame_type {
-                FrameType::Rows => row_idx.saturating_sub(*n as usize) + 1,
-                FrameType::Groups => {
-                    let current_group = peer_groups[row_idx];
-                    let target_group = current_group.saturating_sub(*n as usize);
-                    peer_groups
-                        .iter()
-                        .position(|&g| g > target_group)
-                        .unwrap_or(partition_size)
-                }
-                FrameType::Range => row_idx.saturating_sub(*n as usize) + 1,
-            },
-            FrameBound::Following(n) => match frame.frame_type {
-                FrameType::Rows => (row_idx + *n as usize + 1).min(partition_size),
-                FrameType::Groups => {
-                    let current_group = peer_groups[row_idx];
-                    let target_group = current_group + *n as usize;
-                    peer_groups
-                        .iter()
-                        .position(|&g| g > target_group)
-                        .unwrap_or(partition_size)
-                }
-                FrameType::Range => (row_idx + *n as usize + 1).min(partition_size),
-            },
-            FrameBound::UnboundedPreceding => 0, // Invalid but handle gracefully
+            (FrameBound::Preceding(n), FrameType::Rows | FrameType::Range) => {
+                row_idx.saturating_sub(*n as usize) + 1
+            }
+            (FrameBound::Following(n), FrameType::Groups) => {
+                let target = current_group + *n as usize;
+                peer_groups
+                    .iter()
+                    .position(|&g| g > target)
+                    .unwrap_or(partition_size)
+            }
+            (FrameBound::Following(n), FrameType::Rows | FrameType::Range) => {
+                (row_idx + *n as usize + 1).min(partition_size)
+            }
         };
 
         (
@@ -816,313 +742,199 @@ impl WindowExecutor {
     }
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn make_binding(pairs: &[(&str, Value)]) -> Binding {
-        if pairs.is_empty() {
+        let Some((first, rest)) = pairs.split_first() else {
             return Binding::empty();
-        }
+        };
+        rest.iter().fold(
+            Binding::one(Var::new(first.0), first.1.clone()),
+            |acc, (k, v)| {
+                let next = Binding::one(Var::new(k), v.clone());
+                acc.merge(&next).unwrap_or(acc)
+            },
+        )
+    }
 
-        let mut result = Binding::one(Var::new(pairs[0].0), pairs[0].1.clone());
+    fn int_rows(col: &str, vals: impl IntoIterator<Item = i64>) -> Vec<Binding> {
+        vals.into_iter()
+            .map(|v| make_binding(&[(col, Value::Integer(v))]))
+            .collect()
+    }
 
-        for (k, v) in pairs.iter().skip(1) {
-            let next = Binding::one(Var::new(k), v.clone());
-            result = result.merge(&next).unwrap_or(result);
-        }
-
-        result
+    fn dept_rows(val_col: &str, rows: &[(&str, i64)]) -> Vec<Binding> {
+        rows.iter()
+            .map(|&(d, v)| {
+                make_binding(&[
+                    ("dept", Value::String(d.to_string())),
+                    (val_col, Value::Integer(v)),
+                ])
+            })
+            .collect()
     }
 
     fn get_values(bindings: &[Binding], var: &str) -> Vec<i64> {
         let v = Var::new(var);
         bindings
             .iter()
-            .filter_map(|b| b.get(&v))
-            .filter_map(|v| match v {
-                Value::Integer(i) => Some(*i),
+            .filter_map(|b| match b.get(&v) {
+                Some(Value::Integer(i)) => Some(*i),
                 _ => None,
             })
             .collect()
     }
 
+    fn order_asc(col: &str) -> WindowDef {
+        WindowDef::default().with_order_by(vec![WindowOrderBy::new(Var::new(col))])
+    }
+
+    fn order_desc(col: &str) -> WindowDef {
+        WindowDef::default().with_order_by(vec![WindowOrderBy::new(Var::new(col)).desc()])
+    }
+
     #[test]
     fn test_row_number() {
-        let bindings = vec![
-            make_binding(&[
-                ("dept", Value::String("A".to_string())),
-                ("salary", Value::Integer(100)),
-            ]),
-            make_binding(&[
-                ("dept", Value::String("A".to_string())),
-                ("salary", Value::Integer(200)),
-            ]),
-            make_binding(&[
-                ("dept", Value::String("B".to_string())),
-                ("salary", Value::Integer(150)),
-            ]),
-        ];
-
+        let bindings = dept_rows("salary", &[("A", 100), ("A", 200), ("B", 150)]);
         let func = WindowFunc::new(
             WindowFuncType::RowNumber,
             Var::new("rn"),
             WindowDef::partition_by(vec![Var::new("dept")])
                 .with_order_by(vec![WindowOrderBy::new(Var::new("salary"))]),
         );
-
         let result = WindowExecutor::execute(bindings, &[func]);
-
-        // Each partition should have row numbers starting from 1
-        let rns = get_values(&result, "rn");
-        assert_eq!(rns, vec![1, 2, 1]); // A: 1,2 and B: 1
+        assert_eq!(get_values(&result, "rn"), vec![1, 2, 1]);
     }
 
     #[test]
     fn test_rank_with_ties() {
-        let bindings = vec![
-            make_binding(&[("score", Value::Integer(100))]),
-            make_binding(&[("score", Value::Integer(100))]), // Tie
-            make_binding(&[("score", Value::Integer(90))]),
-            make_binding(&[("score", Value::Integer(80))]),
-        ];
-
-        let func = WindowFunc::new(
-            WindowFuncType::Rank,
-            Var::new("rank"),
-            WindowDef::default().with_order_by(vec![WindowOrderBy::new(Var::new("score")).desc()]),
-        );
-
-        let result = WindowExecutor::execute(bindings, &[func]);
-        let ranks = get_values(&result, "rank");
-
-        // 100 = rank 1, 100 = rank 1 (tie), 90 = rank 3 (skip 2), 80 = rank 4
-        assert_eq!(ranks, vec![1, 1, 3, 4]);
+        let func = WindowFunc::new(WindowFuncType::Rank, Var::new("rank"), order_desc("score"));
+        let result = WindowExecutor::execute(int_rows("score", [100, 100, 90, 80]), &[func]);
+        assert_eq!(get_values(&result, "rank"), vec![1, 1, 3, 4]);
     }
 
     #[test]
     fn test_dense_rank() {
-        let bindings = vec![
-            make_binding(&[("score", Value::Integer(100))]),
-            make_binding(&[("score", Value::Integer(100))]),
-            make_binding(&[("score", Value::Integer(90))]),
-        ];
-
         let func = WindowFunc::new(
             WindowFuncType::DenseRank,
             Var::new("drank"),
-            WindowDef::default().with_order_by(vec![WindowOrderBy::new(Var::new("score")).desc()]),
+            order_desc("score"),
         );
-
-        let result = WindowExecutor::execute(bindings, &[func]);
-        let ranks = get_values(&result, "drank");
-
-        // No gaps: 1, 1, 2
-        assert_eq!(ranks, vec![1, 1, 2]);
+        let result = WindowExecutor::execute(int_rows("score", [100, 100, 90]), &[func]);
+        assert_eq!(get_values(&result, "drank"), vec![1, 1, 2]);
     }
 
     #[test]
     fn test_ntile() {
-        let bindings: Vec<Binding> = (1..=10)
-            .map(|i| make_binding(&[("val", Value::Integer(i))]))
-            .collect();
-
         let func = WindowFunc::new(
             WindowFuncType::Ntile(4),
             Var::new("bucket"),
-            WindowDef::default().with_order_by(vec![WindowOrderBy::new(Var::new("val"))]),
+            order_asc("val"),
         );
-
-        let result = WindowExecutor::execute(bindings, &[func]);
-        let buckets = get_values(&result, "bucket");
-
-        // 10 rows into 4 buckets: 3, 3, 2, 2 rows per bucket
-        assert_eq!(buckets, vec![1, 1, 1, 2, 2, 2, 3, 3, 4, 4]);
+        let result = WindowExecutor::execute(int_rows("val", 1..=10), &[func]);
+        assert_eq!(
+            get_values(&result, "bucket"),
+            vec![1, 1, 1, 2, 2, 2, 3, 3, 4, 4]
+        );
     }
 
     #[test]
     fn test_lag_lead() {
-        let bindings: Vec<Binding> = (1..=5)
-            .map(|i| make_binding(&[("val", Value::Integer(i))]))
-            .collect();
-
-        let lag_func = WindowFunc::new(
+        let lag = WindowFunc::new(
             WindowFuncType::Lag(Var::new("val"), 1, Some(Value::Integer(0))),
             Var::new("prev"),
-            WindowDef::default().with_order_by(vec![WindowOrderBy::new(Var::new("val"))]),
+            order_asc("val"),
         );
-
-        let lead_func = WindowFunc::new(
+        let lead = WindowFunc::new(
             WindowFuncType::Lead(Var::new("val"), 1, Some(Value::Integer(0))),
             Var::new("next"),
-            WindowDef::default().with_order_by(vec![WindowOrderBy::new(Var::new("val"))]),
+            order_asc("val"),
         );
-
-        let result = WindowExecutor::execute(bindings, &[lag_func, lead_func]);
-        let prevs = get_values(&result, "prev");
-        let nexts = get_values(&result, "next");
-
-        assert_eq!(prevs, vec![0, 1, 2, 3, 4]); // LAG(val, 1, 0)
-        assert_eq!(nexts, vec![2, 3, 4, 5, 0]); // LEAD(val, 1, 0)
+        let result = WindowExecutor::execute(int_rows("val", 1..=5), &[lag, lead]);
+        assert_eq!(get_values(&result, "prev"), vec![0, 1, 2, 3, 4]);
+        assert_eq!(get_values(&result, "next"), vec![2, 3, 4, 5, 0]);
     }
 
     #[test]
     fn test_running_sum() {
-        let bindings: Vec<Binding> = (1..=5)
-            .map(|i| make_binding(&[("val", Value::Integer(i))]))
-            .collect();
-
         let func = WindowFunc::new(
             WindowFuncType::Aggregate("SUM".to_string(), Var::new("val")),
             Var::new("running_sum"),
-            WindowDef::default()
-                .with_order_by(vec![WindowOrderBy::new(Var::new("val"))])
-                .with_frame(FrameSpec::running()),
+            order_asc("val").with_frame(FrameSpec::running()),
         );
-
-        let result = WindowExecutor::execute(bindings, &[func]);
-        let sums = get_values(&result, "running_sum");
-
-        // Running sum: 1, 1+2=3, 1+2+3=6, ...
-        assert_eq!(sums, vec![1, 3, 6, 10, 15]);
+        let result = WindowExecutor::execute(int_rows("val", 1..=5), &[func]);
+        assert_eq!(get_values(&result, "running_sum"), vec![1, 3, 6, 10, 15]);
     }
 
     #[test]
     fn test_first_last_value() {
-        let bindings: Vec<Binding> = (1..=5)
-            .map(|i| make_binding(&[("val", Value::Integer(i))]))
-            .collect();
-
-        let first_func = WindowFunc::new(
+        let def = order_asc("val").with_frame(FrameSpec::entire_partition());
+        let first = WindowFunc::new(
             WindowFuncType::FirstValue(Var::new("val")),
             Var::new("first"),
-            WindowDef::default()
-                .with_order_by(vec![WindowOrderBy::new(Var::new("val"))])
-                .with_frame(FrameSpec::entire_partition()),
+            def.clone(),
         );
-
-        let last_func = WindowFunc::new(
+        let last = WindowFunc::new(
             WindowFuncType::LastValue(Var::new("val")),
             Var::new("last"),
-            WindowDef::default()
-                .with_order_by(vec![WindowOrderBy::new(Var::new("val"))])
-                .with_frame(FrameSpec::entire_partition()),
+            def,
         );
-
-        let result = WindowExecutor::execute(bindings, &[first_func, last_func]);
-        let firsts = get_values(&result, "first");
-        let lasts = get_values(&result, "last");
-
-        assert_eq!(firsts, vec![1, 1, 1, 1, 1]); // First value of partition
-        assert_eq!(lasts, vec![5, 5, 5, 5, 5]); // Last value of partition
+        let result = WindowExecutor::execute(int_rows("val", 1..=5), &[first, last]);
+        assert_eq!(get_values(&result, "first"), vec![1, 1, 1, 1, 1]);
+        assert_eq!(get_values(&result, "last"), vec![5, 5, 5, 5, 5]);
     }
 
     #[test]
     fn test_partitioned_sum() {
-        let bindings = vec![
-            make_binding(&[
-                ("dept", Value::String("A".to_string())),
-                ("salary", Value::Integer(100)),
-            ]),
-            make_binding(&[
-                ("dept", Value::String("A".to_string())),
-                ("salary", Value::Integer(200)),
-            ]),
-            make_binding(&[
-                ("dept", Value::String("B".to_string())),
-                ("salary", Value::Integer(150)),
-            ]),
-            make_binding(&[
-                ("dept", Value::String("B".to_string())),
-                ("salary", Value::Integer(250)),
-            ]),
-        ];
-
+        let bindings = dept_rows("salary", &[("A", 100), ("A", 200), ("B", 150), ("B", 250)]);
         let func = WindowFunc::new(
             WindowFuncType::Aggregate("SUM".to_string(), Var::new("salary")),
             Var::new("dept_total"),
             WindowDef::partition_by(vec![Var::new("dept")])
                 .with_frame(FrameSpec::entire_partition()),
         );
-
         let result = WindowExecutor::execute(bindings, &[func]);
-        let totals = get_values(&result, "dept_total");
-
-        // A: 100+200=300, B: 150+250=400
-        assert_eq!(totals, vec![300, 300, 400, 400]);
+        assert_eq!(get_values(&result, "dept_total"), vec![300, 300, 400, 400]);
     }
 
     #[test]
     fn test_window_preserves_input_order() {
-        let bindings = vec![
-            make_binding(&[
-                ("dept", Value::String("A".to_string())),
-                ("seq", Value::Integer(1)),
-            ]),
-            make_binding(&[
-                ("dept", Value::String("B".to_string())),
-                ("seq", Value::Integer(1)),
-            ]),
-            make_binding(&[
-                ("dept", Value::String("A".to_string())),
-                ("seq", Value::Integer(2)),
-            ]),
-            make_binding(&[
-                ("dept", Value::String("B".to_string())),
-                ("seq", Value::Integer(2)),
-            ]),
-        ];
-
+        let bindings = dept_rows("seq", &[("A", 1), ("B", 1), ("A", 2), ("B", 2)]);
         let func = WindowFunc::new(
             WindowFuncType::RowNumber,
             Var::new("rn"),
             WindowDef::partition_by(vec![Var::new("dept")])
                 .with_order_by(vec![WindowOrderBy::new(Var::new("seq"))]),
         );
-
         let result = WindowExecutor::execute(bindings, &[func]);
         let dept_var = Var::new("dept");
-        let depts: Vec<String> = result
+        let depts: Vec<&str> = result
             .iter()
-            .filter_map(|b| b.get(&dept_var))
-            .filter_map(|v| match v {
-                Value::String(s) => Some(s.clone()),
+            .filter_map(|b| match b.get(&dept_var) {
+                Some(Value::String(s)) => Some(s.as_str()),
                 _ => None,
             })
             .collect();
-
         assert_eq!(depts, vec!["A", "B", "A", "B"]);
         assert_eq!(get_values(&result, "rn"), vec![1, 1, 2, 2]);
     }
 
     #[test]
     fn test_percent_rank() {
-        let bindings: Vec<Binding> = (1..=4)
-            .map(|i| make_binding(&[("val", Value::Integer(i))]))
-            .collect();
-
         let func = WindowFunc::new(
             WindowFuncType::PercentRank,
             Var::new("prank"),
-            WindowDef::default().with_order_by(vec![WindowOrderBy::new(Var::new("val"))]),
+            order_asc("val"),
         );
-
-        let result = WindowExecutor::execute(bindings, &[func]);
-
-        // Check percent ranks: 0, 0.333..., 0.666..., 1.0
+        let result = WindowExecutor::execute(int_rows("val", 1..=4), &[func]);
         for (i, binding) in result.iter().enumerate() {
             if let Some(Value::Float(pr)) = binding.get(&Var::new("prank")) {
                 let expected = i as f64 / 3.0;
                 assert!(
                     (pr - expected).abs() < 0.001,
-                    "Row {}: expected {}, got {}",
-                    i,
-                    expected,
-                    pr
+                    "Row {i}: expected {expected}, got {pr}"
                 );
             }
         }

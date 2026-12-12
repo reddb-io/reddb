@@ -13,13 +13,12 @@
 //! a named collection is a follow-up. This test therefore places both subgraphs
 //! in one graph collection and expects them to be discovered as two components.
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::graph_node_id;
 
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use support::PersistentDbPath;
+use crate::support::PersistentDbPath;
 
 /// Run the components TVF and return a map of node_id -> island_id.
 fn run_components(rt: &RedDBRuntime, graph: &str) -> BTreeMap<String, i64> {
@@ -107,20 +106,4 @@ fn make_edge(rt: &RedDBRuntime, collection: &str, from: &str, to: &str) {
         "INSERT INTO {collection} EDGE (label, from, to, weight) VALUES ('connects', {from}, {to}, 1.0)"
     ))
     .unwrap_or_else(|err| panic!("insert edge {from}->{to}: {err:?}"));
-}
-
-/// Resolve a graph node's storage id by its label.
-fn graph_node_id(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
-    use reddb::storage::EntityKind;
-    rt.db()
-        .store()
-        .get_collection(collection)
-        .unwrap_or_else(|| panic!("collection '{collection}' should exist"))
-        .query_all(|_| true)
-        .into_iter()
-        .find_map(|entity| match &entity.kind {
-            EntityKind::GraphNode(node) if node.label == label => Some(entity.id.raw().to_string()),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("graph node '{label}' not found in '{collection}'"))
 }

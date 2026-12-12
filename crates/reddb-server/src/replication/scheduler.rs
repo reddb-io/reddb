@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// Result of a backup operation.
 #[derive(Debug, Clone)]
@@ -39,14 +39,29 @@ pub struct BackupStatus {
     pub history: Vec<BackupResult>,
 }
 
+struct SchedulerState {
+    interval_secs: u64,
+    last_backup: Option<BackupResult>,
+    total_backups: u64,
+    total_failures: u64,
+    history: Vec<BackupResult>,
+}
+
+impl SchedulerState {
+    fn record_success(&mut self, result: BackupResult, max_history: usize) {
+        self.last_backup = Some(result.clone());
+        self.total_backups += 1;
+        self.history.push(result);
+        if self.history.len() > max_history {
+            self.history.remove(0);
+        }
+    }
+}
+
 /// Backup scheduler that runs periodic snapshots in a background thread.
 pub struct BackupScheduler {
     running: Arc<AtomicBool>,
-    interval_secs: Arc<RwLock<u64>>,
-    last_backup: Arc<RwLock<Option<BackupResult>>>,
-    total_backups: Arc<RwLock<u64>>,
-    total_failures: Arc<RwLock<u64>>,
-    history: Arc<RwLock<Vec<BackupResult>>>,
+    state: Arc<RwLock<SchedulerState>>,
     max_history: usize,
 }
 
@@ -55,11 +70,13 @@ impl BackupScheduler {
     pub fn new(interval_secs: u64) -> Self {
         Self {
             running: Arc::new(AtomicBool::new(false)),
-            interval_secs: Arc::new(RwLock::new(interval_secs)),
-            last_backup: Arc::new(RwLock::new(None)),
-            total_backups: Arc::new(RwLock::new(0)),
-            total_failures: Arc::new(RwLock::new(0)),
-            history: Arc::new(RwLock::new(Vec::new())),
+            state: Arc::new(RwLock::new(SchedulerState {
+                interval_secs,
+                last_backup: None,
+                total_backups: 0,
+                total_failures: 0,
+                history: Vec::new(),
+            })),
             max_history: 50,
         }
     }
@@ -71,43 +88,28 @@ impl BackupScheduler {
         F: Fn() -> Result<BackupResult, String> + Send + 'static,
     {
         if self.running.load(Ordering::SeqCst) {
-            return; // Already running
+            return;
         }
         self.running.store(true, Ordering::SeqCst);
 
         let running = Arc::clone(&self.running);
-        let interval = Arc::clone(&self.interval_secs);
-        let last_backup = Arc::clone(&self.last_backup);
-        let total_backups = Arc::clone(&self.total_backups);
-        let total_failures = Arc::clone(&self.total_failures);
-        let history = Arc::clone(&self.history);
+        let state = Arc::clone(&self.state);
         let max_history = self.max_history;
 
         std::thread::Builder::new()
             .name("reddb-backup-scheduler".into())
             .spawn(move || {
                 while running.load(Ordering::SeqCst) {
-                    let secs = *interval.read().unwrap_or_else(|e| e.into_inner());
+                    let secs = state.read().unwrap_or_else(|e| e.into_inner()).interval_secs;
                     std::thread::sleep(Duration::from_secs(secs));
-
                     if !running.load(Ordering::SeqCst) {
                         break;
                     }
-
-                    match backup_fn() {
-                        Ok(result) => {
-                            *last_backup.write().unwrap_or_else(|e| e.into_inner()) =
-                                Some(result.clone());
-                            *total_backups.write().unwrap_or_else(|e| e.into_inner()) += 1;
-                            let mut hist = history.write().unwrap_or_else(|e| e.into_inner());
-                            hist.push(result);
-                            if hist.len() > max_history {
-                                hist.remove(0);
-                            }
-                        }
-                        Err(_) => {
-                            *total_failures.write().unwrap_or_else(|e| e.into_inner()) += 1;
-                        }
+                    let outcome = backup_fn();
+                    let mut st = state.write().unwrap_or_else(|e| e.into_inner());
+                    match outcome {
+                        Ok(result) => st.record_success(result, max_history),
+                        Err(_) => st.total_failures += 1,
                     }
                 }
             })
@@ -121,46 +123,27 @@ impl BackupScheduler {
 
     /// Update the backup interval.
     pub fn set_interval(&self, secs: u64) {
-        *self
-            .interval_secs
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = secs;
+        self.state.write().unwrap_or_else(|e| e.into_inner()).interval_secs = secs;
     }
 
     /// Record a manual backup result.
     pub fn record_backup(&self, result: BackupResult) {
-        *self.last_backup.write().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
-        *self
-            .total_backups
+        self.state
             .write()
-            .unwrap_or_else(|e| e.into_inner()) += 1;
-        let mut hist = self.history.write().unwrap_or_else(|e| e.into_inner());
-        hist.push(result);
-        if hist.len() > self.max_history {
-            hist.remove(0);
-        }
+            .unwrap_or_else(|e| e.into_inner())
+            .record_success(result, self.max_history);
     }
 
     /// Get current status.
     pub fn status(&self) -> BackupStatus {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         BackupStatus {
             running: self.running.load(Ordering::SeqCst),
-            interval_secs: *self.interval_secs.read().unwrap_or_else(|e| e.into_inner()),
-            last_backup: self
-                .last_backup
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-            total_backups: *self.total_backups.read().unwrap_or_else(|e| e.into_inner()),
-            total_failures: *self
-                .total_failures
-                .read()
-                .unwrap_or_else(|e| e.into_inner()),
-            history: self
-                .history
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            interval_secs: st.interval_secs,
+            last_backup: st.last_backup.clone(),
+            total_backups: st.total_backups,
+            total_failures: st.total_failures,
+            history: st.history.clone(),
         }
     }
 

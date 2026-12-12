@@ -49,10 +49,7 @@ pub struct ServerlessSecondaryIndex {
 
 impl ServerlessSecondaryIndex {
     pub fn new(generation: u64) -> Self {
-        Self {
-            generation,
-            entries: Vec::new(),
-        }
+        Self { generation, entries: Vec::new() }
     }
 
     pub fn from_extent_index(index: &ServerlessExtentIndex) -> Self {
@@ -65,29 +62,14 @@ impl ServerlessSecondaryIndex {
 
     pub fn push(&mut self, entry: ServerlessSecondaryIndexEntry) {
         self.entries.push(entry);
-        self.entries.sort_by(|left, right| {
-            (
-                left.collection.as_str(),
-                left.range_start.as_slice(),
-                left.range_end.as_slice(),
-                left.relative_path.to_string_lossy(),
-                left.offset,
-            )
-                .cmp(&(
-                    right.collection.as_str(),
-                    right.range_start.as_slice(),
-                    right.range_end.as_slice(),
-                    right.relative_path.to_string_lossy(),
-                    right.offset,
-                ))
+        self.entries.sort_by(|l, r| {
+            (l.collection.as_str(), l.range_start.as_slice(), l.range_end.as_slice(), l.relative_path.to_string_lossy(), l.offset)
+                .cmp(&(r.collection.as_str(), r.range_start.as_slice(), r.range_end.as_slice(), r.relative_path.to_string_lossy(), r.offset))
         });
     }
 
     pub fn entries_for_collection(&self, collection: &str) -> Vec<&ServerlessSecondaryIndexEntry> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.collection == collection)
-            .collect()
+        self.entries.iter().filter(|e| e.collection == collection).collect()
     }
 
     pub fn hydration_plan_for_collection(&self, collection: &str) -> ServerlessHydrationPlan {
@@ -110,9 +92,7 @@ impl ServerlessSecondaryIndex {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(SERVERLESS_SECONDARY_INDEX_MAGIC);
-        put_u16(&mut out, SERVERLESS_ARTIFACT_VERSION);
+        let mut out = begin_frame(SERVERLESS_SECONDARY_INDEX_MAGIC);
         put_u64(&mut out, self.generation);
         put_u32(&mut out, self.entries.len() as u32);
         for entry in &self.entries {
@@ -126,44 +106,17 @@ impl ServerlessSecondaryIndex {
             put_content_hash(&mut out, entry.content_hash);
             out.push(u8::from(entry.hot));
         }
-        let checksum = crc32(&out);
-        put_u32(&mut out, checksum);
-        out
+        finish_frame(out)
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        verify_checksum(bytes)?;
-        let mut cursor = 0usize;
-        expect_magic(bytes, &mut cursor, SERVERLESS_SECONDARY_INDEX_MAGIC)?;
-        let version = take_u16(bytes, &mut cursor)?;
-        if version != SERVERLESS_ARTIFACT_VERSION {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "unsupported serverless secondary index version {version}"
-            )));
-        }
+        let mut cursor = decode_frame_header(bytes, SERVERLESS_SECONDARY_INDEX_MAGIC, "serverless secondary index")?;
         let generation = take_u64(bytes, &mut cursor)?;
         let count = take_u32(bytes, &mut cursor)? as usize;
         let mut index = Self::new(generation);
         for _ in 0..count {
-            let collection = take_string(bytes, &mut cursor)?;
-            let range_start = take_vec_bytes(bytes, &mut cursor)?;
-            let range_end = take_vec_bytes(bytes, &mut cursor)?;
-            if !range_end.is_empty() && range_start >= range_end {
-                return Err(RdbFileError::InvalidOperation(
-                    "serverless secondary index range_start must be before range_end".into(),
-                ));
-            }
-            index.push(ServerlessSecondaryIndexEntry {
-                collection,
-                range_start,
-                range_end,
-                relative_path: PathBuf::from(take_string(bytes, &mut cursor)?),
-                offset: take_u64(bytes, &mut cursor)?,
-                bytes: take_u64(bytes, &mut cursor)?,
-                checksum: take_u32(bytes, &mut cursor)?,
-                content_hash: take_content_hash(bytes, &mut cursor)?,
-                hot: take_u8(bytes, &mut cursor)? != 0,
-            });
+            let ext = super::extent::decode_extent_ref(bytes, &mut cursor, "serverless secondary index")?;
+            index.push(ServerlessSecondaryIndexEntry::from(&ext));
         }
         reject_trailing_bytes(bytes, cursor)?;
         Ok(index)

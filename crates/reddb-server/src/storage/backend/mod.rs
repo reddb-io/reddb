@@ -200,3 +200,228 @@ pub use local::LocalBackend;
 pub use s3::{S3Backend, S3Config};
 #[cfg(feature = "backend-turso")]
 pub use turso::{TursoBackend, TursoConfig};
+
+// ---------------------------------------------------------------------------
+// Shared curl / HTTP / SQL-snapshot transport helpers
+// ---------------------------------------------------------------------------
+
+/// Parse the trailing `HTTPSTATUS:NNN` marker emitted by `curl -w` without
+/// corrupting binary stdout bytes.
+pub(super) fn split_http_status(stdout: &[u8]) -> (u16, Vec<u8>) {
+    const MARKER: &[u8] = b"HTTPSTATUS:";
+    match stdout
+        .windows(MARKER.len())
+        .rposition(|window| window == MARKER)
+    {
+        Some(idx) => {
+            let code = std::str::from_utf8(&stdout[idx + MARKER.len()..])
+                .ok()
+                .and_then(|raw| raw.trim().parse().ok())
+                .unwrap_or(0);
+            (code, stdout[..idx].to_vec())
+        }
+        None => (0, stdout.to_vec()),
+    }
+}
+
+/// Extract the last header value matching `name` (case-insensitive) from raw
+/// HTTP response headers.
+pub(super) fn header_value(headers: &[u8], name: &str) -> Option<String> {
+    let needle = format!("{}:", name.to_ascii_lowercase());
+    String::from_utf8_lossy(headers)
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            trimmed
+                .to_ascii_lowercase()
+                .starts_with(&needle)
+                .then(|| trimmed[needle.len()..].trim().to_string())
+        })
+        .next_back()
+        .filter(|value| !value.is_empty())
+}
+
+/// Platform null device for discarding `curl -o` bodies.
+#[inline]
+pub(super) fn null_device() -> &'static str {
+    #[cfg(windows)]
+    {
+        "NUL"
+    }
+    #[cfg(not(windows))]
+    {
+        "/dev/null"
+    }
+}
+
+/// RFC 3986 percent-encoder (`encode_slash = false` keeps `/` literal).
+pub(super) fn uri_encode(input: &str, encode_slash: bool) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            b'/' if !encode_slash => encoded.push('/'),
+            other => {
+                let _ = write!(encoded, "%{other:02X}");
+            }
+        }
+    }
+    encoded
+}
+
+/// Map a non-2xx conditional HTTP status into a typed [`BackendError`].
+pub(super) fn conditional_status_error(
+    op: &str,
+    url: &str,
+    code: u16,
+    body: Option<&[u8]>,
+) -> BackendError {
+    let detail = body
+        .map(|bytes| format!(": {}", String::from_utf8_lossy(bytes)))
+        .unwrap_or_default();
+    match code {
+        404 | 409 | 412 => {
+            BackendError::PreconditionFailed(format!("{op} {url} returned status {code}{detail}"))
+        }
+        401 | 403 => BackendError::Auth(format!("{op} {url} returned status {code}")),
+        other => BackendError::Transport(format!("{op} {url} returned status {other}{detail}")),
+    }
+}
+
+#[cfg(any(feature = "backend-d1", feature = "backend-turso"))]
+pub(super) fn base64_decode(input: &str) -> Result<Vec<u8>, BackendError> {
+    let input = input.trim_end_matches('=');
+    let mut buf = Vec::with_capacity(input.len() * 3 / 4);
+    let lookup = |c: u8| -> Result<u32, BackendError> {
+        match c {
+            b'A'..=b'Z' => Ok((c - b'A') as u32),
+            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(BackendError::Internal(format!(
+                "invalid base64 character: {}",
+                c as char,
+            ))),
+        }
+    };
+    let bytes: Vec<u8> = input.bytes().collect();
+    for chunk in bytes.chunks(4) {
+        let vals = chunk
+            .iter()
+            .map(|&b| lookup(b))
+            .collect::<Result<Vec<_>, _>>()?;
+        let n = vals
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, &v)| acc | (v << (6 * (3 - i))));
+        buf.push((n >> 16) as u8);
+        if vals.len() > 2 {
+            buf.push((n >> 8) as u8);
+        }
+        if vals.len() > 3 {
+            buf.push(n as u8);
+        }
+    }
+    Ok(buf)
+}
+
+#[cfg(any(feature = "backend-d1", feature = "backend-turso"))]
+pub(super) fn post_json_bearer(
+    backend: &str,
+    op: &str,
+    url: &str,
+    token: &str,
+    json_body: &str,
+) -> Result<String, BackendError> {
+    let output = std::process::Command::new("curl")
+        .arg("-sf")
+        .arg("-X")
+        .arg("POST")
+        .arg("-H")
+        .arg(format!("Authorization: Bearer {token}"))
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("-d")
+        .arg(json_body)
+        .arg(url)
+        .output()
+        .map_err(|e| BackendError::Transport(format!("curl not available: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let code = output.status.code().unwrap_or(-1);
+        if code == 22 {
+            return Err(BackendError::Auth(format!(
+                "{backend} HTTP error (exit {code}): {stderr}"
+            )));
+        }
+        return Err(BackendError::Transport(format!(
+            "{backend} {op} failed (exit {code}): {stderr}"
+        )));
+    }
+    String::from_utf8(output.stdout).map_err(|e| {
+        BackendError::Internal(format!("{backend} response is not valid UTF-8: {e}"))
+    })
+}
+
+#[cfg(any(feature = "backend-d1", feature = "backend-turso"))]
+pub(super) fn snapshot_table_ddl(table_name: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {table_name} (key TEXT PRIMARY KEY, data BLOB, size INTEGER, updated_at INTEGER)"
+    )
+}
+
+#[cfg(any(feature = "backend-d1", feature = "backend-turso"))]
+pub(super) fn read_snapshot_for_upload(
+    local_path: &Path,
+) -> Result<(String, usize, u64), BackendError> {
+    let data = std::fs::read(local_path)
+        .map_err(|e| BackendError::Transport(format!("read local file: {e}")))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| BackendError::Internal(format!("clock error: {e}")))?
+        .as_secs();
+    Ok((reddb_types::encoding::base64_encode(&data), data.len(), now))
+}
+
+#[cfg(any(feature = "backend-d1", feature = "backend-turso"))]
+pub(super) fn write_base64_snapshot(local_path: &Path, b64_data: &str) -> Result<(), BackendError> {
+    let bytes = base64_decode(b64_data)?;
+    std::fs::write(local_path, &bytes)
+        .map_err(|e| BackendError::Transport(format!("write local file: {e}")))
+}
+
+#[cfg(all(test, any(feature = "backend-d1", feature = "backend-turso")))]
+mod base64_tests {
+    use super::base64_decode;
+    use reddb_types::encoding::base64_encode;
+
+    #[test]
+    fn test_base64_encode_vectors() {
+        for (raw, expected) in [
+            (&b""[..], ""),
+            (&b"Hello"[..], "SGVsbG8="),
+            (&b"Hello, World!"[..], "SGVsbG8sIFdvcmxkIQ=="),
+        ] {
+            assert_eq!(base64_encode(raw), expected);
+        }
+    }
+
+    #[test]
+    fn test_base64_roundtrip_and_invalid() {
+        let binary = b"RedDB snapshot data with binary \x00\xff\x80 content";
+        assert_eq!(base64_decode(&base64_encode(binary)).unwrap(), binary);
+        for len in 0..=5 {
+            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
+            assert_eq!(
+                base64_decode(&base64_encode(&data)).unwrap(),
+                data,
+                "roundtrip failed for len={len}"
+            );
+        }
+        assert!(base64_decode("SGVs!!8=").is_err());
+    }
+}

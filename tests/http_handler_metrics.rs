@@ -7,7 +7,6 @@
 //! then scrapes `/metrics` and asserts the admission and execution series are
 //! present with the expected label sets and monotonic counter relationships.
 
-#[allow(dead_code)]
 mod support;
 
 use std::io::{Read, Write};

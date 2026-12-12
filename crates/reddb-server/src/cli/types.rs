@@ -23,21 +23,21 @@ pub enum FlagValue {
 impl FlagValue {
     pub fn as_str_value(&self) -> String {
         match self {
-            FlagValue::Bool(b) => b.to_string(),
-            FlagValue::Str(s) => s.clone(),
-            FlagValue::Int(n) => n.to_string(),
-            FlagValue::Float(f) => f.to_string(),
-            FlagValue::Count(n) => n.to_string(),
+            Self::Bool(b) => b.to_string(),
+            Self::Str(s) => s.clone(),
+            Self::Int(n) => n.to_string(),
+            Self::Float(f) => f.to_string(),
+            Self::Count(n) => n.to_string(),
         }
     }
 
     pub fn is_truthy(&self) -> bool {
         match self {
-            FlagValue::Bool(b) => *b,
-            FlagValue::Str(s) => !s.is_empty(),
-            FlagValue::Int(n) => *n != 0,
-            FlagValue::Float(f) => *f != 0.0,
-            FlagValue::Count(n) => *n > 0,
+            Self::Bool(b) => *b,
+            Self::Str(s) => !s.is_empty(),
+            Self::Int(n) => *n != 0,
+            Self::Float(f) => *f != 0.0,
+            Self::Count(n) => *n > 0,
         }
     }
 }
@@ -79,15 +79,9 @@ impl FlagSchema {
 
     pub fn boolean(long: &str) -> Self {
         Self {
-            long: long.to_string(),
-            short: None,
-            description: String::new(),
             value_type: ValueType::Bool,
             expects_value: false,
-            default: None,
-            choices: None,
-            required: false,
-            hidden: false,
+            ..Self::new(long)
         }
     }
 
@@ -107,7 +101,7 @@ impl FlagSchema {
     }
 
     pub fn with_choices(mut self, choices: &[&str]) -> Self {
-        self.choices = Some(choices.iter().map(|s| s.to_string()).collect());
+        self.choices = Some(choices.iter().map(|s| (*s).to_string()).collect());
         self
     }
 
@@ -136,19 +130,19 @@ impl CommandPath {
     }
 
     pub fn canonical(&self) -> String {
-        let mut parts = vec![self.domain.clone()];
-        if let Some(ref r) = self.resource {
-            parts.push(r.clone());
+        let mut parts = vec![self.domain.as_str()];
+        if let Some(r) = self.resource.as_deref() {
+            parts.push(r);
         }
-        if let Some(ref v) = self.verb {
-            parts.push(v.clone());
+        if let Some(v) = self.verb.as_deref() {
+            parts.push(v);
         }
         parts.join("/")
     }
 }
 
 /// Result of parsing a complete command line
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ParsedCommand {
     pub path: CommandPath,
     pub target: Option<String>,
@@ -159,13 +153,7 @@ pub struct ParsedCommand {
 
 impl ParsedCommand {
     pub fn new() -> Self {
-        Self {
-            path: CommandPath::default(),
-            target: None,
-            positional_args: Vec::new(),
-            flags: HashMap::new(),
-            raw: Vec::new(),
-        }
+        Self::default()
     }
 
     pub fn get_flag(&self, name: &str) -> Option<&str> {
@@ -176,7 +164,7 @@ impl ParsedCommand {
     }
 
     pub fn has_flag(&self, name: &str) -> bool {
-        self.flags.get(name).is_some_and(|v| v.is_truthy())
+        self.flags.get(name).is_some_and(FlagValue::is_truthy)
     }
 }
 
@@ -206,148 +194,80 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_flag_schema_builder() {
+    fn flag_schema_and_global_flags() {
         let flag = FlagSchema::new("output")
             .with_short('o')
             .with_description("Output format")
             .with_default("text")
             .with_choices(&["text", "json"])
             .required();
-
         assert_eq!(flag.long, "output");
         assert_eq!(flag.short, Some('o'));
         assert_eq!(flag.description, "Output format");
-        assert_eq!(flag.default, Some("text".to_string()));
-        assert_eq!(
-            flag.choices,
-            Some(vec!["text".to_string(), "json".to_string()])
-        );
-        assert!(flag.required);
-        assert!(flag.expects_value);
-        assert_eq!(flag.value_type, ValueType::String);
+        assert_eq!(flag.default.as_deref(), Some("text"));
+        assert_eq!(flag.choices, Some(vec!["text".into(), "json".into()]));
+        assert!(flag.required && flag.expects_value && flag.value_type == ValueType::String);
 
         let bool_flag = FlagSchema::boolean("verbose").hidden();
-        assert_eq!(bool_flag.value_type, ValueType::Bool);
-        assert!(!bool_flag.expects_value);
-        assert!(bool_flag.hidden);
+        assert!(bool_flag.value_type == ValueType::Bool && !bool_flag.expects_value && bool_flag.hidden);
+
+        let globals = global_flags();
+        assert!(globals.len() >= 6);
+        let names: Vec<&str> = globals.iter().map(|f| f.long.as_str()).collect();
+        for expected in ["json", "help", "version", "output", "no-color", "verbose"] {
+            assert!(names.contains(&expected), "missing global flag {expected}");
+        }
+        let output = globals.iter().find(|f| f.long == "output").expect("output");
+        assert!(output.expects_value && output.choices.is_some());
+        let help = globals.iter().find(|f| f.long == "help").expect("help");
+        assert_eq!(help.short, Some('h'));
+        assert!(!help.expects_value);
     }
 
     #[test]
-    fn test_flag_value_as_str() {
-        assert_eq!(FlagValue::Bool(true).as_str_value(), "true");
-        assert_eq!(FlagValue::Bool(false).as_str_value(), "false");
-        assert_eq!(FlagValue::Str("hello".into()).as_str_value(), "hello");
-        assert_eq!(FlagValue::Int(42).as_str_value(), "42");
-        assert_eq!(FlagValue::Float(2.5).as_str_value(), "2.5");
-        assert_eq!(FlagValue::Count(3).as_str_value(), "3");
+    fn flag_value_conversions_and_truthiness() {
+        for (val, expected_str, truthy) in [
+            (FlagValue::Bool(true), "true", true),
+            (FlagValue::Bool(false), "false", false),
+            (FlagValue::Str("hello".into()), "hello", true),
+            (FlagValue::Str(String::new()), "", false),
+            (FlagValue::Int(42), "42", true),
+            (FlagValue::Int(0), "0", false),
+            (FlagValue::Float(2.5), "2.5", true),
+            (FlagValue::Float(0.0), "0", false),
+            (FlagValue::Count(3), "3", true),
+            (FlagValue::Count(0), "0", false),
+        ] {
+            assert_eq!(val.as_str_value(), expected_str);
+            assert_eq!(val.is_truthy(), truthy);
+        }
     }
 
     #[test]
-    fn test_flag_value_is_truthy() {
-        assert!(FlagValue::Bool(true).is_truthy());
-        assert!(!FlagValue::Bool(false).is_truthy());
-        assert!(FlagValue::Str("yes".into()).is_truthy());
-        assert!(!FlagValue::Str(String::new()).is_truthy());
-        assert!(FlagValue::Int(1).is_truthy());
-        assert!(!FlagValue::Int(0).is_truthy());
-        assert!(FlagValue::Float(0.1).is_truthy());
-        assert!(!FlagValue::Float(0.0).is_truthy());
-        assert!(FlagValue::Count(1).is_truthy());
-        assert!(!FlagValue::Count(0).is_truthy());
-    }
+    fn command_path_and_parsed_command_helpers() {
+        for (domain, resource, verb, canonical, complete) in [
+            ("server", Some("grpc"), Some("start"), "server/grpc/start", true),
+            ("query", Some("sql"), None, "query/sql", false),
+            ("health", None, None, "health", false),
+        ] {
+            let path = CommandPath {
+                domain: domain.into(),
+                resource: resource.map(str::to_string),
+                verb: verb.map(str::to_string),
+            };
+            assert_eq!(path.canonical(), canonical);
+            assert_eq!(path.is_complete(), complete);
+        }
 
-    #[test]
-    fn test_command_path_canonical() {
-        let full = CommandPath {
-            domain: "server".into(),
-            resource: Some("grpc".into()),
-            verb: Some("start".into()),
-        };
-        assert_eq!(full.canonical(), "server/grpc/start");
-
-        let partial = CommandPath {
-            domain: "query".into(),
-            resource: Some("sql".into()),
-            verb: None,
-        };
-        assert_eq!(partial.canonical(), "query/sql");
-
-        let domain_only = CommandPath {
-            domain: "health".into(),
-            resource: None,
-            verb: None,
-        };
-        assert_eq!(domain_only.canonical(), "health");
-    }
-
-    #[test]
-    fn test_command_path_is_complete() {
-        let complete = CommandPath {
-            domain: "server".into(),
-            resource: Some("grpc".into()),
-            verb: Some("start".into()),
-        };
-        assert!(complete.is_complete());
-
-        let incomplete = CommandPath {
-            domain: "server".into(),
-            resource: Some("grpc".into()),
-            verb: None,
-        };
-        assert!(!incomplete.is_complete());
-
-        let minimal = CommandPath {
-            domain: "health".into(),
-            resource: None,
-            verb: None,
-        };
-        assert!(!minimal.is_complete());
-    }
-
-    #[test]
-    fn test_parsed_command_get_flag() {
         let mut cmd = ParsedCommand::new();
-        cmd.flags
-            .insert("output".into(), FlagValue::Str("json".into()));
-        cmd.flags.insert("verbose".into(), FlagValue::Bool(true));
-
-        assert_eq!(cmd.get_flag("output"), Some("json"));
-        assert_eq!(cmd.get_flag("verbose"), None); // not a Str variant
-        assert_eq!(cmd.get_flag("missing"), None);
-    }
-
-    #[test]
-    fn test_parsed_command_has_flag() {
-        let mut cmd = ParsedCommand::new();
+        cmd.flags.insert("output".into(), FlagValue::Str("json".into()));
         cmd.flags.insert("verbose".into(), FlagValue::Bool(true));
         cmd.flags.insert("quiet".into(), FlagValue::Bool(false));
         cmd.flags.insert("count".into(), FlagValue::Count(3));
-
-        assert!(cmd.has_flag("verbose"));
-        assert!(!cmd.has_flag("quiet"));
-        assert!(cmd.has_flag("count"));
-        assert!(!cmd.has_flag("missing"));
-    }
-
-    #[test]
-    fn test_global_flags_defined() {
-        let flags = global_flags();
-        assert!(flags.len() >= 6);
-
-        let names: Vec<&str> = flags.iter().map(|f| f.long.as_str()).collect();
-        assert!(names.contains(&"json"));
-        assert!(names.contains(&"help"));
-        assert!(names.contains(&"version"));
-        assert!(names.contains(&"output"));
-        assert!(names.contains(&"no-color"));
-        assert!(names.contains(&"verbose"));
-
-        let output = flags.iter().find(|f| f.long == "output").unwrap();
-        assert!(output.expects_value);
-        assert!(output.choices.is_some());
-
-        let help = flags.iter().find(|f| f.long == "help").unwrap();
-        assert_eq!(help.short, Some('h'));
-        assert!(!help.expects_value);
+        assert_eq!(cmd.get_flag("output"), Some("json"));
+        assert_eq!(cmd.get_flag("verbose"), None);
+        assert_eq!(cmd.get_flag("missing"), None);
+        assert!(cmd.has_flag("verbose") && cmd.has_flag("count"));
+        assert!(!cmd.has_flag("quiet") && !cmd.has_flag("missing"));
     }
 }

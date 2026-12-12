@@ -1,4 +1,5 @@
-use crate::json::{Map, Value as JsonValue};
+use super::{json_array, json_obj, opt_string};
+use crate::json::Value as JsonValue;
 use crate::storage::unified::devx::{
     NativeVectorArtifactBatchInspection, NativeVectorArtifactInspection,
 };
@@ -10,388 +11,105 @@ use crate::storage::unified::store::{
 pub(crate) fn native_vector_artifact_pages_json(
     summaries: &[NativeVectorArtifactPageSummary],
 ) -> JsonValue {
-    JsonValue::Array(
-        summaries
-            .iter()
-            .map(|summary| {
-                let mut item = Map::new();
-                item.insert(
-                    "collection".to_string(),
-                    JsonValue::String(summary.collection.clone()),
-                );
-                item.insert(
-                    "artifact_kind".to_string(),
-                    JsonValue::String(summary.artifact_kind.clone()),
-                );
-                item.insert(
-                    "root_page".to_string(),
-                    JsonValue::Number(summary.root_page as f64),
-                );
-                item.insert(
-                    "page_count".to_string(),
-                    JsonValue::Number(summary.page_count as f64),
-                );
-                item.insert(
-                    "byte_len".to_string(),
-                    JsonValue::String(summary.byte_len.to_string()),
-                );
-                item.insert(
-                    "checksum".to_string(),
-                    JsonValue::String(summary.checksum.to_string()),
-                );
-                JsonValue::Object(item)
-            })
-            .collect(),
-    )
+    json_array(summaries, |summary| {
+        json_obj! {
+            "collection": &summary.collection,
+            "artifact_kind": &summary.artifact_kind,
+            "root_page": summary.root_page,
+            "page_count": summary.page_count,
+            "byte_len": summary.byte_len.to_string(),
+            "checksum": summary.checksum.to_string(),
+        }
+    })
 }
 
 pub(crate) fn native_vector_artifact_inspection_json(
     artifact: &NativeVectorArtifactInspection,
 ) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "collection".to_string(),
-        JsonValue::String(artifact.collection.clone()),
-    );
-    object.insert(
-        "artifact_kind".to_string(),
-        JsonValue::String(artifact.artifact_kind.clone()),
-    );
-    object.insert(
-        "root_page".to_string(),
-        JsonValue::Number(artifact.root_page as f64),
-    );
-    object.insert(
-        "page_count".to_string(),
-        JsonValue::Number(artifact.page_count as f64),
-    );
-    object.insert(
-        "byte_len".to_string(),
-        JsonValue::String(artifact.byte_len.to_string()),
-    );
-    object.insert(
-        "checksum".to_string(),
-        JsonValue::String(artifact.checksum.to_string()),
-    );
-    object.insert(
-        "node_count".to_string(),
-        JsonValue::String(artifact.node_count.to_string()),
-    );
-    object.insert(
-        "dimension".to_string(),
-        JsonValue::Number(artifact.dimension as f64),
-    );
-    object.insert(
-        "max_layer".to_string(),
-        JsonValue::Number(artifact.max_layer as f64),
-    );
-    object.insert(
-        "total_connections".to_string(),
-        JsonValue::String(artifact.total_connections.to_string()),
-    );
-    object.insert(
-        "avg_connections".to_string(),
-        JsonValue::Number(artifact.avg_connections),
-    );
-    object.insert(
-        "entry_point".to_string(),
-        match artifact.entry_point {
-            Some(value) => JsonValue::String(value.to_string()),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "ivf_n_lists".to_string(),
-        match artifact.ivf_n_lists {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "ivf_non_empty_lists".to_string(),
-        match artifact.ivf_non_empty_lists {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "ivf_trained".to_string(),
-        match artifact.ivf_trained {
-            Some(value) => JsonValue::Bool(value),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "graph_edge_count".to_string(),
-        match artifact.graph_edge_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "graph_node_count".to_string(),
-        match artifact.graph_node_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "graph_label_count".to_string(),
-        match artifact.graph_label_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "text_doc_count".to_string(),
-        match artifact.text_doc_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "text_term_count".to_string(),
-        match artifact.text_term_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "text_posting_count".to_string(),
-        match artifact.text_posting_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "document_doc_count".to_string(),
-        match artifact.document_doc_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "document_path_count".to_string(),
-        match artifact.document_path_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "document_value_count".to_string(),
-        match artifact.document_value_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "document_unique_value_count".to_string(),
-        match artifact.document_unique_value_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    JsonValue::Object(object)
+    json_obj! {
+        "collection": &artifact.collection,
+        "artifact_kind": &artifact.artifact_kind,
+        "root_page": artifact.root_page,
+        "page_count": artifact.page_count,
+        "byte_len": artifact.byte_len.to_string(),
+        "checksum": artifact.checksum.to_string(),
+        "node_count": artifact.node_count.to_string(),
+        "dimension": artifact.dimension,
+        "max_layer": artifact.max_layer,
+        "total_connections": artifact.total_connections.to_string(),
+        "avg_connections": artifact.avg_connections,
+        "entry_point": opt_string(artifact.entry_point),
+        "ivf_n_lists": artifact.ivf_n_lists,
+        "ivf_non_empty_lists": artifact.ivf_non_empty_lists,
+        "ivf_trained": artifact.ivf_trained,
+        "graph_edge_count": artifact.graph_edge_count,
+        "graph_node_count": artifact.graph_node_count,
+        "graph_label_count": artifact.graph_label_count,
+        "text_doc_count": artifact.text_doc_count,
+        "text_term_count": artifact.text_term_count,
+        "text_posting_count": artifact.text_posting_count,
+        "document_doc_count": artifact.document_doc_count,
+        "document_path_count": artifact.document_path_count,
+        "document_value_count": artifact.document_value_count,
+        "document_unique_value_count": artifact.document_unique_value_count,
+    }
 }
 
 pub(crate) fn native_vector_artifact_batch_json(
     batch: &NativeVectorArtifactBatchInspection,
 ) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "inspected_count".to_string(),
-        JsonValue::Number(batch.inspected_count as f64),
-    );
-    object.insert(
-        "valid_count".to_string(),
-        JsonValue::Number(batch.valid_count as f64),
-    );
-    object.insert(
-        "failure_count".to_string(),
-        JsonValue::Number(batch.failures.len() as f64),
-    );
-    object.insert(
-        "artifacts".to_string(),
-        JsonValue::Array(
-            batch
-                .artifacts
-                .iter()
-                .map(native_vector_artifact_inspection_json)
-                .collect(),
-        ),
-    );
-    object.insert(
-        "failures".to_string(),
-        JsonValue::Array(
-            batch
-                .failures
-                .iter()
-                .map(|(collection, artifact_kind, error)| {
-                    let mut item = Map::new();
-                    item.insert(
-                        "collection".to_string(),
-                        JsonValue::String(collection.clone()),
-                    );
-                    item.insert(
-                        "artifact_kind".to_string(),
-                        JsonValue::String(artifact_kind.clone()),
-                    );
-                    item.insert("error".to_string(), JsonValue::String(error.clone()));
-                    JsonValue::Object(item)
-                })
-                .collect(),
-        ),
-    );
-    JsonValue::Object(object)
+    json_obj! {
+        "inspected_count": batch.inspected_count,
+        "valid_count": batch.valid_count,
+        "failure_count": batch.failures.len(),
+        "artifacts": json_array(&batch.artifacts, native_vector_artifact_inspection_json),
+        "failures": json_array(&batch.failures, |(collection, artifact_kind, error)| json_obj! {
+            "collection": collection,
+            "artifact_kind": artifact_kind,
+            "error": error,
+        }),
+    }
 }
 
 pub(crate) fn native_recovery_summary_json(summary: &NativeRecoverySummary) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "snapshot_count".to_string(),
-        JsonValue::Number(summary.snapshot_count as f64),
-    );
-    object.insert(
-        "export_count".to_string(),
-        JsonValue::Number(summary.export_count as f64),
-    );
-    object.insert(
-        "snapshots_complete".to_string(),
-        JsonValue::Bool(summary.snapshots_complete),
-    );
-    object.insert(
-        "exports_complete".to_string(),
-        JsonValue::Bool(summary.exports_complete),
-    );
-    object.insert(
-        "omitted_snapshot_count".to_string(),
-        JsonValue::Number(summary.omitted_snapshot_count as f64),
-    );
-    object.insert(
-        "omitted_export_count".to_string(),
-        JsonValue::Number(summary.omitted_export_count as f64),
-    );
-    object.insert(
-        "snapshots".to_string(),
-        JsonValue::Array(
-            summary
-                .snapshots
-                .iter()
-                .map(|snapshot| {
-                    let mut item = Map::new();
-                    item.insert(
-                        "snapshot_id".to_string(),
-                        JsonValue::String(snapshot.snapshot_id.to_string()),
-                    );
-                    item.insert(
-                        "created_at_unix_ms".to_string(),
-                        JsonValue::String(snapshot.created_at_unix_ms.to_string()),
-                    );
-                    item.insert(
-                        "superblock_sequence".to_string(),
-                        JsonValue::String(snapshot.superblock_sequence.to_string()),
-                    );
-                    item.insert(
-                        "collection_count".to_string(),
-                        JsonValue::Number(snapshot.collection_count as f64),
-                    );
-                    item.insert(
-                        "total_entities".to_string(),
-                        JsonValue::String(snapshot.total_entities.to_string()),
-                    );
-                    JsonValue::Object(item)
-                })
-                .collect(),
-        ),
-    );
-    object.insert(
-        "exports".to_string(),
-        JsonValue::Array(
-            summary
-                .exports
-                .iter()
-                .map(|export| {
-                    let mut item = Map::new();
-                    item.insert("name".to_string(), JsonValue::String(export.name.clone()));
-                    item.insert(
-                        "created_at_unix_ms".to_string(),
-                        JsonValue::String(export.created_at_unix_ms.to_string()),
-                    );
-                    item.insert(
-                        "snapshot_id".to_string(),
-                        match export.snapshot_id {
-                            Some(value) => JsonValue::String(value.to_string()),
-                            None => JsonValue::Null,
-                        },
-                    );
-                    item.insert(
-                        "superblock_sequence".to_string(),
-                        JsonValue::String(export.superblock_sequence.to_string()),
-                    );
-                    item.insert(
-                        "collection_count".to_string(),
-                        JsonValue::Number(export.collection_count as f64),
-                    );
-                    item.insert(
-                        "total_entities".to_string(),
-                        JsonValue::String(export.total_entities.to_string()),
-                    );
-                    JsonValue::Object(item)
-                })
-                .collect(),
-        ),
-    );
-    JsonValue::Object(object)
+    json_obj! {
+        "snapshot_count": summary.snapshot_count,
+        "export_count": summary.export_count,
+        "snapshots_complete": summary.snapshots_complete,
+        "exports_complete": summary.exports_complete,
+        "omitted_snapshot_count": summary.omitted_snapshot_count,
+        "omitted_export_count": summary.omitted_export_count,
+        "snapshots": json_array(&summary.snapshots, |snapshot| json_obj! {
+            "snapshot_id": snapshot.snapshot_id.to_string(),
+            "created_at_unix_ms": snapshot.created_at_unix_ms.to_string(),
+            "superblock_sequence": snapshot.superblock_sequence.to_string(),
+            "collection_count": snapshot.collection_count,
+            "total_entities": snapshot.total_entities.to_string(),
+        }),
+        "exports": json_array(&summary.exports, |export| json_obj! {
+            "name": &export.name,
+            "created_at_unix_ms": export.created_at_unix_ms.to_string(),
+            "snapshot_id": opt_string(export.snapshot_id),
+            "superblock_sequence": export.superblock_sequence.to_string(),
+            "collection_count": export.collection_count,
+            "total_entities": export.total_entities.to_string(),
+        }),
+    }
 }
 
 pub(crate) fn native_catalog_summary_json(summary: &NativeCatalogSummary) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "collection_count".to_string(),
-        JsonValue::Number(summary.collection_count as f64),
-    );
-    object.insert(
-        "total_entities".to_string(),
-        JsonValue::String(summary.total_entities.to_string()),
-    );
-    object.insert(
-        "collections_complete".to_string(),
-        JsonValue::Bool(summary.collections_complete),
-    );
-    object.insert(
-        "omitted_collection_count".to_string(),
-        JsonValue::Number(summary.omitted_collection_count as f64),
-    );
-    object.insert(
-        "collections".to_string(),
-        JsonValue::Array(
-            summary
-                .collections
-                .iter()
-                .map(|collection| {
-                    let mut item = Map::new();
-                    item.insert(
-                        "name".to_string(),
-                        JsonValue::String(collection.name.clone()),
-                    );
-                    item.insert(
-                        "entities".to_string(),
-                        JsonValue::String(collection.entities.to_string()),
-                    );
-                    item.insert(
-                        "cross_refs".to_string(),
-                        JsonValue::String(collection.cross_refs.to_string()),
-                    );
-                    item.insert(
-                        "segments".to_string(),
-                        JsonValue::Number(collection.segments as f64),
-                    );
-                    JsonValue::Object(item)
-                })
-                .collect(),
-        ),
-    );
-    JsonValue::Object(object)
+    json_obj! {
+        "collection_count": summary.collection_count,
+        "total_entities": summary.total_entities.to_string(),
+        "collections_complete": summary.collections_complete,
+        "omitted_collection_count": summary.omitted_collection_count,
+        "collections": json_array(&summary.collections, |collection| json_obj! {
+            "name": &collection.name,
+            "entities": collection.entities.to_string(),
+            "cross_refs": collection.cross_refs.to_string(),
+            "segments": collection.segments,
+        }),
+    }
 }
 
 pub(crate) fn native_physical_state_json<F1, F2, F3, F4>(
@@ -407,82 +125,25 @@ where
     F3: Fn(&crate::storage::unified::store::NativeManifestSummary) -> JsonValue,
     F4: Fn(&crate::storage::unified::store::NativeRegistrySummary) -> JsonValue,
 {
-    let mut object = Map::new();
-    object.insert("header".to_string(), header_to_json(state.header));
-    object.insert(
-        "collection_roots".to_string(),
-        collection_roots_to_json(&state.collection_roots),
-    );
-    object.insert(
-        "manifest".to_string(),
-        match &state.manifest {
-            Some(summary) => manifest_to_json(summary),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "registry".to_string(),
-        match &state.registry {
-            Some(summary) => registry_to_json(summary),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "recovery".to_string(),
-        match &state.recovery {
-            Some(summary) => native_recovery_summary_json(summary),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "catalog".to_string(),
-        match &state.catalog {
-            Some(summary) => native_catalog_summary_json(summary),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "metadata_state".to_string(),
-        match &state.metadata_state {
-            Some(summary) => native_metadata_state_summary_json(summary),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "vector_artifact_pages".to_string(),
-        match &state.vector_artifact_pages {
-            Some(summaries) => native_vector_artifact_pages_json(summaries),
-            None => JsonValue::Null,
-        },
-    );
-    JsonValue::Object(object)
+    json_obj! {
+        "header": header_to_json(state.header),
+        "collection_roots": collection_roots_to_json(&state.collection_roots),
+        "manifest": state.manifest.as_ref().map(manifest_to_json),
+        "registry": state.registry.as_ref().map(registry_to_json),
+        "recovery": state.recovery.as_ref().map(native_recovery_summary_json),
+        "catalog": state.catalog.as_ref().map(native_catalog_summary_json),
+        "metadata_state": state.metadata_state.as_ref().map(native_metadata_state_summary_json),
+        "vector_artifact_pages": state.vector_artifact_pages.as_deref().map(native_vector_artifact_pages_json),
+    }
 }
 
 pub(crate) fn native_metadata_state_summary_json(
     summary: &NativeMetadataStateSummary,
 ) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "protocol_version".to_string(),
-        JsonValue::String(summary.protocol_version.clone()),
-    );
-    object.insert(
-        "generated_at_unix_ms".to_string(),
-        JsonValue::String(summary.generated_at_unix_ms.to_string()),
-    );
-    object.insert(
-        "last_loaded_from".to_string(),
-        match &summary.last_loaded_from {
-            Some(value) => JsonValue::String(value.clone()),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "last_healed_at_unix_ms".to_string(),
-        match summary.last_healed_at_unix_ms {
-            Some(value) => JsonValue::String(value.to_string()),
-            None => JsonValue::Null,
-        },
-    );
-    JsonValue::Object(object)
+    json_obj! {
+        "protocol_version": &summary.protocol_version,
+        "generated_at_unix_ms": summary.generated_at_unix_ms.to_string(),
+        "last_loaded_from": &summary.last_loaded_from,
+        "last_healed_at_unix_ms": opt_string(summary.last_healed_at_unix_ms),
+    }
 }

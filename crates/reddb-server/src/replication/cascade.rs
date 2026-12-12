@@ -59,7 +59,7 @@
 use std::collections::BTreeMap;
 
 use crate::replication::bookmark::CausalBookmark;
-use crate::replication::election::{Member, MemberKind, VotingState};
+use crate::replication::election::{Member, MemberKind};
 
 // ---------------------------------------------------------------
 // Streaming class — who may cascade
@@ -67,7 +67,7 @@ use crate::replication::election::{Member, MemberKind, VotingState};
 
 /// How a node chooses its WAL upstream.
 ///
-/// This is orthogonal to the election [`MemberKind`]/[`VotingState`] model: a
+/// This is orthogonal to the election [`MemberKind`]/[`crate::replication::election::VotingState`] model: a
 /// node's *streaming class* answers "may this node accept a cascade source?",
 /// where the membership model answers "does this node vote / can it become
 /// primary?". A witness has no data stream at all, so it is irrelevant here;
@@ -404,185 +404,98 @@ impl CascadeRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::replication::election::Member;
 
-    // -- plan_upstream -------------------------------------------------
-
-    #[test]
-    fn no_requested_source_streams_from_primary() {
-        let (choice, refusal) = plan_upstream("r1", ReplicaClass::AsyncReadReplica, None);
-        assert_eq!(choice, UpstreamChoice::Primary);
-        assert!(refusal.is_none());
-    }
-
-    #[test]
-    fn async_read_replica_cascades_from_intermediate() {
-        let up = CascadeUpstream::new("inter", "http://inter:55055");
-        let (choice, refusal) = plan_upstream("leaf", ReplicaClass::AsyncReadReplica, Some(&up));
-        assert!(choice.is_cascade());
-        assert_eq!(choice, UpstreamChoice::Intermediate(up));
-        assert!(refusal.is_none());
-    }
-
-    #[test]
-    fn voting_member_refuses_cascade_and_falls_back_to_primary() {
-        let up = CascadeUpstream::new("inter", "http://inter:55055");
-        let (choice, refusal) = plan_upstream("voter", ReplicaClass::Voting, Some(&up));
-        assert_eq!(choice, UpstreamChoice::Primary);
-        assert_eq!(refusal, Some(CascadeRefusal::VotingMemberDirectOnly));
-    }
-
-    #[test]
-    fn node_refuses_to_cascade_from_itself() {
-        let up = CascadeUpstream::new("self", "http://self:55055");
-        let (choice, refusal) = plan_upstream("self", ReplicaClass::AsyncReadReplica, Some(&up));
-        assert_eq!(choice, UpstreamChoice::Primary);
-        assert_eq!(refusal, Some(CascadeRefusal::SelfReference));
-    }
-
-    #[test]
-    fn class_from_member_keeps_voters_direct() {
-        assert_eq!(
-            ReplicaClass::from_member(&Member::data_voting("v")),
-            ReplicaClass::Voting
-        );
-        assert_eq!(
-            ReplicaClass::from_member(&Member::witness("w")),
-            ReplicaClass::Voting
-        );
-        // A non-voting data member is a read-replica candidate.
-        assert_eq!(
-            ReplicaClass::from_member(&Member::data_catching_up("c")),
-            ReplicaClass::AsyncReadReplica
-        );
-    }
-
-    // -- CascadeRelay --------------------------------------------------
-
-    #[test]
-    fn relay_with_no_downstream_reports_own_applied_frontier() {
+    fn relay_with(applied: u64, leaves: &[(&str, u64)]) -> CascadeRelay {
         let mut relay = CascadeRelay::new("inter");
-        relay.record_self_applied(42);
-        assert_eq!(relay.upstream_confirmed_lsn(), 42);
+        relay.record_self_applied(applied);
+        for &(id, ack) in leaves {
+            relay.register_downstream(id, 0);
+            relay.record_downstream_ack(id, ack);
+        }
+        relay
     }
 
     #[test]
-    fn register_downstream_holds_slot_and_is_idempotent() {
+    fn plan_upstream_and_member_class_policy() {
+        let inter = CascadeUpstream::new("inter", "http://inter:55055");
+        let self_up = CascadeUpstream::new("self", "http://self:55055");
+        let cases = [
+            ("r1", ReplicaClass::AsyncReadReplica, None, UpstreamChoice::Primary, None),
+            ("leaf", ReplicaClass::AsyncReadReplica, Some(&inter), UpstreamChoice::Intermediate(inter.clone()), None),
+            ("voter", ReplicaClass::Voting, Some(&inter), UpstreamChoice::Primary, Some(CascadeRefusal::VotingMemberDirectOnly)),
+            ("self", ReplicaClass::AsyncReadReplica, Some(&self_up), UpstreamChoice::Primary, Some(CascadeRefusal::SelfReference)),
+        ];
+        for (id, class, req, expected_choice, expected_refusal) in cases {
+            let (choice, refusal) = plan_upstream(id, class, req);
+            assert_eq!(choice.is_cascade(), matches!(expected_choice, UpstreamChoice::Intermediate(_)));
+            assert_eq!((choice, refusal), (expected_choice, expected_refusal));
+        }
+
+        assert_eq!(ReplicaClass::from_member(&Member::data_voting("v")), ReplicaClass::Voting);
+        assert_eq!(ReplicaClass::from_member(&Member::witness("w")), ReplicaClass::Voting);
+        assert_eq!(ReplicaClass::from_member(&Member::data_catching_up("c")), ReplicaClass::AsyncReadReplica);
+    }
+
+    #[test]
+    fn relay_slots_retention_frontier_and_monotonicity() {
+        assert_eq!(relay_with(42, &[]).upstream_confirmed_lsn(), 42);
+
+        // Idempotent registration never rewinds a live slot.
         let mut relay = CascadeRelay::new("inter");
         assert_eq!(relay.register_downstream("leaf", 10), 10);
         relay.record_downstream_ack("leaf", 25);
-        // Reconnect at an older start must not rewind the live slot.
         assert_eq!(relay.register_downstream("leaf", 5), 25);
         assert_eq!(relay.downstream_count(), 1);
-    }
 
-    #[test]
-    fn slow_leaf_pins_chain_retention_frontier() {
-        let mut relay = CascadeRelay::new("inter");
-        relay.record_self_applied(100);
-        relay.register_downstream("fast", 0);
-        relay.register_downstream("slow", 0);
-        relay.record_downstream_ack("fast", 90);
-        relay.record_downstream_ack("slow", 40);
-        // The intermediate must keep WAL the slow leaf still needs: the
-        // frontier it reports upstream is the slowest leaf, not its own
-        // applied position.
+        // Slow leaf pins retention frontier; advancing or unregistering unblocks it.
+        let mut relay = relay_with(100, &[("fast", 90), ("slow", 40)]);
         assert_eq!(relay.upstream_confirmed_lsn(), 40);
-
-        // Slow leaf catches up → frontier advances to min(self, fast).
         relay.record_downstream_ack("slow", 95);
         assert_eq!(relay.upstream_confirmed_lsn(), 90);
-
-        // Both pass self_applied is impossible (can't confirm un-forwarded
-        // data); clamp holds at self_applied.
         relay.record_downstream_ack("fast", 100);
         relay.record_downstream_ack("slow", 100);
         assert_eq!(relay.upstream_confirmed_lsn(), 100);
-    }
 
-    #[test]
-    fn releasing_slow_leaf_unblocks_frontier() {
-        let mut relay = CascadeRelay::new("inter");
-        relay.record_self_applied(100);
-        relay.register_downstream("slow", 0);
-        relay.record_downstream_ack("slow", 10);
+        let mut relay = relay_with(100, &[("slow", 10)]);
         assert_eq!(relay.upstream_confirmed_lsn(), 10);
         assert!(relay.unregister_downstream("slow"));
         assert_eq!(relay.upstream_confirmed_lsn(), 100);
         assert!(!relay.unregister_downstream("slow"));
-    }
 
-    #[test]
-    fn acks_and_forwards_are_monotonic() {
-        let mut relay = CascadeRelay::new("inter");
-        relay.record_self_applied(50);
-        relay.register_downstream("leaf", 0);
-        relay.record_downstream_ack("leaf", 30);
-        relay.record_downstream_ack("leaf", 20); // stale, ignored
+        // Monotonic acks, forwards, and self_applied ignore stale values.
+        let mut relay = relay_with(50, &[("leaf", 30)]);
+        relay.record_downstream_ack("leaf", 20);
         relay.note_forwarded("leaf", 45);
-        relay.note_forwarded("leaf", 10); // stale, ignored
+        relay.note_forwarded("leaf", 10);
         let slot = relay.downstream_slot("leaf").unwrap();
-        assert_eq!(slot.confirmed_lsn, 30);
-        assert_eq!(slot.sent_lsn, 45);
-        relay.record_self_applied(20); // stale, ignored
+        assert_eq!((slot.confirmed_lsn, slot.sent_lsn), (30, 45));
+        relay.record_self_applied(20);
         assert_eq!(relay.self_applied_lsn(), 50);
     }
 
     #[test]
-    fn records_to_forward_bounds_by_since_and_self_applied() {
-        let mut relay = CascadeRelay::new("inter");
-        relay.record_self_applied(4);
-        let available: Vec<(u64, &str)> =
-            vec![(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e"), (6, "f")];
-        // since=2 → forward 3,4 (5,6 withheld: not yet applied here).
-        let picked = relay.records_to_forward(2, &available);
-        let lsns: Vec<u64> = picked.iter().map(|(lsn, _)| *lsn).collect();
-        assert_eq!(lsns, vec![3, 4]);
-
-        // After applying more, the ceiling rises.
+    fn relay_forwarding_visible_frontier_and_bookmarks() {
+        let mut relay = relay_with(4, &[]);
+        let available = vec![(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e"), (6, "f")];
+        let lsns = |r: &CascadeRelay| {
+            r.records_to_forward(2, &available).iter().map(|(l, _)| *l).collect::<Vec<_>>()
+        };
+        assert_eq!(lsns(&relay), vec![3, 4]);
         relay.record_self_applied(6);
-        let picked = relay.records_to_forward(2, &available);
-        let lsns: Vec<u64> = picked.iter().map(|(lsn, _)| *lsn).collect();
-        assert_eq!(lsns, vec![3, 4, 5, 6]);
-    }
+        assert_eq!(lsns(&relay), vec![3, 4, 5, 6]);
 
-    #[test]
-    fn visible_frontier_is_monotonically_non_increasing_down_chain() {
-        let mut relay = CascadeRelay::new("inter");
-        relay.record_self_applied(80);
-        relay.register_downstream("leaf", 0);
-        relay.record_downstream_ack("leaf", 60);
-        // The leaf can serve up to its own confirmed, never beyond the feeder.
+        let mut relay = relay_with(80, &[("leaf", 60)]);
         assert_eq!(relay.downstream_visible_frontier("leaf"), Some(60));
-
-        // If the leaf somehow confirms beyond the feeder (shouldn't happen),
-        // the visible frontier still clamps at self_applied.
         relay.record_downstream_ack("leaf", 200);
         assert_eq!(relay.downstream_visible_frontier("leaf"), Some(80));
         assert_eq!(relay.downstream_visible_frontier("unknown"), None);
-    }
 
-    #[test]
-    fn downstream_can_serve_bookmark_only_when_frontier_covers_it() {
-        let mut relay = CascadeRelay::new("inter");
-        relay.record_self_applied(100);
-        relay.register_downstream("leaf", 0);
-        relay.record_downstream_ack("leaf", 50);
-        let within = CausalBookmark::new(1, 50);
-        let beyond = CausalBookmark::new(1, 51);
-        assert!(relay.downstream_can_serve("leaf", &within));
-        assert!(!relay.downstream_can_serve("leaf", &beyond));
-        assert!(!relay.downstream_can_serve("missing", &within));
-    }
+        let relay = relay_with(100, &[("leaf", 50)]);
+        assert!(relay.downstream_can_serve("leaf", &CausalBookmark::new(1, 50)));
+        assert!(!relay.downstream_can_serve("leaf", &CausalBookmark::new(1, 51)));
+        assert!(!relay.downstream_can_serve("missing", &CausalBookmark::new(1, 50)));
 
-    #[test]
-    fn upstream_confirmed_bookmark_stamps_term() {
-        let mut relay = CascadeRelay::new("inter");
-        relay.record_self_applied(100);
-        relay.register_downstream("leaf", 0);
-        relay.record_downstream_ack("leaf", 70);
-        let bm = relay.upstream_confirmed_bookmark(7);
-        assert_eq!(bm.term(), 7);
-        assert_eq!(bm.commit_lsn(), 70);
+        let bm = relay_with(100, &[("leaf", 70)]).upstream_confirmed_bookmark(7);
+        assert_eq!((bm.term(), bm.commit_lsn()), (7, 70));
     }
 }

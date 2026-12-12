@@ -5,6 +5,7 @@
 //! that a function name parses. The catalog gate at the bottom makes adding a
 //! function without adding a public SQL journey a test failure.
 
+use crate::support::{exec, in_memory_runtime as runtime};
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,15 +16,6 @@ use reddb::runtime::mvcc::{
 use reddb::RedDBRuntime;
 use reddb_types::function_catalog::FUNCTION_CATALOG;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
 
 fn scalar(rt: &RedDBRuntime, sql: &str) -> Value {
     let result = exec(rt, sql);

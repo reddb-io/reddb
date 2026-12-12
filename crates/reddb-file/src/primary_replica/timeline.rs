@@ -75,13 +75,13 @@ impl TimelineHistory {
         reason: impl Into<String>,
     ) -> RdbFileResult<()> {
         if self.current() != Some(parent_timeline) {
-            return Err(RdbFileError::InvalidOperation(format!(
+            return Err(invalid(format!(
                 "cannot fork timeline {} from non-current parent {}",
                 new_timeline.0, parent_timeline.0
             )));
         }
         if new_timeline <= parent_timeline {
-            return Err(RdbFileError::InvalidOperation(format!(
+            return Err(invalid(format!(
                 "new timeline {} must be greater than parent {}",
                 new_timeline.0, parent_timeline.0
             )));
@@ -170,53 +170,25 @@ impl TimelineHistory {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(TIMELINE_HISTORY_MAGIC);
-        put_u16(&mut out, PRIMARY_REPLICA_ARTIFACT_VERSION);
+        let mut out = begin_frame(TIMELINE_HISTORY_MAGIC, PRIMARY_REPLICA_ARTIFACT_VERSION);
         put_u32(&mut out, self.entries.len() as u32);
         for entry in &self.entries {
             put_u64(&mut out, entry.timeline.0);
-            match entry.parent_timeline {
-                Some(parent) => {
-                    out.push(1);
-                    put_u64(&mut out, parent.0);
-                }
-                None => {
-                    out.push(0);
-                    put_u64(&mut out, 0);
-                }
-            }
+            out.push(u8::from(entry.parent_timeline.is_some()));
+            put_u64(&mut out, entry.parent_timeline.map_or(0, |p| p.0));
             put_u64(&mut out, entry.fork_lsn);
             put_u64(&mut out, entry.created_at_unix_ms);
             put_string(&mut out, &entry.reason);
         }
-        let checksum = crc32(&out);
-        put_u32(&mut out, checksum);
-        out
+        finish_frame(out)
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        verify_checksum(bytes, "timeline history")?;
-        let payload_end = bytes.len() - CHECKSUM_LEN;
-        let mut cursor = 0usize;
-        expect_magic(
-            bytes,
-            &mut cursor,
-            payload_end,
-            TIMELINE_HISTORY_MAGIC,
-            "timeline history",
-        )?;
-        let version = take_u16(bytes, &mut cursor, payload_end)?;
-        if version != PRIMARY_REPLICA_ARTIFACT_VERSION {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "unsupported timeline history version {version}"
-            )));
-        }
+        let (mut cursor, payload_end) =
+            open_frame_v1(bytes, TIMELINE_HISTORY_MAGIC, "timeline history")?;
         let count = take_u32(bytes, &mut cursor, payload_end)? as usize;
         if count == 0 {
-            return Err(RdbFileError::InvalidOperation(
-                "timeline history must contain an initial entry".into(),
-            ));
+            return Err(invalid("timeline history must contain an initial entry"));
         }
         let mut entries = Vec::with_capacity(count);
         let mut previous = None;
@@ -229,23 +201,19 @@ impl TimelineHistory {
             let created_at_unix_ms = take_u64(bytes, &mut cursor, payload_end)?;
             let reason = take_string(bytes, &mut cursor, payload_end)?;
             if index == 0 && parent_timeline.is_some() {
-                return Err(RdbFileError::InvalidOperation(
-                    "initial timeline history entry cannot have a parent".into(),
-                ));
+                return Err(invalid("initial timeline history entry cannot have a parent"));
             }
             if index == 0 && timeline != TimelineId::initial() {
-                return Err(RdbFileError::InvalidOperation(
-                    "timeline history must start at initial timeline".into(),
-                ));
+                return Err(invalid("timeline history must start at initial timeline"));
             }
             if index > 0 && parent_timeline != previous {
-                return Err(RdbFileError::InvalidOperation(
-                    "timeline history parent does not match previous timeline".into(),
+                return Err(invalid(
+                    "timeline history parent does not match previous timeline",
                 ));
             }
             if let Some(parent) = parent_timeline {
                 if timeline <= parent {
-                    return Err(RdbFileError::InvalidOperation(format!(
+                    return Err(invalid(format!(
                         "timeline {} must be greater than parent {}",
                         timeline.0, parent.0
                     )));
@@ -292,19 +260,13 @@ impl PromotionCandidate {
     pub fn select(timeline: TimelineId, acks: &[ReplicaAck]) -> Option<Self> {
         acks.iter()
             .filter(|ack| ack.timeline == timeline)
-            .max_by(|left, right| {
+            .max_by_key(|ack| {
                 (
-                    left.applied_lsn,
-                    left.flushed_lsn,
-                    left.received_lsn,
-                    std::cmp::Reverse(left.replica_id.as_str()),
+                    ack.applied_lsn,
+                    ack.flushed_lsn,
+                    ack.received_lsn,
+                    std::cmp::Reverse(ack.replica_id.as_str()),
                 )
-                    .cmp(&(
-                        right.applied_lsn,
-                        right.flushed_lsn,
-                        right.received_lsn,
-                        std::cmp::Reverse(right.replica_id.as_str()),
-                    ))
             })
             .map(|ack| Self {
                 replica_id: ack.replica_id.clone(),

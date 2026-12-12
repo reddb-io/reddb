@@ -14,9 +14,7 @@ use reddb::storage::RedDB;
 use reddb_file::SnapshotManifest;
 use std::sync::Arc;
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 fn temp_dir(prefix: &str) -> support::TempDataDir {
     support::temp_data_dir(prefix)

@@ -10,10 +10,8 @@
 //! the checkpoint/flush durability boundary — not a parallel durability
 //! mechanism.
 
-#[path = "../../support/mod.rs"]
-mod support;
 
-use support::{checkpoint_and_reopen, PersistentDbPath};
+use crate::support::{checkpoint_and_reopen, PersistentDbPath};
 
 use reddb::application::ExecuteQueryInput;
 use reddb::storage::timeseries::ChunkMeta;

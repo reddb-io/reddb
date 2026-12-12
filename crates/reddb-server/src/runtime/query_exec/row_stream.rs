@@ -175,9 +175,7 @@ pub(crate) struct RowStream {
     /// Total rows emitted so far.
     row_count: u64,
     /// Largest number of records ever resident in a single in-flight chunk.
-    /// Observability surface for the bounded-memory tests; the value is
-    /// written on the hot path but only read under `cfg(test)`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     peak_buffered: usize,
     /// Set once the source drains or errors.
     terminal: Option<StreamTerminal>,
@@ -205,6 +203,7 @@ impl RowStream {
             high_water_mark: high_water_mark.max(1),
             source,
             row_count: 0,
+            #[cfg(test)]
             peak_buffered: 0,
             terminal: None,
             arena: None,
@@ -231,6 +230,7 @@ impl RowStream {
             high_water_mark: high_water_mark.max(1),
             source: Box::new(records.into_iter().map(Ok)),
             row_count: 0,
+            #[cfg(test)]
             peak_buffered: 0,
             terminal: None,
             arena: None,
@@ -294,7 +294,10 @@ impl RowStream {
                 }
             }
         }
-        self.peak_buffered = self.peak_buffered.max(records.len());
+        #[cfg(test)]
+        {
+            self.peak_buffered = self.peak_buffered.max(records.len());
+        }
         self.row_count += records.len() as u64;
         if records.is_empty() {
             // Either we errored with nothing buffered, or the source was
@@ -377,271 +380,127 @@ mod tests {
         r
     }
 
+    fn lazy_seq(n: u64, hwm: usize) -> RowStream {
+        RowStream::from_lazy(vec!["n".into()], Default::default(), hwm, Box::new((0..n).map(|i| Ok(row(i)))))
+    }
+
+    fn sample_unified() -> UnifiedResult {
+        UnifiedResult {
+            columns: vec!["a".into(), "b".into()],
+            records: vec![row(1), row(2), row(3)],
+            stats: Default::default(),
+            pre_serialized_json: Some("{\"fast\":true}".into()),
+        }
+    }
+
     #[test]
     fn bounded_memory_peak_never_exceeds_high_water_mark() {
-        // A large source (N = 10_000) drained through a small chunk cap
-        // must never hold more than `hwm` records at once: the bounded-
-        // memory guarantee (criterion: memory ∝ chunk size, not N).
         const N: u64 = 10_000;
         const HWM: usize = 128;
-        let source = (0..N).map(|i| Ok(row(i)));
-        let mut stream =
-            RowStream::from_lazy(vec!["n".into()], Default::default(), HWM, Box::new(source));
-
-        let mut total = 0u64;
-        let mut chunks = 0u64;
+        let mut stream = lazy_seq(N, HWM);
+        let (mut total, mut chunks) = (0u64, 0u64);
         while let Some(chunk) = stream.next_chunk() {
-            assert!(chunk.records.len() <= HWM, "chunk exceeded high-water mark");
-            assert!(
-                !chunk.records.is_empty(),
-                "next_chunk yields only non-empty chunks"
-            );
+            assert!(!chunk.records.is_empty() && chunk.records.len() <= HWM);
             total += chunk.records.len() as u64;
             chunks += 1;
         }
         assert_eq!(total, N);
-        assert!(
-            chunks >= N / HWM as u64,
-            "source must be split into many chunks"
-        );
-        assert_eq!(
-            stream.peak_buffered(),
-            HWM,
-            "peak resident set is exactly one chunk"
-        );
-        assert_eq!(
-            stream.terminal(),
-            Some(&StreamTerminal::End { row_count: N })
-        );
+        assert!(chunks >= N / HWM as u64);
+        assert_eq!(stream.peak_buffered(), HWM);
+        assert_eq!(stream.terminal(), Some(&StreamTerminal::End { row_count: N }));
     }
 
     #[test]
     fn mid_stream_error_surfaces_as_terminal_frame_after_delivering_rows() {
-        // Three good rows, then a failure. The good rows are delivered,
-        // and the stream closes with the documented error terminal — it
-        // is not silently truncated.
-        let mut yielded = 0;
-        let source = std::iter::from_fn(move || {
-            yielded += 1;
-            match yielded {
-                1..=3 => Some(Ok(row(yielded))),
-                4 => Some(Err(RedDBError::Query("boom".into()))),
-                _ => None,
-            }
+        let mut n = 0;
+        let src = std::iter::from_fn(move || {
+            n += 1;
+            match n { 1..=3 => Some(Ok(row(n))), 4 => Some(Err(RedDBError::Query("boom".into()))), _ => None }
         });
-        let mut stream =
-            RowStream::from_lazy(vec!["n".into()], Default::default(), 2, Box::new(source));
-
+        let mut stream = RowStream::from_lazy(vec!["n".into()], Default::default(), 2, Box::new(src));
         let mut delivered = 0u64;
-        while let Some(chunk) = stream.next_chunk() {
-            delivered += chunk.records.len() as u64;
-        }
-        assert_eq!(
-            delivered, 3,
-            "rows before the error are delivered, not dropped"
-        );
-        match stream.terminal() {
-            Some(StreamTerminal::Error { code, message }) => {
-                assert_eq!(code, "query_error");
-                assert_eq!(message, "query error: boom");
-            }
-            other => panic!("expected error terminal, got {other:?}"),
-        }
+        while let Some(c) = stream.next_chunk() { delivered += c.records.len() as u64; }
+        assert_eq!(delivered, 3);
+        assert!(matches!(stream.terminal(), Some(StreamTerminal::Error { code, message }) if code == "query_error" && message == "query error: boom"));
     }
 
     #[test]
     fn collect_unified_round_trips_a_materialised_result_verbatim() {
-        let original = UnifiedResult {
-            columns: vec!["a".into(), "b".into()],
-            records: vec![row(1), row(2), row(3)],
-            stats: Default::default(),
-            pre_serialized_json: Some("{\"fast\":true}".into()),
-        };
-        let stream = RowStream::from_unified(original.clone(), 2);
-        let collected = stream.collect_unified().expect("clean stream collects ok");
-        assert_eq!(collected.columns, original.columns);
-        assert_eq!(collected.records.len(), original.records.len());
-        assert_eq!(collected.pre_serialized_json, original.pre_serialized_json);
+        let orig = sample_unified();
+        let got = RowStream::from_unified(orig.clone(), 2).collect_unified().expect("ok");
+        assert_eq!((got.columns, got.records.len(), got.pre_serialized_json), (orig.columns, orig.records.len(), orig.pre_serialized_json));
     }
 
     #[test]
     fn collect_unified_propagates_a_source_error() {
-        let source = std::iter::from_fn({
-            let mut n = 0;
-            move || {
-                n += 1;
-                match n {
-                    1 => Some(Ok(row(1))),
-                    2 => Some(Err(RedDBError::NotFound("t".into()))),
-                    _ => None,
-                }
-            }
-        });
-        let stream =
-            RowStream::from_lazy(vec!["n".into()], Default::default(), 8, Box::new(source));
-        assert!(stream.collect_unified().is_err());
+        let mut n = 0;
+        let src = std::iter::from_fn(move || { n += 1; match n { 1 => Some(Ok(row(1))), 2 => Some(Err(RedDBError::NotFound("t".into()))), _ => None } });
+        assert!(RowStream::from_lazy(vec!["n".into()], Default::default(), 8, Box::new(src)).collect_unified().is_err());
     }
 
     #[test]
     fn empty_source_closes_with_zero_row_end() {
-        let source = std::iter::empty::<RedDBResult<UnifiedRecord>>();
-        let mut stream = RowStream::from_lazy(Vec::new(), Default::default(), 16, Box::new(source));
+        let mut stream = RowStream::from_lazy(Vec::new(), Default::default(), 16, Box::new(std::iter::empty()));
         assert!(stream.next_chunk().is_none());
-        assert_eq!(
-            stream.terminal(),
-            Some(&StreamTerminal::End { row_count: 0 })
-        );
+        assert_eq!(stream.terminal(), Some(&StreamTerminal::End { row_count: 0 }));
     }
 
-    /// A leased buffer is always empty even when reused — recycling a
-    /// buffer that held rows must not let those rows bleed into the next
-    /// lease (#885 acceptance: "no data bleeds across requests when a
-    /// buffer is reused").
     #[test]
     fn arena_lease_never_bleeds_prior_rows() {
         let mut arena = RowBufferArena::new();
         let mut buf = arena.lease();
-        assert!(buf.is_empty(), "fresh lease is empty");
+        assert!(buf.is_empty());
         buf.push(row(1));
         buf.push(row(2));
         arena.recycle(buf);
-        assert_eq!(arena.pooled(), 1, "recycled buffer is retained for reuse");
-
-        let reused = arena.lease();
-        assert!(
-            reused.is_empty(),
-            "a reused buffer carries no rows from the prior chunk"
-        );
-        assert_eq!(arena.pooled(), 0, "leasing drains the free-list slot");
+        assert_eq!(arena.pooled(), 1);
+        assert!(arena.lease().is_empty());
+        assert_eq!(arena.pooled(), 0);
     }
 
-    /// `reset()` reclaims the arena to a clean state — every retained
-    /// buffer is dropped (#885 acceptance: "reset to a clean state at
-    /// frame end").
     #[test]
     fn arena_reset_drops_retained_buffers() {
         let mut arena = RowBufferArena::new();
-        let buf = arena.lease();
-        arena.recycle(buf);
-        let buf2 = arena.lease();
-        arena.recycle(buf2);
+        for _ in 0..2 { let b = arena.lease(); arena.recycle(b); }
         assert!(arena.pooled() >= 1);
         arena.reset();
-        assert_eq!(arena.pooled(), 0, "reset clears the free-list");
+        assert_eq!(arena.pooled(), 0);
     }
 
-    /// Driving a multi-chunk stream through an arena recycles the single
-    /// in-flight chunk buffer across chunk-fetches instead of allocating a
-    /// fresh one each time, and the collected result is byte-identical to
-    /// the arena-free baseline (#885 acceptance: byte-identical results,
-    /// buffer reuse).
     #[test]
     fn arena_backed_stream_reuses_buffer_and_matches_baseline() {
-        const N: u64 = 5_000;
-        const HWM: usize = 256;
-
-        let baseline = RowStream::from_lazy(
-            vec!["n".into()],
-            Default::default(),
-            HWM,
-            Box::new((0..N).map(|i| Ok(row(i)))),
-        )
-        .collect_records()
-        .expect("baseline collects");
-
+        let baseline = lazy_seq(5_000, 256).collect_records().expect("baseline");
         let arena = Rc::new(RefCell::new(RowBufferArena::new()));
-        let arena_backed = RowStream::from_lazy(
-            vec!["n".into()],
-            Default::default(),
-            HWM,
-            Box::new((0..N).map(|i| Ok(row(i)))),
-        )
-        .with_arena(Rc::clone(&arena))
-        .collect_records()
-        .expect("arena-backed collects");
-
-        assert_eq!(
-            arena_backed.len(),
-            baseline.len(),
-            "row count identical to the per-request-allocation baseline"
-        );
-        for (a, b) in arena_backed.iter().zip(baseline.iter()) {
-            assert_eq!(
-                a.get("n"),
-                b.get("n"),
-                "each row is byte-identical to the baseline"
-            );
-        }
-        // After draining a many-chunk stream the arena holds exactly the
-        // one recycled chunk buffer — proof the buffer was reused rather
-        // than reallocated per chunk.
-        assert_eq!(
-            arena.borrow().pooled(),
-            1,
-            "one chunk buffer is recycled and reused across all chunk-fetches"
-        );
+        let got = lazy_seq(5_000, 256).with_arena(Rc::clone(&arena)).collect_records().expect("arena");
+        assert_eq!(got.len(), baseline.len());
+        for (a, b) in got.iter().zip(baseline.iter()) { assert_eq!(a.get("n"), b.get("n")); }
+        assert_eq!(arena.borrow().pooled(), 1);
     }
 
-    /// `from_unified` round-trips byte-identically whether or not an arena
-    /// is bound — the arena is a pure allocation optimisation (#885
-    /// acceptance: byte-identical observable results).
     #[test]
     fn arena_backed_from_unified_round_trips_verbatim() {
-        let original = UnifiedResult {
-            columns: vec!["a".into(), "b".into()],
-            records: vec![row(1), row(2), row(3)],
-            stats: Default::default(),
-            pre_serialized_json: Some("{\"fast\":true}".into()),
-        };
-        let arena = Rc::new(RefCell::new(RowBufferArena::new()));
-        let collected = RowStream::from_unified(original.clone(), 2)
-            .with_arena(arena)
-            .collect_unified()
-            .expect("arena-backed stream collects ok");
-        assert_eq!(collected.columns, original.columns);
-        assert_eq!(collected.records.len(), original.records.len());
-        assert_eq!(collected.pre_serialized_json, original.pre_serialized_json);
+        let orig = sample_unified();
+        let got = RowStream::from_unified(orig.clone(), 2).with_arena(Rc::new(RefCell::new(RowBufferArena::new()))).collect_unified().expect("ok");
+        assert_eq!((got.columns, got.records.len(), got.pre_serialized_json), (orig.columns, orig.records.len(), orig.pre_serialized_json));
     }
 
-    /// Bounded-memory over a *real* table scan: a query producing N rows
-    /// streamed through the executor's lazy scan source keeps at most one
-    /// chunk resident — memory ∝ chunk size, not N (acceptance criterion).
     #[test]
     fn real_table_scan_streams_with_bounded_resident_set() {
         const N: usize = 500;
         const HWM: usize = 64;
-
-        let rt = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("runtime boots");
-        rt.execute_query("CREATE TABLE t (id INT, name TEXT)")
-            .expect("create table");
-        let values = (0..N)
-            .map(|i| format!("({i}, 'row{i}')"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        rt.execute_query(&format!("INSERT INTO t (id, name) VALUES {values}"))
-            .expect("insert rows");
-
+        let rt = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("rt");
+        rt.execute_query("CREATE TABLE t (id INT, name TEXT)").expect("table");
+        let vals = (0..N).map(|i| format!("({i}, 'row{i}')")).collect::<Vec<_>>().join(", ");
+        rt.execute_query(&format!("INSERT INTO t (id, name) VALUES {vals}")).expect("rows");
         let db = rt.db();
-        let mut stream =
-            crate::runtime::record_search::stream_runtime_table_source_scan(db.as_ref(), "t", HWM)
-                .expect("stream scan builds");
-
+        let mut stream = crate::runtime::record_search::stream_runtime_table_source_scan(db.as_ref(), "t", HWM).expect("stream");
         let mut total = 0usize;
-        while let Some(chunk) = stream.next_chunk() {
-            assert!(chunk.records.len() <= HWM, "chunk exceeded high-water mark");
-            total += chunk.records.len();
+        while let Some(c) = stream.next_chunk() {
+            assert!(c.records.len() <= HWM);
+            total += c.records.len();
         }
-        assert_eq!(total, N, "every visible row is streamed");
-        assert!(
-            stream.peak_buffered() <= HWM,
-            "resident record set stayed bounded by the chunk size, not N"
-        );
-        assert_eq!(
-            stream.terminal(),
-            Some(&StreamTerminal::End {
-                row_count: N as u64
-            })
-        );
+        assert_eq!(total, N);
+        assert!(stream.peak_buffered() <= HWM);
+        assert_eq!(stream.terminal(), Some(&StreamTerminal::End { row_count: N as u64 }));
     }
 }

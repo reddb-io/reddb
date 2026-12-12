@@ -3,12 +3,9 @@ use std::path::Path;
 
 use reddb_file::EmbeddedRdbArtifact;
 use reddb_server::storage::{EntityId, UnifiedStore, UnifiedStoreConfig};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::{RedDBOptions, RedDBRuntime, RuntimeQueryResult};
 use reddb_types::Value;
 
-/// Auto-cleaning temp dir: the returned [`tempfile::TempDir`] guard removes the
-/// directory and the `.rdb` artifact (incl. internal WAL) on drop, including on
-/// panic. The caller keeps the binding alive and reads paths via `dir.path()`.
 fn temp_dir(label: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-embedded-rdb-{label}-"))
@@ -16,23 +13,43 @@ fn temp_dir(label: &str) -> tempfile::TempDir {
         .expect("temp dir")
 }
 
+fn open(path: &Path) -> RedDBRuntime {
+    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("open runtime")
+}
+
+fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
+    rt.execute_query(sql).expect(sql)
+}
+
+fn seed_two_events(path: &Path) {
+    let rt = open(path);
+    exec(&rt, "CREATE TABLE events (id INT)");
+    exec(&rt, "INSERT INTO events (id) VALUES (1),(2)");
+    rt.flush().unwrap();
+}
+
+fn count_n(rt: &RedDBRuntime, sql: &str) -> Value {
+    exec(rt, sql).result.records[0].get("n").unwrap().clone()
+}
+
 fn artifact_names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .collect();
     names.sort();
     names
 }
 
-/// Artifact names without the writer lock file, which exists only while a
-/// writer holds the store open or after one exited without closing.
 fn data_artifact_names(dir: &Path) -> Vec<String> {
-    let lock = reddb_file::embedded_writer_lock_path(&dir.join("data.rdb"));
-    let lock = lock.file_name().unwrap().to_string_lossy().to_string();
+    let lock = reddb_file::embedded_writer_lock_path(&dir.join("data.rdb"))
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
     artifact_names(dir)
         .into_iter()
-        .filter(|name| *name != lock)
+        .filter(|n| *n != lock)
         .collect()
 }
 
@@ -40,104 +57,83 @@ fn data_artifact_names(dir: &Path) -> Vec<String> {
 fn embedded_runtime_persists_table_data_inside_single_rdb_file() {
     let dir = temp_dir("runtime_single_file");
     let path = dir.path().join("data.rdb");
-
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open runtime");
-        rt.execute_query("CREATE TABLE users (id INT, name TEXT)")
-            .expect("create table");
-        rt.execute_query("INSERT INTO users (id, name) VALUES (1, 'ada'), (2, 'linus')")
-            .expect("insert rows");
-        rt.flush().expect("flush embedded artifact");
+        let rt = open(&path);
+        exec(&rt, "CREATE TABLE users (id INT, name TEXT)");
+        exec(
+            &rt,
+            "INSERT INTO users (id, name) VALUES (1, 'ada'), (2, 'linus')",
+        );
+        rt.flush().unwrap();
     }
-
     assert_eq!(artifact_names(dir.path()), vec!["data.rdb"]);
-    let artifact = EmbeddedRdbArtifact::open(&path).expect("open embedded artifact");
-    assert_eq!(artifact.manifest.snapshot_bytes > 0, true);
+    let artifact = EmbeddedRdbArtifact::open(&path).unwrap();
+    assert!(artifact.manifest.snapshot_bytes > 0);
     assert!(EmbeddedRdbArtifact::read_snapshot(&artifact)
-        .expect("read snapshot")
+        .unwrap()
         .is_some());
-
     {
-        let rt =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen runtime");
-        let rows = rt
-            .execute_query("SELECT * FROM users")
-            .expect("select rows");
-        assert_eq!(rows.result.records.len(), 2);
-        rt.flush().expect("flush reopened artifact");
+        let rt = open(&path);
+        assert_eq!(exec(&rt, "SELECT * FROM users").result.records.len(), 2);
+        rt.flush().unwrap();
     }
-
     assert_eq!(artifact_names(dir.path()), vec!["data.rdb"]);
 }
 
 #[test]
 fn embedded_runtime_replays_internal_wal_without_flush_or_drop() {
     if let Ok(path) = std::env::var("REDDB_EMBEDDED_RDB_WAL_CHILD_PATH") {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path))
-            .expect("child opens runtime");
-        rt.execute_query("CREATE TABLE events (id INT, body TEXT)")
-            .expect("child creates table");
-        rt.execute_query("INSERT INTO events (id, body) VALUES (1, 'boot'), (2, 'commit')")
-            .expect("child inserts rows");
+        let rt = open(Path::new(&path));
+        exec(&rt, "CREATE TABLE events (id INT, body TEXT)");
+        exec(
+            &rt,
+            "INSERT INTO events (id, body) VALUES (1, 'boot'), (2, 'commit')",
+        );
         std::process::exit(0);
     }
-
     let dir = temp_dir("internal_wal_replay");
     let path = dir.path().join("data.rdb");
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg("embedded_runtime_replays_internal_wal_without_flush_or_drop")
-        .arg("--nocapture")
+        .args([
+            "--exact",
+            "embedded_runtime_replays_internal_wal_without_flush_or_drop",
+            "--nocapture",
+        ])
         .env("REDDB_EMBEDDED_RDB_WAL_CHILD_PATH", &path)
         .env("REDDB_RUNTIME_RESULT_CACHE_ENABLED", "false")
         .output()
-        .expect("run child test process");
+        .unwrap();
     assert!(
         output.status.success(),
-        "child failed\nstdout:\n{}\nstderr:\n{}",
+        "stdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-
-    // The child exited without closing, so its writer lock file may remain;
-    // the OS released the lock itself. Everything durable is in `data.rdb`.
     assert_eq!(data_artifact_names(dir.path()), vec!["data.rdb"]);
-    let artifact = EmbeddedRdbArtifact::open(&path).expect("open embedded artifact");
+    let artifact = EmbeddedRdbArtifact::open(&path).unwrap();
     assert_eq!(artifact.manifest.snapshot_bytes, 0);
-    assert!(
-        artifact.manifest.wal_recovery_boundary > artifact.manifest.wal_region_offset,
-        "expected committed frames in internal wal"
-    );
+    assert!(artifact.manifest.wal_recovery_boundary > artifact.manifest.wal_region_offset);
 
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen runtime");
-    let rows = rt
-        .execute_query("SELECT * FROM events")
-        .expect("select replayed rows");
-    assert_eq!(rows.result.records.len(), 2);
-    rt.flush().expect("checkpoint replayed state");
-
-    let checkpointed = EmbeddedRdbArtifact::open(&path).expect("open checkpointed artifact");
+    let rt = open(&path);
+    assert_eq!(exec(&rt, "SELECT * FROM events").result.records.len(), 2);
+    rt.flush().unwrap();
+    let checkpointed = EmbeddedRdbArtifact::open(&path).unwrap();
     assert_eq!(checkpointed.manifest.wal_live_bytes, 0);
     assert!(checkpointed.manifest.snapshot_bytes > 0);
     assert_eq!(data_artifact_names(dir.path()), vec!["data.rdb"]);
     drop(rt);
     #[cfg(unix)]
-    assert_eq!(
-        artifact_names(dir.path()),
-        vec!["data.rdb"],
-        "a clean close after a crash removes the stale writer lock file"
-    );
+    assert_eq!(artifact_names(dir.path()), vec!["data.rdb"]);
 }
 
 #[test]
 fn embedded_runtime_checkpoints_expands_and_retries_when_internal_wal_fills() {
     let dir = temp_dir("internal_wal_expand");
     let path = dir.path().join("data.rdb");
-
-    EmbeddedRdbArtifact::create(&path).expect("create embedded artifact");
+    EmbeddedRdbArtifact::create(&path).unwrap();
     let store =
         UnifiedStore::with_config(UnifiedStoreConfig::default().with_embedded_wal_path(&path));
-    store.create_collection("blobs").expect("create collection");
+    store.create_collection("blobs").unwrap();
     let mut seed = 0xD00D_F00D_CAFE_BABEu64;
     let body: Vec<u8> = (0..100_000)
         .map(|_| {
@@ -147,32 +143,27 @@ fn embedded_runtime_checkpoints_expands_and_retries_when_internal_wal_fills() {
             (seed & 0xFF) as u8
         })
         .collect();
-    let entity = reddb_server::storage::UnifiedEntity::table_row(
-        EntityId::new(1),
-        "blobs",
-        1,
-        vec![Value::Blob(body)],
-    );
     store
-        .insert_auto("blobs", entity)
-        .expect("insert large row");
-
+        .insert_auto(
+            "blobs",
+            reddb_server::storage::UnifiedEntity::table_row(
+                EntityId::new(1),
+                "blobs",
+                1,
+                vec![Value::Blob(body)],
+            ),
+        )
+        .unwrap();
     assert_eq!(artifact_names(dir.path()), vec!["data.rdb"]);
-    let artifact = EmbeddedRdbArtifact::open(&path).expect("open embedded artifact");
+    let artifact = EmbeddedRdbArtifact::open(&path).unwrap();
     assert!(artifact.manifest.snapshot_bytes > 0);
     assert!(artifact.manifest.wal_region_bytes > 64 * 1024);
-    assert!(
-        artifact.manifest.wal_recovery_boundary > artifact.manifest.wal_region_offset,
-        "expected retried frame after checkpoint"
-    );
-
-    let frames = EmbeddedRdbArtifact::read_wal_payloads(&artifact).expect("read wal payloads");
-    assert!(!frames.is_empty(), "expected retried wal frame");
+    assert!(artifact.manifest.wal_recovery_boundary > artifact.manifest.wal_region_offset);
+    assert!(!EmbeddedRdbArtifact::read_wal_payloads(&artifact)
+        .unwrap()
+        .is_empty());
 }
 
-/// Two writer processes on one embedded store each checkpointed their own
-/// in-memory image on close, so the last one to close silently discarded the
-/// other's acknowledged commits. The second writer must be refused at open.
 #[test]
 fn a_second_writer_process_cannot_open_an_open_embedded_store() {
     if let Ok(path) = std::env::var("REDDB_EMBEDDED_RDB_SECOND_WRITER_PATH") {
@@ -184,54 +175,46 @@ fn a_second_writer_process_cannot_open_an_open_embedded_store() {
             }
         }
     }
-
     let dir = temp_dir("second_writer");
     let path = dir.path().join("data.rdb");
-    let run_second_writer = || {
+    let run_second = || {
         std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("a_second_writer_process_cannot_open_an_open_embedded_store")
-            .arg("--nocapture")
+            .args([
+                "--exact",
+                "a_second_writer_process_cannot_open_an_open_embedded_store",
+                "--nocapture",
+            ])
             .env("REDDB_EMBEDDED_RDB_SECOND_WRITER_PATH", &path)
             .output()
-            .expect("run second writer process")
+            .unwrap()
     };
-
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open runtime");
-        rt.execute_query("CREATE TABLE t (id INT)")
-            .expect("create table");
-        rt.execute_query("INSERT INTO t (id) VALUES (1)")
-            .expect("insert row");
-
-        let output = run_second_writer();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(3), "stderr:\n{stderr}");
+        let rt = open(&path);
+        exec(&rt, "CREATE TABLE t (id INT)");
+        exec(&rt, "INSERT INTO t (id) VALUES (1)");
+        let out = run_second();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "stderr:\n{stderr}");
         assert!(
             stderr.contains("already open for writing"),
             "stderr:\n{stderr}"
         );
-
-        rt.execute_query("INSERT INTO t (id) VALUES (2)")
-            .expect("first writer keeps writing");
+        exec(&rt, "INSERT INTO t (id) VALUES (2)");
     }
-
     #[cfg(unix)]
     assert_eq!(artifact_names(dir.path()), vec!["data.rdb"]);
-    let output = run_second_writer();
+    let out = run_second();
     assert!(
-        output.status.success(),
-        "a closed store opens again\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen runtime");
-    let rows = rt.execute_query("SELECT * FROM t").expect("select rows");
-    assert_eq!(rows.result.records.len(), 2);
+    assert_eq!(
+        exec(&open(&path), "SELECT * FROM t").result.records.len(),
+        2
+    );
 }
 
-/// Boot re-seeds `system.*` and other config keys. `red.config` used to
-/// append a row per write, so every open added ~22 rows (~2 KB) to the
-/// snapshot even when nothing else changed.
 #[test]
 fn reopening_an_embedded_store_does_not_grow_its_config() {
     let dir = temp_dir("config_reopen");
@@ -243,34 +226,29 @@ fn reopening_an_embedded_store_does_not_grow_its_config() {
             .map(|m| m.query_all(|_| true).len())
             .unwrap_or(0)
     };
-
     let baseline = {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open runtime");
-        rt.execute_query("CREATE TABLE t (id INT)")
-            .expect("create table");
+        let rt = open(&path);
+        exec(&rt, "CREATE TABLE t (id INT)");
         config_rows(&rt)
     };
     for _ in 0..3 {
-        let rt =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen runtime");
-        assert_eq!(config_rows(&rt), baseline);
+        assert_eq!(config_rows(&open(&path)), baseline);
     }
 }
 
 #[test]
 fn clean_embedded_reopen_preserves_the_published_snapshot() {
-    let directory = temp_dir("clean_snapshot");
-    let path = directory.path().join("data.rdb");
-    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    let dir = temp_dir("clean_snapshot");
+    let path = dir.path().join("data.rdb");
     {
-        let rt = open();
+        let rt = open(&path);
         for sql in [
             "CREATE TABLE events (id INT, label TEXT)",
             "CREATE TABLE notes (id INT)",
             "INSERT INTO events (id,label) VALUES (9,'nine'),(1,'one'),(5,'five')",
             "INSERT INTO notes (id) VALUES (3),(2)",
         ] {
-            rt.execute_query(sql).unwrap();
+            exec(&rt, sql);
         }
         rt.flush().unwrap();
     }
@@ -290,53 +268,36 @@ fn clean_embedded_reopen_preserves_the_published_snapshot() {
     };
     for _ in 0..3 {
         let rt = read_only();
-        assert_eq!(
-            rt.execute_query("SELECT id FROM events")
-                .unwrap()
-                .result
-                .records
-                .len(),
-            3
-        );
+        assert_eq!(exec(&rt, "SELECT id FROM events").result.records.len(), 3);
         rt.flush().unwrap();
         drop(rt);
         assert_eq!(published(), initial);
     }
     {
-        let rt = open();
-        rt.execute_query("UPDATE events SET label='FIVE' WHERE id=5")
-            .unwrap();
+        let rt = open(&path);
+        exec(&rt, "UPDATE events SET label='FIVE' WHERE id=5");
         rt.flush().unwrap();
         let written = published();
-        assert!(written.0 > initial.0);
-        assert_eq!(written.3, 0);
+        assert!(written.0 > initial.0 && written.3 == 0);
         rt.flush().unwrap();
         assert_eq!(published(), written);
         drop(rt);
         assert_eq!(published(), written);
     }
-    let rt = read_only();
-    let result = rt
-        .execute_query("SELECT label FROM events WHERE id=5")
-        .unwrap();
     assert_eq!(
-        result.result.records[0].get("label"),
+        exec(&read_only(), "SELECT label FROM events WHERE id=5")
+            .result
+            .records[0]
+            .get("label"),
         Some(&Value::text("FIVE"))
     );
 }
 
 #[test]
 fn first_count_reuses_the_validated_embedded_snapshot() {
-    let directory = temp_dir("first_count_snapshot");
-    let path = directory.path().join("data.rdb");
-    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
-    {
-        let rt = open();
-        rt.execute_query("CREATE TABLE events (id INT)").unwrap();
-        rt.execute_query("INSERT INTO events (id) VALUES (1),(2)")
-            .unwrap();
-        rt.flush().unwrap();
-    }
+    let dir = temp_dir("first_count_snapshot");
+    let path = dir.path().join("data.rdb");
+    seed_two_events(&path);
     let snapshot = || {
         let a = EmbeddedRdbArtifact::open_strict_manifest(&path).unwrap();
         (
@@ -346,48 +307,35 @@ fn first_count_reuses_the_validated_embedded_snapshot() {
         )
     };
     let initial = snapshot();
-    let query = "SELECT COUNT(*) AS n FROM events WHERE id > 0";
-    let count = |rt: &RedDBRuntime| {
-        rt.execute_query(query).unwrap().result.records[0]
-            .get("n")
-            .unwrap()
-            .clone()
-    };
+    let q = "SELECT COUNT(*) AS n FROM events WHERE id > 0";
     {
-        let rt = open();
-        assert_eq!(count(&rt), Value::Integer(2));
+        let rt = open(&path);
+        assert_eq!(count_n(&rt, q), Value::Integer(2));
         assert_eq!(snapshot(), initial);
-        assert_eq!(count(&rt), Value::Integer(2));
-        rt.execute_query("DELETE FROM events WHERE id = 1").unwrap();
-        assert_eq!(count(&rt), Value::Integer(1));
+        assert_eq!(count_n(&rt, q), Value::Integer(2));
+        exec(&rt, "DELETE FROM events WHERE id = 1");
+        assert_eq!(count_n(&rt, q), Value::Integer(1));
     }
-    assert_eq!(count(&open()), Value::Integer(1));
+    assert_eq!(count_n(&open(&path), q), Value::Integer(1));
 }
 
 #[test]
 fn interrupted_first_count_preserves_committed_rows() {
     const CHILD_PATH: &str = "REDDB_FIRST_COUNT_CHILD_PATH";
     const CRASH_POINT: &str = "REDDB_FIRST_COUNT_CRASH_POINT";
-    let query = "SELECT COUNT(*) AS n FROM events WHERE id > 0";
+    let q = "SELECT COUNT(*) AS n FROM events WHERE id > 0";
     if let Some(path) = std::env::var_os(CHILD_PATH) {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path)).unwrap();
+        let rt = open(Path::new(&path));
         std::env::set_var(
             "REDDB_EMBEDDED_RDB_CRASH_AT",
             std::env::var(CRASH_POINT).unwrap(),
         );
-        rt.execute_query(query).unwrap();
+        exec(&rt, q);
         panic!("first cache activation missed the injected crash");
     }
-
     let dir = temp_dir("interrupted_first_count");
     let seed = dir.path().join("seed.rdb");
-    {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&seed)).unwrap();
-        rt.execute_query("CREATE TABLE events (id INT)").unwrap();
-        rt.execute_query("INSERT INTO events (id) VALUES (1),(2)")
-            .unwrap();
-        rt.flush().unwrap();
-    }
+    seed_two_events(&seed);
     for point in [
         "wal_after_frame_write",
         "wal_after_frame_sync",
@@ -405,17 +353,10 @@ fn interrupted_first_count_preserves_committed_rows() {
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(173), "{point}");
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
-        let count = || {
-            rt.execute_query(query).unwrap().result.records[0]
-                .get("n")
-                .unwrap()
-                .clone()
-        };
-        assert_eq!(count(), Value::Integer(2), "{point}");
-        rt.execute_query("INSERT INTO events (id) VALUES (3)")
-            .unwrap();
-        assert_eq!(count(), Value::Integer(3), "{point}");
+        let rt = open(&path);
+        assert_eq!(count_n(&rt, q), Value::Integer(2), "{point}");
+        exec(&rt, "INSERT INTO events (id) VALUES (3)");
+        assert_eq!(count_n(&rt, q), Value::Integer(3), "{point}");
     }
 }
 
@@ -424,17 +365,19 @@ fn collection_count_reads_no_data_after_reopen() {
     use reddb_engine::storage::scan_metrics;
     let dir = temp_dir("count_projection");
     let path = dir.path().join("counts.rdb");
-    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
     {
-        let rt = open();
-        rt.execute_query("CREATE TABLE events (id INT)").unwrap();
-        rt.execute_query("BEGIN").unwrap();
-        rt.execute_query("INSERT INTO events (id) VALUES (1),(2),(3)")
-            .unwrap();
-        rt.execute_query("COMMIT").unwrap();
+        let rt = open(&path);
+        for sql in [
+            "CREATE TABLE events (id INT)",
+            "BEGIN",
+            "INSERT INTO events (id) VALUES (1),(2),(3)",
+            "COMMIT",
+        ] {
+            exec(&rt, sql);
+        }
         rt.flush().unwrap();
     }
-    let rt = open();
+    let rt = open(&path);
     let generation = || {
         EmbeddedRdbArtifact::open_strict_manifest(&path)
             .unwrap()
@@ -443,17 +386,10 @@ fn collection_count_reads_no_data_after_reopen() {
     };
     let before = generation();
     let hits = rt.result_cache_metrics().0;
-    let (result, metrics) = scan_metrics::capture(|| {
-        rt.execute_query("SELECT COUNT(*) AS n FROM events")
-            .unwrap()
-    });
+    let (result, metrics) = scan_metrics::capture(|| exec(&rt, "SELECT COUNT(*) AS n FROM events"));
     assert_eq!(result.result.records[0].get("n"), Some(&Value::Integer(3)));
     assert_eq!(rt.result_cache_metrics().0, hits);
-    assert_eq!(
-        generation(),
-        before,
-        "the count must not publish a cache WAL frame"
-    );
+    assert_eq!(generation(), before);
     assert_eq!(
         (metrics.logical_page_reads, metrics.file_page_reads),
         (0, 0)
@@ -466,54 +402,41 @@ fn collection_count_reads_no_data_after_reopen() {
 fn collection_count_follows_transaction_visibility() {
     use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     let dir = temp_dir("transaction_count");
-    let path = dir.path().join("counts.rdb");
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
-    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-        .unwrap();
-    rt.execute_query("CREATE TABLE events (id INT)").unwrap();
-    let check = |expected| {
-        let actual = rt
-            .execute_query("SELECT COUNT(*) AS n FROM events")
-            .unwrap();
+    let rt = open(&dir.path().join("counts.rdb"));
+    exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
+    exec(&rt, "CREATE TABLE events (id INT)");
+    let check = |expected: i64| {
         assert_eq!(
-            actual.result.records[0].get("n"),
-            Some(&Value::Integer(expected))
+            count_n(&rt, "SELECT COUNT(*) AS n FROM events"),
+            Value::Integer(expected)
         );
         assert_eq!(
-            rt.execute_query("SELECT id FROM events")
-                .unwrap()
-                .result
-                .records
-                .len(),
+            exec(&rt, "SELECT id FROM events").result.records.len(),
             expected as usize
         );
     };
     set_current_connection_id(5011);
     check(0);
-    rt.execute_query("INSERT INTO events (id) VALUES (1),(2)")
-        .unwrap();
-    rt.execute_query("BEGIN").unwrap();
-    rt.execute_query("INSERT INTO events (id) VALUES (3)")
-        .unwrap();
+    exec(&rt, "INSERT INTO events (id) VALUES (1),(2)");
+    exec(&rt, "BEGIN");
+    exec(&rt, "INSERT INTO events (id) VALUES (3)");
     check(3);
     set_current_connection_id(5012);
     check(2);
     set_current_connection_id(5011);
-    rt.execute_query("ROLLBACK").unwrap();
+    exec(&rt, "ROLLBACK");
     check(2);
-    rt.execute_query("BEGIN").unwrap();
-    rt.execute_query("DELETE FROM events WHERE id = 1").unwrap();
+    exec(&rt, "BEGIN");
+    exec(&rt, "DELETE FROM events WHERE id = 1");
     check(1);
     set_current_connection_id(5012);
     check(2);
     set_current_connection_id(5011);
-    rt.execute_query("SAVEPOINT keep_delete").unwrap();
-    rt.execute_query("INSERT INTO events (id) VALUES (4)")
-        .unwrap();
-    rt.execute_query("ROLLBACK TO SAVEPOINT keep_delete")
-        .unwrap();
+    exec(&rt, "SAVEPOINT keep_delete");
+    exec(&rt, "INSERT INTO events (id) VALUES (4)");
+    exec(&rt, "ROLLBACK TO SAVEPOINT keep_delete");
     check(1);
-    rt.execute_query("COMMIT").unwrap();
+    exec(&rt, "COMMIT");
     set_current_connection_id(5012);
     check(1);
     clear_current_connection_id();
@@ -524,31 +447,24 @@ fn collection_count_recovers_at_wal_publication() {
     const CHILD: &str = "REDDB_COUNT_COMMIT_FILE";
     const POINT: &str = "REDDB_COUNT_COMMIT_POINT";
     if let Some(path) = std::env::var_os(CHILD) {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path)).unwrap();
+        let rt = open(Path::new(&path));
         let point = std::env::var(POINT).unwrap();
-        let transaction = matches!(point.as_str(), "before_commit" | "after_commit");
-        if transaction {
-            rt.execute_query("BEGIN").unwrap();
+        let txn = matches!(point.as_str(), "before_commit" | "after_commit");
+        if txn {
+            exec(&rt, "BEGIN");
         } else if point != "acknowledged" {
             std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", &point);
         }
-        rt.execute_query("INSERT INTO events (id) VALUES (3),(4)")
-            .unwrap();
+        exec(&rt, "INSERT INTO events (id) VALUES (3),(4)");
         if point == "after_commit" {
-            rt.execute_query("COMMIT").unwrap();
+            exec(&rt, "COMMIT");
         }
-        assert!(transaction || point == "acknowledged", "missed fault");
+        assert!(txn || point == "acknowledged", "missed fault");
         std::process::exit(174);
     }
     let dir = temp_dir("count_commit");
     let seed = dir.path().join("seed.rdb");
-    {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&seed)).unwrap();
-        rt.execute_query("CREATE TABLE events (id INT)").unwrap();
-        rt.execute_query("INSERT INTO events (id) VALUES (1),(2)")
-            .unwrap();
-        rt.flush().unwrap();
-    }
+    seed_two_events(&seed);
     for (point, expected) in [
         ("wal_after_frame_sync", 2),
         ("wal_after_superblock_write", 4),
@@ -569,24 +485,19 @@ fn collection_count_recovers_at_wal_publication() {
             Some(if point.starts_with("wal_") { 173 } else { 174 }),
             "{point}"
         );
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
-        let actual = rt
-            .execute_query("SELECT COUNT(*) AS n FROM events")
-            .unwrap();
-        let rows = rt
-            .execute_query("SELECT id FROM events ORDER BY id")
-            .unwrap();
+        let rt = open(&path);
+        let rows = exec(&rt, "SELECT id FROM events ORDER BY id");
         assert_eq!(rows.result.records.len(), expected, "{point}");
-        for (index, row) in rows.result.records.iter().enumerate() {
+        for (idx, row) in rows.result.records.iter().enumerate() {
             assert_eq!(
                 row.get("id"),
-                Some(&Value::Integer(index as i64 + 1)),
+                Some(&Value::Integer(idx as i64 + 1)),
                 "{point}"
             );
         }
         assert_eq!(
-            actual.result.records[0].get("n"),
-            Some(&Value::Integer(expected as i64)),
+            count_n(&rt, "SELECT COUNT(*) AS n FROM events"),
+            Value::Integer(expected as i64),
             "{point}"
         );
     }

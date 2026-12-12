@@ -2,9 +2,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
-use serde_json::Value as JsonValue;
+use serde_json::{json, Value as JsonValue};
 
 use crate::embedded::{RdbFileError, RdbFileResult};
 
@@ -13,6 +13,34 @@ pub const LAST_VOTE_TEMP_EXTENSION: &str = "lastvote.tmp";
 pub const TERM_TEMP_EXTENSION: &str = "term.tmp";
 pub const WATERMARK_TEMP_EXTENSION: &str = "watermark.tmp";
 pub const CONTROL_PLANE_LOG_TEMP_EXTENSION: &str = "cplog.tmp";
+
+fn invalid(msg: impl Into<String>) -> RdbFileError {
+    RdbFileError::InvalidOperation(msg.into())
+}
+
+fn lock_unpoisoned(m: &Mutex<()>) -> MutexGuard<'_, ()> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_or_default<T>(path: &Path, decode: impl FnOnce(&[u8]) -> RdbFileResult<T>, default: impl FnOnce() -> T) -> RdbFileResult<T> {
+    match fs::read(path) {
+        Ok(bytes) => decode(&bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(default()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn encode_json(label: &str, value: &JsonValue) -> RdbFileResult<Vec<u8>> {
+    serde_json::to_vec(value).map_err(|err| invalid(format!("serialize {label}: {err}")))
+}
+
+fn parse_json(label: &str, bytes: &[u8]) -> RdbFileResult<JsonValue> {
+    serde_json::from_slice(bytes).map_err(|err| invalid(format!("parse {label}: {err}")))
+}
+
+fn req_u64(obj: &serde_json::Map<String, JsonValue>, key: &str, err: &str) -> RdbFileResult<u64> {
+    obj.get(key).and_then(JsonValue::as_u64).ok_or_else(|| invalid(err))
+}
 
 /// Closed tag discriminant for entries stored in [`FileControlPlaneLog`]
 /// (ADR 0052: only control-plane metadata, never user data).
@@ -30,9 +58,7 @@ impl DurableControlPlaneKind {
             1 => Ok(Self::MembershipChange),
             2 => Ok(Self::OwnershipTransition),
             3 => Ok(Self::LeaderConfiguration),
-            other => Err(RdbFileError::InvalidOperation(format!(
-                "invalid control-plane entry kind: {other}"
-            ))),
+            other => Err(invalid(format!("invalid control-plane entry kind: {other}"))),
         }
     }
 
@@ -67,88 +93,53 @@ impl DurableControlPlaneLogState {
     }
 
     pub fn encode(&self) -> RdbFileResult<Vec<u8>> {
-        let mut entries_json = Vec::with_capacity(self.entries.len());
-        for entry in &self.entries {
-            let mut obj = serde_json::Map::new();
-            obj.insert("index".to_string(), JsonValue::Number(entry.index.into()));
-            obj.insert("term".to_string(), JsonValue::Number(entry.term.into()));
-            obj.insert(
-                "kind".to_string(),
-                JsonValue::Number((entry.kind.as_u8() as u64).into()),
-            );
-            obj.insert(
-                "payload_hex".to_string(),
-                JsonValue::String(encode_hex(&entry.payload)),
-            );
-            entries_json.push(JsonValue::Object(obj));
-        }
-        let mut root = serde_json::Map::new();
-        root.insert(
-            "commit_index".to_string(),
-            JsonValue::Number(self.commit_index.into()),
-        );
-        root.insert("entries".to_string(), JsonValue::Array(entries_json));
-        serde_json::to_vec(&JsonValue::Object(root)).map_err(|err| {
-            RdbFileError::InvalidOperation(format!("serialize control-plane log: {err}"))
-        })
+        let entries_json: Vec<JsonValue> = self
+            .entries
+            .iter()
+            .map(|e| {
+                let payload_hex = hex::encode(&e.payload);
+                json!({
+                    "index": e.index,
+                    "term": e.term,
+                    "kind": e.kind.as_u8() as u64,
+                    "payload_hex": payload_hex,
+                })
+            })
+            .collect();
+        encode_json(
+            "control-plane log",
+            &json!({ "commit_index": self.commit_index, "entries": entries_json }),
+        )
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        let value: JsonValue = serde_json::from_slice(bytes).map_err(|err| {
-            RdbFileError::InvalidOperation(format!("parse control-plane log: {err}"))
-        })?;
-        let obj = value.as_object().ok_or_else(|| {
-            RdbFileError::InvalidOperation("control-plane log must be a JSON object".into())
-        })?;
-        let commit_index = obj
-            .get("commit_index")
-            .and_then(JsonValue::as_u64)
-            .ok_or_else(|| {
-                RdbFileError::InvalidOperation("control-plane log missing commit_index".into())
-            })?;
+        let value = parse_json("control-plane log", bytes)?;
+        let obj = value.as_object().ok_or_else(|| invalid("control-plane log must be a JSON object"))?;
+        let commit_index = req_u64(obj, "commit_index", "control-plane log missing commit_index")?;
         let raw_entries = obj
             .get("entries")
             .and_then(JsonValue::as_array)
-            .ok_or_else(|| {
-                RdbFileError::InvalidOperation("control-plane log missing entries array".into())
-            })?;
+            .ok_or_else(|| invalid("control-plane log missing entries array"))?;
         let mut entries = Vec::with_capacity(raw_entries.len());
         for raw in raw_entries {
-            let e = raw.as_object().ok_or_else(|| {
-                RdbFileError::InvalidOperation("control-plane entry must be a JSON object".into())
-            })?;
-            let index = e.get("index").and_then(JsonValue::as_u64).ok_or_else(|| {
-                RdbFileError::InvalidOperation("control-plane entry missing index".into())
-            })?;
-            let term = e.get("term").and_then(JsonValue::as_u64).ok_or_else(|| {
-                RdbFileError::InvalidOperation("control-plane entry missing term".into())
-            })?;
-            let kind_u64 = e.get("kind").and_then(JsonValue::as_u64).ok_or_else(|| {
-                RdbFileError::InvalidOperation("control-plane entry missing kind".into())
-            })?;
-            let kind = DurableControlPlaneKind::from_u8(u8::try_from(kind_u64).map_err(|_| {
-                RdbFileError::InvalidOperation(format!(
-                    "control-plane entry kind out of range: {kind_u64}"
-                ))
-            })?)?;
+            let e = raw.as_object().ok_or_else(|| invalid("control-plane entry must be a JSON object"))?;
+            let index = req_u64(e, "index", "control-plane entry missing index")?;
+            let term = req_u64(e, "term", "control-plane entry missing term")?;
+            let kind_u64 = req_u64(e, "kind", "control-plane entry missing kind")?;
+            let kind = DurableControlPlaneKind::from_u8(
+                u8::try_from(kind_u64).map_err(|_| invalid(format!("control-plane entry kind out of range: {kind_u64}")))?,
+            )?;
             let payload_hex = e
                 .get("payload_hex")
                 .and_then(JsonValue::as_str)
-                .ok_or_else(|| {
-                    RdbFileError::InvalidOperation("control-plane entry missing payload_hex".into())
-                })?;
-            let payload = decode_hex(payload_hex)?;
-            entries.push(DurableControlPlaneEntry {
-                index,
-                term,
-                kind,
-                payload,
-            });
+                .ok_or_else(|| invalid("control-plane entry missing payload_hex"))?;
+            let payload = hex::decode(payload_hex).map_err(|err| match err {
+                hex::FromHexError::OddLength => invalid("control-plane payload_hex must have even length"),
+                _ => invalid("invalid hex character in control-plane payload"),
+            })?;
+            entries.push(DurableControlPlaneEntry { index, term, kind, payload });
         }
-        Ok(Self {
-            commit_index,
-            entries,
-        })
+        Ok(Self { commit_index, entries })
     }
 }
 
@@ -164,10 +155,7 @@ pub struct FileControlPlaneLog {
 
 impl FileControlPlaneLog {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            lock: Mutex::new(()),
-        }
+        Self { path: path.into(), lock: Mutex::new(()) }
     }
 
     pub fn path(&self) -> &Path {
@@ -175,41 +163,23 @@ impl FileControlPlaneLog {
     }
 
     pub fn load_state(&self) -> RdbFileResult<DurableControlPlaneLogState> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_unpoisoned(&self.lock);
         self.load_unlocked()
     }
 
     fn load_unlocked(&self) -> RdbFileResult<DurableControlPlaneLogState> {
-        match fs::read(&self.path) {
-            Ok(bytes) => DurableControlPlaneLogState::decode(&bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                Ok(DurableControlPlaneLogState::default())
-            }
-            Err(err) => Err(err.into()),
-        }
+        read_or_default(&self.path, DurableControlPlaneLogState::decode, DurableControlPlaneLogState::default)
     }
 
     fn persist_unlocked(&self, state: &DurableControlPlaneLogState) -> RdbFileResult<()> {
-        let bytes = state.encode()?;
-        write_bytes_atomically(&self.path, CONTROL_PLANE_LOG_TEMP_EXTENSION, &bytes)
+        write_bytes_atomically(&self.path, CONTROL_PLANE_LOG_TEMP_EXTENSION, &state.encode()?)
     }
 
     /// Append a new entry with the next monotonic 1-based index and sync to disk.
-    pub fn append(
-        &self,
-        term: u64,
-        kind: DurableControlPlaneKind,
-        payload: Vec<u8>,
-    ) -> RdbFileResult<DurableControlPlaneEntry> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn append(&self, term: u64, kind: DurableControlPlaneKind, payload: Vec<u8>) -> RdbFileResult<DurableControlPlaneEntry> {
+        let _guard = lock_unpoisoned(&self.lock);
         let mut state = self.load_unlocked()?;
-        let index = state.last_index().saturating_add(1);
-        let entry = DurableControlPlaneEntry {
-            index,
-            term,
-            kind,
-            payload,
-        };
+        let entry = DurableControlPlaneEntry { index: state.last_index().saturating_add(1), term, kind, payload };
         state.entries.push(entry.clone());
         self.persist_unlocked(&state)?;
         Ok(entry)
@@ -218,42 +188,28 @@ impl FileControlPlaneLog {
     /// Replicate entries from a leader starting after `prev_log_index` (idempotent
     /// on matching `(index, term)`, truncating any conflicting uncommitted suffix)
     /// and advance `commit_index` monotonically.
-    pub fn replicate_entries(
-        &self,
-        incoming: &[DurableControlPlaneEntry],
-        leader_commit: u64,
-    ) -> RdbFileResult<DurableControlPlaneLogState> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn replicate_entries(&self, incoming: &[DurableControlPlaneEntry], leader_commit: u64) -> RdbFileResult<DurableControlPlaneLogState> {
+        let _guard = lock_unpoisoned(&self.lock);
         let mut state = self.load_unlocked()?;
         let mut changed = false;
 
         for entry in incoming {
             if entry.index == 0 {
-                return Err(RdbFileError::InvalidOperation(
-                    "control-plane log indices are 1-based".into(),
-                ));
+                return Err(invalid("control-plane log indices are 1-based"));
             }
             if let Some(pos) = state.entries.iter().position(|e| e.index == entry.index) {
-                if state.entries[pos].term != entry.term
-                    || state.entries[pos].kind != entry.kind
-                    || state.entries[pos].payload != entry.payload
-                {
+                let existing = &state.entries[pos];
+                if existing.term != entry.term || existing.kind != entry.kind || existing.payload != entry.payload {
                     if entry.index <= state.commit_index {
-                        return Err(RdbFileError::InvalidOperation(format!(
-                            "cannot overwrite committed control-plane entry at index {}",
-                            entry.index
-                        )));
+                        return Err(invalid(format!("cannot overwrite committed control-plane entry at index {}", entry.index)));
                     }
                     state.entries.truncate(pos);
                     state.entries.push(entry.clone());
                     changed = true;
                 }
-            } else {
-                let expected = state.last_index().saturating_add(1);
-                if entry.index == expected {
-                    state.entries.push(entry.clone());
-                    changed = true;
-                }
+            } else if entry.index == state.last_index().saturating_add(1) {
+                state.entries.push(entry.clone());
+                changed = true;
             }
         }
 
@@ -262,7 +218,6 @@ impl FileControlPlaneLog {
             state.commit_index = bounded_commit;
             changed = true;
         }
-
         if changed {
             self.persist_unlocked(&state)?;
         }
@@ -271,7 +226,7 @@ impl FileControlPlaneLog {
 
     /// Advance `commit_index` monotonically up to `target_index` (capped at `last_index`).
     pub fn advance_commit_index(&self, target_index: u64) -> RdbFileResult<u64> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_unpoisoned(&self.lock);
         let mut state = self.load_unlocked()?;
         let bounded = target_index.min(state.last_index());
         if bounded > state.commit_index {
@@ -279,43 +234,6 @@ impl FileControlPlaneLog {
             self.persist_unlocked(&state)?;
         }
         Ok(state.commit_index)
-    }
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn decode_hex(raw: &str) -> RdbFileResult<Vec<u8>> {
-    if !raw.len().is_multiple_of(2) {
-        return Err(RdbFileError::InvalidOperation(
-            "control-plane payload_hex must have even length".into(),
-        ));
-    }
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
-}
-
-fn hex_nibble(byte: u8) -> RdbFileResult<u8> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(RdbFileError::InvalidOperation(
-            "invalid hex character in control-plane payload".into(),
-        )),
     }
 }
 
@@ -333,37 +251,17 @@ impl DurableLastVote {
     }
 
     pub fn encode(&self) -> RdbFileResult<Vec<u8>> {
-        let mut obj = serde_json::Map::new();
-        obj.insert("term".to_string(), JsonValue::Number(self.term.into()));
-        obj.insert(
-            "voted_for".to_string(),
-            match &self.voted_for {
-                Some(id) => JsonValue::String(id.clone()),
-                None => JsonValue::Null,
-            },
-        );
-        serde_json::to_vec(&JsonValue::Object(obj))
-            .map_err(|err| RdbFileError::InvalidOperation(format!("serialize last-vote: {err}")))
+        encode_json("last-vote", &json!({ "term": self.term, "voted_for": self.voted_for }))
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        let value: JsonValue = serde_json::from_slice(bytes)
-            .map_err(|err| RdbFileError::InvalidOperation(format!("parse last-vote: {err}")))?;
-        let obj = value.as_object().ok_or_else(|| {
-            RdbFileError::InvalidOperation("last-vote json is not an object".into())
-        })?;
-        let term = obj
-            .get("term")
-            .and_then(JsonValue::as_u64)
-            .ok_or_else(|| RdbFileError::InvalidOperation("missing term".into()))?;
+        let value = parse_json("last-vote", bytes)?;
+        let obj = value.as_object().ok_or_else(|| invalid("last-vote json is not an object"))?;
+        let term = req_u64(obj, "term", "missing term")?;
         let voted_for = match obj.get("voted_for") {
             None | Some(JsonValue::Null) => None,
             Some(JsonValue::String(id)) => Some(id.clone()),
-            Some(_) => {
-                return Err(RdbFileError::InvalidOperation(
-                    "voted_for must be a string or null".into(),
-                ))
-            }
+            Some(_) => return Err(invalid("voted_for must be a string or null")),
         };
         Ok(Self { term, voted_for })
     }
@@ -376,10 +274,7 @@ pub struct FileLastVoteStore {
 
 impl FileLastVoteStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            write_lock: Mutex::new(()),
-        }
+        Self { path: path.into(), write_lock: Mutex::new(()) }
     }
 
     pub fn path(&self) -> &Path {
@@ -387,24 +282,12 @@ impl FileLastVoteStore {
     }
 
     pub fn load_file(&self) -> RdbFileResult<DurableLastVote> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        match fs::read(&self.path) {
-            Ok(bytes) => DurableLastVote::decode(&bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                Ok(DurableLastVote::default())
-            }
-            Err(err) => Err(err.into()),
-        }
+        let _guard = lock_unpoisoned(&self.write_lock);
+        read_or_default(&self.path, DurableLastVote::decode, DurableLastVote::default)
     }
 
     pub fn persist_file(&self, vote: &DurableLastVote) -> RdbFileResult<()> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let _guard = lock_unpoisoned(&self.write_lock);
         write_bytes_atomically(&self.path, LAST_VOTE_TEMP_EXTENSION, &vote.encode()?)
     }
 }
@@ -417,19 +300,11 @@ pub struct FileTermStore {
 
 impl FileTermStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            default_term: DEFAULT_FILE_TERM,
-            write_lock: Mutex::new(()),
-        }
+        Self::with_default_term(path, DEFAULT_FILE_TERM)
     }
 
     pub fn with_default_term(path: impl Into<PathBuf>, default_term: u64) -> Self {
-        Self {
-            path: path.into(),
-            default_term,
-            write_lock: Mutex::new(()),
-        }
+        Self { path: path.into(), default_term, write_lock: Mutex::new(()) }
     }
 
     pub fn path(&self) -> &Path {
@@ -437,23 +312,13 @@ impl FileTermStore {
     }
 
     pub fn load_file(&self) -> RdbFileResult<u64> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        match fs::read(&self.path) {
-            Ok(bytes) => decode_term(&bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(self.default_term),
-            Err(err) => Err(err.into()),
-        }
+        let _guard = lock_unpoisoned(&self.write_lock);
+        read_or_default(&self.path, |b| decode_u64_field("term", "term", b), || self.default_term)
     }
 
     pub fn persist_file(&self, term: u64) -> RdbFileResult<()> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        write_bytes_atomically(&self.path, TERM_TEMP_EXTENSION, &encode_term(term)?)
+        let _guard = lock_unpoisoned(&self.write_lock);
+        write_bytes_atomically(&self.path, TERM_TEMP_EXTENSION, &encode_u64_field("term", "term", term)?)
     }
 }
 
@@ -466,10 +331,7 @@ pub struct FileWatermarkStore {
 
 impl FileWatermarkStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            write_lock: Mutex::new(()),
-        }
+        Self { path: path.into(), write_lock: Mutex::new(()) }
     }
 
     pub fn path(&self) -> &Path {
@@ -477,74 +339,38 @@ impl FileWatermarkStore {
     }
 
     pub fn load_file(&self) -> RdbFileResult<u64> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let _guard = lock_unpoisoned(&self.write_lock);
         self.load_unlocked()
     }
 
     /// Persist `watermark` only if it strictly advances the stored value.
     /// Returns the effective monotonic watermark on disk.
     pub fn persist_monotonic(&self, watermark: u64) -> RdbFileResult<u64> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let _guard = lock_unpoisoned(&self.write_lock);
         let current = self.load_unlocked()?;
         if watermark <= current {
             return Ok(current);
         }
-        write_bytes_atomically(
-            &self.path,
-            WATERMARK_TEMP_EXTENSION,
-            &encode_watermark(watermark)?,
-        )?;
+        write_bytes_atomically(&self.path, WATERMARK_TEMP_EXTENSION, &encode_u64_field("watermark", "commit_watermark", watermark)?)?;
         Ok(watermark)
     }
 
     fn load_unlocked(&self) -> RdbFileResult<u64> {
-        match fs::read(&self.path) {
-            Ok(bytes) => decode_watermark(&bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(err) => Err(err.into()),
-        }
+        read_or_default(&self.path, |b| decode_u64_field("watermark", "commit_watermark", b), || 0)
     }
 }
 
-fn encode_term(term: u64) -> RdbFileResult<Vec<u8>> {
-    let mut obj = serde_json::Map::new();
-    obj.insert("term".to_string(), JsonValue::Number(term.into()));
-    serde_json::to_vec(&JsonValue::Object(obj))
-        .map_err(|err| RdbFileError::InvalidOperation(format!("serialize term: {err}")))
+fn encode_u64_field(label: &str, key: &str, value: u64) -> RdbFileResult<Vec<u8>> {
+    let mut obj = serde_json::Map::with_capacity(1);
+    obj.insert(key.to_string(), JsonValue::from(value));
+    encode_json(label, &JsonValue::Object(obj))
 }
 
-fn decode_term(bytes: &[u8]) -> RdbFileResult<u64> {
-    let value: JsonValue = serde_json::from_slice(bytes)
-        .map_err(|err| RdbFileError::InvalidOperation(format!("parse term: {err}")))?;
-    value
-        .get("term")
+fn decode_u64_field(label: &str, key: &str, bytes: &[u8]) -> RdbFileResult<u64> {
+    parse_json(label, bytes)?
+        .get(key)
         .and_then(JsonValue::as_u64)
-        .ok_or_else(|| RdbFileError::InvalidOperation("missing term".into()))
-}
-
-fn encode_watermark(watermark: u64) -> RdbFileResult<Vec<u8>> {
-    let mut obj = serde_json::Map::new();
-    obj.insert(
-        "commit_watermark".to_string(),
-        JsonValue::Number(watermark.into()),
-    );
-    serde_json::to_vec(&JsonValue::Object(obj))
-        .map_err(|err| RdbFileError::InvalidOperation(format!("serialize watermark: {err}")))
-}
-
-fn decode_watermark(bytes: &[u8]) -> RdbFileResult<u64> {
-    let value: JsonValue = serde_json::from_slice(bytes)
-        .map_err(|err| RdbFileError::InvalidOperation(format!("parse watermark: {err}")))?;
-    value
-        .get("commit_watermark")
-        .and_then(JsonValue::as_u64)
-        .ok_or_else(|| RdbFileError::InvalidOperation("missing commit_watermark".into()))
+        .ok_or_else(|| invalid(format!("missing {key}")))
 }
 
 fn write_bytes_atomically(path: &Path, temp_extension: &str, bytes: &[u8]) -> RdbFileResult<()> {
@@ -552,18 +378,9 @@ fn write_bytes_atomically(path: &Path, temp_extension: &str, bytes: &[u8]) -> Rd
         fs::create_dir_all(parent)?;
     }
     let unique = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!(
-        "{}.{}.{}",
-        std::process::id(),
-        unique,
-        temp_extension
-    ));
+    let tmp = path.with_extension(format!("{}.{unique}.{temp_extension}", std::process::id()));
     {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)?;
+        let mut file = OpenOptions::new().create(true).truncate(true).write(true).open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
@@ -584,120 +401,76 @@ fn write_bytes_atomically(path: &Path, temp_extension: &str, bytes: &[u8]) -> Rd
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_path(name: &str) -> PathBuf {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        std::env::temp_dir().join(format!("reddb-file-control-{name}-{suffix}.json"))
-    }
 
     #[test]
     fn last_vote_round_trips_and_defaults() {
-        let path = temp_path("lastvote");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lastvote.json");
         let store = FileLastVoteStore::new(&path);
-        assert_eq!(
-            store.load_file().expect("default"),
-            DurableLastVote::default()
-        );
-
+        assert_eq!(store.load_file().expect("default"), DurableLastVote::default());
         let vote = DurableLastVote::new(9, Some("replica-a".into()));
         store.persist_file(&vote).expect("persist");
-        assert_eq!(
-            FileLastVoteStore::new(&path).load_file().expect("load"),
-            vote
-        );
-
-        let _ = fs::remove_file(path);
+        assert_eq!(FileLastVoteStore::new(&path).load_file().expect("load"), vote);
     }
 
     #[test]
     fn term_round_trips_and_defaults() {
-        let path = temp_path("term");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("term.json");
         let store = FileTermStore::with_default_term(&path, 3);
         assert_eq!(store.load_file().expect("default"), 3);
-
         store.persist_file(12).expect("persist");
         assert_eq!(FileTermStore::new(&path).load_file().expect("load"), 12);
-
-        let _ = fs::remove_file(path);
     }
 
     #[test]
     fn watermark_store_is_monotonic_across_reopen() {
-        let path = temp_path("watermark");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("watermark.json");
         let store = FileWatermarkStore::new(&path);
         assert_eq!(store.load_file().expect("default"), 0);
         assert_eq!(store.persist_monotonic(42).expect("advance"), 42);
         assert_eq!(store.persist_monotonic(17).expect("no regress"), 42);
-        assert_eq!(
-            FileWatermarkStore::new(&path).load_file().expect("reopen"),
-            42
-        );
-        let _ = fs::remove_file(path);
+        assert_eq!(FileWatermarkStore::new(&path).load_file().expect("reopen"), 42);
     }
 
     #[test]
     fn concurrent_term_and_vote_persists_do_not_collide() {
-        let term_path = temp_path("term-concurrent");
-        let vote_path = temp_path("vote-concurrent");
-        let term_store = Arc::new(FileTermStore::new(&term_path));
-        let vote_store = Arc::new(FileLastVoteStore::new(&vote_path));
-
-        let mut handles = Vec::new();
-        for worker in 0..4u64 {
-            let term_store = Arc::clone(&term_store);
-            let vote_store = Arc::clone(&vote_store);
-            handles.push(std::thread::spawn(move || {
-                for step in 1..=16u64 {
-                    let term = worker * 100 + step;
-                    term_store
-                        .persist_file(term)
-                        .expect("concurrent term persist");
-                    let _ = term_store.load_file().expect("concurrent term load");
-                    vote_store
-                        .persist_file(&DurableLastVote::new(term, Some(format!("node-{worker}"))))
-                        .expect("concurrent vote persist");
-                    let _ = vote_store.load_file().expect("concurrent vote load");
-                }
-            }));
-        }
-        for handle in handles {
-            handle.join().expect("worker join");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let term_store = Arc::new(FileTermStore::new(dir.path().join("term.json")));
+        let vote_store = Arc::new(FileLastVoteStore::new(dir.path().join("vote.json")));
+        let handles: Vec<_> = (0..4u64)
+            .map(|worker| {
+                let (ts, vs) = (Arc::clone(&term_store), Arc::clone(&vote_store));
+                std::thread::spawn(move || {
+                    for step in 1..=16u64 {
+                        let term = worker * 100 + step;
+                        ts.persist_file(term).expect("concurrent term persist");
+                        let _ = ts.load_file().expect("concurrent term load");
+                        vs.persist_file(&DurableLastVote::new(term, Some(format!("node-{worker}"))))
+                            .expect("concurrent vote persist");
+                        let _ = vs.load_file().expect("concurrent vote load");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("worker join");
         }
         assert!(term_store.load_file().expect("final term") > 0);
         assert!(vote_store.load_file().expect("final vote").term > 0);
-
-        let _ = fs::remove_file(term_path);
-        let _ = fs::remove_file(vote_path);
     }
 
     #[test]
     fn control_plane_log_appends_replicates_and_protects_committed_entries() {
-        let path = temp_path("cplog");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cplog.json");
         let log = FileControlPlaneLog::new(&path);
-        assert_eq!(
-            log.load_state().expect("empty state"),
-            DurableControlPlaneLogState::default()
-        );
+        assert_eq!(log.load_state().expect("empty state"), DurableControlPlaneLogState::default());
 
-        let e1 = log
-            .append(
-                1,
-                DurableControlPlaneKind::LeaderConfiguration,
-                b"leader=node-1".to_vec(),
-            )
-            .expect("append e1");
+        let e1 = log.append(1, DurableControlPlaneKind::LeaderConfiguration, b"leader=node-1".to_vec()).expect("e1");
         assert_eq!(e1.index, 1);
-        let e2 = log
-            .append(
-                1,
-                DurableControlPlaneKind::OwnershipTransition,
-                b"range=0,owner=node-1".to_vec(),
-            )
-            .expect("append e2");
+        let e2 = log.append(1, DurableControlPlaneKind::OwnershipTransition, b"range=0,owner=node-1".to_vec()).expect("e2");
         assert_eq!(e2.index, 2);
         assert_eq!(log.advance_commit_index(1).expect("commit 1"), 1);
 
@@ -708,28 +481,21 @@ mod tests {
             kind: DurableControlPlaneKind::MembershipChange,
             payload: b"admit=node-3".to_vec(),
         };
-        let state = log
-            .replicate_entries(&[e1.clone(), replacement.clone()], 2)
-            .expect("replicate higher term suffix");
+        let state = log.replicate_entries(&[e1.clone(), replacement.clone()], 2).expect("replicate");
         assert_eq!(state.commit_index, 2);
-        assert_eq!(state.entries, vec![e1.clone(), replacement]);
+        assert_eq!(state.entries, vec![e1, replacement]);
 
         // Committed entry at index 1 must never be overwritten.
-        let conflicting_committed = DurableControlPlaneEntry {
+        let conflicting = DurableControlPlaneEntry {
             index: 1,
             term: 9,
             kind: DurableControlPlaneKind::LeaderConfiguration,
             payload: b"evil".to_vec(),
         };
-        assert!(log.replicate_entries(&[conflicting_committed], 2).is_err());
+        assert!(log.replicate_entries(&[conflicting], 2).is_err());
 
-        // Survives reopen cleanly.
-        let reopened = FileControlPlaneLog::new(&path)
-            .load_state()
-            .expect("reopen");
+        let reopened = FileControlPlaneLog::new(&path).load_state().expect("reopen");
         assert_eq!(reopened.commit_index, 2);
         assert_eq!(reopened.entries.len(), 2);
-
-        let _ = fs::remove_file(path);
     }
 }

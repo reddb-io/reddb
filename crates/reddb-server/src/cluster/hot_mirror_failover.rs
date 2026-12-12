@@ -200,32 +200,22 @@ pub fn plan_hot_mirror_failover(
     let mut ineligible_candidates = Vec::new();
 
     for replica in range.replicas() {
-        let Some(evidence) = inputs
-            .catch_up
-            .iter()
-            .find(|evidence| evidence.candidate == *replica)
-        else {
-            ineligible_candidates.push(HotMirrorFailoverCandidate {
-                candidate: replica.clone(),
-                watermark_outcome: WatermarkOutcome::Behind {
-                    applied_term: 0,
-                    applied_lsn: 0,
-                },
-            });
-            continue;
-        };
-
-        if evidence.covers(inputs.watermark) {
-            eligible_candidates.push(replica.clone());
-            eligible_evidence.push(evidence.clone());
-        } else {
-            ineligible_candidates.push(HotMirrorFailoverCandidate {
-                candidate: replica.clone(),
-                watermark_outcome: WatermarkOutcome::Behind {
-                    applied_term: evidence.applied_term,
-                    applied_lsn: evidence.applied_lsn,
-                },
-            });
+        match inputs.catch_up.iter().find(|e| e.candidate == *replica) {
+            Some(evidence) if evidence.covers(inputs.watermark) => {
+                eligible_candidates.push(replica.clone());
+                eligible_evidence.push(evidence.clone());
+            }
+            other => {
+                let (applied_term, applied_lsn) =
+                    other.map_or((0, 0), |e| (e.applied_term, e.applied_lsn));
+                ineligible_candidates.push(HotMirrorFailoverCandidate {
+                    candidate: replica.clone(),
+                    watermark_outcome: WatermarkOutcome::Behind {
+                        applied_term,
+                        applied_lsn,
+                    },
+                });
+            }
         }
     }
 

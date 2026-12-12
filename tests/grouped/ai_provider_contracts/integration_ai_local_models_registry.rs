@@ -13,23 +13,13 @@
 //!
 //! No artifacts are pulled — this slice is metadata-only.
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::spawn_http_server_for as spawn_http_server;
+use crate::support;
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::time::Duration;
 
-use reddb::server::RedDBServer;
-use reddb::RedDBRuntime;
-
-fn spawn_http_server(rt: RedDBRuntime) -> String {
-    let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr");
-    server.serve_in_background_on(listener);
-    addr.to_string()
-}
 
 fn spawn_persistent_http_server(tag: &str) -> (support::TempDbFile, String) {
     let (db, rt) = support::persistent_runtime(tag);

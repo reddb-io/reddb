@@ -26,41 +26,29 @@ pub const TABLE_DEF_MAGIC: [u8; 4] = *b"RTBL";
 /// Serialize a table-definition payload to bytes.
 pub fn encode_table_def(table: &TableDef) -> Vec<u8> {
     let mut buf = Vec::new();
-
     buf.extend_from_slice(&TABLE_DEF_MAGIC);
     buf.extend_from_slice(&table.version.to_le_bytes());
     write_string(&mut buf, &table.name);
     buf.extend_from_slice(&table.created_at.to_le_bytes());
     buf.extend_from_slice(&table.updated_at.to_le_bytes());
-
-    write_varint(&mut buf, table.columns.len() as u64);
-    for col in &table.columns {
-        write_column(&mut buf, col);
-    }
-
-    write_varint(&mut buf, table.primary_key.len() as u64);
-    for pk in &table.primary_key {
-        write_string(&mut buf, pk);
-    }
-
-    write_varint(&mut buf, table.indexes.len() as u64);
-    for idx in &table.indexes {
-        write_index(&mut buf, idx);
-    }
-
-    write_varint(&mut buf, table.constraints.len() as u64);
-    for constraint in &table.constraints {
-        write_constraint(&mut buf, constraint);
-    }
-
+    write_list(&mut buf, &table.columns, write_column);
+    write_list(&mut buf, &table.primary_key, |b, s| write_string(b, s));
+    write_list(&mut buf, &table.indexes, write_index);
+    write_list(&mut buf, &table.constraints, write_constraint);
     buf
+}
+
+fn write_list<T>(buf: &mut Vec<u8>, items: &[T], mut f: impl FnMut(&mut Vec<u8>, &T)) {
+    write_varint(buf, items.len() as u64);
+    for item in items {
+        f(buf, item);
+    }
 }
 
 fn write_column(buf: &mut Vec<u8>, col: &ColumnDef) {
     write_string(buf, &col.name);
     buf.push(col.data_type.to_byte());
-    buf.push(if col.nullable { 1 } else { 0 });
-
+    buf.push(u8::from(col.nullable));
     if let Some(ref default) = col.default {
         buf.push(1);
         write_varint(buf, default.len() as u64);
@@ -68,30 +56,21 @@ fn write_column(buf: &mut Vec<u8>, col: &ColumnDef) {
     } else {
         buf.push(0);
     }
-
     if let Some(dim) = col.vector_dim {
         buf.push(1);
         buf.extend_from_slice(&dim.to_le_bytes());
     } else {
         buf.push(0);
     }
-
-    buf.push(if col.compress { 1 } else { 0 });
-
-    write_varint(buf, col.enum_variants.len() as u64);
-    for variant in &col.enum_variants {
-        write_string(buf, variant);
-    }
-
+    buf.push(u8::from(col.compress));
+    write_list(buf, &col.enum_variants, |b, s| write_string(b, s));
     buf.push(col.decimal_precision);
-
     if let Some(element_type) = col.element_type {
         buf.push(1);
         buf.push(element_type.to_byte());
     } else {
         buf.push(0);
     }
-
     write_varint(buf, col.metadata.len() as u64);
     for (k, v) in &col.metadata {
         write_string(buf, k);
@@ -102,33 +81,18 @@ fn write_column(buf: &mut Vec<u8>, col: &ColumnDef) {
 fn write_index(buf: &mut Vec<u8>, idx: &IndexDef) {
     write_string(buf, &idx.name);
     buf.push(idx.index_type as u8);
-    buf.push(if idx.unique { 1 } else { 0 });
-    write_varint(buf, idx.columns.len() as u64);
-    for col in &idx.columns {
-        write_string(buf, col);
-    }
+    buf.push(u8::from(idx.unique));
+    write_list(buf, &idx.columns, |b, s| write_string(b, s));
 }
 
 fn write_constraint(buf: &mut Vec<u8>, constraint: &Constraint) {
     write_string(buf, &constraint.name);
     buf.push(constraint.constraint_type as u8);
-
-    write_varint(buf, constraint.columns.len() as u64);
-    for col in &constraint.columns {
-        write_string(buf, col);
-    }
-
+    write_list(buf, &constraint.columns, |b, s| write_string(b, s));
     if let Some(ref table) = constraint.ref_table {
         buf.push(1);
         write_string(buf, table);
-        if let Some(ref cols) = constraint.ref_columns {
-            write_varint(buf, cols.len() as u64);
-            for col in cols {
-                write_string(buf, col);
-            }
-        } else {
-            write_varint(buf, 0);
-        }
+        write_list(buf, constraint.ref_columns.as_deref().unwrap_or(&[]), |b, s| write_string(b, s));
     } else {
         buf.push(0);
     }
@@ -138,290 +102,139 @@ fn write_constraint(buf: &mut Vec<u8>, constraint: &Constraint) {
 // Decode
 // ============================================================================
 
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], TableDefError> {
+        let end = self.pos.checked_add(n).ok_or(TableDefError::TruncatedData)?;
+        let slice = self.data.get(self.pos..end).ok_or(TableDefError::TruncatedData)?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, TableDefError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn bool(&mut self) -> Result<bool, TableDefError> {
+        Ok(self.u8()? != 0)
+    }
+
+    fn u32(&mut self) -> Result<u32, TableDefError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("u32 checked")))
+    }
+
+    fn u64(&mut self) -> Result<u64, TableDefError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("u64 checked")))
+    }
+
+    fn varint(&mut self) -> Result<u64, TableDefError> {
+        let (mut result, mut shift) = (0u64, 0u32);
+        loop {
+            let byte = self.u8()?;
+            if shift >= 64 {
+                return Err(TableDefError::VarintOverflow);
+            }
+            result |= ((byte & 0x7F) as u64) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                return Ok(result);
+            }
+        }
+    }
+
+    fn bytes(&mut self) -> Result<Vec<u8>, TableDefError> {
+        let len = usize::try_from(self.varint()?).map_err(|_| TableDefError::TruncatedData)?;
+        Ok(self.take(len)?.to_vec())
+    }
+
+    fn string(&mut self) -> Result<String, TableDefError> {
+        String::from_utf8(self.bytes()?).map_err(|_| TableDefError::TruncatedData)
+    }
+
+    fn list<T>(&mut self, mut f: impl FnMut(&mut Self) -> Result<T, TableDefError>) -> Result<Vec<T>, TableDefError> {
+        let count = self.varint()?;
+        let mut out = Vec::new();
+        for _ in 0..count {
+            out.push(f(self)?);
+        }
+        Ok(out)
+    }
+}
+
 /// Deserialize a table-definition payload from bytes.
 pub fn decode_table_def(data: &[u8]) -> Result<TableDef, TableDefError> {
-    if data.len() < 4 {
-        return Err(TableDefError::TruncatedData);
-    }
-    if data[0..4] != TABLE_DEF_MAGIC {
+    let mut r = Reader { data, pos: 0 };
+    if r.take(4)? != TABLE_DEF_MAGIC {
         return Err(TableDefError::InvalidMagic);
     }
+    let version = r.u32()?;
+    let name = r.string()?;
+    let created_at = r.u64()?;
+    let updated_at = r.u64()?;
+    let columns = r.list(read_column)?;
+    let primary_key = r.list(Reader::string)?;
+    let indexes = r.list(read_index)?;
+    let constraints = r.list(read_constraint)?;
+    Ok(TableDef { name, version, created_at, updated_at, columns, primary_key, indexes, constraints })
+}
 
-    let mut offset = 4;
-
-    if data.len() < offset + 4 {
-        return Err(TableDefError::TruncatedData);
+fn read_column(r: &mut Reader<'_>) -> Result<ColumnDef, TableDefError> {
+    let name = r.string()?;
+    let data_type = DataType::from_byte(r.u8()?).ok_or(TableDefError::InvalidDataType)?;
+    let nullable = r.bool()?;
+    let default = if r.bool()? { Some(r.bytes()?) } else { None };
+    let vector_dim = if r.bool()? { Some(r.u32()?) } else { None };
+    let compress = r.bool()?;
+    let enum_variants = r.list(Reader::string)?;
+    let decimal_precision = r.u8()?;
+    let element_type = if r.bool()? {
+        Some(DataType::from_byte(r.u8()?).ok_or(TableDefError::InvalidDataType)?)
+    } else {
+        None
+    };
+    let meta_count = r.varint()?;
+    let mut metadata = HashMap::new();
+    for _ in 0..meta_count {
+        let (k, v) = (r.string()?, r.string()?);
+        metadata.insert(k, v);
     }
-    let version = u32::from_le_bytes(data[offset..offset + 4].try_into().expect("u32 checked"));
-    offset += 4;
-
-    let (name, name_len) = read_string(&data[offset..])?;
-    offset += name_len;
-
-    if data.len() < offset + 16 {
-        return Err(TableDefError::TruncatedData);
-    }
-    let created_at = u64::from_le_bytes(data[offset..offset + 8].try_into().expect("u64 checked"));
-    offset += 8;
-    let updated_at = u64::from_le_bytes(data[offset..offset + 8].try_into().expect("u64 checked"));
-    offset += 8;
-
-    let (col_count, varint_len) = read_varint(&data[offset..])?;
-    offset += varint_len;
-    let mut columns = Vec::new();
-    for _ in 0..col_count {
-        let (col, col_len) = read_column(&data[offset..])?;
-        offset += col_len;
-        columns.push(col);
-    }
-
-    let (pk_count, varint_len) = read_varint(&data[offset..])?;
-    offset += varint_len;
-    let mut primary_key = Vec::new();
-    for _ in 0..pk_count {
-        let (pk, pk_len) = read_string(&data[offset..])?;
-        offset += pk_len;
-        primary_key.push(pk);
-    }
-
-    let (idx_count, varint_len) = read_varint(&data[offset..])?;
-    offset += varint_len;
-    let mut indexes = Vec::new();
-    for _ in 0..idx_count {
-        let (idx, idx_len) = read_index(&data[offset..])?;
-        offset += idx_len;
-        indexes.push(idx);
-    }
-
-    let (constraint_count, varint_len) = read_varint(&data[offset..])?;
-    offset += varint_len;
-    let mut constraints = Vec::new();
-    for _ in 0..constraint_count {
-        let (constraint, constraint_len) = read_constraint(&data[offset..])?;
-        offset += constraint_len;
-        constraints.push(constraint);
-    }
-
-    Ok(TableDef {
+    Ok(ColumnDef {
         name,
-        version,
-        created_at,
-        updated_at,
-        columns,
-        primary_key,
-        indexes,
-        constraints,
+        data_type,
+        nullable,
+        default,
+        vector_dim,
+        compress,
+        enum_variants,
+        decimal_precision,
+        element_type,
+        metadata,
     })
 }
 
-fn read_column(data: &[u8]) -> Result<(ColumnDef, usize), TableDefError> {
-    let mut offset = 0;
-
-    let (name, name_len) = read_string(&data[offset..])?;
-    offset += name_len;
-
-    if data.len() < offset + 2 {
-        return Err(TableDefError::TruncatedData);
-    }
-    let data_type = DataType::from_byte(data[offset]).ok_or(TableDefError::InvalidDataType)?;
-    offset += 1;
-    let nullable = data[offset] != 0;
-    offset += 1;
-
-    if data.len() < offset + 1 {
-        return Err(TableDefError::TruncatedData);
-    }
-    let has_default = data[offset] != 0;
-    offset += 1;
-    let default = if has_default {
-        let (len, varint_len) = read_varint(&data[offset..])?;
-        offset += varint_len;
-        let len = usize::try_from(len).map_err(|_| TableDefError::TruncatedData)?;
-        let end = offset
-            .checked_add(len)
-            .ok_or(TableDefError::TruncatedData)?;
-        if data.len() < end {
-            return Err(TableDefError::TruncatedData);
-        }
-        let default_data = data[offset..end].to_vec();
-        offset = end;
-        Some(default_data)
-    } else {
-        None
-    };
-
-    if data.len() < offset + 1 {
-        return Err(TableDefError::TruncatedData);
-    }
-    let has_vector_dim = data[offset] != 0;
-    offset += 1;
-    let vector_dim = if has_vector_dim {
-        if data.len() < offset + 4 {
-            return Err(TableDefError::TruncatedData);
-        }
-        let dim = u32::from_le_bytes(data[offset..offset + 4].try_into().expect("u32 checked"));
-        offset += 4;
-        Some(dim)
-    } else {
-        None
-    };
-
-    if data.len() < offset + 1 {
-        return Err(TableDefError::TruncatedData);
-    }
-    let compress = data[offset] != 0;
-    offset += 1;
-
-    let (variant_count, varint_len) = read_varint(&data[offset..])?;
-    offset += varint_len;
-    let mut enum_variants = Vec::new();
-    for _ in 0..variant_count {
-        let (variant, variant_len) = read_string(&data[offset..])?;
-        offset += variant_len;
-        enum_variants.push(variant);
-    }
-
-    if data.len() < offset + 1 {
-        return Err(TableDefError::TruncatedData);
-    }
-    let decimal_precision = data[offset];
-    offset += 1;
-
-    if data.len() < offset + 1 {
-        return Err(TableDefError::TruncatedData);
-    }
-    let has_element_type = data[offset] != 0;
-    offset += 1;
-    let element_type = if has_element_type {
-        if data.len() < offset + 1 {
-            return Err(TableDefError::TruncatedData);
-        }
-        let element_type =
-            DataType::from_byte(data[offset]).ok_or(TableDefError::InvalidDataType)?;
-        offset += 1;
-        Some(element_type)
-    } else {
-        None
-    };
-
-    let (meta_count, varint_len) = read_varint(&data[offset..])?;
-    offset += varint_len;
-    let mut metadata = HashMap::new();
-    for _ in 0..meta_count {
-        let (k, k_len) = read_string(&data[offset..])?;
-        offset += k_len;
-        let (v, v_len) = read_string(&data[offset..])?;
-        offset += v_len;
-        metadata.insert(k, v);
-    }
-
-    Ok((
-        ColumnDef {
-            name,
-            data_type,
-            nullable,
-            default,
-            vector_dim,
-            compress,
-            enum_variants,
-            decimal_precision,
-            element_type,
-            metadata,
-        },
-        offset,
-    ))
+fn read_index(r: &mut Reader<'_>) -> Result<IndexDef, TableDefError> {
+    Ok(IndexDef {
+        name: r.string()?,
+        index_type: IndexType::from_byte(r.u8()?).ok_or(TableDefError::InvalidIndexType)?,
+        unique: r.bool()?,
+        columns: r.list(Reader::string)?,
+    })
 }
 
-fn read_index(data: &[u8]) -> Result<(IndexDef, usize), TableDefError> {
-    let mut offset = 0;
-
-    let (name, name_len) = read_string(&data[offset..])?;
-    offset += name_len;
-
-    if data.len() < offset + 2 {
-        return Err(TableDefError::TruncatedData);
-    }
-    let index_type = IndexType::from_byte(data[offset]).ok_or(TableDefError::InvalidIndexType)?;
-    offset += 1;
-    let unique = data[offset] != 0;
-    offset += 1;
-
-    let (col_count, varint_len) = read_varint(&data[offset..])?;
-    offset += varint_len;
-    let mut columns = Vec::new();
-    for _ in 0..col_count {
-        let (col, col_len) = read_string(&data[offset..])?;
-        offset += col_len;
-        columns.push(col);
-    }
-
-    Ok((
-        IndexDef {
-            name,
-            index_type,
-            unique,
-            columns,
-        },
-        offset,
-    ))
-}
-
-fn read_constraint(data: &[u8]) -> Result<(Constraint, usize), TableDefError> {
-    let mut offset = 0;
-
-    let (name, name_len) = read_string(&data[offset..])?;
-    offset += name_len;
-
-    if data.len() < offset + 1 {
-        return Err(TableDefError::TruncatedData);
-    }
-    let constraint_type =
-        ConstraintType::from_byte(data[offset]).ok_or(TableDefError::InvalidConstraintType)?;
-    offset += 1;
-
-    let (col_count, varint_len) = read_varint(&data[offset..])?;
-    offset += varint_len;
-    let mut columns = Vec::new();
-    for _ in 0..col_count {
-        let (col, col_len) = read_string(&data[offset..])?;
-        offset += col_len;
-        columns.push(col);
-    }
-
-    if data.len() < offset + 1 {
-        return Err(TableDefError::TruncatedData);
-    }
-    let has_ref = data[offset] != 0;
-    offset += 1;
-
-    let (ref_table, ref_columns) = if has_ref {
-        let (table, table_len) = read_string(&data[offset..])?;
-        offset += table_len;
-
-        let (ref_col_count, varint_len) = read_varint(&data[offset..])?;
-        offset += varint_len;
-        let mut ref_cols = Vec::new();
-        for _ in 0..ref_col_count {
-            let (col, col_len) = read_string(&data[offset..])?;
-            offset += col_len;
-            ref_cols.push(col);
-        }
-
-        (Some(table), Some(ref_cols))
+fn read_constraint(r: &mut Reader<'_>) -> Result<Constraint, TableDefError> {
+    let name = r.string()?;
+    let constraint_type = ConstraintType::from_byte(r.u8()?).ok_or(TableDefError::InvalidConstraintType)?;
+    let columns = r.list(Reader::string)?;
+    let (ref_table, ref_columns) = if r.bool()? {
+        (Some(r.string()?), Some(r.list(Reader::string)?))
     } else {
         (None, None)
     };
-
-    Ok((
-        Constraint {
-            name,
-            constraint_type,
-            columns,
-            ref_table,
-            ref_columns,
-        },
-        offset,
-    ))
+    Ok(Constraint { name, constraint_type, columns, ref_table, ref_columns })
 }
 
 // ============================================================================
@@ -442,52 +255,10 @@ fn write_varint(buf: &mut Vec<u8>, mut value: u64) {
     }
 }
 
-fn read_varint(data: &[u8]) -> Result<(u64, usize), TableDefError> {
-    let mut result: u64 = 0;
-    let mut shift = 0;
-    let mut offset = 0;
-
-    loop {
-        if offset >= data.len() {
-            return Err(TableDefError::TruncatedData);
-        }
-        let byte = data[offset];
-        offset += 1;
-
-        if shift >= 64 {
-            return Err(TableDefError::VarintOverflow);
-        }
-
-        result |= ((byte & 0x7F) as u64) << shift;
-        shift += 7;
-
-        if byte & 0x80 == 0 {
-            break;
-        }
-    }
-
-    Ok((result, offset))
-}
-
 fn write_string(buf: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
     write_varint(buf, bytes.len() as u64);
     buf.extend_from_slice(bytes);
-}
-
-fn read_string(data: &[u8]) -> Result<(String, usize), TableDefError> {
-    let (len, varint_len) = read_varint(data)?;
-    let offset = varint_len;
-    let len = usize::try_from(len).map_err(|_| TableDefError::TruncatedData)?;
-    let end = offset
-        .checked_add(len)
-        .ok_or(TableDefError::TruncatedData)?;
-    if data.len() < end {
-        return Err(TableDefError::TruncatedData);
-    }
-    let s =
-        String::from_utf8(data[offset..end].to_vec()).map_err(|_| TableDefError::TruncatedData)?;
-    Ok((s, end))
 }
 
 #[cfg(test)]
@@ -496,33 +267,21 @@ mod tests {
 
     #[test]
     fn table_def_rejects_bad_input() {
-        assert_eq!(
-            decode_table_def(&[0u8; 2]),
-            Err(TableDefError::TruncatedData)
-        );
-        let mut bad = encode_table_def(&TableDef::new("t"));
+        assert_eq!(decode_table_def(&[0u8; 2]), Err(TableDefError::TruncatedData));
+        let encoded = encode_table_def(&TableDef::new("t"));
+        let mut bad = encoded.clone();
         bad[0] = b'X';
         assert_eq!(decode_table_def(&bad), Err(TableDefError::InvalidMagic));
-        let encoded = encode_table_def(&TableDef::new("t"));
-        assert_eq!(
-            decode_table_def(&encoded[..encoded.len() - 1]),
-            Err(TableDefError::TruncatedData)
-        );
+        assert_eq!(decode_table_def(&encoded[..encoded.len() - 1]), Err(TableDefError::TruncatedData));
     }
 
     #[test]
     fn table_def_does_not_preallocate_untrusted_counts() {
-        let mut encoded = Vec::new();
-        encoded.extend_from_slice(&TABLE_DEF_MAGIC);
+        let mut encoded = TABLE_DEF_MAGIC.to_vec();
         encoded.extend_from_slice(&1u32.to_le_bytes());
         write_string(&mut encoded, "t");
-        encoded.extend_from_slice(&0u64.to_le_bytes());
-        encoded.extend_from_slice(&0u64.to_le_bytes());
+        encoded.extend_from_slice(&[0u8; 16]);
         write_varint(&mut encoded, u64::MAX);
-
-        assert_eq!(
-            decode_table_def(&encoded),
-            Err(TableDefError::TruncatedData)
-        );
+        assert_eq!(decode_table_def(&encoded), Err(TableDefError::TruncatedData));
     }
 }

@@ -1,12 +1,8 @@
 //! End-to-end: CREATE HYPERTABLE DDL registers a HypertableSpec on
 //! the runtime's shared registry + creates the backing collection.
 
+use crate::support::in_memory_runtime as rt;
 use reddb::application::ExecuteQueryInput;
-use reddb::RedDBRuntime;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 #[test]
 fn create_hypertable_registers_spec() {

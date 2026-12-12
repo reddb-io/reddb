@@ -82,22 +82,10 @@ impl<'a, P: RuntimeSchemaPort + ?Sized> SchemaUseCases<'a, P> {
         Self { runtime }
     }
 
-    pub fn create_table(&self, input: CreateTableInput) -> RedDBResult<RuntimeQueryResult> {
-        self.runtime.create_table(input)
-    }
-
-    pub fn drop_table(&self, input: DropTableInput) -> RedDBResult<RuntimeQueryResult> {
-        self.runtime.drop_table(input)
-    }
-
-    pub fn create_timeseries(
-        &self,
-        input: CreateTimeSeriesInput,
-    ) -> RedDBResult<RuntimeQueryResult> {
-        self.runtime.create_timeseries(input)
-    }
-
-    pub fn drop_timeseries(&self, input: DropTimeSeriesInput) -> RedDBResult<RuntimeQueryResult> {
-        self.runtime.drop_timeseries(input)
+    delegate_use_case_methods! {
+        pub fn create_table(&self, input: CreateTableInput) -> RedDBResult<RuntimeQueryResult>;
+        pub fn drop_table(&self, input: DropTableInput) -> RedDBResult<RuntimeQueryResult>;
+        pub fn create_timeseries(&self, input: CreateTimeSeriesInput) -> RedDBResult<RuntimeQueryResult>;
+        pub fn drop_timeseries(&self, input: DropTimeSeriesInput) -> RedDBResult<RuntimeQueryResult>;
     }
 }

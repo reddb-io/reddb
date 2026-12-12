@@ -6,6 +6,7 @@
 //! either by mutating an existing JSON column or by creating a
 //! fresh JSON object when the root column is absent.
 
+use crate::support::exec_ok as exec;
 use reddb::runtime::mvcc::{
     clear_current_connection_id, clear_current_tenant, set_current_connection_id,
     set_current_tenant,
@@ -15,11 +16,6 @@ use reddb_types::Value;
 
 fn open_runtime() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {

@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value as JsonValue;
+use serde_json::{json, Value as JsonValue};
 
 pub const UI_BUNDLE_CACHE_DIR_NAME: &str = "ui";
 pub const UI_BUNDLE_STAGING_DIR_NAME: &str = ".staging";
@@ -26,10 +26,6 @@ pub struct UiBundleManifest {
     /// Unix epoch milliseconds when the bundle was cached.
     pub cached_at_unix_ms: u64,
 }
-
-// ---------------------------------------------------------------------------
-// Path helpers
-// ---------------------------------------------------------------------------
 
 pub fn ui_bundle_cache_root(base: &Path) -> PathBuf {
     base.join(UI_BUNDLE_CACHE_DIR_NAME)
@@ -63,10 +59,6 @@ pub fn ui_bundle_manifest_temp_path(dir: &Path) -> PathBuf {
     dir.join(format!("{UI_BUNDLE_MANIFEST_FILE}.tmp"))
 }
 
-// ---------------------------------------------------------------------------
-// I/O helpers
-// ---------------------------------------------------------------------------
-
 pub fn write_ui_bundle_manifest(dir: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = ui_bundle_manifest_temp_path(dir);
     fs::write(&tmp, bytes)?;
@@ -83,8 +75,7 @@ pub fn promote_ui_bundle_staging(
     staging_dir: &Path,
     version_dir: &Path,
 ) -> io::Result<()> {
-    let purge_root = ui_bundle_purge_root(cache_root);
-    fs::create_dir_all(&purge_root)?;
+    fs::create_dir_all(ui_bundle_purge_root(cache_root))?;
     let purge_dir = ui_bundle_purge_dir(cache_root, version, unique);
     if version_dir.exists() {
         fs::rename(version_dir, &purge_dir)?;
@@ -102,51 +93,20 @@ pub fn promote_ui_bundle_staging(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Manifest JSON codec
-// ---------------------------------------------------------------------------
-
-pub fn encode_ui_bundle_manifest_json(manifest: &UiBundleManifest) -> io::Result<Vec<u8>> {
-    serde_json::to_vec(&manifest_to_json(manifest)).map_err(|err| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("encode UI bundle manifest: {err}"),
-        )
-    })
+pub fn encode_ui_bundle_manifest_json(m: &UiBundleManifest) -> io::Result<Vec<u8>> {
+    let doc = json!({
+        "version": m.version,
+        "sha256": m.sha256_hex,
+        "tgz_size_bytes": m.tgz_size_bytes,
+        "cached_at_unix_ms": m.cached_at_unix_ms,
+    });
+    serde_json::to_vec(&doc).map_err(|err| invalid(format!("encode UI bundle manifest: {err}")))
 }
 
 pub fn decode_ui_bundle_manifest_json(bytes: &[u8]) -> io::Result<UiBundleManifest> {
-    let value: JsonValue = serde_json::from_slice(bytes).map_err(|err| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("UI bundle manifest is not valid JSON: {err}"),
-        )
-    })?;
-    manifest_from_json(&value)
-}
-
-fn manifest_to_json(m: &UiBundleManifest) -> JsonValue {
-    let mut obj = serde_json::Map::new();
-    obj.insert("version".to_string(), JsonValue::String(m.version.clone()));
-    obj.insert(
-        "sha256".to_string(),
-        JsonValue::String(m.sha256_hex.clone()),
-    );
-    obj.insert(
-        "tgz_size_bytes".to_string(),
-        JsonValue::Number(m.tgz_size_bytes.into()),
-    );
-    obj.insert(
-        "cached_at_unix_ms".to_string(),
-        JsonValue::Number(m.cached_at_unix_ms.into()),
-    );
-    JsonValue::Object(obj)
-}
-
-fn manifest_from_json(value: &JsonValue) -> io::Result<UiBundleManifest> {
-    let obj = value
-        .as_object()
-        .ok_or_else(|| invalid("manifest is not an object"))?;
+    let value: JsonValue = serde_json::from_slice(bytes)
+        .map_err(|err| invalid(format!("UI bundle manifest is not valid JSON: {err}")))?;
+    let obj = value.as_object().ok_or_else(|| invalid("manifest is not an object"))?;
     Ok(UiBundleManifest {
         version: required_str(obj, "version")?,
         sha256_hex: required_str(obj, "sha256")?,
@@ -179,97 +139,70 @@ mod tests {
     #[test]
     fn ui_bundle_manifest_round_trips() {
         let m = UiBundleManifest {
-            version: "1.2.3".to_string(),
-            sha256_hex: "deadbeef".to_string(),
+            version: "1.2.3".into(),
+            sha256_hex: "deadbeef".into(),
             tgz_size_bytes: 42_000,
             cached_at_unix_ms: 1_000_000,
         };
         let bytes = encode_ui_bundle_manifest_json(&m).expect("encode");
-        let decoded = decode_ui_bundle_manifest_json(&bytes).expect("decode");
-        assert_eq!(decoded, m);
-        assert!(String::from_utf8(bytes)
-            .unwrap()
-            .contains("\"sha256\":\"deadbeef\""));
+        assert_eq!(decode_ui_bundle_manifest_json(&bytes).expect("decode"), m);
+        assert!(String::from_utf8(bytes).unwrap().contains("\"sha256\":\"deadbeef\""));
     }
 
     #[test]
     fn ui_bundle_cache_paths_are_canonical() {
         let root = Path::new("/tmp/reddb");
-        assert_eq!(
-            ui_bundle_cache_root(root),
-            Path::new("/tmp/reddb").join("ui")
-        );
-        assert_eq!(
-            ui_bundle_version_dir(&ui_bundle_cache_root(root), "1.2.3"),
-            Path::new("/tmp/reddb/ui/1.2.3")
-        );
-        assert_eq!(
-            ui_bundle_staging_dir(&ui_bundle_cache_root(root), "1.2.3", "abc"),
-            Path::new("/tmp/reddb/ui/.staging/1.2.3-abc")
-        );
-        assert_eq!(
-            ui_bundle_purge_dir(&ui_bundle_cache_root(root), "1.2.3", "abc"),
-            Path::new("/tmp/reddb/ui/.purge/1.2.3-abc")
-        );
+        let cache = ui_bundle_cache_root(root);
+        assert_eq!(cache, root.join("ui"));
+        assert_eq!(ui_bundle_version_dir(&cache, "1.2.3"), Path::new("/tmp/reddb/ui/1.2.3"));
+        assert_eq!(ui_bundle_staging_dir(&cache, "1.2.3", "abc"), Path::new("/tmp/reddb/ui/.staging/1.2.3-abc"));
+        assert_eq!(ui_bundle_purge_dir(&cache, "1.2.3", "abc"), Path::new("/tmp/reddb/ui/.purge/1.2.3-abc"));
     }
 
     #[test]
     fn ui_bundle_manifest_rejects_invalid_json_and_missing_fields() {
-        assert!(decode_ui_bundle_manifest_json(b"not json").is_err());
-        assert!(decode_ui_bundle_manifest_json(b"[]").is_err());
-        assert!(decode_ui_bundle_manifest_json(br#"{"version":"1"}"#).is_err());
-        assert!(decode_ui_bundle_manifest_json(
-            br#"{"version":"1","sha256":"abc","tgz_size_bytes":"big","cached_at_unix_ms":1}"#
-        )
-        .is_err());
-        assert!(decode_ui_bundle_manifest_json(
-            br#"{"version":"1","sha256":"abc","tgz_size_bytes":1,"cached_at_unix_ms":"now"}"#
-        )
-        .is_err());
+        for bad in [
+            b"not json".as_slice(),
+            b"[]",
+            br#"{"version":"1"}"#,
+            br#"{"version":"1","sha256":"abc","tgz_size_bytes":"big","cached_at_unix_ms":1}"#,
+            br#"{"version":"1","sha256":"abc","tgz_size_bytes":1,"cached_at_unix_ms":"now"}"#,
+        ] {
+            assert!(decode_ui_bundle_manifest_json(bad).is_err());
+        }
     }
 
     #[test]
     fn ui_bundle_manifest_write_and_promote_staging_are_atomic() {
         let dir = tempfile::tempdir().unwrap();
-        let cache_root = ui_bundle_cache_root(dir.path());
-        let version_dir = ui_bundle_version_dir(&cache_root, "1.2.3");
-        fs::create_dir_all(&version_dir).unwrap();
+        let cache = ui_bundle_cache_root(dir.path());
+        let ver = ui_bundle_version_dir(&cache, "1.2.3");
+        fs::create_dir_all(&ver).unwrap();
 
-        write_ui_bundle_manifest(&version_dir, br#"{"ok":true}"#).unwrap();
-        assert_eq!(
-            fs::read(ui_bundle_manifest_path(&version_dir)).unwrap(),
-            br#"{"ok":true}"#
-        );
-        assert!(!ui_bundle_manifest_temp_path(&version_dir).exists());
+        write_ui_bundle_manifest(&ver, br#"{"ok":true}"#).unwrap();
+        assert_eq!(fs::read(ui_bundle_manifest_path(&ver)).unwrap(), br#"{"ok":true}"#);
+        assert!(!ui_bundle_manifest_temp_path(&ver).exists());
 
-        let staging = ui_bundle_staging_dir(&cache_root, "1.2.3", "new");
+        let staging = ui_bundle_staging_dir(&cache, "1.2.3", "new");
         fs::create_dir_all(&staging).unwrap();
         fs::write(staging.join("bundle.js"), b"new").unwrap();
-        fs::write(version_dir.join("bundle.js"), b"old").unwrap();
-        promote_ui_bundle_staging(&cache_root, "1.2.3", "new", &staging, &version_dir).unwrap();
-        assert_eq!(fs::read(version_dir.join("bundle.js")).unwrap(), b"new");
-        assert!(!ui_bundle_purge_dir(&cache_root, "1.2.3", "new").exists());
+        fs::write(ver.join("bundle.js"), b"old").unwrap();
+        promote_ui_bundle_staging(&cache, "1.2.3", "new", &staging, &ver).unwrap();
+        assert_eq!(fs::read(ver.join("bundle.js")).unwrap(), b"new");
+        assert!(!ui_bundle_purge_dir(&cache, "1.2.3", "new").exists());
     }
 
     #[test]
     fn promote_ui_bundle_staging_rolls_back_existing_version_on_failure() {
         let dir = tempfile::tempdir().unwrap();
-        let cache_root = ui_bundle_cache_root(dir.path());
-        let version_dir = ui_bundle_version_dir(&cache_root, "1.2.3");
-        fs::create_dir_all(&version_dir).unwrap();
-        fs::write(version_dir.join("bundle.js"), b"old").unwrap();
+        let cache = ui_bundle_cache_root(dir.path());
+        let ver = ui_bundle_version_dir(&cache, "1.2.3");
+        fs::create_dir_all(&ver).unwrap();
+        fs::write(ver.join("bundle.js"), b"old").unwrap();
 
-        let missing_staging = ui_bundle_staging_dir(&cache_root, "1.2.3", "missing");
-        assert!(promote_ui_bundle_staging(
-            &cache_root,
-            "1.2.3",
-            "missing",
-            &missing_staging,
-            &version_dir
-        )
-        .is_err());
-
-        assert_eq!(fs::read(version_dir.join("bundle.js")).unwrap(), b"old");
-        assert!(!missing_staging.exists());
+        let missing = ui_bundle_staging_dir(&cache, "1.2.3", "missing");
+        assert!(promote_ui_bundle_staging(&cache, "1.2.3", "missing", &missing, &ver).is_err());
+        assert_eq!(fs::read(ver.join("bundle.js")).unwrap(), b"old");
+        assert!(!missing.exists());
     }
 }

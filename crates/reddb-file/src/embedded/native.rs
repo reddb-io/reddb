@@ -13,9 +13,6 @@ mod windows;
 
 /// Borrow a `FILE_FLAG_WRITE_THROUGH` Windows handle for strictly non-extending
 /// overwrites into the preallocated embedded WAL ring and superblock slots.
-/// Each `write_all` reaches non-volatile media via NVMe/SCSI FUA before
-/// returning, preserving strict Barrier-1 (WAL) -> Barrier-2 (superblock) order
-/// without a volume-wide `FlushFileBuffers` stall.
 #[cfg(windows)]
 struct WriteThroughNativeFile<'a>(&'a mut File);
 
@@ -59,8 +56,6 @@ struct EmbeddedPathState {
 }
 
 struct CachedWalTail {
-    // Published only after validating this generation's snapshot, or after
-    // appending to an unchanged file with an already validated snapshot.
     stamp: FileMutationStamp,
     superblock: EmbeddedRdbSuperblock,
     next_sequence: u64,
@@ -68,9 +63,6 @@ struct CachedWalTail {
     valid_bytes: u64,
 }
 
-// The superblock detects cooperating writers/checkpoints. File identity and
-// mutation times also invalidate replacement or in-place edits. On platforms
-// without this identity vocabulary, append keeps the validated full scan.
 #[derive(PartialEq, Eq)]
 struct FileMutationStamp {
     device: u64,
@@ -101,17 +93,6 @@ fn file_mutation_stamp(file: &File) -> std::io::Result<Option<FileMutationStamp>
 }
 
 /// Process-lifetime writer fence for an embedded `.rdb`.
-///
-/// The per-operation lock on the data file only serializes individual appends
-/// and checkpoints. A writer process keeps the whole store in memory and
-/// checkpoints that image on close, so two processes writing the same file
-/// would each publish their own image and the last one to close would
-/// silently discard the other's commits. Holding this lock for the writer's
-/// lifetime makes the second opener fail instead.
-///
-/// The sibling lock protects initial creation and interoperates with older
-/// writers. A second lock on the data file itself fences hardlinks, symlinks,
-/// and renamed aliases. It uses a range independent of publication locks.
 pub struct EmbeddedRdbWriterLock {
     path: PathBuf,
     _file: File,
@@ -140,7 +121,7 @@ impl EmbeddedRdbWriterLock {
                 .open(&path)?;
             if let Err(err) = native_lock::try_lock_sidecar(&file) {
                 if err.kind() == std::io::ErrorKind::WouldBlock {
-                    return Err(RdbFileError::InvalidOperation(format!(
+                    return Err(invalid(format!(
                         "{} is already open for writing by another process; an embedded \
                          single-file store has exactly one writer process",
                         data_path.display()
@@ -148,9 +129,6 @@ impl EmbeddedRdbWriterLock {
                 }
                 return Err(err.into());
             }
-            // The previous owner unlinks the lock file on release. If that
-            // happened between our open and our lock, we hold an orphaned
-            // inode no later opener can see, so start over on the live path.
             if lock_file_is_live(&file, &path)? {
                 let mut guard = Self {
                     path,
@@ -175,7 +153,7 @@ impl EmbeddedRdbWriterLock {
                                     windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32,
                                 )
                         }) {
-                            return Err(RdbFileError::InvalidOperation(format!(
+                            return Err(invalid(format!(
                                 "{} is already open for writing or denies shared write access",
                                 data_path.display()
                             )));
@@ -184,9 +162,6 @@ impl EmbeddedRdbWriterLock {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                // A newly created file needs a writable initializer. Fence its exact
-                // file object through a read-only handle before initializing it so
-                // future appends can reserve write access without a lock handoff.
                 #[cfg(windows)]
                 let read_fence = windows::read_fence(&data_file);
                 #[cfg(windows)]
@@ -195,7 +170,7 @@ impl EmbeddedRdbWriterLock {
                 let fence = &data_file;
                 if let Err(error) = native_lock::try_lock_writer(fence) {
                     if error.kind() == std::io::ErrorKind::WouldBlock {
-                        return Err(RdbFileError::InvalidOperation(format!(
+                        return Err(invalid(format!(
                             "{} is already open for writing through this or another path; an embedded single-file store has exactly one writer process",
                             data_path.display()
                         )));
@@ -203,12 +178,7 @@ impl EmbeddedRdbWriterLock {
                     return Err(error.into());
                 }
                 if created {
-                    create_file(
-                        &mut NativeFile(&mut data_file),
-                        data_path,
-                        &[],
-                        now_unix_ms(),
-                    )?;
+                    create_file(&mut NativeFile(&mut data_file), data_path, &[], now_unix_ms())?;
                 }
                 #[cfg(windows)]
                 let data_file = read_fence.unwrap_or(data_file);
@@ -231,11 +201,6 @@ impl Drop for EmbeddedRdbWriterLock {
     fn drop(&mut self) {
         #[cfg(windows)]
         drop(self.windows_writer.take());
-        // Unlink while still holding the lock so a closed store is back to
-        // one operator-visible artifact. Rust opens Windows files with delete
-        // sharing, so the same ordering also closes the long-standing Windows
-        // gap without releasing the writer fence before deletion. Unix
-        // `acquire` re-checks the inode if it raced this unlink.
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -258,6 +223,15 @@ fn lock_file_is_live(file: &File, path: &Path) -> RdbFileResult<bool> {
     }
 }
 
+#[cfg(windows)]
+fn invalidate_windows_writer(state: &EmbeddedPathState) -> Option<Arc<windows::Writer>> {
+    let writer = state.writer.upgrade();
+    if let Some(writer) = &writer {
+        writer.invalidate();
+    }
+    writer
+}
+
 impl EmbeddedRdbArtifact {
     pub fn create(path: impl AsRef<Path>) -> RdbFileResult<EmbeddedRdbOpen> {
         Self::create_with_snapshot(path, &[])
@@ -273,7 +247,6 @@ impl EmbeddedRdbArtifact {
                 fs::create_dir_all(parent)?;
             }
         }
-
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -321,8 +294,6 @@ impl EmbeddedRdbArtifact {
     ) -> RdbFileResult<EmbeddedRdbOpen> {
         let path = path.as_ref();
         let mut file = File::open(path)?;
-        // Readers wait for an in-flight publication. On Windows an unlocked
-        // ReadFile races the writer's mandatory byte-range lock and fails 33.
         native_lock::lock_shared(&file)?;
         Self::open_inner_with_file(&mut NativeFile(&mut file), path, validate_snapshot_refs)
     }
@@ -335,26 +306,16 @@ impl EmbeddedRdbArtifact {
         let path = path.as_ref();
         group_commit::wait_for_pending_appends(path)?;
         let path_lock = embedded_path_lock(path);
-        let mut path_guard = path_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut path_guard = path_lock.lock().unwrap_or_else(|p| p.into_inner());
         path_guard.tail = None;
         #[cfg(windows)]
-        let writer = path_guard.writer.upgrade();
-        #[cfg(windows)]
-        if let Some(writer) = &writer {
-            writer.invalidate();
-        }
-        // One handle for the whole operation: it carries the exclusive lock,
-        // and on Windows that lock would deny any *other* handle this module
-        // opened to the same path (see `open_inner_with_file`).
+        let writer = invalidate_windows_writer(&path_guard);
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         #[cfg(windows)]
         if let Some(writer) = &writer {
             writer.check_identity(&file)?;
         }
         native_lock::lock_exclusive(&file)?;
-
         let result = checkpoint_file(&mut NativeFile(&mut file), path, snapshot, min_wal_bytes)?;
         native_lock::unlock(&file)?;
         Ok(result)
@@ -382,14 +343,11 @@ impl EmbeddedRdbArtifact {
         ]
         .into_iter()
         .flatten()
-        .max_by_key(|superblock| superblock.generation)
-        .ok_or_else(|| RdbFileError::InvalidOperation("no valid embedded superblock".into()))?;
+        .max_by_key(|sb| sb.generation)
+        .ok_or_else(|| invalid("no valid embedded superblock"))?;
 
         let mut manifest = read_manifest(&mut NativeFile(&mut file), selected_superblock)?;
         manifest.wal_recovery_boundary = selected_superblock.wal_recovery_boundary;
-        // The superblock is the WAL authority: appends update it without
-        // rewriting the manifest zone, so a stale manifest wal_live_bytes
-        // would make the scan see an empty region and drop live records.
         manifest.wal_live_bytes = selected_superblock.wal_live_bytes;
         Ok(EmbeddedRdbOpen {
             path: path.to_path_buf(),
@@ -423,23 +381,16 @@ impl EmbeddedRdbArtifact {
         let path = path.as_ref();
         group_commit::wait_for_pending_appends(path)?;
         let path_lock = embedded_path_lock(path);
-        let mut path_guard = path_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut path_guard = path_lock.lock().unwrap_or_else(|p| p.into_inner());
         path_guard.tail = None;
         #[cfg(windows)]
-        let writer = path_guard.writer.upgrade();
-        #[cfg(windows)]
-        if let Some(writer) = &writer {
-            writer.invalidate();
-        }
+        let writer = invalidate_windows_writer(&path_guard);
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         #[cfg(windows)]
         if let Some(writer) = &writer {
             writer.check_identity(&file)?;
         }
         native_lock::lock_exclusive(&file)?;
-
         let result = compact_snapshot_file(&mut NativeFile(&mut file), path, snapshot)?;
         native_lock::unlock(&file)?;
         Ok(result)
@@ -462,11 +413,7 @@ impl EmbeddedRdbArtifact {
         let mut path_guard = path_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Take before any fallible I/O: a failed append must leave no cached
-        // state that could describe a partially published mutation.
         let cached_tail = path_guard.tail.take();
-        // Single locked handle for the whole append — see
-        // `write_snapshot_with_wal_capacity` and `open_inner_with_file`.
         #[cfg(windows)]
         let writer = path_guard.writer.upgrade();
         #[cfg(windows)]
@@ -476,9 +423,6 @@ impl EmbeddedRdbArtifact {
         };
         #[cfg(windows)]
         if let Some(windows::ProtectedAppend::Cached(mut state)) = protected {
-            // Protected handle has continuously denied all other writers and
-            // writable mappings since the previous validated commit; path
-            // identity was already verified by `open_append`.
             native_lock::lock_exclusive(&state.file)?;
             let wal_scan = WalScan {
                 next_sequence: state.next_sequence,
@@ -501,8 +445,6 @@ impl EmbeddedRdbArtifact {
                 Err(RdbFileError::InvalidOperation(msg))
                     if msg.contains("embedded wal region full") =>
                 {
-                    // Capacity check runs before any disk I/O: restore the
-                    // cached handle so overflow recovery does not go cold.
                     let _ = native_lock::unlock(&state.file);
                     if let Some(writer) = writer {
                         writer.remember(windows::CachedProtectedState {
@@ -561,8 +503,6 @@ impl EmbeddedRdbArtifact {
         #[cfg(windows)]
         let snapshot_validated = {
             windows::check_layout(&open)?;
-            // Check the selected root before publishing any bytes. A rejected
-            // append must not become visible if somebody later repairs the image.
             if read_valid_snapshot_reference(&mut NativeFile(&mut file), &open.manifest)?.is_none()
             {
                 return Err(RdbFileError::ZoneUnrecoverable {
@@ -580,13 +520,8 @@ impl EmbeddedRdbArtifact {
                 payloads: Vec::new(),
             },
             None => match wal_region_start_checked(&open)? {
-                Some(wal_start) => {
-                    scan_wal_with_file(&mut NativeFile(&mut file), &open, wal_start)?
-                }
-                None => WalScan {
-                    next_sequence: 1,
-                    ..WalScan::default()
-                },
+                Some(wal_start) => scan_wal_with_file(&mut NativeFile(&mut file), &open, wal_start)?,
+                None => WalScan::empty(),
             },
         };
         #[cfg(windows)]
@@ -646,6 +581,7 @@ impl EmbeddedRdbArtifact {
         }
         Ok(published.open)
     }
+
     pub fn write_superblock_copy(
         file: &mut File,
         superblock: &EmbeddedRdbSuperblock,
@@ -666,18 +602,16 @@ fn embedded_path_lock(path: &Path) -> Arc<Mutex<EmbeddedPathState>> {
             by_raw: HashMap::new(),
         })
     });
+    if let Some(lock) = cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .by_raw
+        .get(path)
     {
-        let locks = cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(lock) = locks.by_raw.get(path) {
-            return Arc::clone(lock);
-        }
+        return Arc::clone(lock);
     }
     let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let mut locks = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut locks = cache.lock().unwrap_or_else(|p| p.into_inner());
     let entry = locks
         .by_canonical
         .entry(key)
@@ -689,32 +623,10 @@ fn embedded_path_lock(path: &Path) -> Arc<Mutex<EmbeddedPathState>> {
     entry
 }
 
-/// Scan the WAL, opening the file for reading. Callers already holding a
-/// handle (the writer path) use [`scan_wal_with_file`] instead.
 fn scan_wal(open: &EmbeddedRdbOpen) -> RdbFileResult<WalScan> {
-    let wal_start = open.manifest.wal_region_offset;
-    let wal_end = wal_start
-        .checked_add(open.manifest.wal_region_bytes)
-        .ok_or_else(|| RdbFileError::InvalidOperation("embedded wal end overflow".into()))?;
-    let append_boundary = open.manifest.wal_recovery_boundary;
-    if append_boundary < wal_start || append_boundary > wal_end {
-        return Err(RdbFileError::InvalidOperation(format!(
-            "invalid embedded wal boundary {append_boundary}"
-        )));
-    }
-    if open.manifest.wal_live_bytes > open.manifest.wal_region_bytes {
-        return Err(RdbFileError::InvalidOperation(format!(
-            "invalid embedded wal live bytes {}",
-            open.manifest.wal_live_bytes
-        )));
-    }
-    if open.manifest.wal_live_bytes == 0 {
-        return Ok(WalScan {
-            next_sequence: 1,
-            ..WalScan::default()
-        });
-    }
-
+    let Some(wal_start) = wal_region_start_checked(open)? else {
+        return Ok(WalScan::empty());
+    };
     let mut file = File::open(&open.path)?;
     native_lock::lock_shared(&file)?;
     scan_wal_with_file(&mut NativeFile(&mut file), open, wal_start)

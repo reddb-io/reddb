@@ -12,13 +12,12 @@
 //! RESOLVE CONFLICT verb is verified by confirming it reaches the port
 //! (which reports `not found` when no conflict exists for the key).
 
+use crate::support::text_ref as text;
 use reddb::application::{
     Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, VcsUseCases,
 };
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::storage::query::unified::UnifiedRecord;
 use reddb::{RedDBOptions, RedDBRuntime};
-use reddb_types::Value;
 
 fn rt() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
@@ -59,13 +58,6 @@ fn checkout_branch(rt: &RedDBRuntime, conn: u64, branch: &str) {
             force: false,
         })
         .expect("checkout branch");
-}
-
-fn text<'a>(record: &'a UnifiedRecord, field: &str) -> &'a str {
-    match record.get(field) {
-        Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected text field {field}, got {other:?} in {record:?}"),
-    }
 }
 
 fn head_field(rt: &RedDBRuntime, field: &str) -> String {

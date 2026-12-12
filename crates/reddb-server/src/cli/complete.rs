@@ -2,7 +2,8 @@
 ///
 /// Generates static completion scripts for bash, zsh, and fish shells,
 /// plus a dynamic `complete_partial` function for runtime tab-completion.
-///
+use std::fmt::Write;
+
 /// Supported shell targets for completion script generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shell {
@@ -12,10 +13,6 @@ pub enum Shell {
 }
 
 /// Generate a full completion script for the given shell.
-///
-/// * `shell`        - Target shell.
-/// * `domains`      - `(name, aliases)` for each domain.
-/// * `global_flags` - `(long_name, optional_short)` for global flags.
 pub fn generate_completion_script(
     shell: Shell,
     domains: &[(String, Vec<String>)],
@@ -29,88 +26,49 @@ pub fn generate_completion_script(
 }
 
 /// Complete partial input tokens at runtime.
-///
-/// * `tokens`  - Words typed so far.
-/// * `domains` - `domain_name -> [(resource_name, [verb_names])]`.
-///
-/// Returns candidate completions for the next position.
 pub fn complete_partial(
     tokens: &[&str],
     domains: &[(String, Vec<(String, Vec<String>)>)],
 ) -> Vec<String> {
-    let domain_names: Vec<&str> = domains.iter().map(|(n, _)| n.as_str()).collect();
-
-    match tokens.len() {
-        // No input yet: return all domain names.
-        0 => domain_names.iter().map(|s| s.to_string()).collect(),
-
-        // Single partial token: filter matching domains.
-        1 => {
-            let prefix = tokens[0];
-            domain_names
-                .iter()
-                .filter(|d| d.starts_with(prefix))
-                .map(|d| d.to_string())
-                .collect()
-        }
-
-        // Two tokens: domain given, complete the resource.
-        2 => {
-            let domain = tokens[0];
-            let prefix = tokens[1];
-            domains
-                .iter()
-                .find(|(name, _)| name == domain)
-                .map(|(_, resources)| {
-                    resources
-                        .iter()
-                        .map(|(r, _)| r.as_str())
-                        .filter(|r| r.starts_with(prefix))
-                        .map(|r| r.to_string())
-                        .collect()
-                })
-                .unwrap_or_default()
-        }
-
-        // Three tokens: domain + resource given, complete the verb.
-        3 => {
-            let domain = tokens[0];
-            let prefix = tokens[2];
-            domains
-                .iter()
-                .find(|(name, _)| name == domain)
-                .and_then(|(_, resources)| {
-                    resources
-                        .iter()
-                        .find(|(r, _)| r == tokens[1])
-                        .map(|(_, verbs)| {
-                            verbs
-                                .iter()
-                                .filter(|v| v.starts_with(prefix))
-                                .cloned()
-                                .collect()
-                        })
-                })
-                .unwrap_or_default()
-        }
-
-        // Four or more tokens: suggest flag names starting with --
+    match tokens {
+        [] => domains.iter().map(|(n, _)| n.clone()).collect(),
+        [prefix] => domains
+            .iter()
+            .filter(|(n, _)| n.starts_with(prefix))
+            .map(|(n, _)| n.clone())
+            .collect(),
+        [domain, prefix] => domains
+            .iter()
+            .find(|(n, _)| n == domain)
+            .map(|(_, res)| {
+                res.iter()
+                    .filter(|(r, _)| r.starts_with(prefix))
+                    .map(|(r, _)| r.clone())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        [domain, resource, prefix] => domains
+            .iter()
+            .find(|(n, _)| n == domain)
+            .and_then(|(_, res)| res.iter().find(|(r, _)| r == resource))
+            .map(|(_, verbs)| {
+                verbs
+                    .iter()
+                    .filter(|v| v.starts_with(prefix))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
         _ => {
             let last = *tokens.last().unwrap_or(&"");
             if let Some(prefix) = last.strip_prefix("--") {
-                let flag_names = ["help", "json", "output", "verbose", "no-color", "version"];
-                flag_names
+                ["help", "json", "output", "verbose", "no-color", "version"]
                     .iter()
                     .filter(|f| f.starts_with(prefix))
-                    .map(|f| format!("--{}", f))
+                    .map(|f| format!("--{f}"))
                     .collect()
-            } else if last.starts_with('-') && last.len() == 1 {
-                vec![
-                    "-h".to_string(),
-                    "-j".to_string(),
-                    "-o".to_string(),
-                    "-v".to_string(),
-                ]
+            } else if last == "-" {
+                ["-h", "-j", "-o", "-v"].map(str::to_string).to_vec()
             } else {
                 Vec::new()
             }
@@ -118,25 +76,20 @@ pub fn complete_partial(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Bash completion
-// ---------------------------------------------------------------------------
-
 fn generate_bash(
     domains: &[(String, Vec<String>)],
     global_flags: &[(&str, Option<char>)],
 ) -> String {
-    let all_domains: Vec<&str> = domains.iter().map(|(n, _)| n.as_str()).collect();
-    let domain_word_list = all_domains.join(" ");
-
-    let flag_word_list: String = global_flags
+    let domain_word_list = domains
         .iter()
-        .map(|(long, short)| {
-            let mut parts = vec![format!("--{}", long)];
-            if let Some(ch) = short {
-                parts.push(format!("-{}", ch));
-            }
-            parts.join(" ")
+        .map(|(n, _)| n.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let flag_word_list = global_flags
+        .iter()
+        .map(|(long, short)| match short {
+            Some(ch) => format!("--{long} -{ch}"),
+            None => format!("--{long}"),
         })
         .collect::<Vec<_>>()
         .join(" ");
@@ -148,13 +101,13 @@ fn generate_bash(
 
     # Global flags at any position
     if [[ "$cur" == -* ]]; then
-        COMPREPLY=($(compgen -W "{flags}" -- "$cur"))
+        COMPREPLY=($(compgen -W "{flag_word_list}" -- "$cur"))
         return
     fi
 
     case $cword in
         1)
-            COMPREPLY=($(compgen -W "{domains} help version" -- "$cur"))
+            COMPREPLY=($(compgen -W "{domain_word_list} help version" -- "$cur"))
             ;;
         *)
             # Delegate deeper completions to the binary when available
@@ -169,120 +122,95 @@ fn generate_bash(
     esac
 }}
 complete -F _red_completions red
-"#,
-        flags = flag_word_list,
-        domains = domain_word_list,
+"#
     )
 }
-
-// ---------------------------------------------------------------------------
-// Zsh completion
-// ---------------------------------------------------------------------------
 
 fn generate_zsh(
     domains: &[(String, Vec<String>)],
     global_flags: &[(&str, Option<char>)],
 ) -> String {
-    let mut out = String::with_capacity(1024);
-
-    out.push_str("#compdef red\n\n");
-    out.push_str("_red() {\n");
-    out.push_str("    local -a global_flags\n");
-    out.push_str("    global_flags=(\n");
+    let mut flags_block = String::new();
     for (long, short) in global_flags {
         match short {
             Some(ch) => {
-                out.push_str(&format!(
-                    "        '(-{ch} --{long})'{{-{ch},--{long}}}'[{long}]'\n",
-                    ch = ch,
-                    long = long,
-                ));
+                let _ = writeln!(flags_block, "        '(-{ch} --{long})'{{-{ch},--{long}}}'[{long}]'");
             }
             None => {
-                out.push_str(&format!("        '--{long}[{long}]'\n", long = long));
+                let _ = writeln!(flags_block, "        '--{long}[{long}]'");
             }
         }
     }
-    out.push_str("    )\n\n");
-
-    out.push_str("    _arguments -C \\\n");
-    out.push_str("        $global_flags \\\n");
-    out.push_str("        '1:command:->command' \\\n");
-    out.push_str("        '*::arg:->args'\n\n");
-
-    out.push_str("    case $state in\n");
-    out.push_str("        command)\n");
-    out.push_str("            local -a commands\n");
-    out.push_str("            commands=(\n");
+    let mut commands_block = String::new();
     for (name, _) in domains {
-        out.push_str(&format!("                '{}'\n", name));
+        let _ = writeln!(commands_block, "                '{name}'");
     }
-    out.push_str("                'help'\n");
-    out.push_str("                'version'\n");
-    out.push_str("            )\n");
-    out.push_str("            _describe 'command' commands\n");
-    out.push_str("            ;;\n");
+    format!(
+        r#"#compdef red
 
-    out.push_str("        args)\n");
-    out.push_str("            # Delegate to binary for deeper completions\n");
-    out.push_str("            if (( $+commands[red] )); then\n");
-    out.push_str("                local completions\n");
-    out.push_str(
-        "                completions=(${(f)\"$(red --complete ${words[2,-1]} 2>/dev/null)\"})\n",
-    );
-    out.push_str("                _describe 'subcommand' completions\n");
-    out.push_str("            fi\n");
-    out.push_str("            ;;\n");
-    out.push_str("    esac\n");
-    out.push_str("}\n\n");
-    out.push_str("_red\n");
-    out
+_red() {{
+    local -a global_flags
+    global_flags=(
+{flags_block}    )
+
+    _arguments -C \
+        $global_flags \
+        '1:command:->command' \
+        '*::arg:->args'
+
+    case $state in
+        command)
+            local -a commands
+            commands=(
+{commands_block}                'help'
+                'version'
+            )
+            _describe 'command' commands
+            ;;
+        args)
+            # Delegate to binary for deeper completions
+            if (( $+commands[red] )); then
+                local completions
+                completions=(${{(f)"$(red --complete ${{words[2,-1]}} 2>/dev/null)"}})
+                _describe 'subcommand' completions
+            fi
+            ;;
+    esac
+}}
+
+_red
+"#
+    )
 }
-
-// ---------------------------------------------------------------------------
-// Fish completion
-// ---------------------------------------------------------------------------
 
 fn generate_fish(
     domains: &[(String, Vec<String>)],
     global_flags: &[(&str, Option<char>)],
 ) -> String {
-    let mut out = String::with_capacity(1024);
-
-    out.push_str("# Fish completions for red (reddb)\n\n");
-
-    // Global flags
+    let mut out = String::from("# Fish completions for red (reddb)\n\n");
     for (long, short) in global_flags {
         match short {
             Some(ch) => {
-                out.push_str(&format!(
-                    "complete -c red -s {} -l {} -d '{}'\n",
-                    ch, long, long
-                ));
+                let _ = writeln!(out, "complete -c red -s {ch} -l {long} -d '{long}'");
             }
             None => {
-                out.push_str(&format!("complete -c red -l {} -d '{}'\n", long, long));
+                let _ = writeln!(out, "complete -c red -l {long} -d '{long}'");
             }
         }
     }
-    out.push('\n');
-
-    // Domain completions: only when no subcommand has been given yet
-    out.push_str("# Command completions\n");
+    out.push_str("\n# Command completions\n");
     for (name, _) in domains {
-        out.push_str(&format!(
-            "complete -c red -n '__fish_use_subcommand' -a {} -d '{}'\n",
-            name, name
-        ));
+        let _ = writeln!(
+            out,
+            "complete -c red -n '__fish_use_subcommand' -a {name} -d '{name}'"
+        );
     }
-    out.push_str("complete -c red -n '__fish_use_subcommand' -a help -d 'Show help'\n");
-    out.push_str("complete -c red -n '__fish_use_subcommand' -a version -d 'Show version'\n");
-    out.push('\n');
-
-    // Deeper completions via binary
-    out.push_str("# Delegate deeper completions to the binary\n");
-    out.push_str("complete -c red -n 'not __fish_use_subcommand' -a '(red --complete (commandline -cop) 2>/dev/null)'\n");
-
+    out.push_str(
+        "complete -c red -n '__fish_use_subcommand' -a help -d 'Show help'\n\
+         complete -c red -n '__fish_use_subcommand' -a version -d 'Show version'\n\n\
+         # Delegate deeper completions to the binary\n\
+         complete -c red -n 'not __fish_use_subcommand' -a '(red --complete (commandline -cop) 2>/dev/null)'\n",
+    );
     out
 }
 
@@ -292,9 +220,9 @@ mod tests {
 
     fn sample_domains() -> Vec<(String, Vec<String>)> {
         vec![
-            ("server".to_string(), vec![]),
-            ("query".to_string(), vec!["q".to_string()]),
-            ("health".to_string(), vec![]),
+            ("server".into(), vec![]),
+            ("query".into(), vec!["q".into()]),
+            ("health".into(), vec![]),
         ]
     }
 
@@ -310,148 +238,73 @@ mod tests {
 
     fn sample_domain_tree() -> Vec<(String, Vec<(String, Vec<String>)>)> {
         vec![
+            ("server".into(), vec![("grpc".into(), vec!["start".into(), "stop".into()])]),
             (
-                "server".to_string(),
-                vec![(
-                    "grpc".to_string(),
-                    vec!["start".to_string(), "stop".to_string()],
-                )],
-            ),
-            (
-                "query".to_string(),
+                "query".into(),
                 vec![
-                    (
-                        "sql".to_string(),
-                        vec!["execute".to_string(), "explain".to_string()],
-                    ),
-                    ("graph".to_string(), vec!["traverse".to_string()]),
+                    ("sql".into(), vec!["execute".into(), "explain".into()]),
+                    ("graph".into(), vec!["traverse".into()]),
                 ],
             ),
-            (
-                "health".to_string(),
-                vec![(
-                    "check".to_string(),
-                    vec!["status".to_string(), "ping".to_string()],
-                )],
-            ),
+            ("health".into(), vec![("check".into(), vec!["status".into(), "ping".into()])]),
         ]
     }
 
-    // ----------------------------------------------------------------
-    // complete_partial tests
-    // ----------------------------------------------------------------
-
     #[test]
-    fn test_complete_partial_domains() {
+    fn complete_partial_covers_domains_resources_verbs_flags_and_unknown() {
         let tree = sample_domain_tree();
-        let result = complete_partial(&[], &tree);
-        assert!(result.contains(&"server".to_string()));
-        assert!(result.contains(&"query".to_string()));
-        assert!(result.contains(&"health".to_string()));
-        assert_eq!(result.len(), 3);
+        let all_domains = complete_partial(&[], &tree);
+        assert_eq!(all_domains.len(), 3);
+        for d in ["server", "query", "health"] {
+            assert!(all_domains.contains(&d.to_string()));
+        }
+        assert_eq!(complete_partial(&["s"], &tree), vec!["server"]);
+
+        let res = complete_partial(&["query", ""], &tree);
+        assert!(res.contains(&"sql".to_string()) && res.contains(&"graph".to_string()));
+        assert_eq!(complete_partial(&["query", "s"], &tree), vec!["sql"]);
+
+        let verbs = complete_partial(&["server", "grpc", ""], &tree);
+        assert!(verbs.contains(&"start".to_string()) && verbs.contains(&"stop".to_string()));
+        assert_eq!(complete_partial(&["server", "grpc", "sta"], &tree), vec!["start"]);
+
+        let flags = complete_partial(&["server", "grpc", "start", "--"], &tree);
+        for f in ["--help", "--json", "--verbose"] {
+            assert!(flags.contains(&f.to_string()));
+        }
+        assert!(complete_partial(&["unknown", ""], &tree).is_empty());
     }
 
     #[test]
-    fn test_complete_partial_domains_filter() {
-        let tree = sample_domain_tree();
-        let result = complete_partial(&["s"], &tree);
-        assert_eq!(result, vec!["server".to_string()]);
-    }
-
-    #[test]
-    fn test_complete_partial_resources() {
-        let tree = sample_domain_tree();
-        let result = complete_partial(&["query", ""], &tree);
-        assert!(result.contains(&"sql".to_string()));
-        assert!(result.contains(&"graph".to_string()));
-    }
-
-    #[test]
-    fn test_complete_partial_resources_filter() {
-        let tree = sample_domain_tree();
-        let result = complete_partial(&["query", "s"], &tree);
-        assert_eq!(result, vec!["sql".to_string()]);
-    }
-
-    #[test]
-    fn test_complete_partial_verbs() {
-        let tree = sample_domain_tree();
-        let result = complete_partial(&["server", "grpc", ""], &tree);
-        assert!(result.contains(&"start".to_string()));
-        assert!(result.contains(&"stop".to_string()));
-    }
-
-    #[test]
-    fn test_complete_partial_verbs_filter() {
-        let tree = sample_domain_tree();
-        let result = complete_partial(&["server", "grpc", "sta"], &tree);
-        assert_eq!(result, vec!["start".to_string()]);
-    }
-
-    #[test]
-    fn test_complete_partial_flags() {
-        let tree = sample_domain_tree();
-        let result = complete_partial(&["server", "grpc", "start", "--"], &tree);
-        // All global flags start with empty prefix after --
-        assert!(result.contains(&"--help".to_string()));
-        assert!(result.contains(&"--json".to_string()));
-        assert!(result.contains(&"--verbose".to_string()));
-    }
-
-    #[test]
-    fn test_complete_partial_unknown_domain() {
-        let tree = sample_domain_tree();
-        let result = complete_partial(&["unknown", ""], &tree);
-        assert!(result.is_empty());
-    }
-
-    // ----------------------------------------------------------------
-    // Bash completion script tests
-    // ----------------------------------------------------------------
-
-    #[test]
-    fn test_bash_completion_script() {
-        let script =
-            generate_completion_script(Shell::Bash, &sample_domains(), &sample_global_flags());
-        assert!(script.contains("_red_completions()"));
-        assert!(script.contains("complete -F _red_completions red"));
-        assert!(script.contains("server"));
-        assert!(script.contains("query"));
-        assert!(script.contains("health"));
-        assert!(script.contains("--help"));
-        assert!(script.contains("-h"));
-        assert!(script.contains("help version"));
-    }
-
-    // ----------------------------------------------------------------
-    // Zsh completion script tests
-    // ----------------------------------------------------------------
-
-    #[test]
-    fn test_zsh_completion_script() {
-        let script =
-            generate_completion_script(Shell::Zsh, &sample_domains(), &sample_global_flags());
-        assert!(script.contains("#compdef red"));
-        assert!(script.contains("_red()"));
-        assert!(script.contains("_arguments"));
-        assert!(script.contains("server"));
-        assert!(script.contains("query"));
-        assert!(script.contains("health"));
-        assert!(script.contains("--help"));
-    }
-
-    // ----------------------------------------------------------------
-    // Fish completion script tests
-    // ----------------------------------------------------------------
-
-    #[test]
-    fn test_fish_completion_script() {
-        let script =
-            generate_completion_script(Shell::Fish, &sample_domains(), &sample_global_flags());
-        assert!(script.contains("complete -c red"));
-        assert!(script.contains("-s h -l help"));
-        assert!(script.contains("__fish_use_subcommand"));
-        assert!(script.contains("server"));
-        assert!(script.contains("query"));
+    fn completion_scripts_emit_expected_shell_hooks() {
+        let cases: &[(Shell, &[&str])] = &[
+            (
+                Shell::Bash,
+                &[
+                    "_red_completions()",
+                    "complete -F _red_completions red",
+                    "server",
+                    "query",
+                    "health",
+                    "--help",
+                    "-h",
+                    "help version",
+                ],
+            ),
+            (
+                Shell::Zsh,
+                &["#compdef red", "_red()", "_arguments", "server", "query", "health", "--help"],
+            ),
+            (
+                Shell::Fish,
+                &["complete -c red", "-s h -l help", "__fish_use_subcommand", "server", "query"],
+            ),
+        ];
+        for (shell, expected) in cases {
+            let script = generate_completion_script(*shell, &sample_domains(), &sample_global_flags());
+            for needle in *expected {
+                assert!(script.contains(needle), "{shell:?} missing {needle:?}");
+            }
+        }
     }
 }

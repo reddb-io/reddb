@@ -1,10 +1,6 @@
-#[path = "support/codec_corpus.rs"]
-#[allow(dead_code)]
-mod codec_corpus;
 #[path = "support/local_read_fixture.rs"]
 mod fixture;
-#[path = "support/pager.rs"]
-#[allow(dead_code)]
+#[path = "support/memory_file.rs"]
 mod pager;
 
 use reddb_engine::{
@@ -17,7 +13,7 @@ use std::collections::HashSet;
 
 fn database() -> LocalReadDatabase<pager::MemoryFile> {
     let mut file = pager::MemoryFile::default();
-    fixture::create(pager::BorrowedMemoryFile(&mut file)).expect("native snapshot and WAL");
+    fixture::create(&mut file).expect("native snapshot and WAL");
     LocalReadDatabase::open(
         pager::MemoryFile::from_bytes(file.durable.into_inner()),
         "fixture.rdb",
@@ -28,7 +24,7 @@ fn database() -> LocalReadDatabase<pager::MemoryFile> {
 #[test]
 fn selects_committed_snapshot_and_wal_without_writes() {
     let mut file = pager::MemoryFile::default();
-    fixture::create(pager::BorrowedMemoryFile(&mut file)).expect("native artifact");
+    fixture::create(&mut file).expect("native artifact");
     let file = pager::MemoryFile::from_bytes(file.durable.into_inner());
     let operations = file.operations.clone();
     let database = LocalReadDatabase::open(file, "fixture.rdb").expect("open");
@@ -215,13 +211,7 @@ fn missing_or_corrupt_catalog_is_never_inferred_from_rows() {
         resident.set_aux_metadata(metadata.clone());
         let snapshot = resident.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
         let mut file = pager::MemoryFile::default();
-        EmbeddedRdbFile::create(
-            pager::BorrowedMemoryFile(&mut file),
-            "catalog.rdb",
-            &snapshot,
-            123,
-        )
-        .expect("artifact");
+        EmbeddedRdbFile::create(&mut file, "catalog.rdb", &snapshot, 123).expect("artifact");
         let opened = LocalReadDatabase::open(file, "catalog.rdb");
         if metadata.is_empty() {
             assert_eq!(
@@ -244,13 +234,7 @@ fn missing_or_corrupt_catalog_is_never_inferred_from_rows() {
 fn open_resident(resident: &ResidentStore) -> LocalReadDatabase<pager::MemoryFile> {
     let snapshot = resident.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
     let mut file = pager::MemoryFile::default();
-    EmbeddedRdbFile::create(
-        pager::BorrowedMemoryFile(&mut file),
-        "local.rdb",
-        &snapshot,
-        123,
-    )
-    .expect("canonical artifact");
+    EmbeddedRdbFile::create(&mut file, "local.rdb", &snapshot, 123).expect("canonical artifact");
     LocalReadDatabase::open(file, "local.rdb").expect("committed read view")
 }
 

@@ -3,6 +3,7 @@
 //! enqueue → deliver path and asserts the per-row pending surface
 //! shows up with the contracted columns.
 
+use crate::support::exec_ok as exec;
 use reddb::auth::Role;
 use reddb::runtime::mvcc::{
     clear_current_auth_identity, clear_current_connection_id, clear_current_tenant,
@@ -49,11 +50,6 @@ fn red_queue_pending_exposes_ordering_key() {
     assert_eq!(row.get("key"), Some(&Value::text("tenant-7")));
 
     cleanup_scope();
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 fn cleanup_scope() {

@@ -4,9 +4,7 @@
 //! reclaims rows expired beyond the retention window, and the three
 //! new observability columns on `red.retention`.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::application::ExecuteQueryInput;
 use reddb::{RedDBOptions, RedDBRuntime};

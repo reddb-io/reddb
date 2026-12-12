@@ -104,37 +104,34 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    fn new(
+        severity: Severity,
+        code: DiagnosticCode,
+        message: impl Into<String>,
+        suggested_fix: Option<String>,
+        location: Option<String>,
+    ) -> Self {
+        Self {
+            severity,
+            code,
+            message: message.into(),
+            suggested_fix,
+            location,
+        }
+    }
+
     /// JSON encoding shared by the SQL and HTTP surfaces.
     pub fn to_json_value(&self) -> Value {
-        use crate::serde_json::Map;
-        let mut obj = Map::new();
-        obj.insert(
-            "severity".into(),
-            Value::String(self.severity.as_str().into()),
-        );
-        obj.insert("code".into(), Value::String(self.code.as_str().into()));
-        obj.insert("message".into(), Value::String(self.message.clone()));
-        obj.insert(
-            "suggested_fix".into(),
-            self.suggested_fix
-                .as_ref()
-                .map(|s| Value::String(s.clone()))
-                .unwrap_or(Value::Null),
-        );
-        obj.insert(
-            "location".into(),
-            self.location
-                .as_ref()
-                .map(|s| Value::String(s.clone()))
-                .unwrap_or(Value::Null),
-        );
-        Value::Object(obj)
+        let opt_str = |v: &Option<String>| v.as_ref().map_or(Value::Null, |s| Value::String(s.clone()));
+        Value::Object(crate::serde_json::Map::from([
+            ("severity".into(), Value::String(self.severity.as_str().into())),
+            ("code".into(), Value::String(self.code.as_str().into())),
+            ("message".into(), Value::String(self.message.clone())),
+            ("suggested_fix".into(), opt_str(&self.suggested_fix)),
+            ("location".into(), opt_str(&self.location)),
+        ]))
     }
 }
-
-// ---------------------------------------------------------------------------
-// Entry point
-// ---------------------------------------------------------------------------
 
 /// Lint a policy document supplied as raw JSON.
 ///
@@ -142,62 +139,38 @@ impl Diagnostic {
 /// itself encoded as a single `Error` diagnostic so callers don't have
 /// to branch on `Result`. A clean policy returns an empty vec.
 pub fn lint(policy_json: &str) -> Vec<Diagnostic> {
-    let value: Value = match serde_json::from_str(policy_json) {
-        Ok(v) => v,
-        Err(msg) => {
-            return vec![Diagnostic {
-                severity: Severity::Error,
-                code: DiagnosticCode::UnknownAction, // best-effort code reuse — see note
-                message: format!("policy json failed to parse: {msg}"),
-                suggested_fix: None,
-                location: None,
-            }];
-        }
-    };
-    lint_value(&value)
+    match serde_json::from_str::<Value>(policy_json) {
+        Ok(v) => lint_value(&v),
+        Err(msg) => vec![Diagnostic::new(
+            Severity::Error,
+            DiagnosticCode::UnknownAction,
+            format!("policy json failed to parse: {msg}"),
+            None,
+            None,
+        )],
+    }
 }
 
 /// Lint an already-parsed [`Value`]. The HTTP and SQL surfaces use
 /// this entry point after they have decoded the body / fetched the
 /// stored document so they don't have to re-stringify.
 pub fn lint_value(policy: &Value) -> Vec<Diagnostic> {
-    let mut out: Vec<Diagnostic> = Vec::new();
-
+    let mut out = Vec::new();
     let Some(obj) = policy.as_object() else {
-        out.push(Diagnostic {
-            severity: Severity::Error,
-            code: DiagnosticCode::UnknownAction,
-            message: "policy json must be an object".into(),
-            suggested_fix: None,
-            location: None,
-        });
+        out.push(Diagnostic::new(Severity::Error, DiagnosticCode::UnknownAction, "policy json must be an object", None, None));
         return finalize(out);
     };
     let Some(statements) = obj.get("statements").and_then(|s| s.as_array()) else {
-        out.push(Diagnostic {
-            severity: Severity::Error,
-            code: DiagnosticCode::UnknownAction,
-            message: "policy.statements must be an array".into(),
-            suggested_fix: None,
-            location: None,
-        });
+        out.push(Diagnostic::new(Severity::Error, DiagnosticCode::UnknownAction, "policy.statements must be an array", None, None));
         return finalize(out);
     };
-
-    // Pass 1: per-statement diagnostics (action verbs + resources).
-    let mut parsed_statements: Vec<ParsedStatement> = Vec::with_capacity(statements.len());
-    for (s_idx, st) in statements.iter().enumerate() {
-        let parsed = lint_statement(s_idx, st, &mut out);
-        parsed_statements.push(parsed);
-    }
-
-    // Pass 2: cross-statement NoEffectStatements check.
+    let parsed_statements: Vec<ParsedStatement> = statements
+        .iter()
+        .enumerate()
+        .map(|(s_idx, st)| lint_statement(s_idx, st, &mut out))
+        .collect();
     lint_no_effect(&parsed_statements, &mut out);
-
-    // Pass 3: SelfLockRisk — reuse the attach-time guard from S6 so
-    // operators see the identical explanation at author time.
     lint_self_lock(policy, &parsed_statements, &mut out);
-
     finalize(out)
 }
 
@@ -273,67 +246,51 @@ fn lint_statement(s_idx: usize, st: &Value, out: &mut Vec<Diagnostic>) -> Parsed
 }
 
 fn check_action(s_idx: usize, a_idx: usize, name: &str, out: &mut Vec<Diagnostic>) {
-    let location = format!("statements[{s_idx}].actions[{a_idx}]");
+    let loc = Some(format!("statements[{s_idx}].actions[{a_idx}]"));
     match lookup(name) {
-        None => {
-            out.push(Diagnostic {
-                severity: Severity::Error,
-                code: DiagnosticCode::UnknownAction,
-                message: format!("action `{name}` is not in the action catalog"),
-                suggested_fix: None,
-                location: Some(location),
-            });
-        }
+        None => out.push(Diagnostic::new(
+            Severity::Error,
+            DiagnosticCode::UnknownAction,
+            format!("action `{name}` is not in the action catalog"),
+            None,
+            loc,
+        )),
         Some(entry) => {
-            if let LifecycleState::Deprecated {
-                replacement,
-                since_version,
-            } = &entry.lifecycle_state
-            {
+            if let LifecycleState::Deprecated { replacement, since_version } = &entry.lifecycle_state {
                 let message = match replacement {
-                    Some(r) => format!(
-                        "action `{name}` was deprecated in {since_version}; use `{r}` instead",
-                    ),
-                    None => format!("action `{name}` was deprecated in {since_version}",),
+                    Some(r) => format!("action `{name}` was deprecated in {since_version}; use `{r}` instead"),
+                    None => format!("action `{name}` was deprecated in {since_version}"),
                 };
-                out.push(Diagnostic {
-                    severity: Severity::Warning,
-                    code: DiagnosticCode::DeprecatedAction,
+                out.push(Diagnostic::new(
+                    Severity::Warning,
+                    DiagnosticCode::DeprecatedAction,
                     message,
-                    suggested_fix: replacement.map(|s| s.to_string()),
-                    location: Some(location),
-                });
+                    replacement.map(str::to_string),
+                    loc,
+                ));
             }
         }
     }
 }
 
 fn check_resource(s_idx: usize, r_idx: usize, raw: &str, out: &mut Vec<Diagnostic>) {
-    let location = format!("statements[{s_idx}].resources[{r_idx}]");
-    // Bare `*` is the global wildcard — flagged because it is rarely
-    // what an operator means. Use a kind-scoped `<kind>:*` instead.
+    let loc = Some(format!("statements[{s_idx}].resources[{r_idx}]"));
     if raw == "*" {
-        out.push(Diagnostic {
-            severity: Severity::Warning,
-            code: DiagnosticCode::SuspectResource,
-            message: "resource `*` matches everything; scope with `<kind>:*` instead".into(),
-            suggested_fix: Some("<kind>:*".into()),
-            location: Some(location),
-        });
-        return;
-    }
-    // Missing `<kind>:` prefix — e.g. `"orders"` or `"public.orders"`
-    // without a leading namespace.
-    if !raw.contains(':') {
-        out.push(Diagnostic {
-            severity: Severity::Warning,
-            code: DiagnosticCode::SuspectResource,
-            message: format!(
-                "resource `{raw}` is missing a `<kind>:` prefix (e.g. `table:{raw}`)",
-            ),
-            suggested_fix: Some(format!("<kind>:{raw}")),
-            location: Some(location),
-        });
+        out.push(Diagnostic::new(
+            Severity::Warning,
+            DiagnosticCode::SuspectResource,
+            "resource `*` matches everything; scope with `<kind>:*` instead",
+            Some("<kind>:*".into()),
+            loc,
+        ));
+    } else if !raw.contains(':') {
+        out.push(Diagnostic::new(
+            Severity::Warning,
+            DiagnosticCode::SuspectResource,
+            format!("resource `{raw}` is missing a `<kind>:` prefix (e.g. `table:{raw}`)"),
+            Some(format!("<kind>:{raw}")),
+            loc,
+        ));
     }
 }
 
@@ -477,191 +434,88 @@ fn lint_self_lock(
 mod tests {
     use super::*;
 
-    fn clean_policy() -> &'static str {
-        r#"{
-            "id": "p1",
-            "version": 1,
-            "statements": [
-                {
-                    "effect": "allow",
-                    "actions": ["select"],
-                    "resources": ["table:public.orders"]
-                }
-            ]
-        }"#
-    }
+    const CLEAN_POLICY: &str = r#"{"id":"p1","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:public.orders"]}]}"#;
+    const SELF_LOCK_RAW: &str = r#"{"id":"p-brick","version":1,"statements":[{"sid":"lock","effect":"deny","actions":["policy:detach"],"resources":["*"]}]}"#;
 
     #[test]
     fn clean_policy_produces_no_diagnostics() {
-        assert!(lint(clean_policy()).is_empty());
+        assert!(lint(CLEAN_POLICY).is_empty());
     }
 
     #[test]
     fn unknown_action_is_flagged_as_error() {
-        let p = r#"{"id":"p","version":1,"statements":[
-            {"effect":"allow","actions":["definitely-not-an-action"],"resources":["table:foo"]}
-        ]}"#;
-        let diags = lint(p);
+        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["definitely-not-an-action"],"resources":["table:foo"]}]}"#);
         assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!(diags[0].code, DiagnosticCode::UnknownAction);
-        assert_eq!(diags[0].severity, Severity::Error);
-        assert_eq!(
-            diags[0].location.as_deref(),
-            Some("statements[0].actions[0]")
-        );
+        assert_eq!((diags[0].code, diags[0].severity, diags[0].location.as_deref()), (DiagnosticCode::UnknownAction, Severity::Error, Some("statements[0].actions[0]")));
     }
 
     #[test]
     fn deprecated_action_carries_replacement_hint() {
-        // The catalog ships `vault:unseal_history` with replacement
-        // `vault:reveal_history` since 0.5.0.
-        let p = r#"{"id":"p","version":1,"statements":[
-            {"effect":"allow","actions":["vault:unseal_history"],"resources":["vault:secret/foo"]}
-        ]}"#;
-        let diags = lint(p);
-        let d = diags
-            .iter()
-            .find(|d| d.code == DiagnosticCode::DeprecatedAction)
-            .expect("deprecated diagnostic");
-        assert_eq!(d.severity, Severity::Warning);
-        assert_eq!(d.suggested_fix.as_deref(), Some("vault:reveal_history"));
-        assert!(d.message.contains("vault:reveal_history"));
-        assert!(d.message.contains("0.5.0"));
+        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["vault:unseal_history"],"resources":["vault:secret/foo"]}]}"#);
+        let d = diags.iter().find(|d| d.code == DiagnosticCode::DeprecatedAction).expect("deprecated diagnostic");
+        assert_eq!((d.severity, d.suggested_fix.as_deref()), (Severity::Warning, Some("vault:reveal_history")));
+        assert!(d.message.contains("vault:reveal_history") && d.message.contains("0.5.0"));
     }
 
     #[test]
     fn suspect_resource_triggers_on_bare_star() {
-        let p = r#"{"id":"p","version":1,"statements":[
-            {"effect":"allow","actions":["select"],"resources":["*"]}
-        ]}"#;
-        let diags = lint(p);
+        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["*"]}]}"#);
         assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!(diags[0].code, DiagnosticCode::SuspectResource);
-        assert_eq!(diags[0].severity, Severity::Warning);
+        assert_eq!((diags[0].code, diags[0].severity), (DiagnosticCode::SuspectResource, Severity::Warning));
     }
 
     #[test]
     fn suspect_resource_triggers_on_missing_kind_prefix() {
-        let p = r#"{"id":"p","version":1,"statements":[
-            {"effect":"allow","actions":["select"],"resources":["public.orders"]}
-        ]}"#;
-        let diags = lint(p);
+        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["public.orders"]}]}"#);
         assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!(diags[0].code, DiagnosticCode::SuspectResource);
+        assert_eq!((diags[0].code, diags[0].suggested_fix.as_deref()), (DiagnosticCode::SuspectResource, Some("<kind>:public.orders")));
         assert!(diags[0].message.contains("public.orders"));
-        assert_eq!(
-            diags[0].suggested_fix.as_deref(),
-            Some("<kind>:public.orders")
-        );
     }
 
     #[test]
     fn kind_prefixed_glob_resource_is_clean() {
-        let p = r#"{"id":"p","version":1,"statements":[
-            {"effect":"allow","actions":["select"],"resources":["table:*"]}
-        ]}"#;
-        assert!(lint(p).is_empty());
+        assert!(lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:*"]}]}"#).is_empty());
     }
 
     #[test]
     fn no_effect_triggers_for_overlapping_allow_and_deny() {
-        let p = r#"{"id":"p","version":1,"statements":[
-            {"effect":"allow","actions":["select"],"resources":["table:foo"]},
-            {"effect":"deny","actions":["select"],"resources":["table:foo"]}
-        ]}"#;
-        let diags = lint(p);
-        let d = diags
-            .iter()
-            .find(|d| d.code == DiagnosticCode::NoEffectStatements)
-            .expect("no-effect diagnostic");
-        assert_eq!(d.severity, Severity::Warning);
-        assert_eq!(d.location.as_deref(), Some("statements[0]"));
+        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:foo"]},{"effect":"deny","actions":["select"],"resources":["table:foo"]}]}"#);
+        let d = diags.iter().find(|d| d.code == DiagnosticCode::NoEffectStatements).expect("no-effect diagnostic");
+        assert_eq!((d.severity, d.location.as_deref()), (Severity::Warning, Some("statements[0]")));
     }
 
     #[test]
     fn no_effect_is_suppressed_when_deny_has_a_condition() {
-        // The Deny only fires inside its time window — it does NOT
-        // universally shadow the Allow, so the no-effect heuristic
-        // must not trigger.
-        let p = r#"{"id":"p","version":1,"statements":[
-            {"effect":"allow","actions":["select"],"resources":["table:foo"]},
-            {"effect":"deny","actions":["select"],"resources":["table:foo"],
-             "condition":{"mfa":true}}
-        ]}"#;
-        let diags = lint(p);
-        assert!(
-            !diags
-                .iter()
-                .any(|d| d.code == DiagnosticCode::NoEffectStatements),
-            "{diags:?}"
-        );
+        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:foo"]},{"effect":"deny","actions":["select"],"resources":["table:foo"],"condition":{"mfa":true}}]}"#);
+        assert!(!diags.iter().any(|d| d.code == DiagnosticCode::NoEffectStatements), "{diags:?}");
     }
 
     #[test]
     fn no_effect_requires_action_overlap() {
-        // Allow on `select`, Deny on `insert` — different actions,
-        // not a no-op.
-        let p = r#"{"id":"p","version":1,"statements":[
-            {"effect":"allow","actions":["select"],"resources":["table:foo"]},
-            {"effect":"deny","actions":["insert"],"resources":["table:foo"]}
-        ]}"#;
-        let diags = lint(p);
-        assert!(
-            !diags
-                .iter()
-                .any(|d| d.code == DiagnosticCode::NoEffectStatements),
-            "{diags:?}"
-        );
+        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:foo"]},{"effect":"deny","actions":["insert"],"resources":["table:foo"]}]}"#);
+        assert!(!diags.iter().any(|d| d.code == DiagnosticCode::NoEffectStatements), "{diags:?}");
     }
 
     #[test]
     fn diagnostics_sort_errors_before_warnings() {
-        // Mix one Unknown (Error) with one SuspectResource (Warning)
-        // and one Deprecated (Warning); error must come first, then
-        // warnings in code order.
-        let p = r#"{"id":"p","version":1,"statements":[
-            {"effect":"allow",
-             "actions":["definitely-not-an-action","vault:unseal_history"],
-             "resources":["table:foo","*"]}
-        ]}"#;
-        let diags = lint(p);
+        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["definitely-not-an-action","vault:unseal_history"],"resources":["table:foo","*"]}]}"#);
         assert!(diags.len() >= 3, "{diags:?}");
         assert_eq!(diags[0].severity, Severity::Error);
-        // Following diagnostics are warnings.
-        for d in &diags[1..] {
-            assert_eq!(d.severity, Severity::Warning);
-        }
+        assert!(diags[1..].iter().all(|d| d.severity == Severity::Warning));
     }
 
     #[test]
     fn invalid_json_returns_single_error_diagnostic() {
         let diags = lint("{ not json");
-        assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].severity, Severity::Error);
+        assert_eq!((diags.len(), diags[0].severity), (1, Severity::Error));
     }
 
     #[test]
     fn self_lock_risk_flags_deny_detach_on_wildcard() {
-        let p = r#"{
-            "id": "p-brick",
-            "version": 1,
-            "statements": [{
-                "sid": "lock",
-                "effect": "deny",
-                "actions": ["policy:detach"],
-                "resources": ["*"]
-            }]
-        }"#;
-        let diags = lint(p);
-        let d = diags
-            .iter()
-            .find(|d| d.code == DiagnosticCode::SelfLockRisk)
-            .expect("self-lock diagnostic");
-        assert_eq!(d.severity, Severity::Error);
-        assert!(d.message.contains("self-lock invariant"), "{}", d.message);
-        assert!(d.message.contains("p-brick"), "{}", d.message);
-        assert!(d.message.contains("lock"), "{}", d.message);
-        assert_eq!(d.location.as_deref(), Some("statements[0]"));
+        let diags = lint(SELF_LOCK_RAW);
+        let d = diags.iter().find(|d| d.code == DiagnosticCode::SelfLockRisk).expect("self-lock diagnostic");
+        assert_eq!((d.severity, d.location.as_deref()), (Severity::Error, Some("statements[0]")));
+        assert!(d.message.contains("self-lock invariant") && d.message.contains("p-brick") && d.message.contains("lock"), "{}", d.message);
     }
 
     #[test]
@@ -669,77 +523,40 @@ mod tests {
         use crate::auth::policies::Policy;
         use crate::auth::self_lock_guard::{check_self_lock_invariant, format_block_error};
         use std::sync::Arc;
-
-        let raw = r#"{
-            "id": "p-brick",
-            "version": 1,
-            "statements": [{
-                "sid": "lock",
-                "effect": "deny",
-                "actions": ["policy:detach"],
-                "resources": ["*"]
-            }]
-        }"#;
-
-        // Linter side.
-        let diags = lint(raw);
-        let d = diags
-            .iter()
-            .find(|d| d.code == DiagnosticCode::SelfLockRisk)
-            .expect("self-lock diagnostic");
-
-        // Attach-side error built from the same primitive.
-        let policy = Arc::new(Policy::from_json_str(raw).expect("parses"));
-        let outcome = check_self_lock_invariant(&[policy]);
-        let attach_msg = format_block_error(&outcome).expect("blocked carries a message");
-
+        let d = lint(SELF_LOCK_RAW).into_iter().find(|d| d.code == DiagnosticCode::SelfLockRisk).expect("self-lock diagnostic");
+        let policy = Arc::new(Policy::from_json_str(SELF_LOCK_RAW).expect("parses"));
+        let attach_msg = format_block_error(&check_self_lock_invariant(&[policy])).expect("blocked carries a message");
         assert_eq!(d.message, attach_msg, "linter must mirror attach error");
     }
 
     #[test]
     fn self_lock_risk_silent_for_narrower_deny() {
-        // The same deny restricted to tenant-scoped principals does
-        // not lock the synthetic platform owner out.
-        let p = r#"{
-            "id": "p-narrow",
-            "version": 1,
-            "statements": [{
-                "effect": "deny",
-                "actions": ["policy:detach"],
-                "resources": ["*"],
-                "condition": { "platform_scoped": false }
-            }]
-        }"#;
-        let diags = lint(p);
-        assert!(
-            !diags.iter().any(|d| d.code == DiagnosticCode::SelfLockRisk),
-            "{diags:?}"
-        );
+        let diags = lint(r#"{"id":"p-narrow","version":1,"statements":[{"effect":"deny","actions":["policy:detach"],"resources":["*"],"condition":{"platform_scoped":false}}]}"#);
+        assert!(!diags.iter().any(|d| d.code == DiagnosticCode::SelfLockRisk), "{diags:?}");
     }
 
     #[test]
     fn self_lock_risk_silent_for_clean_policy() {
-        assert!(!lint(clean_policy())
-            .iter()
-            .any(|d| d.code == DiagnosticCode::SelfLockRisk));
+        assert!(!lint(CLEAN_POLICY).iter().any(|d| d.code == DiagnosticCode::SelfLockRisk));
     }
 
     #[test]
     fn diagnostic_json_includes_all_fields() {
-        let d = Diagnostic {
-            severity: Severity::Warning,
-            code: DiagnosticCode::DeprecatedAction,
-            message: "test".into(),
-            suggested_fix: Some("vault:read".into()),
-            location: Some("statements[0].actions[0]".into()),
-        };
-        let s = d.to_json_value().to_string_compact();
-        assert!(s.contains("\"severity\":\"warning\""), "{s}");
-        assert!(s.contains("\"code\":\"deprecated_action\""), "{s}");
-        assert!(s.contains("\"suggested_fix\":\"vault:read\""), "{s}");
-        assert!(
-            s.contains("\"location\":\"statements[0].actions[0]\""),
-            "{s}"
+        let d = Diagnostic::new(
+            Severity::Warning,
+            DiagnosticCode::DeprecatedAction,
+            "test",
+            Some("vault:read".into()),
+            Some("statements[0].actions[0]".into()),
         );
+        let s = d.to_json_value().to_string_compact();
+        for needle in [
+            "\"severity\":\"warning\"",
+            "\"code\":\"deprecated_action\"",
+            "\"suggested_fix\":\"vault:read\"",
+            "\"location\":\"statements[0].actions[0]\"",
+        ] {
+            assert!(s.contains(needle), "{s}");
+        }
     }
 }

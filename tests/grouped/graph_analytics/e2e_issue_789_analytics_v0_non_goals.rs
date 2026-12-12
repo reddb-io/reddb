@@ -25,14 +25,9 @@
 //! `SELECT … FROM red.analytics.metrics` working — this suite only
 //! pins what is **out** of scope.
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::in_memory_runtime as runtime;
 
 use reddb::RedDBRuntime;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn err_for(rt: &RedDBRuntime, sql: &str) -> String {
     match rt.execute_query(sql) {

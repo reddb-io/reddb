@@ -13,7 +13,6 @@
 //! tests stay reproducible. Each call site should pass a fixed
 //! seed.
 
-#![allow(dead_code)]
 
 const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 

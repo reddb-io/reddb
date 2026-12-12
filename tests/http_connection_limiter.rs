@@ -3,7 +3,6 @@
 //! `HTTP/1.1 503 Service Unavailable` + `Retry-After`, then recover
 //! once existing connections drain.
 
-#[allow(dead_code)]
 mod support;
 
 use std::io::{Read, Write};

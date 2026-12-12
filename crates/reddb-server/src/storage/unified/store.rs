@@ -28,14 +28,13 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 
 use super::context_index::ContextIndex;
-use super::entity::{
-    CrossRef, EmbeddingSlot, EntityData, EntityId, EntityKind, RefType, RowData,
-    TimeSeriesPointKind, UnifiedEntity,
-};
+#[cfg(test)]
+use super::entity::{EmbeddingSlot, TimeSeriesPointKind};
+use super::entity::{CrossRef, EntityData, EntityId, EntityKind, RefType, RowData, UnifiedEntity};
 use super::manager::{ManagerConfig, ManagerStats, SegmentManager};
 use super::metadata::{Metadata, MetadataFilter, MetadataValue};
 use crate::api::{DurabilityMode, GroupCommitOptions};
-use crate::physical::{ManifestEvent, ManifestEventKind};
+use crate::physical::ManifestEvent;
 use crate::storage::engine::pager::PagerError;
 use crate::storage::engine::{BTree, BTreeError, Pager, PagerConfig, PhysicalFileHeader};
 use crate::storage::primitives::encoding::read_varu64;
@@ -53,17 +52,11 @@ pub(crate) fn trace_startup_phase(path: &Path, phase: &'static str, started: std
 
 pub use reddb_file::{
     is_supported_store_version, NativeCatalogCollectionSummary, NativeCatalogSummary,
-    NativeExportSummary, NativeManifestEntrySummary, NativeManifestSummary,
-    NativeMetadataStateSummary, NativeRecoverySummary, NativeRegistryIndexSummary,
-    NativeRegistryJobSummary, NativeRegistryProjectionSummary, NativeRegistrySummary,
-    NativeSnapshotSummary, NativeVectorArtifactPageSummary, NativeVectorArtifactSummary,
-    ENTITY_RECORD_MAGIC, METADATA_MAGIC, METADATA_OVERFLOW_MAGIC, NATIVE_BLOB_MAGIC,
-    NATIVE_CATALOG_MAGIC, NATIVE_COLLECTION_ROOTS_MAGIC, NATIVE_MANIFEST_MAGIC,
-    NATIVE_MANIFEST_SAMPLE_LIMIT, NATIVE_METADATA_STATE_MAGIC, NATIVE_RECOVERY_MAGIC,
-    NATIVE_REGISTRY_MAGIC, NATIVE_VECTOR_ARTIFACT_MAGIC, STORE_MAGIC, STORE_VERSION_CURRENT,
-    STORE_VERSION_V1, STORE_VERSION_V11, STORE_VERSION_V12, STORE_VERSION_V2, STORE_VERSION_V3,
-    STORE_VERSION_V4, STORE_VERSION_V5, STORE_VERSION_V6, STORE_VERSION_V7, STORE_VERSION_V8,
-    STORE_VERSION_V9,
+    NativeExportSummary, NativeManifestSummary, NativeMetadataStateSummary, NativeRecoverySummary,
+    NativeRegistryIndexSummary, NativeRegistryJobSummary, NativeRegistryProjectionSummary,
+    NativeRegistrySummary, NativeSnapshotSummary, NativeVectorArtifactPageSummary,
+    NativeVectorArtifactSummary, STORE_VERSION_CURRENT, STORE_VERSION_V1, STORE_VERSION_V11,
+    STORE_VERSION_V2, STORE_VERSION_V8, STORE_VERSION_V9,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -476,8 +469,7 @@ pub(crate) use checkpoint_delta::set_reader_deferral_wal_bytes_max_for_test;
 #[cfg(test)]
 pub(crate) use checkpoint_delta::{set_volume_deferral_for_test, volume_deferral_setting};
 pub(crate) use checkpoint_delta::{
-    volume_checkpoint_deferral_enabled, CheckpointDeferralStats, ReaderDeferral,
-    DEFERRING_READER_PATIENCE,
+    volume_checkpoint_deferral_enabled, ReaderDeferral, DEFERRING_READER_PATIENCE,
 };
 #[cfg(test)]
 pub(crate) use checkpoint_delta::{
@@ -537,9 +529,7 @@ pub(crate) use result_cache_epoch::ResultCacheRange;
 mod row_publication;
 mod wal_archive_tap;
 pub(crate) use row_publication::{RowPublication, VersionedRowPublication};
-pub(crate) use wal_archive_tap::{
-    SealedWalSegment, WalArchiveCut, WalArchiveTap, WalArchiveTapStatus,
-};
+pub(crate) use wal_archive_tap::{SealedWalSegment, WalArchiveCut, WalArchiveTap};
 mod mvcc_reclaim;
 pub(crate) use mvcc_reclaim::MvccReclaimCursor;
 pub(crate) mod count_index;

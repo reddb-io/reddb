@@ -16,7 +16,7 @@
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ptr::NonNull;
 
-use super::assigner::{BlockAssigner, BlockPlacement};
+use super::assigner::BlockAssigner;
 
 /// Vectors per block. Matches the upstream turbovec block width and is
 /// the widest contiguous lane group every supported SIMD kernel

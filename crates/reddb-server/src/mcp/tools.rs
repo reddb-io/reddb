@@ -101,12 +101,12 @@ pub fn tool_annotations(
         },
     };
 
-    let mut ann = Map::new();
-    ann.insert("readOnlyHint".to_string(), JsonValue::Bool(read_only));
-    ann.insert("destructiveHint".to_string(), JsonValue::Bool(destructive));
-    ann.insert("idempotentHint".to_string(), JsonValue::Bool(idempotent));
-    ann.insert("openWorldHint".to_string(), JsonValue::Bool(open_world));
-    JsonValue::Object(ann)
+    crate::json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    })
 }
 
 fn descriptor_description(tool_name: &str, description: &str, command_id: &str) -> String {
@@ -238,155 +238,51 @@ pub fn knowledge_resources() -> Vec<ResourceDef> {
     ]
 }
 
-/// Build a JSON Schema object from a list of field descriptors.
-fn schema(properties: Vec<(&str, &str, &str)>, required: Vec<&str>) -> JsonValue {
-    let mut props = Map::new();
-    for (name, field_type, description) in properties {
-        let mut field = Map::new();
-        field.insert(
-            "type".to_string(),
-            JsonValue::String(field_type.to_string()),
-        );
-        if !description.is_empty() {
-            field.insert(
-                "description".to_string(),
-                JsonValue::String(description.to_string()),
-            );
-        }
-        props.insert(name.to_string(), JsonValue::Object(field));
+fn typed_field(field_type: &str, description: &str) -> JsonValue {
+    let mut f = Map::new();
+    f.insert("type".to_string(), JsonValue::String(field_type.to_string()));
+    if !description.is_empty() {
+        f.insert("description".to_string(), JsonValue::String(description.to_string()));
     }
-
-    let mut obj = Map::new();
-    obj.insert("type".to_string(), JsonValue::String("object".to_string()));
-    obj.insert("properties".to_string(), JsonValue::Object(props));
-    obj.insert(
-        "required".to_string(),
-        JsonValue::Array(
-            required
-                .into_iter()
-                .map(|s| JsonValue::String(s.to_string()))
-                .collect(),
-        ),
-    );
-    obj.insert("additionalProperties".to_string(), JsonValue::Bool(false));
-    JsonValue::Object(obj)
-}
-
-/// Build a JSON Schema object that accepts items with flexible inner types.
-fn schema_with_nested(properties: Vec<(&str, JsonValue)>, required: Vec<&str>) -> JsonValue {
-    let mut props = Map::new();
-    for (name, descriptor) in properties {
-        props.insert(name.to_string(), descriptor);
-    }
-
-    let mut obj = Map::new();
-    obj.insert("type".to_string(), JsonValue::String("object".to_string()));
-    obj.insert("properties".to_string(), JsonValue::Object(props));
-    obj.insert(
-        "required".to_string(),
-        JsonValue::Array(
-            required
-                .into_iter()
-                .map(|s| JsonValue::String(s.to_string()))
-                .collect(),
-        ),
-    );
-    obj.insert("additionalProperties".to_string(), JsonValue::Bool(false));
-    JsonValue::Object(obj)
-}
-
-/// Simple string field descriptor.
-fn string_field(description: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("string".to_string()));
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
     JsonValue::Object(f)
 }
 
-/// Simple number field descriptor.
-fn number_field(description: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("number".to_string()));
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
+fn array_field(item_type: &str, description: &str) -> JsonValue {
+    crate::json!({
+        "type": "array",
+        "items": crate::json!({ "type": item_type }),
+        "description": description,
+    })
 }
 
-/// Simple integer field descriptor.
-fn integer_field(description: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("integer".to_string()));
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
-}
+fn s(desc: &str) -> JsonValue { typed_field("string", desc) }
+fn n(desc: &str) -> JsonValue { typed_field("number", desc) }
+fn i(desc: &str) -> JsonValue { typed_field("integer", desc) }
+fn b(desc: &str) -> JsonValue { typed_field("boolean", desc) }
+fn o(desc: &str) -> JsonValue { typed_field("object", desc) }
+fn num_arr(desc: &str) -> JsonValue { array_field("number", desc) }
+fn str_arr(desc: &str) -> JsonValue { array_field("string", desc) }
+fn any_val(desc: &str) -> JsonValue { crate::json!({ "description": desc }) }
 
-/// Simple boolean field descriptor.
-fn boolean_field(description: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("boolean".to_string()));
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
-}
-
-fn type_field(field_type: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert(
-        "type".to_string(),
-        JsonValue::String(field_type.to_string()),
-    );
-    JsonValue::Object(f)
-}
-
-/// Object field descriptor (accepts arbitrary JSON object).
-fn object_field(description: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("object".to_string()));
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
-}
-
-/// Array-of-numbers field descriptor.
-fn number_array_field(description: &str) -> JsonValue {
-    let mut items = Map::new();
-    items.insert("type".to_string(), JsonValue::String("number".to_string()));
-
-    let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("array".to_string()));
-    f.insert("items".to_string(), JsonValue::Object(items));
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
-}
-
-/// Array-of-strings field descriptor.
-fn string_array_field(description: &str) -> JsonValue {
-    let mut items = Map::new();
-    items.insert("type".to_string(), JsonValue::String("string".to_string()));
-
-    let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("array".to_string()));
-    f.insert("items".to_string(), JsonValue::Object(items));
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
+fn tool(
+    name: &'static str,
+    command_id: &'static str,
+    description: &'static str,
+    properties: Vec<(&str, JsonValue)>,
+    required: &[&str],
+) -> ToolDef {
+    let props: Map<String, JsonValue> = properties
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    let req: Vec<JsonValue> = required.iter().map(|r| JsonValue::String((*r).to_string())).collect();
+    let input_schema = JsonValue::Object(Map::from([
+        ("type".to_string(), JsonValue::String("object".to_string())),
+        ("properties".to_string(), JsonValue::Object(props)),
+        ("required".to_string(), JsonValue::Array(req)),
+        ("additionalProperties".to_string(), JsonValue::Bool(false)),
+    ]));
+    ToolDef { name, description, command_id, input_schema }
 }
 
 /// Return all tool definitions exposed by the RedDB MCP server.
@@ -394,651 +290,414 @@ pub fn all_tools() -> Vec<ToolDef> {
     let mut tools =
         crate::runtime::agent_tools::definitions(crate::runtime::agent_tools::ToolSurface::Mcp)
             .into_iter()
-            .map(|definition| ToolDef {
-                name: definition.name,
-                description: definition.description,
-                command_id: definition.command_id,
-                input_schema: definition.input_schema,
+            .map(|d| ToolDef {
+                name: d.name,
+                description: d.description,
+                command_id: d.command_id,
+                input_schema: d.input_schema,
             })
             .collect::<Vec<_>>();
-    tools.extend(vec![
-        ToolDef {
-            name: "reddb_collections",
-            command_id: "collections.list",
-            description: "List the names of collections visible to the connected identity.",
-            input_schema: schema(vec![], vec![]),
-        },
-        ToolDef {
-            name: "reddb_insert_row",
-            command_id: "collections.rows.create",
-            description: "Insert a table row into a collection.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("collection", string_field("Target collection name")),
-                    ("data", object_field("Object with field name/value pairs to insert")),
-                    ("metadata", object_field("Optional metadata key/value pairs")),
-                ],
-                vec!["collection", "data"],
+    let any_of_json = JsonValue::Object(Map::from([
+        (
+            "description".to_string(),
+            JsonValue::String(
+                "A literal JSON value (null, boolean, number, string, array, or object) whose canonical type to look up. Used only when `type` is omitted.".to_string(),
             ),
-        },
-        ToolDef {
-            name: "reddb_insert_node",
-            command_id: "collections.nodes.create",
-            description: "Insert a graph node into a collection.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("collection", string_field("Target collection name")),
-                    ("label", string_field("Node label (identifier)")),
-                    ("node_type", string_field("Optional node type classification")),
-                    ("properties", object_field("Optional node properties as key/value pairs")),
-                    ("metadata", object_field("Optional metadata key/value pairs")),
-                ],
-                vec!["collection", "label"],
+        ),
+        (
+            "anyOf".to_string(),
+            JsonValue::Array(
+                ["null", "boolean", "number", "string", "array", "object"]
+                    .into_iter()
+                    .map(|ty| typed_field(ty, ""))
+                    .collect(),
             ),
-        },
-        ToolDef {
-            name: "reddb_insert_edge",
-            command_id: "collections.edges.create",
-            description: "Insert a graph edge between two nodes.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("collection", string_field("Target collection name")),
-                    ("label", string_field("Edge label (relationship type)")),
-                    ("from", integer_field("Source node entity ID")),
-                    ("to", integer_field("Target node entity ID")),
-                    ("weight", number_field("Optional edge weight (default 1.0)")),
-                    ("properties", object_field("Optional edge properties")),
-                    ("metadata", object_field("Optional metadata key/value pairs")),
-                ],
-                vec!["collection", "label", "from", "to"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_insert_vector",
-            command_id: "collections.vectors.create",
-            description: "Insert a vector embedding into a collection.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("collection", string_field("Target collection name")),
-                    ("dense", number_array_field("Dense vector (array of floats)")),
-                    ("content", string_field("Optional text content associated with the vector")),
-                    ("metadata", object_field("Optional metadata key/value pairs")),
-                ],
-                vec!["collection", "dense"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_insert_document",
-            command_id: "collections.documents.create",
-            description: "Insert a JSON document into a collection.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("collection", string_field("Target collection name")),
-                    ("body", object_field("JSON document body")),
-                    ("metadata", object_field("Optional metadata key/value pairs")),
-                ],
-                vec!["collection", "body"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_kv_get",
-            command_id: "keyed.v1.kv",
-            description: "Get a value by key from a key-value collection.",
-            input_schema: schema(
-                vec![
-                    ("collection", "string", "Collection name"),
-                    ("key", "string", "Key to retrieve"),
-                ],
-                vec!["collection", "key"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_kv_set",
-            command_id: "keyed.v1.kv",
-            description: "Set a key-value pair in a collection.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("collection", string_field("Collection name")),
-                    ("key", string_field("Key to set")),
-                    ("value", {
-                        let mut f = Map::new();
-                        f.insert("description".to_string(), JsonValue::String("Value to store (string, number, boolean, or null)".to_string()));
-                        JsonValue::Object(f)
-                    }),
-                    ("tags", string_array_field("Optional KV invalidation tags")),
-                    ("metadata", object_field("Optional metadata key/value pairs")),
-                ],
-                vec!["collection", "key", "value"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_kv_invalidate_tags",
-            command_id: "keyed.v1.kv",
-            description: "Delete every KV entry in a collection tagged with any listed tag.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("collection", string_field("Collection name")),
-                    ("tags", string_array_field("Tags to invalidate")),
-                ],
-                vec!["collection", "tags"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_config_get",
-            command_id: "keyed.v1.config",
-            description: "Get a Config value without resolving SecretRef targets.",
-            input_schema: schema(
-                vec![
-                    ("collection", "string", "Config collection name"),
-                    ("key", "string", "Config key to retrieve"),
-                ],
-                vec!["collection", "key"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_config_put",
-            command_id: "keyed.v1.config",
-            description: "Set a Config value. TTL and counter operations are not supported for Config.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("collection", string_field("Config collection name")),
-                    ("key", string_field("Config key to set")),
-                    ("value", {
-                        let mut f = Map::new();
-                        f.insert("description".to_string(), JsonValue::String("Value to store, or an object when paired with secret_ref".to_string()));
-                        JsonValue::Object(f)
-                    }),
-                    ("secret_ref", object_field("Optional { collection, key } Vault SecretRef")),
-                    ("tags", string_array_field("Optional Config tags")),
-                ],
-                vec!["collection", "key"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_config_resolve",
-            command_id: "keyed.v1.config",
-            description: "Explicitly resolve a Config SecretRef. Requires the corresponding Vault unseal permission.",
-            input_schema: schema(
-                vec![
-                    ("collection", "string", "Config collection name"),
-                    ("key", "string", "Config key to resolve"),
-                ],
-                vec!["collection", "key"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_vault_get",
-            command_id: "keyed.v1.vault",
-            description: "Get Vault metadata for a secret. Does not return plaintext.",
-            input_schema: schema(
-                vec![
-                    ("collection", "string", "Vault collection name"),
-                    ("key", "string", "Vault key to retrieve metadata for"),
-                ],
-                vec!["collection", "key"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_vault_put",
-            command_id: "keyed.v1.vault",
-            description: "Store a sealed Vault secret. TTL and counter operations are not supported for Vault.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("collection", string_field("Vault collection name")),
-                    ("key", string_field("Vault key to set")),
-                    ("value", {
-                        let mut f = Map::new();
-                        f.insert("description".to_string(), JsonValue::String("Secret value to seal".to_string()));
-                        JsonValue::Object(f)
-                    }),
-                    ("tags", string_array_field("Optional Vault tags")),
-                ],
-                vec!["collection", "key", "value"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_vault_reveal",
-            command_id: "keyed.v1.vault",
-            description: "Explicitly reveal a Vault secret to a caller with vault:reveal permission.",
-            input_schema: schema(
-                vec![("collection", "string", "Vault collection name"), ("key", "string", "Vault key to reveal")],
-                vec!["collection", "key"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_vault_unseal",
-            command_id: "keyed.v1.vault",
-            description: "Explicitly unseal a Vault secret and return plaintext to an authorized caller.",
-            input_schema: schema(
-                vec![
-                    ("collection", "string", "Vault collection name"),
-                    ("key", "string", "Vault key to unseal"),
-                ],
-                vec!["collection", "key"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_delete",
-            command_id: "collections.entities.delete",
-            description: "Delete an entity by ID from a collection.",
-            input_schema: schema(
-                vec![
-                    ("collection", "string", "Collection name"),
-                    ("id", "integer", "Entity ID to delete"),
-                ],
-                vec!["collection", "id"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_search_vector",
-            command_id: "collections.similar",
-            description: "Search for similar vectors using cosine similarity.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("collection", string_field("Collection to search in")),
-                    ("vector", number_array_field("Query vector (array of floats)")),
-                    ("k", integer_field("Number of results to return (default 10)")),
-                    ("min_score", number_field("Minimum similarity score threshold (default 0.0)")),
-                ],
-                vec!["collection", "vector"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_search_text",
-            command_id: "query.text_search",
-            description: "Full-text search across collections.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("query", string_field("Search query string")),
-                    ("collections", {
-                        let mut items = Map::new();
-                        items.insert("type".to_string(), JsonValue::String("string".to_string()));
-                        let mut f = Map::new();
-                        f.insert("type".to_string(), JsonValue::String("array".to_string()));
-                        f.insert("items".to_string(), JsonValue::Object(items));
-                        f.insert("description".to_string(), JsonValue::String("Optional list of collections to search".to_string()));
-                        JsonValue::Object(f)
-                    }),
-                    ("limit", integer_field("Maximum number of results (default 10)")),
-                    ("fuzzy", boolean_field("Enable fuzzy matching (default false)")),
-                ],
-                vec!["query"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_health",
-            command_id: "health.live",
-            description: "Check database health and return runtime statistics.",
-            input_schema: schema(vec![], vec![]),
-        },
-        ToolDef {
-            name: "reddb_graph_traverse",
-            command_id: "graph.traverse",
-            description: "Traverse the graph from a source node using BFS or DFS.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("source", string_field("Source node label to start traversal from")),
-                    ("direction", string_field("Traversal direction: 'outgoing', 'incoming', or 'both' (default 'outgoing')")),
-                    ("max_depth", integer_field("Maximum traversal depth (default 3)")),
-                    ("strategy", string_field("Traversal strategy: 'bfs' or 'dfs' (default 'bfs')")),
-                ],
-                vec!["source"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_graph_shortest_path",
-            command_id: "graph.shortest_path",
-            description: "Find the shortest path between two graph nodes.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("source", string_field("Source node label or ID")),
-                    ("target", string_field("Target node label or ID")),
-                    ("direction", string_field("Edge direction: 'outgoing', 'incoming', or 'both' (default 'outgoing')")),
-                    (
-                        "algorithm",
-                        string_field(
-                            "Path algorithm: 'bfs', 'bidirectional_bfs', 'dijkstra', 'astar', or 'bellman_ford' (default 'bfs')",
-                        ),
-                    ),
-                ],
-                vec!["source", "target"],
-            ),
-        },
+        ),
+    ]));
+    tools.extend([
+        tool(
+            "reddb_collections", "collections.list",
+            "List the names of collections visible to the connected identity.",
+            vec![], &[],
+        ),
+        tool(
+            "reddb_insert_row", "collections.rows.create",
+            "Insert a table row into a collection.",
+            vec![
+                ("collection", s("Target collection name")),
+                ("data", o("Object with field name/value pairs to insert")),
+                ("metadata", o("Optional metadata key/value pairs")),
+            ],
+            &["collection", "data"],
+        ),
+        tool(
+            "reddb_insert_node", "collections.nodes.create",
+            "Insert a graph node into a collection.",
+            vec![
+                ("collection", s("Target collection name")),
+                ("label", s("Node label (identifier)")),
+                ("node_type", s("Optional node type classification")),
+                ("properties", o("Optional node properties as key/value pairs")),
+                ("metadata", o("Optional metadata key/value pairs")),
+            ],
+            &["collection", "label"],
+        ),
+        tool(
+            "reddb_insert_edge", "collections.edges.create",
+            "Insert a graph edge between two nodes.",
+            vec![
+                ("collection", s("Target collection name")),
+                ("label", s("Edge label (relationship type)")),
+                ("from", i("Source node entity ID")),
+                ("to", i("Target node entity ID")),
+                ("weight", n("Optional edge weight (default 1.0)")),
+                ("properties", o("Optional edge properties")),
+                ("metadata", o("Optional metadata key/value pairs")),
+            ],
+            &["collection", "label", "from", "to"],
+        ),
+        tool(
+            "reddb_insert_vector", "collections.vectors.create",
+            "Insert a vector embedding into a collection.",
+            vec![
+                ("collection", s("Target collection name")),
+                ("dense", num_arr("Dense vector (array of floats)")),
+                ("content", s("Optional text content associated with the vector")),
+                ("metadata", o("Optional metadata key/value pairs")),
+            ],
+            &["collection", "dense"],
+        ),
+        tool(
+            "reddb_insert_document", "collections.documents.create",
+            "Insert a JSON document into a collection.",
+            vec![
+                ("collection", s("Target collection name")),
+                ("body", o("JSON document body")),
+                ("metadata", o("Optional metadata key/value pairs")),
+            ],
+            &["collection", "body"],
+        ),
+        tool(
+            "reddb_kv_get", "keyed.v1.kv",
+            "Get a value by key from a key-value collection.",
+            vec![("collection", s("Collection name")), ("key", s("Key to retrieve"))],
+            &["collection", "key"],
+        ),
+        tool(
+            "reddb_kv_set", "keyed.v1.kv",
+            "Set a key-value pair in a collection.",
+            vec![
+                ("collection", s("Collection name")),
+                ("key", s("Key to set")),
+                ("value", any_val("Value to store (string, number, boolean, or null)")),
+                ("tags", str_arr("Optional KV invalidation tags")),
+                ("metadata", o("Optional metadata key/value pairs")),
+            ],
+            &["collection", "key", "value"],
+        ),
+        tool(
+            "reddb_kv_invalidate_tags", "keyed.v1.kv",
+            "Delete every KV entry in a collection tagged with any listed tag.",
+            vec![
+                ("collection", s("Collection name")),
+                ("tags", str_arr("Tags to invalidate")),
+            ],
+            &["collection", "tags"],
+        ),
+        tool(
+            "reddb_config_get", "keyed.v1.config",
+            "Get a Config value without resolving SecretRef targets.",
+            vec![("collection", s("Config collection name")), ("key", s("Config key to retrieve"))],
+            &["collection", "key"],
+        ),
+        tool(
+            "reddb_config_put", "keyed.v1.config",
+            "Set a Config value. TTL and counter operations are not supported for Config.",
+            vec![
+                ("collection", s("Config collection name")),
+                ("key", s("Config key to set")),
+                ("value", any_val("Value to store, or an object when paired with secret_ref")),
+                ("secret_ref", o("Optional { collection, key } Vault SecretRef")),
+                ("tags", str_arr("Optional Config tags")),
+            ],
+            &["collection", "key"],
+        ),
+        tool(
+            "reddb_config_resolve", "keyed.v1.config",
+            "Explicitly resolve a Config SecretRef. Requires the corresponding Vault unseal permission.",
+            vec![("collection", s("Config collection name")), ("key", s("Config key to resolve"))],
+            &["collection", "key"],
+        ),
+        tool(
+            "reddb_vault_get", "keyed.v1.vault",
+            "Get Vault metadata for a secret. Does not return plaintext.",
+            vec![("collection", s("Vault collection name")), ("key", s("Vault key to retrieve metadata for"))],
+            &["collection", "key"],
+        ),
+        tool(
+            "reddb_vault_put", "keyed.v1.vault",
+            "Store a sealed Vault secret. TTL and counter operations are not supported for Vault.",
+            vec![
+                ("collection", s("Vault collection name")),
+                ("key", s("Vault key to set")),
+                ("value", any_val("Secret value to seal")),
+                ("tags", str_arr("Optional Vault tags")),
+            ],
+            &["collection", "key", "value"],
+        ),
+        tool(
+            "reddb_vault_reveal", "keyed.v1.vault",
+            "Explicitly reveal a Vault secret to a caller with vault:reveal permission.",
+            vec![("collection", s("Vault collection name")), ("key", s("Vault key to reveal"))],
+            &["collection", "key"],
+        ),
+        tool(
+            "reddb_vault_unseal", "keyed.v1.vault",
+            "Explicitly unseal a Vault secret and return plaintext to an authorized caller.",
+            vec![("collection", s("Vault collection name")), ("key", s("Vault key to unseal"))],
+            &["collection", "key"],
+        ),
+        tool(
+            "reddb_delete", "collections.entities.delete",
+            "Delete an entity by ID from a collection.",
+            vec![("collection", s("Collection name")), ("id", i("Entity ID to delete"))],
+            &["collection", "id"],
+        ),
+        tool(
+            "reddb_search_vector", "collections.similar",
+            "Search for similar vectors using cosine similarity.",
+            vec![
+                ("collection", s("Collection to search in")),
+                ("vector", num_arr("Query vector (array of floats)")),
+                ("k", i("Number of results to return (default 10)")),
+                ("min_score", n("Minimum similarity score threshold (default 0.0)")),
+            ],
+            &["collection", "vector"],
+        ),
+        tool(
+            "reddb_search_text", "query.text_search",
+            "Full-text search across collections.",
+            vec![
+                ("query", s("Search query string")),
+                ("collections", str_arr("Optional list of collections to search")),
+                ("limit", i("Maximum number of results (default 10)")),
+                ("fuzzy", b("Enable fuzzy matching (default false)")),
+            ],
+            &["query"],
+        ),
+        tool(
+            "reddb_health", "health.live",
+            "Check database health and return runtime statistics.",
+            vec![], &[],
+        ),
+        tool(
+            "reddb_graph_traverse", "graph.traverse",
+            "Traverse the graph from a source node using BFS or DFS.",
+            vec![
+                ("source", s("Source node label to start traversal from")),
+                ("direction", s("Traversal direction: 'outgoing', 'incoming', or 'both' (default 'outgoing')")),
+                ("max_depth", i("Maximum traversal depth (default 3)")),
+                ("strategy", s("Traversal strategy: 'bfs' or 'dfs' (default 'bfs')")),
+            ],
+            &["source"],
+        ),
+        tool(
+            "reddb_graph_shortest_path", "graph.shortest_path",
+            "Find the shortest path between two graph nodes.",
+            vec![
+                ("source", s("Source node label or ID")),
+                ("target", s("Target node label or ID")),
+                ("direction", s("Edge direction: 'outgoing', 'incoming', or 'both' (default 'outgoing')")),
+                ("algorithm", s("Path algorithm: 'bfs', 'bidirectional_bfs', 'dijkstra', 'astar', or 'bellman_ford' (default 'bfs')")),
+            ],
+            &["source", "target"],
+        ),
         // Auth tools
-        ToolDef {
-            name: "reddb_auth_bootstrap",
-            command_id: "auth.bootstrap",
-            description: "Bootstrap the first admin user. Only works when no users exist yet. Returns the admin user and an API key.",
-            input_schema: schema(
-                vec![
-                    ("username", "string", "Admin username"),
-                    ("password", "string", "Admin password"),
-                ],
-                vec!["username", "password"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_auth_create_user",
-            command_id: "auth.users.create",
-            description: "Create a new database user with a role (admin, write, or read).",
-            input_schema: schema(
-                vec![
-                    ("username", "string", "Username for the new user"),
-                    ("password", "string", "Password for the new user"),
-                    ("role", "string", "Role: 'admin', 'write', or 'read'"),
-                ],
-                vec!["username", "password", "role"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_auth_login",
-            command_id: "auth.login",
-            description: "Login with username and password. Returns a session token.",
-            input_schema: schema(
-                vec![
-                    ("username", "string", "Username"),
-                    ("password", "string", "Password"),
-                ],
-                vec!["username", "password"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_auth_create_api_key",
-            command_id: "auth.api_keys.create",
-            description: "Create a persistent API key for a user.",
-            input_schema: schema(
-                vec![
-                    ("username", "string", "Username to create the key for"),
-                    ("name", "string", "Human-readable label for the key"),
-                    ("role", "string", "Role for this key: 'admin', 'write', or 'read'"),
-                ],
-                vec!["username", "name", "role"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_auth_list_users",
-            command_id: "auth.users.list",
-            description: "List all database users and their roles.",
-            input_schema: schema(vec![], vec![]),
-        },
+        tool(
+            "reddb_auth_bootstrap", "auth.bootstrap",
+            "Bootstrap the first admin user. Only works when no users exist yet. Returns the admin user and an API key.",
+            vec![("username", s("Admin username")), ("password", s("Admin password"))],
+            &["username", "password"],
+        ),
+        tool(
+            "reddb_auth_create_user", "auth.users.create",
+            "Create a new database user with a role (admin, write, or read).",
+            vec![
+                ("username", s("Username for the new user")),
+                ("password", s("Password for the new user")),
+                ("role", s("Role: 'admin', 'write', or 'read'")),
+            ],
+            &["username", "password", "role"],
+        ),
+        tool(
+            "reddb_auth_login", "auth.login",
+            "Login with username and password. Returns a session token.",
+            vec![("username", s("Username")), ("password", s("Password"))],
+            &["username", "password"],
+        ),
+        tool(
+            "reddb_auth_create_api_key", "auth.api_keys.create",
+            "Create a persistent API key for a user.",
+            vec![
+                ("username", s("Username to create the key for")),
+                ("name", s("Human-readable label for the key")),
+                ("role", s("Role for this key: 'admin', 'write', or 'read'")),
+            ],
+            &["username", "name", "role"],
+        ),
+        tool(
+            "reddb_auth_list_users", "auth.users.list",
+            "List all database users and their roles.",
+            vec![], &[],
+        ),
         // Update / Scan tools
-        ToolDef {
-            name: "reddb_update",
-            command_id: "collections.entities.patch",
-            description: "Update entities in a collection matching a filter.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("collection", string_field("Collection name")),
-                    ("set", object_field("Key-value pairs to update")),
-                    (
-                        "where_filter",
-                        string_field(
-                            "SQL WHERE clause (e.g., \"age > 21\"). Required unless allow_all is true.",
-                        ),
-                    ),
-                    (
-                        "allow_all",
-                        boolean_field(
-                            "Set true to intentionally update every entity in the collection when where_filter is omitted.",
-                        ),
-                    ),
-                ],
-                vec!["collection", "set"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_scan",
-            command_id: "collections.scan",
-            description: "Scan entities from a collection with pagination.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("collection", string_field("Collection to scan")),
-                    ("limit", integer_field("Maximum number of results (default 10)")),
-                    ("offset", integer_field("Number of records to skip (default 0)")),
-                ],
-                vec!["collection"],
-            ),
-        },
+        tool(
+            "reddb_update", "collections.entities.patch",
+            "Update entities in a collection matching a filter.",
+            vec![
+                ("collection", s("Collection name")),
+                ("set", o("Key-value pairs to update")),
+                ("where_filter", s("SQL WHERE clause (e.g., \"age > 21\"). Required unless allow_all is true.")),
+                ("allow_all", b("Set true to intentionally update every entity in the collection when where_filter is omitted.")),
+            ],
+            &["collection", "set"],
+        ),
+        tool(
+            "reddb_scan", "collections.scan",
+            "Scan entities from a collection with pagination.",
+            vec![
+                ("collection", s("Collection to scan")),
+                ("limit", i("Maximum number of results (default 10)")),
+                ("offset", i("Number of records to skip (default 0)")),
+            ],
+            &["collection"],
+        ),
         // Graph analytics tools
-        ToolDef {
-            name: "reddb_graph_centrality",
-            command_id: "graph.analytics.centrality",
-            description: "Compute centrality scores for graph nodes. Algorithms: degree, closeness, betweenness, eigenvector, pagerank.",
-            input_schema: schema_with_nested(
-                vec![(
-                    "algorithm",
-                    string_field(
-                        "Centrality algorithm: 'degree', 'closeness', 'betweenness', 'eigenvector', 'pagerank'",
-                    ),
-                )],
-                vec!["algorithm"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_graph_community",
-            command_id: "graph.analytics.community",
-            description: "Detect communities in the graph. Algorithms: label_propagation, louvain.",
-            input_schema: schema_with_nested(
-                vec![
-                    (
-                        "algorithm",
-                        string_field(
-                            "Community detection algorithm: 'label_propagation' or 'louvain'",
-                        ),
-                    ),
-                    (
-                        "max_iterations",
-                        integer_field("Maximum iterations (default 100)"),
-                    ),
-                ],
-                vec!["algorithm"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_graph_components",
-            command_id: "graph.analytics.components",
-            description: "Find connected components in the graph.",
-            input_schema: schema_with_nested(
-                vec![(
-                    "mode",
-                    string_field(
-                        "Component mode: 'weakly_connected' or 'strongly_connected' (default 'weakly_connected')",
-                    ),
-                )],
-                vec![],
-            ),
-        },
-        ToolDef {
-            name: "reddb_graph_cycles",
-            command_id: "graph.analytics.cycles",
-            description: "Detect cycles in the graph.",
-            input_schema: schema_with_nested(
-                vec![
-                    (
-                        "max_length",
-                        integer_field("Maximum cycle length (default 10)"),
-                    ),
-                    (
-                        "max_cycles",
-                        integer_field("Maximum number of cycles to return (default 100)"),
-                    ),
-                ],
-                vec![],
-            ),
-        },
-        ToolDef {
-            name: "reddb_graph_clustering",
-            command_id: "graph.analytics.clustering",
-            description: "Compute clustering coefficient for the graph.",
-            input_schema: schema(vec![], vec![]),
-        },
+        tool(
+            "reddb_graph_centrality", "graph.analytics.centrality",
+            "Compute centrality scores for graph nodes. Algorithms: degree, closeness, betweenness, eigenvector, pagerank.",
+            vec![("algorithm", s("Centrality algorithm: 'degree', 'closeness', 'betweenness', 'eigenvector', 'pagerank'"))],
+            &["algorithm"],
+        ),
+        tool(
+            "reddb_graph_community", "graph.analytics.community",
+            "Detect communities in the graph. Algorithms: label_propagation, louvain.",
+            vec![
+                ("algorithm", s("Community detection algorithm: 'label_propagation' or 'louvain'")),
+                ("max_iterations", i("Maximum iterations (default 100)")),
+            ],
+            &["algorithm"],
+        ),
+        tool(
+            "reddb_graph_components", "graph.analytics.components",
+            "Find connected components in the graph.",
+            vec![("mode", s("Component mode: 'weakly_connected' or 'strongly_connected' (default 'weakly_connected')"))],
+            &[],
+        ),
+        tool(
+            "reddb_graph_cycles", "graph.analytics.cycles",
+            "Detect cycles in the graph.",
+            vec![
+                ("max_length", i("Maximum cycle length (default 10)")),
+                ("max_cycles", i("Maximum number of cycles to return (default 100)")),
+            ],
+            &[],
+        ),
+        tool(
+            "reddb_graph_clustering", "graph.analytics.clustering",
+            "Compute clustering coefficient for the graph.",
+            vec![], &[],
+        ),
         // DDL tools
-        ToolDef {
-            name: "reddb_create_collection",
-            command_id: "collections.create",
-            description: "Create a new collection (table) in the database.",
-            input_schema: schema(
-                vec![("name", "string", "Collection name to create")],
-                vec!["name"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_drop_collection",
-            command_id: "collections.drop",
-            description: "Drop (delete) a collection from the database.",
-            input_schema: schema(
-                vec![("name", "string", "Collection name to drop")],
-                vec!["name"],
-            ),
-        },
-        // RQL knowledge tools (ADR 0061): parse a submitted query through the
-        // real `reddb-io-rql` parser so an agent learns the dialect by
-        // submitting, not by guessing.
-        ToolDef {
-            name: "reddb_rql_validate",
-            command_id: "query.contract",
-            description: "Validate an RQL (RedDB Query Language) string by parsing it with the real reddb-io-rql parser. Returns `{ valid: true, statement }` with the statement kind on success, or `{ valid: false, error }` with a structured diagnostic (message, line, column, offset, kind, expected) on failure. Submit a query to learn the dialect instead of guessing.",
-            input_schema: schema(
-                vec![("rql", "string", "RQL query string to validate")],
-                vec!["rql"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_rql_explain",
-            command_id: "query.explain",
-            description: "Explain an RQL (RedDB Query Language) string: parse it with the real reddb-io-rql parser and, when valid, also return its AST and the optimizer plan (`ast`, `optimized_ast`, `applied_passes`). Invalid input returns the same structured diagnostic as reddb_rql_validate with no AST/plan.",
-            input_schema: schema(
-                vec![("rql", "string", "RQL query string to parse and explain")],
-                vec!["rql"],
-            ),
-        },
-        // Type knowledge tool (ADR 0061): answer a type/cast lookup from the
-        // generated reddb-io-types catalog.
-        ToolDef {
-            name: "reddb_type_of",
-            command_id: "catalog.snapshot",
-            description: "Look up a RedDB value type from the generated `reddb-io-types` catalog. Given either a type name (`type`, e.g. \"INTEGER\" or the SQL alias \"int\") or a literal JSON value (`value`, e.g. 42 or true), returns the canonical type, its coercion category, the casts available out of it, and the operator overloads that accept it. Provide exactly one of `type` or `value`; `type` wins if both are given.\n\nThe answer is read live from the engine's function/operator/cast catalogs — it never drifts from the type system.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("type", string_field("Type name to look up: a canonical RedDB type (e.g. \"INTEGER\", \"TEXT\") or a common SQL alias (e.g. \"int\", \"string\"), case-insensitive.")),
-                    ("value", {
-                        let mut f = Map::new();
-                        f.insert("description".to_string(), JsonValue::String("A literal JSON value (null, boolean, number, string, array, or object) whose canonical type to look up. Used only when `type` is omitted.".to_string()));
-                        f.insert(
-                            "anyOf".to_string(),
-                            JsonValue::Array(vec![
-                                type_field("null"),
-                                type_field("boolean"),
-                                type_field("number"),
-                                type_field("string"),
-                                type_field("array"),
-                                type_field("object"),
-                            ]),
-                        );
-                        JsonValue::Object(f)
-                    }),
-                ],
-                vec![],
-            ),
-        },
-        // Connection knowledge tool (ADR 0061): project the canonical
-        // reddb-wire connection-string parser into agent-readable transport
-        // and topology facts.
-        ToolDef {
-            name: "reddb_explain_connection",
-            command_id: "ops.capabilities",
-            description: "Decode a RedDB connection URI with the canonical `reddb-io-wire` parser and return its scheme, transport, mode (`embedded` or `remote`), topology, and normalized target details. Use this to learn the scheme dispatch: `memory://` is embedded ephemeral, `file://` is embedded persisted, `red://` / `reds://` are remote RedWire, and `grpc://` / `http(s)://` are remote non-RedWire transports.",
-            input_schema: schema(
-                vec![(
-                    "uri",
-                    "string",
-                    "Connection URI to explain, e.g. memory://, file:///data.rdb, reds://host, grpc://host, or https://host",
-                )],
-                vec!["uri"],
-            ),
-        },
-        // VCS sandbox tools: Git-style branching, checkpoints, and merges so
-        // AI agents can safely isolate and verify schema or data changes.
-        ToolDef {
-            name: "reddb_vcs_status",
-            command_id: "query.execute",
-            description: "Inspect the current VCS working-set status (HEAD ref, commit hash, detached flag, staged/working change counts, and unresolved merge conflicts).",
-            input_schema: schema(vec![], vec![]),
-        },
-        ToolDef {
-            name: "reddb_vcs_branches",
-            command_id: "query.execute",
-            description: "List all VCS branches (`refs/heads/*`) with their target commit hashes and protection status.",
-            input_schema: schema(vec![], vec![]),
-        },
-        ToolDef {
-            name: "reddb_vcs_branch_create",
-            command_id: "query.execute",
-            description: "Create a new VCS branch to isolate agent experiments or migrations before merging.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("name", string_field("Branch name to create (e.g. 'agent-experiment')")),
-                    (
-                        "from",
-                        string_field("Optional base ref or commit hash (defaults to current HEAD)"),
-                    ),
-                ],
-                vec!["name"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_vcs_checkout",
-            command_id: "query.execute",
-            description: "Switch the current working set to a branch, tag, or commit hash.",
-            input_schema: schema_with_nested(
-                vec![
-                    (
-                        "target",
-                        string_field("Branch name, `refs/tags/<tag>`, or commit hash to check out"),
-                    ),
-                    (
-                        "force",
-                        boolean_field("Force checkout even with uncommitted working-set changes (default false)"),
-                    ),
-                ],
-                vec!["target"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_vcs_checkpoint",
-            command_id: "query.execute",
-            description: "Create a VCS checkpoint commit recording the current working set.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("message", string_field("Commit / checkpoint message")),
-                    (
-                        "author",
-                        string_field("Optional author name (default 'reddb-mcp')"),
-                    ),
-                    (
-                        "allow_empty",
-                        boolean_field("Allow creating a checkpoint when no changes are staged (default false)"),
-                    ),
-                ],
-                vec!["message"],
-            ),
-        },
-        ToolDef {
-            name: "reddb_vcs_merge",
-            command_id: "query.execute",
-            description: "Merge a source branch or commit into the current HEAD. Defaults to `abort_on_conflict: true` so conflicting merges fail cleanly without leaving partial state.",
-            input_schema: schema_with_nested(
-                vec![
-                    ("branch", string_field("Source branch name or commit hash to merge into HEAD")),
-                    ("message", string_field("Optional custom merge commit message")),
-                    (
-                        "abort_on_conflict",
-                        boolean_field("Abort cleanly on merge conflict instead of leaving conflict shadow docs (default true)"),
-                    ),
-                ],
-                vec!["branch"],
-            ),
-        },
+        tool(
+            "reddb_create_collection", "collections.create",
+            "Create a new collection (table) in the database.",
+            vec![("name", s("Collection name to create"))],
+            &["name"],
+        ),
+        tool(
+            "reddb_drop_collection", "collections.drop",
+            "Drop (delete) a collection from the database.",
+            vec![("name", s("Collection name to drop"))],
+            &["name"],
+        ),
+        // Knowledge tools (ADR 0061)
+        tool(
+            "reddb_rql_validate", "query.contract",
+            "Validate an RQL (RedDB Query Language) string by parsing it with the real reddb-io-rql parser. Returns `{ valid: true, statement }` with the statement kind on success, or `{ valid: false, error }` with a structured diagnostic (message, line, column, offset, kind, expected) on failure. Submit a query to learn the dialect instead of guessing.",
+            vec![("rql", s("RQL query string to validate"))],
+            &["rql"],
+        ),
+        tool(
+            "reddb_rql_explain", "query.explain",
+            "Explain an RQL (RedDB Query Language) string: parse it with the real reddb-io-rql parser and, when valid, also return its AST and the optimizer plan (`ast`, `optimized_ast`, `applied_passes`). Invalid input returns the same structured diagnostic as reddb_rql_validate with no AST/plan.",
+            vec![("rql", s("RQL query string to parse and explain"))],
+            &["rql"],
+        ),
+        tool(
+            "reddb_type_of", "catalog.snapshot",
+            "Look up a RedDB value type from the generated `reddb-io-types` catalog. Given either a type name (`type`, e.g. \"INTEGER\" or the SQL alias \"int\") or a literal JSON value (`value`, e.g. 42 or true), returns the canonical type, its coercion category, the casts available out of it, and the operator overloads that accept it. Provide exactly one of `type` or `value`; `type` wins if both are given.\n\nThe answer is read live from the engine's function/operator/cast catalogs — it never drifts from the type system.",
+            vec![
+                ("type", s("Type name to look up: a canonical RedDB type (e.g. \"INTEGER\", \"TEXT\") or a common SQL alias (e.g. \"int\", \"string\"), case-insensitive.")),
+                ("value", any_of_json),
+            ],
+            &[],
+        ),
+        tool(
+            "reddb_explain_connection", "ops.capabilities",
+            "Decode a RedDB connection URI with the canonical `reddb-io-wire` parser and return its scheme, transport, mode (`embedded` or `remote`), topology, and normalized target details. Use this to learn the scheme dispatch: `memory://` is embedded ephemeral, `file://` is embedded persisted, `red://` / `reds://` are remote RedWire, and `grpc://` / `http(s)://` are remote non-RedWire transports.",
+            vec![("uri", s("Connection URI to explain, e.g. memory://, file:///data.rdb, reds://host, grpc://host, or https://host"))],
+            &["uri"],
+        ),
+        // VCS sandbox tools
+        tool(
+            "reddb_vcs_status", "query.execute",
+            "Inspect the current VCS working-set status (HEAD ref, commit hash, detached flag, staged/working change counts, and unresolved merge conflicts).",
+            vec![], &[],
+        ),
+        tool(
+            "reddb_vcs_branches", "query.execute",
+            "List all VCS branches (`refs/heads/*`) with their target commit hashes and protection status.",
+            vec![], &[],
+        ),
+        tool(
+            "reddb_vcs_branch_create", "query.execute",
+            "Create a new VCS branch to isolate agent experiments or migrations before merging.",
+            vec![
+                ("name", s("Branch name to create (e.g. 'agent-experiment')")),
+                ("from", s("Optional base ref or commit hash (defaults to current HEAD)")),
+            ],
+            &["name"],
+        ),
+        tool(
+            "reddb_vcs_checkout", "query.execute",
+            "Switch the current working set to a branch, tag, or commit hash.",
+            vec![
+                ("target", s("Branch name, `refs/tags/<tag>`, or commit hash to check out")),
+                ("force", b("Force checkout even with uncommitted working-set changes (default false)")),
+            ],
+            &["target"],
+        ),
+        tool(
+            "reddb_vcs_checkpoint", "query.execute",
+            "Create a VCS checkpoint commit recording the current working set.",
+            vec![
+                ("message", s("Commit / checkpoint message")),
+                ("author", s("Optional author name (default 'reddb-mcp')")),
+                ("allow_empty", b("Allow creating a checkpoint when no changes are staged (default false)")),
+            ],
+            &["message"],
+        ),
+        tool(
+            "reddb_vcs_merge", "query.execute",
+            "Merge a source branch or commit into the current HEAD. Defaults to `abort_on_conflict: true` so conflicting merges fail cleanly without leaving partial state.",
+            vec![
+                ("branch", s("Source branch name or commit hash to merge into HEAD")),
+                ("message", s("Optional custom merge commit message")),
+                ("abort_on_conflict", b("Abort cleanly on merge conflict instead of leaving conflict shadow docs (default true)")),
+            ],
+            &["branch"],
+        ),
     ]);
     tools
 }
@@ -1047,10 +706,51 @@ pub fn all_tools() -> Vec<ToolDef> {
 mod tests {
     use super::*;
 
+    fn assert_tool_schema(
+        name: &str,
+        expected_props: &[&str],
+        required: &[&str],
+        optional: &[&str],
+    ) -> Map<String, JsonValue> {
+        let tools = all_tools();
+        let tool = tools
+            .into_iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("{name} registered"));
+        let props = tool
+            .input_schema
+            .get("properties")
+            .and_then(|v| v.as_object())
+            .unwrap()
+            .clone();
+        for prop in expected_props {
+            assert!(props.contains_key(*prop), "{name} missing property {prop}");
+        }
+        let req_strs: Vec<&str> = tool
+            .input_schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for req in required {
+            assert!(req_strs.contains(req), "{name} missing required {req}");
+        }
+        assert_eq!(req_strs.len(), required.len(), "{name} required count mismatch");
+        for opt in optional {
+            assert!(!req_strs.contains(opt), "{name} should not require {opt}");
+        }
+        if required.is_empty() && optional.is_empty() && expected_props.is_empty() {
+            assert!(props.is_empty(), "{name} should have no properties");
+        }
+        props
+    }
+
     #[test]
     fn embedded_identity_authorizes_the_full_tool_catalog() {
         for tool in all_tools() {
-            authorize_tool(&tool.name, McpIdentityPosture::EmbeddedImplicitAdmin)
+            authorize_tool(tool.name, McpIdentityPosture::EmbeddedImplicitAdmin)
                 .unwrap_or_else(|err| panic!("embedded tool {} was denied: {err}", tool.name));
         }
         authorize_tool(
@@ -1064,31 +764,12 @@ mod tests {
     fn tool_descriptors_document_catalog_authorization_posture() {
         for tool in all_tools() {
             let description = tool.descriptor_description();
-            assert!(
-                description.contains("Embedded/local mode runs as implicit admin"),
-                "embedded posture missing from {}: {}",
-                tool.name,
-                description
-            );
-            assert!(
-                description.contains("Remote mode requires credentials"),
-                "remote posture missing from {}: {}",
-                tool.name,
-                description
-            );
-            assert!(
-                description.contains(tool.command_id),
-                "canonical command id {} missing from {} descriptor",
-                tool.command_id,
-                tool.name
-            );
+            assert!(description.contains("Embedded/local mode runs as implicit admin"), "embedded posture missing from {}: {}", tool.name, description);
+            assert!(description.contains("Remote mode requires credentials"), "remote posture missing from {}: {}", tool.name, description);
+            assert!(description.contains(tool.command_id), "canonical command id {} missing from {} descriptor", tool.command_id, tool.name);
         }
-
         let ask = ask_descriptor();
-        let ask_description = ask
-            .get("description")
-            .and_then(JsonValue::as_str)
-            .expect("reddb.ask description");
+        let ask_description = ask.get("description").and_then(JsonValue::as_str).expect("reddb.ask description");
         assert!(ask_description.contains("Embedded/local mode runs as implicit admin"));
         assert!(ask_description.contains("Remote mode requires credentials"));
         assert!(ask_description.contains("ai.ask"));
@@ -1099,89 +780,30 @@ mod tests {
         let tools = all_tools();
         assert!(tools.len() >= 24);
         let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
-        assert!(names.contains(&"reddb_query"));
-        assert!(names.contains(&"reddb_collections"));
-        assert!(names.contains(&"reddb_insert_row"));
-        assert!(names.contains(&"reddb_insert_node"));
-        assert!(names.contains(&"reddb_insert_edge"));
-        assert!(names.contains(&"reddb_insert_vector"));
-        assert!(names.contains(&"reddb_insert_document"));
-        assert!(names.contains(&"reddb_kv_get"));
-        assert!(names.contains(&"reddb_kv_set"));
-        assert!(names.contains(&"reddb_config_get"));
-        assert!(names.contains(&"reddb_config_put"));
-        assert!(names.contains(&"reddb_config_resolve"));
-        assert!(names.contains(&"reddb_vault_get"));
-        assert!(names.contains(&"reddb_vault_put"));
-        assert!(names.contains(&"reddb_vault_reveal"));
-        assert!(names.contains(&"reddb_vault_unseal"));
-        assert!(names.contains(&"reddb_delete"));
-        assert!(names.contains(&"reddb_search_vector"));
-        assert!(names.contains(&"reddb_search_text"));
-        assert!(names.contains(&"reddb_health"));
-        assert!(names.contains(&"reddb_graph_traverse"));
-        assert!(names.contains(&"reddb_graph_shortest_path"));
-        // New tools
-        assert!(names.contains(&"reddb_update"));
-        assert!(names.contains(&"reddb_scan"));
-        assert!(names.contains(&"reddb_graph_centrality"));
-        assert!(names.contains(&"reddb_graph_community"));
-        assert!(names.contains(&"reddb_graph_components"));
-        assert!(names.contains(&"reddb_graph_cycles"));
-        assert!(names.contains(&"reddb_graph_clustering"));
-        assert!(names.contains(&"reddb_create_collection"));
-        assert!(names.contains(&"reddb_drop_collection"));
-        // RQL knowledge tools (ADR 0061).
-        assert!(names.contains(&"reddb_rql_validate"));
-        assert!(names.contains(&"reddb_rql_explain"));
-        // Type knowledge tool (ADR 0061).
-        assert!(names.contains(&"reddb_type_of"));
-        // Connection knowledge tool (ADR 0061).
-        assert!(names.contains(&"reddb_explain_connection"));
+        for expected in [
+            "reddb_query", "reddb_collections", "reddb_insert_row", "reddb_insert_node",
+            "reddb_insert_edge", "reddb_insert_vector", "reddb_insert_document",
+            "reddb_kv_get", "reddb_kv_set", "reddb_config_get", "reddb_config_put",
+            "reddb_config_resolve", "reddb_vault_get", "reddb_vault_put", "reddb_vault_reveal",
+            "reddb_vault_unseal", "reddb_delete", "reddb_search_vector", "reddb_search_text",
+            "reddb_health", "reddb_graph_traverse", "reddb_graph_shortest_path",
+            "reddb_update", "reddb_scan", "reddb_graph_centrality", "reddb_graph_community",
+            "reddb_graph_components", "reddb_graph_cycles", "reddb_graph_clustering",
+            "reddb_create_collection", "reddb_drop_collection", "reddb_rql_validate",
+            "reddb_rql_explain", "reddb_type_of", "reddb_explain_connection",
+        ] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
     }
 
     #[test]
     fn test_rql_validate_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_rql_validate")
-            .expect("reddb_rql_validate registered");
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
-        assert!(props.contains_key("rql"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"rql"));
+        assert_tool_schema("reddb_rql_validate", &["rql"], &["rql"], &[]);
     }
 
     #[test]
     fn test_rql_explain_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_rql_explain")
-            .expect("reddb_rql_explain registered");
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
-        assert!(props.contains_key("rql"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"rql"));
+        assert_tool_schema("reddb_rql_explain", &["rql"], &["rql"], &[]);
     }
 
     #[test]
@@ -1198,256 +820,65 @@ mod tests {
 
     #[test]
     fn test_query_tool_schema_exposes_optional_params_array() {
-        let tools = all_tools();
-        let tool = tools.iter().find(|t| t.name == "reddb_query").unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
+        let props = assert_tool_schema("reddb_query", &["sql", "params"], &["sql"], &["params"]);
         let params = props.get("params").and_then(|v| v.as_object()).unwrap();
         assert_eq!(params.get("type").and_then(|v| v.as_str()), Some("array"));
-        let accepted_param_types = params
+        let accepted = params
             .get("items")
             .and_then(|v| v.get("anyOf"))
             .and_then(|v| v.as_array())
             .expect("query params enumerate the supported JSON value types");
-        assert_eq!(accepted_param_types.len(), 6);
-
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"sql"));
-        assert!(!required_strs.contains(&"params"));
+        assert_eq!(accepted.len(), 6);
     }
 
     #[test]
     fn test_update_tool_schema() {
-        let tools = all_tools();
-        let tool = tools.iter().find(|t| t.name == "reddb_update").unwrap();
-        assert_eq!(tool.name, "reddb_update");
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
-        assert!(props.contains_key("collection"));
-        assert!(props.contains_key("set"));
-        assert!(props.contains_key("where_filter"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"collection"));
-        assert!(required_strs.contains(&"set"));
-        assert!(!required_strs.contains(&"where_filter"));
+        assert_tool_schema("reddb_update", &["collection", "set", "where_filter"], &["collection", "set"], &["where_filter"]);
     }
 
     #[test]
     fn test_scan_tool_schema() {
-        let tools = all_tools();
-        let tool = tools.iter().find(|t| t.name == "reddb_scan").unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
-        assert!(props.contains_key("collection"));
-        assert!(props.contains_key("limit"));
-        assert!(props.contains_key("offset"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"collection"));
-        // limit and offset are optional
-        assert!(!required_strs.contains(&"limit"));
-        assert!(!required_strs.contains(&"offset"));
+        assert_tool_schema("reddb_scan", &["collection", "limit", "offset"], &["collection"], &["limit", "offset"]);
     }
 
     #[test]
     fn test_graph_centrality_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_graph_centrality")
-            .unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
-        assert!(props.contains_key("algorithm"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"algorithm"));
+        assert_tool_schema("reddb_graph_centrality", &["algorithm"], &["algorithm"], &[]);
     }
 
     #[test]
     fn test_graph_community_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_graph_community")
-            .unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
-        assert!(props.contains_key("algorithm"));
-        assert!(props.contains_key("max_iterations"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"algorithm"));
-        assert!(!required_strs.contains(&"max_iterations"));
+        assert_tool_schema("reddb_graph_community", &["algorithm", "max_iterations"], &["algorithm"], &["max_iterations"]);
     }
 
     #[test]
     fn test_graph_components_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_graph_components")
-            .unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
-        assert!(props.contains_key("mode"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        // mode is optional (has default)
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.is_empty());
+        assert_tool_schema("reddb_graph_components", &["mode"], &[], &["mode"]);
     }
 
     #[test]
     fn test_graph_cycles_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_graph_cycles")
-            .unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
-        assert!(props.contains_key("max_length"));
-        assert!(props.contains_key("max_cycles"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        // All optional
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.is_empty());
+        assert_tool_schema("reddb_graph_cycles", &["max_length", "max_cycles"], &[], &["max_length", "max_cycles"]);
     }
 
     #[test]
     fn test_graph_clustering_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_graph_clustering")
-            .unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
-        // No required properties - takes no arguments
-        assert!(props.is_empty());
+        assert_tool_schema("reddb_graph_clustering", &[], &[], &[]);
     }
 
     #[test]
     fn test_create_collection_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_create_collection")
-            .unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
-        assert!(props.contains_key("name"));
-        let name_type = props
-            .get("name")
-            .and_then(|v| v.get("type"))
-            .and_then(|v| v.as_str());
-        assert_eq!(name_type, Some("string"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"name"));
+        let props = assert_tool_schema("reddb_create_collection", &["name"], &["name"], &[]);
+        assert_eq!(props.get("name").and_then(|v| v.get("type")).and_then(|v| v.as_str()), Some("string"));
     }
 
     #[test]
     fn test_drop_collection_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_drop_collection")
-            .unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
-        assert!(props.contains_key("name"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"name"));
+        assert_tool_schema("reddb_drop_collection", &["name"], &["name"], &[]);
     }
 
     #[test]
     fn test_type_of_tool_schema() {
-        let tools = all_tools();
-        let tool = tools.iter().find(|t| t.name == "reddb_type_of").unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
-        // Accepts either a type name or a literal value; neither is required so
-        // the handler can validate "exactly one of" and surface a clear error.
-        assert!(props.contains_key("type"));
-        assert!(props.contains_key("value"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        assert!(required.is_empty());
+        assert_tool_schema("reddb_type_of", &["type", "value"], &[], &["type", "value"]);
     }
 }

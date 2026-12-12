@@ -42,6 +42,7 @@
 //!   `e2e_ask_search_conformance` already exercises for the full ASK
 //!   path.
 
+use crate::support::exec_ok as exec;
 use reddb::application::SearchContextInput;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -50,11 +51,6 @@ use super::support::PersistentRuntime;
 
 fn open_rt() -> PersistentRuntime {
     super::support::persistent_test_runtime("issue-557-ask-context")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 fn seed_multi_model(rt: &RedDBRuntime) {

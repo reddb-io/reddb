@@ -174,43 +174,26 @@ impl FsProfile {
         let trimmed = name.trim();
         let lower = trimmed.to_ascii_lowercase();
         let kind = if is_remote {
-            if lower.contains("nfs") {
-                FsKind::Nfs
-            } else {
-                FsKind::Smb
-            }
-        } else if lower == "ntfs" {
-            FsKind::Ntfs
-        } else if lower == "refs" {
-            FsKind::ReFs
-        } else if lower == "fat32" || lower == "fat" || lower == "msdos" || lower == "vfat" {
-            FsKind::Fat32
-        } else if lower == "exfat" {
-            FsKind::ExFat
-        } else if lower == "apfs" {
-            FsKind::Apfs
-        } else if lower == "hfs" || lower == "hfs+" || lower == "hfsplus" {
-            FsKind::HfsPlus
-        } else if lower.starts_with("ext") {
-            FsKind::Ext4
-        } else if lower == "xfs" {
-            FsKind::Xfs
-        } else if lower == "btrfs" {
-            FsKind::Btrfs
-        } else if lower == "zfs" {
-            FsKind::Zfs
-        } else if lower == "nfs" || lower == "nfs4" {
-            FsKind::Nfs
-        } else if lower == "smbfs" || lower == "cifs" || lower == "smb" || lower == "smb2" {
-            FsKind::Smb
-        } else if lower == "tmpfs" || lower == "ramfs" {
-            FsKind::Tmpfs
-        } else if lower == "overlay" || lower == "overlayfs" {
-            FsKind::OverlayFs
-        } else if lower.starts_with("fuse") {
-            FsKind::Fuse
+            if lower.contains("nfs") { FsKind::Nfs } else { FsKind::Smb }
         } else {
-            FsKind::Unknown
+            match lower.as_str() {
+                "ntfs" => FsKind::Ntfs,
+                "refs" => FsKind::ReFs,
+                "fat32" | "fat" | "msdos" | "vfat" => FsKind::Fat32,
+                "exfat" => FsKind::ExFat,
+                "apfs" => FsKind::Apfs,
+                "hfs" | "hfs+" | "hfsplus" => FsKind::HfsPlus,
+                "xfs" => FsKind::Xfs,
+                "btrfs" => FsKind::Btrfs,
+                "zfs" => FsKind::Zfs,
+                "nfs" | "nfs4" => FsKind::Nfs,
+                "smbfs" | "cifs" | "smb" | "smb2" => FsKind::Smb,
+                "tmpfs" | "ramfs" => FsKind::Tmpfs,
+                "overlay" | "overlayfs" => FsKind::OverlayFs,
+                s if s.starts_with("ext") => FsKind::Ext4,
+                s if s.starts_with("fuse") => FsKind::Fuse,
+                _ => FsKind::Unknown,
+            }
         };
         Self::from_kind(kind, trimmed, physical_sector_bytes)
     }

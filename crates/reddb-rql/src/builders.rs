@@ -1,6 +1,13 @@
 use super::*;
 use crate::sql_lowering::{filter_to_expr, projection_to_select_item};
 
+fn and_filter(slot: &mut Option<Filter>, filter: Filter) {
+    *slot = Some(match slot.take() {
+        Some(existing) => existing.and(filter),
+        None => filter,
+    });
+}
+
 pub struct TableQueryBuilder {
     query: TableQuery,
 }
@@ -47,10 +54,7 @@ impl TableQueryBuilder {
             Some(existing) => Expr::binop(BinOp::And, existing, f_expr),
             None => f_expr,
         });
-        self.query.filter = Some(match self.query.filter.take() {
-            Some(existing) => existing.and(f),
-            None => f,
-        });
+        and_filter(&mut self.query.filter, f);
         self
     }
 
@@ -72,84 +76,33 @@ impl TableQueryBuilder {
         self
     }
 
+    fn join_right(self, right: QueryExpr, on: JoinCondition) -> JoinQueryBuilder {
+        JoinQueryBuilder::new(QueryExpr::Table(self.query), right, on)
+    }
+
     /// Join with a graph pattern
     pub fn join_graph(self, pattern: GraphPattern, on: JoinCondition) -> JoinQueryBuilder {
-        JoinQueryBuilder {
-            left: QueryExpr::Table(self.query),
-            right: QueryExpr::Graph(GraphQuery::new(pattern)),
-            on,
-            join_type: JoinType::Inner,
-            filter: None,
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-            return_items: Vec::new(),
-            return_: Vec::new(),
-        }
+        self.join_right(QueryExpr::Graph(GraphQuery::new(pattern)), on)
     }
 
     /// Join with another table source
     pub fn join_table(self, table: &str, on: JoinCondition) -> JoinQueryBuilder {
-        JoinQueryBuilder {
-            left: QueryExpr::Table(self.query),
-            right: QueryExpr::Table(TableQuery::new(table)),
-            on,
-            join_type: JoinType::Inner,
-            filter: None,
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-            return_items: Vec::new(),
-            return_: Vec::new(),
-        }
+        self.join_right(QueryExpr::Table(TableQuery::new(table)), on)
     }
 
     /// Join with a vector query
     pub fn join_vector(self, query: VectorQuery, on: JoinCondition) -> JoinQueryBuilder {
-        JoinQueryBuilder {
-            left: QueryExpr::Table(self.query),
-            right: QueryExpr::Vector(query),
-            on,
-            join_type: JoinType::Inner,
-            filter: None,
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-            return_items: Vec::new(),
-            return_: Vec::new(),
-        }
+        self.join_right(QueryExpr::Vector(query), on)
     }
 
     /// Join with a path query
     pub fn join_path(self, query: PathQuery, on: JoinCondition) -> JoinQueryBuilder {
-        JoinQueryBuilder {
-            left: QueryExpr::Table(self.query),
-            right: QueryExpr::Path(query),
-            on,
-            join_type: JoinType::Inner,
-            filter: None,
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-            return_items: Vec::new(),
-            return_: Vec::new(),
-        }
+        self.join_right(QueryExpr::Path(query), on)
     }
 
     /// Join with a hybrid query
     pub fn join_hybrid(self, query: HybridQuery, on: JoinCondition) -> JoinQueryBuilder {
-        JoinQueryBuilder {
-            left: QueryExpr::Table(self.query),
-            right: QueryExpr::Hybrid(query),
-            on,
-            join_type: JoinType::Inner,
-            filter: None,
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-            return_items: Vec::new(),
-            return_: Vec::new(),
-        }
+        self.join_right(QueryExpr::Hybrid(query), on)
     }
 
     /// Build the query expression
@@ -185,10 +138,7 @@ impl GraphQueryBuilder {
 
     /// Add filter
     pub fn filter(mut self, f: Filter) -> Self {
-        self.query.filter = Some(match self.query.filter.take() {
-            Some(existing) => existing.and(f),
-            None => f,
-        });
+        and_filter(&mut self.query.filter, f);
         self
     }
 
@@ -237,6 +187,21 @@ pub struct JoinQueryBuilder {
 }
 
 impl JoinQueryBuilder {
+    fn new(left: QueryExpr, right: QueryExpr, on: JoinCondition) -> Self {
+        Self {
+            left,
+            right,
+            on,
+            join_type: JoinType::Inner,
+            filter: None,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            return_items: Vec::new(),
+            return_: Vec::new(),
+        }
+    }
+
     /// Set join type
     pub fn join_type(mut self, jt: JoinType) -> Self {
         self.join_type = jt;
@@ -245,116 +210,21 @@ impl JoinQueryBuilder {
 
     /// Set alias for the right-hand source
     pub fn right_alias(mut self, alias: &str) -> Self {
-        let alias = alias.to_string();
+        let alias = Some(alias.to_string());
         match &mut self.right {
-            QueryExpr::Table(table) => table.alias = Some(alias.clone()),
-            QueryExpr::Graph(graph) => graph.alias = Some(alias.clone()),
-            QueryExpr::Path(path) => path.alias = Some(alias.clone()),
-            QueryExpr::Vector(vector) => vector.alias = Some(alias.clone()),
-            QueryExpr::Hybrid(hybrid) => hybrid.alias = Some(alias.clone()),
-            QueryExpr::Join(_)
-            | QueryExpr::Insert(_)
-            | QueryExpr::Update(_)
-            | QueryExpr::Delete(_)
-            | QueryExpr::CreateTable(_)
-            | QueryExpr::CreateCollection(_)
-            | QueryExpr::CreateVector(_)
-            | QueryExpr::DropTable(_)
-            | QueryExpr::DropGraph(_)
-            | QueryExpr::DropVector(_)
-            | QueryExpr::DropDocument(_)
-            | QueryExpr::DropKv(_)
-            | QueryExpr::DropCollection(_)
-            | QueryExpr::Truncate(_)
-            | QueryExpr::AlterTable(_)
-            | QueryExpr::CreateVcsRef(_)
-            | QueryExpr::DropVcsRef(_)
-            | QueryExpr::ForkStore(_)
-            | QueryExpr::PromoteFork(_)
-            | QueryExpr::DropFork(_)
-            | QueryExpr::GraphCommand(_)
-            | QueryExpr::SearchCommand(_)
-            | QueryExpr::CreateIndex(_)
-            | QueryExpr::DropIndex(_)
-            | QueryExpr::ProbabilisticCommand(_)
-            | QueryExpr::Ask(_)
-            | QueryExpr::SetConfig { .. }
-            | QueryExpr::ShowConfig { .. }
-            | QueryExpr::Scrub { .. }
-            | QueryExpr::SetSecret { .. }
-            | QueryExpr::DeleteSecret { .. }
-            | QueryExpr::ShowSecrets { .. }
-            | QueryExpr::SetKv { .. }
-            | QueryExpr::DeleteKv { .. }
-            | QueryExpr::SetTenant(_)
-            | QueryExpr::ShowTenant
-            | QueryExpr::CreateTimeSeries(_)
-            | QueryExpr::CreateMetric(_)
-            | QueryExpr::AlterMetric(_)
-            | QueryExpr::CreateSlo(_)
-            | QueryExpr::DropTimeSeries(_)
-            | QueryExpr::CreateQueue(_)
-            | QueryExpr::AlterQueue(_)
-            | QueryExpr::DropQueue(_)
-            | QueryExpr::QueueSelect(_)
-            | QueryExpr::QueueCommand(_)
-            | QueryExpr::KvCommand(_)
-            | QueryExpr::ConfigCommand(_)
-            | QueryExpr::CreateTree(_)
-            | QueryExpr::DropTree(_)
-            | QueryExpr::TreeCommand(_)
-            | QueryExpr::ExplainAlter(_)
-            | QueryExpr::TransactionControl(_)
-            | QueryExpr::MaintenanceCommand(_)
-            | QueryExpr::VcsCommand(_)
-            | QueryExpr::CreateSchema(_)
-            | QueryExpr::DropSchema(_)
-            | QueryExpr::CreateSequence(_)
-            | QueryExpr::DropSequence(_)
-            | QueryExpr::CopyFrom(_)
-            | QueryExpr::CreateView(_)
-            | QueryExpr::DropView(_)
-            | QueryExpr::RefreshMaterializedView(_)
-            | QueryExpr::CreatePolicy(_)
-            | QueryExpr::DropPolicy(_)
-            | QueryExpr::CreateServer(_)
-            | QueryExpr::DropServer(_)
-            | QueryExpr::CreateForeignTable(_)
-            | QueryExpr::DropForeignTable(_)
-            | QueryExpr::Grant(_)
-            | QueryExpr::Revoke(_)
-            | QueryExpr::AlterUser(_)
-            | QueryExpr::CreateUser(_)
-            | QueryExpr::CreateIamPolicy { .. }
-            | QueryExpr::DropIamPolicy { .. }
-            | QueryExpr::AttachPolicy { .. }
-            | QueryExpr::DetachPolicy { .. }
-            | QueryExpr::ShowPolicies { .. }
-            | QueryExpr::ShowEffectivePermissions { .. }
-            | QueryExpr::RankOf(_)
-            | QueryExpr::ApproxRankOf(_)
-            | QueryExpr::RankRange(_)
-            | QueryExpr::SimulatePolicy { .. }
-            | QueryExpr::LintPolicy { .. }
-            | QueryExpr::MigratePolicyMode { .. }
-            | QueryExpr::CreateMigration(_)
-            | QueryExpr::ApplyMigration(_)
-            | QueryExpr::RollbackMigration(_)
-            | QueryExpr::ExplainMigration(_)
-            | QueryExpr::Explain(_)
-            | QueryExpr::EventsBackfill(_)
-            | QueryExpr::Function(_)
-            | QueryExpr::EventsBackfillStatus { .. } => {}
+            QueryExpr::Table(table) => table.alias = alias,
+            QueryExpr::Graph(graph) => graph.alias = alias,
+            QueryExpr::Path(path) => path.alias = alias,
+            QueryExpr::Vector(vector) => vector.alias = alias,
+            QueryExpr::Hybrid(hybrid) => hybrid.alias = alias,
+            _ => {}
         }
         self
     }
 
     /// Add post-join filter
     pub fn filter(mut self, f: Filter) -> Self {
-        self.filter = Some(match self.filter.take() {
-            Some(existing) => existing.and(f),
-            None => f,
-        });
+        and_filter(&mut self.filter, f);
         self
     }
 
@@ -387,13 +257,8 @@ impl JoinQueryBuilder {
     }
 
     /// Add post-join projected column
-    pub fn select(mut self, column: &str) -> Self {
-        let projection = Projection::from_field(FieldRef::column("", column));
-        if let Some(item) = projection_to_select_item(&projection) {
-            self.return_items.push(item);
-        }
-        self.return_.push(projection);
-        self
+    pub fn select(self, column: &str) -> Self {
+        self.return_field(FieldRef::column("", column))
     }
 
     /// Build the query expression
@@ -511,22 +376,20 @@ pub struct CteDefinition {
 impl CteDefinition {
     /// Create a new non-recursive CTE
     pub fn new(name: &str, query: QueryExpr) -> Self {
-        Self {
-            name: name.to_string(),
-            columns: Vec::new(),
-            query: Box::new(query),
-            recursive: false,
-            recursive_term: None,
-        }
+        Self::with_recursive(name, query, false)
     }
 
     /// Create a recursive CTE
     pub fn recursive(name: &str, query: QueryExpr) -> Self {
+        Self::with_recursive(name, query, true)
+    }
+
+    fn with_recursive(name: &str, query: QueryExpr, recursive: bool) -> Self {
         Self {
             name: name.to_string(),
             columns: Vec::new(),
             query: Box::new(query),
-            recursive: true,
+            recursive,
             recursive_term: None,
         }
     }
@@ -778,18 +641,11 @@ mod tests {
 
     #[test]
     fn join_builder_right_alias_ignores_non_source_variants() {
-        let builder = JoinQueryBuilder {
-            left: QueryExpr::Table(TableQuery::new("left")),
-            right: QueryExpr::SetTenant(Some("acme".to_string())),
-            on: join_condition(),
-            join_type: JoinType::Inner,
-            filter: None,
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-            return_items: Vec::new(),
-            return_: Vec::new(),
-        };
+        let builder = JoinQueryBuilder::new(
+            QueryExpr::Table(TableQuery::new("left")),
+            QueryExpr::SetTenant(Some("acme".to_string())),
+            join_condition(),
+        );
         let query = builder.right_alias("ignored").build();
         let QueryExpr::Join(join) = query else {
             panic!("expected join query");

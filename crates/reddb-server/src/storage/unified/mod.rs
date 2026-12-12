@@ -54,27 +54,12 @@ pub mod store;
 pub mod tokenization;
 pub(super) mod visibility_map;
 
-pub use bitmap_index::{BitmapColumnIndex, BitmapIndexManager, BitmapIndexStats};
-pub use column_block::{
-    read_column_block, read_column_block_projected, write_column_block, ColumnBlockError,
-    ColumnInput, DecodedColumn, DecodedColumnBlock, GranuleBloom, GranuleIndex, GranuleStats,
-    COLUMN_BLOCK_MAGIC, COLUMN_BLOCK_VERSION_V1,
-};
-pub use context_index::{ContextIndex, ContextIndexStats, ContextPosting, ContextSearchHit};
-pub use devx::{
-    BatchBuilder, BatchResult, DevXError, EdgeBuilder, IndexConfig, LinkedEntity,
-    MetadataFilter as DevXMetadataFilter, NativeHeaderRepairPolicy,
-    NativeVectorArtifactBatchInspection, NativeVectorArtifactInspection, NodeBuilder, NodeRef,
-    PhysicalAuthorityStatus, Preprocessor, PropertyFilter, QueryBuilder, QueryResult,
-    QueryResultItem, RedDB, RowBuilder, SimilarResult, TableRef, VectorBuilder, VectorRef,
-};
+pub use column_block::{read_column_block, write_column_block, ColumnBlockError, ColumnInput};
+pub use devx::{NativeHeaderRepairPolicy, QueryResultItem, RedDB, SimilarResult};
 pub use entity::{
     CrossRef, EdgeData, EmbeddingSlot, EntityData, EntityId, EntityKind, GraphEdgeKind,
     GraphNodeKind, NodeData, RefType, RowData, SparseVector, TimeSeriesData, TimeSeriesPointKind,
     UnifiedEntity, VectorData, FIRST_USER_ENTITY_ID,
-};
-pub use hash_index::{
-    HashIndex, HashIndexConfig, HashIndexError, HashIndexManager, HashIndexStats,
 };
 pub use index::{
     AdjacencyEntry,
@@ -97,13 +82,12 @@ pub use index::{
 pub use manager::{LifecycleEvent, ManagerConfig, ManagerStats, SegmentManager};
 pub use metadata::{
     Metadata, MetadataFilter as UnifiedMetadataFilter, MetadataStorage, MetadataType,
-    MetadataValue, RefTarget, TypedColumn,
+    MetadataValue, RefTarget,
 };
 pub use segment::{
-    ColZone, SegmentConfig, SegmentError, SegmentId, SegmentState, SegmentStats, UnifiedSegment,
-    ZoneColPred, ZoneColPredKind,
+    SegmentConfig, SegmentError, SegmentId, SegmentState, SegmentStats, UnifiedSegment,
 };
-pub use segment_codec::{select_codecs, ColumnSemantics};
+pub use segment_codec::ColumnSemantics;
 pub(crate) use store::DeferredStoreWalActions;
 pub use store::{StoreError, StoreStats, UnifiedStore, UnifiedStoreConfig};
 // Query DSL for fluent multi-modal queries

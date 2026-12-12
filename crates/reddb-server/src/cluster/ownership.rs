@@ -48,90 +48,76 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::identity::NodeIdentity;
 use super::slot::hash_shard_key_to_range_key;
 
-/// A user collection's stable identity, as recorded in the catalog.
-///
-/// The catalog is keyed by collection (and range within it); this is the
-/// collection's own name, not a shard-routed handle. Resolving a
-/// [`CollectionId`] to its ranges needs only the catalog itself — no user-data
-/// sharding — which is what lets the catalog be the thing that *bootstraps*
-/// routing.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CollectionId(String);
+macro_rules! non_empty_id_type {
+    ($(#[$meta:meta])* $name:ident, $err:ident, $empty_msg:literal) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(String);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CollectionIdError;
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct $err;
 
-impl std::fmt::Display for CollectionIdError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "collection id is empty")
-    }
-}
-
-impl std::error::Error for CollectionIdError {}
-
-impl CollectionId {
-    /// Build a collection id from a non-empty name.
-    pub fn new(value: impl AsRef<str>) -> Result<Self, CollectionIdError> {
-        let value = value.as_ref().trim();
-        if value.is_empty() {
-            return Err(CollectionIdError);
+        impl std::fmt::Display for $err {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str($empty_msg)
+            }
         }
-        Ok(Self(value.to_string()))
-    }
 
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
+        impl std::error::Error for $err {}
+
+        impl $name {
+            /// Build an id from a non-empty trimmed name.
+            pub fn new(value: impl AsRef<str>) -> Result<Self, $err> {
+                let value = value.as_ref().trim();
+                if value.is_empty() {
+                    return Err($err);
+                }
+                Ok(Self(value.to_string()))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
 }
 
-impl std::fmt::Display for CollectionId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+non_empty_id_type!(
+    /// A user collection's stable identity, as recorded in the catalog.
+    CollectionId,
+    CollectionIdError,
+    "collection id is empty"
+);
 
-/// Stable identity for the collection group that one Placement Authority owns.
-///
-/// A group is the control-plane sharding unit for placement decisions. Related
-/// collections can share a group so they stay in one authority domain; a large
-/// collection can instead be the group's only member when it needs isolated
-/// placement policy.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CollectionGroupId(String);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CollectionGroupIdError;
-
-impl std::fmt::Display for CollectionGroupIdError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "collection group id is empty")
-    }
-}
-
-impl std::error::Error for CollectionGroupIdError {}
+non_empty_id_type!(
+    /// Stable identity for the collection group that one Placement Authority owns.
+    CollectionGroupId,
+    CollectionGroupIdError,
+    "collection group id is empty"
+);
 
 impl CollectionGroupId {
-    /// Build a collection group id from a non-empty name.
-    pub fn new(value: impl AsRef<str>) -> Result<Self, CollectionGroupIdError> {
-        let value = value.as_ref().trim();
-        if value.is_empty() {
-            return Err(CollectionGroupIdError);
-        }
-        Ok(Self(value.to_string()))
-    }
-
     pub fn for_collection(collection: &CollectionId) -> Self {
         Self(collection.as_str().to_string())
     }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
-impl std::fmt::Display for CollectionGroupId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+non_empty_id_type!(
+    /// Stable identity of the Placement Authority that publishes a collection group.
+    PlacementAuthorityId,
+    PlacementAuthorityIdError,
+    "placement authority id is empty"
+);
+
+impl PlacementAuthorityId {
+    pub fn default_global() -> Self {
+        Self("global-placement-authority".to_string())
     }
 }
 
@@ -362,6 +348,23 @@ impl PlacementAuthorityCatalog {
         self.replace_assignments(retired_groups, replacements)
     }
 
+    fn check_overlap(
+        existing: &CollectionGroupAuthority,
+        attempted: &CollectionGroupAuthority,
+    ) -> Result<(), PlacementAuthorityError> {
+        if let Some((collection, overlap)) = existing.overlaps(attempted) {
+            return Err(PlacementAuthorityError::OverlappingCatalogSlice {
+                collection,
+                existing_group: existing.group().clone(),
+                existing_authority: existing.authority().clone(),
+                attempted_group: attempted.group().clone(),
+                attempted_authority: attempted.authority().clone(),
+                overlap,
+            });
+        }
+        Ok(())
+    }
+
     fn validate_assignment(
         &self,
         assignment: &CollectionGroupAuthority,
@@ -372,16 +375,7 @@ impl PlacementAuthorityCatalog {
             });
         }
         for existing in self.assignments.values() {
-            if let Some((collection, overlap)) = existing.overlaps(assignment) {
-                return Err(PlacementAuthorityError::OverlappingCatalogSlice {
-                    collection,
-                    existing_group: existing.group().clone(),
-                    existing_authority: existing.authority().clone(),
-                    attempted_group: assignment.group().clone(),
-                    attempted_authority: assignment.authority().clone(),
-                    overlap,
-                });
-            }
+            Self::check_overlap(existing, assignment)?;
         }
         Ok(())
     }
@@ -392,26 +386,16 @@ impl PlacementAuthorityCatalog {
         replacements: impl IntoIterator<Item = CollectionGroupAuthority>,
     ) -> Result<(), PlacementAuthorityError> {
         let retired_groups = retired_groups.into_iter().cloned().collect::<BTreeSet<_>>();
-        let replacements = replacements.into_iter().collect::<Vec<_>>();
-        let mut next = self
+        let mut next: BTreeMap<_, _> = self
             .assignments
             .iter()
             .filter(|(group, _)| !retired_groups.contains(group))
             .map(|(group, assignment)| (group.clone(), assignment.clone()))
-            .collect::<BTreeMap<_, _>>();
+            .collect();
 
         for replacement in replacements {
             if let Some(existing) = next.get(replacement.group()) {
-                if let Some((collection, overlap)) = existing.overlaps(&replacement) {
-                    return Err(PlacementAuthorityError::OverlappingCatalogSlice {
-                        collection,
-                        existing_group: existing.group().clone(),
-                        existing_authority: existing.authority().clone(),
-                        attempted_group: replacement.group().clone(),
-                        attempted_authority: replacement.authority().clone(),
-                        overlap,
-                    });
-                }
+                Self::check_overlap(existing, &replacement)?;
                 if existing.authority() != replacement.authority() {
                     return Err(PlacementAuthorityError::DuplicateCollectionGroup {
                         group: replacement.group().clone(),
@@ -423,61 +407,13 @@ impl PlacementAuthorityCatalog {
                 continue;
             }
             for existing in next.values() {
-                if let Some((collection, overlap)) = existing.overlaps(&replacement) {
-                    return Err(PlacementAuthorityError::OverlappingCatalogSlice {
-                        collection,
-                        existing_group: existing.group().clone(),
-                        existing_authority: existing.authority().clone(),
-                        attempted_group: replacement.group().clone(),
-                        attempted_authority: replacement.authority().clone(),
-                        overlap,
-                    });
-                }
+                Self::check_overlap(existing, &replacement)?;
             }
             next.insert(replacement.group().clone(), replacement);
         }
 
         self.assignments = next;
         Ok(())
-    }
-}
-
-/// Stable identity of the Placement Authority that publishes a collection group.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PlacementAuthorityId(String);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlacementAuthorityIdError;
-
-impl std::fmt::Display for PlacementAuthorityIdError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "placement authority id is empty")
-    }
-}
-
-impl std::error::Error for PlacementAuthorityIdError {}
-
-impl PlacementAuthorityId {
-    pub fn new(value: impl AsRef<str>) -> Result<Self, PlacementAuthorityIdError> {
-        let value = value.as_ref().trim();
-        if value.is_empty() {
-            return Err(PlacementAuthorityIdError);
-        }
-        Ok(Self(value.to_string()))
-    }
-
-    pub fn default_global() -> Self {
-        Self("global-placement-authority".to_string())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for PlacementAuthorityId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
     }
 }
 
@@ -698,66 +634,43 @@ impl std::fmt::Display for RangeBounds {
     }
 }
 
-/// Monotonic write version of a single catalog entry.
-///
-/// Every accepted update to a range bumps its version. An update that does not
-/// strictly advance the version is stale and is rejected — this is the
-/// compare-and-advance rule that makes catalog replication safe regardless of
-/// delivery order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct CatalogVersion(u64);
+macro_rules! monotonic_u64_type {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        pub struct $name(u64);
 
-impl CatalogVersion {
-    /// The version a range is created at.
-    pub fn initial() -> Self {
-        Self(1)
-    }
+        impl $name {
+            pub fn initial() -> Self {
+                Self(1)
+            }
 
-    pub fn value(self) -> u64 {
-        self.0
-    }
+            pub fn value(self) -> u64 {
+                self.0
+            }
 
-    fn next(self) -> Self {
-        Self(self.0 + 1)
-    }
+            fn next(self) -> Self {
+                Self(self.0 + 1)
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{}", self.0)
+            }
+        }
+    };
 }
 
-impl std::fmt::Display for CatalogVersion {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
+monotonic_u64_type!(
+    /// Monotonic write version of a single catalog entry.
+    CatalogVersion
+);
 
-/// Fencing epoch for a range's write authority.
-///
-/// Distinct from [`CatalogVersion`]: the version advances on *any* catalog edit,
-/// but the epoch advances only when **write authority moves** (a new owner). A
-/// WAL/logical record stamped with an epoch older than the catalog's current
-/// epoch is from a fenced old owner and must be rejected (ADR 0037, "fencing is
-/// enforced below routing").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct OwnershipEpoch(u64);
-
-impl OwnershipEpoch {
-    /// The epoch a range is created at.
-    pub fn initial() -> Self {
-        Self(1)
-    }
-
-    pub fn value(self) -> u64 {
-        self.0
-    }
-
-    fn next(self) -> Self {
-        Self(self.0 + 1)
-    }
-}
-
-impl std::fmt::Display for OwnershipEpoch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
+monotonic_u64_type!(
+    /// Fencing epoch for a range's write authority (advances only on owner change).
+    OwnershipEpoch
+);
 
 /// Placement metadata the rebalancer reads when planning transitions.
 ///
@@ -1127,15 +1040,7 @@ impl RangeOwnership {
 
     fn validate_replica_roles(&self) -> Result<(), CatalogError> {
         let mut seen = BTreeSet::new();
-        for replica in &self.replicas {
-            if replica == &self.owner || !seen.insert(replica) {
-                return Err(CatalogError::InvalidReplicaRoles {
-                    collection: self.collection.clone(),
-                    range_id: self.range_id,
-                });
-            }
-        }
-        for replica in &self.compressed_archive_replicas {
+        for replica in self.replicas.iter().chain(&self.compressed_archive_replicas) {
             if replica == &self.owner || !seen.insert(replica) {
                 return Err(CatalogError::InvalidReplicaRoles {
                     collection: self.collection.clone(),
@@ -1453,44 +1358,30 @@ impl ShardOwnershipCatalog {
         }
 
         let key = entry.key();
-        match self.ranges.get(&key) {
-            Some(current) => {
-                if entry.version() <= current.version() {
-                    return Err(CatalogError::StaleVersion {
-                        collection: entry.collection().clone(),
-                        range_id: entry.range_id(),
-                        current: current.version(),
-                        attempted: entry.version(),
-                    });
-                }
-                if let Some(existing) = self.overlapping_sibling(&entry) {
-                    return Err(CatalogError::OverlappingRange {
-                        collection: entry.collection().clone(),
-                        existing,
-                        attempted: entry.range_id(),
-                    });
-                }
-                self.collections
-                    .insert(entry.collection().clone(), entry.shard_key_mode());
-                self.ranges.insert(key, entry);
-                Ok(UpdateOutcome::Updated)
+        let outcome = if let Some(current) = self.ranges.get(&key) {
+            if entry.version() <= current.version() {
+                return Err(CatalogError::StaleVersion {
+                    collection: entry.collection().clone(),
+                    range_id: entry.range_id(),
+                    current: current.version(),
+                    attempted: entry.version(),
+                });
             }
-            None => {
-                // Creating a range: it must not overlap any sibling range of the
-                // same collection, or routing would be ambiguous.
-                if let Some(existing) = self.overlapping_sibling(&entry) {
-                    return Err(CatalogError::OverlappingRange {
-                        collection: entry.collection().clone(),
-                        existing,
-                        attempted: entry.range_id(),
-                    });
-                }
-                self.collections
-                    .insert(entry.collection().clone(), entry.shard_key_mode());
-                self.ranges.insert(key, entry);
-                Ok(UpdateOutcome::Created)
-            }
+            UpdateOutcome::Updated
+        } else {
+            UpdateOutcome::Created
+        };
+        if let Some(existing) = self.overlapping_sibling(&entry) {
+            return Err(CatalogError::OverlappingRange {
+                collection: entry.collection().clone(),
+                existing,
+                attempted: entry.range_id(),
+            });
         }
+        self.collections
+            .insert(entry.collection().clone(), entry.shard_key_mode());
+        self.ranges.insert(key, entry);
+        Ok(outcome)
     }
 
     fn overlapping_sibling(&self, entry: &RangeOwnership) -> Option<RangeId> {
@@ -1629,6 +1520,10 @@ mod tests {
         CollectionId::new(name).unwrap()
     }
 
+    fn group(name: &str) -> CollectionGroupId {
+        CollectionGroupId::new(name).unwrap()
+    }
+
     fn ident(cn: &str) -> NodeIdentity {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
@@ -1637,863 +1532,10 @@ mod tests {
         RangeBounds::new(RangeBound::key(lower), RangeBound::key(upper)).unwrap()
     }
 
-    /// A hash range over `[lower, Max)` owned by `owner`.
-    fn hash_range(coll: &CollectionId, id: u64, bnds: RangeBounds, owner: &str) -> RangeOwnership {
-        RangeOwnership::establish(
-            coll.clone(),
-            RangeId::new(id),
-            ShardKeyMode::Hash,
-            bnds,
-            ident(owner),
-            [ident("CN=replica-1")],
-            PlacementMetadata::with_replication_factor(3),
-        )
-    }
-
-    fn single_hash_slot_bounds(key: &[u8]) -> RangeBounds {
-        let slot = super::super::slot::hash_shard_key_to_slot(key);
-        let lower = RangeBound::key(slot.range_key());
-        let upper = match slot.value().checked_add(1) {
-            Some(next) if next < super::super::slot::PRODUCTION_HASH_SLOT_COUNT => {
-                RangeBound::key(super::super::slot::HashSlot::new(next).unwrap().range_key())
-            }
-            _ => RangeBound::Max,
-        };
-        RangeBounds::new(lower, upper).unwrap()
-    }
-
-    #[test]
-    fn hot_mirror_behind_commit_watermark_cannot_be_promoted() {
-        let orders = collection("orders");
-        let current = hash_range(&orders, 1, RangeBounds::full(), "CN=owner-a");
-        let candidate = HotMirrorCandidate::new(ident("CN=replica-1"), 99);
-
-        assert_eq!(
-            current.promote_hot_mirror(&candidate, 100),
-            Err(HotMirrorPromotionRefusal::WatermarkNotCovered {
-                candidate_lsn: 99,
-                watermark: 100,
-            }),
-        );
-    }
-
-    #[test]
-    fn hot_mirror_covering_watermark_can_be_selected_for_promotion() {
-        let orders = collection("orders");
-        let current = hash_range(&orders, 1, RangeBounds::full(), "CN=owner-a");
-        let candidate = HotMirrorCandidate::new(ident("CN=replica-1"), 100);
-
-        let promotion = current.promote_hot_mirror(&candidate, 100).unwrap();
-
-        assert_eq!(promotion.previous(), &current);
-        assert_eq!(promotion.promoted().owner(), &ident("CN=replica-1"));
-        assert_eq!(promotion.promoted().epoch(), current.epoch().next());
-        assert_eq!(
-            promotion.promoted().role_of(&ident("CN=owner-a")),
-            RangeRole::Replica,
-        );
-    }
-
-    #[test]
-    fn hot_mirror_promotion_publishes_epoch_before_durable_writes() {
-        let orders = collection("orders");
-        let key = b"order-7";
-        let current = hash_range(&orders, 1, single_hash_slot_bounds(key), "CN=owner-a");
-        let old_epoch = current.epoch();
-        let promotion = current
-            .promote_hot_mirror(&HotMirrorCandidate::new(ident("CN=replica-1"), 120), 100)
-            .unwrap();
-        let new_epoch = promotion.promoted().epoch();
-        let mut catalog = ShardOwnershipCatalog::new();
-        catalog.apply_update(current).unwrap();
-        catalog.apply_update(promotion.promoted().clone()).unwrap();
-
-        assert_eq!(
-            catalog
-                .admit_public_write(&ident("CN=replica-1"), &orders, key, old_epoch)
-                .unwrap_err(),
-            RangeWriteReject::StaleEpoch {
-                collection: orders.clone(),
-                range_id: RangeId::new(1),
-                expected: old_epoch,
-                current: new_epoch,
-            },
-        );
-        assert!(catalog
-            .admit_public_write(&ident("CN=replica-1"), &orders, key, new_epoch)
-            .is_ok());
-    }
-
-    #[test]
-    fn hot_mirror_promotion_fences_old_owner_by_epoch() {
-        let orders = collection("orders");
-        let key = b"order-7";
-        let current = hash_range(&orders, 1, single_hash_slot_bounds(key), "CN=owner-a");
-        let old_epoch = current.epoch();
-        let promotion = current
-            .promote_hot_mirror(&HotMirrorCandidate::new(ident("CN=replica-1"), 120), 100)
-            .unwrap();
-        let mut catalog = ShardOwnershipCatalog::new();
-        catalog.apply_update(current).unwrap();
-        catalog.apply_update(promotion.promoted().clone()).unwrap();
-
-        assert_eq!(
-            catalog
-                .admit_public_write(&ident("CN=owner-a"), &orders, key, old_epoch)
-                .unwrap_err(),
-            RangeWriteReject::NotOwner {
-                collection: orders,
-                range_id: RangeId::new(1),
-                role: RangeRole::Replica,
-                owner: ident("CN=replica-1"),
-            },
-        );
-    }
-
-    #[test]
-    fn empty_catalog_creation() {
-        let catalog = ShardOwnershipCatalog::new();
-        assert_eq!(catalog.range_count(), 0);
-        assert!(catalog.shard_key_mode(&collection("orders")).is_none());
-    }
-
-    #[test]
-    fn hash_is_the_default_shard_key_mode() {
-        // The first range of a collection auto-declares its mode; a range built
-        // with the default mode lands the collection in Hash mode.
-        assert_eq!(ShardKeyMode::default(), ShardKeyMode::Hash);
-
-        let mut catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        catalog
-            .apply_update(hash_range(&orders, 1, RangeBounds::full(), "CN=node-a"))
-            .unwrap();
-        assert_eq!(catalog.shard_key_mode(&orders), Some(ShardKeyMode::Hash));
-    }
-
-    #[test]
-    fn hash_range_entry_routes_to_owner() {
-        let mut catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-
-        // Two hash token ranges split at 0x80.
-        catalog
-            .apply_update(hash_range(
-                &orders,
-                1,
-                RangeBounds::new(RangeBound::Min, RangeBound::key([0x80])).unwrap(),
-                "CN=node-a",
-            ))
-            .unwrap();
-        catalog
-            .apply_update(hash_range(
-                &orders,
-                2,
-                RangeBounds::new(RangeBound::key([0x80]), RangeBound::Max).unwrap(),
-                "CN=node-b",
-            ))
-            .unwrap();
-
-        // Routing reads expose the owner for a key without any user-data sharding.
-        assert_eq!(
-            catalog.route(&orders, &[0x10]).unwrap().owner(),
-            &ident("CN=node-a")
-        );
-        assert_eq!(
-            catalog.route(&orders, &[0x80]).unwrap().owner(),
-            &ident("CN=node-b")
-        );
-        assert_eq!(
-            catalog.route(&orders, &[0xff]).unwrap().owner(),
-            &ident("CN=node-b")
-        );
-        // The routing read also exposes replicas and fencing epoch.
-        let r = catalog.route(&orders, &[0x10]).unwrap();
-        assert_eq!(r.replicas(), &[ident("CN=replica-1")]);
-        assert_eq!(r.epoch(), OwnershipEpoch::initial());
-    }
-
-    #[test]
-    fn hash_mode_routes_logical_shard_key_through_hash_slot() {
-        let mut catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        let key = b"tenant:42";
-        catalog
-            .apply_update(hash_range(
-                &orders,
-                1,
-                single_hash_slot_bounds(key),
-                "CN=node-a",
-            ))
-            .unwrap();
-
-        let routed = catalog
-            .route_shard_key(&orders, key)
-            .expect("hash slot range covers the logical shard key");
-        assert_eq!(routed.owner(), &ident("CN=node-a"));
-    }
-
-    #[test]
-    fn ordered_mode_can_be_declared_and_routed() {
-        let mut catalog = ShardOwnershipCatalog::new();
-        let events = collection("events");
-        catalog
-            .declare_collection(events.clone(), ShardKeyMode::Ordered)
-            .unwrap();
-        assert_eq!(catalog.shard_key_mode(&events), Some(ShardKeyMode::Ordered));
-
-        // Ordered ranges bound the ordered key itself: [a, m) and [m, z).
-        catalog
-            .apply_update(RangeOwnership::establish(
-                events.clone(),
-                RangeId::new(1),
-                ShardKeyMode::Ordered,
-                bounds(b"a", b"m"),
-                ident("CN=node-a"),
-                [],
-                PlacementMetadata::with_replication_factor(3),
-            ))
-            .unwrap();
-        catalog
-            .apply_update(RangeOwnership::establish(
-                events.clone(),
-                RangeId::new(2),
-                ShardKeyMode::Ordered,
-                bounds(b"m", b"z"),
-                ident("CN=node-b"),
-                [],
-                PlacementMetadata::with_replication_factor(3),
-            ))
-            .unwrap();
-
-        assert_eq!(
-            catalog.route(&events, b"alpha").unwrap().owner(),
-            &ident("CN=node-a")
-        );
-        assert_eq!(
-            catalog.route(&events, b"mike").unwrap().owner(),
-            &ident("CN=node-b")
-        );
-        // A key outside every declared range routes nowhere.
-        assert!(catalog.route(&events, b"zzz").is_none());
-    }
-
-    #[test]
-    fn declaring_a_conflicting_mode_is_rejected() {
-        let mut catalog = ShardOwnershipCatalog::new();
-        let events = collection("events");
-        catalog
-            .declare_collection(events.clone(), ShardKeyMode::Ordered)
-            .unwrap();
-        // Redeclaring the same mode is fine.
-        catalog
-            .declare_collection(events.clone(), ShardKeyMode::Ordered)
-            .unwrap();
-        // A different mode is a mismatch.
-        let err = catalog
-            .declare_collection(events.clone(), ShardKeyMode::Hash)
-            .unwrap_err();
-        assert_eq!(
-            err,
-            CatalogError::ShardKeyModeMismatch {
-                collection: events.clone(),
-                declared: ShardKeyMode::Ordered,
-                attempted: ShardKeyMode::Hash,
-            }
-        );
-        // And a range whose mode disagrees with the declared collection is rejected.
-        let err = catalog
-            .apply_update(hash_range(&events, 1, RangeBounds::full(), "CN=node-a"))
-            .unwrap_err();
-        assert!(matches!(err, CatalogError::ShardKeyModeMismatch { .. }));
-    }
-
-    #[test]
-    fn version_bumps_on_owner_transfer_and_epoch_fences() {
-        let mut catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        catalog
-            .apply_update(hash_range(&orders, 1, RangeBounds::full(), "CN=node-a"))
-            .unwrap();
-
-        let current = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!(current.version(), CatalogVersion::initial());
-        assert_eq!(current.epoch(), OwnershipEpoch::initial());
-
-        // Owner transfer advances both version and fencing epoch.
-        let moved = current.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]);
-        let outcome = catalog.apply_update(moved).unwrap();
-        assert_eq!(outcome, UpdateOutcome::Updated);
-
-        let after = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!(after.owner(), &ident("CN=node-b"));
-        assert_eq!(after.version().value(), 2);
-        assert_eq!(after.epoch().value(), 2); // old owner is now fenced
-
-        // A replica-set change advances the version but NOT the epoch.
-        let replicas_changed = after.update_replicas([ident("CN=node-c")]);
-        catalog.apply_update(replicas_changed).unwrap();
-        let after2 = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!(after2.version().value(), 3);
-        assert_eq!(after2.epoch().value(), 2); // write authority did not move
-        assert_eq!(after2.replicas(), &[ident("CN=node-c")]);
-    }
-
-    #[test]
-    fn stale_update_is_rejected_and_leaves_catalog_unchanged() {
-        let mut catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        catalog
-            .apply_update(hash_range(&orders, 1, RangeBounds::full(), "CN=node-a"))
-            .unwrap();
-
-        let v1 = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
-        // Advance to v2.
-        catalog
-            .apply_update(v1.transfer_to(ident("CN=node-b"), []))
-            .unwrap();
-        assert_eq!(
-            catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
-            &ident("CN=node-b")
-        );
-
-        // Re-applying the original v1 entry (and even a fresh v1-versioned write)
-        // is stale: version 1 does not advance past the current version 2.
-        let err = catalog.apply_update(v1.clone()).unwrap_err();
-        assert_eq!(
-            err,
-            CatalogError::StaleVersion {
-                collection: orders.clone(),
-                range_id: RangeId::new(1),
-                current: CatalogVersion::initial().next(),
-                attempted: CatalogVersion::initial(),
-            }
-        );
-        // The stale write did not roll ownership back.
-        assert_eq!(
-            catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
-            &ident("CN=node-b")
-        );
-        assert_eq!(
-            catalog
-                .range(&orders, RangeId::new(1))
-                .unwrap()
-                .version()
-                .value(),
-            2
-        );
-    }
-
-    #[test]
-    fn overlapping_range_creation_is_rejected() {
-        let mut catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        catalog
-            .apply_update(hash_range(
-                &orders,
-                1,
-                bounds(&[0x00], &[0x80]),
-                "CN=node-a",
-            ))
-            .unwrap();
-        // A new range overlapping [0x00, 0x80) is ambiguous for routing.
-        let err = catalog
-            .apply_update(hash_range(
-                &orders,
-                2,
-                bounds(&[0x40], &[0xc0]),
-                "CN=node-b",
-            ))
-            .unwrap_err();
-        assert_eq!(
-            err,
-            CatalogError::OverlappingRange {
-                collection: orders.clone(),
-                existing: RangeId::new(1),
-                attempted: RangeId::new(2),
-            }
-        );
-        assert_eq!(catalog.range_count(), 1);
-    }
-
-    #[test]
-    fn overlapping_range_update_is_rejected() {
-        let mut catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        catalog
-            .apply_update(hash_range(
-                &orders,
-                1,
-                bounds(&[0x00], &[0x80]),
-                "CN=node-a",
-            ))
-            .unwrap();
-        catalog
-            .apply_update(hash_range(
-                &orders,
-                2,
-                RangeBounds::new(RangeBound::key([0x80]), RangeBound::Max).unwrap(),
-                "CN=node-b",
-            ))
-            .unwrap();
-
-        let widened = catalog
-            .range(&orders, RangeId::new(1))
-            .unwrap()
-            .with_bounds(bounds(&[0x00], &[0xc0]));
-        let err = catalog.apply_update(widened).unwrap_err();
-        assert_eq!(
-            err,
-            CatalogError::OverlappingRange {
-                collection: orders.clone(),
-                existing: RangeId::new(2),
-                attempted: RangeId::new(1),
-            }
-        );
-        assert_eq!(
-            catalog.range(&orders, RangeId::new(1)).unwrap().bounds(),
-            &bounds(&[0x00], &[0x80])
-        );
-    }
-
-    #[test]
-    fn catalog_replicates_to_data_members_with_read_visibility() {
-        // Leader writes the catalog; a data member holds its own replica and
-        // applies the same versioned updates — no user-data sharding involved.
-        let orders = collection("orders");
-        let mut leader = ShardOwnershipCatalog::new();
-        let mut data_member = ShardOwnershipCatalog::new();
-
-        // Leader creates a range; ship the entry to the data member.
-        let create = hash_range(&orders, 1, RangeBounds::full(), "CN=node-a");
-        leader.apply_update(create.clone()).unwrap();
-        assert_eq!(
-            data_member.apply_update(create).unwrap(),
-            UpdateOutcome::Created
-        );
-
-        // The data member can route locally to the same owner the leader has.
-        assert_eq!(
-            data_member.route(&orders, b"any-key").unwrap().owner(),
-            &ident("CN=node-a")
-        );
-
-        // Leader transfers ownership; replicate the v2 entry.
-        let v2 = leader
-            .range(&orders, RangeId::new(1))
-            .unwrap()
-            .transfer_to(ident("CN=node-b"), []);
-        leader.apply_update(v2.clone()).unwrap();
-        assert_eq!(
-            data_member.apply_update(v2.clone()).unwrap(),
-            UpdateOutcome::Updated
-        );
-        assert_eq!(
-            data_member.route(&orders, b"any-key").unwrap().owner(),
-            &ident("CN=node-b")
-        );
-
-        // Out-of-order / duplicate replication: re-delivering v2 after it is
-        // applied is stale on the replica and rejected, so it stays consistent.
-        let err = data_member.apply_update(v2).unwrap_err();
-        assert!(matches!(err, CatalogError::StaleVersion { .. }));
-        assert_eq!(
-            data_member
-                .range(&orders, RangeId::new(1))
-                .unwrap()
-                .version()
-                .value(),
-            2
-        );
-    }
-
-    #[test]
-    fn collection_group_scope_is_owned_by_one_placement_authority() {
-        let group = CollectionGroupId::new("commerce").unwrap();
-        let assignment = CollectionGroupAuthority::new(
-            group.clone(),
-            ident("CN=placement-authority-a"),
-            [collection("orders"), collection("order_items")],
-        )
-        .unwrap();
-        let mut catalog = PlacementAuthorityCatalog::new();
-
-        catalog.assign(assignment.clone()).unwrap();
-
-        assert_eq!(
-            catalog.authority_for_group(&group).unwrap().authority(),
-            &ident("CN=placement-authority-a")
-        );
-        assert_eq!(
-            catalog
-                .authority_for_collection(&collection("orders"))
-                .unwrap(),
-            &assignment
-        );
-
-        let err = catalog
-            .assign(
-                CollectionGroupAuthority::new(
-                    group.clone(),
-                    ident("CN=placement-authority-b"),
-                    [collection("invoices")],
-                )
-                .unwrap(),
-            )
-            .unwrap_err();
-        assert_eq!(
-            err,
-            PlacementAuthorityError::DuplicateCollectionGroup {
-                group: group.clone(),
-            }
-        );
-    }
-
-    #[test]
-    fn collection_group_catalog_slices_do_not_overlap() {
-        let commerce = CollectionGroupId::new("commerce").unwrap();
-        let analytics = CollectionGroupId::new("analytics-events").unwrap();
-        let support = CollectionGroupId::new("support").unwrap();
-        let orders = collection("orders");
-        let order_items = collection("order_items");
-        let events = collection("events");
-        let tickets = collection("tickets");
-        let mut catalog = PlacementAuthorityCatalog::new();
-
-        // Related collections intentionally share one authority domain.
-        catalog
-            .assign(
-                CollectionGroupAuthority::new(
-                    commerce.clone(),
-                    ident("CN=placement-authority-a"),
-                    [orders.clone(), order_items],
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        assert_eq!(
-            catalog.authority_for_collection(&orders).unwrap().group(),
-            &commerce
-        );
-
-        // A large collection can be isolated as its own group.
-        catalog
-            .assign(
-                CollectionGroupAuthority::new(
-                    analytics.clone(),
-                    ident("CN=placement-authority-b"),
-                    [events.clone()],
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        assert_eq!(
-            catalog.authority_for_collection(&events).unwrap().group(),
-            &analytics
-        );
-
-        let err = catalog
-            .assign(
-                CollectionGroupAuthority::new(
-                    support.clone(),
-                    ident("CN=placement-authority-c"),
-                    [tickets, events.clone()],
-                )
-                .unwrap(),
-            )
-            .unwrap_err();
-        assert_eq!(
-            err,
-            PlacementAuthorityError::OverlappingCatalogSlice {
-                collection: events,
-                existing_group: analytics,
-                existing_authority: ident("CN=placement-authority-b"),
-                attempted_group: support,
-                attempted_authority: ident("CN=placement-authority-c"),
-                overlap: RangeBounds::full(),
-            }
-        );
-    }
-
-    #[test]
-    fn placement_authority_creation_rejects_overlapping_range_slice() {
-        let orders = collection("orders");
-        let commerce = CollectionGroupId::new("commerce").unwrap();
-        let support = CollectionGroupId::new("support").unwrap();
-        let mut catalog = PlacementAuthorityCatalog::new();
-        catalog
-            .assign(
-                CollectionGroupAuthority::with_slices(
-                    commerce.clone(),
-                    ident("CN=placement-authority-a"),
-                    [(orders.clone(), bounds(b"a", b"m"))],
-                )
-                .unwrap(),
-            )
-            .unwrap();
-
-        let err = catalog
-            .assign(
-                CollectionGroupAuthority::with_slices(
-                    support.clone(),
-                    ident("CN=placement-authority-b"),
-                    [(orders.clone(), bounds(b"h", b"z"))],
-                )
-                .unwrap(),
-            )
-            .unwrap_err();
-
-        assert_eq!(
-            err,
-            PlacementAuthorityError::OverlappingCatalogSlice {
-                collection: orders,
-                existing_group: commerce,
-                existing_authority: ident("CN=placement-authority-a"),
-                attempted_group: support,
-                attempted_authority: ident("CN=placement-authority-b"),
-                overlap: bounds(b"h", b"m"),
-            }
-        );
-    }
-
-    #[test]
-    fn placement_authority_split_rejects_overlapping_replacement() {
-        let orders = collection("orders");
-        let commerce = CollectionGroupId::new("commerce").unwrap();
-        let archive = CollectionGroupId::new("archive").unwrap();
-        let mut catalog = PlacementAuthorityCatalog::new();
-        catalog
-            .assign(
-                CollectionGroupAuthority::with_slices(
-                    commerce.clone(),
-                    ident("CN=placement-authority-a"),
-                    [(orders.clone(), bounds(b"a", b"z"))],
-                )
-                .unwrap(),
-            )
-            .unwrap();
-
-        let err = catalog
-            .split_collection_group_slice(
-                &commerce,
-                CollectionGroupAuthority::with_slices(
-                    commerce.clone(),
-                    ident("CN=placement-authority-a"),
-                    [(orders.clone(), bounds(b"a", b"n"))],
-                )
-                .unwrap(),
-                CollectionGroupAuthority::with_slices(
-                    archive.clone(),
-                    ident("CN=placement-authority-b"),
-                    [(orders.clone(), bounds(b"m", b"z"))],
-                )
-                .unwrap(),
-            )
-            .unwrap_err();
-
-        assert_eq!(
-            err,
-            PlacementAuthorityError::OverlappingCatalogSlice {
-                collection: orders,
-                existing_group: commerce,
-                existing_authority: ident("CN=placement-authority-a"),
-                attempted_group: archive,
-                attempted_authority: ident("CN=placement-authority-b"),
-                overlap: bounds(b"m", b"n"),
-            }
-        );
-    }
-
-    #[test]
-    fn placement_authority_merge_rejects_overlap_with_surviving_authority() {
-        let orders = collection("orders");
-        let commerce = CollectionGroupId::new("commerce").unwrap();
-        let archive = CollectionGroupId::new("archive").unwrap();
-        let support = CollectionGroupId::new("support").unwrap();
-        let mut catalog = PlacementAuthorityCatalog::new();
-        catalog
-            .assign(
-                CollectionGroupAuthority::with_slices(
-                    commerce.clone(),
-                    ident("CN=placement-authority-a"),
-                    [(orders.clone(), bounds(b"a", b"m"))],
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        catalog
-            .assign(
-                CollectionGroupAuthority::with_slices(
-                    archive.clone(),
-                    ident("CN=placement-authority-b"),
-                    [(orders.clone(), bounds(b"m", b"t"))],
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        catalog
-            .assign(
-                CollectionGroupAuthority::with_slices(
-                    support.clone(),
-                    ident("CN=placement-authority-c"),
-                    [(orders.clone(), bounds(b"t", b"z"))],
-                )
-                .unwrap(),
-            )
-            .unwrap();
-
-        let err = catalog
-            .merge_collection_group_slices(
-                [&commerce, &archive],
-                CollectionGroupAuthority::with_slices(
-                    commerce.clone(),
-                    ident("CN=placement-authority-a"),
-                    [(orders.clone(), bounds(b"a", b"u"))],
-                )
-                .unwrap(),
-            )
-            .unwrap_err();
-
-        assert_eq!(
-            err,
-            PlacementAuthorityError::OverlappingCatalogSlice {
-                collection: orders,
-                existing_group: support,
-                existing_authority: ident("CN=placement-authority-c"),
-                attempted_group: commerce,
-                attempted_authority: ident("CN=placement-authority-a"),
-                overlap: bounds(b"t", b"u"),
-            }
-        );
-    }
-
-    #[test]
-    fn placement_authority_reassign_rejects_overlapping_target_slice() {
-        let orders = collection("orders");
-        let commerce = CollectionGroupId::new("commerce").unwrap();
-        let archive = CollectionGroupId::new("archive").unwrap();
-        let mut catalog = PlacementAuthorityCatalog::new();
-        catalog
-            .assign(
-                CollectionGroupAuthority::with_slices(
-                    commerce.clone(),
-                    ident("CN=placement-authority-a"),
-                    [(orders.clone(), bounds(b"a", b"m"))],
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        catalog
-            .assign(
-                CollectionGroupAuthority::with_slices(
-                    archive.clone(),
-                    ident("CN=placement-authority-b"),
-                    [(orders.clone(), bounds(b"m", b"z"))],
-                )
-                .unwrap(),
-            )
-            .unwrap();
-
-        let err = catalog
-            .reassign_collection_group_slice(
-                &commerce,
-                CollectionGroupAuthority::with_slices(
-                    commerce.clone(),
-                    ident("CN=placement-authority-a"),
-                    [(orders.clone(), bounds(b"a", b"h"))],
-                )
-                .unwrap(),
-                CollectionGroupAuthority::with_slices(
-                    archive.clone(),
-                    ident("CN=placement-authority-b"),
-                    [(orders.clone(), bounds(b"h", b"n"))],
-                )
-                .unwrap(),
-            )
-            .unwrap_err();
-
-        assert_eq!(
-            err,
-            PlacementAuthorityError::OverlappingCatalogSlice {
-                collection: orders,
-                existing_group: archive.clone(),
-                existing_authority: ident("CN=placement-authority-b"),
-                attempted_group: archive,
-                attempted_authority: ident("CN=placement-authority-b"),
-                overlap: bounds(b"m", b"n"),
-            }
-        );
-    }
-
-    #[test]
-    fn forced_placement_authority_replacement_still_rejects_overlap() {
-        let orders = collection("orders");
-        let commerce = CollectionGroupId::new("commerce").unwrap();
-        let archive = CollectionGroupId::new("archive").unwrap();
-        let support = CollectionGroupId::new("support").unwrap();
-        let mut catalog = PlacementAuthorityCatalog::new();
-        catalog
-            .assign(
-                CollectionGroupAuthority::with_slices(
-                    commerce.clone(),
-                    ident("CN=placement-authority-a"),
-                    [(orders.clone(), bounds(b"a", b"m"))],
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        catalog
-            .assign(
-                CollectionGroupAuthority::with_slices(
-                    archive.clone(),
-                    ident("CN=placement-authority-b"),
-                    [(orders.clone(), bounds(b"m", b"z"))],
-                )
-                .unwrap(),
-            )
-            .unwrap();
-
-        let err = catalog
-            .force_replace_assignments(
-                [&commerce],
-                [CollectionGroupAuthority::with_slices(
-                    support.clone(),
-                    ident("CN=placement-authority-root"),
-                    [(orders.clone(), bounds(b"h", b"t"))],
-                )
-                .unwrap()],
-            )
-            .unwrap_err();
-
-        assert_eq!(
-            err,
-            PlacementAuthorityError::OverlappingCatalogSlice {
-                collection: orders,
-                existing_group: archive,
-                existing_authority: ident("CN=placement-authority-b"),
-                attempted_group: support,
-                attempted_authority: ident("CN=placement-authority-root"),
-                overlap: bounds(b"m", b"t"),
-            }
-        );
-    }
-
-    #[test]
-    fn range_bounds_reject_empty_or_inverted() {
-        assert!(RangeBounds::new(RangeBound::key([0x10]), RangeBound::key([0x10])).is_err());
-        assert!(RangeBounds::new(RangeBound::key([0x20]), RangeBound::key([0x10])).is_err());
-        assert!(RangeBounds::new(RangeBound::Max, RangeBound::Min).is_err());
-        assert!(RangeBounds::full().contains(b"anything"));
-    }
-
-    // ---------------------------------------------------------------
-    // Issue #990 — per-range role model and ownership-aware write gate.
-    // ---------------------------------------------------------------
-
-    /// A range owned by `owner` with an explicit replica set.
     fn range_with(
         coll: &CollectionId,
         id: u64,
+        mode: ShardKeyMode,
         bnds: RangeBounds,
         owner: &str,
         replicas: &[&str],
@@ -2501,320 +1543,430 @@ mod tests {
         RangeOwnership::establish(
             coll.clone(),
             RangeId::new(id),
-            ShardKeyMode::Hash,
+            mode,
             bnds,
             ident(owner),
-            replicas.iter().map(|r| ident(r)).collect::<Vec<_>>(),
+            replicas.iter().map(|r| ident(r)),
             PlacementMetadata::with_replication_factor(3),
         )
     }
 
-    #[test]
-    fn role_of_distinguishes_owner_replica_and_no_copy() {
-        let orders = collection("orders");
-        let range = range_with(&orders, 1, RangeBounds::full(), "CN=node-a", &["CN=node-b"]);
+    fn hash_range(coll: &CollectionId, id: u64, bnds: RangeBounds, owner: &str) -> RangeOwnership {
+        range_with(coll, id, ShardKeyMode::Hash, bnds, owner, &["CN=replica-1"])
+    }
 
+    fn single_hash_slot_bounds(key: &[u8]) -> RangeBounds {
+        let slot = super::super::slot::hash_shard_key_to_slot(key);
+        let upper = match slot.value().checked_add(1) {
+            Some(next) if next < super::super::slot::PRODUCTION_HASH_SLOT_COUNT => {
+                RangeBound::key(super::super::slot::HashSlot::new(next).unwrap().range_key())
+            }
+            _ => RangeBound::Max,
+        };
+        RangeBounds::new(RangeBound::key(slot.range_key()), upper).unwrap()
+    }
+
+    fn slice_auth(grp: &str, auth: &str, coll: &CollectionId, lo: &[u8], hi: &[u8]) -> CollectionGroupAuthority {
+        CollectionGroupAuthority::with_slices(group(grp), ident(auth), [(coll.clone(), bounds(lo, hi))]).unwrap()
+    }
+
+    fn full_auth(grp: &str, auth: &str, colls: &[&str]) -> CollectionGroupAuthority {
+        CollectionGroupAuthority::new(group(grp), ident(auth), colls.iter().map(|c| collection(c))).unwrap()
+    }
+
+    #[test]
+    fn hot_mirror_promotion_watermark_epoch_publication_and_old_owner_fencing() {
+        let orders = collection("orders");
+        let current = hash_range(&orders, 1, RangeBounds::full(), "CN=owner-a");
+        assert_eq!(
+            current.promote_hot_mirror(&HotMirrorCandidate::new(ident("CN=replica-1"), 99), 100),
+            Err(HotMirrorPromotionRefusal::WatermarkNotCovered { candidate_lsn: 99, watermark: 100 })
+        );
+
+        let promo = current.promote_hot_mirror(&HotMirrorCandidate::new(ident("CN=replica-1"), 100), 100).unwrap();
+        assert_eq!(promo.previous(), &current);
+        assert_eq!(
+            (promo.promoted().owner(), promo.promoted().epoch(), promo.promoted().role_of(&ident("CN=owner-a"))),
+            (&ident("CN=replica-1"), current.epoch().next(), RangeRole::Replica)
+        );
+
+        // Epoch publication before durable writes & fencing of old owner.
+        let key = b"order-7";
+        let slotted = hash_range(&orders, 1, single_hash_slot_bounds(key), "CN=owner-a");
+        let old_epoch = slotted.epoch();
+        let p2 = slotted.promote_hot_mirror(&HotMirrorCandidate::new(ident("CN=replica-1"), 120), 100).unwrap();
+        let new_epoch = p2.promoted().epoch();
+        let mut catalog = ShardOwnershipCatalog::new();
+        catalog.apply_update(slotted).unwrap();
+        catalog.apply_update(p2.promoted().clone()).unwrap();
+
+        assert_eq!(
+            catalog.admit_public_write(&ident("CN=replica-1"), &orders, key, old_epoch).unwrap_err(),
+            RangeWriteReject::StaleEpoch {
+                collection: orders.clone(),
+                range_id: RangeId::new(1),
+                expected: old_epoch,
+                current: new_epoch,
+            }
+        );
+        assert!(catalog.admit_public_write(&ident("CN=replica-1"), &orders, key, new_epoch).is_ok());
+        assert_eq!(
+            catalog.admit_public_write(&ident("CN=owner-a"), &orders, key, old_epoch).unwrap_err(),
+            RangeWriteReject::NotOwner {
+                collection: orders,
+                range_id: RangeId::new(1),
+                role: RangeRole::Replica,
+                owner: ident("CN=replica-1"),
+            }
+        );
+    }
+
+    #[test]
+    fn catalog_modes_hash_and_ordered_routing_and_bounds_validation() {
+        let empty = ShardOwnershipCatalog::new();
+        assert_eq!(empty.range_count(), 0);
+        assert!(empty.shard_key_mode(&collection("orders")).is_none());
+        assert_eq!(ShardKeyMode::default(), ShardKeyMode::Hash);
+
+        // Bounds reject empty/inverted and full covers anything.
+        for (lo, hi) in [
+            (RangeBound::key([0x10]), RangeBound::key([0x10])),
+            (RangeBound::key([0x20]), RangeBound::key([0x10])),
+            (RangeBound::Max, RangeBound::Min),
+        ] {
+            assert!(RangeBounds::new(lo, hi).is_err());
+        }
+        assert!(RangeBounds::full().contains(b"anything"));
+
+        // Hash default auto-declare + two split token ranges.
+        let orders = collection("orders");
+        let mut catalog = ShardOwnershipCatalog::new();
+        catalog
+            .apply_update(hash_range(&orders, 1, RangeBounds::new(RangeBound::Min, RangeBound::key([0x80])).unwrap(), "CN=node-a"))
+            .unwrap();
+        assert_eq!(catalog.shard_key_mode(&orders), Some(ShardKeyMode::Hash));
+        catalog
+            .apply_update(hash_range(&orders, 2, RangeBounds::new(RangeBound::key([0x80]), RangeBound::Max).unwrap(), "CN=node-b"))
+            .unwrap();
+        assert_eq!(catalog.route(&orders, &[0x10]).unwrap().owner(), &ident("CN=node-a"));
+        assert_eq!(catalog.route(&orders, &[0x80]).unwrap().owner(), &ident("CN=node-b"));
+        assert_eq!(catalog.route(&orders, &[0xff]).unwrap().owner(), &ident("CN=node-b"));
+        let r = catalog.route(&orders, &[0x10]).unwrap();
+        assert_eq!((r.replicas(), r.epoch()), (&[ident("CN=replica-1")][..], OwnershipEpoch::initial()));
+
+        // Hash logical shard key routing + public write admission.
+        let mut slot_cat = ShardOwnershipCatalog::new();
+        let key = b"tenant:42";
+        slot_cat.apply_update(hash_range(&orders, 1, single_hash_slot_bounds(key), "CN=node-a")).unwrap();
+        assert_eq!(slot_cat.route_shard_key(&orders, key).unwrap().owner(), &ident("CN=node-a"));
+        assert_eq!(
+            slot_cat.admit_public_write(&ident("CN=node-a"), &orders, key, OwnershipEpoch::initial()).unwrap().range_id(),
+            RangeId::new(1)
+        );
+
+        // Ordered mode declaration, routing, idempotency, and mode mismatch rejection.
+        let mut ord = ShardOwnershipCatalog::new();
+        let events = collection("events");
+        ord.declare_collection(events.clone(), ShardKeyMode::Ordered).unwrap();
+        ord.declare_collection(events.clone(), ShardKeyMode::Ordered).unwrap();
+        assert_eq!(ord.shard_key_mode(&events), Some(ShardKeyMode::Ordered));
+        assert_eq!(
+            ord.declare_collection(events.clone(), ShardKeyMode::Hash).unwrap_err(),
+            CatalogError::ShardKeyModeMismatch {
+                collection: events.clone(),
+                declared: ShardKeyMode::Ordered,
+                attempted: ShardKeyMode::Hash,
+            }
+        );
+        assert!(matches!(
+            ord.apply_update(hash_range(&events, 1, RangeBounds::full(), "CN=node-a")).unwrap_err(),
+            CatalogError::ShardKeyModeMismatch { .. }
+        ));
+        ord.apply_update(range_with(&events, 1, ShardKeyMode::Ordered, bounds(b"a", b"m"), "CN=node-a", &[])).unwrap();
+        ord.apply_update(range_with(&events, 2, ShardKeyMode::Ordered, bounds(b"m", b"z"), "CN=node-b", &[])).unwrap();
+        assert_eq!(ord.route(&events, b"alpha").unwrap().owner(), &ident("CN=node-a"));
+        assert_eq!(ord.route(&events, b"mike").unwrap().owner(), &ident("CN=node-b"));
+        assert!(ord.route(&events, b"zzz").is_none());
+    }
+
+    #[test]
+    fn catalog_versioning_fencing_overlaps_and_replication() {
+        let orders = collection("orders");
+        let mut leader = ShardOwnershipCatalog::new();
+        let mut replica = ShardOwnershipCatalog::new();
+        let v1 = hash_range(&orders, 1, RangeBounds::full(), "CN=node-a");
+        assert_eq!(leader.apply_update(v1.clone()).unwrap(), UpdateOutcome::Created);
+        assert_eq!(replica.apply_update(v1.clone()).unwrap(), UpdateOutcome::Created);
+        assert_eq!(replica.route(&orders, b"any-key").unwrap().owner(), &ident("CN=node-a"));
+        assert_eq!(
+            (leader.range(&orders, RangeId::new(1)).unwrap().version(), leader.range(&orders, RangeId::new(1)).unwrap().epoch()),
+            (CatalogVersion::initial(), OwnershipEpoch::initial())
+        );
+
+        // Transfer advances version + epoch; replicates cleanly; stale & duplicate updates rejected.
+        let v2 = v1.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]);
+        assert_eq!(leader.apply_update(v2.clone()).unwrap(), UpdateOutcome::Updated);
+        assert_eq!(replica.apply_update(v2.clone()).unwrap(), UpdateOutcome::Updated);
+        assert_eq!(replica.route(&orders, b"any-key").unwrap().owner(), &ident("CN=node-b"));
+        let after = leader.range(&orders, RangeId::new(1)).unwrap();
+        assert_eq!((after.owner(), after.version().value(), after.epoch().value()), (&ident("CN=node-b"), 2, 2));
+
+        assert_eq!(
+            leader.apply_update(v1).unwrap_err(),
+            CatalogError::StaleVersion {
+                collection: orders.clone(),
+                range_id: RangeId::new(1),
+                current: CatalogVersion::initial().next(),
+                attempted: CatalogVersion::initial(),
+            }
+        );
+        assert!(matches!(replica.apply_update(v2).unwrap_err(), CatalogError::StaleVersion { .. }));
+        assert_eq!(replica.range(&orders, RangeId::new(1)).unwrap().version().value(), 2);
+
+        // Replica-set change advances version but NOT epoch.
+        let v3 = leader.range(&orders, RangeId::new(1)).unwrap().update_replicas([ident("CN=node-c")]);
+        leader.apply_update(v3).unwrap();
+        let after2 = leader.range(&orders, RangeId::new(1)).unwrap();
+        assert_eq!((after2.version().value(), after2.epoch().value(), after2.replicas()), (3, 2, &[ident("CN=node-c")][..]));
+
+        // Overlapping range creation and widening update are both rejected.
+        let mut ov = ShardOwnershipCatalog::new();
+        ov.apply_update(hash_range(&orders, 1, bounds(&[0x00], &[0x80]), "CN=node-a")).unwrap();
+        assert_eq!(
+            ov.apply_update(hash_range(&orders, 2, bounds(&[0x40], &[0xc0]), "CN=node-b")).unwrap_err(),
+            CatalogError::OverlappingRange {
+                collection: orders.clone(),
+                existing: RangeId::new(1),
+                attempted: RangeId::new(2),
+            }
+        );
+        assert_eq!(ov.range_count(), 1);
+
+        ov.apply_update(hash_range(&orders, 2, RangeBounds::new(RangeBound::key([0x80]), RangeBound::Max).unwrap(), "CN=node-b")).unwrap();
+        let widened = ov.range(&orders, RangeId::new(1)).unwrap().with_bounds(bounds(&[0x00], &[0xc0]));
+        assert_eq!(
+            ov.apply_update(widened).unwrap_err(),
+            CatalogError::OverlappingRange {
+                collection: orders.clone(),
+                existing: RangeId::new(2),
+                attempted: RangeId::new(1),
+            }
+        );
+        assert_eq!(ov.range(&orders, RangeId::new(1)).unwrap().bounds(), &bounds(&[0x00], &[0x80]));
+    }
+
+    #[test]
+    fn placement_authority_catalog_enforces_non_overlapping_group_slices() {
+        let orders = collection("orders");
+        let events = collection("events");
+
+        // Group uniqueness & full-collection slice overlap.
+        let mut full = PlacementAuthorityCatalog::new();
+        let comm = full_auth("commerce", "CN=placement-authority-a", &["orders", "order_items"]);
+        full.assign(comm.clone()).unwrap();
+        assert_eq!(full.authority_for_group(&group("commerce")).unwrap().authority(), &ident("CN=placement-authority-a"));
+        assert_eq!(full.authority_for_collection(&orders).unwrap(), &comm);
+        assert_eq!(
+            full.assign(full_auth("commerce", "CN=placement-authority-b", &["invoices"])).unwrap_err(),
+            PlacementAuthorityError::DuplicateCollectionGroup { group: group("commerce") }
+        );
+        full.assign(full_auth("analytics-events", "CN=placement-authority-b", &["events"])).unwrap();
+        assert_eq!(full.authority_for_collection(&events).unwrap().group(), &group("analytics-events"));
+        assert_eq!(
+            full.assign(full_auth("support", "CN=placement-authority-c", &["tickets", "events"])).unwrap_err(),
+            PlacementAuthorityError::OverlappingCatalogSlice {
+                collection: events,
+                existing_group: group("analytics-events"),
+                existing_authority: ident("CN=placement-authority-b"),
+                attempted_group: group("support"),
+                attempted_authority: ident("CN=placement-authority-c"),
+                overlap: RangeBounds::full(),
+            }
+        );
+
+        // Create, split, merge, reassign, and force-replace all reject overlapping range slices.
+        let mut c1 = PlacementAuthorityCatalog::new();
+        c1.assign(slice_auth("commerce", "CN=placement-authority-a", &orders, b"a", b"m")).unwrap();
+        assert_eq!(
+            c1.assign(slice_auth("support", "CN=placement-authority-b", &orders, b"h", b"z")).unwrap_err(),
+            PlacementAuthorityError::OverlappingCatalogSlice {
+                collection: orders.clone(),
+                existing_group: group("commerce"),
+                existing_authority: ident("CN=placement-authority-a"),
+                attempted_group: group("support"),
+                attempted_authority: ident("CN=placement-authority-b"),
+                overlap: bounds(b"h", b"m"),
+            }
+        );
+
+        let mut c2 = PlacementAuthorityCatalog::new();
+        c2.assign(slice_auth("commerce", "CN=placement-authority-a", &orders, b"a", b"z")).unwrap();
+        assert_eq!(
+            c2.split_collection_group_slice(
+                &group("commerce"),
+                slice_auth("commerce", "CN=placement-authority-a", &orders, b"a", b"n"),
+                slice_auth("archive", "CN=placement-authority-b", &orders, b"m", b"z"),
+            )
+            .unwrap_err(),
+            PlacementAuthorityError::OverlappingCatalogSlice {
+                collection: orders.clone(),
+                existing_group: group("commerce"),
+                existing_authority: ident("CN=placement-authority-a"),
+                attempted_group: group("archive"),
+                attempted_authority: ident("CN=placement-authority-b"),
+                overlap: bounds(b"m", b"n"),
+            }
+        );
+
+        let mut c3 = PlacementAuthorityCatalog::new();
+        c3.assign(slice_auth("commerce", "CN=placement-authority-a", &orders, b"a", b"m")).unwrap();
+        c3.assign(slice_auth("archive", "CN=placement-authority-b", &orders, b"m", b"t")).unwrap();
+        c3.assign(slice_auth("support", "CN=placement-authority-c", &orders, b"t", b"z")).unwrap();
+        assert_eq!(
+            c3.merge_collection_group_slices(
+                [&group("commerce"), &group("archive")],
+                slice_auth("commerce", "CN=placement-authority-a", &orders, b"a", b"u"),
+            )
+            .unwrap_err(),
+            PlacementAuthorityError::OverlappingCatalogSlice {
+                collection: orders.clone(),
+                existing_group: group("support"),
+                existing_authority: ident("CN=placement-authority-c"),
+                attempted_group: group("commerce"),
+                attempted_authority: ident("CN=placement-authority-a"),
+                overlap: bounds(b"t", b"u"),
+            }
+        );
+
+        let mut c4 = PlacementAuthorityCatalog::new();
+        c4.assign(slice_auth("commerce", "CN=placement-authority-a", &orders, b"a", b"m")).unwrap();
+        c4.assign(slice_auth("archive", "CN=placement-authority-b", &orders, b"m", b"z")).unwrap();
+        assert_eq!(
+            c4.reassign_collection_group_slice(
+                &group("commerce"),
+                slice_auth("commerce", "CN=placement-authority-a", &orders, b"a", b"h"),
+                slice_auth("archive", "CN=placement-authority-b", &orders, b"h", b"n"),
+            )
+            .unwrap_err(),
+            PlacementAuthorityError::OverlappingCatalogSlice {
+                collection: orders.clone(),
+                existing_group: group("archive"),
+                existing_authority: ident("CN=placement-authority-b"),
+                attempted_group: group("archive"),
+                attempted_authority: ident("CN=placement-authority-b"),
+                overlap: bounds(b"m", b"n"),
+            }
+        );
+        assert_eq!(
+            c4.force_replace_assignments(
+                [&group("commerce")],
+                [slice_auth("support", "CN=placement-authority-root", &orders, b"h", b"t")],
+            )
+            .unwrap_err(),
+            PlacementAuthorityError::OverlappingCatalogSlice {
+                collection: orders,
+                existing_group: group("archive"),
+                existing_authority: ident("CN=placement-authority-b"),
+                attempted_group: group("support"),
+                attempted_authority: ident("CN=placement-authority-root"),
+                overlap: bounds(b"m", b"t"),
+            }
+        );
+    }
+
+    #[test]
+    fn roles_replica_metadata_and_per_range_role_lookup() {
+        let orders = collection("orders");
+        let range = range_with(&orders, 1, ShardKeyMode::Hash, RangeBounds::full(), "CN=node-a", &["CN=node-b"])
+            .with_compressed_archive_replicas([ident("CN=node-c")]);
         assert_eq!(range.role_of(&ident("CN=node-a")), RangeRole::Owner);
         assert_eq!(range.role_of(&ident("CN=node-b")), RangeRole::Replica);
-        assert_eq!(range.role_of(&ident("CN=node-c")), RangeRole::NoCopy);
-        assert!(RangeRole::Owner.may_write_public());
-        assert!(!RangeRole::Replica.may_write_public());
-        assert!(!RangeRole::NoCopy.may_write_public());
-    }
-
-    #[test]
-    fn replica_role_metadata_distinguishes_hot_mirror_and_archive() {
-        let orders = collection("orders");
-        let range = range_with(&orders, 1, RangeBounds::full(), "CN=node-a", &["CN=node-b"])
-            .with_compressed_archive_replicas([ident("CN=node-c")]);
-
+        assert_eq!(range.role_of(&ident("CN=node-c")), RangeRole::ArchiveReplica);
+        assert_eq!(range.role_of(&ident("CN=node-d")), RangeRole::NoCopy);
+        assert!(RangeRole::Owner.may_write_public() && !RangeRole::Replica.may_write_public() && !RangeRole::NoCopy.may_write_public());
         assert_eq!(range.hot_mirror_replicas(), &[ident("CN=node-b")]);
         assert_eq!(range.compressed_archive_replicas(), &[ident("CN=node-c")]);
-        assert_eq!(
-            range.replica_role_of(&ident("CN=node-b")),
-            Some(ReplicaRole::HotMirror)
-        );
-        assert_eq!(
-            range.replica_role_of(&ident("CN=node-c")),
-            Some(ReplicaRole::CompressedArchive)
-        );
-        assert!(ReplicaRole::HotMirror.is_promotion_candidate());
-        assert!(!ReplicaRole::CompressedArchive.is_promotion_candidate());
+        assert_eq!(range.replica_role_of(&ident("CN=node-b")), Some(ReplicaRole::HotMirror));
+        assert_eq!(range.replica_role_of(&ident("CN=node-c")), Some(ReplicaRole::CompressedArchive));
+        assert!(ReplicaRole::HotMirror.is_promotion_candidate() && !ReplicaRole::CompressedArchive.is_promotion_candidate());
         assert!(ReplicaRole::CompressedArchive.is_restore_only());
-    }
 
-    #[test]
-    fn catalog_rejects_owner_or_duplicate_replica_roles() {
-        let orders = collection("orders");
-        let mut catalog = ShardOwnershipCatalog::new();
+        // Invalid replica roles (owner as hot/archive, duplicate hot+archive) are rejected.
+        let mut invalid_cat = ShardOwnershipCatalog::new();
+        for bad in [
+            range_with(&orders, 1, ShardKeyMode::Hash, RangeBounds::full(), "CN=node-a", &["CN=node-a"]),
+            range_with(&orders, 1, ShardKeyMode::Hash, RangeBounds::full(), "CN=node-a", &[])
+                .with_compressed_archive_replicas([ident("CN=node-a")]),
+            range_with(&orders, 1, ShardKeyMode::Hash, RangeBounds::full(), "CN=node-a", &["CN=node-b"])
+                .with_compressed_archive_replicas([ident("CN=node-b")]),
+        ] {
+            assert!(matches!(invalid_cat.apply_update(bad).unwrap_err(), CatalogError::InvalidReplicaRoles { .. }));
+        }
 
-        let owner_also_hot =
-            range_with(&orders, 1, RangeBounds::full(), "CN=node-a", &["CN=node-a"]);
-        assert!(matches!(
-            catalog.apply_update(owner_also_hot).unwrap_err(),
-            CatalogError::InvalidReplicaRoles { .. }
-        ));
-
-        let owner_also_archive = range_with(&orders, 1, RangeBounds::full(), "CN=node-a", &[])
-            .with_compressed_archive_replicas([ident("CN=node-a")]);
-        assert!(matches!(
-            catalog.apply_update(owner_also_archive).unwrap_err(),
-            CatalogError::InvalidReplicaRoles { .. }
-        ));
-
-        let duplicate_hot_and_archive =
-            range_with(&orders, 1, RangeBounds::full(), "CN=node-a", &["CN=node-b"])
-                .with_compressed_archive_replicas([ident("CN=node-b")]);
-        assert!(matches!(
-            catalog.apply_update(duplicate_hot_and_archive).unwrap_err(),
-            CatalogError::InvalidReplicaRoles { .. }
-        ));
-    }
-
-    #[test]
-    fn role_is_per_range_not_a_global_node_role() {
-        // node-a owns range 1 and is only a replica of range 2 — the same node
-        // holds different roles for different ranges of the same collection.
-        let mut catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        catalog
-            .apply_update(range_with(
-                &orders,
-                1,
-                RangeBounds::new(RangeBound::Min, RangeBound::key([0x80])).unwrap(),
-                "CN=node-a",
-                &["CN=node-b"],
-            ))
-            .unwrap();
-        catalog
-            .apply_update(range_with(
-                &orders,
-                2,
-                RangeBounds::new(RangeBound::key([0x80]), RangeBound::Max).unwrap(),
-                "CN=node-b",
-                &["CN=node-a"],
-            ))
-            .unwrap();
-
+        // Per-range roles differ across ranges of the same collection.
+        let mut cat = ShardOwnershipCatalog::new();
+        cat.apply_update(range_with(&orders, 1, ShardKeyMode::Hash, RangeBounds::new(RangeBound::Min, RangeBound::key([0x80])).unwrap(), "CN=node-a", &["CN=node-b"])).unwrap();
+        cat.apply_update(range_with(&orders, 2, ShardKeyMode::Hash, RangeBounds::new(RangeBound::key([0x80]), RangeBound::Max).unwrap(), "CN=node-b", &["CN=node-a"])).unwrap();
         let node_a = ident("CN=node-a");
-        assert_eq!(
-            catalog.role_at(&node_a, &orders, RangeId::new(1)),
-            Some(RangeRole::Owner)
-        );
-        assert_eq!(
-            catalog.role_at(&node_a, &orders, RangeId::new(2)),
-            Some(RangeRole::Replica)
-        );
-        // A range that does not exist is None, not NoCopy.
-        assert_eq!(catalog.role_at(&node_a, &orders, RangeId::new(99)), None);
-        // And a collection nobody placed yet routes nowhere.
-        assert_eq!(
-            catalog.role_at(&node_a, &collection("ghost"), RangeId::new(1)),
-            None
-        );
+        assert_eq!(cat.role_at(&node_a, &orders, RangeId::new(1)), Some(RangeRole::Owner));
+        assert_eq!(cat.role_at(&node_a, &orders, RangeId::new(2)), Some(RangeRole::Replica));
+        assert_eq!(cat.role_at(&node_a, &orders, RangeId::new(99)), None);
+        assert_eq!(cat.role_at(&node_a, &collection("ghost"), RangeId::new(1)), None);
     }
 
     #[test]
-    fn public_write_admitted_on_owner_at_matching_epoch() {
-        let mut catalog = ShardOwnershipCatalog::new();
+    fn public_write_gate_and_privileged_internal_apply_fence() {
+        use crate::replication::cdc::{ChangeOperation, ChangeRecord, RangeAuthority};
+
         let orders = collection("orders");
-        catalog
-            .apply_update(range_with(
-                &orders,
-                1,
-                RangeBounds::full(),
-                "CN=node-a",
-                &["CN=node-b"],
-            ))
-            .unwrap();
+        assert!(matches!(
+            ShardOwnershipCatalog::new()
+                .admit_public_write(&ident("CN=node-a"), &orders, b"k", OwnershipEpoch::initial())
+                .unwrap_err(),
+            RangeWriteReject::NoRange { .. }
+        ));
 
-        let admitted = catalog
-            .admit_public_write(
-                &ident("CN=node-a"),
-                &orders,
-                b"k",
-                OwnershipEpoch::initial(),
-            )
-            .expect("owner at current epoch may write");
-        assert_eq!(admitted.owner(), &ident("CN=node-a"));
-        assert_eq!(admitted.range_id(), RangeId::new(1));
-    }
-
-    #[test]
-    fn public_write_uses_hash_slot_routing_for_hash_collections() {
         let mut catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        let key = b"tenant:42";
-        catalog
-            .apply_update(hash_range(
-                &orders,
-                1,
-                single_hash_slot_bounds(key),
-                "CN=node-a",
-            ))
-            .unwrap();
-
-        let admitted = catalog
-            .admit_public_write(&ident("CN=node-a"), &orders, key, OwnershipEpoch::initial())
-            .expect("hash owner admits write routed by shard-key slot");
-        assert_eq!(admitted.range_id(), RangeId::new(1));
-    }
-
-    #[test]
-    fn public_write_rejected_on_replica_with_routing_error() {
-        let mut catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        catalog
-            .apply_update(range_with(
-                &orders,
-                1,
-                RangeBounds::full(),
-                "CN=node-a",
-                &["CN=node-b"],
-            ))
-            .unwrap();
-
-        // node-b holds a copy but is a replica — a public write must be routed
-        // to the owner, not applied locally.
-        let err = catalog
-            .admit_public_write(
-                &ident("CN=node-b"),
-                &orders,
-                b"k",
-                OwnershipEpoch::initial(),
-            )
-            .unwrap_err();
-        match err {
-            RangeWriteReject::NotOwner {
-                role, ref owner, ..
-            } => {
-                assert_eq!(role, RangeRole::Replica);
-                assert_eq!(owner, &ident("CN=node-a"));
-            }
-            other => panic!("expected NotOwner(Replica), got {other:?}"),
-        }
-        // The rejection names the owner so the caller can re-route.
-        assert!(err.to_string().contains("route the write to"));
-    }
-
-    #[test]
-    fn public_write_rejected_on_no_copy_holder() {
-        let mut catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        catalog
-            .apply_update(range_with(
-                &orders,
-                1,
-                RangeBounds::full(),
-                "CN=node-a",
-                &["CN=node-b"],
-            ))
-            .unwrap();
-
-        // node-c holds no copy of the range at all.
-        let err = catalog
-            .admit_public_write(
-                &ident("CN=node-c"),
-                &orders,
-                b"k",
-                OwnershipEpoch::initial(),
-            )
-            .unwrap_err();
-        match err {
-            RangeWriteReject::NotOwner { role, .. } => assert_eq!(role, RangeRole::NoCopy),
-            other => panic!("expected NotOwner(NoCopy), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn public_write_rejected_on_stale_ownership_epoch() {
-        // Ownership moved a→b and back to a, advancing the epoch twice. A write
-        // the routing layer authorised under the original epoch must be fenced
-        // even though node-a is, once again, the current owner.
-        let mut catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        let v1 = range_with(&orders, 1, RangeBounds::full(), "CN=node-a", &["CN=node-b"]);
+        let v1 = range_with(&orders, 1, ShardKeyMode::Hash, RangeBounds::full(), "CN=node-a", &["CN=node-b"]);
         let original_epoch = v1.epoch();
         catalog.apply_update(v1.clone()).unwrap();
 
+        let admitted = catalog.admit_public_write(&ident("CN=node-a"), &orders, b"k", original_epoch).unwrap();
+        assert_eq!((admitted.owner(), admitted.range_id()), (&ident("CN=node-a"), RangeId::new(1)));
+
+        // Replica & NoCopy are rejected with routing hint.
+        let rep_err = catalog.admit_public_write(&ident("CN=node-b"), &orders, b"k", original_epoch).unwrap_err();
+        match &rep_err {
+            RangeWriteReject::NotOwner { role, owner, .. } => {
+                assert_eq!((*role, owner), (RangeRole::Replica, &ident("CN=node-a")));
+            }
+            other => panic!("expected NotOwner(Replica), got {other:?}"),
+        }
+        assert!(rep_err.to_string().contains("route the write to"));
+        assert!(matches!(
+            catalog.admit_public_write(&ident("CN=node-c"), &orders, b"k", original_epoch).unwrap_err(),
+            RangeWriteReject::NotOwner { role: RangeRole::NoCopy, .. }
+        ));
+
+        // Round-trip ownership a -> b -> a still fences stale original_epoch.
         let v2 = v1.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]);
         catalog.apply_update(v2.clone()).unwrap();
         let v3 = v2.transfer_to(ident("CN=node-a"), [ident("CN=node-b")]);
         catalog.apply_update(v3.clone()).unwrap();
-
-        // node-a is the current owner again, but at a newer epoch.
         assert_ne!(original_epoch, v3.epoch());
-        let err = catalog
-            .admit_public_write(&ident("CN=node-a"), &orders, b"k", original_epoch)
-            .unwrap_err();
-        match err {
-            RangeWriteReject::StaleEpoch {
-                expected, current, ..
-            } => {
-                assert_eq!(expected, original_epoch);
-                assert_eq!(current, v3.epoch());
-            }
+        match catalog.admit_public_write(&ident("CN=node-a"), &orders, b"k", original_epoch).unwrap_err() {
+            RangeWriteReject::StaleEpoch { expected, current, .. } => assert_eq!((expected, current), (original_epoch, v3.epoch())),
             other => panic!("expected StaleEpoch, got {other:?}"),
         }
-        // The same owner at the *current* epoch is admitted.
-        assert!(catalog
-            .admit_public_write(&ident("CN=node-a"), &orders, b"k", v3.epoch())
-            .is_ok());
-    }
+        assert!(catalog.admit_public_write(&ident("CN=node-a"), &orders, b"k", v3.epoch()).is_ok());
 
-    #[test]
-    fn public_write_rejected_when_no_range_covers_the_key() {
-        let catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        let err = catalog
-            .admit_public_write(
-                &ident("CN=node-a"),
-                &orders,
-                b"k",
-                OwnershipEpoch::initial(),
-            )
-            .unwrap_err();
-        assert!(matches!(err, RangeWriteReject::NoRange { .. }));
-    }
-
-    #[test]
-    fn internal_apply_path_stays_privileged_for_a_public_write_replica() {
-        // A node that rejects a *public* write because it is only a replica must
-        // still admit the owner's replicated changes through the privileged
-        // internal apply path — that path is gated by issue #991's range
-        // authority fence, not by this public ownership gate.
-        use crate::replication::cdc::{ChangeOperation, ChangeRecord, RangeAuthority};
-
-        let mut catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        catalog
-            .apply_update(range_with(
-                &orders,
-                7,
-                RangeBounds::full(),
-                "CN=node-a",
-                &["CN=node-b"],
-            ))
-            .unwrap();
-
-        // Public gate: node-b is a replica → rejected, never reaches storage.
+        // Internal apply path stays privileged on replica when range-authority fence matches.
+        let mut cat7 = ShardOwnershipCatalog::new();
+        cat7.apply_update(range_with(&orders, 7, ShardKeyMode::Hash, RangeBounds::full(), "CN=node-a", &["CN=node-b"])).unwrap();
         assert!(matches!(
-            catalog
-                .admit_public_write(
-                    &ident("CN=node-b"),
-                    &orders,
-                    b"k",
-                    OwnershipEpoch::initial()
-                )
-                .unwrap_err(),
-            RangeWriteReject::NotOwner {
-                role: RangeRole::Replica,
-                ..
-            }
+            cat7.admit_public_write(&ident("CN=node-b"), &orders, b"k", OwnershipEpoch::initial()).unwrap_err(),
+            RangeWriteReject::NotOwner { role: RangeRole::Replica, .. }
         ));
-
-        // Internal apply: the owner's replicated change for the same range is
-        // admitted by the range-authority fence on the replica.
         let record = ChangeRecord {
             term: 1,
             lsn: 1,
@@ -2837,9 +1989,6 @@ mod tests {
             min_term: 1,
             min_ownership_epoch: OwnershipEpoch::initial().value(),
         };
-        assert!(
-            fence.admit(&record).is_ok(),
-            "replica internal apply must remain privileged for the owner's changes"
-        );
+        assert!(fence.admit(&record).is_ok());
     }
 }

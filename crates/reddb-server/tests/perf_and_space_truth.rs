@@ -7,7 +7,7 @@
 //!    `UnifiedEntity <= 216 B`) plus full semantic/wire/JSON round-trip fidelity.
 //! 2. `TurboQuantIndex` resident RAM ceiling (`< 35%` of raw FP32 bytes — proving
 //!    no raw FP32 copy is retained in RAM), **real Recall@10 vs an exact brute-force
-//!    cosine oracle** on clustered 128-d embeddings, and 6-thread `RwLock` concurrency
+//!    cosine reference** on clustered 128-d embeddings, and 6-thread `RwLock` concurrency
 //!    scaling vs serialized `Mutex`.
 //! 3. Real persistent on-disk `.rdb` file size (`fs::metadata().len()`) for 10,000
 //!    realistic 10-column rows on both paged (`PrimaryReplicaDev`) and embedded
@@ -32,10 +32,11 @@
 //! ```
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,11 +53,67 @@ use reddb_file::{
     VfsFile, PAGED_SUPERBLOCK_SLOT_SIZE,
 };
 use reddb_server::auth::{AuthConfig, AuthStore, Role};
+use reddb_server::runtime::OwnedQueryResult;
 use reddb_server::server::{RedDBServer, ServerOptions};
 use reddb_server::storage::engine::distance::DistanceMetric;
 use reddb_server::storage::engine::turboquant::index::TurboQuantIndex;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
+
+fn exec(rt: &RedDBRuntime, sql: &str) -> OwnedQueryResult {
+    rt.execute_query(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+}
+
+fn exec_all(rt: &RedDBRuntime, stmts: &[&str]) {
+    for sql in stmts {
+        exec(rt, sql);
+    }
+}
+
+fn query_count(rt: &RedDBRuntime, sql: &str) -> Option<Value> {
+    exec(rt, sql).result.records[0].get("n").cloned()
+}
+
+fn make_row_entity(
+    id: u64,
+    table: &str,
+    schema: &Arc<Vec<String>>,
+    cols: Vec<Value>,
+) -> UnifiedEntity {
+    let mut row = RowData::new(cols);
+    row.schema = Some(Arc::clone(schema));
+    UnifiedEntity::new(
+        EntityId::new(id),
+        EntityKind::TableRow {
+            table: Arc::from(table),
+            row_id: id,
+        },
+        EntityData::Row(row),
+    )
+}
+
+fn start_http_server(
+    rt: RedDBRuntime,
+    auth: Option<Arc<AuthStore>>,
+) -> (SocketAddr, std::thread::JoinHandle<io::Result<()>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut server = RedDBServer::with_options(rt, ServerOptions::default());
+    if let Some(a) = auth {
+        server = server.with_auth(a);
+    }
+    let handle = server.serve_in_background_on(listener);
+    std::thread::sleep(Duration::from_millis(80));
+    (addr, handle)
+}
+
+fn connect_http(addr: SocketAddr) -> (TcpStream, BufReader<TcpStream>) {
+    let stream = TcpStream::connect(addr).expect("connect");
+    stream.set_nodelay(true).expect("nodelay");
+    let reader = BufReader::new(stream.try_clone().expect("clone"));
+    (stream, reader)
+}
 
 // ---------------------------------------------------------------------------
 // 1. Memory layout & shrunk-variant semantic fidelity
@@ -75,26 +132,18 @@ fn truth_01_memory_layout_and_cell_footprint() {
         "[truth_01] Value={value_sz}B CanonicalKey={canonical_sz}B EntityKind={kind_sz}B EntityData={data_sz}B RowData={row_sz}B UnifiedEntity={entity_sz}B"
     );
 
-    assert!(
-        value_sz <= 32,
-        "Value regressed above 32 bytes (got {value_sz} B; baseline before Phase 4 was 48 B)"
-    );
-    assert!(
-        canonical_sz <= 24,
-        "CanonicalKey regressed above 24 bytes (got {canonical_sz} B; baseline before Wave 5B was 32 B)"
-    );
-    assert!(
-        row_sz <= 40,
-        "RowData regressed above 40 bytes (got {row_sz} B; baseline before Wave 5B was 80 B)"
-    );
-    assert!(
-        data_sz <= 40,
-        "EntityData regressed above 40 bytes (got {data_sz} B; baseline before Wave 5B was 104 B)"
-    );
-    assert!(
-        entity_sz <= 144,
-        "UnifiedEntity regressed above 144 bytes (got {entity_sz} B; baseline before Wave 5B was 216 B)"
-    );
+    for (name, actual, max) in [
+        ("Value", value_sz, 32),
+        ("CanonicalKey", canonical_sz, 24),
+        ("RowData", row_sz, 40),
+        ("EntityData", data_sz, 40),
+        ("UnifiedEntity", entity_sz, 144),
+    ] {
+        assert!(
+            actual <= max,
+            "{name} regressed above {max} bytes (got {actual} B)"
+        );
+    }
 
     // Anti-gaming fidelity check: every variant we reshaped must round-trip
     // cleanly through binary codec, JSON, Display, and Eq/Hash.
@@ -119,17 +168,14 @@ fn truth_01_memory_layout_and_cell_footprint() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. TurboQuant resident RAM ceiling, real Recall@10 vs brute-force oracle,
+// 2. TurboQuant resident RAM ceiling, real Recall@10 vs brute-force reference,
 //    and 6-thread RwLock concurrency scaling
 // ---------------------------------------------------------------------------
 
 fn cosine_exact(a: &[f32], b: &[f32]) -> f32 {
-    let mut dot = 0.0f64;
-    let mut na = 0.0f64;
-    let mut nb = 0.0f64;
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
     for (&x, &y) in a.iter().zip(b.iter()) {
-        let xf = f64::from(x);
-        let yf = f64::from(y);
+        let (xf, yf) = (f64::from(x), f64::from(y));
         dot += xf * yf;
         na += xf * xf;
         nb += yf * yf;
@@ -147,18 +193,39 @@ fn cosine_exact(a: &[f32], b: &[f32]) -> f32 {
 /// geometric separation rather than uniform random noise.
 fn synth_clustered_vector(idx: usize, dim: usize) -> Vec<f32> {
     let cluster = idx % 32;
-    let mut v = Vec::with_capacity(dim);
-    for d in 0..dim {
-        // Strong cluster signal across 8 dedicated dimensions + smooth background
-        let centroid = if d / 4 == cluster {
-            2.5
-        } else {
-            (((cluster * 29 + d * 13) % 97) as f32 / 97.0 - 0.5) * 0.4
-        };
-        let jitter = ((((idx * 37 + d * 19) % 199) as f32) / 199.0 - 0.5) * 0.35;
-        v.push(centroid + jitter);
+    (0..dim)
+        .map(|d| {
+            let centroid = if d / 4 == cluster {
+                2.5
+            } else {
+                (((cluster * 29 + d * 13) % 97) as f32 / 97.0 - 0.5) * 0.4
+            };
+            let jitter = ((((idx * 37 + d * 19) % 199) as f32) / 199.0 - 0.5) * 0.35;
+            centroid + jitter
+        })
+        .collect()
+}
+
+fn bench_6t<F>(iters: usize, work: F) -> f64
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let work = Arc::new(work);
+    let started = Instant::now();
+    let handles: Vec<_> = (0..6)
+        .map(|_| {
+            let w = Arc::clone(&work);
+            std::thread::spawn(move || {
+                for _ in 0..iters {
+                    w();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("bench thread");
     }
-    v
+    started.elapsed().as_secs_f64() * 1e3
 }
 
 #[test]
@@ -190,9 +257,8 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
         "TurboQuantIndex RAM ratio regressed to {ram_ratio:.3}x ({resident_bytes} B vs {raw_fp32_bytes} B raw FP32)"
     );
 
-    // 2b. Real search quality vs exact brute-force FP32 cosine oracle.
-    let mut total_recall = 0.0f64;
-    let mut total_cosine_retention = 0.0f64;
+    // 2b. Real search quality vs exact brute-force FP32 cosine reference.
+    let (mut total_recall, mut total_cosine_retention) = (0.0f64, 0.0f64);
     const NUM_QUERIES: usize = 16;
     for q_idx in 0..NUM_QUERIES {
         let query = synth_clustered_vector(q_idx * 97 + 3, DIM);
@@ -206,20 +272,20 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
             .collect();
         exact.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let oracle_top20: HashSet<u64> = exact.iter().take(20).map(|(id, _)| *id).collect();
-        let hits_in_top20 = approx
+        let exact_top20: HashSet<u64> = exact.iter().take(20).map(|(id, _)| *id).collect();
+        let hits = approx
             .iter()
-            .filter(|r| oracle_top20.contains(&r.entity_id.raw()))
+            .filter(|r| exact_top20.contains(&r.entity_id.raw()))
             .count();
-        total_recall += hits_in_top20 as f64 / K as f64;
+        total_recall += hits as f64 / K as f64;
 
-        let oracle_mean_cos: f64 = exact
+        let exact_mean_cos = exact
             .iter()
             .take(K)
             .map(|(_, c)| f64::from(*c))
             .sum::<f64>()
             / K as f64;
-        let approx_mean_cos: f64 = approx
+        let approx_mean_cos = approx
             .iter()
             .map(|r| {
                 f64::from(cosine_exact(
@@ -229,13 +295,12 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
             })
             .sum::<f64>()
             / K as f64;
-        total_cosine_retention += approx_mean_cos / oracle_mean_cos.max(1e-6);
+        total_cosine_retention += approx_mean_cos / exact_mean_cos.max(1e-6);
     }
     let avg_recall_at_20 = total_recall / NUM_QUERIES as f64;
     let avg_cos_retention = total_cosine_retention / NUM_QUERIES as f64;
     println!(
-        "[truth_02] Recall(top-10 in exact top-20)={:.3} cosine_retention={:.4}",
-        avg_recall_at_20, avg_cos_retention
+        "[truth_02] Recall(top-10 in exact top-20)={avg_recall_at_20:.3} cosine_retention={avg_cos_retention:.4}"
     );
     assert!(
         avg_cos_retention >= 0.95,
@@ -249,58 +314,37 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
     // 2c. 6-thread RwLock concurrency scaling vs serialized Mutex (same queries,
     //     asserting identical result IDs so work cannot be skipped).
     let query = Arc::new(synth_clustered_vector(7, DIM));
-    let expected_ids: Vec<u64> = index
-        .search(&query, K, DistanceMetric::Cosine)
-        .into_iter()
-        .map(|r| r.entity_id.raw())
-        .collect();
-    let expected_ids = Arc::new(expected_ids);
+    let expected_ids: Arc<Vec<u64>> = Arc::new(
+        index
+            .search(&query, K, DistanceMetric::Cosine)
+            .into_iter()
+            .map(|r| r.entity_id.raw())
+            .collect(),
+    );
 
     const Q_PER_THREAD: usize = 60;
     let rw = Arc::new(parking_lot::RwLock::new(index));
-    let t_rw = Instant::now();
-    let handles: Vec<_> = (0..6)
-        .map(|_| {
-            let rw = Arc::clone(&rw);
-            let q = Arc::clone(&query);
-            let exp = Arc::clone(&expected_ids);
-            std::thread::spawn(move || {
-                for _ in 0..Q_PER_THREAD {
-                    let guard = rw.read();
-                    let res = guard.search(&q, K, DistanceMetric::Cosine);
-                    assert_eq!(res.len(), exp.len());
-                    assert_eq!(res[0].entity_id.raw(), exp[0]);
-                }
-            })
-        })
-        .collect();
-    for h in handles {
-        h.join().expect("rw thread");
-    }
-    let rw_ms = t_rw.elapsed().as_secs_f64() * 1e3;
+    let (rw_c, q_c, exp_c) = (
+        Arc::clone(&rw),
+        Arc::clone(&query),
+        Arc::clone(&expected_ids),
+    );
+    let rw_ms = bench_6t(Q_PER_THREAD, move || {
+        let res = rw_c.read().search(&q_c, K, DistanceMetric::Cosine);
+        assert_eq!(res.len(), exp_c.len());
+        assert_eq!(res[0].entity_id.raw(), exp_c[0]);
+    });
 
     let inner = Arc::try_unwrap(rw).ok().expect("unwrap rw").into_inner();
     let mtx = Arc::new(std::sync::Mutex::new(inner));
-    let t_mtx = Instant::now();
-    let mhandles: Vec<_> = (0..6)
-        .map(|_| {
-            let mtx = Arc::clone(&mtx);
-            let q = Arc::clone(&query);
-            let exp = Arc::clone(&expected_ids);
-            std::thread::spawn(move || {
-                for _ in 0..Q_PER_THREAD {
-                    let guard = mtx.lock().expect("mtx");
-                    let res = guard.search(&q, K, DistanceMetric::Cosine);
-                    assert_eq!(res.len(), exp.len());
-                    assert_eq!(res[0].entity_id.raw(), exp[0]);
-                }
-            })
-        })
-        .collect();
-    for h in mhandles {
-        h.join().expect("mtx thread");
-    }
-    let mtx_ms = t_mtx.elapsed().as_secs_f64() * 1e3;
+    let mtx_ms = bench_6t(Q_PER_THREAD, move || {
+        let res = mtx
+            .lock()
+            .expect("mtx")
+            .search(&query, K, DistanceMetric::Cosine);
+        assert_eq!(res.len(), expected_ids.len());
+        assert_eq!(res[0].entity_id.raw(), expected_ids[0]);
+    });
     let speedup = mtx_ms / rw_ms.max(1e-6);
     println!(
         "[truth_02] 6t TurboQuant RwLock={rw_ms:.2}ms vs Mutex={mtx_ms:.2}ms speedup={speedup:.2}x"
@@ -339,16 +383,14 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
 
         {
             let rt = RedDBRuntime::with_options(make_opts()).expect("open fresh");
-            rt.execute_query(
+            exec(
+                &rt,
                 "CREATE TABLE orders (id BIGINT, customer_id BIGINT, tenant_id BIGINT, \
                  status TEXT, region TEXT, plan TEXT, amount_cents BIGINT, currency TEXT, \
                  email TEXT, created_at BIGINT)",
-            )
-            .expect("create orders");
-
+            );
             for batch in (0..N).step_by(BATCH) {
-                let end = (batch + BATCH).min(N);
-                let tuples = (batch..end)
+                let tuples = (batch..(batch + BATCH).min(N))
                     .map(|i| {
                         format!(
                             "({i}, {}, {}, '{}', '{}', '{}', {}, 'USD', 'user{i}@acme.io', {})",
@@ -363,11 +405,13 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
                     })
                     .collect::<Vec<_>>()
                     .join(",");
-                rt.execute_query(&format!(
-                    "INSERT INTO orders (id, customer_id, tenant_id, status, region, plan, \
-                     amount_cents, currency, email, created_at) VALUES {tuples}"
-                ))
-                .expect("insert batch");
+                exec(
+                    &rt,
+                    &format!(
+                        "INSERT INTO orders (id, customer_id, tenant_id, status, region, plan, \
+                         amount_cents, currency, email, created_at) VALUES {tuples}"
+                    ),
+                );
             }
             rt.checkpoint().expect("checkpoint");
         }
@@ -377,18 +421,15 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
 
         let (dict_pages, snap_bytes, page_summary) = if paged {
             let image = fs::read(&path).expect("read paged rdb");
-            let mut by_type = std::collections::BTreeMap::<u8, usize>::new();
-            let mut dict = 0usize;
-            let mut leaf_cells = 0usize;
-            let mut leaf_used = 0usize;
+            let mut by_type = BTreeMap::<u8, usize>::new();
+            let (mut dict, mut leaf_cells, mut leaf_used) = (0usize, 0usize, 0usize);
             for (id, bytes) in image.chunks_exact(PAGED_PAGE_SIZE).enumerate() {
                 let page: &[u8; PAGED_PAGE_SIZE] = bytes.try_into().expect("page");
                 let pt = paged_page_type(page);
                 *by_type.entry(pt).or_default() += 1;
                 if paged_page_id(page) as usize == id && pt == PageType::BTreeLeaf as u8 {
                     let p = Page::from_bytes(*page);
-                    let cells = usize::from(p.cell_count());
-                    leaf_cells += cells;
+                    leaf_cells += usize::from(p.cell_count());
                     if let Ok(hdr) = p.header() {
                         leaf_used += PAGED_PAGE_SIZE.saturating_sub(hdr.free_space());
                     }
@@ -434,77 +475,57 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
         };
 
         println!(
-            "[truth_03:{label}] file={}KiB bytes_per_row={:.1}B shared_vocab_hits={} ({page_summary})",
-            file_bytes / 1024,
-            bytes_per_row,
-            dict_pages
+            "[truth_03:{label}] file={}KiB bytes_per_row={bytes_per_row:.1}B shared_vocab_hits={dict_pages} ({page_summary})",
+            file_bytes / 1024
         );
 
         // Cold reopen from disk in a brand-new runtime and verify EVERY column
         // across 50 sampled rows plus total row count.
         let rt = RedDBRuntime::with_options(make_opts()).expect("cold reopen");
-        let count_res = rt
-            .execute_query("SELECT COUNT(*) AS n FROM orders")
-            .expect("count reopened");
         assert_eq!(
-            count_res.result.records[0].get("n"),
-            Some(&Value::Integer(N as i64)),
+            query_count(&rt, "SELECT COUNT(*) AS n FROM orders"),
+            Some(Value::Integer(N as i64)),
             "{label}: reopened row count mismatch"
         );
 
         for i in (0..N).step_by(200) {
-            let res = rt
-                .execute_query(&format!(
+            let res = exec(
+                &rt,
+                &format!(
                     "SELECT id, customer_id, tenant_id, status, region, plan, \
                      amount_cents, currency, email, created_at FROM orders WHERE id = {i}"
-                ))
-                .expect("spot-check row");
+                ),
+            );
             assert_eq!(res.result.records.len(), 1, "{label}: missing row {i}");
             let row = &res.result.records[0];
-            assert_eq!(row.get("id"), Some(&Value::BigInt(i as i64)));
-            assert_eq!(
-                row.get("customer_id"),
-                Some(&Value::BigInt(((i % 2000) + 1) as i64))
-            );
-            assert_eq!(
-                row.get("tenant_id"),
-                Some(&Value::BigInt(((i % 50) + 1) as i64))
-            );
-            assert_eq!(
-                row.get("status"),
-                Some(&Value::text(statuses[i % statuses.len()]))
-            );
-            assert_eq!(
-                row.get("region"),
-                Some(&Value::text(regions[i % regions.len()]))
-            );
-            assert_eq!(row.get("plan"), Some(&Value::text(plans[i % plans.len()])));
-            assert_eq!(
-                row.get("amount_cents"),
-                Some(&Value::BigInt((1_999 + (i % 500) * 100) as i64))
-            );
-            assert_eq!(row.get("currency"), Some(&Value::text("USD")));
-            assert_eq!(
-                row.get("email"),
-                Some(&Value::text(format!("user{i}@acme.io")))
-            );
-            assert_eq!(
-                row.get("created_at"),
-                Some(&Value::BigInt((1_700_000_000 + i) as i64))
-            );
+            for (col, exp) in [
+                ("id", Value::BigInt(i as i64)),
+                ("customer_id", Value::BigInt(((i % 2000) + 1) as i64)),
+                ("tenant_id", Value::BigInt(((i % 50) + 1) as i64)),
+                ("status", Value::text(statuses[i % statuses.len()])),
+                ("region", Value::text(regions[i % regions.len()])),
+                ("plan", Value::text(plans[i % plans.len()])),
+                (
+                    "amount_cents",
+                    Value::BigInt((1_999 + (i % 500) * 100) as i64),
+                ),
+                ("currency", Value::text("USD")),
+                ("email", Value::text(format!("user{i}@acme.io"))),
+                ("created_at", Value::BigInt((1_700_000_000 + i) as i64)),
+            ] {
+                assert_eq!(row.get(col), Some(&exp), "{label}: row {i} col {col}");
+            }
         }
 
         (file_bytes, bytes_per_row, dict_pages, snap_bytes)
     };
 
-    let (_paged_bytes, paged_bpr, paged_dict_pages, _) = seed_and_verify("paged", true);
-    let (_emb_bytes, emb_bpr, emb_rer3_hits, emb_snap_bytes) = seed_and_verify("embedded", false);
+    let (_, paged_bpr, paged_dict_pages, _) = seed_and_verify("paged", true);
+    let (_, emb_bpr, emb_rer3_hits, emb_snap_bytes) = seed_and_verify("embedded", false);
     let emb_snap_bpr = emb_snap_bytes as f64 / N as f64;
 
     // Paged `.rdb` (16 KiB pages): proves RER2 shared leaf vocabularies + ~95%
-    // rightmost-append packing + BigInt varints are live on disk (down from
-    // 861.8 B/row in Phase 4 to ~489.9 B/row in Phase 5, including fixed 1 MiB
-    // DWB/superblock, Merkle proofs, and CoW shadow tree).
+    // rightmost-append packing + BigInt varints are live on disk.
     assert!(
         paged_dict_pages > 0,
         "paged B-tree leaves must actually share RER2 table/column vocabularies (got 0 dictionary pages)"
@@ -513,10 +534,7 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
         paged_bpr <= 540.0,
         "paged .rdb regressed above 540 B/row for 10-col rows (got {paged_bpr:.1} B/row)"
     );
-    // Embedded `.rdb`: proves RER3 + BigInt varint + ZSTD compact snapshot
-    // compresses the persisted snapshot below 35 B/row (vs 216 B/row legacy
-    // V14 and 151.2 B/row uncompressed RER3) and keeps total file <= 130 B/row
-    // (including dual-snapshot fallback + embedded WAL headroom).
+    // Embedded `.rdb`: proves RER3 + BigInt varint + ZSTD compact snapshot.
     assert!(
         emb_rer3_hits >= N - 16,
         "embedded snapshot must deduplicate repeated table/column schemas via RER3 (got {emb_rer3_hits})"
@@ -539,21 +557,27 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
 fn truth_04_asymptotic_scan_count_flat_seal_and_sealed_hypertable() {
     // 4a. WHERE rid IN (...) MUST scan O(k) rows, NEVER O(N)!
     let rt = RedDBRuntime::with_options(RedDBOptions::memory_only()).expect("mem rt");
-    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-        .expect("disable cache");
-    rt.execute_query("CREATE TABLE items (code BIGINT, label TEXT)")
-        .expect("create items");
+    exec_all(
+        &rt,
+        &[
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE items (code BIGINT, label TEXT)",
+        ],
+    );
     for batch in (0..20_000).step_by(500) {
         let tuples = (batch..batch + 500)
             .map(|i| format!("({i}, 'item_label_{i}')"))
             .collect::<Vec<_>>()
             .join(",");
-        rt.execute_query(&format!("INSERT INTO items (code, label) VALUES {tuples}"))
-            .expect("insert items");
+        exec(
+            &rt,
+            &format!("INSERT INTO items (code, label) VALUES {tuples}"),
+        );
     }
-    let probe = rt
-        .execute_query("SELECT rid FROM items WHERE code IN (10, 500, 2500, 9999, 15000, 19999)")
-        .expect("probe rids");
+    let probe = exec(
+        &rt,
+        "SELECT rid FROM items WHERE code IN (10, 500, 2500, 9999, 15000, 19999)",
+    );
     let rids: Vec<u64> = probe
         .result
         .records
@@ -570,11 +594,10 @@ fn truth_04_asymptotic_scan_count_flat_seal_and_sealed_hypertable() {
         .map(u64::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    let res = rt
-        .execute_query(&format!(
-            "SELECT rid, code, label FROM items WHERE rid IN ({rid_list})"
-        ))
-        .expect("rid in query");
+    let res = exec(
+        &rt,
+        &format!("SELECT rid, code, label FROM items WHERE rid IN ({rid_list})"),
+    );
     assert_eq!(res.result.records.len(), 6);
     println!(
         "[truth_04] WHERE rid IN (6 of 20,000): rows_scanned={}",
@@ -590,16 +613,11 @@ fn truth_04_asymptotic_scan_count_flat_seal_and_sealed_hypertable() {
     let schema = Arc::new(vec!["id".to_string(), "score".to_string()]);
     let batch: Vec<UnifiedEntity> = (0..10_001usize)
         .map(|i| {
-            let mut row =
-                RowData::new(vec![Value::Integer(i as i64), Value::Float(i as f64 * 0.5)]);
-            row.schema = Some(Arc::clone(&schema));
-            UnifiedEntity::new(
-                EntityId::new(i as u64 + 1),
-                EntityKind::TableRow {
-                    table: Arc::from("events"),
-                    row_id: i as u64 + 1,
-                },
-                EntityData::Row(row),
+            make_row_entity(
+                i as u64 + 1,
+                "events",
+                &schema,
+                vec![Value::Integer(i as i64), Value::Float(i as f64 * 0.5)],
             )
         })
         .collect();
@@ -623,33 +641,33 @@ fn truth_04_asymptotic_scan_count_flat_seal_and_sealed_hypertable() {
         .with_auto_checkpoint(0);
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("open hypertable");
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable cache");
-        rt.execute_query(
-            "CREATE HYPERTABLE events TIME_COLUMN emitted CHUNK_INTERVAL '1h' NO COLUMNAR",
-        )
-        .expect("create hypertable");
+        exec_all(
+            &rt,
+            &[
+                "SET CONFIG runtime.result_cache.enabled = false",
+                "CREATE HYPERTABLE events TIME_COLUMN emitted CHUNK_INTERVAL '1h' NO COLUMNAR",
+            ],
+        );
         for batch in (0..4_000u64).step_by(250) {
             let tuples = (batch..batch + 250)
                 .map(|seq| format!("({}, {seq}, 'payload_{seq}')", HOUR_NS + seq))
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!(
-                "INSERT INTO events (emitted, seq, body) VALUES {tuples}"
-            ))
-            .expect("insert hypertable batch");
+            exec(
+                &rt,
+                &format!("INSERT INTO events (emitted, seq, body) VALUES {tuples}"),
+            );
         }
         rt.compact_append_only_history("events")
             .expect("compact sealed blocks");
         rt.checkpoint().expect("checkpoint");
     }
     let rt = RedDBRuntime::with_options(opts).expect("reopen hypertable");
-    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-        .expect("disable cache");
-    let cnt = rt
-        .execute_query("SELECT COUNT(*) AS n FROM events WHERE seq >= 1000")
-        .expect("sealed count");
-    assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(3_000)));
+    exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
+    assert_eq!(
+        query_count(&rt, "SELECT COUNT(*) AS n FROM events WHERE seq >= 1000"),
+        Some(Value::Integer(3_000))
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -705,10 +723,13 @@ fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
     // 5a. Live TCP HTTP /query with 1,000 rows containing JSON escapes, nulls,
     //     floats, booleans, and large integers.
     let rt = RedDBRuntime::with_options(RedDBOptions::memory_only()).expect("mem rt");
-    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-        .expect("disable cache");
-    rt.execute_query("CREATE TABLE catalog (id BIGINT, title TEXT, price DOUBLE, active BOOLEAN)")
-        .expect("create catalog");
+    exec_all(
+        &rt,
+        &[
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE catalog (id BIGINT, title TEXT, price DOUBLE, active BOOLEAN)",
+        ],
+    );
     for batch in (0..1_000).step_by(250) {
         let tuples = (batch..batch + 250)
             .map(|i| {
@@ -720,22 +741,14 @@ fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
             })
             .collect::<Vec<_>>()
             .join(",");
-        rt.execute_query(&format!(
-            "INSERT INTO catalog (id, title, price, active) VALUES {tuples}"
-        ))
-        .expect("seed catalog");
+        exec(
+            &rt,
+            &format!("INSERT INTO catalog (id, title, price, active) VALUES {tuples}"),
+        );
     }
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let server = RedDBServer::with_options(rt, ServerOptions::default());
-    let _handle = server.serve_in_background_on(listener);
-    std::thread::sleep(Duration::from_millis(60));
-
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    stream.set_nodelay(true).expect("nodelay");
-    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-
+    let (addr, _handle) = start_http_server(rt, None);
+    let (mut stream, mut reader) = connect_http(addr);
     let (status, body) = http_post_raw(
         &mut stream,
         &mut reader,
@@ -765,26 +778,19 @@ fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
     let cache = Arc::new(EntityCache::new());
     let schema = Arc::new(vec!["id".to_string(), "name".to_string()]);
     for i in 1..=10_000u64 {
-        let mut row = RowData::new(vec![Value::Integer(i as i64), Value::text("alice")]);
-        row.schema = Some(Arc::clone(&schema));
-        let ent = UnifiedEntity::new(
-            EntityId::new(i),
-            EntityKind::TableRow {
-                table: Arc::from("users"),
-                row_id: i,
-            },
-            EntityData::Row(row),
+        let ent = make_row_entity(
+            i,
+            "users",
+            &schema,
+            vec![Value::Integer(i as i64), Value::text("alice")],
         );
         cache.insert(i, ("users".to_string(), ent));
     }
 
     let t1 = Instant::now();
-    let mut st_hits = 0usize;
-    for i in 0..80_000u64 {
-        if cache.get((i % 9_000) + 1).is_some() {
-            st_hits += 1;
-        }
-    }
+    let st_hits = (0..80_000u64)
+        .filter(|i| cache.get((i % 9_000) + 1).is_some())
+        .count();
     let st_ops = st_hits as f64 / t1.elapsed().as_secs_f64();
 
     let t6 = Instant::now();
@@ -792,23 +798,16 @@ fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
         .map(|tid| {
             let c = Arc::clone(&cache);
             std::thread::spawn(move || {
-                let mut h = 0usize;
-                for i in 0..80_000u64 {
-                    if c.get(((i + tid * 131) % 9_000) + 1).is_some() {
-                        h += 1;
-                    }
-                }
-                h
+                (0..80_000u64)
+                    .filter(|i| c.get(((i + tid * 131) % 9_000) + 1).is_some())
+                    .count()
             })
         })
         .collect();
     let mt_hits: usize = handles.into_iter().map(|h| h.join().expect("join")).sum();
     let mt_ops = mt_hits as f64 / t6.elapsed().as_secs_f64();
     let scaling = mt_ops / st_ops.max(1.0);
-    println!(
-        "[truth_05] EntityCache hits: 1t={:.0} ops/s | 6t={:.0} ops/s | scaling={:.2}x",
-        st_ops, mt_ops, scaling
-    );
+    println!("[truth_05] EntityCache hits: 1t={st_ops:.0} ops/s | 6t={mt_ops:.0} ops/s | scaling={scaling:.2}x");
     assert!(
         scaling >= 1.4,
         "EntityCache 6t hit throughput failed to scale past 1.4x of 1t (got {scaling:.2}x — check for accidental write lock on cache hits!)"
@@ -917,10 +916,13 @@ fn truth_06_guarded_dwb_fsync_budget_and_crash_recovery() {
     pager
         .fence_required_capabilities(ff::FILE_CAPABILITY_DWB_PUBLICATION)
         .expect("fence DWB publication");
-    let allocated = pager
-        .allocate_page(PageType::BTreeLeaf)
-        .expect("allocate home");
-    assert_eq!(allocated.page_id(), home);
+    assert_eq!(
+        pager
+            .allocate_page(PageType::BTreeLeaf)
+            .expect("allocate home")
+            .page_id(),
+        home
+    );
     pager
         .write_page(home, make_leaf_page(home, b"before_truth"))
         .expect("seed home");
@@ -974,23 +976,21 @@ fn truth_06_guarded_dwb_fsync_budget_and_crash_recovery() {
 #[test]
 fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let db_path = dir.path().join("mcp_truth.rdb");
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("open db");
-    rt.execute_query("CREATE TABLE items (id BIGINT, title TEXT)")
-        .expect("create items");
-    rt.execute_query("INSERT INTO items (id, title) VALUES (1, 'seed')")
-        .expect("seed item");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("mcp_truth.rdb")))
+        .expect("open db");
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE items (id BIGINT, title TEXT)",
+            "INSERT INTO items (id, title) VALUES (1, 'seed')",
+        ],
+    );
 
     let auth = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
         ..AuthConfig::default()
     }));
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let server =
-        RedDBServer::with_options(rt, ServerOptions::default()).with_auth(Arc::clone(&auth));
-
     auth.create_user("agent_reader", "reader-pw-123", Role::Read)
         .expect("create reader");
     auth.create_user("agent_writer", "writer-pw-123", Role::Write)
@@ -1004,13 +1004,8 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
         .expect("auth writer")
         .token;
 
-    let _handle = server.serve_in_background_on(listener);
-    std::thread::sleep(Duration::from_millis(80));
-
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    stream.set_nodelay(true).expect("nodelay");
-    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-
+    let (addr, _handle) = start_http_server(rt, Some(Arc::clone(&auth)));
+    let (mut stream, mut reader) = connect_http(addr);
     let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"truth-agent","version":"1.0"}}}"#;
 
     // 7a. Unauthenticated requests to both /mcp and /v1/mcp MUST return 401.
@@ -1106,8 +1101,10 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
         );
         assert_eq!(st, 200);
         let j: serde_json::Value = serde_json::from_slice(&resp).expect("err json");
-        let denied = !j["error"].is_null() || j["result"]["isError"] == serde_json::json!(true);
-        assert!(denied, "Role::Read MUST refuse {label}, got: {j}");
+        assert!(
+            !j["error"].is_null() || j["result"]["isError"] == serde_json::json!(true),
+            "Role::Read MUST refuse {label}, got: {j}"
+        );
     }
 
     // 7c. Role::Write on /mcp: unguarded reddb_update refused, VCS sandbox lifecycle works.
@@ -1196,20 +1193,17 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
 
 #[test]
 fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
-    use std::collections::BTreeMap;
-
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
-    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-        .expect("disable result cache");
+    exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
 
     // 8a. Canonical r* system envelope frees `kind`, `collection`, `tenant` while auto-indexing PRIMARY KEY.
-    let bad_tbl = rt.execute_query("CREATE TABLE bad_r (rkind TEXT)");
     assert!(
-        bad_tbl.is_err(),
+        rt.execute_query("CREATE TABLE bad_r (rkind TEXT)").is_err(),
         "canonical r* system field `rkind` must remain reserved in SQL tables"
     );
 
-    rt.execute_query(
+    exec(
+        &rt,
         "CREATE TABLE orders_v2 (\
             id UUID PRIMARY KEY, \
             tenant TEXT NOT NULL, \
@@ -1217,8 +1211,7 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
             collection TEXT NOT NULL, \
             amount BIGINT\
          )",
-    )
-    .expect("table with user tenant/kind/collection and UUID PRIMARY KEY must succeed");
+    );
 
     // Auto-PK unique index must exist immediately after CREATE TABLE.
     let pk_idx = rt
@@ -1232,34 +1225,36 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
 
     let u1 = "11111111-1111-4111-8111-111111111111";
     let u2 = "22222222-2222-4222-8222-222222222222";
-    rt.execute_query(&format!(
-        "INSERT INTO orders_v2 (id, tenant, kind, collection, amount) VALUES \
-         ('{u1}', 'acme', 'subscription', 'enterprise', 100), \
-         ('{u2}', 'globex', 'one_time', 'smb', 250)"
-    ))
-    .expect("insert with UUID PK and user tenant/kind/collection");
-
-    // Duplicate UUID must be rejected.
-    let dup = rt.execute_query(&format!(
-        "INSERT INTO orders_v2 (id, tenant, kind, collection, amount) VALUES \
-         ('{u1}', 'acme', 'dup', 'dup', 50)"
-    ));
-    assert!(dup.is_err(), "duplicate UUID PRIMARY KEY must be rejected");
-
-    // ON CONFLICT (id) DO UPDATE must work against the UUID PRIMARY KEY.
-    rt.execute_query(&format!(
-        "INSERT INTO orders_v2 (id, tenant, kind, collection, amount) VALUES \
-         ('{u1}', 'acme', 'subscription', 'enterprise', 999) \
-         ON CONFLICT (id) DO UPDATE SET amount = 999"
-    ))
-    .expect("ON CONFLICT (id) DO UPDATE on UUID PRIMARY KEY");
+    exec(
+        &rt,
+        &format!(
+            "INSERT INTO orders_v2 (id, tenant, kind, collection, amount) VALUES \
+             ('{u1}', 'acme', 'subscription', 'enterprise', 100), \
+             ('{u2}', 'globex', 'one_time', 'smb', 250)"
+        ),
+    );
+    assert!(
+        rt.execute_query(&format!(
+            "INSERT INTO orders_v2 (id, tenant, kind, collection, amount) VALUES \
+             ('{u1}', 'acme', 'dup', 'dup', 50)"
+        ))
+        .is_err(),
+        "duplicate UUID PRIMARY KEY must be rejected"
+    );
+    exec(
+        &rt,
+        &format!(
+            "INSERT INTO orders_v2 (id, tenant, kind, collection, amount) VALUES \
+             ('{u1}', 'acme', 'subscription', 'enterprise', 999) \
+             ON CONFLICT (id) DO UPDATE SET amount = 999"
+        ),
+    );
 
     // EXPLAIN point lookup on UUID PK must use index_seek.
-    let explain = rt
-        .execute_query(&format!(
-            "EXPLAIN SELECT amount FROM orders_v2 WHERE id = '{u1}'"
-        ))
-        .expect("EXPLAIN UUID PK lookup");
+    let explain = exec(
+        &rt,
+        &format!("EXPLAIN SELECT amount FROM orders_v2 WHERE id = '{u1}'"),
+    );
     let ops: Vec<&str> = explain
         .result
         .records
@@ -1275,30 +1270,21 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
     );
 
     // User columns (`tenant`, `kind`, `collection`) must NOT be shadowed by system envelope (`r*`).
-    let q = rt
-        .execute_query(
-            "SELECT id, tenant, kind, collection, amount, rid, rkind, rcollection \
-             FROM orders_v2 ORDER BY amount",
-        )
-        .expect("select user columns alongside r* envelope");
+    let q = exec(
+        &rt,
+        "SELECT id, tenant, kind, collection, amount, rid, rkind, rcollection \
+         FROM orders_v2 ORDER BY amount",
+    );
     assert_eq!(q.result.records.len(), 2);
-    assert_eq!(
-        q.result.records[0].get("tenant"),
-        Some(&Value::text("globex"))
-    );
-    assert_eq!(
-        q.result.records[0].get("kind"),
-        Some(&Value::text("one_time"))
-    );
-    assert_eq!(
-        q.result.records[0].get("collection"),
-        Some(&Value::text("smb"))
-    );
-    assert_eq!(q.result.records[0].get("rkind"), Some(&Value::text("row")));
-    assert_eq!(
-        q.result.records[0].get("rcollection"),
-        Some(&Value::text("orders_v2"))
-    );
+    for (col, exp) in [
+        ("tenant", "globex"),
+        ("kind", "one_time"),
+        ("collection", "smb"),
+        ("rkind", "row"),
+        ("rcollection", "orders_v2"),
+    ] {
+        assert_eq!(q.result.records[0].get(col), Some(&Value::text(exp)));
+    }
     assert!(q.result.records[0].get("rid").is_some());
     assert_eq!(
         q.result.records[1]
@@ -1317,49 +1303,52 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
     );
 
     // Documents also free `kind`/`collection`/`tenant` while reserving `rkind`/`rcollection`/`rtenant`.
-    rt.execute_query("CREATE DOCUMENT docs_v2")
-        .expect("create document collection");
-    rt.execute_query(
-        r#"INSERT INTO docs_v2 DOCUMENT VALUES ({"kind":"invoice","collection":"2026","tenant":"acme"})"#,
-    )
-    .expect("document with user kind/collection/tenant must succeed");
-    let spoof = rt.execute_query(r#"INSERT INTO docs_v2 DOCUMENT VALUES ({"rkind":"spoof"})"#);
-    assert!(spoof.is_err(), "document with reserved rkind must fail");
+    exec_all(
+        &rt,
+        &[
+            "CREATE DOCUMENT docs_v2",
+            r#"INSERT INTO docs_v2 DOCUMENT VALUES ({"kind":"invoice","collection":"2026","tenant":"acme"})"#,
+        ],
+    );
+    assert!(
+        rt.execute_query(r#"INSERT INTO docs_v2 DOCUMENT VALUES ({"rkind":"spoof"})"#)
+            .is_err(),
+        "document with reserved rkind must fail"
+    );
 
-    // 8b. High-cardinality radix-partitioned GROUP BY exact oracle verification (24k rows / 8k groups).
-    rt.execute_query("CREATE TABLE events_p6 (user_id BIGINT, amount BIGINT)")
-        .expect("create events_p6");
-    let mut oracle: BTreeMap<i64, (u64, i64)> = BTreeMap::new();
+    // 8b. High-cardinality radix-partitioned GROUP BY exact reference verification (24k rows / 8k groups).
+    exec(
+        &rt,
+        "CREATE TABLE events_p6 (user_id BIGINT, amount BIGINT)",
+    );
+    let mut expected_groups: BTreeMap<i64, (u64, i64)> = BTreeMap::new();
     const TOTAL_EVENTS: usize = 24_000;
     const GROUPS: usize = 8_000;
     const BATCH: usize = 500;
     for base in (0..TOTAL_EVENTS).step_by(BATCH) {
-        let end = (base + BATCH).min(TOTAL_EVENTS);
         let mut sql = String::from("INSERT INTO events_p6 (user_id, amount) VALUES ");
-        for i in base..end {
+        for i in base..(base + BATCH).min(TOTAL_EVENTS) {
             if i > base {
                 sql.push(',');
             }
             let uid = ((i * 7919 + 17) % GROUPS) as i64;
             let amt = ((i * 37 + 13) % 1000) as i64;
-            let entry = oracle.entry(uid).or_insert((0, 0));
+            let entry = expected_groups.entry(uid).or_insert((0, 0));
             entry.0 += 1;
             entry.1 += amt;
-            use std::fmt::Write;
             let _ = write!(&mut sql, "({uid},{amt})");
         }
-        rt.execute_query(&sql).expect("seed events_p6");
+        exec(&rt, &sql);
     }
 
-    let grouped = rt
-        .execute_query(
-            "SELECT user_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS avg_amt \
-             FROM events_p6 GROUP BY user_id",
-        )
-        .expect("radix-partitioned GROUP BY");
+    let grouped = exec(
+        &rt,
+        "SELECT user_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS avg_amt \
+         FROM events_p6 GROUP BY user_id",
+    );
     assert_eq!(
         grouped.result.records.len(),
-        oracle.len(),
+        expected_groups.len(),
         "radix GROUP BY must emit every distinct group"
     );
     let val_i64 = |v: &Value| -> Option<i64> {
@@ -1377,7 +1366,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
             _ => None,
         }
     };
-    let mut seen_groups = 0usize;
     for rec in &grouped.result.records {
         let uid = rec.get("user_id").and_then(val_i64).expect("user_id int");
         let cnt = rec.get("cnt").and_then(val_i64).expect("cnt int") as u64;
@@ -1386,62 +1374,54 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
             .get("avg_amt")
             .and_then(val_f64)
             .expect("avg_amt number");
-        let &(exp_cnt, exp_sum) = oracle.get(&uid).expect("unexpected group key");
+        let &(exp_cnt, exp_sum) = expected_groups.get(&uid).expect("unexpected group key");
         assert_eq!(cnt, exp_cnt, "COUNT(*) mismatch for user_id={uid}");
-        assert!(
-            (total - exp_sum as f64).abs() < 1e-6,
-            "SUM mismatch for user_id={uid}: got {total}, expected {exp_sum}"
-        );
-        let exp_avg = exp_sum as f64 / exp_cnt as f64;
-        assert!(
-            (avg - exp_avg).abs() < 1e-6,
-            "AVG mismatch for user_id={uid}: got {avg}, expected {exp_avg}"
-        );
-        seen_groups += 1;
+        assert!((total - exp_sum as f64).abs() < 1e-6);
+        assert!((avg - exp_sum as f64 / exp_cnt as f64).abs() < 1e-6);
     }
-    assert_eq!(seen_groups, GROUPS);
+    assert_eq!(grouped.result.records.len(), GROUPS);
 
     // 8c. Large radix-partitioned INNER JOIN & LEFT OUTER JOIN exact parity (10k x 10k).
     // Intentionally unindexed on join key to exercise the radix-partitioned hash join directly.
-    rt.execute_query("CREATE TABLE users_p6 (id BIGINT, tier TEXT)")
-        .expect("create users_p6");
-    rt.execute_query("CREATE TABLE orders_p6 (order_id BIGINT, user_id BIGINT, amount BIGINT)")
-        .expect("create orders_p6");
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE users_p6 (id BIGINT, tier TEXT)",
+            "CREATE TABLE orders_p6 (order_id BIGINT, user_id BIGINT, amount BIGINT)",
+        ],
+    );
     const N_JOIN: usize = 10_000;
     const MATCHED: usize = 9_000;
+    let tier_of = |i: usize| match i % 3 {
+        0 => "free",
+        1 => "pro",
+        _ => "enterprise",
+    };
     for base in (0..N_JOIN).step_by(BATCH) {
-        let end = (base + BATCH).min(N_JOIN);
         let mut usql = String::from("INSERT INTO users_p6 (id, tier) VALUES ");
         let mut osql = String::from("INSERT INTO orders_p6 (order_id, user_id, amount) VALUES ");
-        for i in base..end {
+        for i in base..(base + BATCH).min(N_JOIN) {
             if i > base {
                 usql.push(',');
                 osql.push(',');
             }
-            let tier = match i % 3 {
-                0 => "free",
-                1 => "pro",
-                _ => "enterprise",
-            };
             let target_uid = if i < MATCHED {
                 (i * 101 + 7) % N_JOIN
             } else {
                 999_000 + i
             };
-            use std::fmt::Write;
-            let _ = write!(&mut usql, "({i},'{tier}')");
+            let _ = write!(&mut usql, "({i},'{}')", tier_of(i));
             let _ = write!(&mut osql, "({i},{target_uid},{})", (i % 500) + 1);
         }
-        rt.execute_query(&usql).expect("seed users_p6");
-        rt.execute_query(&osql).expect("seed orders_p6");
+        exec(&rt, &usql);
+        exec(&rt, &osql);
     }
 
-    let inner = rt
-        .execute_query(
-            "SELECT o.order_id, o.user_id, u.tier, o.amount \
-             FROM orders_p6 o INNER JOIN users_p6 u ON o.user_id = u.id",
-        )
-        .expect("radix INNER JOIN");
+    let inner = exec(
+        &rt,
+        "SELECT o.order_id, o.user_id, u.tier, o.amount \
+         FROM orders_p6 o INNER JOIN users_p6 u ON o.user_id = u.id",
+    );
     assert_eq!(inner.result.records.len(), MATCHED);
     let mut seen_orders = vec![false; MATCHED];
     for rec in &inner.result.records {
@@ -1472,24 +1452,14 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
         seen_orders[oid] = true;
         assert_eq!(uid, (oid * 101 + 7) % N_JOIN);
         assert_eq!(amt, (oid % 500) + 1);
-        let exp_tier = match uid % 3 {
-            0 => "free",
-            1 => "pro",
-            _ => "enterprise",
-        };
-        assert_eq!(tier, exp_tier);
+        assert_eq!(tier, tier_of(uid));
     }
-    assert!(
-        seen_orders.iter().all(|&s| s),
-        "radix INNER JOIN missed at least one matched order"
-    );
+    assert!(seen_orders.iter().all(|&s| s));
 
-    let left = rt
-        .execute_query(
-            "SELECT o.order_id, u.tier \
-             FROM orders_p6 o LEFT JOIN users_p6 u ON o.user_id = u.id",
-        )
-        .expect("radix LEFT JOIN");
+    let left = exec(
+        &rt,
+        "SELECT o.order_id, u.tier FROM orders_p6 o LEFT JOIN users_p6 u ON o.user_id = u.id",
+    );
     assert_eq!(left.result.records.len(), N_JOIN);
     let null_tiers = left
         .result
@@ -1507,10 +1477,7 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
         N_JOIN - MATCHED,
         "LEFT JOIN must emit exact unmatched rows with NULL right columns"
     );
-
-    println!(
-        "[truth_08] r* envelope + auto-PK UUID index + radix GROUP BY (24k/8k) + radix INNER/LEFT JOIN (10k x 10k) PASSED"
-    );
+    println!("[truth_08] r* envelope + auto-PK UUID index + radix GROUP BY (24k/8k) + radix INNER/LEFT JOIN (10k x 10k) PASSED");
 }
 
 // ---------------------------------------------------------------------------
@@ -1526,35 +1493,25 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
         .expect("paged profile")
         .with_auto_checkpoint(0);
 
-    let size_before: u64;
-    let size_after: u64;
-    {
+    let size_after = {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("open paged db");
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable cache");
-        rt.execute_query(
-            "CREATE TABLE orders_vac (\
-                id BIGINT, \
-                region TEXT, \
-                payload TEXT, \
-                amount BIGINT\
-             )",
-        )
-        .expect("create orders_vac");
-        rt.execute_query("CREATE TABLE keep_tbl (id BIGINT, note TEXT)")
-            .expect("create keep_tbl");
+        exec_all(
+            &rt,
+            &[
+                "SET CONFIG runtime.result_cache.enabled = false",
+                "CREATE TABLE orders_vac (id BIGINT, region TEXT, payload TEXT, amount BIGINT)",
+                "CREATE TABLE keep_tbl (id BIGINT, note TEXT)",
+            ],
+        );
 
         // Seed 6,000 rows (~200 B each) so the paged B-tree spans > 80 leaf pages.
-        const TOTAL: usize = 6_000;
-        const BATCH: usize = 250;
-        for base in (0..TOTAL).step_by(BATCH) {
+        for base in (0..6_000usize).step_by(250) {
             let mut sql =
                 String::from("INSERT INTO orders_vac (id, region, payload, amount) VALUES ");
-            for i in base..(base + BATCH).min(TOTAL) {
+            for i in base..(base + 250).min(6_000) {
                 if i > base {
                     sql.push(',');
                 }
-                use std::fmt::Write;
                 let _ = write!(
                     &mut sql,
                     "({i},'region-{}','payload-data-block-for-row-{i:06}-padding-abcdef0123456789',{})",
@@ -1562,38 +1519,30 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
                     (i * 17) % 100_000
                 );
             }
-            rt.execute_query(&sql).expect("seed orders_vac");
+            exec(&rt, &sql);
         }
-        let mut ksql = String::from("INSERT INTO keep_tbl (id, note) VALUES ");
-        for i in 0..200usize {
-            if i > 0 {
-                ksql.push(',');
-            }
-            use std::fmt::Write;
-            let _ = write!(&mut ksql, "({i},'keep-row-{i:04}')");
-        }
-        rt.execute_query(&ksql).expect("seed keep_tbl");
+        let keep_tuples = (0..200usize)
+            .map(|i| format!("({i},'keep-row-{i:04}')"))
+            .collect::<Vec<_>>()
+            .join(",");
+        exec(
+            &rt,
+            &format!("INSERT INTO keep_tbl (id, note) VALUES {keep_tuples}"),
+        );
         rt.checkpoint().expect("initial checkpoint");
 
-        size_before = std::fs::metadata(&db_path)
-            .expect("stat before vacuum")
-            .len();
+        let size_before = fs::metadata(&db_path).expect("stat before vacuum").len();
 
         // Delete 85% of orders_vac (5,100 of 6,000 rows) and run VACUUM FULL.
-        rt.execute_query("DELETE FROM orders_vac WHERE id >= 900")
-            .expect("delete 85% rows");
-        let vac = rt.execute_query("VACUUM FULL").expect("VACUUM FULL");
-        assert_eq!(vac.statement_type, "vacuum");
+        exec(&rt, "DELETE FROM orders_vac WHERE id >= 900");
+        assert_eq!(exec(&rt, "VACUUM FULL").statement_type, "vacuum");
 
-        size_after = std::fs::metadata(&db_path)
-            .expect("stat after vacuum")
-            .len();
+        let size_after = fs::metadata(&db_path).expect("stat after vacuum").len();
         let saved_pct = (1.0 - (size_after as f64 / size_before as f64)) * 100.0;
         println!(
-            "[truth_09] paged .rdb VACUUM FULL: before={}KiB -> after={}KiB (saved {:.1}%)",
+            "[truth_09] paged .rdb VACUUM FULL: before={}KiB -> after={}KiB (saved {saved_pct:.1}%)",
             size_before / 1024,
-            size_after / 1024,
-            saved_pct
+            size_after / 1024
         );
         assert!(
             size_after < size_before,
@@ -1603,21 +1552,17 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
             saved_pct >= 20.0,
             "expected >= 20% real on-disk shrink after deleting 85% of 6k rows + VACUUM FULL, got {saved_pct:.1}%"
         );
-    }
+        size_after
+    };
 
     // Cold reopen after physical truncation and verify 100% lossless data + post-shrink writes.
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("cold reopen after VACUUM FULL");
-        let cnt_orders = rt
-            .execute_query("SELECT COUNT(*) AS n FROM orders_vac")
-            .expect("count orders_vac");
         assert_eq!(
-            cnt_orders.result.records[0].get("n"),
-            Some(&Value::Integer(900))
+            query_count(&rt, "SELECT COUNT(*) AS n FROM orders_vac"),
+            Some(Value::Integer(900))
         );
-        let sample = rt
-            .execute_query("SELECT id, payload FROM orders_vac WHERE id = 42")
-            .expect("sample row 42");
+        let sample = exec(&rt, "SELECT id, payload FROM orders_vac WHERE id = 42");
         assert_eq!(sample.result.records.len(), 1);
         assert_eq!(
             sample.result.records[0].get("payload"),
@@ -1625,22 +1570,15 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
                 "payload-data-block-for-row-000042-padding-abcdef0123456789"
             ))
         );
-
-        let cnt_keep = rt
-            .execute_query("SELECT COUNT(*) AS n FROM keep_tbl")
-            .expect("count keep_tbl");
         assert_eq!(
-            cnt_keep.result.records[0].get("n"),
-            Some(&Value::Integer(200))
+            query_count(&rt, "SELECT COUNT(*) AS n FROM keep_tbl"),
+            Some(Value::Integer(200))
         );
 
         // Verify a second VACUUM FULL on a clean (0-freelist) reopened database
         // exercises the unconditional 2-pass repack path without bloating disk.
-        let vac2 = rt
-            .execute_query("VACUUM FULL")
-            .expect("second VACUUM FULL on clean reopened db");
-        assert_eq!(vac2.statement_type, "vacuum");
-        let size_after_vac2 = std::fs::metadata(&db_path)
+        assert_eq!(exec(&rt, "VACUUM FULL").statement_type, "vacuum");
+        let size_after_vac2 = fs::metadata(&db_path)
             .expect("stat after second vacuum")
             .len();
         assert!(
@@ -1654,76 +1592,64 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
         );
 
         // Verify post-shrink allocations + checkpoint survive a second cold reopen cleanly.
-        rt.execute_query(
+        exec(
+            &rt,
             "INSERT INTO orders_vac (id, region, payload, amount) VALUES \
-             (9001, 'r1', 'post-vacuum-1', 11), \
-             (9002, 'r2', 'post-vacuum-2', 22), \
-             (9003, 'r3', 'post-vacuum-3', 33), \
-             (9004, 'r4', 'post-vacuum-4', 44), \
+             (9001, 'r1', 'post-vacuum-1', 11), (9002, 'r2', 'post-vacuum-2', 22), \
+             (9003, 'r3', 'post-vacuum-3', 33), (9004, 'r4', 'post-vacuum-4', 44), \
              (9005, 'r5', 'post-vacuum-5', 55)",
-        )
-        .expect("insert after vacuum shrink");
+        );
         rt.checkpoint().expect("checkpoint after vacuum shrink");
     }
 
     let rt = RedDBRuntime::with_options(opts).expect("second cold reopen");
-    let final_cnt = rt
-        .execute_query("SELECT COUNT(*) AS n FROM orders_vac")
-        .expect("final count");
     assert_eq!(
-        final_cnt.result.records[0].get("n"),
-        Some(&Value::Integer(905))
+        query_count(&rt, "SELECT COUNT(*) AS n FROM orders_vac"),
+        Some(Value::Integer(905))
     );
     println!("[truth_09] Cold reopen + 2-pass repack + post-VACUUM writes verified cleanly PASSED");
 
     // Also verify VACUUM FULL succeeds and shrinks embedded single-file .rdb
     // stores (the default `red server --path` profile) as well as in-memory DBs.
     let mem_rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt");
-    mem_rt
-        .execute_query("CREATE TABLE mem_vac (id BIGINT PRIMARY KEY, body TEXT)")
-        .expect("create mem_vac");
-    mem_rt
-        .execute_query("INSERT INTO mem_vac (id, body) VALUES (1, 'a'), (2, 'b')")
-        .expect("insert mem_vac");
-    mem_rt
-        .execute_query("DELETE FROM mem_vac WHERE id = 2")
-        .expect("delete mem_vac");
-    mem_rt
-        .execute_query("VACUUM FULL")
-        .expect("VACUUM FULL must succeed on in-memory stores");
+    exec_all(
+        &mem_rt,
+        &[
+            "CREATE TABLE mem_vac (id BIGINT PRIMARY KEY, body TEXT)",
+            "INSERT INTO mem_vac (id, body) VALUES (1, 'a'), (2, 'b')",
+            "DELETE FROM mem_vac WHERE id = 2",
+            "VACUUM FULL",
+        ],
+    );
 
     let emb_dir = tempfile::tempdir().expect("embedded tempdir");
     let emb_path = emb_dir.path().join("embedded_vac.rdb");
     let emb_opts = RedDBOptions::persistent(&emb_path);
     {
         let emb_rt = RedDBRuntime::with_options(emb_opts.clone()).expect("open embedded rt");
-        emb_rt
-            .execute_query("CREATE TABLE emb_vac (id BIGINT PRIMARY KEY, body TEXT)")
-            .expect("create emb_vac");
+        exec(
+            &emb_rt,
+            "CREATE TABLE emb_vac (id BIGINT PRIMARY KEY, body TEXT)",
+        );
         for batch in (0..4_000).step_by(200) {
             let tuples = (batch..batch + 200)
                 .map(|i| format!("({i}, 'embedded-payload-block-row-{i:06}-padding-xyz987654321')"))
                 .collect::<Vec<_>>()
                 .join(",");
-            emb_rt
-                .execute_query(&format!("INSERT INTO emb_vac (id, body) VALUES {tuples}"))
-                .expect("insert emb_vac");
+            exec(
+                &emb_rt,
+                &format!("INSERT INTO emb_vac (id, body) VALUES {tuples}"),
+            );
         }
         emb_rt
             .checkpoint()
             .expect("embedded checkpoint before delete");
-        let emb_before = std::fs::metadata(&emb_path)
-            .expect("stat embedded before")
-            .len();
-        emb_rt
-            .execute_query("DELETE FROM emb_vac WHERE id >= 600")
-            .expect("delete 85% embedded");
-        emb_rt
-            .execute_query("VACUUM FULL")
-            .expect("VACUUM FULL must succeed on embedded single-file store");
-        let emb_after = std::fs::metadata(&emb_path)
-            .expect("stat embedded after")
-            .len();
+        let emb_before = fs::metadata(&emb_path).expect("stat embedded before").len();
+        exec_all(
+            &emb_rt,
+            &["DELETE FROM emb_vac WHERE id >= 600", "VACUUM FULL"],
+        );
+        let emb_after = fs::metadata(&emb_path).expect("stat embedded after").len();
         println!(
             "[truth_09] embedded .rdb VACUUM FULL: before={}KiB -> after={}KiB",
             emb_before / 1024,
@@ -1735,11 +1661,8 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
         );
     }
     let emb_reopen = RedDBRuntime::with_options(emb_opts).expect("reopen embedded after vacuum");
-    let emb_cnt = emb_reopen
-        .execute_query("SELECT COUNT(*) AS n FROM emb_vac")
-        .expect("count emb_vac");
     assert_eq!(
-        emb_cnt.result.records[0].get("n"),
-        Some(&Value::Integer(600))
+        query_count(&emb_reopen, "SELECT COUNT(*) AS n FROM emb_vac"),
+        Some(Value::Integer(600))
     );
 }

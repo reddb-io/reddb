@@ -150,89 +150,35 @@ pub struct ColumnarRow<'a> {
 /// these keys used to allocate 13.5k fresh `String`s per query; now
 /// the pool of three stays resident and each record pays only an
 /// atomic refcount bump.
-pub fn sys_key_rid() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rid")))
+macro_rules! define_sys_keys {
+    ($($fn_name:ident => $key:literal),* $(,)?) => {
+        $(
+            pub fn $fn_name() -> Arc<str> {
+                static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+                Arc::clone(KEY.get_or_init(|| Arc::from($key)))
+            }
+        )*
+    };
 }
 
-pub fn sys_key_rcollection() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rcollection")))
-}
-
-pub fn sys_key_rkind() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rkind")))
-}
-
-pub fn sys_key_rtenant() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rtenant")))
-}
-
-pub fn sys_key_rcreated_at() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rcreated_at")))
-}
-
-pub fn sys_key_rupdated_at() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rupdated_at")))
-}
-
-pub fn sys_key_collection() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("collection")))
-}
-
-pub fn sys_key_kind() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("kind")))
-}
-
-pub fn sys_key_tenant() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("tenant")))
-}
-
-pub fn sys_key_created_at() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("created_at")))
-}
-
-pub fn sys_key_updated_at() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("updated_at")))
-}
-
-pub fn sys_key_row_id() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("row_id")))
-}
-
-pub fn sys_key_red_collection() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("red_collection")))
-}
-
-pub fn sys_key_red_kind() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("red_kind")))
-}
-
-pub fn sys_key_red_sequence_id() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("red_sequence_id")))
-}
-
-pub fn sys_key_red_entity_type() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("red_entity_type")))
-}
-
-pub fn sys_key_red_capabilities() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("red_capabilities")))
+define_sys_keys! {
+    sys_key_rid => "rid",
+    sys_key_rcollection => "rcollection",
+    sys_key_rkind => "rkind",
+    sys_key_rtenant => "rtenant",
+    sys_key_rcreated_at => "rcreated_at",
+    sys_key_rupdated_at => "rupdated_at",
+    sys_key_collection => "collection",
+    sys_key_kind => "kind",
+    sys_key_tenant => "tenant",
+    sys_key_created_at => "created_at",
+    sys_key_updated_at => "updated_at",
+    sys_key_row_id => "row_id",
+    sys_key_red_collection => "red_collection",
+    sys_key_red_kind => "red_kind",
+    sys_key_red_sequence_id => "red_sequence_id",
+    sys_key_red_entity_type => "red_entity_type",
+    sys_key_red_capabilities => "red_capabilities",
 }
 
 impl UnifiedRecord {
@@ -320,16 +266,23 @@ impl UnifiedRecord {
         self.schema.iter().rposition(|k| &**k == column)
     }
 
-    /// Set a column value. Allocates an `Arc<str>` for the key; hot-path
-    /// callers with a pre-interned key should prefer [`set_arc`].
-    pub fn set(&mut self, column: &str, value: Value) {
+    #[inline]
+    fn set_schema_slot(&mut self, column: &str, value: Value) -> Result<(), Value> {
         if let Some(idx) = self.schema_index(column) {
             if idx < self.values.len() {
                 self.values[idx] = value;
-                return;
+                return Ok(());
             }
         }
-        self.overflow_mut().insert(Arc::from(column), value);
+        Err(value)
+    }
+
+    /// Set a column value. Allocates an `Arc<str>` for the key; hot-path
+    /// callers with a pre-interned key should prefer [`set_arc`].
+    pub fn set(&mut self, column: &str, value: Value) {
+        if let Err(value) = self.set_schema_slot(column, value) {
+            self.overflow_mut().insert(Arc::from(column), value);
+        }
     }
 
     /// Set a column value from an already-owned String key. If the
@@ -337,14 +290,10 @@ impl UnifiedRecord {
     /// `Vec<Value>`; otherwise it promotes to the overflow HashMap.
     #[inline]
     pub fn set_owned(&mut self, column: String, value: Value) {
-        if let Some(idx) = self.schema_index(&column) {
-            if idx < self.values.len() {
-                self.values[idx] = value;
-                return;
-            }
+        if let Err(value) = self.set_schema_slot(&column, value) {
+            self.overflow_mut()
+                .insert(Arc::from(column.into_boxed_str()), value);
         }
-        self.overflow_mut()
-            .insert(Arc::from(column.into_boxed_str()), value);
     }
 
     /// Set a column value using a pre-interned key. Zero allocation
@@ -353,13 +302,9 @@ impl UnifiedRecord {
     /// for system fields like `rid`.
     #[inline]
     pub fn set_arc(&mut self, column: Arc<str>, value: Value) {
-        if let Some(idx) = self.schema_index(&column) {
-            if idx < self.values.len() {
-                self.values[idx] = value;
-                return;
-            }
+        if let Err(value) = self.set_schema_slot(&column, value) {
+            self.overflow_mut().insert(column, value);
         }
-        self.overflow_mut().insert(column, value);
     }
 
     /// Set a column value using a pre-interned key only when the column

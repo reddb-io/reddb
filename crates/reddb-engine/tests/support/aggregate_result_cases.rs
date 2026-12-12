@@ -33,11 +33,7 @@ impl AggregateResultHost for ResultHost {
     fn guard_materialization(&self, groups: usize) -> Result<(), String> {
         self.events.borrow_mut().push("guard");
         self.group_counts.borrow_mut().push(groups);
-        if self.group_limit.is_some_and(|limit| groups > limit) {
-            Err("materialization denied".into())
-        } else {
-            Ok(())
-        }
+        if self.group_limit.is_some_and(|limit| groups > limit) { Err("materialization denied".into()) } else { Ok(()) }
     }
     fn having_matches(&self, filter: &Filter, record: &UnifiedRecord) -> bool {
         self.events.borrow_mut().push("having");
@@ -64,11 +60,7 @@ impl AggregateResultHost for ResultHost {
     }
     fn secret_query_output(&self, _: Value) -> Result<Value, String> {
         self.events.borrow_mut().push("secret");
-        if self.deny_output {
-            Err("secret output denied".into())
-        } else {
-            Ok(Value::Secret(vec![7]))
-        }
+        if self.deny_output { Err("secret output denied".into()) } else { Ok(Value::Secret(vec![7])) }
     }
 }
 
@@ -79,21 +71,10 @@ struct Group {
 fn query(sql: &str) -> TableQuery {
     super::super::record_filters::table_query(sql)
 }
-fn run(
-    host: &ResultHost,
-    sql: &str,
-    inputs: &[(&str, &[i64])],
-    sensitive: Option<&UnifiedRecord>,
-) -> Result<UnifiedResult, String> {
-    let query = query(sql);
-    run_query(host, &query, inputs, sensitive)
+fn run(host: &ResultHost, sql: &str, inputs: &[(&str, &[i64])], sensitive: Option<&UnifiedRecord>) -> Result<UnifiedResult, String> {
+    run_query(host, &query(sql), inputs, sensitive)
 }
-fn run_query(
-    host: &ResultHost,
-    query: &TableQuery,
-    inputs: &[(&str, &[i64])],
-    sensitive: Option<&UnifiedRecord>,
-) -> Result<UnifiedResult, String> {
+fn run_query(host: &ResultHost, query: &TableQuery, inputs: &[(&str, &[i64])], sensitive: Option<&UnifiedRecord>) -> Result<UnifiedResult, String> {
     let runtime = prepare_aggregate_runtime_plan(query).expect("fixture aggregate planning");
     let slots = CompiledAggPlan::compile(&runtime.aggregate_projections).expect("fixture slots");
     let projections = effective_table_projections(query);
@@ -102,52 +83,27 @@ fn run_query(
         .map(|(tenant, input)| {
             let values: Vec<_> = input.iter().copied().map(Value::Integer).collect();
             let (_, state) = state(&runtime.aggregate_projections, &values);
-            Group {
-                values: vec![Value::text(*tenant)],
-                state,
-            }
+            Group { values: vec![Value::text(*tenant)], state }
         })
         .collect();
     finish_aggregate_results_with_host(
         host,
-        AggregateResultContext {
-            query,
-            visible_projections: &projections,
-            runtime_plan: &runtime,
-            slots: &slots,
-            sensitivity_source: sensitive,
-        },
-        groups.iter().map(|group| AggregateGroupRef {
-            group_values: &group.values,
-            state: &group.state,
-        }),
+        AggregateResultContext { query, visible_projections: &projections, runtime_plan: &runtime, slots: &slots, sensitivity_source: sensitive },
+        groups.iter().map(|g| AggregateGroupRef { group_values: &g.values, state: &g.state }),
     )
 }
 
 pub(super) fn grouped_columns_and_hidden_values() {
     let host = ResultHost::default();
-    let result = run(&host, "SELECT SUM(quantity) AS amount, tenant, COUNT(*) AS n FROM orders GROUP BY tenant HAVING MAX(quantity) >= 10 ORDER BY SUM(quantity) DESC", &[("blue", &[5,10]), ("red", &[10,20]), ("small", &[2,3])], None).expect("grouped results");
-    assert_eq!(
-        result.columns,
-        ["tenant", "amount", "n"],
-        "native group columns precede aggregate columns"
-    );
+    let result = run(&host, "SELECT SUM(quantity) AS amount, tenant, COUNT(*) AS n FROM orders GROUP BY tenant HAVING MAX(quantity) >= 10 ORDER BY SUM(quantity) DESC", &[("blue", &[5, 10]), ("red", &[10, 20]), ("small", &[2, 3])], None).expect("grouped results");
+    assert_eq!(result.columns, ["tenant", "amount", "n"], "native group columns precede aggregate columns");
     assert_eq!(result.records.len(), 2);
     assert_eq!(result.records[0].get("tenant"), Some(&Value::text("red")));
     assert_eq!(result.records[0].get("amount"), Some(&Value::Integer(30)));
     assert_eq!(result.records[1].get("amount"), Some(&Value::Integer(15)));
-    assert_eq!(
-        result.records[0].get("max(quantity)"),
-        Some(&Value::Integer(20))
-    );
-    assert!(
-        !result.columns.contains(&"max(quantity)".into()),
-        "hidden results do not become visible columns"
-    );
-    assert_eq!(
-        &*host.events.borrow(),
-        &["guard", "having", "having", "having", "sort"]
-    );
+    assert_eq!(result.records[0].get("max(quantity)"), Some(&Value::Integer(20)));
+    assert!(!result.columns.contains(&"max(quantity)".into()), "hidden results do not become visible columns");
+    assert_eq!(&*host.events.borrow(), &["guard", "having", "having", "having", "sort"]);
 }
 
 pub(super) fn having_failure_rejects_the_complete_result_and_allows_retry() {
@@ -158,10 +114,7 @@ pub(super) fn having_failure_rejects_the_complete_result_and_allows_retry() {
         ("after accepted prefix", inputs, 2),
         ("empty ungrouped result", &[][..], 1),
     ] {
-        let host = ResultHost {
-            having_failure_at: Some(failure_at),
-            ..Default::default()
-        };
+        let host = ResultHost { having_failure_at: Some(failure_at), ..Default::default() };
         // The native AST admits HAVING on an empty ungrouped result. The SQL
         // parser currently only accepts HAVING after GROUP BY, so install that
         // admitted predicate without relying on unsupported SQL grammar.
@@ -171,59 +124,32 @@ pub(super) fn having_failure_rejects_the_complete_result_and_allows_retry() {
             query = self::query("SELECT COUNT(*) AS n FROM orders ORDER BY COUNT(*)");
             query.having_expr = having;
         }
-        assert_eq!(
-            run_query(&host, &query, inputs, None).expect_err("HAVING must reject partial output"),
-            "having read failed",
-            "{label}"
-        );
-        assert_eq!(
-            host.having_calls.get(),
-            failure_at,
-            "stop at first failed group"
-        );
+        assert_eq!(run_query(&host, &query, inputs, None).expect_err("HAVING must reject partial output"), "having read failed", "{label}");
+        assert_eq!(host.having_calls.get(), failure_at, "stop at first failed group");
         assert!(!host.events.borrow().contains(&"sort"));
         assert!(!host.events.borrow().contains(&"secret"));
-        let result = run_query(&ResultHost::default(), &query, inputs, None)
-            .expect("retry after HAVING read recovery");
+        let result = run_query(&ResultHost::default(), &query, inputs, None).expect("retry after HAVING read recovery");
         assert_eq!(result.records.len(), if inputs.is_empty() { 0 } else { 2 });
     }
 }
 
 pub(super) fn empty_input_semantics() {
     let host = ResultHost::default();
-    let result = run(
-        &host,
-        "SELECT COUNT(*) AS n, SUM(quantity) AS amount FROM orders",
-        &[],
-        None,
-    )
-    .expect("empty scalar aggregation");
+    let result = run(&host, "SELECT COUNT(*) AS n, SUM(quantity) AS amount FROM orders", &[], None).expect("empty scalar aggregation");
     assert_eq!(result.columns, ["n", "amount"]);
     assert_eq!(result.records.len(), 1);
     assert_eq!(result.records[0].get("n"), Some(&Value::Integer(0)));
     assert_eq!(result.records[0].get("amount"), Some(&Value::Null));
-    let result = run(
-        &host,
-        "SELECT tenant, COUNT(*) AS n FROM orders GROUP BY tenant",
-        &[],
-        None,
-    )
-    .expect("empty grouped aggregation");
+    let result = run(&host, "SELECT tenant, COUNT(*) AS n FROM orders GROUP BY tenant", &[], None).expect("empty grouped aggregation");
     assert!(result.records.is_empty());
-    assert!(
-        result.columns.is_empty(),
-        "preserve native empty grouped schema behavior"
-    );
+    assert!(result.columns.is_empty(), "preserve native empty grouped schema behavior");
     // Supply an admitted legacy HAVING for the no-GROUP-BY empty-row path.
     let mut query = query("SELECT COUNT(*) AS n FROM orders");
     query.having_expr = Some(Expr::binop(
         reddb_rql::ast::BinOp::Gt,
         Expr::FunctionCall {
             name: "COUNT".into(),
-            args: vec![Expr::col(FieldRef::TableColumn {
-                table: String::new(),
-                column: "*".into(),
-            })],
+            args: vec![Expr::col(FieldRef::TableColumn { table: String::new(), column: "*".into() })],
             span: reddb_rql::ast::Span::synthetic(),
         },
         Expr::lit(Value::Integer(0)),
@@ -238,33 +164,16 @@ pub(super) fn wide_pagination() {
     // The native AST/binder stores u64 bounds; the SQL literal grammar still uses i64.
     let mut widest = query("SELECT tenant, SUM(quantity) AS amount FROM orders GROUP BY tenant ORDER BY SUM(quantity) DESC");
     widest.limit = Some(u64::MAX);
-    assert_eq!(
-        run_query(&ResultHost::default(), &widest, inputs, None)
-            .expect("u64 AST limit")
-            .records
-            .len(),
-        2
-    );
+    assert_eq!(run_query(&ResultHost::default(), &widest, inputs, None).expect("u64 AST limit").records.len(), 2);
     widest.offset = Some(u64::MAX);
-    assert!(run_query(&ResultHost::default(), &widest, inputs, None)
-        .expect("u64 AST offset")
-        .records
-        .is_empty());
+    assert!(run_query(&ResultHost::default(), &widest, inputs, None).expect("u64 AST offset").records.is_empty());
     for limit in [1u64 << 32, (1u64 << 32) + 1, i64::MAX as u64] {
         let sql = format!("SELECT tenant, SUM(quantity) AS amount FROM orders GROUP BY tenant ORDER BY SUM(quantity) DESC LIMIT {limit}");
-        let result = run(&ResultHost::default(), &sql, inputs, None).expect("wide limit");
-        assert_eq!(
-            result.records.len(),
-            2,
-            "limit {limit} must not truncate to wasm32 width"
-        );
+        assert_eq!(run(&ResultHost::default(), &sql, inputs, None).expect("wide limit").records.len(), 2, "limit {limit} must not truncate to wasm32 width");
     }
     for offset in [1u64 << 32, i64::MAX as u64] {
         let sql = format!("SELECT tenant, SUM(quantity) AS amount FROM orders GROUP BY tenant ORDER BY SUM(quantity) DESC LIMIT 1 OFFSET {offset}");
-        assert!(run(&ResultHost::default(), &sql, inputs, None)
-            .expect("wide offset")
-            .records
-            .is_empty());
+        assert!(run(&ResultHost::default(), &sql, inputs, None).expect("wide offset").records.is_empty());
     }
     let result = run(&ResultHost::default(), "SELECT tenant, SUM(quantity) AS amount FROM orders GROUP BY tenant ORDER BY SUM(quantity) DESC LIMIT 1 OFFSET 1", inputs, None).expect("normal page");
     assert_eq!(result.records.len(), 1);
@@ -274,64 +183,25 @@ pub(super) fn wide_pagination() {
 pub(super) fn admission_and_secret_policy_order() {
     let inputs: &[(&str, &[i64])] = &[("red", &[10, 20]), ("blue", &[5, 10])];
     let sql = "SELECT tenant, SUM(quantity) AS amount FROM orders GROUP BY tenant HAVING MAX(quantity) >= 10 ORDER BY SUM(quantity) DESC LIMIT 1 OFFSET 1";
-    let host = ResultHost {
-        group_limit: Some(1),
-        ..Default::default()
-    };
-    assert_eq!(
-        run(&host, sql, inputs, None).expect_err("guard rejection"),
-        "materialization denied"
-    );
+    let host = ResultHost { group_limit: Some(1), ..Default::default() };
+    assert_eq!(run(&host, sql, inputs, None).expect_err("guard rejection"), "materialization denied");
     assert_eq!(&*host.events.borrow(), &["guard"]);
     assert_eq!(&*host.group_counts.borrow(), &[2]);
-    let denied_empty_page = sql
-        .replace("MAX(quantity) >= 10", "MAX(quantity) >= 1000")
-        .replace("LIMIT 1 OFFSET 1", "LIMIT 0");
-    assert_eq!(
-        run(&host, &denied_empty_page, inputs, None)
-            .expect_err("HAVING/LIMIT cannot bypass materialization admission"),
-        "materialization denied"
-    );
+    let denied_empty_page = sql.replace("MAX(quantity) >= 10", "MAX(quantity) >= 1000").replace("LIMIT 1 OFFSET 1", "LIMIT 0");
+    assert_eq!(run(&host, &denied_empty_page, inputs, None).expect_err("HAVING/LIMIT cannot bypass materialization admission"), "materialization denied");
     let mut source = UnifiedRecord::new();
     source.set("quantity", Value::Secret(vec![1]));
     let host = ResultHost::default();
     let result = run(&host, sql, inputs, Some(&source)).expect("protected page");
     assert_eq!(result.records.len(), 1);
-    assert_eq!(
-        result.records[0].get("amount"),
-        Some(&Value::Secret(vec![7]))
-    );
-    assert_eq!(
-        result.records[0].get("max(quantity)"),
-        Some(&Value::Secret(vec![7]))
-    );
-    assert_eq!(
-        &*host.events.borrow(),
-        &["guard", "having", "having", "sort", "secret", "secret"]
-    );
-    let host = ResultHost {
-        deny_output: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        run(&host, sql, inputs, Some(&source)).expect_err("secret output policy"),
-        "secret output denied"
-    );
-    assert_eq!(
-        &*host.events.borrow(),
-        &["guard", "having", "having", "sort", "secret"]
-    );
-    let host = ResultHost {
-        deny_output: true,
-        ..Default::default()
-    };
-    let result = run(
-        &host,
-        &sql.replace("LIMIT 1 OFFSET 1", "LIMIT 0"),
-        inputs,
-        Some(&source),
-    )
-    .expect("discarded rows have no secret output callback");
+    assert_eq!(result.records[0].get("amount"), Some(&Value::Secret(vec![7])));
+    assert_eq!(result.records[0].get("max(quantity)"), Some(&Value::Secret(vec![7])));
+    assert_eq!(&*host.events.borrow(), &["guard", "having", "having", "sort", "secret", "secret"]);
+    let host = ResultHost { deny_output: true, ..Default::default() };
+    assert_eq!(run(&host, sql, inputs, Some(&source)).expect_err("secret output policy"), "secret output denied");
+    assert_eq!(&*host.events.borrow(), &["guard", "having", "having", "sort", "secret"]);
+    let host = ResultHost { deny_output: true, ..Default::default() };
+    let result = run(&host, &sql.replace("LIMIT 1 OFFSET 1", "LIMIT 0"), inputs, Some(&source)).expect("discarded rows have no secret output callback");
     assert!(result.records.is_empty());
     assert!(!host.events.borrow().contains(&"secret"));
 }

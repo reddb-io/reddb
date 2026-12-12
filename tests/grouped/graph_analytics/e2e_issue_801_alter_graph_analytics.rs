@@ -15,12 +15,11 @@
 //! not scoped — the algorithms run over the whole graph store, so each test
 //! uses a single graph collection.
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::graph_node_id;
 
 use reddb::catalog::AnalyticsOutput;
 use reddb::RedDBRuntime;
-use support::PersistentDbPath;
+use crate::support::PersistentDbPath;
 
 #[test]
 fn add_then_drop_analytics_round_trips_the_view() {
@@ -230,19 +229,4 @@ fn clique(rt: &RedDBRuntime, collection: &str, nodes: &[String]) {
             make_edge(rt, collection, &nodes[i], &nodes[j]);
         }
     }
-}
-
-fn graph_node_id(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
-    use reddb::storage::EntityKind;
-    rt.db()
-        .store()
-        .get_collection(collection)
-        .unwrap_or_else(|| panic!("collection '{collection}' should exist"))
-        .query_all(|_| true)
-        .into_iter()
-        .find_map(|entity| match &entity.kind {
-            EntityKind::GraphNode(node) if node.label == label => Some(entity.id.raw().to_string()),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("node '{label}' should exist in '{collection}'"))
 }

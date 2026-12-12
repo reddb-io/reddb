@@ -600,32 +600,21 @@ pub fn prepare(
     // Candidate eligibility: a valid target is a hot replica of the range and
     // not the incumbent owner. Compressed archive replicas are recovery sources,
     // not direct promotion candidates.
-    match current.role_of(&request.target) {
-        RangeRole::Owner => {
-            return Err(TransitionRejection::InvalidCandidate {
-                collection: request.collection.clone(),
-                range_id: request.range_id,
-                candidate: request.target.clone(),
-                reason: InvalidCandidateReason::AlreadyOwner,
-            });
-        }
-        RangeRole::Replica => {}
+    let invalid_reason = match current.role_of(&request.target) {
+        RangeRole::Owner => Some(InvalidCandidateReason::AlreadyOwner),
+        RangeRole::Replica => None,
         RangeRole::ArchiveReplica => {
-            return Err(TransitionRejection::InvalidCandidate {
-                collection: request.collection.clone(),
-                range_id: request.range_id,
-                candidate: request.target.clone(),
-                reason: InvalidCandidateReason::ArchiveReplicaRequiresRestoreValidation,
-            });
+            Some(InvalidCandidateReason::ArchiveReplicaRequiresRestoreValidation)
         }
-        RangeRole::NoCopy => {
-            return Err(TransitionRejection::InvalidCandidate {
-                collection: request.collection.clone(),
-                range_id: request.range_id,
-                candidate: request.target.clone(),
-                reason: InvalidCandidateReason::NotAReplica,
-            });
-        }
+        RangeRole::NoCopy => Some(InvalidCandidateReason::NotAReplica),
+    };
+    if let Some(reason) = invalid_reason {
+        return Err(TransitionRejection::InvalidCandidate {
+            collection: request.collection.clone(),
+            range_id: request.range_id,
+            candidate: request.target.clone(),
+            reason,
+        });
     }
 
     // Safety gate: evidence must exist, vouch for the target, and cover the
@@ -772,7 +761,6 @@ mod tests {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
 
-    /// A catalog holding one full-keyspace range owned by `owner` with `replicas`.
     fn catalog_with(owner: &str, replicas: &[&str]) -> (ShardOwnershipCatalog, CollectionId) {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
@@ -783,7 +771,7 @@ mod tests {
                 ShardKeyMode::Hash,
                 RangeBounds::full(),
                 ident(owner),
-                replicas.iter().map(|r| ident(r)).collect::<Vec<_>>(),
+                replicas.iter().map(|r| ident(r)),
                 PlacementMetadata::with_replication_factor(3),
             ))
             .unwrap();
@@ -805,8 +793,6 @@ mod tests {
         (catalog, orders)
     }
 
-    /// A request that, by default, names the catalog's current owner/epoch/version
-    /// and a watermark/evidence the candidate covers.
     fn request(
         kind: TransitionKind,
         orders: &CollectionId,
@@ -827,161 +813,72 @@ mod tests {
     }
 
     #[test]
-    fn successful_promote_moves_authority_and_bumps_epoch() {
-        let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
+    fn promote_handoff_prepare_purity_and_old_owner_fencing() {
+        // Promote bumps epoch + version and produces audit string.
+        let (mut cat, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         let req = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-b");
 
-        let outcome = run_transition(&mut catalog, &req).expect("promote should succeed");
+        // prepare() does not mutate the catalog.
+        let _prepared = prepare(&cat, &req).unwrap();
+        let pre = cat.range(&orders, RangeId::new(1)).unwrap();
+        assert_eq!((pre.owner(), pre.epoch()), (&ident("CN=node-a"), OwnershipEpoch::initial()));
 
-        assert_eq!(outcome.kind, TransitionKind::Promote);
-        assert_eq!(outcome.previous_owner, ident("CN=node-a"));
-        assert_eq!(outcome.new_owner, ident("CN=node-b"));
-        assert_eq!(outcome.previous_epoch, OwnershipEpoch::initial());
-        assert_eq!(outcome.new_epoch.value(), 2);
-        assert_eq!(outcome.new_version.value(), 2);
+        let outcome = run_transition(&mut cat, &req).unwrap();
+        assert_eq!(
+            (outcome.kind, &outcome.previous_owner, &outcome.new_owner, outcome.previous_epoch, outcome.new_epoch.value(), outcome.new_version.value()),
+            (TransitionKind::Promote, &ident("CN=node-a"), &ident("CN=node-b"), OwnershipEpoch::initial(), 2, 2)
+        );
         assert!(outcome.fenced_old_owner());
-
-        // The catalog now makes node-b authoritative for the range.
-        let range = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!(range.owner(), &ident("CN=node-b"));
-        assert_eq!(range.epoch().value(), 2);
-        // Audit string mentions both owners and the kind.
+        let range = cat.range(&orders, RangeId::new(1)).unwrap();
+        assert_eq!((range.owner(), range.epoch().value()), (&ident("CN=node-b"), 2));
         let audit = outcome.to_string();
-        assert!(audit.contains("promote"));
-        assert!(audit.contains("CN=node-a"));
-        assert!(audit.contains("CN=node-b"));
+        assert!(audit.contains("promote") && audit.contains("CN=node-a") && audit.contains("CN=node-b"));
+
+        // Handoff demotes old owner to replica, fences old owner, admits new owner.
+        let (mut cat2, o2) = catalog_with("CN=node-a", &["CN=node-b"]);
+        assert!(cat2.admit_public_write(&ident("CN=node-a"), &o2, b"k", OwnershipEpoch::initial()).is_ok());
+        let h_out = run_transition(
+            &mut cat2,
+            &request(TransitionKind::Handoff, &o2, "CN=node-a", "CN=node-b").with_replicas([ident("CN=node-a")]),
+        )
+        .unwrap();
+        assert_eq!(h_out.kind, TransitionKind::Handoff);
+        let r2 = cat2.range(&o2, RangeId::new(1)).unwrap();
+        assert_eq!((r2.owner(), r2.role_of(&ident("CN=node-a")), r2.role_of(&ident("CN=node-b"))), (&ident("CN=node-b"), RangeRole::Replica, RangeRole::Owner));
+        assert!(matches!(
+            cat2.admit_public_write(&ident("CN=node-a"), &o2, b"k", OwnershipEpoch::initial()).unwrap_err(),
+            RangeWriteReject::NotOwner { .. }
+        ));
+        assert!(cat2.admit_public_write(&ident("CN=node-b"), &o2, b"k", r2.epoch()).is_ok());
     }
 
     #[test]
-    fn successful_handoff_demotes_old_owner_to_replica() {
-        let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        // Move-range cutover: hand off to node-b, keep node-a as a replica.
-        let req = request(TransitionKind::Handoff, &orders, "CN=node-a", "CN=node-b")
-            .with_replicas([ident("CN=node-a")]);
-
-        let outcome = run_transition(&mut catalog, &req).expect("handoff should succeed");
-        assert_eq!(outcome.kind, TransitionKind::Handoff);
-
-        let range = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!(range.owner(), &ident("CN=node-b"));
-        assert_eq!(range.role_of(&ident("CN=node-a")), RangeRole::Replica);
-        assert_eq!(range.role_of(&ident("CN=node-b")), RangeRole::Owner);
-    }
-
-    #[test]
-    fn old_owner_is_fenced_from_durable_writes_after_transition() {
-        let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        // Before the transition node-a is admitted at the initial epoch.
-        assert!(catalog
-            .admit_public_write(
-                &ident("CN=node-a"),
-                &orders,
-                b"k",
-                OwnershipEpoch::initial()
-            )
-            .is_ok());
-
-        let req = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-b")
-            .with_replicas([ident("CN=node-a")]);
-        run_transition(&mut catalog, &req).unwrap();
-
-        // node-a, now a replica at the *old* epoch, is fenced: it is no longer the
-        // owner, so a public durable write is rejected.
-        let err = catalog
-            .admit_public_write(
-                &ident("CN=node-a"),
-                &orders,
-                b"k",
-                OwnershipEpoch::initial(),
-            )
-            .unwrap_err();
-        assert!(matches!(err, RangeWriteReject::NotOwner { .. }));
-
-        // Even if node-a still believed it was owner, its old epoch is stale.
-        // node-b at the new epoch is the one admitted.
-        assert!(catalog
-            .admit_public_write(
-                &ident("CN=node-b"),
-                &orders,
-                b"k",
-                catalog.range(&orders, RangeId::new(1)).unwrap().epoch()
-            )
-            .is_ok());
-    }
-
-    #[test]
-    fn prepare_does_not_mutate_catalog() {
-        let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        let req = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-b");
-        let _prepared = prepare(&catalog, &req).expect("prepare ok");
-        // Catalog still has node-a as owner at the initial epoch — activation is a
-        // separate step.
-        let range = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!(range.owner(), &ident("CN=node-a"));
-        assert_eq!(range.epoch(), OwnershipEpoch::initial());
-    }
-
-    /// The version/epoch a single unapplied `transfer_to` would advance the
-    /// current range to — used to obtain non-initial values without the private
-    /// `next()` constructor.
-    fn bumped(catalog: &ShardOwnershipCatalog, orders: &CollectionId) -> RangeOwnership {
-        catalog
-            .range(orders, RangeId::new(1))
-            .unwrap()
-            .transfer_to(ident("CN=tmp"), [])
-    }
-
-    #[test]
-    fn stale_catalog_version_is_rejected() {
-        let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        // Advance the entry to version 2 without moving the owner or epoch
-        // (a replica-set change), so only the planner's version is stale.
-        let v2_entry = catalog
-            .range(&orders, RangeId::new(1))
-            .unwrap()
-            .update_replicas([ident("CN=node-b")]);
-        catalog.apply_update(v2_entry).unwrap();
-
-        let req = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-b");
-        // The default request still carries the initial (stale) catalog version.
-        let err = prepare(&catalog, &req).unwrap_err();
-        match err {
-            TransitionRejection::StaleCatalogVersion {
-                expected, current, ..
-            } => {
-                assert_eq!(expected, CatalogVersion::initial());
-                assert_eq!(current.value(), 2);
+    fn cas_rejections_racing_planners_and_catalog_unchanged_on_error() {
+        // Stale catalog version (replica-set change bumped version to 2).
+        let (mut cat, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
+        let v2 = cat.range(&orders, RangeId::new(1)).unwrap().update_replicas([ident("CN=node-b")]);
+        cat.apply_update(v2).unwrap();
+        match prepare(&cat, &request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-b")).unwrap_err() {
+            TransitionRejection::StaleCatalogVersion { expected, current, .. } => {
+                assert_eq!((expected, current.value()), (CatalogVersion::initial(), 2));
             }
             other => panic!("expected StaleCatalogVersion, got {other:?}"),
         }
-    }
 
-    #[test]
-    fn stale_expected_owner_is_rejected() {
-        let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        // Planner believes node-x owns the range.
-        let req = request(TransitionKind::Promote, &orders, "CN=node-x", "CN=node-b");
-        let err = prepare(&catalog, &req).unwrap_err();
-        match err {
-            TransitionRejection::OwnerMismatch {
-                expected, current, ..
-            } => {
-                assert_eq!(expected, ident("CN=node-x"));
-                assert_eq!(current, ident("CN=node-a"));
+        // Stale owner, stale epoch, and invalid candidate (non-replica & already-owner).
+        let (mut cat2, o2) = catalog_with("CN=node-a", &["CN=node-b"]);
+        match prepare(&cat2, &request(TransitionKind::Promote, &o2, "CN=node-x", "CN=node-b")).unwrap_err() {
+            TransitionRejection::OwnerMismatch { expected, current, .. } => {
+                assert_eq!((expected, current), (ident("CN=node-x"), ident("CN=node-a")));
             }
             other => panic!("expected OwnerMismatch, got {other:?}"),
         }
-    }
 
-    #[test]
-    fn stale_expected_epoch_is_rejected() {
-        let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        // A non-initial epoch value (2), obtained without the private `next()`.
-        let wrong_epoch = bumped(&catalog, &orders).epoch();
+        let wrong_epoch = cat2.range(&o2, RangeId::new(1)).unwrap().transfer_to(ident("CN=tmp"), []).epoch();
         assert_eq!(wrong_epoch.value(), 2);
-        let req = TransitionRequest::new(
+        let bad_epoch_req = TransitionRequest::new(
             TransitionKind::Promote,
-            orders.clone(),
+            o2.clone(),
             RangeId::new(1),
             ident("CN=node-a"),
             wrong_epoch,
@@ -990,154 +887,38 @@ mod tests {
             CommitWatermark::new(1, 10),
         )
         .with_evidence(CatchUpEvidence::new(ident("CN=node-b"), 1, 10));
-        let err = prepare(&catalog, &req).unwrap_err();
-        assert!(matches!(err, TransitionRejection::StaleEpoch { .. }));
-    }
+        assert!(matches!(prepare(&cat2, &bad_epoch_req).unwrap_err(), TransitionRejection::StaleEpoch { .. }));
 
-    #[test]
-    fn invalid_candidate_not_a_replica_is_rejected() {
-        let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        // node-z holds no copy of the range.
-        let req = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-z");
-        let err = prepare(&catalog, &req).unwrap_err();
-        match err {
-            TransitionRejection::InvalidCandidate { reason, .. } => {
-                assert_eq!(reason, InvalidCandidateReason::NotAReplica);
-            }
-            other => panic!("expected InvalidCandidate(NotAReplica), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn archive_replica_is_not_a_direct_promotion_candidate() {
-        let (catalog, orders) =
-            catalog_with_archive("CN=node-a", &["CN=node-b"], &["CN=archive-a"]);
-        let version = catalog.range(&orders, RangeId::new(1)).unwrap().version();
-        let req = TransitionRequest::new(
-            TransitionKind::Promote,
-            orders.clone(),
-            RangeId::new(1),
-            ident("CN=node-a"),
-            OwnershipEpoch::initial(),
-            version,
-            ident("CN=archive-a"),
-            CommitWatermark::new(1, 10),
-        )
-        .with_evidence(CatchUpEvidence::new(ident("CN=archive-a"), 1, 10));
-
-        let err = prepare(&catalog, &req).unwrap_err();
-        match err {
-            TransitionRejection::InvalidCandidate { reason, .. } => {
-                assert_eq!(
-                    reason,
-                    InvalidCandidateReason::ArchiveReplicaRequiresRestoreValidation
-                );
-            }
-            other => panic!("expected archive replica rejection, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn archive_recovery_rejects_missing_restore_validation() {
-        let (catalog, orders) = catalog_with_archive("CN=node-a", &[], &["CN=archive-a"]);
-        let err = validate_archive_recovery_source(
-            &catalog,
-            &orders,
-            RangeId::new(1),
-            &ident("CN=archive-a"),
-            ArchiveRecoveryEvidence::new(false, true, true),
-        )
-        .unwrap_err();
+        // Rejected non-replica transition leaves catalog unchanged.
+        let non_rep = request(TransitionKind::Promote, &o2, "CN=node-a", "CN=node-z");
         assert!(matches!(
-            err,
-            ArchiveRecoveryRejection::MissingRestoreValidation { .. }
+            prepare(&cat2, &non_rep).unwrap_err(),
+            TransitionRejection::InvalidCandidate { reason: InvalidCandidateReason::NotAReplica, .. }
+        ));
+        assert!(run_transition(&mut cat2, &non_rep).is_err());
+        let r = cat2.range(&o2, RangeId::new(1)).unwrap();
+        assert_eq!((r.owner(), r.epoch(), r.version()), (&ident("CN=node-a"), OwnershipEpoch::initial(), CatalogVersion::initial()));
+
+        assert!(matches!(
+            prepare(&cat2, &request(TransitionKind::Promote, &o2, "CN=node-a", "CN=node-a")).unwrap_err(),
+            TransitionRejection::InvalidCandidate { reason: InvalidCandidateReason::AlreadyOwner, .. }
+        ));
+
+        // Racing planners: second planner with stale v1 CAS loses.
+        let (mut race, o3) = catalog_with("CN=node-a", &["CN=node-b", "CN=node-c"]);
+        run_transition(&mut race, &request(TransitionKind::Promote, &o3, "CN=node-a", "CN=node-b")).unwrap();
+        assert!(matches!(
+            run_transition(&mut race, &request(TransitionKind::Promote, &o3, "CN=node-a", "CN=node-c")).unwrap_err(),
+            TransitionError::Rejected(TransitionRejection::OwnerMismatch { .. })
         ));
     }
 
     #[test]
-    fn archive_recovery_rejects_missing_checksum_validation() {
-        let (catalog, orders) = catalog_with_archive("CN=node-a", &[], &["CN=archive-a"]);
-        let err = validate_archive_recovery_source(
-            &catalog,
-            &orders,
-            RangeId::new(1),
-            &ident("CN=archive-a"),
-            ArchiveRecoveryEvidence::new(true, false, true),
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ArchiveRecoveryRejection::MissingChecksumValidation { .. }
-        ));
-    }
-
-    #[test]
-    fn archive_recovery_rejects_missing_watermark_validation() {
-        let (catalog, orders) = catalog_with_archive("CN=node-a", &[], &["CN=archive-a"]);
-        let err = validate_archive_recovery_source(
-            &catalog,
-            &orders,
-            RangeId::new(1),
-            &ident("CN=archive-a"),
-            ArchiveRecoveryEvidence::new(true, true, false),
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ArchiveRecoveryRejection::MissingWatermarkValidation { .. }
-        ));
-    }
-
-    #[test]
-    fn archive_recovery_and_hot_mirror_promotion_use_different_paths() {
-        let (mut catalog, orders) =
-            catalog_with_archive("CN=node-a", &["CN=node-b"], &["CN=archive-a"]);
-        let version = catalog.range(&orders, RangeId::new(1)).unwrap().version();
-
-        let hot_mirror = TransitionRequest::new(
-            TransitionKind::Promote,
-            orders.clone(),
-            RangeId::new(1),
-            ident("CN=node-a"),
-            OwnershipEpoch::initial(),
-            version,
-            ident("CN=node-b"),
-            CommitWatermark::new(1, 10),
-        )
-        .with_evidence(CatchUpEvidence::new(ident("CN=node-b"), 1, 10));
-        run_transition(&mut catalog, &hot_mirror).expect("hot mirror promotion succeeds");
-
-        let (catalog, orders) =
-            catalog_with_archive("CN=node-a", &["CN=node-b"], &["CN=archive-a"]);
-        validate_archive_recovery_source(
-            &catalog,
-            &orders,
-            RangeId::new(1),
-            &ident("CN=archive-a"),
-            ArchiveRecoveryEvidence::new(true, true, true),
-        )
-        .expect("archive recovery accepts only after restore integrity validation");
-    }
-
-    #[test]
-    fn invalid_candidate_already_owner_is_rejected() {
+    fn safety_evidence_and_archive_recovery_gates() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        // Targeting the incumbent owner is a no-op transition.
-        let req = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-a")
-            .with_evidence(CatchUpEvidence::new(ident("CN=node-a"), 1, 10));
-        let err = prepare(&catalog, &req).unwrap_err();
-        match err {
-            TransitionRejection::InvalidCandidate { reason, .. } => {
-                assert_eq!(reason, InvalidCandidateReason::AlreadyOwner);
-            }
-            other => panic!("expected InvalidCandidate(AlreadyOwner), got {other:?}"),
-        }
-    }
 
-    #[test]
-    fn missing_safety_evidence_fails_closed() {
-        let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        let req = TransitionRequest::new(
+        // Missing evidence & wrong-candidate evidence.
+        let no_ev = TransitionRequest::new(
             TransitionKind::Promote,
             orders.clone(),
             RangeId::new(1),
@@ -1146,32 +927,14 @@ mod tests {
             CatalogVersion::initial(),
             ident("CN=node-b"),
             CommitWatermark::new(1, 10),
-        ); // no evidence attached
-        let err = prepare(&catalog, &req).unwrap_err();
-        assert!(matches!(
-            err,
-            TransitionRejection::MissingSafetyEvidence { .. }
-        ));
-    }
-
-    #[test]
-    fn evidence_for_a_different_candidate_is_rejected() {
-        let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        // Target node-b but present node-c's progress as the evidence.
-        let req = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-b")
+        );
+        assert!(matches!(prepare(&catalog, &no_ev).unwrap_err(), TransitionRejection::MissingSafetyEvidence { .. }));
+        let wrong_ev = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-b")
             .with_evidence(CatchUpEvidence::new(ident("CN=node-c"), 9, 99));
-        let err = prepare(&catalog, &req).unwrap_err();
-        assert!(matches!(
-            err,
-            TransitionRejection::EvidenceForWrongCandidate { .. }
-        ));
-    }
+        assert!(matches!(prepare(&catalog, &wrong_ev).unwrap_err(), TransitionRejection::EvidenceForWrongCandidate { .. }));
 
-    #[test]
-    fn candidate_behind_commit_watermark_fails_safety_check() {
-        let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        // Watermark is term 2 / lsn 50, but the candidate only applied term 2 lsn 49.
-        let req = TransitionRequest::new(
+        // Behind LSN on same term & stale term with higher LSN both fail; newer term covers.
+        let behind = TransitionRequest::new(
             TransitionKind::Promote,
             orders.clone(),
             RangeId::new(1),
@@ -1182,27 +945,15 @@ mod tests {
             CommitWatermark::new(2, 50),
         )
         .with_evidence(CatchUpEvidence::new(ident("CN=node-b"), 2, 49));
-        let err = prepare(&catalog, &req).unwrap_err();
-        match err {
-            TransitionRejection::SafetyCheckFailed {
-                applied_lsn,
-                watermark,
-                ..
-            } => {
-                assert_eq!(applied_lsn, 49);
-                assert_eq!(watermark, CommitWatermark::new(2, 50));
+        match prepare(&catalog, &behind).unwrap_err() {
+            TransitionRejection::SafetyCheckFailed { applied_lsn, watermark, .. } => {
+                assert_eq!((applied_lsn, watermark), (49, CommitWatermark::new(2, 50)));
             }
             other => panic!("expected SafetyCheckFailed, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn candidate_on_older_term_fails_even_with_higher_lsn() {
-        let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        // A higher LSN on a stale term does not cover the watermark.
-        let req = TransitionRequest::new(
+        let stale_term = TransitionRequest::new(
             TransitionKind::Promote,
-            orders.clone(),
+            orders,
             RangeId::new(1),
             ident("CN=node-a"),
             OwnershipEpoch::initial(),
@@ -1211,43 +962,54 @@ mod tests {
             CommitWatermark::new(3, 10),
         )
         .with_evidence(CatchUpEvidence::new(ident("CN=node-b"), 2, 9999));
-        let err = prepare(&catalog, &req).unwrap_err();
-        assert!(matches!(err, TransitionRejection::SafetyCheckFailed { .. }));
-    }
+        assert!(matches!(prepare(&catalog, &stale_term).unwrap_err(), TransitionRejection::SafetyCheckFailed { .. }));
+        assert!(CatchUpEvidence::new(ident("CN=node-b"), 5, 0).covers(CommitWatermark::new(4, 9999)));
 
-    #[test]
-    fn evidence_on_newer_term_covers_watermark() {
-        // A candidate ahead on term covers the watermark regardless of LSN.
-        let evidence = CatchUpEvidence::new(ident("CN=node-b"), 5, 0);
-        assert!(evidence.covers(CommitWatermark::new(4, 9999)));
-    }
-
-    #[test]
-    fn rejected_transition_leaves_catalog_unchanged() {
-        let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        let req = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-z");
-        assert!(run_transition(&mut catalog, &req).is_err());
-        // Ownership and epoch are exactly as before.
-        let range = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!(range.owner(), &ident("CN=node-a"));
-        assert_eq!(range.epoch(), OwnershipEpoch::initial());
-        assert_eq!(range.version(), CatalogVersion::initial());
-    }
-
-    #[test]
-    fn second_transition_with_stale_cas_loses() {
-        // Two planners race: the first promote wins and moves to v2/epoch2; the
-        // second, still holding the v1 CAS, is rejected.
-        let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b", "CN=node-c"]);
-        let first = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-b");
-        run_transition(&mut catalog, &first).unwrap();
-
-        // Second planner still thinks node-a owns it at the initial epoch/version.
-        let second = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-c");
-        let err = run_transition(&mut catalog, &second).unwrap_err();
+        // Archive replica cannot be directly promoted; requires all 3 recovery validations.
+        let (mut acat, ao) = catalog_with_archive("CN=node-a", &["CN=node-b"], &["CN=archive-a"]);
+        let ver = acat.range(&ao, RangeId::new(1)).unwrap().version();
+        let archive_promo = TransitionRequest::new(
+            TransitionKind::Promote,
+            ao.clone(),
+            RangeId::new(1),
+            ident("CN=node-a"),
+            OwnershipEpoch::initial(),
+            ver,
+            ident("CN=archive-a"),
+            CommitWatermark::new(1, 10),
+        )
+        .with_evidence(CatchUpEvidence::new(ident("CN=archive-a"), 1, 10));
         assert!(matches!(
-            err,
-            TransitionError::Rejected(TransitionRejection::OwnerMismatch { .. })
+            prepare(&acat, &archive_promo).unwrap_err(),
+            TransitionRejection::InvalidCandidate { reason: InvalidCandidateReason::ArchiveReplicaRequiresRestoreValidation, .. }
         ));
+
+        assert!(matches!(
+            validate_archive_recovery_source(&acat, &ao, RangeId::new(1), &ident("CN=archive-a"), ArchiveRecoveryEvidence::new(false, true, true)).unwrap_err(),
+            ArchiveRecoveryRejection::MissingRestoreValidation { .. }
+        ));
+        assert!(matches!(
+            validate_archive_recovery_source(&acat, &ao, RangeId::new(1), &ident("CN=archive-a"), ArchiveRecoveryEvidence::new(true, false, true)).unwrap_err(),
+            ArchiveRecoveryRejection::MissingChecksumValidation { .. }
+        ));
+        assert!(matches!(
+            validate_archive_recovery_source(&acat, &ao, RangeId::new(1), &ident("CN=archive-a"), ArchiveRecoveryEvidence::new(true, true, false)).unwrap_err(),
+            ArchiveRecoveryRejection::MissingWatermarkValidation { .. }
+        ));
+        validate_archive_recovery_source(&acat, &ao, RangeId::new(1), &ident("CN=archive-a"), ArchiveRecoveryEvidence::new(true, true, true)).unwrap();
+
+        // Hot mirror promotes cleanly through ordinary path.
+        let hot_mirror = TransitionRequest::new(
+            TransitionKind::Promote,
+            ao,
+            RangeId::new(1),
+            ident("CN=node-a"),
+            OwnershipEpoch::initial(),
+            ver,
+            ident("CN=node-b"),
+            CommitWatermark::new(1, 10),
+        )
+        .with_evidence(CatchUpEvidence::new(ident("CN=node-b"), 1, 10));
+        run_transition(&mut acat, &hot_mirror).unwrap();
     }
 }

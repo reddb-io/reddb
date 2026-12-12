@@ -127,67 +127,51 @@ pub fn would_create_cycle(existing_edges: &[(String, String)], from: &str, to: &
 mod tests {
     use super::*;
 
-    fn s(s: &str) -> String {
-        s.to_string()
+    fn names(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn edges(xs: &[(&str, &str)]) -> Vec<(String, String)> {
+        xs.iter()
+            .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+            .collect()
     }
 
     #[test]
-    fn sorts_linear_chain() {
-        let migrations = vec![s("c"), s("b"), s("a")];
-        let edges = vec![(s("b"), s("a")), (s("c"), s("b"))];
-        let result = topological_sort(&migrations, &edges).unwrap();
-        assert_eq!(result, vec!["a", "b", "c"]);
+    fn topological_sort_orders_chains_independent_and_multi_root_dags() {
+        assert_eq!(
+            topological_sort(&names(&["c", "b", "a"]), &edges(&[("b", "a"), ("c", "b")])).unwrap(),
+            vec!["a", "b", "c"]
+        );
+        assert_eq!(
+            topological_sort(&names(&["z", "a", "m"]), &[]).unwrap(),
+            vec!["a", "m", "z"]
+        );
+        let dag = topological_sort(
+            &names(&["a", "b", "c", "d"]),
+            &edges(&[("c", "a"), ("c", "b"), ("d", "c")]),
+        )
+        .unwrap();
+        let pos = |name: &str| dag.iter().position(|x| x == name).unwrap();
+        assert!(pos("a") < pos("c") && pos("b") < pos("c") && pos("c") < pos("d"));
     }
 
     #[test]
-    fn sorts_independent_nodes_alphabetically() {
-        let migrations = vec![s("z"), s("a"), s("m")];
-        let edges = vec![];
-        let result = topological_sort(&migrations, &edges).unwrap();
-        assert_eq!(result, vec!["a", "m", "z"]);
-    }
+    fn cycle_detection_handles_multi_node_self_and_incremental_edges() {
+        let err = topological_sort(
+            &names(&["a", "b", "c"]),
+            &edges(&[("a", "b"), ("b", "c"), ("c", "a")]),
+        )
+        .unwrap_err();
+        for n in ["a", "b", "c"] {
+            assert!(err.involved.iter().any(|x| x == n));
+        }
 
-    #[test]
-    fn detects_cycle() {
-        let migrations = vec![s("a"), s("b"), s("c")];
-        let edges = vec![(s("a"), s("b")), (s("b"), s("c")), (s("c"), s("a"))];
-        let err = topological_sort(&migrations, &edges).unwrap_err();
-        assert!(err.involved.contains(&s("a")));
-        assert!(err.involved.contains(&s("b")));
-        assert!(err.involved.contains(&s("c")));
-    }
+        let self_err =
+            topological_sort(&names(&["a"]), &edges(&[("a", "a")])).unwrap_err();
+        assert!(self_err.involved.iter().any(|x| x == "a"));
 
-    #[test]
-    fn detects_self_cycle() {
-        let migrations = vec![s("a")];
-        let edges = vec![(s("a"), s("a"))];
-        let err = topological_sort(&migrations, &edges).unwrap_err();
-        assert!(err.involved.contains(&s("a")));
-    }
-
-    #[test]
-    fn would_create_cycle_detects_indirect() {
-        // a → b, b → c. Adding c → a would create a cycle.
-        let edges = vec![(s("a"), s("b")), (s("b"), s("c"))];
-        assert!(would_create_cycle(&edges, "c", "a"));
-    }
-
-    #[test]
-    fn would_create_cycle_allows_valid_edge() {
-        let edges = vec![(s("b"), s("a"))];
-        assert!(!would_create_cycle(&edges, "c", "b"));
-    }
-
-    #[test]
-    fn multi_root_dag() {
-        // a, b independent; c depends on both; d depends on c
-        let migrations = vec![s("a"), s("b"), s("c"), s("d")];
-        let edges = vec![(s("c"), s("a")), (s("c"), s("b")), (s("d"), s("c"))];
-        let result = topological_sort(&migrations, &edges).unwrap();
-        // a and b must come before c; c before d
-        let pos = |name: &str| result.iter().position(|x| x == name).unwrap();
-        assert!(pos("a") < pos("c"));
-        assert!(pos("b") < pos("c"));
-        assert!(pos("c") < pos("d"));
+        assert!(would_create_cycle(&edges(&[("a", "b"), ("b", "c")]), "c", "a"));
+        assert!(!would_create_cycle(&edges(&[("b", "a")]), "c", "b"));
     }
 }

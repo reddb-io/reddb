@@ -255,374 +255,138 @@ fn same_utc_day(a: i64, b: i64) -> bool {
 mod tests {
     use super::*;
 
-    fn settings() -> Settings {
-        Settings::default()
-    }
+    fn settings_cap(cap: Option<f64>) -> Settings { Settings { daily_cost_cap_usd: cap, ..Settings::default() } }
+    fn daily(spent_usd: f64, day_epoch_secs: i64) -> DailyState { DailyState { spent_usd, day_epoch_secs } }
+    fn now_at(epoch_secs: i64) -> Now { Now { epoch_secs } }
 
-    fn now_at(epoch_secs: i64) -> Now {
-        Now { epoch_secs }
+    fn assert_reject(d: Decision, exp_limit: LimitKind, exp_status: u16) -> String {
+        match d {
+            Decision::Reject { limit, http_status, detail } => {
+                assert_eq!((limit, http_status), (exp_limit, exp_status));
+                detail
+            }
+            other => panic!("expected Reject, got {other:?}"),
+        }
     }
-
-    fn fresh_state() -> DailyState {
-        DailyState::default()
-    }
-
-    fn ok_usage() -> Usage {
-        Usage::default()
-    }
-
-    // ---- Limit boundaries -------------------------------------------------
 
     #[test]
     fn at_limit_is_allowed() {
-        let s = settings();
-        let u = Usage {
-            prompt_tokens: s.max_prompt_tokens,
-            completion_tokens: s.max_completion_tokens,
-            sources_bytes: s.max_sources_bytes,
-            elapsed_ms: s.timeout_ms,
-            ..ok_usage()
-        };
-        assert_eq!(evaluate(&u, &fresh_state(), &s, now_at(0)), Decision::Allow);
+        let s = Settings::default();
+        let u = Usage { prompt_tokens: s.max_prompt_tokens, completion_tokens: s.max_completion_tokens, sources_bytes: s.max_sources_bytes, elapsed_ms: s.timeout_ms, ..Usage::default() };
+        assert_eq!(evaluate(&u, &DailyState::default(), &s, now_at(0)), Decision::Allow);
     }
 
     #[test]
     fn one_over_prompt_tokens_rejects_413() {
-        let s = settings();
-        let u = Usage {
-            prompt_tokens: s.max_prompt_tokens + 1,
-            ..ok_usage()
-        };
-        let d = evaluate(&u, &fresh_state(), &s, now_at(0));
-        match d {
-            Decision::Reject {
-                limit,
-                http_status,
-                detail,
-            } => {
-                assert_eq!(limit, LimitKind::PromptTokens);
-                assert_eq!(http_status, 413);
-                assert!(detail.contains("max_prompt_tokens"));
-            }
-            other => panic!("expected Reject, got {other:?}"),
-        }
+        let s = Settings::default();
+        let detail = assert_reject(evaluate(&Usage { prompt_tokens: s.max_prompt_tokens + 1, ..Usage::default() }, &DailyState::default(), &s, now_at(0)), LimitKind::PromptTokens, 413);
+        assert!(detail.contains("max_prompt_tokens"));
     }
 
     #[test]
     fn over_sources_bytes_rejects_413() {
-        let s = settings();
-        let u = Usage {
-            sources_bytes: s.max_sources_bytes + 1,
-            ..ok_usage()
-        };
-        let d = evaluate(&u, &fresh_state(), &s, now_at(0));
-        match d {
-            Decision::Reject {
-                limit, http_status, ..
-            } => {
-                assert_eq!(limit, LimitKind::SourcesBytes);
-                assert_eq!(http_status, 413);
-            }
-            other => panic!("expected Reject, got {other:?}"),
-        }
+        let s = Settings::default();
+        assert_reject(evaluate(&Usage { sources_bytes: s.max_sources_bytes + 1, ..Usage::default() }, &DailyState::default(), &s, now_at(0)), LimitKind::SourcesBytes, 413);
     }
 
     #[test]
     fn over_completion_tokens_rejects_413() {
-        let s = settings();
-        let u = Usage {
-            completion_tokens: s.max_completion_tokens + 1,
-            ..ok_usage()
-        };
-        let d = evaluate(&u, &fresh_state(), &s, now_at(0));
-        match d {
-            Decision::Reject {
-                limit, http_status, ..
-            } => {
-                assert_eq!(limit, LimitKind::CompletionTokens);
-                assert_eq!(http_status, 413);
-            }
-            other => panic!("expected Reject, got {other:?}"),
-        }
+        let s = Settings::default();
+        assert_reject(evaluate(&Usage { completion_tokens: s.max_completion_tokens + 1, ..Usage::default() }, &DailyState::default(), &s, now_at(0)), LimitKind::CompletionTokens, 413);
     }
 
     #[test]
     fn over_timeout_rejects_504() {
-        let s = settings();
-        let u = Usage {
-            elapsed_ms: s.timeout_ms + 1,
-            ..ok_usage()
-        };
-        let d = evaluate(&u, &fresh_state(), &s, now_at(0));
-        match d {
-            Decision::Reject {
-                limit, http_status, ..
-            } => {
-                assert_eq!(limit, LimitKind::Timeout);
-                assert_eq!(http_status, 504);
-            }
-            other => panic!("expected Reject, got {other:?}"),
-        }
+        let s = Settings::default();
+        assert_reject(evaluate(&Usage { elapsed_ms: s.timeout_ms + 1, ..Usage::default() }, &DailyState::default(), &s, now_at(0)), LimitKind::Timeout, 504);
     }
-
-    // ---- Daily cap --------------------------------------------------------
 
     #[test]
     fn daily_cap_none_means_unlimited() {
-        let s = Settings {
-            daily_cost_cap_usd: None,
-            ..settings()
-        };
-        let u = Usage {
-            estimated_cost_usd: 9_999.0,
-            ..ok_usage()
-        };
-        let daily = DailyState {
-            spent_usd: 1_000_000.0,
-            day_epoch_secs: 0,
-        };
-        assert_eq!(evaluate(&u, &daily, &s, now_at(0)), Decision::Allow);
+        assert_eq!(evaluate(&Usage { estimated_cost_usd: 9_999.0, ..Usage::default() }, &daily(1_000_000.0, 0), &settings_cap(None), now_at(0)), Decision::Allow);
     }
 
     #[test]
     fn daily_cap_blocks_when_projected_exceeds() {
-        let s = Settings {
-            daily_cost_cap_usd: Some(10.0),
-            ..settings()
-        };
-        let u = Usage {
-            estimated_cost_usd: 2.5,
-            ..ok_usage()
-        };
-        let daily = DailyState {
-            spent_usd: 8.0,
-            day_epoch_secs: 0,
-        };
-        let d = evaluate(&u, &daily, &s, now_at(0));
-        match d {
-            Decision::Reject {
-                limit, http_status, ..
-            } => {
-                assert_eq!(limit, LimitKind::DailyCostCap);
-                assert_eq!(http_status, 413);
-            }
-            other => panic!("expected Reject, got {other:?}"),
-        }
+        assert_reject(evaluate(&Usage { estimated_cost_usd: 2.5, ..Usage::default() }, &daily(8.0, 0), &settings_cap(Some(10.0)), now_at(0)), LimitKind::DailyCostCap, 413);
     }
 
     #[test]
     fn daily_cap_allows_at_exact_cap() {
-        // Boundary: projected == cap is NOT a breach (strict >).
-        let s = Settings {
-            daily_cost_cap_usd: Some(10.0),
-            ..settings()
-        };
-        let u = Usage {
-            estimated_cost_usd: 2.0,
-            ..ok_usage()
-        };
-        let daily = DailyState {
-            spent_usd: 8.0,
-            day_epoch_secs: 0,
-        };
-        assert_eq!(evaluate(&u, &daily, &s, now_at(0)), Decision::Allow);
+        assert_eq!(evaluate(&Usage { estimated_cost_usd: 2.0, ..Usage::default() }, &daily(8.0, 0), &settings_cap(Some(10.0)), now_at(0)), Decision::Allow);
     }
 
     #[test]
     fn daily_cap_resets_at_utc_midnight() {
-        // State was accrued on day 0; now is 1 second into day 1.
-        // Previous spend must be ignored — fresh budget.
-        let s = Settings {
-            daily_cost_cap_usd: Some(10.0),
-            ..settings()
-        };
-        let u = Usage {
-            estimated_cost_usd: 9.0,
-            ..ok_usage()
-        };
-        let day_zero_start = 0;
-        let day_one_start_plus_1 = SECS_PER_DAY + 1;
-        let daily = DailyState {
-            spent_usd: 100.0,
-            day_epoch_secs: day_zero_start,
-        };
-        assert_eq!(
-            evaluate(&u, &daily, &s, now_at(day_one_start_plus_1)),
-            Decision::Allow,
-            "stale spend from yesterday must not count against today",
-        );
+        assert_eq!(evaluate(&Usage { estimated_cost_usd: 9.0, ..Usage::default() }, &daily(100.0, 0), &settings_cap(Some(10.0)), now_at(SECS_PER_DAY + 1)), Decision::Allow);
     }
 
     #[test]
     fn daily_cap_same_day_other_seconds_does_not_reset() {
-        // Both timestamps land in the same UTC day; old spend stays.
-        let s = Settings {
-            daily_cost_cap_usd: Some(10.0),
-            ..settings()
-        };
-        let u = Usage {
-            estimated_cost_usd: 5.0,
-            ..ok_usage()
-        };
-        let daily = DailyState {
-            spent_usd: 9.0,
-            day_epoch_secs: 0,
-        };
-        // 12:34 UTC same day
-        let now_same_day = 45_240;
-        let d = evaluate(&u, &daily, &s, now_at(now_same_day));
-        assert!(matches!(
-            d,
-            Decision::Reject {
-                limit: LimitKind::DailyCostCap,
-                ..
-            }
-        ));
+        assert_reject(evaluate(&Usage { estimated_cost_usd: 5.0, ..Usage::default() }, &daily(9.0, 0), &settings_cap(Some(10.0)), now_at(45_240)), LimitKind::DailyCostCap, 413);
     }
-
-    // ---- Check order ------------------------------------------------------
 
     #[test]
     fn prompt_check_fires_before_completion_check() {
-        // Both tripped — caller sees PromptTokens (cheaper to act on).
-        let s = settings();
-        let u = Usage {
-            prompt_tokens: s.max_prompt_tokens + 1,
-            completion_tokens: s.max_completion_tokens + 1,
-            ..ok_usage()
-        };
-        let d = evaluate(&u, &fresh_state(), &s, now_at(0));
-        match d {
-            Decision::Reject { limit, .. } => assert_eq!(limit, LimitKind::PromptTokens),
-            other => panic!("expected Reject, got {other:?}"),
-        }
+        let s = Settings::default();
+        let u = Usage { prompt_tokens: s.max_prompt_tokens + 1, completion_tokens: s.max_completion_tokens + 1, ..Usage::default() };
+        assert_reject(evaluate(&u, &DailyState::default(), &s, now_at(0)), LimitKind::PromptTokens, 413);
     }
 
     #[test]
     fn timeout_check_fires_before_daily_cap() {
-        let s = Settings {
-            daily_cost_cap_usd: Some(0.0),
-            ..settings()
-        };
-        let u = Usage {
-            estimated_cost_usd: 1.0,
-            elapsed_ms: s.timeout_ms + 1,
-            ..ok_usage()
-        };
-        let d = evaluate(&u, &fresh_state(), &s, now_at(0));
-        match d {
-            Decision::Reject { limit, .. } => assert_eq!(limit, LimitKind::Timeout),
-            other => panic!("expected Reject, got {other:?}"),
-        }
+        let s = settings_cap(Some(0.0));
+        let u = Usage { estimated_cost_usd: 1.0, elapsed_ms: s.timeout_ms + 1, ..Usage::default() };
+        assert_reject(evaluate(&u, &DailyState::default(), &s, now_at(0)), LimitKind::Timeout, 504);
     }
-
-    // ---- Multi-tenant isolation ------------------------------------------
 
     #[test]
     fn separate_daily_states_do_not_interact() {
-        // Tenant A is over cap, tenant B is fresh. Same settings.
-        let s = Settings {
-            daily_cost_cap_usd: Some(5.0),
-            ..settings()
-        };
-        let u = Usage {
-            estimated_cost_usd: 1.0,
-            ..ok_usage()
-        };
-        let tenant_a = DailyState {
-            spent_usd: 4.5,
-            day_epoch_secs: 0,
-        };
-        let tenant_b = DailyState {
-            spent_usd: 0.0,
-            day_epoch_secs: 0,
-        };
-        assert!(matches!(
-            evaluate(&u, &tenant_a, &s, now_at(0)),
-            Decision::Reject {
-                limit: LimitKind::DailyCostCap,
-                ..
-            }
-        ));
-        assert_eq!(evaluate(&u, &tenant_b, &s, now_at(0)), Decision::Allow);
+        let (s, u) = (settings_cap(Some(5.0)), Usage { estimated_cost_usd: 1.0, ..Usage::default() });
+        assert_reject(evaluate(&u, &daily(4.5, 0), &s, now_at(0)), LimitKind::DailyCostCap, 413);
+        assert_eq!(evaluate(&u, &daily(0.0, 0), &s, now_at(0)), Decision::Allow);
     }
-
-    // ---- Field/status surface --------------------------------------------
 
     #[test]
     fn field_names_match_settings_keys() {
-        // The detail message and field_name must reference the same
-        // operator-visible config key — operators grep the error to
-        // find which knob to bump.
-        assert_eq!(LimitKind::PromptTokens.field_name(), "max_prompt_tokens");
-        assert_eq!(
-            LimitKind::CompletionTokens.field_name(),
-            "max_completion_tokens"
-        );
-        assert_eq!(LimitKind::SourcesBytes.field_name(), "max_sources_bytes");
-        assert_eq!(LimitKind::Timeout.field_name(), "timeout_ms");
-        assert_eq!(LimitKind::DailyCostCap.field_name(), "daily_cost_cap_usd");
+        for (k, exp) in [
+            (LimitKind::PromptTokens, "max_prompt_tokens"),
+            (LimitKind::CompletionTokens, "max_completion_tokens"),
+            (LimitKind::SourcesBytes, "max_sources_bytes"),
+            (LimitKind::Timeout, "timeout_ms"),
+            (LimitKind::DailyCostCap, "daily_cost_cap_usd"),
+        ] { assert_eq!(k.field_name(), exp); }
     }
 
     #[test]
     fn http_status_mapping() {
-        assert_eq!(LimitKind::PromptTokens.http_status(), 413);
-        assert_eq!(LimitKind::CompletionTokens.http_status(), 413);
-        assert_eq!(LimitKind::SourcesBytes.http_status(), 413);
-        assert_eq!(LimitKind::DailyCostCap.http_status(), 413);
-        assert_eq!(LimitKind::Timeout.http_status(), 504);
+        for (k, exp) in [
+            (LimitKind::PromptTokens, 413), (LimitKind::CompletionTokens, 413),
+            (LimitKind::SourcesBytes, 413), (LimitKind::DailyCostCap, 413), (LimitKind::Timeout, 504),
+        ] { assert_eq!(k.http_status(), exp); }
     }
-
-    // ---- Default settings pinned -----------------------------------------
 
     #[test]
     fn defaults_match_spec() {
         let s = Settings::default();
-        assert_eq!(s.max_prompt_tokens, 8192);
-        assert_eq!(s.max_completion_tokens, 1024);
-        assert_eq!(s.max_sources_bytes, 262_144);
-        assert_eq!(s.timeout_ms, 30_000);
-        assert_eq!(s.daily_cost_cap_usd, None);
+        assert_eq!((s.max_prompt_tokens, s.max_completion_tokens, s.max_sources_bytes, s.timeout_ms, s.daily_cost_cap_usd), (8192, 1024, 262_144, 30_000, None));
     }
-
-    // ---- Determinism / purity --------------------------------------------
 
     #[test]
     fn evaluation_is_deterministic() {
-        let s = Settings {
-            daily_cost_cap_usd: Some(10.0),
-            ..settings()
-        };
-        let u = Usage {
-            prompt_tokens: 100,
-            completion_tokens: 50,
-            sources_bytes: 1000,
-            estimated_cost_usd: 0.5,
-            elapsed_ms: 1234,
-        };
-        let daily = DailyState {
-            spent_usd: 1.0,
-            day_epoch_secs: 0,
-        };
-        let a = evaluate(&u, &daily, &s, now_at(500));
-        let b = evaluate(&u, &daily, &s, now_at(500));
-        assert_eq!(a, b);
+        let s = settings_cap(Some(10.0));
+        let u = Usage { prompt_tokens: 100, completion_tokens: 50, sources_bytes: 1000, estimated_cost_usd: 0.5, elapsed_ms: 1234 };
+        let d = daily(1.0, 0);
+        assert_eq!(evaluate(&u, &d, &s, now_at(500)), evaluate(&u, &d, &s, now_at(500)));
     }
 
     #[test]
     fn same_utc_day_negative_epoch() {
-        // Pre-1970 timestamps must round correctly (div_euclid).
-        // -1 second is still UTC day -1, not day 0.
-        assert!(same_utc_day(-1, -1));
-        assert!(!same_utc_day(-1, 0));
-        assert!(same_utc_day(0, SECS_PER_DAY - 1));
-        assert!(!same_utc_day(0, SECS_PER_DAY));
+        assert!(same_utc_day(-1, -1) && !same_utc_day(-1, 0) && same_utc_day(0, SECS_PER_DAY - 1) && !same_utc_day(0, SECS_PER_DAY));
     }
 
     #[test]
     fn utc_day_start_handles_negative_epoch() {
-        assert_eq!(utc_day_start_epoch_secs(0), 0);
-        assert_eq!(utc_day_start_epoch_secs(SECS_PER_DAY + 123), SECS_PER_DAY);
-        assert_eq!(utc_day_start_epoch_secs(-1), -SECS_PER_DAY);
+        assert_eq!((utc_day_start_epoch_secs(0), utc_day_start_epoch_secs(SECS_PER_DAY + 123), utc_day_start_epoch_secs(-1)), (0, SECS_PER_DAY, -SECS_PER_DAY));
     }
 }

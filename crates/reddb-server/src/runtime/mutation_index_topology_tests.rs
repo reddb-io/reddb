@@ -14,72 +14,125 @@ const COLLECTION: &str = "mutation_records";
 const TIMEOUT: Duration = Duration::from_secs(10);
 const BLOCKING_PROBE: Duration = Duration::from_millis(100);
 
+fn exec(rt: &RedDBRuntime, sql: &str) -> crate::RuntimeQueryResult {
+    rt.execute_query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
+}
+
+fn exec_all(rt: &RedDBRuntime, stmts: &[&str]) {
+    for sql in stmts {
+        exec(rt, sql);
+    }
+}
+
+fn q_len(rt: &RedDBRuntime, sql: &str) -> usize {
+    exec(rt, sql).result.records.len()
+}
+
+fn setup_versioned_graph(name: &str) -> RedDBRuntime {
+    let rt = RedDBRuntime::in_memory().unwrap();
+    exec(&rt, &format!("CREATE GRAPH {name}"));
+    rt.vcs_set_versioned(name, true).unwrap();
+    rt
+}
+
+fn setup_nocache_indexed_table() -> (RedDBRuntime, EntityId) {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
+    let id = seed(&rt, "table");
+    create_index(&rt, COLLECTION, "mutation_lookup", true).expect("index");
+    (rt, id)
+}
+
+fn pause_on_phase(
+    rt: &RedDBRuntime,
+    target_coll: &'static str,
+    target_phase: MutationTestPhase,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    *rt.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |coll, phase| {
+        if coll == target_coll && phase == target_phase {
+            paused_tx.send(()).expect("paused");
+            release_rx.lock().unwrap().recv_timeout(TIMEOUT).expect("resume");
+        }
+    }));
+    (paused_rx, release_tx)
+}
+
+fn pause_before_build(rt: &RedDBRuntime) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    *rt.index_store_ref().before_build.lock() = Some(Arc::new(move || {
+        paused_tx.send(()).expect("paused");
+        release_rx.lock().unwrap().recv_timeout(TIMEOUT).expect("resume");
+    }));
+    (paused_rx, release_tx)
+}
+
+fn assert_guarded_at_phase(
+    rt: &RedDBRuntime,
+    target_phase: MutationTestPhase,
+    msg: &str,
+    action: impl FnOnce(),
+) {
+    let seen = Arc::new(AtomicBool::new(false));
+    let marked = Arc::clone(&seen);
+    let probe = rt.clone();
+    *rt.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |coll, phase| {
+        if coll == COLLECTION && phase == target_phase {
+            marked.store(probe.index_store_ref().indexed_mutation_active(), Ordering::SeqCst);
+        }
+    }));
+    action();
+    *rt.index_store_ref().mutation_hook.lock() = None;
+    assert!(seen.load(Ordering::SeqCst), "{msg}");
+}
+
+fn assert_preimage_retained(rt: &RedDBRuntime) {
+    assert_eq!(q_len(rt, "SELECT * FROM mutation_records WHERE record_key = 1"), 1);
+    assert_eq!(q_len(rt, "SELECT * FROM mutation_records WHERE record_key = 2"), 0);
+}
+
 #[test]
 fn graph_autocommit_snapshot_excludes_insert_before_wal_publication() {
     use crate::application::vcs::{Author, CreateCommitInput};
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 
-    let runtime = RedDBRuntime::in_memory().unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     set_current_connection_id(89001);
-    runtime
-        .execute_query("CREATE GRAPH graph_publication")
-        .unwrap();
-    runtime
-        .vcs_set_versioned("graph_publication", true)
-        .unwrap();
-    let (published_send, published_receive) = mpsc::channel();
-    let (release_send, release_receive) = mpsc::channel();
+    exec(&rt, "CREATE GRAPH graph_publication");
+    rt.vcs_set_versioned("graph_publication", true).unwrap();
+    let (pub_tx, pub_rx) = mpsc::channel();
+    let (rel_tx, rel_rx) = mpsc::channel();
     std::thread::scope(|scope| {
-        let writer_runtime = &runtime;
+        let writer_rt = &rt;
         let writer = scope.spawn(move || {
-            let runtime = writer_runtime;
             set_current_connection_id(89002);
-            let result = runtime.with_versioned_graph_insert(|| {
-                let result = runtime.execute_query(
-                    "INSERT INTO graph_publication NODE (label, node_type, score) VALUES ('later', 'person', 2)",
-                )?;
-                // The statement released its branch fence, but the owning WAL
-                // scope has not published the insert or committed its xid.
-                assert!(runtime.snapshot_manager().is_active(runtime.graph_insert_xid().unwrap()));
-                published_send.send(()).unwrap();
-                release_receive.recv_timeout(TIMEOUT).unwrap();
-                Ok(result)
+            let res = writer_rt.with_versioned_graph_insert(|| {
+                let r = writer_rt.execute_query("INSERT INTO graph_publication NODE (label, node_type, score) VALUES ('later', 'person', 2)")?;
+                assert!(writer_rt.snapshot_manager().is_active(writer_rt.graph_insert_xid().unwrap()));
+                pub_tx.send(()).unwrap();
+                rel_rx.recv_timeout(TIMEOUT).unwrap();
+                Ok(r)
             });
             clear_current_connection_id();
-            result
+            res
         });
-        published_receive.recv_timeout(TIMEOUT).unwrap();
-        let snapshot = runtime
-            .vcs_commit(CreateCommitInput {
-                connection_id: 89001,
-                message: "during insert".into(),
-                author: Author {
-                    name: "test".into(),
-                    email: "test@reddb.io".into(),
-                },
-                committer: None,
-                amend: false,
-                allow_empty: true,
-            })
-            .unwrap();
-        release_send.send(()).unwrap();
+        pub_rx.recv_timeout(TIMEOUT).unwrap();
+        let snapshot = rt.vcs_commit(CreateCommitInput {
+            connection_id: 89001,
+            message: "during insert".into(),
+            author: Author { name: "test".into(), email: "test@reddb.io".into() },
+            committer: None,
+            amend: false,
+            allow_empty: true,
+        }).unwrap();
+        rel_tx.send(()).unwrap();
         writer.join().unwrap().unwrap();
-        let result = runtime
-            .execute_query(&format!(
-                "SELECT score FROM graph_publication AS OF COMMIT '{}' WHERE label = 'later'",
-                snapshot.hash
-            ))
-            .unwrap();
-        assert!(result.result.records.is_empty());
-        assert_eq!(
-            runtime
-                .execute_query("SELECT score FROM graph_publication WHERE label = 'later'")
-                .unwrap()
-                .result
-                .records
-                .len(),
-            1
-        );
+        assert_eq!(q_len(&rt, &format!("SELECT score FROM graph_publication AS OF COMMIT '{}' WHERE label = 'later'", snapshot.hash)), 0);
+        assert_eq!(q_len(&rt, "SELECT score FROM graph_publication WHERE label = 'later'"), 1);
     });
     clear_current_connection_id();
 }
@@ -89,1070 +142,512 @@ fn graph_autocommit_wal_failure_hides_insert_after_recovery() {
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     use crate::RedDBOptions;
 
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("graph-failed-insert.rdb");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graph-failed-insert.rdb");
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
         set_current_connection_id(89003);
-        runtime
-            .execute_query("CREATE GRAPH graph_failed_insert")
-            .unwrap();
-        runtime
-            .vcs_set_versioned("graph_failed_insert", true)
-            .unwrap();
-        runtime
-            .db()
-            .store()
-            .test_fail_deferred_wal_append
-            .store(true, Ordering::SeqCst);
-        let error = runtime.execute_query(
-            "INSERT INTO graph_failed_insert NODE (label, node_type) VALUES ('failed', 'person')",
-        ).expect_err("WAL failure must fail the insertion");
-        assert!(error
-            .to_string()
-            .contains("injected deferred WAL append failure"));
-        assert!(runtime
-            .execute_query("SELECT * FROM graph_failed_insert WHERE label = 'failed'")
-            .unwrap()
-            .result
-            .records
-            .is_empty());
-        assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
-        runtime.checkpoint().unwrap();
+        exec(&rt, "CREATE GRAPH graph_failed_insert");
+        rt.vcs_set_versioned("graph_failed_insert", true).unwrap();
+        rt.db().store().test_fail_deferred_wal_append.store(true, Ordering::SeqCst);
+        let err = rt.execute_query("INSERT INTO graph_failed_insert NODE (label, node_type) VALUES ('failed', 'person')").expect_err("WAL failure");
+        assert!(err.to_string().contains("injected deferred WAL append failure"));
+        assert_eq!(q_len(&rt, "SELECT * FROM graph_failed_insert WHERE label = 'failed'"), 0);
+        assert_eq!(rt.snapshot_manager().oldest_active_xid(), None);
+        rt.checkpoint().unwrap();
         clear_current_connection_id();
     }
-    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
     set_current_connection_id(89003);
-    assert!(runtime
-        .execute_query("SELECT * FROM graph_failed_insert WHERE label = 'failed'")
-        .unwrap()
-        .result
-        .records
-        .is_empty());
+    assert_eq!(q_len(&rt, "SELECT * FROM graph_failed_insert WHERE label = 'failed'"), 0);
     clear_current_connection_id();
 }
 
 #[test]
 fn graph_autocommit_joins_existing_wal_capture() {
-    let runtime = RedDBRuntime::in_memory().unwrap();
-    runtime
-        .execute_query("CREATE GRAPH graph_nested_capture")
-        .unwrap();
-    runtime
-        .vcs_set_versioned("graph_nested_capture", true)
-        .unwrap();
-    runtime
-        .execute_query("SET CONFIG runtime.result_cache.enabled = true")
-        .unwrap();
+    let rt = setup_versioned_graph("graph_nested_capture");
+    exec(&rt, "SET CONFIG runtime.result_cache.enabled = true");
     let query = "SELECT * FROM graph_nested_capture WHERE label = 'nested'";
-    assert!(runtime
-        .execute_query(query)
-        .unwrap()
-        .result
-        .records
-        .is_empty());
-    assert!(runtime
-        .execute_query(query)
-        .unwrap()
-        .result
-        .records
-        .is_empty());
-    runtime
-        .with_deferred_store_wal_for_dml(true, || {
-            let result = runtime.execute_query(
-                "INSERT INTO graph_nested_capture NODE (label, node_type) VALUES ('nested', 'person')",
-            );
-            let xid = runtime.graph_insert_xid().expect("graph writer joins the outer capture");
-            assert!(runtime.snapshot_manager().is_active(xid));
-            assert_eq!(
-                runtime.execute_query(query)
-                    .unwrap().result.records.len(),
-                1,
-                "the owning statement can read its graph insertion before publication"
-            );
-            result
-        })
-        .unwrap();
-    assert!(runtime.graph_insert_xid().is_none());
-    assert_eq!(
-        runtime.execute_query(query).unwrap().result.records.len(),
-        1
-    );
+    assert_eq!(q_len(&rt, query), 0);
+    assert_eq!(q_len(&rt, query), 0);
+    rt.with_deferred_store_wal_for_dml(true, || {
+        let res = rt.execute_query("INSERT INTO graph_nested_capture NODE (label, node_type) VALUES ('nested', 'person')");
+        let xid = rt.graph_insert_xid().expect("graph writer joins outer capture");
+        assert!(rt.snapshot_manager().is_active(xid));
+        assert_eq!(q_len(&rt, query), 1, "owning statement reads graph insertion before publication");
+        res
+    }).unwrap();
+    assert!(rt.graph_insert_xid().is_none());
+    assert_eq!(q_len(&rt, query), 1);
 }
 
 #[test]
 fn graph_autocommit_outer_wal_failure_rolls_back_graph_writer() {
-    let runtime = RedDBRuntime::in_memory().unwrap();
-    runtime
-        .execute_query("CREATE GRAPH graph_outer_failure")
-        .unwrap();
-    runtime
-        .vcs_set_versioned("graph_outer_failure", true)
-        .unwrap();
-    runtime
-        .db()
-        .store()
-        .test_fail_deferred_wal_append
-        .store(true, Ordering::SeqCst);
-    let error = runtime
-        .with_deferred_store_wal_for_dml(true, || {
-            runtime.execute_query(
-            "INSERT INTO graph_outer_failure NODE (label, node_type) VALUES ('failed', 'person')",
-        )
-        })
-        .expect_err("outer WAL failure must roll back the graph writer");
-    assert!(error
-        .to_string()
-        .contains("injected deferred WAL append failure"));
-    assert!(runtime.graph_insert_xid().is_none());
-    assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
-    assert!(runtime
-        .execute_query("SELECT * FROM graph_outer_failure WHERE label = 'failed'")
-        .unwrap()
-        .result
-        .records
-        .is_empty());
-    runtime
-        .execute_query(
-            "INSERT INTO graph_outer_failure NODE (label, node_type) VALUES ('retry', 'person')",
-        )
-        .unwrap();
-    assert_eq!(
-        runtime
-            .execute_query("SELECT * FROM graph_outer_failure WHERE label = 'retry'")
-            .unwrap()
-            .result
-            .records
-            .len(),
-        1
-    );
+    let rt = setup_versioned_graph("graph_outer_failure");
+    rt.db().store().test_fail_deferred_wal_append.store(true, Ordering::SeqCst);
+    let err = rt.with_deferred_store_wal_for_dml(true, || {
+        rt.execute_query("INSERT INTO graph_outer_failure NODE (label, node_type) VALUES ('failed', 'person')")
+    }).expect_err("outer WAL failure must roll back");
+    assert!(err.to_string().contains("injected deferred WAL append failure"));
+    assert!(rt.graph_insert_xid().is_none());
+    assert_eq!(rt.snapshot_manager().oldest_active_xid(), None);
+    assert_eq!(q_len(&rt, "SELECT * FROM graph_outer_failure WHERE label = 'failed'"), 0);
+    exec(&rt, "INSERT INTO graph_outer_failure NODE (label, node_type) VALUES ('retry', 'person')");
+    assert_eq!(q_len(&rt, "SELECT * FROM graph_outer_failure WHERE label = 'retry'"), 1);
 }
 
 #[test]
 fn graph_autocommit_rejects_another_connections_wal_capture() {
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-    let runtime = RedDBRuntime::in_memory().unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     set_current_connection_id(89004);
-    runtime
-        .execute_query("CREATE GRAPH graph_other_connection")
-        .unwrap();
-    runtime
-        .vcs_set_versioned("graph_other_connection", true)
-        .unwrap();
-    let error = runtime
-        .with_deferred_store_wal_for_dml(true, || {
-            set_current_connection_id(89005);
-            let result = runtime.execute_query(
-            "INSERT INTO graph_other_connection NODE (label, node_type) VALUES ('other', 'person')",
-        );
-            set_current_connection_id(89004);
-            result
-        })
-        .expect_err("a connection must not use another connection's WAL capture");
-    assert!(error.to_string().contains("unrelated WAL capture"));
-    assert!(runtime
-        .execute_query("SELECT * FROM graph_other_connection WHERE label = 'other'")
-        .unwrap()
-        .result
-        .records
-        .is_empty());
+    exec(&rt, "CREATE GRAPH graph_other_connection");
+    rt.vcs_set_versioned("graph_other_connection", true).unwrap();
+    let err = rt.with_deferred_store_wal_for_dml(true, || {
+        set_current_connection_id(89005);
+        let res = rt.execute_query("INSERT INTO graph_other_connection NODE (label, node_type) VALUES ('other', 'person')");
+        set_current_connection_id(89004);
+        res
+    }).expect_err("must reject another connection's capture");
+    assert!(err.to_string().contains("unrelated WAL capture"));
+    assert_eq!(q_len(&rt, "SELECT * FROM graph_other_connection WHERE label = 'other'"), 0);
     clear_current_connection_id();
 }
 
 #[test]
 fn graph_transaction_can_join_existing_wal_capture() {
-    let runtime = RedDBRuntime::in_memory().unwrap();
-    runtime
-        .execute_query("CREATE GRAPH graph_nested_transaction")
-        .unwrap();
-    runtime
-        .vcs_set_versioned("graph_nested_transaction", true)
-        .unwrap();
-    runtime.execute_query("BEGIN").unwrap();
-    runtime.with_deferred_store_wal_for_dml(true, || {
-        runtime.execute_query(
-            "INSERT INTO graph_nested_transaction NODE (label, node_type) VALUES ('nested', 'person')",
-        )
+    let rt = setup_versioned_graph("graph_nested_transaction");
+    exec(&rt, "BEGIN");
+    rt.with_deferred_store_wal_for_dml(true, || {
+        rt.execute_query("INSERT INTO graph_nested_transaction NODE (label, node_type) VALUES ('nested', 'person')")
     }).unwrap();
-    runtime.execute_query("COMMIT").unwrap();
-    assert_eq!(
-        runtime
-            .execute_query("SELECT * FROM graph_nested_transaction WHERE label = 'nested'")
-            .unwrap()
-            .result
-            .records
-            .len(),
-        1
-    );
+    exec(&rt, "COMMIT");
+    assert_eq!(q_len(&rt, "SELECT * FROM graph_nested_transaction WHERE label = 'nested'"), 1);
 }
 
 #[test]
 fn autocommit_update_preserves_row_during_version_publication() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    runtime
-        .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-        .expect("disable cache");
-    seed(&runtime, "table");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
+    seed(&rt, "table");
     let (paused_tx, paused_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
     let resume_rx = Mutex::new(resume_rx);
-    *runtime.db().store().test_versioned_update_after_old.lock() = Some(Arc::new(move || {
+    *rt.db().store().test_versioned_update_after_old.lock() = Some(Arc::new(move || {
         paused_tx.send(()).expect("writer paused");
-        resume_rx
-            .lock()
-            .expect("receiver")
-            .recv_timeout(TIMEOUT)
-            .expect("resume writer");
+        resume_rx.lock().unwrap().recv_timeout(TIMEOUT).expect("resume writer");
     }));
-
     std::thread::scope(|scope| {
-        let writer = scope.spawn(|| {
-            runtime.execute_query("UPDATE mutation_records SET record_key = 1 WHERE record_key = 1")
-        });
-        paused_rx
-            .recv_timeout(TIMEOUT)
-            .expect("writer reached publication");
+        let writer = scope.spawn(|| rt.execute_query("UPDATE mutation_records SET record_key = 1 WHERE record_key = 1"));
+        paused_rx.recv_timeout(TIMEOUT).expect("writer reached publication");
         let (read_tx, read_rx) = mpsc::channel();
-        let reader_runtime = &runtime;
+        let reader_rt = &rt;
         scope.spawn(move || {
-            let result =
-                reader_runtime.execute_query("SELECT * FROM mutation_records WHERE record_key = 1");
-            read_tx
-                .send(result.map(|result| result.result.records.len()))
-                .expect("reader result");
+            read_tx.send(reader_rt.execute_query("SELECT * FROM mutation_records WHERE record_key = 1").map(|r| r.result.records.len())).expect("reader");
         });
         let observed = read_rx.recv_timeout(TIMEOUT);
         resume_tx.send(()).expect("resume writer");
-        writer.join().expect("writer thread").expect("update");
-        assert_eq!(
-            observed.expect("concurrent read completed").expect("query"),
-            1
-        );
+        writer.join().unwrap().expect("update");
+        assert_eq!(observed.expect("read completed").expect("query"), 1);
     });
 }
 
 #[test]
 fn deferred_update_wal_failure_preserves_indexed_preimage() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    runtime
-        .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-        .expect("disable cache");
-    seed(&runtime, "table");
-    create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
-    runtime
-        .db()
-        .store()
-        .test_fail_deferred_wal_append
-        .store(true, Ordering::SeqCst);
-    let failure = runtime.with_deferred_store_wal_for_dml(true, || {
-        runtime.execute_query("UPDATE mutation_records SET record_key = 2 WHERE record_key = 1")?;
-        let visible =
-            runtime.execute_query("SELECT * FROM mutation_records WHERE record_key = 1")?;
-        assert_eq!(
-            visible.result.records.len(),
-            1,
-            "pending update must retain the indexed preimage"
-        );
+    let (rt, _) = setup_nocache_indexed_table();
+    rt.db().store().test_fail_deferred_wal_append.store(true, Ordering::SeqCst);
+    let failure = rt.with_deferred_store_wal_for_dml(true, || {
+        rt.execute_query("UPDATE mutation_records SET record_key = 2 WHERE record_key = 1")?;
+        assert_eq!(q_len(&rt, "SELECT * FROM mutation_records WHERE record_key = 1"), 1, "pending update must retain preimage");
         Ok(())
     });
     assert!(failure.is_err(), "injected WAL failure");
-    assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
-    let old = runtime
-        .execute_query("SELECT * FROM mutation_records WHERE record_key = 1")
-        .expect("old row");
-    let new = runtime
-        .execute_query("SELECT * FROM mutation_records WHERE record_key = 2")
-        .expect("new row");
-    assert_eq!(
-        old.result.records.len(),
-        1,
-        "failed WAL must retain the indexed preimage"
-    );
-    assert_eq!(
-        new.result.records.len(),
-        0,
-        "failed WAL must not expose the new row"
-    );
+    assert_eq!(rt.snapshot_manager().oldest_active_xid(), None);
+    assert_preimage_retained(&rt);
 }
 
 #[test]
 fn incomplete_autocommit_update_restores_indexed_preimage() {
     for phase in [1, 2] {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable cache");
-        seed(&runtime, "table");
-        create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
-        runtime
-            .db()
-            .store()
-            .test_fail_versioned_update_phase
-            .store(phase, Ordering::SeqCst);
-        assert!(runtime
-            .execute_query("UPDATE mutation_records SET record_key = 2 WHERE record_key = 1")
-            .is_err());
-        assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
-        assert_eq!(
-            runtime
-                .execute_query("SELECT * FROM mutation_records WHERE record_key = 1")
-                .expect("old row")
-                .result
-                .records
-                .len(),
-            1
-        );
-        assert_eq!(
-            runtime
-                .execute_query("SELECT * FROM mutation_records WHERE record_key = 2")
-                .expect("new row")
-                .result
-                .records
-                .len(),
-            0
-        );
+        let (rt, _) = setup_nocache_indexed_table();
+        rt.db().store().test_fail_versioned_update_phase.store(phase, Ordering::SeqCst);
+        assert!(rt.execute_query("UPDATE mutation_records SET record_key = 2 WHERE record_key = 1").is_err());
+        assert_eq!(rt.snapshot_manager().oldest_active_xid(), None);
+        assert_preimage_retained(&rt);
     }
 }
 
 #[test]
 fn independent_primary_key_updates_prepare_concurrently() {
-    let directory = tempfile::tempdir().expect("temp directory");
-    let runtime = RedDBRuntime::with_options(
-        crate::RedDBOptions::persistent(directory.path().join("point-updates.rdb"))
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = RedDBRuntime::with_options(
+        crate::RedDBOptions::persistent(dir.path().join("point-updates.rdb"))
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_auto_checkpoint(0)
             .with_bounded_disk_residency(true)
             .with_memory_budget(1 << 30),
-    )
-    .expect("file-backed runtime");
-    runtime
-        .execute_query("CREATE TABLE point_updates (id INTEGER PRIMARY KEY, n INTEGER)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO point_updates (id, n) VALUES (1, 0), (2, 0)")
-        .expect("seed");
-    runtime.checkpoint().expect("checkpoint fixture");
+    ).expect("file-backed runtime");
+    exec_all(&rt, &[
+        "CREATE TABLE point_updates (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO point_updates (id, n) VALUES (1, 0), (2, 0)",
+    ]);
+    rt.checkpoint().expect("checkpoint fixture");
 
-    let (ready_send, ready) = mpsc::channel();
+    let (ready_tx, ready) = mpsc::channel();
     let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let hook_release = Arc::clone(&release);
-    runtime
-        .index_store_ref()
-        .set_mutation_test_hook(Some(Arc::new(move |collection, phase| {
-            if collection == "point_updates" && phase == MutationTestPhase::DmlPostImageCandidate {
-                ready_send.send(()).expect("arrived at post-image");
-                let (lock, changed) = &*hook_release;
-                let _guard = changed
-                    .wait_while(lock.lock().unwrap(), |released| !*released)
-                    .unwrap();
-            }
-        })));
+    rt.index_store_ref().set_mutation_test_hook(Some(Arc::new(move |coll, phase| {
+        if coll == "point_updates" && phase == MutationTestPhase::DmlPostImageCandidate {
+            ready_tx.send(()).expect("arrived");
+            let (lock, cv) = &*hook_release;
+            let _g = cv.wait_while(lock.lock().unwrap(), |r| !*r).unwrap();
+        }
+    })));
     std::thread::scope(|scope| {
         let writers = [1, 2].map(|id| {
-            let runtime = &runtime;
+            let rt = &rt;
             scope.spawn(move || {
                 crate::runtime::mvcc::set_current_connection_id(52_000 + id);
-                runtime.execute_query(&format!(
-                    "UPDATE point_updates SET n = n + 1 WHERE id = {id}"
-                ))
+                rt.execute_query(&format!("UPDATE point_updates SET n = n + 1 WHERE id = {id}"))
             })
         });
         let overlapped = ready.recv_timeout(TIMEOUT).is_ok() && ready.recv_timeout(TIMEOUT).is_ok();
-        let (inserted_send, inserted) = mpsc::channel();
-        let database = &runtime;
-        let duplicate = scope.spawn(move || {
+        let (ins_tx, ins_rx) = mpsc::channel();
+        let db = &rt;
+        let dup = scope.spawn(move || {
             crate::runtime::mvcc::set_current_connection_id(52_003);
-            let result = database.execute_query("INSERT INTO point_updates (id, n) VALUES (1, 9)");
-            inserted_send.send(()).expect("insert finished");
-            result
+            let res = db.execute_query("INSERT INTO point_updates (id, n) VALUES (1, 9)");
+            ins_tx.send(()).expect("insert done");
+            res
         });
-        let insert_finished_early = inserted.recv_timeout(BLOCKING_PROBE).is_ok();
-        let (lock, changed) = &*release;
+        let early = ins_rx.recv_timeout(BLOCKING_PROBE).is_ok();
+        let (lock, cv) = &*release;
         *lock.lock().unwrap() = true;
-        changed.notify_all();
-        for writer in writers {
-            assert_eq!(writer.join().unwrap().expect("update").affected_rows, 1);
+        cv.notify_all();
+        for w in writers {
+            assert_eq!(w.join().unwrap().expect("update").affected_rows, 1);
         }
-        assert!(
-            overlapped,
-            "independent rows must reach preparation together"
-        );
-        assert!(
-            !insert_finished_early,
-            "constraint writer must wait for both point updates"
-        );
-        assert!(duplicate.join().expect("insert thread").is_err());
+        assert!(overlapped, "independent rows must reach preparation together");
+        assert!(!early, "constraint writer must wait for both point updates");
+        assert!(dup.join().unwrap().is_err());
     });
-    runtime.index_store_ref().set_mutation_test_hook(None);
-    let result = runtime
-        .execute_query("SELECT id FROM point_updates WHERE n = 1")
-        .expect("read both counters");
-    assert_eq!(result.result.records.len(), 2);
+    rt.index_store_ref().set_mutation_test_hook(None);
+    assert_eq!(q_len(&rt, "SELECT id FROM point_updates WHERE n = 1"), 2);
 }
 
 #[test]
 fn failed_autocommit_update_preserves_preimage_after_restart() {
     for phase in [1, 2, 3, 4] {
-        let directory = tempfile::tempdir().expect("temp directory");
-        let path = directory.path().join("update-recovery.rdb");
-        let mut options = crate::RedDBOptions::persistent(&path);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut options = crate::RedDBOptions::persistent(dir.path().join("update-recovery.rdb"));
         if phase == 4 {
             options = options
                 .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
                 .with_bounded_disk_residency(true)
                 .with_memory_budget(1 << 30);
         }
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable cache");
-        seed(&runtime, "table");
-        create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
-        runtime.checkpoint().expect("checkpoint preimage");
-        let result = if phase < 3 {
-            runtime
-                .db()
-                .store()
-                .test_fail_versioned_update_phase
-                .store(phase, Ordering::SeqCst);
-            runtime
-                .execute_query("UPDATE mutation_records SET record_key = 2 WHERE record_key = 1")
-                .map(|_| ())
+        let rt = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
+        seed(&rt, "table");
+        create_index(&rt, COLLECTION, "mutation_lookup", true).expect("index");
+        rt.checkpoint().expect("checkpoint preimage");
+        let update = || rt.execute_query("UPDATE mutation_records SET record_key = 2 WHERE record_key = 1").map(|_| ());
+        let res = if phase < 3 {
+            rt.db().store().test_fail_versioned_update_phase.store(phase, Ordering::SeqCst);
+            update()
         } else {
-            runtime
-                .db()
-                .store()
-                .test_fail_deferred_wal_append
-                .store(true, Ordering::SeqCst);
-            let update = || {
-                runtime
-                    .execute_query(
-                        "UPDATE mutation_records SET record_key = 2 WHERE record_key = 1",
-                    )
-                    .map(|_| ())
-            };
-            if phase == 3 {
-                runtime.with_deferred_store_wal_for_dml(true, update)
-            } else {
-                update()
-            }
+            rt.db().store().test_fail_deferred_wal_append.store(true, Ordering::SeqCst);
+            if phase == 3 { rt.with_deferred_store_wal_for_dml(true, update) } else { update() }
         };
-        assert!(result.is_err(), "failure injection {phase}");
+        assert!(res.is_err(), "failure injection {phase}");
         if phase == 4 {
-            assert!(result
-                .unwrap_err()
-                .to_string()
-                .contains("injected row publication failure"));
-            assert_eq!(
-                runtime
-                    .execute_query("SELECT * FROM mutation_records WHERE record_key = 1")
-                    .expect("old row after grouped WAL failure")
-                    .result
-                    .records
-                    .len(),
-                1
-            );
-            assert_eq!(
-                runtime
-                    .execute_query("SELECT * FROM mutation_records WHERE record_key = 2")
-                    .expect("new row after grouped WAL failure")
-                    .result
-                    .records
-                    .len(),
-                0
-            );
+            assert!(res.unwrap_err().to_string().contains("injected row publication failure"));
+            assert_preimage_retained(&rt);
         }
-        drop(runtime);
-        let reopened = RedDBRuntime::with_options(options).expect("reopen");
-        assert_eq!(
-            reopened
-                .execute_query("SELECT * FROM mutation_records WHERE record_key = 1")
-                .expect("old row")
-                .result
-                .records
-                .len(),
-            1
-        );
-        assert_eq!(
-            reopened
-                .execute_query("SELECT * FROM mutation_records WHERE record_key = 2")
-                .expect("new row")
-                .result
-                .records
-                .len(),
-            0
-        );
+        drop(rt);
+        assert_preimage_retained(&RedDBRuntime::with_options(options).expect("reopen"));
     }
 }
 
 #[test]
 fn deferred_update_rejects_competing_publication() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    runtime
-        .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-        .expect("disable cache");
-    seed(&runtime, "table");
-    create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
+    let (rt, _) = setup_nocache_indexed_table();
     let mut competing_committed = false;
-    let first = runtime.with_deferred_store_wal_for_dml(true, || {
-        assert_eq!(
-            runtime
-                .execute_query("UPDATE mutation_records SET record_key = 2 WHERE record_key = 1")?
-                .affected_rows,
-            1
-        );
-        let competitor = runtime.clone();
-        let competing = std::thread::spawn(move || {
-            competitor
-                .execute_query("UPDATE mutation_records SET record_key = 3 WHERE record_key = 1")
-        })
-        .join()
-        .expect("competing writer");
-        competing_committed = competing.is_ok_and(|result| result.affected_rows == 1);
+    let first = rt.with_deferred_store_wal_for_dml(true, || {
+        assert_eq!(rt.execute_query("UPDATE mutation_records SET record_key = 2 WHERE record_key = 1")?.affected_rows, 1);
+        let comp = rt.clone();
+        let res = std::thread::spawn(move || comp.execute_query("UPDATE mutation_records SET record_key = 3 WHERE record_key = 1")).join().unwrap();
+        competing_committed = res.is_ok_and(|r| r.affected_rows == 1);
         Ok(())
     });
-    let rows = runtime
-        .execute_query("SELECT * FROM mutation_records")
-        .expect("read rows");
-    assert_eq!(
-        rows.result.records.len(),
-        1,
-        "only one row version can be visible"
-    );
-    assert_ne!(
-        first.is_ok(),
-        competing_committed,
-        "exactly one competing update commits"
-    );
+    assert_eq!(q_len(&rt, "SELECT * FROM mutation_records"), 1, "only one row version visible");
+    assert_ne!(first.is_ok(), competing_committed, "exactly one competing update commits");
     if first.is_err() {
-        assert_eq!(
-            runtime
-                .execute_query("SELECT * FROM mutation_records WHERE record_key = 3")
-                .expect("winner")
-                .result
-                .records
-                .len(),
-            1
-        );
+        assert_eq!(q_len(&rt, "SELECT * FROM mutation_records WHERE record_key = 3"), 1);
     }
+}
+
+fn assert_indexed_read_visible_during_publication(action: impl FnOnce(&RedDBRuntime, EntityId) -> RedDBResult<()> + Send) {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let id = seed(&rt, "table");
+    create_index(&rt, COLLECTION, "mutation_lookup", true).expect("index");
+    let (pub_rx, rel_tx) = pause_on_phase(&rt, COLLECTION, MutationTestPhase::StoragePublished);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| action(&rt, id));
+        pub_rx.recv_timeout(TIMEOUT).expect("writer paused");
+        let observed = q_len(&rt, "SELECT * FROM mutation_records WHERE record_key = 2");
+        rel_tx.send(()).expect("resume writer");
+        writer.join().unwrap().expect("mutation");
+        assert_eq!(observed, 1, "published row must not disappear behind stale index");
+    });
 }
 
 #[test]
 fn native_insert_keeps_indexed_reads_visible_during_publication() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    seed(&runtime, "table");
-    create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
-    let (published_send, published_receive) = mpsc::channel();
-    let (release_send, release_receive) = mpsc::channel();
-    let release_receive = Mutex::new(release_receive);
-    *runtime.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |collection, phase| {
-        if collection == COLLECTION && phase == MutationTestPhase::StoragePublished {
-            published_send.send(()).expect("storage published");
-            release_receive
-                .lock()
-                .expect("release receiver")
-                .recv_timeout(TIMEOUT)
-                .expect("resume writer");
-        }
-    }));
-    std::thread::scope(|scope| {
-        let writer = scope.spawn(|| {
-            runtime.create_row(CreateRowInput {
-                collection: COLLECTION.to_string(),
-                fields: vec![("record_key".to_string(), reddb_types::Value::Integer(2))],
-                metadata: Vec::new(),
-                node_links: Vec::new(),
-                vector_links: Vec::new(),
-            })
-        });
-        published_receive
-            .recv_timeout(TIMEOUT)
-            .expect("writer paused");
-        let observed = runtime
-            .execute_query("SELECT * FROM mutation_records WHERE record_key = 2")
-            .expect("indexed query")
-            .result
-            .records
-            .len();
-        release_send.send(()).expect("resume writer");
-        writer.join().expect("writer thread").expect("insert");
-        assert_eq!(
-            observed, 1,
-            "published row must not disappear behind a stale index"
-        );
+    assert_indexed_read_visible_during_publication(|rt, _| {
+        rt.create_row(CreateRowInput {
+            collection: COLLECTION.to_string(),
+            fields: vec![("record_key".to_string(), reddb_types::Value::Integer(2))],
+            metadata: Vec::new(),
+            node_links: Vec::new(),
+            vector_links: Vec::new(),
+        }).map(|_| ())
     });
 }
 
 #[test]
 fn native_patch_keeps_indexed_reads_visible_during_publication() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    let id = seed(&runtime, "table");
-    create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
-    let (published_send, published_receive) = mpsc::channel();
-    let (release_send, release_receive) = mpsc::channel();
-    let release_receive = Mutex::new(release_receive);
-    *runtime.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |collection, phase| {
-        if collection == COLLECTION && phase == MutationTestPhase::StoragePublished {
-            published_send.send(()).expect("storage published");
-            release_receive
-                .lock()
-                .expect("release receiver")
-                .recv_timeout(TIMEOUT)
-                .expect("resume writer");
-        }
-    }));
-    std::thread::scope(|scope| {
-        let writer = scope.spawn(|| mutate(&runtime, "native_patch", id));
-        published_receive
-            .recv_timeout(TIMEOUT)
-            .expect("writer paused");
-        let observed = runtime
-            .execute_query("SELECT * FROM mutation_records WHERE record_key = 2")
-            .expect("indexed query")
-            .result
-            .records
-            .len();
-        release_send.send(()).expect("resume writer");
-        writer.join().expect("writer thread").expect("patch");
-        assert_eq!(
-            observed, 1,
-            "published row must not disappear behind a stale index"
-        );
-    });
+    assert_indexed_read_visible_during_publication(|rt, id| mutate(rt, "native_patch", id));
 }
 
 #[test]
 fn native_patch_marks_the_storage_index_publication_window() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    let id = seed(&runtime, "table");
-    create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
-    let seen = Arc::new(AtomicBool::new(false));
-    let marked = Arc::clone(&seen);
-    let probe = runtime.clone();
-    *runtime.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |collection, phase| {
-        if collection == COLLECTION && phase == MutationTestPhase::StoragePublished {
-            marked.store(
-                probe.index_store_ref().indexed_mutation_active(),
-                Ordering::SeqCst,
-            );
-        }
-    }));
-    mutate(&runtime, "native_patch", id).expect("patch");
-    *runtime.index_store_ref().mutation_hook.lock() = None;
-    assert!(
-        seen.load(Ordering::SeqCst),
-        "native patch publication must be guarded"
-    );
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let id = seed(&rt, "table");
+    create_index(&rt, COLLECTION, "mutation_lookup", true).expect("index");
+    assert_guarded_at_phase(&rt, MutationTestPhase::StoragePublished, "native patch publication must be guarded", || {
+        mutate(&rt, "native_patch", id).expect("patch");
+    });
 }
 
 #[test]
 fn native_delete_marks_the_storage_index_publication_window() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    let id = seed(&runtime, "table");
-    create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
-    let seen = Arc::new(AtomicBool::new(false));
-    let marked = Arc::clone(&seen);
-    let probe = runtime.clone();
-    *runtime.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |collection, phase| {
-        if collection == COLLECTION && phase == MutationTestPhase::StoragePublished {
-            marked.store(
-                probe.index_store_ref().indexed_mutation_active(),
-                Ordering::SeqCst,
-            );
-        }
-    }));
-    mutate(&runtime, "native_delete", id).expect("delete");
-    *runtime.index_store_ref().mutation_hook.lock() = None;
-    assert!(
-        seen.load(Ordering::SeqCst),
-        "native delete publication must be guarded"
-    );
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let id = seed(&rt, "table");
+    create_index(&rt, COLLECTION, "mutation_lookup", true).expect("index");
+    assert_guarded_at_phase(&rt, MutationTestPhase::StoragePublished, "native delete publication must be guarded", || {
+        mutate(&rt, "native_delete", id).expect("delete");
+    });
 }
 
 #[test]
 fn index_publication_guard_is_scoped_to_one_database() {
-    let first = RedDBRuntime::in_memory().expect("first runtime");
-    let second = RedDBRuntime::in_memory().expect("second runtime");
-    let first_index = first.index_store_ref();
-    let second_index = second.index_store_ref();
-    let initial_generation = second_index.indexed_mutation_generation();
+    let (first, second) = (RedDBRuntime::in_memory().expect("first"), RedDBRuntime::in_memory().expect("second"));
+    let (fi, si) = (first.index_store_ref(), second.index_store_ref());
+    let init_gen = si.indexed_mutation_generation();
     {
-        let _guard = first_index.begin_unscoped_indexed_mutation();
-        assert!(first_index.indexed_mutation_active());
-        assert!(!second_index.indexed_mutation_active());
-        assert_eq!(
-            second_index.indexed_mutation_generation(),
-            initial_generation
-        );
+        let _g = fi.begin_unscoped_indexed_mutation();
+        assert!(fi.indexed_mutation_active() && !si.indexed_mutation_active());
+        assert_eq!(si.indexed_mutation_generation(), init_gen);
     }
-    assert!(!first_index.indexed_mutation_active());
-    assert_eq!(
-        second_index.indexed_mutation_generation(),
-        initial_generation
-    );
+    assert!(!fi.indexed_mutation_active());
+    assert_eq!(si.indexed_mutation_generation(), init_gen);
 }
 
 #[test]
 fn index_publication_guard_is_scoped_to_one_collection() {
-    // A write on one table must not push indexed target selection on another
-    // table into a full scan; an unscoped mutation still fences every table.
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    let index = runtime.index_store_ref();
-    let other_generation = index.indexed_mutation_generation_for("other");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let idx = rt.index_store_ref();
+    let other_gen = idx.indexed_mutation_generation_for("other");
     {
-        let _guard = index.begin_indexed_mutation("busy");
-        assert!(index.indexed_mutation_active());
-        assert!(index.indexed_mutation_active_for("busy"));
-        assert!(!index.indexed_mutation_active_for("other"));
-        assert_eq!(
-            index.indexed_mutation_generation_for("other"),
-            other_generation
-        );
+        let _g = idx.begin_indexed_mutation("busy");
+        assert!(idx.indexed_mutation_active() && idx.indexed_mutation_active_for("busy") && !idx.indexed_mutation_active_for("other"));
+        assert_eq!(idx.indexed_mutation_generation_for("other"), other_gen);
     }
-    assert!(!index.indexed_mutation_active_for("busy"));
-    assert_ne!(index.indexed_mutation_generation_for("busy"), 0);
-    assert_eq!(
-        index.indexed_mutation_generation_for("other"),
-        other_generation
-    );
+    assert!(!idx.indexed_mutation_active_for("busy"));
+    assert_ne!(idx.indexed_mutation_generation_for("busy"), 0);
+    assert_eq!(idx.indexed_mutation_generation_for("other"), other_gen);
     {
-        let _guard = index.begin_unscoped_indexed_mutation();
-        assert!(index.indexed_mutation_active_for("busy"));
-        assert!(index.indexed_mutation_active_for("other"));
+        let _g = idx.begin_unscoped_indexed_mutation();
+        assert!(idx.indexed_mutation_active_for("busy") && idx.indexed_mutation_active_for("other"));
     }
-    assert!(!index.indexed_mutation_active_for("other"));
-    assert_ne!(
-        index.indexed_mutation_generation_for("other"),
-        other_generation
-    );
+    assert!(!idx.indexed_mutation_active_for("other"));
+    assert_ne!(idx.indexed_mutation_generation_for("other"), other_gen);
 }
 
 #[test]
 fn index_rebuild_and_drop_guard_partial_topology_publication() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    seed(&runtime, "table");
-    create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
-    let rebuild_seen = Arc::new(AtomicBool::new(false));
-    let drop_seen = Arc::new(AtomicBool::new(false));
-    let rebuilding = Arc::clone(&rebuild_seen);
-    let dropping = Arc::clone(&drop_seen);
-    let probe = runtime.clone();
-    *runtime.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |collection, phase| {
-        if collection == COLLECTION && phase == MutationTestPhase::IndexTopologyPublishing {
-            rebuilding.store(
-                probe.index_store_ref().indexed_mutation_active(),
-                Ordering::SeqCst,
-            );
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    seed(&rt, "table");
+    create_index(&rt, COLLECTION, "mutation_lookup", true).expect("index");
+    let (rebuild_seen, drop_seen) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (rebuilding, dropping, probe) = (Arc::clone(&rebuild_seen), Arc::clone(&drop_seen), rt.clone());
+    *rt.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |coll, phase| {
+        if coll == COLLECTION && phase == MutationTestPhase::IndexTopologyPublishing {
+            rebuilding.store(probe.index_store_ref().indexed_mutation_active(), Ordering::SeqCst);
         }
-        if collection == COLLECTION && phase == MutationTestPhase::IndexTopologyDropping {
-            dropping.store(
-                probe.index_store_ref().indexed_mutation_active(),
-                Ordering::SeqCst,
-            );
+        if coll == COLLECTION && phase == MutationTestPhase::IndexTopologyDropping {
+            dropping.store(probe.index_store_ref().indexed_mutation_active(), Ordering::SeqCst);
         }
     }));
-    runtime
-        .rebuild_runtime_indexes_for_table(COLLECTION)
-        .expect("rebuild");
-    assert!(runtime
-        .index_store_ref()
-        .drop_index("mutation_lookup", COLLECTION));
-    *runtime.index_store_ref().mutation_hook.lock() = None;
-    assert!(
-        rebuild_seen.load(Ordering::SeqCst),
-        "index rebuild publication must be guarded"
-    );
-    assert!(
-        drop_seen.load(Ordering::SeqCst),
-        "index drop publication must be guarded"
-    );
+    rt.rebuild_runtime_indexes_for_table(COLLECTION).expect("rebuild");
+    assert!(rt.index_store_ref().drop_index("mutation_lookup", COLLECTION));
+    *rt.index_store_ref().mutation_hook.lock() = None;
+    assert!(rebuild_seen.load(Ordering::SeqCst), "index rebuild publication must be guarded");
+    assert!(drop_seen.load(Ordering::SeqCst), "index drop publication must be guarded");
 }
 
 #[test]
 fn rollback_guards_the_index_undo_window() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    let id = seed(&runtime, "table");
-    create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
-    runtime.execute_query("BEGIN").expect("begin");
-    mutate(&runtime, "sql_update", id).expect("update");
-    let seen = Arc::new(AtomicBool::new(false));
-    let marked = Arc::clone(&seen);
-    let probe = runtime.clone();
-    *runtime.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |collection, phase| {
-        if collection == COLLECTION && phase == MutationTestPhase::UndoIndexRemoved {
-            marked.store(
-                probe.index_store_ref().indexed_mutation_active(),
-                Ordering::SeqCst,
-            );
-        }
-    }));
-    runtime.execute_query("ROLLBACK").expect("rollback");
-    *runtime.index_store_ref().mutation_hook.lock() = None;
-    assert!(
-        seen.load(Ordering::SeqCst),
-        "rollback index undo must be guarded"
-    );
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let id = seed(&rt, "table");
+    create_index(&rt, COLLECTION, "mutation_lookup", true).expect("index");
+    exec(&rt, "BEGIN");
+    mutate(&rt, "sql_update", id).expect("update");
+    assert_guarded_at_phase(&rt, MutationTestPhase::UndoIndexRemoved, "rollback index undo must be guarded", || {
+        exec(&rt, "ROLLBACK");
+    });
 }
 
 #[test]
 fn deferred_delete_guards_commit_and_index_publication() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    seed(&runtime, "table");
-    create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
-    let seen = Arc::new(AtomicBool::new(false));
-    let marked = Arc::clone(&seen);
-    let probe = runtime.clone();
-    *runtime.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |collection, phase| {
-        if collection == COLLECTION && phase == MutationTestPhase::DeleteVisibilityCommitted {
-            marked.store(
-                probe.index_store_ref().indexed_mutation_active(),
-                Ordering::SeqCst,
-            );
-        }
-    }));
-    runtime
-        .with_deferred_store_wal_for_dml(true, || {
-            runtime.execute_query("DELETE FROM mutation_records WHERE record_key = 1")
-        })
-        .expect("deferred delete");
-    *runtime.index_store_ref().mutation_hook.lock() = None;
-    assert!(
-        seen.load(Ordering::SeqCst),
-        "deferred delete commit must be guarded"
-    );
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    seed(&rt, "table");
+    create_index(&rt, COLLECTION, "mutation_lookup", true).expect("index");
+    assert_guarded_at_phase(&rt, MutationTestPhase::DeleteVisibilityCommitted, "deferred delete commit must be guarded", || {
+        rt.with_deferred_store_wal_for_dml(true, || rt.execute_query("DELETE FROM mutation_records WHERE record_key = 1")).expect("deferred delete");
+    });
 }
 
-fn seed(runtime: &RedDBRuntime, model: &str) -> EntityId {
+fn seed(rt: &RedDBRuntime, model: &str) -> EntityId {
     match model {
         "table" => {
-            runtime
-                .execute_query("CREATE TABLE mutation_records (record_key INT)")
-                .expect("table");
-            runtime
-                .execute_query("INSERT INTO mutation_records (record_key) VALUES (1)")
-                .expect("seed");
-            runtime
-                .db()
-                .store()
-                .get_collection(COLLECTION)
-                .expect("collection")
-                .query_all(|_| true)[0]
-                .id
+            exec_all(rt, &[
+                "CREATE TABLE mutation_records (record_key INT)",
+                "INSERT INTO mutation_records (record_key) VALUES (1)",
+            ]);
+            rt.db().store().get_collection(COLLECTION).expect("collection").query_all(|_| true)[0].id
         }
         "document" => {
-            runtime
-                .execute_query("CREATE DOCUMENT mutation_records")
-                .expect("documents");
-            runtime
-                .create_document(CreateDocumentInput {
-                    collection: COLLECTION.to_string(),
-                    body: crate::json::json!({"record_key": 1}),
-                    metadata: Vec::new(),
-                    node_links: Vec::new(),
-                    vector_links: Vec::new(),
-                })
-                .expect("document")
-                .id
+            exec(rt, "CREATE DOCUMENT mutation_records");
+            rt.create_document(CreateDocumentInput {
+                collection: COLLECTION.to_string(),
+                body: crate::json::json!({"record_key": 1}),
+                metadata: Vec::new(),
+                node_links: Vec::new(),
+                vector_links: Vec::new(),
+            }).expect("document").id
         }
         "node" => {
-            runtime
-                .execute_query("CREATE GRAPH mutation_records")
-                .expect("graph");
-            runtime
-                .create_node(CreateNodeInput {
-                    collection: COLLECTION.to_string(),
-                    label: "seed".to_string(),
-                    node_type: None,
-                    properties: vec![("record_key".to_string(), reddb_types::Value::Integer(1))],
-                    metadata: Vec::new(),
-                    embeddings: Vec::new(),
-                    table_links: Vec::new(),
-                    node_links: Vec::new(),
-                })
-                .expect("node")
-                .id
+            exec(rt, "CREATE GRAPH mutation_records");
+            rt.create_node(CreateNodeInput {
+                collection: COLLECTION.to_string(),
+                label: "seed".to_string(),
+                node_type: None,
+                properties: vec![("record_key".to_string(), reddb_types::Value::Integer(1))],
+                metadata: Vec::new(),
+                embeddings: Vec::new(),
+                table_links: Vec::new(),
+                node_links: Vec::new(),
+            }).expect("node").id
         }
         _ => unreachable!(),
     }
 }
 
-fn create_index(
-    runtime: &RedDBRuntime,
-    collection: &str,
-    name: &str,
-    native: bool,
-) -> RedDBResult<()> {
+fn create_index(rt: &RedDBRuntime, collection: &str, name: &str, native: bool) -> RedDBResult<()> {
     let sql = format!("CREATE INDEX {name} ON {collection} (record_key) USING HASH");
     if native {
-        runtime
-            .execute_create_index(
-                &sql,
-                &reddb_rql::ast::CreateIndexQuery {
-                    concurrently: false,
-                    name: name.to_string(),
-                    table: collection.to_string(),
-                    columns: vec!["record_key".to_string()],
-                    method: reddb_rql::ast::IndexMethod::Hash,
-                    unique: false,
-                    if_not_exists: false,
-                },
-            )
-            .map(|_| ())
+        rt.execute_create_index(&sql, &reddb_rql::ast::CreateIndexQuery {
+            concurrently: false,
+            name: name.to_string(),
+            table: collection.to_string(),
+            columns: vec!["record_key".to_string()],
+            method: reddb_rql::ast::IndexMethod::Hash,
+            unique: false,
+            if_not_exists: false,
+        }).map(|_| ())
     } else {
-        runtime.execute_query(&sql).map(|_| ())
+        rt.execute_query(&sql).map(|_| ())
     }
 }
 
-fn mutate(runtime: &RedDBRuntime, operation: &str, id: EntityId) -> RedDBResult<()> {
+fn mutate(rt: &RedDBRuntime, operation: &str, id: EntityId) -> RedDBResult<()> {
     match operation {
-        "sql_update" => runtime
-            .execute_query("UPDATE mutation_records SET record_key = 2 WHERE record_key = 1")
-            .map(|_| ()),
-        "sql_rmw" => runtime
-            .execute_query(
-                "UPDATE mutation_records SET record_key = record_key + 1 WHERE record_key = 1",
-            )
-            .map(|_| ()),
-        "native_patch" => runtime
-            .patch_entity(PatchEntityInput {
-                collection: COLLECTION.to_string(),
-                id,
-                payload: crate::json::Value::Null,
-                operations: vec![PatchEntityOperation {
-                    op: PatchEntityOperationType::Set,
-                    path: vec!["fields".to_string(), "record_key".to_string()],
-                    value: Some(crate::json::json!(2)),
-                }],
-            })
-            .map(|_| ()),
-        "sql_delete" => runtime
-            .execute_query("DELETE FROM mutation_records WHERE record_key = 1")
-            .map(|_| ()),
-        "native_delete" => runtime
-            .delete_entity(DeleteEntityInput {
-                collection: COLLECTION.to_string(),
-                id,
-            })
-            .map(|_| ()),
-        "rollback" => runtime.execute_query("ROLLBACK").map(|_| ()),
+        "sql_update" => rt.execute_query("UPDATE mutation_records SET record_key = 2 WHERE record_key = 1").map(|_| ()),
+        "sql_rmw" => rt.execute_query("UPDATE mutation_records SET record_key = record_key + 1 WHERE record_key = 1").map(|_| ()),
+        "native_patch" => rt.patch_entity(PatchEntityInput {
+            collection: COLLECTION.to_string(),
+            id,
+            payload: crate::json::Value::Null,
+            operations: vec![PatchEntityOperation {
+                op: PatchEntityOperationType::Set,
+                path: vec!["fields".to_string(), "record_key".to_string()],
+                value: Some(crate::json::json!(2)),
+            }],
+        }).map(|_| ()),
+        "sql_delete" => rt.execute_query("DELETE FROM mutation_records WHERE record_key = 1").map(|_| ()),
+        "native_delete" => rt.delete_entity(DeleteEntityInput { collection: COLLECTION.to_string(), id }).map(|_| ()),
+        "rollback" => rt.execute_query("ROLLBACK").map(|_| ()),
         _ => unreachable!(),
     }
 }
 
-fn assert_new_key(runtime: &RedDBRuntime, name: &str) {
+fn assert_new_key(rt: &RedDBRuntime, name: &str) {
     assert_eq!(
-        runtime
-            .db()
-            .store()
-            .get_collection(COLLECTION)
-            .expect("collection")
-            .query_all(
-                |entity| crate::application::ports::entity_row_fields_snapshot(entity)
-                    .contains(&("record_key".to_string(), reddb_types::Value::Integer(2)))
-            )
+        rt.db().store().get_collection(COLLECTION).expect("collection")
+            .query_all(|e| crate::application::ports::entity_row_fields_snapshot(e).contains(&("record_key".to_string(), reddb_types::Value::Integer(2))))
             .len(),
         1,
-        "mutation must actually store the new value before checking the index"
+        "mutation must store new value"
     );
-    assert_eq!(
-        runtime
-            .index_store_ref()
-            .hash_lookup(COLLECTION, name, &2i64.to_le_bytes())
-            .expect("new key")
-            .len(),
-        1,
-        "new value must be indexed exactly once"
-    );
+    assert_eq!(rt.index_store_ref().hash_lookup(COLLECTION, name, &2i64.to_le_bytes()).expect("new key").len(), 1);
 }
 
 #[test]
 fn index_backfill_cannot_miss_update_or_delete() {
     for native_ddl in [true, false] {
         for model in ["table", "document", "node"] {
-            let operations: &[&str] = if model == "node" {
+            let ops: &[&str] = if model == "node" {
                 &["native_patch", "native_delete"]
             } else {
-                &[
-                    "sql_update",
-                    "sql_rmw",
-                    "native_patch",
-                    "sql_delete",
-                    "native_delete",
-                ]
+                &["sql_update", "sql_rmw", "native_patch", "sql_delete", "native_delete"]
             };
-            for &operation in operations {
-                let runtime = RedDBRuntime::in_memory().expect("runtime");
-                let id = seed(&runtime, model);
-                eprintln!("backfill: {model}/{operation}, native DDL={native_ddl}");
-                let (snapshot_send, snapshot_receive) = mpsc::channel();
-                let (release_send, release_receive) = mpsc::channel();
-                let release_receive = Mutex::new(release_receive);
-                *runtime.index_store_ref().before_build.lock() = Some(Arc::new(move || {
-                    snapshot_send.send(()).expect("snapshot collected");
-                    release_receive
-                        .lock()
-                        .expect("release receiver")
-                        .recv_timeout(TIMEOUT)
-                        .expect("resume index build");
-                }));
-                let completed_early = std::thread::scope(|scope| {
-                    let ddl = scope.spawn(|| {
-                        create_index(&runtime, COLLECTION, "mutation_lookup", native_ddl)
-                    });
-                    snapshot_receive
-                        .recv_timeout(TIMEOUT)
-                        .expect("builder paused");
-                    let (started_send, started_receive) = mpsc::channel();
-                    let (done_send, done_receive) = mpsc::channel();
-                    let runtime = &runtime;
+            for &op in ops {
+                let rt = RedDBRuntime::in_memory().expect("runtime");
+                let id = seed(&rt, model);
+                eprintln!("backfill: {model}/{op}, native DDL={native_ddl}");
+                let (snap_rx, rel_tx) = pause_before_build(&rt);
+                let early = std::thread::scope(|scope| {
+                    let ddl = scope.spawn(|| create_index(&rt, COLLECTION, "mutation_lookup", native_ddl));
+                    snap_rx.recv_timeout(TIMEOUT).expect("builder paused");
+                    let (start_tx, start_rx) = mpsc::channel();
+                    let (done_tx, done_rx) = mpsc::channel();
+                    let rt_ref = &rt;
                     let writer = scope.spawn(move || {
-                        started_send.send(()).expect("mutation started");
-                        let result = mutate(runtime, operation, id);
-                        done_send.send(()).expect("mutation finished");
-                        result
+                        start_tx.send(()).unwrap();
+                        let r = mutate(rt_ref, op, id);
+                        done_tx.send(()).unwrap();
+                        r
                     });
-                    started_receive
-                        .recv_timeout(TIMEOUT)
-                        .expect("mutation attempted");
-                    let completed_early = done_receive.recv_timeout(BLOCKING_PROBE).is_ok();
-                    release_send.send(()).expect("resume builder");
-                    ddl.join().expect("DDL thread").expect("create index");
-                    writer.join().expect("writer thread").expect("mutation");
-                    completed_early
+                    start_rx.recv_timeout(TIMEOUT).expect("mutation attempted");
+                    let early = done_rx.recv_timeout(BLOCKING_PROBE).is_ok();
+                    rel_tx.send(()).expect("resume builder");
+                    ddl.join().unwrap().expect("create index");
+                    writer.join().unwrap().expect("mutation");
+                    early
                 });
-                if !operation.ends_with("delete") {
-                    assert_new_key(&runtime, "mutation_lookup");
+                if !op.ends_with("delete") {
+                    assert_new_key(&rt, "mutation_lookup");
                     if model != "node" {
-                        assert_eq!(
-                            runtime
-                                .execute_query(
-                                    "SELECT * FROM mutation_records WHERE record_key = 2"
-                                )
-                                .expect("indexed query")
-                                .result
-                                .records
-                                .len(),
-                            1
-                        );
+                        assert_eq!(q_len(&rt, "SELECT * FROM mutation_records WHERE record_key = 2"), 1);
                     }
-                } else if operation == "native_delete" {
-                    assert!(
-                        runtime
-                            .index_store_ref()
-                            .hash_lookup(COLLECTION, "mutation_lookup", &1i64.to_le_bytes())
-                            .expect("old key")
-                            .is_empty(),
-                        "physically deleted row must leave no posting"
-                    );
+                } else if op == "native_delete" {
+                    assert!(rt.index_store_ref().hash_lookup(COLLECTION, "mutation_lookup", &1i64.to_le_bytes()).expect("old key").is_empty());
                 } else {
-                    assert!(runtime
-                        .execute_query("SELECT * FROM mutation_records WHERE record_key = 1")
-                        .expect("deleted value query")
-                        .result
-                        .records
-                        .is_empty());
+                    assert_eq!(q_len(&rt, "SELECT * FROM mutation_records WHERE record_key = 1"), 0);
                 }
-                assert!(!completed_early, "{model}/{operation}: publication raced the index snapshot (native DDL={native_ddl})");
+                assert!(!early, "{model}/{op}: publication raced index snapshot (native={native_ddl})");
             }
         }
     }
@@ -1160,81 +655,43 @@ fn index_backfill_cannot_miss_update_or_delete() {
 
 #[test]
 fn topology_changes_wait_between_mutation_storage_and_index_maintenance() {
-    for operation in [
-        "sql_update",
-        "sql_rmw",
-        "native_patch",
-        "sql_delete",
-        "native_delete",
-    ] {
-        for ddl_operation in ["create", "drop", "rebuild"] {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
-            let id = seed(&runtime, "table");
-            create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("initial index");
-            let (published_send, published_receive) = mpsc::channel();
-            let (release_send, release_receive) = mpsc::channel();
-            let release_receive = Mutex::new(release_receive);
-            *runtime.index_store_ref().mutation_hook.lock() =
-                Some(Arc::new(move |collection, phase| {
-                    if collection == COLLECTION && phase == MutationTestPhase::StoragePublished {
-                        published_send.send(()).expect("storage published");
-                        release_receive
-                            .lock()
-                            .expect("release receiver")
-                            .recv_timeout(TIMEOUT)
-                            .expect("resume maintenance");
-                    }
-                }));
-            let completed_early = std::thread::scope(|scope| {
-                let writer = scope.spawn(|| mutate(&runtime, operation, id));
-                published_receive
-                    .recv_timeout(TIMEOUT)
-                    .expect("writer paused after storage");
-                let (started_send, started_receive) = mpsc::channel();
-                let (done_send, done_receive) = mpsc::channel();
-                let runtime = &runtime;
+    for op in ["sql_update", "sql_rmw", "native_patch", "sql_delete", "native_delete"] {
+        for ddl_op in ["create", "drop", "rebuild"] {
+            let rt = RedDBRuntime::in_memory().expect("runtime");
+            let id = seed(&rt, "table");
+            create_index(&rt, COLLECTION, "mutation_lookup", true).expect("initial index");
+            let (pub_rx, rel_tx) = pause_on_phase(&rt, COLLECTION, MutationTestPhase::StoragePublished);
+            let early = std::thread::scope(|scope| {
+                let writer = scope.spawn(|| mutate(&rt, op, id));
+                pub_rx.recv_timeout(TIMEOUT).expect("writer paused");
+                let (start_tx, start_rx) = mpsc::channel();
+                let (done_tx, done_rx) = mpsc::channel();
+                let rt_ref = &rt;
                 let ddl = scope.spawn(move || {
-                    started_send.send(()).expect("DDL started");
-                    let result = match ddl_operation {
-                        "create" => create_index(runtime, COLLECTION, "second_lookup", true),
-                        "drop" => runtime
-                            .execute_drop_index(
-                                "DROP INDEX mutation_lookup ON mutation_records",
-                                &reddb_rql::ast::DropIndexQuery {
-                                    name: "mutation_lookup".to_string(),
-                                    table: COLLECTION.to_string(),
-                                    if_exists: false,
-                                },
-                            )
-                            .map(|_| ()),
-                        "rebuild" => runtime.rebuild_runtime_indexes_for_table(COLLECTION),
+                    start_tx.send(()).unwrap();
+                    let r = match ddl_op {
+                        "create" => create_index(rt_ref, COLLECTION, "second_lookup", true),
+                        "drop" => rt_ref.execute_drop_index("DROP INDEX mutation_lookup ON mutation_records", &reddb_rql::ast::DropIndexQuery {
+                            name: "mutation_lookup".to_string(),
+                            table: COLLECTION.to_string(),
+                            if_exists: false,
+                        }).map(|_| ()),
+                        "rebuild" => rt_ref.rebuild_runtime_indexes_for_table(COLLECTION),
                         _ => unreachable!(),
                     };
-                    done_send.send(()).expect("DDL finished");
-                    result
+                    done_tx.send(()).unwrap();
+                    r
                 });
-                started_receive
-                    .recv_timeout(TIMEOUT)
-                    .expect("DDL attempted");
-                let completed_early = done_receive.recv_timeout(BLOCKING_PROBE).is_ok();
-                release_send.send(()).expect("resume writer");
-                writer.join().expect("writer thread").expect("mutation");
-                ddl.join().expect("DDL thread").expect("DDL operation");
-                completed_early
+                start_rx.recv_timeout(TIMEOUT).expect("DDL attempted");
+                let early = done_rx.recv_timeout(BLOCKING_PROBE).is_ok();
+                rel_tx.send(()).expect("resume writer");
+                writer.join().unwrap().expect("mutation");
+                ddl.join().unwrap().expect("DDL");
+                early
             });
-            assert!(
-                !completed_early,
-                "{ddl_operation} ran during {operation} index maintenance"
-            );
-            if !operation.ends_with("delete") && ddl_operation != "drop" {
-                assert_new_key(
-                    &runtime,
-                    if ddl_operation == "create" {
-                        "second_lookup"
-                    } else {
-                        "mutation_lookup"
-                    },
-                );
+            assert!(!early, "{ddl_op} ran during {op} index maintenance");
+            if !op.ends_with("delete") && ddl_op != "drop" {
+                assert_new_key(&rt, if ddl_op == "create" { "second_lookup" } else { "mutation_lookup" });
             }
         }
     }
@@ -1242,139 +699,75 @@ fn topology_changes_wait_between_mutation_storage_and_index_maintenance() {
 
 #[test]
 fn mutation_releases_topology_before_event_boundary() {
-    for operation in [
-        "sql_update",
-        "sql_rmw",
-        "native_patch",
-        "sql_delete",
-        "native_delete",
-    ] {
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
-        let id = seed(&runtime, "table");
-        let weak_runtime = Arc::downgrade(&runtime);
-        let fired = Arc::new(AtomicBool::new(false));
+    for op in ["sql_update", "sql_rmw", "native_patch", "sql_delete", "native_delete"] {
+        let rt = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let id = seed(&rt, "table");
+        let (weak_rt, fired) = (Arc::downgrade(&rt), Arc::new(AtomicBool::new(false)));
         let hook_fired = Arc::clone(&fired);
-        *runtime.index_store_ref().mutation_hook.lock() =
-            Some(Arc::new(move |collection, phase| {
-                if collection == COLLECTION && phase == MutationTestPhase::BeforeEvents {
-                    let runtime = weak_runtime
-                        .upgrade()
-                        .expect("runtime alive during mutation");
-                    let lock = runtime
-                        .index_store_ref()
-                        .collection_topology_lock(COLLECTION);
-                    assert!(
-                        lock.try_write().is_some(),
-                        "events must not retain the shared topology guard"
-                    );
-                    create_index(&runtime, COLLECTION, "callback_lookup", true)
-                        .expect("reentrant DDL at event boundary");
-                    hook_fired.store(true, Ordering::SeqCst);
-                }
-            }));
-        mutate(&runtime, operation, id).expect("mutation");
+        *rt.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |coll, phase| {
+            if coll == COLLECTION && phase == MutationTestPhase::BeforeEvents {
+                let rt = weak_rt.upgrade().expect("runtime alive");
+                assert!(rt.index_store_ref().collection_topology_lock(COLLECTION).try_write().is_some(), "events retained topology guard");
+                create_index(&rt, COLLECTION, "callback_lookup", true).expect("reentrant DDL");
+                hook_fired.store(true, Ordering::SeqCst);
+            }
+        }));
+        mutate(&rt, op, id).expect("mutation");
         assert!(fired.load(Ordering::SeqCst));
-        if !operation.ends_with("delete") {
-            assert_new_key(&runtime, "callback_lookup");
+        if !op.ends_with("delete") {
+            assert_new_key(&rt, "callback_lookup");
         }
     }
 }
 
 #[test]
 fn native_patch_error_releases_topology_without_modifying_indexes() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    let id = seed(&runtime, "table");
-    create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
-    assert!(runtime
-        .patch_entity(PatchEntityInput {
-            collection: COLLECTION.to_string(),
-            id,
-            payload: crate::json::Value::Null,
-            operations: vec![PatchEntityOperation {
-                op: PatchEntityOperationType::Set,
-                path: Vec::new(),
-                value: Some(crate::json::json!(2)),
-            }],
-        })
-        .is_err());
-    let lock = runtime
-        .index_store_ref()
-        .collection_topology_lock(COLLECTION);
-    assert!(lock.try_write().is_some(), "failed patch releases topology");
-    assert_eq!(
-        runtime
-            .index_store_ref()
-            .hash_lookup(COLLECTION, "mutation_lookup", &1i64.to_le_bytes())
-            .expect("unchanged key"),
-        vec![id]
-    );
-    mutate(&runtime, "native_patch", id).expect("retry valid patch");
-    assert_new_key(&runtime, "mutation_lookup");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let id = seed(&rt, "table");
+    create_index(&rt, COLLECTION, "mutation_lookup", true).expect("index");
+    assert!(rt.patch_entity(PatchEntityInput {
+        collection: COLLECTION.to_string(),
+        id,
+        payload: crate::json::Value::Null,
+        operations: vec![PatchEntityOperation { op: PatchEntityOperationType::Set, path: Vec::new(), value: Some(crate::json::json!(2)) }],
+    }).is_err());
+    assert!(rt.index_store_ref().collection_topology_lock(COLLECTION).try_write().is_some());
+    assert_eq!(rt.index_store_ref().hash_lookup(COLLECTION, "mutation_lookup", &1i64.to_le_bytes()).expect("unchanged"), vec![id]);
+    mutate(&rt, "native_patch", id).expect("retry");
+    assert_new_key(&rt, "mutation_lookup");
 }
 
 #[test]
 fn shared_mutation_guard_allows_other_writers_and_unrelated_ddl() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    let id = seed(&runtime, "table");
-    runtime
-        .execute_query("INSERT INTO mutation_records (record_key) VALUES (3)")
-        .expect("second row");
-    runtime
-        .execute_query("CREATE TABLE other_records (record_key INT)")
-        .expect("other collection");
-    let second_id = runtime
-        .db()
-        .store()
-        .get_collection(COLLECTION)
-        .expect("collection")
-        .query_all(|entity| entity.id != id)[0]
-        .id;
-    create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
-    let (published_send, published_receive) = mpsc::channel();
-    let (release_send, release_receive) = mpsc::channel();
-    let release_receive = Mutex::new(release_receive);
-    let first = AtomicBool::new(true);
-    *runtime.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |collection, phase| {
-        if collection == COLLECTION
-            && phase == MutationTestPhase::StoragePublished
-            && first.swap(false, Ordering::SeqCst)
-        {
-            published_send.send(()).expect("first writer paused");
-            release_receive
-                .lock()
-                .expect("release receiver")
-                .recv_timeout(TIMEOUT)
-                .expect("resume first writer");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let id = seed(&rt, "table");
+    exec_all(&rt, &["INSERT INTO mutation_records (record_key) VALUES (3)", "CREATE TABLE other_records (record_key INT)"]);
+    let second_id = rt.db().store().get_collection(COLLECTION).expect("collection").query_all(|e| e.id != id)[0].id;
+    create_index(&rt, COLLECTION, "mutation_lookup", true).expect("index");
+    let (pub_tx, pub_rx) = mpsc::channel();
+    let (rel_tx, rel_rx) = mpsc::channel();
+    let (rel_rx, first) = (Mutex::new(rel_rx), AtomicBool::new(true));
+    *rt.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |coll, phase| {
+        if coll == COLLECTION && phase == MutationTestPhase::StoragePublished && first.swap(false, Ordering::SeqCst) {
+            pub_tx.send(()).unwrap();
+            rel_rx.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
         }
     }));
     std::thread::scope(|scope| {
-        let writer = scope.spawn(|| mutate(&runtime, "native_patch", id));
-        published_receive
-            .recv_timeout(TIMEOUT)
-            .expect("storage published");
-        runtime
-            .patch_entity(PatchEntityInput {
-                collection: COLLECTION.to_string(),
-                id: second_id,
-                payload: crate::json::json!({"fields": crate::json::json!({"record_key": 4})}),
-                operations: Vec::new(),
-            })
-            .expect("independent writer on same collection");
-        create_index(&runtime, "other_records", "other_lookup", true).expect("unrelated DDL");
-        release_send.send(()).expect("release first writer");
-        writer
-            .join()
-            .expect("writer thread")
-            .expect("first mutation");
+        let writer = scope.spawn(|| mutate(&rt, "native_patch", id));
+        pub_rx.recv_timeout(TIMEOUT).expect("storage published");
+        rt.patch_entity(PatchEntityInput {
+            collection: COLLECTION.to_string(),
+            id: second_id,
+            payload: crate::json::json!({"fields": crate::json::json!({"record_key": 4})}),
+            operations: Vec::new(),
+        }).expect("independent writer");
+        create_index(&rt, "other_records", "other_lookup", true).expect("unrelated DDL");
+        rel_tx.send(()).unwrap();
+        writer.join().unwrap().expect("first mutation");
     });
-    assert_new_key(&runtime, "mutation_lookup");
-    assert_eq!(
-        runtime
-            .index_store_ref()
-            .hash_lookup(COLLECTION, "mutation_lookup", &4i64.to_le_bytes())
-            .expect("second updated key"),
-        vec![second_id]
-    );
+    assert_new_key(&rt, "mutation_lookup");
+    assert_eq!(rt.index_store_ref().hash_lookup(COLLECTION, "mutation_lookup", &4i64.to_le_bytes()).expect("second key"), vec![second_id]);
 }
 
 #[test]
@@ -1388,105 +781,49 @@ fn savepoint_rollback_restores_indexes_after_waiting_for_backfill() {
 }
 
 fn rollback_backfill_with_gc(savepoint: bool) {
-    let mut runtime = RedDBRuntime::in_memory().expect("runtime");
-    // Drive the real collector at a controlled point, without a timer race.
-    drop(runtime.background_tasks.take());
-    let id = seed(&runtime, "table");
-    runtime.execute_query("BEGIN").expect("begin");
+    let mut rt = RedDBRuntime::in_memory().expect("runtime");
+    drop(rt.background_tasks.take());
+    let id = seed(&rt, "table");
+    exec(&rt, "BEGIN");
     if savepoint {
-        runtime
-            .execute_query("SAVEPOINT before_update")
-            .expect("savepoint");
+        exec(&rt, "SAVEPOINT before_update");
     }
-    mutate(&runtime, "sql_update", id).expect("pending update");
-    let (undo_send, undo_receive) = mpsc::channel();
-    let (collect_send, collect_receive) = mpsc::channel();
-    let collect_receive = Mutex::new(collect_receive);
-    *runtime.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |collection, phase| {
-        if collection == COLLECTION && phase == MutationTestPhase::BeforeUndoTopology {
-            undo_send.send(()).expect("undo reached topology");
-            collect_receive
-                .lock()
-                .expect("collector receiver")
-                .recv_timeout(TIMEOUT)
-                .expect("collector finished");
-        }
-    }));
-    let (snapshot_send, snapshot_receive) = mpsc::channel();
-    let (release_send, release_receive) = mpsc::channel();
-    let release_receive = Mutex::new(release_receive);
-    *runtime.index_store_ref().before_build.lock() = Some(Arc::new(move || {
-        snapshot_send.send(()).expect("snapshot collected");
-        release_receive
-            .lock()
-            .expect("release receiver")
-            .recv_timeout(TIMEOUT)
-            .expect("resume builder");
-    }));
-    let (completed_early, reclaimed) = std::thread::scope(|scope| {
-        let ddl = scope.spawn(|| create_index(&runtime, COLLECTION, "mutation_lookup", true));
-        snapshot_receive
-            .recv_timeout(TIMEOUT)
-            .expect("builder paused");
-        let (started_send, started_receive) = mpsc::channel();
-        let (done_send, done_receive) = mpsc::channel();
-        let runtime = &runtime;
+    mutate(&rt, "sql_update", id).expect("pending update");
+    let (undo_rx, collect_tx) = pause_on_phase(&rt, COLLECTION, MutationTestPhase::BeforeUndoTopology);
+    let (snap_rx, rel_tx) = pause_before_build(&rt);
+    let (early, reclaimed) = std::thread::scope(|scope| {
+        let ddl = scope.spawn(|| create_index(&rt, COLLECTION, "mutation_lookup", true));
+        snap_rx.recv_timeout(TIMEOUT).expect("builder paused");
+        let (start_tx, start_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let rt_ref = &rt;
         let rollback = scope.spawn(move || {
-            started_send.send(()).expect("rollback started");
-            let result = if savepoint {
-                runtime
-                    .execute_query("ROLLBACK TO SAVEPOINT before_update")
-                    .map(|_| ())
+            start_tx.send(()).unwrap();
+            let r = if savepoint {
+                rt_ref.execute_query("ROLLBACK TO SAVEPOINT before_update").map(|_| ())
             } else {
-                mutate(runtime, "rollback", id)
+                mutate(rt_ref, "rollback", id)
             };
-            done_send.send(()).expect("rollback complete");
-            result
+            done_tx.send(()).unwrap();
+            r
         });
-        started_receive
-            .recv_timeout(TIMEOUT)
-            .expect("rollback attempted");
-        undo_receive.recv_timeout(TIMEOUT).expect("undo paused");
-        let store = runtime.db().store();
-        let mut cursor = store
-            .mvcc_reclaim_cursor(COLLECTION.into())
-            .expect("GC cursor");
-        let reclaimed = store
-            .reclaim_mvcc_tick(
-                &mut cursor,
-                &runtime.snapshot_manager(),
-                runtime.mvcc_vacuum_cutoff_xid(),
-                4096,
-                256,
-            )
-            .expect("controlled GC");
-        assert!(cursor.finished(), "fixture fits one collector tick");
-        collect_send.send(()).expect("resume undo");
-        let completed_early = done_receive.recv_timeout(BLOCKING_PROBE).is_ok();
-        release_send.send(()).expect("release backfill");
-        ddl.join().expect("DDL thread").expect("index");
-        rollback.join().expect("rollback thread").expect("rollback");
-        (completed_early, reclaimed)
+        start_rx.recv_timeout(TIMEOUT).expect("rollback attempted");
+        undo_rx.recv_timeout(TIMEOUT).expect("undo paused");
+        let store = rt.db().store();
+        let mut cursor = store.mvcc_reclaim_cursor(COLLECTION.into()).expect("GC cursor");
+        let reclaimed = store.reclaim_mvcc_tick(&mut cursor, &rt.snapshot_manager(), rt.mvcc_vacuum_cutoff_xid(), 4096, 256).expect("GC");
+        assert!(cursor.finished());
+        collect_tx.send(()).unwrap();
+        let early = done_rx.recv_timeout(BLOCKING_PROBE).is_ok();
+        rel_tx.send(()).unwrap();
+        ddl.join().unwrap().expect("index");
+        rollback.join().unwrap().expect("rollback");
+        (early, reclaimed)
     });
-    assert_eq!(
-        reclaimed, 0,
-        "GC cannot reclaim row fields needed by pending index undo"
-    );
-    assert!(!completed_early, "undo must not race index backfill");
-    assert!(runtime
-        .index_store_ref()
-        .hash_lookup(COLLECTION, "mutation_lookup", &2i64.to_le_bytes())
-        .expect("undone key")
-        .is_empty());
-    assert_eq!(
-        runtime
-            .execute_query("SELECT * FROM mutation_records WHERE record_key = 1")
-            .expect("restored value")
-            .result
-            .records
-            .len(),
-        1
-    );
+    assert_eq!(reclaimed, 0, "GC cannot reclaim row fields needed by pending index undo");
+    assert!(!early, "undo must not race index backfill");
+    assert!(rt.index_store_ref().hash_lookup(COLLECTION, "mutation_lookup", &2i64.to_le_bytes()).expect("undone").is_empty());
+    assert_eq!(q_len(&rt, "SELECT * FROM mutation_records WHERE record_key = 1"), 1);
 }
 
 #[test]
@@ -1500,89 +837,37 @@ fn savepoint_undo_does_not_hold_pending_journal_while_waiting_for_publication() 
 }
 
 fn assert_savepoint_journal_available(block_publication: bool) {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    let id = seed(&runtime, "table");
-    create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
-    runtime.execute_query("BEGIN").expect("begin");
-    runtime
-        .execute_query("SAVEPOINT before_update")
-        .expect("savepoint");
-    mutate(&runtime, "sql_update", id).expect("pending update");
-    let topology_lock = runtime
-        .index_store_ref()
-        .collection_topology_lock(COLLECTION);
-    let store = runtime.db().store();
-    let (completed_early, journal_available) = std::thread::scope(|scope| {
-        let (started_send, started_receive) = mpsc::channel();
-        let (resume, waiting) = mpsc::channel();
-        let waiting = Mutex::new(waiting);
-        runtime
-            .index_store_ref()
-            .set_mutation_test_hook(Some(Arc::new(move |table, phase| {
-                if table == COLLECTION && phase == MutationTestPhase::BeforeUndoTopology {
-                    started_send
-                        .send(())
-                        .expect("undo reached lock acquisition");
-                    waiting
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(TIMEOUT)
-                        .expect("lock probe ready");
-                }
-            })));
-        let (done_send, done_receive) = mpsc::channel();
-        let runtime = &runtime;
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let id = seed(&rt, "table");
+    create_index(&rt, COLLECTION, "mutation_lookup", true).expect("index");
+    exec_all(&rt, &["BEGIN", "SAVEPOINT before_update"]);
+    mutate(&rt, "sql_update", id).expect("pending update");
+    let topology_lock = rt.index_store_ref().collection_topology_lock(COLLECTION);
+    let store = rt.db().store();
+    let (early, journal_available) = std::thread::scope(|scope| {
+        let (start_rx, resume_tx) = pause_on_phase(&rt, COLLECTION, MutationTestPhase::BeforeUndoTopology);
+        let (done_tx, done_rx) = mpsc::channel();
+        let rt_ref = &rt;
         let rollback = scope.spawn(move || {
-            let result = runtime.execute_query("ROLLBACK TO SAVEPOINT before_update");
-            done_send.send(()).expect("rollback complete");
-            result
+            let r = rt_ref.execute_query("ROLLBACK TO SAVEPOINT before_update");
+            done_tx.send(()).unwrap();
+            r
         });
-        started_receive
-            .recv_timeout(TIMEOUT)
-            .expect("rollback attempted");
+        start_rx.recv_timeout(TIMEOUT).expect("rollback attempted");
         let topology_guard = (!block_publication).then(|| topology_lock.write());
         let publication_guard = block_publication.then(|| store.vault_publication_lock.lock());
-        resume.send(()).expect("resume undo");
-        let completed_early = done_receive.recv_timeout(BLOCKING_PROBE).is_ok();
-        let journal_available = runtime
-            .inner
-            .pending_versioned_updates
-            .try_write()
-            .is_some();
-        // Release before asserting so a failing lock-order probe cannot hang the test.
-        drop(topology_guard);
-        drop(publication_guard);
-        rollback
-            .join()
-            .expect("rollback thread")
-            .expect("savepoint rollback");
-        (completed_early, journal_available)
+        resume_tx.send(()).unwrap();
+        let early = done_rx.recv_timeout(BLOCKING_PROBE).is_ok();
+        let journal_available = rt.inner.pending_versioned_updates.try_write().is_some();
+        drop((topology_guard, publication_guard));
+        rollback.join().unwrap().expect("savepoint rollback");
+        (early, journal_available)
     });
-    assert!(
-        !completed_early,
-        "savepoint undo must wait for the held lock"
-    );
-    assert!(
-        journal_available,
-        "savepoint undo must leave the pending journal available"
-    );
-    assert!(runtime
-        .index_store_ref()
-        .hash_lookup(COLLECTION, "mutation_lookup", &2i64.to_le_bytes())
-        .expect("undone key")
-        .is_empty());
-    assert_eq!(
-        runtime
-            .execute_query("SELECT * FROM mutation_records WHERE record_key = 1")
-            .expect("restored value")
-            .result
-            .records
-            .len(),
-        1
-    );
-    runtime
-        .execute_query("COMMIT")
-        .expect("transaction still usable after savepoint undo");
+    assert!(!early, "savepoint undo must wait for held lock");
+    assert!(journal_available, "savepoint undo must leave pending journal available");
+    assert!(rt.index_store_ref().hash_lookup(COLLECTION, "mutation_lookup", &2i64.to_le_bytes()).expect("undone").is_empty());
+    assert_eq!(q_len(&rt, "SELECT * FROM mutation_records WHERE record_key = 1"), 1);
+    exec(&rt, "COMMIT");
 }
 
 #[test]
@@ -1590,96 +875,53 @@ fn concurrent_btree_backfill_admits_sql_writes_and_survives_reopen() {
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     use crate::RedDBOptions;
 
-    let directory = tempfile::tempdir().expect("tempdir");
-    let options = RedDBOptions::persistent(directory.path().join("online.rdb"));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let options = RedDBOptions::persistent(dir.path().join("online.rdb"));
     let sql = "CREATE INDEX CONCURRENTLY IF NOT EXISTS by_score ON scores (score)";
-    let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+    let rt = RedDBRuntime::with_options(options.clone()).expect("runtime");
     set_current_connection_id(94001);
-    for statement in [
+    exec_all(&rt, &[
         "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER)",
         "INSERT INTO scores (id, score) VALUES (1, 10), (2, 20), (3, 30)",
-    ] {
-        runtime.execute_query(statement).expect(statement);
-    }
-    let (started, paused) = mpsc::channel();
-    let (resume, release) = mpsc::channel();
-    let release = Mutex::new(release);
-    *runtime.index_store_ref().before_build.lock() = Some(Arc::new(move || {
-        started.send(()).expect("notify writer");
-        release
-            .lock()
-            .expect("release receiver")
-            .recv_timeout(TIMEOUT)
-            .expect("writer committed before publication");
-    }));
+    ]);
+    let (paused, resume) = pause_before_build(&rt);
     std::thread::scope(|scope| {
         let build = scope.spawn(|| {
             set_current_connection_id(94002);
-            let result = runtime.execute_query(sql);
+            let res = rt.execute_query(sql);
             clear_current_connection_id();
-            result
+            res
         });
-        paused
-            .recv_timeout(TIMEOUT)
-            .expect("builder paused after first posting");
-        assert!(!runtime
-            .index_store_ref()
-            .list_indices("scores")
-            .iter()
-            .any(|idx| idx.name == "by_score"));
-        for statement in [
+        paused.recv_timeout(TIMEOUT).expect("builder paused");
+        assert!(!rt.index_store_ref().list_indices("scores").iter().any(|idx| idx.name == "by_score"));
+        exec_all(&rt, &[
             "BEGIN",
             "INSERT INTO scores (id, score) VALUES (4, 40)",
             "UPDATE scores SET score = 99 WHERE id = 1",
             "DELETE FROM scores WHERE id = 2",
             "COMMIT",
-        ] {
-            runtime.execute_query(statement).expect(statement);
-        }
-        resume.send(()).expect("writer finished during build");
-        build.join().expect("builder thread").expect("publish");
+        ]);
+        resume.send(()).unwrap();
+        build.join().unwrap().expect("publish");
     });
-    *runtime.index_store_ref().before_build.lock() = None;
-    runtime.execute_query(sql).expect("idempotent build");
+    *rt.index_store_ref().before_build.lock() = None;
+    exec(&rt, sql);
     for key in [30i64, 40, 99] {
-        assert_eq!(
-            runtime
-                .index_store_ref()
-                .hash_lookup("scores", "by_score_hash", &key.to_le_bytes())
-                .expect("physical index")
-                .len(),
-            1
-        );
+        assert_eq!(rt.index_store_ref().hash_lookup("scores", "by_score_hash", &key.to_le_bytes()).expect("index").len(), 1);
     }
     let verify = |db: &RedDBRuntime| {
         for (key, count) in [(10, 0), (20, 0), (30, 1), (40, 1), (99, 1)] {
-            assert_eq!(
-                db.execute_query(&format!("SELECT * FROM scores WHERE score = {key}"))
-                    .expect("indexed read")
-                    .result
-                    .records
-                    .len(),
-                count,
-                "score {key}"
-            );
+            assert_eq!(q_len(db, &format!("SELECT * FROM scores WHERE score = {key}")), count, "score {key}");
         }
     };
-    verify(&runtime);
-    runtime.execute_query("BEGIN").expect("begin");
-    assert!(runtime
-        .execute_query(sql)
-        .expect_err("autocommit required")
-        .to_string()
-        .contains("cannot run inside a transaction block"));
-    runtime.execute_query("ROLLBACK").expect("rollback");
-    runtime.checkpoint().expect("checkpoint");
-    drop(runtime);
+    verify(&rt);
+    exec(&rt, "BEGIN");
+    assert!(rt.execute_query(sql).expect_err("autocommit required").to_string().contains("cannot run inside a transaction block"));
+    exec(&rt, "ROLLBACK");
+    rt.checkpoint().expect("checkpoint");
+    drop(rt);
     let reopened = RedDBRuntime::with_options(options).expect("reopen");
-    assert!(reopened
-        .index_store_ref()
-        .list_indices("scores")
-        .iter()
-        .any(|idx| idx.name == "by_score"));
+    assert!(reopened.index_store_ref().list_indices("scores").iter().any(|idx| idx.name == "by_score"));
     verify(&reopened);
     clear_current_connection_id();
 }

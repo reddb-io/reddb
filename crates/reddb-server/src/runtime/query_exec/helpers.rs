@@ -924,44 +924,26 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
     table_name: &str,
     table_alias: &str,
 ) -> RedDBResult<bool> {
+    let resolve = |field: &FieldRef| {
+        try_resolve_entity_filter_field(entity, field, table_name, table_alias)
+    };
+    let eval = |sub: &Filter| {
+        evaluate_entity_filter_result_with_db(db, entity, sub, table_name, table_alias)
+    };
     Ok(match filter {
-        Filter::Compare { field, op, value } => {
-            try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-                .as_ref()
-                .map(|candidate| try_compare_runtime_values(candidate.as_ref(), value, *op))
-                .transpose()?
-                .unwrap_or(false)
-        }
-        Filter::CompareFields { left, op, right } => {
-            let left_val = try_resolve_entity_filter_field(entity, left, table_name, table_alias)?;
-            let right_val =
-                try_resolve_entity_filter_field(entity, right, table_name, table_alias)?;
-            match (left_val, right_val) {
-                (Some(l), Some(r)) => try_compare_runtime_values(l.as_ref(), r.as_ref(), *op)?,
-                _ => false,
-            }
-        }
+        Filter::Compare { field, op, value } => resolve(field)?
+            .as_ref()
+            .map(|c| try_compare_runtime_values(c.as_ref(), value, *op))
+            .transpose()?
+            .unwrap_or(false),
+        Filter::CompareFields { left, op, right } => match (resolve(left)?, resolve(right)?) {
+            (Some(l), Some(r)) => try_compare_runtime_values(l.as_ref(), r.as_ref(), *op)?,
+            _ => false,
+        },
         Filter::CompareExpr { .. } => {
-            // Entity-level evaluator can only resolve FieldRef-based
-            // operands. For expression-shaped predicates we return
-            // `true` so the row is NOT pre-filtered — downstream
-            // per-record evaluation (which has full `UnifiedRecord`
-            // context and the Expr walker) applies the real predicate.
-            // Correctness is preserved; selectivity at the scan layer
-            // is lost. The planner's `filter_compiled` layer also
-            // routes this variant through its `Fallback` opcode.
-            //
-            // Phase 2.5.5 RLS universal: non-TableRow entities (graph
-            // nodes, vectors, queue messages, timeseries points) need
-            // the `any` record builder so policy predicates can reach
-            // their native fields (node.properties, edge props,
-            // message.payload, vector.metadata, timeseries.tags).
             let Some(db) = db else { return Ok(true) };
-            let table_record = runtime_table_record_from_entity(entity.clone());
-            let record = match table_record {
-                Some(r) => Some(r),
-                None => super::super::record_search_helpers::any_record_from_entity(entity.clone()),
-            };
+            let record = runtime_table_record_from_entity(entity.clone())
+                .or_else(|| super::super::record_search_helpers::any_record_from_entity(entity.clone()));
             let Some(record) = record else {
                 return Ok(false);
             };
@@ -973,43 +955,13 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
                 Some(table_alias),
             );
         }
-        Filter::And(left, right) => {
-            evaluate_entity_filter_result_with_db(db, entity, left, table_name, table_alias)?
-                && evaluate_entity_filter_result_with_db(
-                    db,
-                    entity,
-                    right,
-                    table_name,
-                    table_alias,
-                )?
-        }
-        Filter::Or(left, right) => {
-            evaluate_entity_filter_result_with_db(db, entity, left, table_name, table_alias)?
-                || evaluate_entity_filter_result_with_db(
-                    db,
-                    entity,
-                    right,
-                    table_name,
-                    table_alias,
-                )?
-        }
-        Filter::Not(inner) => {
-            !evaluate_entity_filter_result_with_db(db, entity, inner, table_name, table_alias)?
-        }
-        Filter::IsNull(field) => {
-            try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-                .map(|value| value.as_ref() == &Value::Null)
-                .unwrap_or(true)
-        }
-        Filter::IsNotNull(field) => {
-            try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-                .map(|value| value.as_ref() != &Value::Null)
-                .unwrap_or(false)
-        }
+        Filter::And(left, right) => eval(left)? && eval(right)?,
+        Filter::Or(left, right) => eval(left)? || eval(right)?,
+        Filter::Not(inner) => !eval(inner)?,
+        Filter::IsNull(field) => resolve(field)?.map(|v| v.as_ref() == &Value::Null).unwrap_or(true),
+        Filter::IsNotNull(field) => resolve(field)?.map(|v| v.as_ref() != &Value::Null).unwrap_or(false),
         Filter::In { field, values } => {
-            let Some(candidate) =
-                try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-            else {
+            let Some(candidate) = resolve(field)? else {
                 return Ok(false);
             };
             let mut matched = false;
@@ -1022,37 +974,27 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
             matched
         }
         Filter::Between { field, low, high } => {
-            let Some(candidate) =
-                try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-            else {
+            let Some(candidate) = resolve(field)? else {
                 return Ok(false);
             };
             try_compare_runtime_values(candidate.as_ref(), low, CompareOp::Ge)?
                 && try_compare_runtime_values(candidate.as_ref(), high, CompareOp::Le)?
         }
-        Filter::Like { field, pattern } => {
-            try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-                .as_ref()
-                .and_then(|v| runtime_value_text_cow(v.as_ref()))
-                .is_some_and(|value| like_matches(value.as_ref(), pattern))
-        }
-        Filter::StartsWith { field, prefix } => {
-            try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-                .as_ref()
-                .and_then(|v| runtime_value_text_cow(v.as_ref()))
-                .is_some_and(|value| value.starts_with(prefix.as_str()))
-        }
-        Filter::EndsWith { field, suffix } => {
-            try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-                .as_ref()
-                .and_then(|v| runtime_value_text_cow(v.as_ref()))
-                .is_some_and(|value| value.ends_with(suffix.as_str()))
-        }
-        Filter::Contains { field, substring } => {
-            try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-                .as_ref()
-                .is_some_and(|value| runtime_value_contains(value.as_ref(), substring))
-        }
+        Filter::Like { field, pattern } => resolve(field)?
+            .as_ref()
+            .and_then(|v| runtime_value_text_cow(v.as_ref()))
+            .is_some_and(|value| like_matches(value.as_ref(), pattern)),
+        Filter::StartsWith { field, prefix } => resolve(field)?
+            .as_ref()
+            .and_then(|v| runtime_value_text_cow(v.as_ref()))
+            .is_some_and(|value| value.starts_with(prefix.as_str())),
+        Filter::EndsWith { field, suffix } => resolve(field)?
+            .as_ref()
+            .and_then(|v| runtime_value_text_cow(v.as_ref()))
+            .is_some_and(|value| value.ends_with(suffix.as_str())),
+        Filter::Contains { field, substring } => resolve(field)?
+            .as_ref()
+            .is_some_and(|value| runtime_value_contains(value.as_ref(), substring)),
     })
 }
 

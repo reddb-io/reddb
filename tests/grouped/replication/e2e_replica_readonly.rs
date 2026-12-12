@@ -17,9 +17,7 @@
 //! entity port below, so the shared chokepoints here demonstrate the
 //! gate fires at the right layer.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::application::{CreateRowInput, DeleteEntityInput, EntityUseCases};
 use reddb::replication::ReplicationConfig;

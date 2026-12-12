@@ -173,9 +173,7 @@ impl RoutingPolicy {
         Self {
             forwarding_enabled: false,
             max_forward_payload: 0,
-            max_forward_hops: DEFAULT_MAX_FORWARD_HOPS,
-            forward_in_flight_limit: DEFAULT_FORWARD_IN_FLIGHT_LIMIT,
-            forward_per_hop_budget_ms: DEFAULT_FORWARD_PER_HOP_BUDGET_MS,
+            ..Self::forwarding()
         }
     }
 
@@ -746,7 +744,7 @@ impl ShardOwnershipCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::ownership::{PlacementMetadata, RangeBound, RangeBounds, ShardKeyMode};
+    use crate::cluster::ownership::{PlacementMetadata, RangeBounds, ShardKeyMode};
 
     fn collection(name: &str) -> CollectionId {
         CollectionId::new(name).unwrap()
@@ -756,7 +754,6 @@ mod tests {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
 
-    /// A full-keyspace range of `coll` owned by `owner` with `replicas`.
     fn range_with(coll: &CollectionId, id: u64, owner: &str, replicas: &[&str]) -> RangeOwnership {
         RangeOwnership::establish(
             coll.clone(),
@@ -764,451 +761,236 @@ mod tests {
             ShardKeyMode::Hash,
             RangeBounds::full(),
             ident(owner),
-            replicas.iter().map(|r| ident(r)).collect::<Vec<_>>(),
+            replicas.iter().map(|r| ident(r)),
             PlacementMetadata::with_replication_factor(3),
         )
     }
 
-    fn catalog_with(range: RangeOwnership) -> ShardOwnershipCatalog {
+    fn default_catalog() -> (CollectionId, ShardOwnershipCatalog) {
+        let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
-        catalog.apply_update(range).unwrap();
         catalog
+            .apply_update(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]))
+            .unwrap();
+        (orders, catalog)
     }
 
-    // AC #1 + direct-owner request: the owner resolves the range and executes
-    // locally.
-    #[test]
-    fn owner_executes_locally() {
-        let orders = collection("orders");
-        let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
+    fn req(orders: &CollectionId, op: RequestOperation) -> RoutedRequest {
+        RoutedRequest::new(orders.clone(), b"k".to_vec(), op)
+    }
 
-        let decision =
-            catalog.plan_route(&ident("CN=node-a"), &request, &RoutingPolicy::forwarding());
+    #[test]
+    fn owner_local_any_node_forward_and_public_gate() {
+        let (orders, catalog) = default_catalog();
+        let request = req(&orders, RequestOperation::SafePointOp);
+        let fwd = RoutingPolicy::forwarding();
+
+        // Owner executes locally.
+        let local = catalog.plan_route(&ident("CN=node-a"), &request, &fwd);
         assert_eq!(
-            decision,
+            local,
             RouteDecision::Local {
                 range_id: RangeId::new(1),
                 epoch: OwnershipEpoch::initial(),
             }
         );
-        assert!(decision.is_local());
-        assert!(decision.hint().is_none());
-    }
+        assert!(local.is_local() && local.hint().is_none());
 
-    // AC #1: any node can resolve target range ownership from the catalog, even
-    // one that holds no copy of the range.
-    #[test]
-    fn any_node_resolves_owner_from_catalog() {
-        let orders = collection("orders");
-        let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
-
-        // node-c holds no copy at all, yet can still name the owner.
-        let decision =
-            catalog.plan_route(&ident("CN=node-c"), &request, &RoutingPolicy::forwarding());
-        let hint = decision.hint().expect("non-owner carries a hint");
-        assert_eq!(hint.owner(), &ident("CN=node-a"));
-        assert_eq!(hint.range_id(), RangeId::new(1));
-        assert_eq!(hint.epoch(), OwnershipEpoch::initial());
-    }
-
-    // AC #3: a safe single-key op from a non-owner is forwarded to the owner.
-    #[test]
-    fn safe_point_op_is_forwarded_from_non_owner() {
-        let orders = collection("orders");
-        let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
-
-        // node-b is a replica → forward to the owner node-a.
-        let decision =
-            catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding());
-        match decision {
-            RouteDecision::Forward { hint } => {
-                assert_eq!(hint.owner(), &ident("CN=node-a"));
-                assert_eq!(hint.epoch(), OwnershipEpoch::initial());
-            }
-            other => panic!("expected Forward, got {other:?}"),
-        }
-    }
-
-    // AC #3: a forwarded write does not bypass fencing — it still passes the
-    // owner's public-write gate (#990) at the hint's epoch.
-    #[test]
-    fn forwarded_write_still_passes_owner_public_gate() {
-        let orders = collection("orders");
-        let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
-
-        let hint =
-            match catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding()) {
-                RouteDecision::Forward { hint } => hint,
-                other => panic!("expected Forward, got {other:?}"),
-            };
-        // The owner admits the relayed write at the epoch the forwarder carried.
-        let admitted = catalog
-            .admit_public_write(&ident("CN=node-a"), &orders, b"k", hint.epoch())
-            .expect("owner admits the forwarded write at the current epoch");
-        assert_eq!(admitted.owner(), &ident("CN=node-a"));
-    }
-
-    // AC #4: transactions are redirected, never hidden-forwarded.
-    #[test]
-    fn transaction_from_non_owner_is_redirected() {
-        let orders = collection("orders");
-        let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Transaction);
-
-        let decision =
-            catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding());
-        match decision {
-            RouteDecision::Redirect { hint, reason } => {
-                assert_eq!(reason, RedirectReason::Transaction);
-                assert_eq!(hint.owner(), &ident("CN=node-a"));
-            }
-            other => panic!("expected Redirect(Transaction), got {other:?}"),
-        }
-    }
-
-    // AC #4: streaming operations are redirected.
-    #[test]
-    fn streaming_from_non_owner_is_redirected() {
-        let orders = collection("orders");
-        let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Streaming);
-
-        match catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding()) {
-            RouteDecision::Redirect { reason, .. } => assert_eq!(reason, RedirectReason::Streaming),
-            other => panic!("expected Redirect(Streaming), got {other:?}"),
-        }
-    }
-
-    // AC #4: explicitly unsafe operations are redirected.
-    #[test]
-    fn explicitly_unsafe_op_is_redirected() {
-        let orders = collection("orders");
-        let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-        let request = RoutedRequest::new(
-            orders.clone(),
-            b"k".to_vec(),
-            RequestOperation::ExplicitlyUnsafe,
+        // Non-replica node-c resolves owner from catalog.
+        let hint_c = catalog
+            .plan_route(&ident("CN=node-c"), &request, &fwd)
+            .hint()
+            .cloned()
+            .expect("non-owner carries a hint");
+        assert_eq!(
+            (hint_c.owner(), hint_c.range_id(), hint_c.epoch()),
+            (&ident("CN=node-a"), RangeId::new(1), OwnershipEpoch::initial())
         );
 
-        match catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding()) {
-            RouteDecision::Redirect { reason, .. } => {
-                assert_eq!(reason, RedirectReason::ExplicitlyUnsafe)
-            }
-            other => panic!("expected Redirect(ExplicitlyUnsafe), got {other:?}"),
-        }
+        // Replica node-b forwards safe point op, and forwarded write still passes owner's gate.
+        let hint_b = match catalog.plan_route(&ident("CN=node-b"), &request, &fwd) {
+            RouteDecision::Forward { hint } => hint,
+            other => panic!("expected Forward, got {other:?}"),
+        };
+        assert_eq!((hint_b.owner(), hint_b.epoch()), (&ident("CN=node-a"), OwnershipEpoch::initial()));
+        let admitted = catalog
+            .admit_public_write(&ident("CN=node-a"), &orders, b"k", hint_b.epoch())
+            .expect("owner admits forwarded write at current epoch");
+        assert_eq!(admitted.owner(), &ident("CN=node-a"));
+
+        // Unroutable key on empty catalog.
+        let empty = ShardOwnershipCatalog::new();
+        let unroutable = empty.plan_route(&ident("CN=node-a"), &request, &fwd);
+        assert_eq!(unroutable, RouteDecision::Unroutable { collection: orders });
+        assert!(unroutable.hint().is_none());
     }
 
-    // AC #4: an over-budget payload is redirected even though its op class is
-    // safe — send it once, directly to the owner.
     #[test]
-    fn large_payload_is_redirected_not_forwarded() {
-        let orders = collection("orders");
-        let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-        let policy = RoutingPolicy::forwarding().with_max_forward_payload(64);
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp)
-                .with_payload_len(65);
+    fn non_owner_redirects_unsafe_oversized_and_disabled_forwarding() {
+        let (orders, catalog) = default_catalog();
+        let fwd = RoutingPolicy::forwarding();
+        let capped = RoutingPolicy::forwarding().with_max_forward_payload(64);
+        let redir_only = RoutingPolicy::redirect_only();
 
-        match catalog.plan_route(&ident("CN=node-b"), &request, &policy) {
-            RouteDecision::Redirect { reason, .. } => {
-                assert_eq!(reason, RedirectReason::LargePayload { len: 65, limit: 64 })
+        let cases = [
+            (req(&orders, RequestOperation::Transaction), fwd, RedirectReason::Transaction),
+            (req(&orders, RequestOperation::Streaming), fwd, RedirectReason::Streaming),
+            (req(&orders, RequestOperation::ExplicitlyUnsafe), fwd, RedirectReason::ExplicitlyUnsafe),
+            (
+                req(&orders, RequestOperation::SafePointOp).with_payload_len(65),
+                capped,
+                RedirectReason::LargePayload { len: 65, limit: 64 },
+            ),
+            (req(&orders, RequestOperation::SafePointOp), redir_only, RedirectReason::ForwardingDisabled),
+        ];
+        for (request, policy, expected_reason) in cases {
+            match catalog.plan_route(&ident("CN=node-b"), &request, &policy) {
+                RouteDecision::Redirect { hint, reason } => {
+                    assert_eq!(reason, expected_reason);
+                    assert_eq!((hint.owner(), hint.epoch()), (&ident("CN=node-a"), OwnershipEpoch::initial()));
+                }
+                other => panic!("expected Redirect({expected_reason:?}), got {other:?}"),
             }
-            other => panic!("expected Redirect(LargePayload), got {other:?}"),
         }
-        // A payload exactly at the budget is still forwardable.
-        let at_budget =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp)
-                .with_payload_len(64);
+
+        // Payload exactly at the budget is still forwarded.
+        let at_budget = req(&orders, RequestOperation::SafePointOp).with_payload_len(64);
         assert!(matches!(
-            catalog.plan_route(&ident("CN=node-b"), &at_budget, &policy),
+            catalog.plan_route(&ident("CN=node-b"), &at_budget, &capped),
             RouteDecision::Forward { .. }
         ));
+
+        // Display names owner and epoch.
+        let mut c4 = ShardOwnershipCatalog::new();
+        c4.apply_update(range_with(&orders, 4, "CN=node-a", &["CN=node-b"])).unwrap();
+        let rendered = c4
+            .plan_route(&ident("CN=node-b"), &req(&orders, RequestOperation::Transaction), &fwd)
+            .hint()
+            .expect("redirect carries a hint")
+            .to_string();
+        assert!(rendered.contains("CN=node-a") && rendered.contains("epoch 1"));
     }
 
-    // AC #2 "when forwarding is not selected": redirect-only policy redirects even
-    // a safe point op.
     #[test]
-    fn redirect_only_policy_redirects_safe_op() {
-        let orders = collection("orders");
-        let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
-
-        match catalog.plan_route(
-            &ident("CN=node-b"),
-            &request,
-            &RoutingPolicy::redirect_only(),
-        ) {
-            RouteDecision::Redirect { hint, reason } => {
-                assert_eq!(reason, RedirectReason::ForwardingDisabled);
-                assert_eq!(hint.owner(), &ident("CN=node-a"));
-                assert_eq!(hint.epoch(), OwnershipEpoch::initial());
-            }
-            other => panic!("expected Redirect(ForwardingDisabled), got {other:?}"),
-        }
-    }
-
-    // A key with no covering range is unroutable — refresh the catalog.
-    #[test]
-    fn key_with_no_range_is_unroutable() {
-        let catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
-
-        let decision =
-            catalog.plan_route(&ident("CN=node-a"), &request, &RoutingPolicy::forwarding());
-        assert_eq!(decision, RouteDecision::Unroutable { collection: orders });
-        assert!(decision.hint().is_none());
-    }
-
-    // AC #5: stale ownership retry behavior. A client routes against an old
-    // catalog snapshot, sends to the former owner, gets a redirect carrying the
-    // new owner+epoch, refreshes, and retries successfully against the new owner.
-    #[test]
-    fn stale_ownership_redirects_then_retry_succeeds() {
-        let orders = collection("orders");
-
-        // v1: node-a owns the range; node-b is a replica.
-        let mut catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-
-        // Ownership transfers a → b (epoch + version bump). node-a becomes a
-        // replica of the range it used to own.
+    fn ownership_transfer_updates_redirect_moved_payload_and_forward_target() {
+        let (orders, mut catalog) = default_catalog();
+        let fwd = RoutingPolicy::forwarding();
         let v1 = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
-        let v2 = v1.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]);
-        catalog.apply_update(v2).unwrap();
+        catalog.apply_update(v1.transfer_to(ident("CN=node-b"), [ident("CN=node-a")])).unwrap();
 
-        // A client with a stale snapshot still believes node-a is the owner and
-        // sends a transaction there. node-a is now a replica → it redirects with
-        // the *current* owner and the advanced epoch.
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Transaction);
-        let redirect =
-            catalog.plan_route(&ident("CN=node-a"), &request, &RoutingPolicy::forwarding());
-        let hint = match redirect {
+        // Stale client hitting old owner gets redirect with bumped epoch, then retries locally.
+        let tx = req(&orders, RequestOperation::Transaction);
+        let hint = match catalog.plan_route(&ident("CN=node-a"), &tx, &fwd) {
             RouteDecision::Redirect { hint, reason } => {
                 assert_eq!(reason, RedirectReason::Transaction);
                 hint
             }
             other => panic!("expected Redirect, got {other:?}"),
         };
-        assert_eq!(hint.owner(), &ident("CN=node-b"));
-        assert_eq!(hint.epoch().value(), 2);
+        assert_eq!((hint.owner(), hint.epoch().value()), (&ident("CN=node-b"), 2));
         assert!(hint.epoch() > OwnershipEpoch::initial());
-
-        // The client refreshes from the hint and retries against the new owner.
-        let retry = catalog.plan_route(hint.owner(), &request, &RoutingPolicy::forwarding());
         assert_eq!(
-            retry,
-            RouteDecision::Local {
-                range_id: RangeId::new(1),
-                epoch: hint.epoch(),
-            }
+            catalog.plan_route(hint.owner(), &tx, &fwd),
+            RouteDecision::Local { range_id: RangeId::new(1), epoch: hint.epoch() }
         );
-    }
 
-    #[test]
-    fn redirect_builds_moved_payload_with_owner_epoch_and_catalog_version() {
-        let orders = collection("orders");
-        let mut catalog = catalog_with(range_with(&orders, 1, "node-a:5050", &["node-b:5050"]));
-        let v1 = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
-        catalog
-            .apply_update(v1.transfer_to(ident("node-b:5050"), [ident("node-a:5050")]))
-            .unwrap();
+        // Safe op hitting old owner forwards to the new owner.
+        match catalog.plan_route(&ident("CN=node-a"), &req(&orders, RequestOperation::SafePointOp), &fwd) {
+            RouteDecision::Forward { hint } => {
+                assert_eq!((hint.owner(), hint.epoch().value()), (&ident("CN=node-b"), 2));
+            }
+            other => panic!("expected Forward to new owner, got {other:?}"),
+        }
 
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Transaction);
-        let (hint, reason) = match catalog.plan_route(
-            &ident("node-a:5050"),
-            &request,
-            &RoutingPolicy::forwarding(),
-        ) {
+        // Redirect converts to MovedRedirect payload with owner/epoch/version/reason.
+        let mut addr_cat = ShardOwnershipCatalog::new();
+        addr_cat.apply_update(range_with(&orders, 1, "node-a:5050", &["node-b:5050"])).unwrap();
+        let v1 = addr_cat.range(&orders, RangeId::new(1)).unwrap().clone();
+        addr_cat.apply_update(v1.transfer_to(ident("node-b:5050"), [ident("node-a:5050")])).unwrap();
+        let (hint, reason) = match addr_cat.plan_route(&ident("node-a:5050"), &tx, &fwd) {
             RouteDecision::Redirect { hint, reason } => (hint, reason),
             other => panic!("expected Redirect, got {other:?}"),
         };
         let payload = hint.to_moved_redirect(Some(9), reason);
-
-        assert_eq!(payload.slot, Some(9));
-        assert_eq!(payload.collection, "orders");
-        assert_eq!(payload.range_id, 1);
-        assert_eq!(payload.owner_addr, "node-b:5050");
-        assert_eq!(payload.ownership_epoch, 2);
-        assert_eq!(payload.catalog_version, 2);
-        assert_eq!(payload.reason, "transaction");
-    }
-
-    // A stale safe-op forward also tracks ownership: after a transfer, a safe op
-    // arriving at the old owner forwards to the *new* owner, not the old one.
-    #[test]
-    fn safe_op_forward_targets_current_owner_after_transfer() {
-        let orders = collection("orders");
-        let mut catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-        let v1 = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
-        catalog
-            .apply_update(v1.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
-            .unwrap();
-
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
-        match catalog.plan_route(&ident("CN=node-a"), &request, &RoutingPolicy::forwarding()) {
-            RouteDecision::Forward { hint } => {
-                assert_eq!(hint.owner(), &ident("CN=node-b"));
-                assert_eq!(hint.epoch().value(), 2);
-            }
-            other => panic!("expected Forward to new owner, got {other:?}"),
-        }
+        assert_eq!(
+            (
+                payload.slot,
+                payload.collection.as_str(),
+                payload.range_id,
+                payload.owner_addr.as_str(),
+                payload.ownership_epoch,
+                payload.catalog_version,
+                payload.reason.as_str(),
+            ),
+            (Some(9), "orders", 1, "node-b:5050", 2, 2, "transaction")
+        );
     }
 
     #[test]
-    fn coordinator_forwards_safe_op_with_metadata_and_metrics() {
-        let orders = collection("orders");
-        let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp)
-                .with_payload_len(32);
-        let decision =
-            catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding());
-        let coordinator =
-            ForwardCoordinator::new(RoutingPolicy::forwarding().with_forward_per_hop_budget_ms(25));
+    fn forward_coordinator_executes_rejects_redirects_and_enforces_guards() {
+        let (orders, catalog) = default_catalog();
+        let fwd = RoutingPolicy::forwarding();
+        let safe_req = req(&orders, RequestOperation::SafePointOp).with_payload_len(32);
+        let fwd_decision = catalog.plan_route(&ident("CN=node-b"), &safe_req, &fwd);
 
-        let outcome = coordinator
-            .execute(&decision, &request, 0, 50, |ctx| {
-                assert_eq!(ctx.hop(), 1);
-                assert_eq!(ctx.target_owner(), &ident("CN=node-a"));
+        // Successful forward populates metadata & metrics.
+        let coord = ForwardCoordinator::new(fwd.with_forward_per_hop_budget_ms(25));
+        let outcome = coord
+            .execute(&fwd_decision, &safe_req, 0, 50, |ctx| {
+                assert_eq!((ctx.hop(), ctx.target_owner()), (1, &ident("CN=node-a")));
                 "owner response"
             })
             .expect("safe op forwards");
-
         assert_eq!(outcome.response(), &"owner response");
-        assert_eq!(outcome.metadata().hop(), 1);
-        assert_eq!(outcome.metadata().target_owner(), &ident("CN=node-a"));
-        assert_eq!(outcome.metadata().range_id(), RangeId::new(1));
-        assert_eq!(outcome.metadata().budget_ms(), 25);
-        assert_eq!(outcome.metadata().payload_len(), 32);
-        assert_eq!(outcome.metrics().attempted(), 1);
-        assert_eq!(outcome.metrics().succeeded(), 1);
-        assert_eq!(outcome.metrics().shed_overloaded(), 0);
-    }
-
-    #[test]
-    fn coordinator_refuses_redirect_decisions_without_calling_owner() {
-        let orders = collection("orders");
-        let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Transaction);
-        let decision =
-            catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding());
-        assert!(matches!(decision, RouteDecision::Redirect { .. }));
-
-        let err = ForwardCoordinator::new(RoutingPolicy::forwarding())
-            .execute(&decision, &request, 0, 50, |_| {
-                panic!("owner must not be called")
-            })
-            .expect_err("redirects are not forwarded");
-        assert_eq!(err, ForwardError::NotForwarded);
-    }
-
-    #[test]
-    fn coordinator_sheds_when_hop_guard_or_budget_is_exhausted() {
-        let orders = collection("orders");
-        let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
-        let decision =
-            catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding());
-        let coordinator = ForwardCoordinator::new(
-            RoutingPolicy::forwarding()
-                .with_max_forward_hops(1)
-                .with_forward_per_hop_budget_ms(20),
-        );
-
-        let hop_err = coordinator
-            .execute(&decision, &request, 1, 50, |_| {
-                panic!("owner must not be called")
-            })
-            .expect_err("second hop is rejected");
+        let md = outcome.metadata();
         assert_eq!(
-            hop_err,
-            ForwardError::HopLimitExceeded {
-                attempted_hop: 2,
-                max_hops: 1,
-            }
+            (md.hop(), md.target_owner(), md.range_id(), md.budget_ms(), md.payload_len()),
+            (1, &ident("CN=node-a"), RangeId::new(1), 25, 32)
         );
+        let m = outcome.metrics();
+        assert_eq!((m.attempted(), m.succeeded(), m.shed_overloaded()), (1, 1, 0));
 
-        let budget_err = coordinator
-            .execute(&decision, &request, 0, 19, |_| {
-                panic!("owner must not be called")
-            })
-            .expect_err("under-budget hop is rejected");
+        // Refuses Redirect without calling owner.
+        let tx_req = req(&orders, RequestOperation::Transaction);
+        let redir = catalog.plan_route(&ident("CN=node-b"), &tx_req, &fwd);
+        assert!(matches!(redir, RouteDecision::Redirect { .. }));
         assert_eq!(
-            budget_err,
-            ForwardError::BudgetExhausted {
-                required_ms: 20,
-                remaining_ms: 19,
-            }
+            ForwardCoordinator::new(fwd)
+                .execute(&redir, &tx_req, 0, 50, |_| panic!("owner must not be called"))
+                .unwrap_err(),
+            ForwardError::NotForwarded
         );
-        let metrics = coordinator.metrics();
-        assert_eq!(metrics.attempted(), 2);
-        assert_eq!(metrics.shed_hop_limit(), 1);
-        assert_eq!(metrics.shed_budget(), 1);
-        assert_eq!(metrics.succeeded(), 0);
-    }
 
-    #[test]
-    fn coordinator_sheds_overload_instead_of_cascading() {
-        let orders = collection("orders");
-        let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
-        let decision =
-            catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding());
-        let coordinator =
-            ForwardCoordinator::new(RoutingPolicy::forwarding().with_forward_in_flight_limit(1));
-        let nested = coordinator.clone();
-
-        let outcome = coordinator
-            .execute(&decision, &request, 0, 50, |_| {
-                nested.execute(&decision, &request, 0, 50, |_| "unexpected")
-            })
-            .expect("outer request holds the only forward slot");
-        let inner = outcome.response();
+        // Hop guard & budget exhaustion shedding.
+        let guarded = ForwardCoordinator::new(fwd.with_max_forward_hops(1).with_forward_per_hop_budget_ms(20));
         assert_eq!(
-            inner.as_ref().expect_err("inner request sheds"),
-            &ForwardError::Overloaded {
-                in_flight: 1,
-                limit: 1,
-            }
+            guarded
+                .execute(&fwd_decision, &safe_req, 1, 50, |_| panic!("must not call"))
+                .unwrap_err(),
+            ForwardError::HopLimitExceeded { attempted_hop: 2, max_hops: 1 }
         );
+        assert_eq!(
+            guarded
+                .execute(&fwd_decision, &safe_req, 0, 19, |_| panic!("must not call"))
+                .unwrap_err(),
+            ForwardError::BudgetExhausted { required_ms: 20, remaining_ms: 19 }
+        );
+        let gm = guarded.metrics();
+        assert_eq!((gm.attempted(), gm.shed_hop_limit(), gm.shed_budget(), gm.succeeded()), (2, 1, 1, 0));
 
-        let metrics = coordinator.metrics();
-        assert_eq!(metrics.attempted(), 2);
-        assert_eq!(metrics.succeeded(), 1);
-        assert_eq!(metrics.shed_overloaded(), 1);
-    }
-
-    #[test]
-    fn routing_hint_display_names_owner_and_epoch() {
-        let orders = collection("orders");
-        let catalog = catalog_with(range_with(&orders, 4, "CN=node-a", &["CN=node-b"]));
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Transaction);
-        let hint = catalog
-            .plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding())
-            .hint()
-            .cloned()
-            .expect("redirect carries a hint");
-        let rendered = hint.to_string();
-        assert!(rendered.contains("CN=node-a"));
-        assert!(rendered.contains("epoch 1"));
+        // Overload shedding instead of cascading.
+        let bounded = ForwardCoordinator::new(fwd.with_forward_in_flight_limit(1));
+        let nested = bounded.clone();
+        let outer = bounded
+            .execute(&fwd_decision, &safe_req, 0, 50, |_| {
+                nested.execute(&fwd_decision, &safe_req, 0, 50, |_| "unexpected")
+            })
+            .expect("outer holds sole forward slot");
+        assert_eq!(
+            outer.response().as_ref().unwrap_err(),
+            &ForwardError::Overloaded { in_flight: 1, limit: 1 }
+        );
+        let bm = bounded.metrics();
+        assert_eq!((bm.attempted(), bm.succeeded(), bm.shed_overloaded()), (2, 1, 1));
     }
 }

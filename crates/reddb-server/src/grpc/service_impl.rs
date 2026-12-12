@@ -300,14 +300,38 @@ struct PreparedWalPull {
     catchup: Option<reddb_wire::replication::CatchupModeReply>,
 }
 
+fn oldest_available_lsn(
+    primary: &crate::replication::primary::PrimaryReplication,
+) -> Option<u64> {
+    primary
+        .logical_wal_spool
+        .as_ref()
+        .and_then(|spool| spool.oldest_lsn().ok().flatten())
+        .or_else(|| primary.wal_buffer.oldest_lsn())
+}
+
+fn load_resumed_basebackup_manifest(
+    resumed_basebackup_lsn: Option<u64>,
+    file_plan: Option<&reddb_file::PrimaryReplicaFilePlan>,
+) -> Result<Option<reddb_file::PrimaryReplicaBaseBackupManifest>, Status> {
+    let (Some(checkpoint_lsn), Some(plan)) = (resumed_basebackup_lsn, file_plan) else {
+        return Ok(None);
+    };
+    let backup = reddb_file::BaseBackupPlan::new(plan.timeline, 0, checkpoint_lsn);
+    reddb_file::PrimaryReplicaBaseBackupManifest::read_from_path(plan.basebackup_path(&backup))
+        .map(Some)
+        .map_err(|err| {
+            Status::failed_precondition(format!("snapshot token basebackup is not available: {err}"))
+        })
+}
+
 async fn prepare_wal_pull(
     grpc: &GrpcRuntime,
     open: reddb_wire::replication::WalStreamOpen,
     routing_endpoints: Option<reddb_wire::routing::RoutingEndpoints>,
+    clamp_max_count: bool,
 ) -> Result<PreparedWalPull, Status> {
-    let primary = grpc.runtime.primary_replication().ok_or_else(|| {
-        Status::failed_precondition("this instance is not a replication primary")
-    })?;
+    let primary = grpc.primary_replication()?;
     let handshake = crate::replication::StreamHandshake::new(
         open.replica_id.as_deref().unwrap_or("<anonymous>"),
         open.term,
@@ -334,21 +358,21 @@ async fn prepare_wal_pull(
     }
 
     let mut since_lsn = open.since_lsn;
-    let max_count = open.max_count.min(
-        grpc.runtime
-            .db()
-            .options()
-            .replication
-            .max_batch_size
-            .max(1),
-    );
+    let max_count = if clamp_max_count {
+        open.max_count.min(
+            grpc.runtime
+                .db()
+                .options()
+                .replication
+                .max_batch_size
+                .max(1),
+        )
+    } else {
+        open.max_count
+    };
     let await_timeout_ms = open.await_timeout_ms.clamp(1, 30_000);
     let mut current_lsn = primary.current_logical_lsn();
-    let mut oldest_available_lsn = primary
-        .logical_wal_spool
-        .as_ref()
-        .and_then(|spool| spool.oldest_lsn().ok().flatten())
-        .or_else(|| primary.wal_buffer.oldest_lsn());
+    let mut oldest_available_lsn = self::oldest_available_lsn(&primary);
     let installed_snapshot_token = open.installed_snapshot_token;
     let replica_id = open.replica_id;
     let mut partial_resync = false;
@@ -401,11 +425,7 @@ async fn prepare_wal_pull(
         let timeout = std::time::Duration::from_millis(await_timeout_ms);
         primary.await_logical_lsn_after(since_lsn, timeout).await;
         current_lsn = primary.current_logical_lsn();
-        oldest_available_lsn = primary
-            .logical_wal_spool
-            .as_ref()
-            .and_then(|spool| spool.oldest_lsn().ok().flatten())
-            .or_else(|| primary.wal_buffer.oldest_lsn());
+        oldest_available_lsn = self::oldest_available_lsn(&primary);
     }
 
     let partial_resync_count = primary.partial_resync_count();
@@ -568,6 +588,204 @@ where
         .collect()
 }
 
+fn ok_payload(value: JsonValue) -> Result<Response<PayloadReply>, Status> {
+    Ok(Response::new(json_payload_reply(value)))
+}
+
+fn grpc_json_obj<const N: usize>(entries: [(&str, JsonValue); N]) -> JsonValue {
+    JsonValue::Object(entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+fn require_non_empty_name<'a>(raw: &'a str, label: &str) -> Result<&'a str, Status> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Err(Status::invalid_argument(format!("{label} cannot be empty")))
+    } else {
+        Ok(trimmed)
+    }
+}
+
+fn req_json_string(payload: &JsonValue, field: &str) -> Result<String, Status> {
+    json_string_field(payload, field)
+        .ok_or_else(|| Status::invalid_argument(format!("missing field: {field}")))
+}
+
+fn warmup_failure(kind: &str, key: &str, name: String, err: impl std::fmt::Display) -> JsonValue {
+    grpc_json_obj([
+        ("kind", JsonValue::String(kind.to_string())),
+        (key, JsonValue::String(name)),
+        ("error", JsonValue::String(err.to_string())),
+    ])
+}
+
+fn dsl_search_json(
+    result: &crate::storage::unified::dsl::QueryResult,
+    entity_types: &Option<Vec<String>>,
+    capabilities: &Option<Vec<String>>,
+) -> JsonValue {
+    let selection =
+        crate::presentation::query_view::search_selection_json(entity_types, capabilities);
+    crate::presentation::query_json::dsl_query_result_json(result, selection, |item| {
+        crate::presentation::query_json::scored_match_json(
+            item,
+            crate::presentation::entity_json::entity_json,
+        )
+    })
+}
+
+fn parse_auth_role(payload: &JsonValue) -> Result<Role, Status> {
+    let role_str = json_string_field(payload, "role").unwrap_or_else(|| "read".to_string());
+    Role::from_str(&role_str).ok_or_else(|| Status::invalid_argument(format!("invalid role: {role_str}")))
+}
+
+fn insert_default_ttl(map: &mut Map<String, JsonValue>, default_ttl_ms: Option<u64>) {
+    if let Some(ms) = default_ttl_ms {
+        map.insert("default_ttl_ms".into(), JsonValue::Number(ms as f64));
+        map.insert(
+            "default_ttl".into(),
+            JsonValue::String(crate::application::ttl_payload::format_ttl_ms(ms)),
+        );
+    }
+}
+
+impl GrpcRuntime {
+    fn primary_replication(
+        &self,
+    ) -> Result<Arc<crate::replication::primary::PrimaryReplication>, Status> {
+        self.runtime.primary_replication().ok_or_else(|| {
+            Status::failed_precondition("this instance is not a replication primary")
+        })
+    }
+    fn index_name_op<'a, F>(
+        &'a self,
+        request: Request<IndexNameRequest>,
+        op: F,
+    ) -> Result<Response<PayloadReply>, Status>
+    where
+        F: FnOnce(&AdminUseCases<'a, RedDBRuntime>, &str) -> RedDBResult<crate::PhysicalIndexState>,
+    {
+        let raw = request.into_inner().name;
+        let name = require_non_empty_name(&raw, "index name")?;
+        let index = op(&self.admin_use_cases(), name).map_err(to_status)?;
+        ok_payload(crate::presentation::admin_json::index_json(&index))
+    }
+
+    fn graph_projection_name_op<'a, F>(
+        &'a self,
+        request: Request<IndexNameRequest>,
+        op: F,
+    ) -> Result<Response<PayloadReply>, Status>
+    where
+        F: FnOnce(
+            &AdminUseCases<'a, RedDBRuntime>,
+            &str,
+        ) -> RedDBResult<crate::PhysicalGraphProjection>,
+    {
+        let raw = request.into_inner().name;
+        let name = require_non_empty_name(&raw, "graph projection name")?;
+        let projection = op(&self.admin_use_cases(), name).map_err(to_status)?;
+        ok_payload(crate::presentation::admin_json::graph_projection_json(&projection))
+    }
+
+    fn analytics_job_op<'a, F>(
+        &'a self,
+        request: Request<JsonPayloadRequest>,
+        op: F,
+    ) -> Result<Response<PayloadReply>, Status>
+    where
+        F: FnOnce(
+            &AdminUseCases<'a, RedDBRuntime>,
+            String,
+            Option<String>,
+            BTreeMap<String, String>,
+        ) -> RedDBResult<crate::PhysicalAnalyticsJob>,
+    {
+        let payload = parse_json_payload(&request.into_inner().payload_json)?;
+        let input = crate::application::admin_payload::parse_analytics_job_mutation_input(&payload)
+            .map_err(to_status)?;
+        let job = op(&self.admin_use_cases(), input.kind, input.projection, input.metadata)
+            .map_err(to_status)?;
+        ok_payload(analytics_job_json(&job))
+    }
+
+    fn run_graph_analytics<T, F, R>(
+        &self,
+        kind: &str,
+        projection_name: Option<String>,
+        metadata: BTreeMap<String, String>,
+        run: F,
+        render: R,
+    ) -> Result<Response<PayloadReply>, Status>
+    where
+        F: FnOnce() -> RedDBResult<T>,
+        R: FnOnce(&T) -> JsonValue,
+    {
+        self.start_graph_analytics_job(kind, projection_name.clone(), metadata.clone())?;
+        let result = match run() {
+            Ok(result) => result,
+            Err(err) => {
+                let _ = self.fail_graph_analytics_job(kind, projection_name, metadata);
+                return Err(to_status(err));
+            }
+        };
+        self.complete_graph_analytics_job(kind, projection_name, metadata)?;
+        ok_payload(render(&result))
+    }
+
+    async fn spawn_write_reply<Req, Rep, F>(
+        &self,
+        request: Request<Req>,
+        f: F,
+    ) -> Result<Response<Rep>, Status>
+    where
+        Req: Send + 'static,
+        Rep: Send + 'static,
+        F: FnOnce(&GrpcRuntime, Req) -> Result<Rep, Status> + Send + 'static,
+    {
+        let request = request.into_inner();
+        let rt = self.clone();
+        let reply = grpc_spawn_blocking(&self.runtime, move || f(&rt, request)).await??;
+        self.enforce_commit_policy_after_write()?;
+        Ok(Response::new(reply))
+    }
+
+    fn require_auth_enabled(&self) -> Result<(), Status> {
+        if self.auth_store.is_enabled() {
+            Ok(())
+        } else {
+            Err(Status::failed_precondition("authentication is disabled"))
+        }
+    }
+
+    fn require_auth_identity<T>(
+        &self,
+        request: &Request<T>,
+    ) -> Result<(crate::auth::UserId, Role), Status> {
+        self.require_auth_enabled()?;
+        grpc_request_identity(request)
+            .ok_or_else(|| Status::unauthenticated("authentication required"))
+    }
+
+    fn require_user_lifecycle(
+        &self,
+        actor: &crate::auth::UserId,
+        actor_role: Role,
+        action: &str,
+        target: &crate::auth::UserId,
+    ) -> Result<(), Status> {
+        if self
+            .auth_store
+            .check_user_lifecycle_authz(actor, actor_role, action, target)
+        {
+            Ok(())
+        } else {
+            Err(Status::permission_denied(format!(
+                "policy denied {action} on user:{target}"
+            )))
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl RedDb for GrpcRuntime {
     type KvWatchStream =
@@ -662,18 +880,8 @@ impl RedDb for GrpcRuntime {
         )))
     }
 
-    async fn ready(&self, _request: Request<Empty>) -> Result<Response<HealthReply>, Status> {
-        let report = self.native_use_cases().health();
-        Ok(Response::new(HealthReply {
-            healthy: report.is_healthy(),
-            state: match report.state {
-                HealthState::Healthy => "healthy",
-                HealthState::Degraded => "degraded",
-                HealthState::Unhealthy => "unhealthy",
-            }
-            .to_string(),
-            checked_at_unix_ms: report.checked_at_unix_ms as u64,
-        }))
+    async fn ready(&self, request: Request<Empty>) -> Result<Response<HealthReply>, Status> {
+        self.health(request).await
     }
 
     async fn catalog_readiness(
@@ -753,33 +961,27 @@ impl RedDb for GrpcRuntime {
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
         let catalog = self.runtime.catalog();
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::catalog_json::catalog_collection_readiness_json(
-                &catalog.collections,
-            ),
-        )))
+        ok_payload(crate::presentation::catalog_json::catalog_collection_readiness_json(
+            &catalog.collections,
+        ))
     }
 
     async fn collection_attention(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::catalog_json::catalog_collection_attention_json(
-                &self.runtime.collection_attention(),
-            ),
-        )))
+        ok_payload(crate::presentation::catalog_json::catalog_collection_attention_json(
+            &self.runtime.collection_attention(),
+        ))
     }
 
     async fn catalog_attention_summary(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::catalog_json::catalog_attention_summary_json(
-                &self.runtime.catalog_attention_summary(),
-            ),
-        )))
+        ok_payload(crate::presentation::catalog_json::catalog_attention_summary_json(
+            &self.runtime.catalog_attention_summary(),
+        ))
     }
 
     async fn serverless_attach(
@@ -877,15 +1079,9 @@ impl RedDb for GrpcRuntime {
         if !dry_run {
             for name in &plan.indexes {
                 match self.admin_use_cases().warmup_index(name) {
-                    Ok(index) => {
-                        ready_indexes.push(crate::presentation::admin_json::index_json(&index))
-                    }
+                    Ok(index) => ready_indexes.push(crate::presentation::admin_json::index_json(&index)),
                     Err(err) => {
-                        let mut failure = Map::new();
-                        failure.insert("kind".to_string(), JsonValue::String("index".to_string()));
-                        failure.insert("name".to_string(), JsonValue::String(name.clone()));
-                        failure.insert("error".to_string(), JsonValue::String(err.to_string()));
-                        let failure = JsonValue::Object(failure);
+                        let failure = warmup_failure("index", "name", name.clone(), err);
                         failed_indexes.push(failure.clone());
                         failures.push(failure);
                     }
@@ -893,37 +1089,19 @@ impl RedDb for GrpcRuntime {
             }
 
             for name in &plan.graph_projections {
-                if let Err(err) = self
-                    .admin_use_cases()
-                    .mark_graph_projection_materializing(name)
-                {
-                    let mut failure = Map::new();
-                    failure.insert(
-                        "kind".to_string(),
-                        JsonValue::String("graph_projection".to_string()),
-                    );
-                    failure.insert("name".to_string(), JsonValue::String(name.clone()));
-                    failure.insert("error".to_string(), JsonValue::String(err.to_string()));
-                    let failure = JsonValue::Object(failure);
+                if let Err(err) = self.admin_use_cases().mark_graph_projection_materializing(name) {
+                    let failure = warmup_failure("graph_projection", "name", name.clone(), err);
                     failed_graph.push(failure.clone());
                     failures.push(failure);
                     continue;
                 }
-
                 match self.admin_use_cases().materialize_graph_projection(name) {
                     Ok(projection) => ready_graph.push(
                         crate::presentation::admin_json::graph_projection_json(&projection),
                     ),
                     Err(err) => {
                         let _ = self.admin_use_cases().fail_graph_projection(name);
-                        let mut failure = Map::new();
-                        failure.insert(
-                            "kind".to_string(),
-                            JsonValue::String("graph_projection".to_string()),
-                        );
-                        failure.insert("name".to_string(), JsonValue::String(name.clone()));
-                        failure.insert("error".to_string(), JsonValue::String(err.to_string()));
-                        let failure = JsonValue::Object(failure);
+                        let failure = warmup_failure("graph_projection", "name", name.clone(), err);
                         failed_graph.push(failure.clone());
                         failures.push(failure);
                     }
@@ -942,20 +1120,11 @@ impl RedDb for GrpcRuntime {
                 ) {
                     Ok(job) => ready_jobs.push(analytics_job_json(&job)),
                     Err(err) => {
-                        let mut failure = Map::new();
-                        failure.insert(
-                            "kind".to_string(),
-                            JsonValue::String("analytics_job".to_string()),
-                        );
-                        failure.insert(
-                            "id".to_string(),
-                            JsonValue::String(match &job.projection {
-                                Some(projection) => format!("{}:{}", job.kind, projection),
-                                None => job.kind.clone(),
-                            }),
-                        );
-                        failure.insert("error".to_string(), JsonValue::String(err.to_string()));
-                        let failure = JsonValue::Object(failure);
+                        let job_id = match &job.projection {
+                            Some(projection) => format!("{}:{projection}", job.kind),
+                            None => job.kind.clone(),
+                        };
+                        let failure = warmup_failure("analytics_job", "id", job_id, err);
                         failed_jobs.push(failure.clone());
                         failures.push(failure);
                     }
@@ -965,106 +1134,64 @@ impl RedDb for GrpcRuntime {
             if plan.includes_native_artifacts {
                 match self.native_use_cases().warmup_vector_artifacts() {
                     Ok(batch) => {
-                        native_artifacts = Some(JsonValue::Object({
-                            let mut object = Map::new();
-                            object.insert(
-                                "status".to_string(),
-                                JsonValue::String("executed".to_string()),
-                            );
-                            object.insert(
-                            "batch".to_string(),
-                            crate::presentation::native_state_json::native_vector_artifact_batch_json(
-                                &batch,
+                        native_artifacts = Some(grpc_json_obj([
+                            ("status", JsonValue::String("executed".to_string())),
+                            (
+                                "batch",
+                                crate::presentation::native_state_json::native_vector_artifact_batch_json(&batch),
                             ),
-                        );
-                            object
-                        }));
+                        ]));
                     }
                     Err(err) => {
-                        let mut failure = Map::new();
-                        failure.insert(
-                            "kind".to_string(),
-                            JsonValue::String("native_artifacts".to_string()),
-                        );
-                        failure.insert("error".to_string(), JsonValue::String(err.to_string()));
-                        let failure = JsonValue::Object(failure);
-                        failures.push(failure);
+                        let err_str = err.to_string();
+                        failures.push(crate::json!({ "kind": "native_artifacts", "error": err_str }));
                     }
                 };
             }
         }
 
         if native_artifacts.is_none() && plan.includes_native_artifacts {
-            let status = if dry_run { "not_executed" } else { "failed" };
-            native_artifacts = Some(JsonValue::Object({
-                let mut object = Map::new();
-                object.insert("status".to_string(), JsonValue::String(status.to_string()));
-                object.insert(
-                    "error".to_string(),
-                    JsonValue::String(if dry_run {
-                        "dry_run".to_string()
-                    } else {
-                        "warmup failed".to_string()
-                    }),
-                );
-                object
-            }));
+            let (status, error) = if dry_run {
+                ("not_executed", "dry_run")
+            } else {
+                ("failed", "warmup failed")
+            };
+            native_artifacts = Some(crate::json!({ "status": status, "error": error }));
         }
 
-        let mut object = Map::new();
-        object.insert("dry_run".to_string(), JsonValue::Bool(dry_run));
-        object.insert("force".to_string(), JsonValue::Bool(force));
-        object.insert(
-            "plan".to_string(),
-            crate::presentation::serverless_json::serverless_warmup_plan_json(&plan),
-        );
-        object.insert(
-            "results".to_string(),
-            JsonValue::Object({
-                let mut object = Map::new();
-                object.insert("indexes_ready".to_string(), JsonValue::Array(ready_indexes));
-                object.insert(
-                    "indexes_failed".to_string(),
-                    JsonValue::Array(failed_indexes),
-                );
-                object.insert(
-                    "graph_projections_ready".to_string(),
-                    JsonValue::Array(ready_graph),
-                );
-                object.insert(
-                    "graph_projections_failed".to_string(),
-                    JsonValue::Array(failed_graph),
-                );
-                object.insert(
-                    "analytics_jobs_queued".to_string(),
-                    JsonValue::Array(ready_jobs),
-                );
-                object.insert(
-                    "analytics_jobs_failed".to_string(),
-                    JsonValue::Array(failed_jobs),
-                );
-                object.insert(
-                    "native_artifacts".to_string(),
-                    native_artifacts.unwrap_or(JsonValue::Null),
-                );
-                object
-            }),
-        );
-        object.insert(
-            "readiness".to_string(),
-            grpc_serverless_readiness_summary_to_json(
-                query_ready,
-                write_ready,
-                repair_ready,
-                &self.native_use_cases().health(),
-                &self.native_use_cases().physical_authority_status(),
+        let results = grpc_json_obj([
+            ("indexes_ready", JsonValue::Array(ready_indexes)),
+            ("indexes_failed", JsonValue::Array(failed_indexes)),
+            ("graph_projections_ready", JsonValue::Array(ready_graph)),
+            ("graph_projections_failed", JsonValue::Array(failed_graph)),
+            ("analytics_jobs_queued", JsonValue::Array(ready_jobs)),
+            ("analytics_jobs_failed", JsonValue::Array(failed_jobs)),
+            ("native_artifacts", native_artifacts.unwrap_or(JsonValue::Null)),
+        ]);
+        let mut object = Map::from([
+            ("dry_run".to_string(), JsonValue::Bool(dry_run)),
+            ("force".to_string(), JsonValue::Bool(force)),
+            (
+                "plan".to_string(),
+                crate::presentation::serverless_json::serverless_warmup_plan_json(&plan),
             ),
-        );
-        object.insert("ok".to_string(), JsonValue::Bool(failures.is_empty()));
+            ("results".to_string(), results),
+            (
+                "readiness".to_string(),
+                grpc_serverless_readiness_summary_to_json(
+                    query_ready,
+                    write_ready,
+                    repair_ready,
+                    &self.native_use_cases().health(),
+                    &self.native_use_cases().physical_authority_status(),
+                ),
+            ),
+            ("ok".to_string(), JsonValue::Bool(failures.is_empty())),
+        ]);
         if !failures.is_empty() {
             object.insert("failures".to_string(), JsonValue::Array(failures));
         }
-        Ok(Response::new(json_payload_reply(JsonValue::Object(object))))
+        ok_payload(JsonValue::Object(object))
     }
 
     async fn serverless_reclaim(
@@ -1076,8 +1203,7 @@ impl RedDb for GrpcRuntime {
         let operations =
             grpc_parse_serverless_reclaim_operations(&payload).map_err(Status::invalid_argument)?;
         let readiness = self.native_use_cases().readiness();
-        let repair_ready = readiness.repair_serverless;
-        if !dry_run && !operations.is_empty() && !repair_ready {
+        if !dry_run && !operations.is_empty() && !readiness.repair_serverless {
             return Err(Status::failed_precondition(
                 "reclaim precondition not met: repair",
             ));
@@ -1085,129 +1211,75 @@ impl RedDb for GrpcRuntime {
 
         let mut executed = Vec::new();
         let mut failures = Vec::new();
-
         if !dry_run {
             for operation in &operations {
-                let mut result = Map::new();
-                result.insert(
-                    "operation".to_string(),
-                    JsonValue::String(operation.clone()),
-                );
-                match operation.as_str() {
-                    "maintenance" => match self.native_use_cases().run_maintenance() {
-                        Ok(()) => {
-                            result.insert("ok".to_string(), JsonValue::Bool(true));
-                        }
-                        Err(err) => {
-                            result.insert("ok".to_string(), JsonValue::Bool(false));
-                            result.insert("error".to_string(), JsonValue::String(err.to_string()));
-                            failures.push(format!("{operation}: {}", err));
-                        }
-                    },
-                    "retention" => match self.native_use_cases().apply_retention_policy() {
-                        Ok(()) => {
-                            result.insert("ok".to_string(), JsonValue::Bool(true));
-                        }
-                        Err(err) => {
-                            result.insert("ok".to_string(), JsonValue::Bool(false));
-                            result.insert("error".to_string(), JsonValue::String(err.to_string()));
-                            failures.push(format!("{operation}: {}", err));
-                        }
-                    },
-                    "checkpoint" => match self.native_use_cases().checkpoint() {
-                        Ok(()) => {
-                            result.insert("ok".to_string(), JsonValue::Bool(true));
-                        }
-                        Err(err) => {
-                            result.insert("ok".to_string(), JsonValue::Bool(false));
-                            result.insert("error".to_string(), JsonValue::String(err.to_string()));
-                            failures.push(format!("{operation}: {}", err));
-                        }
-                    },
-                    "ec_consolidate" => match self.runtime.db().ec_consolidate_all() {
+                let outcome: Option<Result<Option<u64>, String>> = match operation.as_str() {
+                    "maintenance" => Some(self.native_use_cases().run_maintenance().map(|()| None).map_err(|e| e.to_string())),
+                    "retention" => Some(self.native_use_cases().apply_retention_policy().map(|()| None).map_err(|e| e.to_string())),
+                    "checkpoint" => Some(self.native_use_cases().checkpoint().map(|()| None).map_err(|e| e.to_string())),
+                    "ec_consolidate" => Some(self.runtime.db().ec_consolidate_all().map(Some).map_err(|e| e.to_string())),
+                    _ => None,
+                };
+                let mut result = Map::from([("operation".to_string(), JsonValue::String(operation.clone()))]);
+                if let Some(res) = outcome {
+                    match res {
                         Ok(applied) => {
                             result.insert("ok".to_string(), JsonValue::Bool(true));
-                            result.insert(
-                                "transactions_applied".to_string(),
-                                JsonValue::Number(applied as f64),
-                            );
+                            if let Some(applied) = applied {
+                                result.insert("transactions_applied".to_string(), JsonValue::Number(applied as f64));
+                            }
                         }
                         Err(err) => {
                             result.insert("ok".to_string(), JsonValue::Bool(false));
-                            result.insert("error".to_string(), JsonValue::String(err.to_string()));
-                            failures.push(format!("{operation}: {}", err));
+                            result.insert("error".to_string(), JsonValue::String(err.clone()));
+                            failures.push(format!("{operation}: {err}"));
                         }
-                    },
-                    _ => {}
+                    }
                 }
                 executed.push(JsonValue::Object(result));
             }
         }
 
-        let mut object = Map::new();
-        object.insert("dry_run".to_string(), JsonValue::Bool(dry_run));
-        object.insert(
-            "operations".to_string(),
-            JsonValue::Array(
-                operations
-                    .iter()
-                    .map(|op| JsonValue::String(op.clone()))
-                    .collect(),
+        let results = if dry_run {
+            crate::json!({ "status": "not_executed" })
+        } else {
+            grpc_json_obj([
+                ("executed", JsonValue::Array(executed)),
+                ("failure_count", JsonValue::Number(failures.len() as f64)),
+            ])
+        };
+        ok_payload(grpc_json_obj([
+            ("dry_run", JsonValue::Bool(dry_run)),
+            ("operations", JsonValue::Array(operations.into_iter().map(JsonValue::String).collect())),
+            ("results", results),
+            (
+                "readiness",
+                grpc_serverless_readiness_summary_to_json(
+                    readiness.query_serverless,
+                    readiness.write_serverless,
+                    readiness.repair_serverless,
+                    &self.native_use_cases().health(),
+                    &self.native_use_cases().physical_authority_status(),
+                ),
             ),
-        );
-        object.insert(
-            "results".to_string(),
-            JsonValue::Object({
-                let mut object = Map::new();
-                if dry_run {
-                    object.insert(
-                        "status".to_string(),
-                        JsonValue::String("not_executed".to_string()),
-                    );
-                } else {
-                    object.insert("executed".to_string(), JsonValue::Array(executed));
-                    object.insert(
-                        "failure_count".to_string(),
-                        JsonValue::Number(failures.len() as f64),
-                    );
-                }
-                object
-            }),
-        );
-        object.insert(
-            "readiness".to_string(),
-            grpc_serverless_readiness_summary_to_json(
-                readiness.query_serverless,
-                readiness.write_serverless,
-                readiness.repair_serverless,
-                &self.native_use_cases().health(),
-                &self.native_use_cases().physical_authority_status(),
-            ),
-        );
-        object.insert("ok".to_string(), JsonValue::Bool(failures.is_empty()));
-        Ok(Response::new(json_payload_reply(JsonValue::Object(object))))
+            ("ok", JsonValue::Bool(failures.is_empty())),
+        ]))
     }
     async fn catalog_consistency(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::catalog_json::catalog_consistency_json(
-                &self.runtime.catalog_consistency_report(),
-            ),
-        )))
+        ok_payload(crate::presentation::catalog_json::catalog_consistency_json(
+            &self.runtime.catalog_consistency_report(),
+        ))
     }
 
     async fn physical_metadata(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let metadata = self
-            .native_use_cases()
-            .physical_metadata()
-            .map_err(to_status)?;
-        let payload =
-            json_to_string(&metadata.to_json_value()).unwrap_or_else(|_| "{}".to_string());
+        let metadata = self.native_use_cases().physical_metadata().map_err(to_status)?;
+        let payload = json_to_string(&metadata.to_json_value()).unwrap_or_else(|_| "{}".to_string());
         Ok(Response::new(PayloadReply { ok: true, payload }))
     }
 
@@ -1216,143 +1288,100 @@ impl RedDb for GrpcRuntime {
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
         let header = self.native_use_cases().native_header().map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::native_json::native_header_json(header),
-        )))
+        ok_payload(crate::presentation::native_json::native_header_json(header))
     }
 
     async fn native_collection_roots(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let roots = self
-            .native_use_cases()
-            .native_collection_roots()
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::native_json::collection_roots_json(&roots),
-        )))
+        let roots = self.native_use_cases().native_collection_roots().map_err(to_status)?;
+        ok_payload(crate::presentation::native_json::collection_roots_json(&roots))
     }
 
     async fn native_manifest_summary(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let summary = self
-            .native_use_cases()
-            .native_manifest_summary()
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::native_json::native_manifest_summary_json(&summary),
-        )))
+        let summary = self.native_use_cases().native_manifest_summary().map_err(to_status)?;
+        ok_payload(crate::presentation::native_json::native_manifest_summary_json(&summary))
     }
 
     async fn native_registry_summary(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let summary = self
-            .native_use_cases()
-            .native_registry_summary()
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::ops_json::native_registry_summary_json(&summary),
-        )))
+        let summary = self.native_use_cases().native_registry_summary().map_err(to_status)?;
+        ok_payload(crate::presentation::ops_json::native_registry_summary_json(&summary))
     }
 
     async fn native_recovery_summary(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let summary = self
-            .native_use_cases()
-            .native_recovery_summary()
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::native_state_json::native_recovery_summary_json(&summary),
-        )))
+        let summary = self.native_use_cases().native_recovery_summary().map_err(to_status)?;
+        ok_payload(crate::presentation::native_state_json::native_recovery_summary_json(&summary))
     }
 
     async fn native_catalog_summary(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let summary = self
-            .native_use_cases()
-            .native_catalog_summary()
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::native_state_json::native_catalog_summary_json(&summary),
-        )))
+        let summary = self.native_use_cases().native_catalog_summary().map_err(to_status)?;
+        ok_payload(crate::presentation::native_state_json::native_catalog_summary_json(&summary))
     }
 
     async fn native_metadata_state_summary(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let summary = self
-            .native_use_cases()
-            .native_metadata_state_summary()
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
+        let summary = self.native_use_cases().native_metadata_state_summary().map_err(to_status)?;
+        ok_payload(
             crate::presentation::native_state_json::native_metadata_state_summary_json(&summary),
-        )))
+        )
     }
 
     async fn physical_authority(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::ops_json::physical_authority_status_json(
-                &self.native_use_cases().physical_authority_status(),
-            ),
-        )))
+        ok_payload(crate::presentation::ops_json::physical_authority_status_json(
+            &self.native_use_cases().physical_authority_status(),
+        ))
     }
 
     async fn native_physical_state(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let state = self
-            .native_use_cases()
-            .native_physical_state()
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::native_state_json::native_physical_state_json(
-                &state,
-                crate::presentation::native_json::native_header_json,
-                crate::presentation::native_json::collection_roots_json,
-                crate::presentation::native_json::native_manifest_summary_json,
-                crate::presentation::ops_json::native_registry_summary_json,
-            ),
-        )))
+        let state = self.native_use_cases().native_physical_state().map_err(to_status)?;
+        ok_payload(crate::presentation::native_state_json::native_physical_state_json(
+            &state,
+            crate::presentation::native_json::native_header_json,
+            crate::presentation::native_json::collection_roots_json,
+            crate::presentation::native_json::native_manifest_summary_json,
+            crate::presentation::ops_json::native_registry_summary_json,
+        ))
     }
 
     async fn native_vector_artifacts(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let summaries = self
-            .native_use_cases()
-            .native_vector_artifact_pages()
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
+        let summaries = self.native_use_cases().native_vector_artifact_pages().map_err(to_status)?;
+        ok_payload(
             crate::presentation::native_state_json::native_vector_artifact_pages_json(&summaries),
-        )))
+        )
     }
 
     async fn inspect_native_vector_artifacts(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let batch = self
-            .native_use_cases()
-            .inspect_vector_artifacts()
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
+        let batch = self.native_use_cases().inspect_vector_artifacts().map_err(to_status)?;
+        ok_payload(
             crate::presentation::native_state_json::native_vector_artifact_batch_json(&batch),
-        )))
+        )
     }
 
     async fn inspect_native_vector_artifact(
@@ -1367,24 +1396,19 @@ impl RedDb for GrpcRuntime {
                 artifact_kind: none_if_empty(&request.artifact_kind).map(str::to_string),
             })
             .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
+        ok_payload(
             crate::presentation::native_state_json::native_vector_artifact_inspection_json(
                 &artifact,
             ),
-        )))
+        )
     }
 
     async fn native_header_repair_policy(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let policy = self
-            .native_use_cases()
-            .native_header_repair_policy()
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::native_json::repair_policy_json(&policy),
-        )))
+        let policy = self.native_use_cases().native_header_repair_policy().map_err(to_status)?;
+        ok_payload(crate::presentation::native_json::repair_policy_json(&policy))
     }
 
     async fn repair_native_header(
@@ -1413,24 +1437,21 @@ impl RedDb for GrpcRuntime {
                 artifact_kind: none_if_empty(&request.artifact_kind).map(str::to_string),
             })
             .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
+        ok_payload(
             crate::presentation::native_state_json::native_vector_artifact_inspection_json(
                 &artifact,
             ),
-        )))
+        )
     }
 
     async fn warmup_native_vector_artifacts(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let batch = self
-            .native_use_cases()
-            .warmup_vector_artifacts()
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
+        let batch = self.native_use_cases().warmup_vector_artifacts().map_err(to_status)?;
+        ok_payload(
             crate::presentation::native_state_json::native_vector_artifact_batch_json(&batch),
-        )))
+        )
     }
 
     async fn repair_native_physical_state(
@@ -1550,36 +1571,25 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<CollectionRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let request = request.into_inner();
-        let indexes = match none_if_empty(&request.collection) {
-            Some(collection) => self.runtime.indexes_for_collection(collection),
-            None => self.runtime.indexes(),
-        };
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::admin_json::indexes_json(&indexes),
-        )))
+        self.indexes(request).await
     }
 
     async fn index_statuses(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::catalog_json::catalog_index_statuses_json(
-                &self.runtime.index_statuses(),
-            ),
-        )))
+        ok_payload(crate::presentation::catalog_json::catalog_index_statuses_json(
+            &self.runtime.index_statuses(),
+        ))
     }
 
     async fn index_attention(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::catalog_json::catalog_index_attention_json(
-                &self.runtime.index_attention(),
-            ),
-        )))
+        ok_payload(crate::presentation::catalog_json::catalog_index_attention_json(
+            &self.runtime.index_attention(),
+        ))
     }
 
     async fn set_index_enabled(
@@ -1587,101 +1597,44 @@ impl RedDb for GrpcRuntime {
         request: Request<IndexToggleRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
         let request = request.into_inner();
-        if request.name.trim().is_empty() {
-            return Err(Status::invalid_argument("index name cannot be empty"));
-        }
-        let index = self
-            .admin_use_cases()
-            .set_index_enabled(request.name.trim(), request.enabled)
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::admin_json::index_json(&index),
-        )))
+        let name = require_non_empty_name(&request.name, "index name")?;
+        let index = self.admin_use_cases().set_index_enabled(name, request.enabled).map_err(to_status)?;
+        ok_payload(crate::presentation::admin_json::index_json(&index))
     }
 
     async fn mark_index_building(
         &self,
         request: Request<IndexNameRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let request = request.into_inner();
-        if request.name.trim().is_empty() {
-            return Err(Status::invalid_argument("index name cannot be empty"));
-        }
-        let index = self
-            .admin_use_cases()
-            .mark_index_building(request.name.trim())
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::admin_json::index_json(&index),
-        )))
+        self.index_name_op(request, AdminUseCases::mark_index_building)
     }
 
     async fn mark_index_ready(
         &self,
         request: Request<IndexNameRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let request = request.into_inner();
-        if request.name.trim().is_empty() {
-            return Err(Status::invalid_argument("index name cannot be empty"));
-        }
-        let index = self
-            .admin_use_cases()
-            .mark_index_ready(request.name.trim())
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::admin_json::index_json(&index),
-        )))
+        self.index_name_op(request, AdminUseCases::mark_index_ready)
     }
 
     async fn fail_index(
         &self,
         request: Request<IndexNameRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let request = request.into_inner();
-        if request.name.trim().is_empty() {
-            return Err(Status::invalid_argument("index name cannot be empty"));
-        }
-        let index = self
-            .admin_use_cases()
-            .fail_index(request.name.trim())
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::admin_json::index_json(&index),
-        )))
+        self.index_name_op(request, AdminUseCases::fail_index)
     }
 
     async fn mark_index_stale(
         &self,
         request: Request<IndexNameRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let request = request.into_inner();
-        if request.name.trim().is_empty() {
-            return Err(Status::invalid_argument("index name cannot be empty"));
-        }
-        let index = self
-            .admin_use_cases()
-            .mark_index_stale(request.name.trim())
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::admin_json::index_json(&index),
-        )))
+        self.index_name_op(request, AdminUseCases::mark_index_stale)
     }
 
     async fn warmup_index(
         &self,
         request: Request<IndexNameRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let request = request.into_inner();
-        if request.name.trim().is_empty() {
-            return Err(Status::invalid_argument("index name cannot be empty"));
-        }
-        let index = self
-            .admin_use_cases()
-            .warmup_index(request.name.trim())
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::admin_json::index_json(&index),
-        )))
+        self.index_name_op(request, AdminUseCases::warmup_index)
     }
 
     async fn rebuild_indexes(
@@ -1702,9 +1655,7 @@ impl RedDb for GrpcRuntime {
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
         let projections = self.runtime.graph_projections().map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::admin_json::graph_projections_json(&projections),
-        )))
+        ok_payload(crate::presentation::admin_json::graph_projections_json(&projections))
     }
 
     async fn declared_graph_projections(
@@ -1718,33 +1669,31 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::admin_json::graph_projections_json(
-                &self.runtime.operational_graph_projections(),
-            ),
-        )))
+        ok_payload(crate::presentation::admin_json::graph_projections_json(
+            &self.runtime.operational_graph_projections(),
+        ))
     }
 
     async fn graph_projection_statuses(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        Ok(Response::new(json_payload_reply(
+        ok_payload(
             crate::presentation::catalog_json::catalog_graph_projection_statuses_json(
                 &self.runtime.graph_projection_statuses(),
             ),
-        )))
+        )
     }
 
     async fn graph_projection_attention(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        Ok(Response::new(json_payload_reply(
+        ok_payload(
             crate::presentation::catalog_json::catalog_graph_projection_attention_json(
                 &self.runtime.graph_projection_attention(),
             ),
-        )))
+        )
     }
 
     async fn save_graph_projection(
@@ -1777,180 +1726,87 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<IndexNameRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let request = request.into_inner();
-        if request.name.trim().is_empty() {
-            return Err(Status::invalid_argument(
-                "graph projection name cannot be empty",
-            ));
-        }
-        self.admin_use_cases()
-            .mark_graph_projection_materializing(request.name.trim())
-            .map_err(to_status)?;
-        let projection = match self
-            .admin_use_cases()
-            .materialize_graph_projection(request.name.trim())
-        {
+        let raw = request.into_inner().name;
+        let name = require_non_empty_name(&raw, "graph projection name")?;
+        self.admin_use_cases().mark_graph_projection_materializing(name).map_err(to_status)?;
+        let projection = match self.admin_use_cases().materialize_graph_projection(name) {
             Ok(projection) => projection,
             Err(err) => {
-                let _ = self
-                    .admin_use_cases()
-                    .fail_graph_projection(request.name.trim());
+                let _ = self.admin_use_cases().fail_graph_projection(name);
                 return Err(to_status(err));
             }
         };
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::admin_json::graph_projection_json(&projection),
-        )))
+        ok_payload(crate::presentation::admin_json::graph_projection_json(&projection))
     }
 
     async fn mark_graph_projection_materializing(
         &self,
         request: Request<IndexNameRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let request = request.into_inner();
-        if request.name.trim().is_empty() {
-            return Err(Status::invalid_argument(
-                "graph projection name cannot be empty",
-            ));
-        }
-        let projection = self
-            .admin_use_cases()
-            .mark_graph_projection_materializing(request.name.trim())
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::admin_json::graph_projection_json(&projection),
-        )))
+        self.graph_projection_name_op(request, AdminUseCases::mark_graph_projection_materializing)
     }
 
     async fn fail_graph_projection(
         &self,
         request: Request<IndexNameRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let request = request.into_inner();
-        if request.name.trim().is_empty() {
-            return Err(Status::invalid_argument(
-                "graph projection name cannot be empty",
-            ));
-        }
-        let projection = self
-            .admin_use_cases()
-            .fail_graph_projection(request.name.trim())
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::admin_json::graph_projection_json(&projection),
-        )))
+        self.graph_projection_name_op(request, AdminUseCases::fail_graph_projection)
     }
 
     async fn mark_graph_projection_stale(
         &self,
         request: Request<IndexNameRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let request = request.into_inner();
-        if request.name.trim().is_empty() {
-            return Err(Status::invalid_argument(
-                "graph projection name cannot be empty",
-            ));
-        }
-        let projection = self
-            .admin_use_cases()
-            .mark_graph_projection_stale(request.name.trim())
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::admin_json::graph_projection_json(&projection),
-        )))
+        self.graph_projection_name_op(request, AdminUseCases::mark_graph_projection_stale)
     }
 
     async fn save_analytics_job(
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let input = crate::application::admin_payload::parse_analytics_job_mutation_input(&payload)
-            .map_err(to_status)?;
-        let job = self
-            .admin_use_cases()
-            .save_analytics_job(input.kind, input.projection, input.metadata)
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(analytics_job_json(&job))))
+        self.analytics_job_op(request, AdminUseCases::save_analytics_job)
     }
 
     async fn queue_analytics_job(
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let input = crate::application::admin_payload::parse_analytics_job_mutation_input(&payload)
-            .map_err(to_status)?;
-        let job = self
-            .admin_use_cases()
-            .queue_analytics_job(input.kind, input.projection, input.metadata)
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(analytics_job_json(&job))))
+        self.analytics_job_op(request, AdminUseCases::queue_analytics_job)
     }
 
     async fn start_analytics_job(
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let input = crate::application::admin_payload::parse_analytics_job_mutation_input(&payload)
-            .map_err(to_status)?;
-        let job = self
-            .admin_use_cases()
-            .start_analytics_job(input.kind, input.projection, input.metadata)
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(analytics_job_json(&job))))
+        self.analytics_job_op(request, AdminUseCases::start_analytics_job)
     }
 
     async fn complete_analytics_job(
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let input = crate::application::admin_payload::parse_analytics_job_mutation_input(&payload)
-            .map_err(to_status)?;
-        let job = self
-            .admin_use_cases()
-            .complete_analytics_job(input.kind, input.projection, input.metadata)
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(analytics_job_json(&job))))
+        self.analytics_job_op(request, AdminUseCases::complete_analytics_job)
     }
 
     async fn fail_analytics_job(
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let input = crate::application::admin_payload::parse_analytics_job_mutation_input(&payload)
-            .map_err(to_status)?;
-        let job = self
-            .admin_use_cases()
-            .fail_analytics_job(input.kind, input.projection, input.metadata)
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(analytics_job_json(&job))))
+        self.analytics_job_op(request, AdminUseCases::fail_analytics_job)
     }
 
     async fn mark_analytics_job_stale(
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let input = crate::application::admin_payload::parse_analytics_job_mutation_input(&payload)
-            .map_err(to_status)?;
-        let job = self
-            .admin_use_cases()
-            .mark_analytics_job_stale(input.kind, input.projection, input.metadata)
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(analytics_job_json(&job))))
+        self.analytics_job_op(request, AdminUseCases::mark_analytics_job_stale)
     }
     async fn analytics_jobs(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
         let jobs = self.runtime.analytics_jobs().map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::admin_json::analytics_jobs_json(&jobs),
-        )))
+        ok_payload(crate::presentation::admin_json::analytics_jobs_json(&jobs))
     }
 
     async fn declared_analytics_jobs(
@@ -1964,33 +1820,31 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::admin_json::analytics_jobs_json(
-                &self.runtime.operational_analytics_jobs(),
-            ),
-        )))
+        ok_payload(crate::presentation::admin_json::analytics_jobs_json(
+            &self.runtime.operational_analytics_jobs(),
+        ))
     }
 
     async fn analytics_job_statuses(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        Ok(Response::new(json_payload_reply(
+        ok_payload(
             crate::presentation::catalog_json::catalog_analytics_job_statuses_json(
                 &self.runtime.analytics_job_statuses(),
             ),
-        )))
+        )
     }
 
     async fn analytics_job_attention(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        Ok(Response::new(json_payload_reply(
+        ok_payload(
             crate::presentation::catalog_json::catalog_analytics_job_attention_json(
                 &self.runtime.analytics_job_attention(),
             ),
-        )))
+        )
     }
 
     async fn scan(&self, request: Request<ScanRequest>) -> Result<Response<ScanReply>, Status> {
@@ -2207,49 +2061,22 @@ impl RedDb for GrpcRuntime {
             .map_err(to_status)?;
         let response = match input {
             crate::application::query_payload::UnifiedSearchInput::Hybrid(input) => {
-                let selection = crate::presentation::query_view::search_selection_json(
-                    &input.entity_types,
-                    &input.capabilities,
-                );
+                let (et, caps) = (input.entity_types.clone(), input.capabilities.clone());
                 let result = self.runtime.search_hybrid_input(input).map_err(to_status)?;
-                crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
-                    crate::presentation::query_json::scored_match_json(
-                        item,
-                        crate::presentation::entity_json::entity_json,
-                    )
-                })
+                dsl_search_json(&result, &et, &caps)
             }
             crate::application::query_payload::UnifiedSearchInput::Multimodal(input) => {
-                let selection = crate::presentation::query_view::search_selection_json(
-                    &input.entity_types,
-                    &input.capabilities,
-                );
-                let result = self
-                    .runtime
-                    .search_multimodal_input(input)
-                    .map_err(to_status)?;
-                crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
-                    crate::presentation::query_json::scored_match_json(
-                        item,
-                        crate::presentation::entity_json::entity_json,
-                    )
-                })
+                let (et, caps) = (input.entity_types.clone(), input.capabilities.clone());
+                let result = self.runtime.search_multimodal_input(input).map_err(to_status)?;
+                dsl_search_json(&result, &et, &caps)
             }
             crate::application::query_payload::UnifiedSearchInput::Index(input) => {
-                let selection = crate::presentation::query_view::search_selection_json(
-                    &input.entity_types,
-                    &input.capabilities,
-                );
+                let (et, caps) = (input.entity_types.clone(), input.capabilities.clone());
                 let result = self.runtime.search_index_input(input).map_err(to_status)?;
-                crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
-                    crate::presentation::query_json::scored_match_json(
-                        item,
-                        crate::presentation::entity_json::entity_json,
-                    )
-                })
+                dsl_search_json(&result, &et, &caps)
             }
         };
-        Ok(Response::new(json_payload_reply(response)))
+        ok_payload(response)
     }
 
     async fn text_search(
@@ -2259,20 +2086,9 @@ impl RedDb for GrpcRuntime {
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
         let input = crate::application::query_payload::parse_text_search_input(&payload)
             .map_err(to_status)?;
-        let selection = crate::presentation::query_view::search_selection_json(
-            &input.entity_types,
-            &input.capabilities,
-        );
-
+        let (et, caps) = (input.entity_types.clone(), input.capabilities.clone());
         let result = self.runtime.search_text_input(input).map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
-                crate::presentation::query_json::scored_match_json(
-                    item,
-                    crate::presentation::entity_json::entity_json,
-                )
-            }),
-        )))
+        ok_payload(dsl_search_json(&result, &et, &caps))
     }
 
     async fn multimodal_search(
@@ -2282,77 +2098,16 @@ impl RedDb for GrpcRuntime {
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
         let input = crate::application::query_payload::parse_multimodal_search_input(&payload)
             .map_err(to_status)?;
-        let selection = crate::presentation::query_view::search_selection_json(
-            &input.entity_types,
-            &input.capabilities,
-        );
-
-        let result = self
-            .runtime
-            .search_multimodal_input(input)
-            .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
-                crate::presentation::query_json::scored_match_json(
-                    item,
-                    crate::presentation::entity_json::entity_json,
-                )
-            }),
-        )))
+        let (et, caps) = (input.entity_types.clone(), input.capabilities.clone());
+        let result = self.runtime.search_multimodal_input(input).map_err(to_status)?;
+        ok_payload(dsl_search_json(&result, &et, &caps))
     }
 
     async fn hybrid_search(
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let input = crate::application::query_payload::parse_unified_search_input(&payload)
-            .map_err(to_status)?;
-        let response = match input {
-            crate::application::query_payload::UnifiedSearchInput::Hybrid(input) => {
-                let selection = crate::presentation::query_view::search_selection_json(
-                    &input.entity_types,
-                    &input.capabilities,
-                );
-                let result = self.runtime.search_hybrid_input(input).map_err(to_status)?;
-                crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
-                    crate::presentation::query_json::scored_match_json(
-                        item,
-                        crate::presentation::entity_json::entity_json,
-                    )
-                })
-            }
-            crate::application::query_payload::UnifiedSearchInput::Multimodal(input) => {
-                let selection = crate::presentation::query_view::search_selection_json(
-                    &input.entity_types,
-                    &input.capabilities,
-                );
-                let result = self
-                    .runtime
-                    .search_multimodal_input(input)
-                    .map_err(to_status)?;
-                crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
-                    crate::presentation::query_json::scored_match_json(
-                        item,
-                        crate::presentation::entity_json::entity_json,
-                    )
-                })
-            }
-            crate::application::query_payload::UnifiedSearchInput::Index(input) => {
-                let selection = crate::presentation::query_view::search_selection_json(
-                    &input.entity_types,
-                    &input.capabilities,
-                );
-                let result = self.runtime.search_index_input(input).map_err(to_status)?;
-                crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
-                    crate::presentation::query_json::scored_match_json(
-                        item,
-                        crate::presentation::entity_json::entity_json,
-                    )
-                })
-            }
-        };
-        Ok(Response::new(json_payload_reply(response)))
+        self.search(request).await
     }
 
     async fn similar(
@@ -2462,29 +2217,15 @@ impl RedDb for GrpcRuntime {
         let payload = parse_json_payload_allow_empty(&request.into_inner().payload_json)?;
         let projection_name = json_string_field(&payload, "projection_name");
         let projection = resolve_projection_payload(self, &payload)?;
-        let input =
-            crate::application::graph_payload::parse_graph_components_input(&payload, projection);
+        let input = crate::application::graph_payload::parse_graph_components_input(&payload, projection);
         let metadata = crate::application::graph_payload::graph_components_metadata(&input);
-        self.start_graph_analytics_job(
+        self.run_graph_analytics(
             "graph.components",
-            projection_name.clone(),
-            metadata.clone(),
-        )?;
-        let result = match self.graph_use_cases().components(input) {
-            Ok(result) => result,
-            Err(err) => {
-                let _ = self.fail_graph_analytics_job(
-                    "graph.components",
-                    projection_name.clone(),
-                    metadata.clone(),
-                );
-                return Err(to_status(err));
-            }
-        };
-        self.complete_graph_analytics_job("graph.components", projection_name, metadata)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::graph_json::graph_components_json(&result),
-        )))
+            projection_name,
+            metadata,
+            || self.graph_use_cases().components(input),
+            crate::presentation::graph_json::graph_components_json,
+        )
     }
 
     async fn graph_centrality(
@@ -2494,23 +2235,16 @@ impl RedDb for GrpcRuntime {
         let payload = parse_json_payload_allow_empty(&request.into_inner().payload_json)?;
         let projection_name = json_string_field(&payload, "projection_name");
         let projection = resolve_projection_payload(self, &payload)?;
-        let input =
-            crate::application::graph_payload::parse_graph_centrality_input(&payload, projection);
+        let input = crate::application::graph_payload::parse_graph_centrality_input(&payload, projection);
         let kind = crate::application::graph_payload::graph_centrality_kind(input.algorithm);
         let metadata = crate::application::graph_payload::graph_centrality_metadata(&input);
-        self.start_graph_analytics_job(&kind, projection_name.clone(), metadata.clone())?;
-        let result = match self.graph_use_cases().centrality(input) {
-            Ok(result) => result,
-            Err(err) => {
-                let _ =
-                    self.fail_graph_analytics_job(&kind, projection_name.clone(), metadata.clone());
-                return Err(to_status(err));
-            }
-        };
-        self.complete_graph_analytics_job(&kind, projection_name, metadata)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::graph_json::graph_centrality_json(&result),
-        )))
+        self.run_graph_analytics(
+            &kind,
+            projection_name,
+            metadata,
+            || self.graph_use_cases().centrality(input),
+            crate::presentation::graph_json::graph_centrality_json,
+        )
     }
 
     async fn graph_community(
@@ -2520,24 +2254,18 @@ impl RedDb for GrpcRuntime {
         let payload = parse_json_payload_allow_empty(&request.into_inner().payload_json)?;
         let projection_name = json_string_field(&payload, "projection_name");
         let projection = resolve_projection_payload(self, &payload)?;
-        let input =
-            crate::application::graph_payload::parse_graph_communities_input(&payload, projection);
+        let input = crate::application::graph_payload::parse_graph_communities_input(&payload, projection);
         let kind = crate::application::graph_payload::graph_communities_kind(input.algorithm);
         let metadata = crate::application::graph_payload::graph_communities_metadata(&input);
-        self.start_graph_analytics_job(&kind, projection_name.clone(), metadata.clone())?;
-        let result = match self.graph_use_cases().communities(input) {
-            Ok(result) => result,
-            Err(err) => {
-                let _ =
-                    self.fail_graph_analytics_job(&kind, projection_name.clone(), metadata.clone());
-                return Err(to_status(err));
-            }
-        };
-        self.complete_graph_analytics_job(&kind, projection_name, metadata)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::graph_json::graph_community_json(&result),
-        )))
+        self.run_graph_analytics(
+            &kind,
+            projection_name,
+            metadata,
+            || self.graph_use_cases().communities(input),
+            crate::presentation::graph_json::graph_community_json,
+        )
     }
+
     async fn graph_clustering(
         &self,
         request: Request<JsonPayloadRequest>,
@@ -2545,29 +2273,15 @@ impl RedDb for GrpcRuntime {
         let payload = parse_json_payload_allow_empty(&request.into_inner().payload_json)?;
         let projection_name = json_string_field(&payload, "projection_name");
         let projection = resolve_projection_payload(self, &payload)?;
-        let input =
-            crate::application::graph_payload::parse_graph_clustering_input(&payload, projection);
+        let input = crate::application::graph_payload::parse_graph_clustering_input(&payload, projection);
         let metadata = crate::application::graph_payload::graph_clustering_metadata(&input);
-        self.start_graph_analytics_job(
+        self.run_graph_analytics(
             "graph.clustering",
-            projection_name.clone(),
-            metadata.clone(),
-        )?;
-        let result = match self.graph_use_cases().clustering(input) {
-            Ok(result) => result,
-            Err(err) => {
-                let _ = self.fail_graph_analytics_job(
-                    "graph.clustering",
-                    projection_name.clone(),
-                    metadata.clone(),
-                );
-                return Err(to_status(err));
-            }
-        };
-        self.complete_graph_analytics_job("graph.clustering", projection_name, metadata)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::graph_json::graph_clustering_json(&result),
-        )))
+            projection_name,
+            metadata,
+            || self.graph_use_cases().clustering(input),
+            crate::presentation::graph_json::graph_clustering_json,
+        )
     }
 
     async fn graph_personalized_pagerank(
@@ -2581,32 +2295,14 @@ impl RedDb for GrpcRuntime {
             &payload, projection,
         )
         .map_err(to_status)?;
-        let metadata =
-            crate::application::graph_payload::graph_personalized_pagerank_metadata(&input);
-        self.start_graph_analytics_job(
-            "graph.pagerank.personalized",
-            projection_name.clone(),
-            metadata.clone(),
-        )?;
-        let result = match self.graph_use_cases().personalized_pagerank(input) {
-            Ok(result) => result,
-            Err(err) => {
-                let _ = self.fail_graph_analytics_job(
-                    "graph.pagerank.personalized",
-                    projection_name.clone(),
-                    metadata.clone(),
-                );
-                return Err(to_status(err));
-            }
-        };
-        self.complete_graph_analytics_job(
+        let metadata = crate::application::graph_payload::graph_personalized_pagerank_metadata(&input);
+        self.run_graph_analytics(
             "graph.pagerank.personalized",
             projection_name,
             metadata,
-        )?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::graph_json::graph_centrality_json(&result),
-        )))
+            || self.graph_use_cases().personalized_pagerank(input),
+            crate::presentation::graph_json::graph_centrality_json,
+        )
     }
 
     async fn graph_hits(
@@ -2618,22 +2314,13 @@ impl RedDb for GrpcRuntime {
         let projection = resolve_projection_payload(self, &payload)?;
         let input = crate::application::graph_payload::parse_graph_hits_input(&payload, projection);
         let metadata = crate::application::graph_payload::graph_hits_metadata(&input);
-        self.start_graph_analytics_job("graph.hits", projection_name.clone(), metadata.clone())?;
-        let result = match self.graph_use_cases().hits(input) {
-            Ok(result) => result,
-            Err(err) => {
-                let _ = self.fail_graph_analytics_job(
-                    "graph.hits",
-                    projection_name.clone(),
-                    metadata.clone(),
-                );
-                return Err(to_status(err));
-            }
-        };
-        self.complete_graph_analytics_job("graph.hits", projection_name, metadata)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::graph_json::graph_hits_json(&result),
-        )))
+        self.run_graph_analytics(
+            "graph.hits",
+            projection_name,
+            metadata,
+            || self.graph_use_cases().hits(input),
+            crate::presentation::graph_json::graph_hits_json,
+        )
     }
 
     async fn graph_cycles(
@@ -2643,25 +2330,15 @@ impl RedDb for GrpcRuntime {
         let payload = parse_json_payload_allow_empty(&request.into_inner().payload_json)?;
         let projection_name = json_string_field(&payload, "projection_name");
         let projection = resolve_projection_payload(self, &payload)?;
-        let input =
-            crate::application::graph_payload::parse_graph_cycles_input(&payload, projection);
+        let input = crate::application::graph_payload::parse_graph_cycles_input(&payload, projection);
         let metadata = crate::application::graph_payload::graph_cycles_metadata(&input);
-        self.start_graph_analytics_job("graph.cycles", projection_name.clone(), metadata.clone())?;
-        let result = match self.graph_use_cases().cycles(input) {
-            Ok(result) => result,
-            Err(err) => {
-                let _ = self.fail_graph_analytics_job(
-                    "graph.cycles",
-                    projection_name.clone(),
-                    metadata.clone(),
-                );
-                return Err(to_status(err));
-            }
-        };
-        self.complete_graph_analytics_job("graph.cycles", projection_name, metadata)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::graph_json::graph_cycles_json(&result),
-        )))
+        self.run_graph_analytics(
+            "graph.cycles",
+            projection_name,
+            metadata,
+            || self.graph_use_cases().cycles(input),
+            crate::presentation::graph_json::graph_cycles_json,
+        )
     }
 
     async fn graph_topological_sort(
@@ -2671,141 +2348,77 @@ impl RedDb for GrpcRuntime {
         let payload = parse_json_payload_allow_empty(&request.into_inner().payload_json)?;
         let projection_name = json_string_field(&payload, "projection_name");
         let projection = resolve_projection_payload(self, &payload)?;
-        let input =
-            crate::application::graph_payload::parse_graph_topological_sort_input(projection);
-        let metadata = BTreeMap::new();
-        self.start_graph_analytics_job(
+        let input = crate::application::graph_payload::parse_graph_topological_sort_input(projection);
+        self.run_graph_analytics(
             "graph.topological_sort",
-            projection_name.clone(),
-            metadata.clone(),
-        )?;
-        let result = match self.graph_use_cases().topological_sort(input) {
-            Ok(result) => result,
-            Err(err) => {
-                let _ = self.fail_graph_analytics_job(
-                    "graph.topological_sort",
-                    projection_name.clone(),
-                    metadata.clone(),
-                );
-                return Err(to_status(err));
-            }
-        };
-        self.complete_graph_analytics_job("graph.topological_sort", projection_name, metadata)?;
-        Ok(Response::new(json_payload_reply(
-            crate::presentation::graph_json::graph_topological_sort_json(&result),
-        )))
+            projection_name,
+            BTreeMap::new(),
+            || self.graph_use_cases().topological_sort(input),
+            crate::presentation::graph_json::graph_topological_sort_json,
+        )
     }
 
     async fn create_row(
         &self,
         request: Request<JsonCreateRequest>,
     ) -> Result<Response<EntityReply>, Status> {
-        let request = request.into_inner();
-        let rt = self.clone();
-        let reply =
-            grpc_spawn_blocking(&self.runtime, move || create_row_reply(&rt, request)).await??;
-        self.enforce_commit_policy_after_write()?;
-        Ok(Response::new(reply))
+        self.spawn_write_reply(request, create_row_reply).await
     }
 
     async fn create_row_typed(
         &self,
         request: Request<TypedCreateRowRequest>,
     ) -> Result<Response<EntityReply>, Status> {
-        let request = request.into_inner();
-        let rt = self.clone();
-        let reply =
-            grpc_spawn_blocking(&self.runtime, move || create_row_typed_reply(&rt, request))
-                .await??;
-        self.enforce_commit_policy_after_write()?;
-        Ok(Response::new(reply))
+        self.spawn_write_reply(request, create_row_typed_reply).await
     }
 
     async fn create_node(
         &self,
         request: Request<JsonCreateRequest>,
     ) -> Result<Response<EntityReply>, Status> {
-        let request = request.into_inner();
-        let rt = self.clone();
-        let reply =
-            grpc_spawn_blocking(&self.runtime, move || create_node_reply(&rt, request)).await??;
-        self.enforce_commit_policy_after_write()?;
-        Ok(Response::new(reply))
+        self.spawn_write_reply(request, create_node_reply).await
     }
 
     async fn create_edge(
         &self,
         request: Request<JsonCreateRequest>,
     ) -> Result<Response<EntityReply>, Status> {
-        let request = request.into_inner();
-        let rt = self.clone();
-        let reply =
-            grpc_spawn_blocking(&self.runtime, move || create_edge_reply(&rt, request)).await??;
-        self.enforce_commit_policy_after_write()?;
-        Ok(Response::new(reply))
+        self.spawn_write_reply(request, create_edge_reply).await
     }
 
     async fn create_vector(
         &self,
         request: Request<JsonCreateRequest>,
     ) -> Result<Response<EntityReply>, Status> {
-        let request = request.into_inner();
-        let rt = self.clone();
-        let reply =
-            grpc_spawn_blocking(&self.runtime, move || create_vector_reply(&rt, request)).await??;
-        self.enforce_commit_policy_after_write()?;
-        Ok(Response::new(reply))
+        self.spawn_write_reply(request, create_vector_reply).await
     }
 
     async fn create_document(
         &self,
         request: Request<JsonCreateRequest>,
     ) -> Result<Response<EntityReply>, Status> {
-        let request = request.into_inner();
-        let rt = self.clone();
-        let reply = grpc_spawn_blocking(&self.runtime, move || create_document_reply(&rt, request))
-            .await??;
-        self.enforce_commit_policy_after_write()?;
-        Ok(Response::new(reply))
+        self.spawn_write_reply(request, create_document_reply).await
     }
 
     async fn create_kv(
         &self,
         request: Request<JsonCreateRequest>,
     ) -> Result<Response<EntityReply>, Status> {
-        let request = request.into_inner();
-        let rt = self.clone();
-        let reply =
-            grpc_spawn_blocking(&self.runtime, move || create_kv_reply(&rt, request)).await??;
-        self.enforce_commit_policy_after_write()?;
-        Ok(Response::new(reply))
+        self.spawn_write_reply(request, create_kv_reply).await
     }
 
     async fn bulk_create_rows(
         &self,
         request: Request<JsonBulkCreateRequest>,
     ) -> Result<Response<BulkEntityReply>, Status> {
-        let request = request.into_inner();
-        // spawn_blocking: bulk_create_rows_fast acquires segment_arc.write() internally.
-        // Running it directly inside an async fn would block the Tokio worker thread,
-        // starving other concurrent requests under high write concurrency.
-        let rt = self.clone();
-        let reply = grpc_spawn_blocking(&self.runtime, move || bulk_create_rows_fast(&rt, request))
-            .await??;
-        self.enforce_commit_policy_after_write()?;
-        Ok(Response::new(reply))
+        self.spawn_write_reply(request, bulk_create_rows_fast).await
     }
 
     async fn bulk_insert_binary(
         &self,
         request: Request<proto::BinaryBulkInsertRequest>,
     ) -> Result<Response<proto::BulkInsertReply>, Status> {
-        let request = request.into_inner();
-        let rt = self.clone();
-        let reply =
-            grpc_spawn_blocking(&self.runtime, move || bulk_insert_binary(&rt, request)).await??;
-        self.enforce_commit_policy_after_write()?;
-        Ok(Response::new(reply))
+        self.spawn_write_reply(request, bulk_insert_binary).await
     }
 
     /// Issue #586 — Analytics slice 5: gRPC mirror of HTTP
@@ -2888,56 +2501,28 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<JsonBulkCreateRequest>,
     ) -> Result<Response<BulkEntityReply>, Status> {
-        let request = request.into_inner();
-        let rt = self.clone();
-        let reply = grpc_spawn_blocking(&self.runtime, move || {
-            bulk_create_reply(&rt, request, create_node_reply)
-        })
-        .await??;
-        self.enforce_commit_policy_after_write()?;
-        Ok(Response::new(reply))
+        self.spawn_write_reply(request, |rt, req| bulk_create_reply(rt, req, create_node_reply)).await
     }
 
     async fn bulk_create_edges(
         &self,
         request: Request<JsonBulkCreateRequest>,
     ) -> Result<Response<BulkEntityReply>, Status> {
-        let request = request.into_inner();
-        let rt = self.clone();
-        let reply = grpc_spawn_blocking(&self.runtime, move || {
-            bulk_create_reply(&rt, request, create_edge_reply)
-        })
-        .await??;
-        self.enforce_commit_policy_after_write()?;
-        Ok(Response::new(reply))
+        self.spawn_write_reply(request, |rt, req| bulk_create_reply(rt, req, create_edge_reply)).await
     }
 
     async fn bulk_create_vectors(
         &self,
         request: Request<JsonBulkCreateRequest>,
     ) -> Result<Response<BulkEntityReply>, Status> {
-        let request = request.into_inner();
-        let rt = self.clone();
-        let reply = grpc_spawn_blocking(&self.runtime, move || {
-            bulk_create_reply(&rt, request, create_vector_reply)
-        })
-        .await??;
-        self.enforce_commit_policy_after_write()?;
-        Ok(Response::new(reply))
+        self.spawn_write_reply(request, |rt, req| bulk_create_reply(rt, req, create_vector_reply)).await
     }
 
     async fn bulk_create_documents(
         &self,
         request: Request<JsonBulkCreateRequest>,
     ) -> Result<Response<BulkEntityReply>, Status> {
-        let request = request.into_inner();
-        let rt = self.clone();
-        let reply = grpc_spawn_blocking(&self.runtime, move || {
-            bulk_create_reply(&rt, request, create_document_reply)
-        })
-        .await??;
-        self.enforce_commit_policy_after_write()?;
-        Ok(Response::new(reply))
+        self.spawn_write_reply(request, |rt, req| bulk_create_reply(rt, req, create_document_reply)).await
     }
 
     async fn ask(&self, request: Request<AskRequest>) -> Result<Response<AskReply>, Status> {
@@ -2991,8 +2576,7 @@ impl RedDb for GrpcRuntime {
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let result = crate::ai::grpc_embeddings(&self.runtime, &payload).map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(result)))
+        ok_payload(crate::ai::grpc_embeddings(&self.runtime, &payload).map_err(to_status)?)
     }
 
     async fn ai_prompt(
@@ -3000,8 +2584,7 @@ impl RedDb for GrpcRuntime {
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let result = crate::ai::grpc_prompt(&self.runtime, &payload).map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(result)))
+        ok_payload(crate::ai::grpc_prompt(&self.runtime, &payload).map_err(to_status)?)
     }
 
     async fn ai_credentials(
@@ -3009,8 +2592,7 @@ impl RedDb for GrpcRuntime {
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let result = crate::ai::grpc_credentials(&self.runtime, &payload).map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(result)))
+        ok_payload(crate::ai::grpc_credentials(&self.runtime, &payload).map_err(to_status)?)
     }
 
     async fn patch_entity(
@@ -3167,82 +2749,94 @@ impl RedDb for GrpcRuntime {
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
         let role = self.runtime.replication_role();
-        let mut map = crate::json::Map::new();
-        map.insert(
+        let mut map = Map::from([(
             "current_term".into(),
             JsonValue::Number(self.runtime.current_replication_term() as f64),
-        );
+        )]);
 
         match role {
             crate::replication::ReplicationRole::Standalone => {
                 map.insert("role".into(), JsonValue::String("standalone".into()));
             }
             crate::replication::ReplicationRole::Primary => {
-                map.insert("role".into(), JsonValue::String("primary".into()));
                 // Leader identity + resync counters (issue #839) — mirror
                 // the HTTP `/replication/status` surface so a gRPC consumer
                 // sees the same observability fields.
-                map.insert("is_leader".into(), JsonValue::Bool(true));
-                map.insert("leader".into(), JsonValue::String(self.runtime.node_id()));
-                map.insert(
-                    "full_resync_count".into(),
-                    JsonValue::Number(self.runtime.replication_full_resync_count() as f64),
-                );
-                map.insert(
-                    "partial_resync_count".into(),
-                    JsonValue::Number(self.runtime.replication_partial_resync_count() as f64),
-                );
+                map.extend([
+                    ("role".into(), JsonValue::String("primary".into())),
+                    ("is_leader".into(), JsonValue::Bool(true)),
+                    ("leader".into(), JsonValue::String(self.runtime.node_id())),
+                    (
+                        "full_resync_count".into(),
+                        JsonValue::Number(self.runtime.replication_full_resync_count() as f64),
+                    ),
+                    (
+                        "partial_resync_count".into(),
+                        JsonValue::Number(self.runtime.replication_partial_resync_count() as f64),
+                    ),
+                ]);
                 if let Some(repl) = self.runtime.primary_replication() {
-                    let lsn = repl
-                        .logical_wal_spool
-                        .as_ref()
-                        .map(|spool| spool.current_lsn())
-                        .unwrap_or_else(|| repl.wal_buffer.current_lsn());
-                    map.insert("current_lsn".into(), JsonValue::Number(lsn as f64));
-                    map.insert(
-                        "commit_watermark".into(),
-                        JsonValue::Number(self.runtime.commit_watermark() as f64),
-                    );
-                    map.insert(
-                        "replica_count".into(),
-                        JsonValue::Number(repl.replica_count() as f64),
-                    );
-                    // Per-replica lag in LSN-offset and wall-clock (#839).
                     let head_lsn = repl.current_logical_lsn();
                     let now_ms = crate::utils::now_unix_millis() as u128;
                     let replicas = repl
                         .replica_snapshots()
                         .into_iter()
                         .map(|replica| {
-                            let mut replica_json = crate::json::Map::new();
-                            replica_json.insert("id".into(), JsonValue::String(replica.id.clone()));
-                            replica_json.insert(
-                                "last_acked_lsn".into(),
-                                JsonValue::Number(replica.last_acked_lsn as f64),
-                            );
-                            replica_json.insert(
-                                "last_sent_lsn".into(),
-                                JsonValue::Number(replica.last_sent_lsn as f64),
-                            );
-                            replica_json.insert(
-                                "lag_lsn".into(),
-                                JsonValue::Number(
-                                    head_lsn.saturating_sub(replica.last_acked_lsn) as f64
-                                ),
-                            );
                             let lag_ms = now_ms.saturating_sub(replica.last_seen_at_unix_ms);
-                            replica_json.insert(
-                                "lag_seconds".into(),
-                                JsonValue::Number((lag_ms as f64) / 1000.0),
-                            );
-                            replica_json.insert(
-                                "rebootstrapping".into(),
-                                JsonValue::Bool(replica.rebootstrapping),
-                            );
-                            JsonValue::Object(replica_json)
+                            grpc_json_obj([
+                                ("id", JsonValue::String(replica.id)),
+                                ("last_acked_lsn", JsonValue::Number(replica.last_acked_lsn as f64)),
+                                ("last_sent_lsn", JsonValue::Number(replica.last_sent_lsn as f64)),
+                                (
+                                    "lag_lsn",
+                                    JsonValue::Number(
+                                        head_lsn.saturating_sub(replica.last_acked_lsn) as f64,
+                                    ),
+                                ),
+                                ("lag_seconds", JsonValue::Number((lag_ms as f64) / 1000.0)),
+                                ("rebootstrapping", JsonValue::Bool(replica.rebootstrapping)),
+                            ])
                         })
                         .collect();
-                    map.insert("replicas".into(), JsonValue::Array(replicas));
+                    let slots = repl
+                        .slot_snapshots()
+                        .into_iter()
+                        .map(|slot| {
+                            let confirmed_lsn = slot.confirmed_lsn();
+                            let mut slot_json = Map::from([
+                                ("id".into(), JsonValue::String(slot.replica_id)),
+                                ("restart_lsn".into(), JsonValue::Number(slot.restart_lsn as f64)),
+                                (
+                                    "confirmed_lsn".into(),
+                                    JsonValue::Number(confirmed_lsn as f64),
+                                ),
+                                (
+                                    "invalidated".into(),
+                                    JsonValue::Bool(slot.invalidation_reason.is_some()),
+                                ),
+                            ]);
+                            if let Some(reason) = slot.invalidation_reason {
+                                slot_json.insert(
+                                    "invalidation_reason".into(),
+                                    JsonValue::String(reason.as_str().to_string()),
+                                );
+                            }
+                            JsonValue::Object(slot_json)
+                        })
+                        .collect();
+                    map.extend([
+                        ("current_lsn".into(), JsonValue::Number(head_lsn as f64)),
+                        (
+                            "commit_watermark".into(),
+                            JsonValue::Number(self.runtime.commit_watermark() as f64),
+                        ),
+                        (
+                            "replica_count".into(),
+                            JsonValue::Number(repl.replica_count() as f64),
+                        ),
+                        ("replicas".into(), JsonValue::Array(replicas)),
+                        ("slots".into(), JsonValue::Array(slots)),
+                    ]);
                     if let Some(progress) = repl.replication_progress() {
                         map.insert(
                             "replication_lag_lsn".into(),
@@ -3254,46 +2848,9 @@ impl RedDb for GrpcRuntime {
                         );
                     }
                     if let Some(floor) = repl.retention_floor_lsn() {
-                        map.insert(
-                            "retention_floor_lsn".into(),
-                            JsonValue::Number(floor as f64),
-                        );
+                        map.insert("retention_floor_lsn".into(), JsonValue::Number(floor as f64));
                     }
-                    let slots = repl
-                        .slot_snapshots()
-                        .into_iter()
-                        .map(|slot| {
-                            let mut slot_json = crate::json::Map::new();
-                            slot_json
-                                .insert("id".into(), JsonValue::String(slot.replica_id.clone()));
-                            slot_json.insert(
-                                "restart_lsn".into(),
-                                JsonValue::Number(slot.restart_lsn as f64),
-                            );
-                            slot_json.insert(
-                                "confirmed_lsn".into(),
-                                JsonValue::Number(slot.confirmed_lsn() as f64),
-                            );
-                            slot_json.insert(
-                                "invalidated".into(),
-                                JsonValue::Bool(slot.invalidation_reason.is_some()),
-                            );
-                            if let Some(reason) = slot.invalidation_reason {
-                                slot_json.insert(
-                                    "invalidation_reason".into(),
-                                    JsonValue::String(reason.as_str().to_string()),
-                                );
-                            }
-                            JsonValue::Object(slot_json)
-                        })
-                        .collect();
-                    map.insert("slots".into(), JsonValue::Array(slots));
-                    if let Some(oldest) = repl
-                        .logical_wal_spool
-                        .as_ref()
-                        .and_then(|spool| spool.oldest_lsn().ok().flatten())
-                        .or_else(|| repl.wal_buffer.oldest_lsn())
-                    {
+                    if let Some(oldest) = oldest_available_lsn(&repl) {
                         map.insert(
                             "oldest_available_lsn".into(),
                             JsonValue::Number(oldest as f64),
@@ -3302,47 +2859,46 @@ impl RedDb for GrpcRuntime {
                 }
             }
             crate::replication::ReplicationRole::Replica { primary_addr } => {
-                map.insert("role".into(), JsonValue::String("replica".into()));
-                map.insert("is_leader".into(), JsonValue::Bool(false));
-                map.insert("leader".into(), JsonValue::String(primary_addr.clone()));
-                map.insert(
-                    "primary_addr".into(),
-                    JsonValue::String(primary_addr.clone()),
-                );
-                map.insert(
-                    "last_applied_lsn".into(),
-                    JsonValue::Number(
-                        self.runtime.config_u64("replication.last_applied_lsn", 0) as f64
+                map.extend([
+                    ("role".into(), JsonValue::String("replica".into())),
+                    ("is_leader".into(), JsonValue::Bool(false)),
+                    ("leader".into(), JsonValue::String(primary_addr.clone())),
+                    ("primary_addr".into(), JsonValue::String(primary_addr)),
+                    (
+                        "last_applied_lsn".into(),
+                        JsonValue::Number(
+                            self.runtime.config_u64("replication.last_applied_lsn", 0) as f64,
+                        ),
                     ),
-                );
-                map.insert(
-                    "state".into(),
-                    JsonValue::String(self.runtime.config_string("replication.state", "idle")),
-                );
+                    (
+                        "state".into(),
+                        JsonValue::String(self.runtime.config_string("replication.state", "idle")),
+                    ),
+                    (
+                        "last_seen_primary_lsn".into(),
+                        JsonValue::Number(
+                            self.runtime
+                                .config_u64("replication.last_seen_primary_lsn", 0)
+                                as f64,
+                        ),
+                    ),
+                    (
+                        "last_seen_oldest_lsn".into(),
+                        JsonValue::Number(
+                            self.runtime
+                                .config_u64("replication.last_seen_oldest_lsn", 0)
+                                as f64,
+                        ),
+                    ),
+                ]);
                 let last_error = self.runtime.config_string("replication.last_error", "");
                 if !last_error.is_empty() {
                     map.insert("last_error".into(), JsonValue::String(last_error));
                 }
-                map.insert(
-                    "last_seen_primary_lsn".into(),
-                    JsonValue::Number(
-                        self.runtime
-                            .config_u64("replication.last_seen_primary_lsn", 0)
-                            as f64,
-                    ),
-                );
-                map.insert(
-                    "last_seen_oldest_lsn".into(),
-                    JsonValue::Number(
-                        self.runtime
-                            .config_u64("replication.last_seen_oldest_lsn", 0)
-                            as f64,
-                    ),
-                );
             }
         }
 
-        Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
+        ok_payload(JsonValue::Object(map))
     }
 
     async fn stream_wal_records(
@@ -3393,7 +2949,7 @@ impl RedDb for GrpcRuntime {
         };
         let routing_endpoints = validated_routing_endpoints(request.routing_endpoints);
         let routing_endpoints = (!routing_endpoints.is_empty()).then_some(routing_endpoints);
-        let prepared = prepare_wal_pull(self, open, routing_endpoints).await?;
+        let prepared = prepare_wal_pull(self, open, routing_endpoints, true).await?;
         let primary_endpoints: std::collections::HashMap<String, String> =
             self.runtime.routing_endpoints().into_iter().collect();
         let catchup = grpc_wal_catchup(prepared.catchup.as_ref());
@@ -3507,11 +3063,7 @@ impl RedDb for GrpcRuntime {
                             return;
                         }
                         let current_lsn = primary.current_logical_lsn();
-                        let oldest_available_lsn = primary
-                            .logical_wal_spool
-                            .as_ref()
-                            .and_then(|spool| spool.oldest_lsn().ok().flatten())
-                            .or_else(|| primary.wal_buffer.oldest_lsn());
+                        let oldest_available_lsn = oldest_available_lsn(&primary);
                         metadata_probe.current_lsn = current_lsn;
                         metadata_probe.oldest_available_lsn = oldest_available_lsn;
                         metadata_probe.partial_resync_count = primary.partial_resync_count();
@@ -3564,11 +3116,7 @@ impl RedDb for GrpcRuntime {
                         }
                     } else {
                         metadata_probe.current_lsn = primary.current_logical_lsn();
-                        metadata_probe.oldest_available_lsn = primary
-                            .logical_wal_spool
-                            .as_ref()
-                            .and_then(|spool| spool.oldest_lsn().ok().flatten())
-                            .or_else(|| primary.wal_buffer.oldest_lsn());
+                        metadata_probe.oldest_available_lsn = oldest_available_lsn(&primary);
                     }
                 }
                 next_chunk =
@@ -3591,122 +3139,27 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let repl = self.runtime.primary_replication().ok_or_else(|| {
-            Status::failed_precondition("this instance is not a replication primary")
-        })?;
-
+        let _ = self.primary_replication()?;
         let payload = request.into_inner().payload_json;
         let (open, routing_endpoints) =
             reddb_wire::replication::WalStreamOpen::decode_json_with_endpoints(payload.as_bytes())
                 .map_err(|err| Status::invalid_argument(err.to_string()))?;
-        let handshake = crate::replication::StreamHandshake::new(
-            open.replica_id.as_deref().unwrap_or("<anonymous>"),
-            open.term,
-        );
-        match self
-            .runtime
-            .term_fence()
-            .classify(
-                crate::replication::FenceBoundary::Handshake,
-                handshake.term,
-            )
-            .map_err(|err| crate::grpc::control_support::internal_status(&err))?
-        {
-            crate::replication::FenceVerdict::Fenced(err) => {
-                return Err(Status::failed_precondition(err.to_string()));
-            }
-            crate::replication::FenceVerdict::Adopt { new_term } => {
-                return Err(Status::failed_precondition(format!(
-                    "replication stream term {new_term} is ahead of primary term {}",
-                    self.runtime.current_replication_term()
-                )));
-            }
-            crate::replication::FenceVerdict::Admit { .. } => {}
-        }
-        let mut since_lsn = open.since_lsn;
-        let max_count = open.max_count;
-        let await_data = open.await_data;
-        let await_timeout_ms = open.await_timeout_ms.clamp(1, 30_000);
-        let mut current_lsn = repl
-            .logical_wal_spool
-            .as_ref()
-            .map(|spool| spool.current_lsn())
-            .unwrap_or_else(|| repl.wal_buffer.current_lsn());
-        let mut oldest_available_lsn = repl
-            .logical_wal_spool
-            .as_ref()
-            .and_then(|spool| spool.oldest_lsn().ok().flatten())
-            .or_else(|| repl.wal_buffer.oldest_lsn());
-        // PLAN.md Phase 11.4 — caller may identify itself so primary can
-        // track per-replica `last_sent_lsn` and `last_seen_at_unix_ms`.
-        let installed_snapshot_token = open.installed_snapshot_token;
-        let replica_id = open.replica_id;
-
-        // A replica that fell behind within the retention window resumes
-        // via a partial resync from its slot position; one past the
-        // retention cap is told to re-bootstrap (issue #832).
-        let mut partial_resync = false;
-        if let Some(id) = &replica_id {
-            repl.ensure_replica_registered(id, since_lsn);
-            repl.accept_replica_rebootstrap_snapshot(
-                id,
-                installed_snapshot_token.as_deref(),
-                since_lsn,
-            )
-            .map_err(|error| Status::failed_precondition(error.to_string()))?;
-            if let Some(endpoints) = routing_endpoints {
-                self.runtime.register_routing_endpoints(id, endpoints);
-            }
-            match repl.plan_replica_resume(id, since_lsn, oldest_available_lsn) {
-                crate::replication::primary::ResumeMode::FullRebootstrap { cause } => {
-                    repl.set_replica_rebootstrapping(id, true);
-                    let available_from_lsn = oldest_available_lsn.unwrap_or(current_lsn);
-                    let catchup = self
-                        .runtime
-                        .primary_replica_catchup_mode(available_from_lsn, since_lsn)
-                        .map_err(to_status)?
-                        .map(|mode| reddb_wire::replication::CatchupModeReply {
-                            mode: file_catchup_mode_to_wire(mode),
-                            available_from_lsn: Some(available_from_lsn),
-                            replica_lsn: Some(since_lsn),
-                            reason: Some(cause.as_str().to_string()),
-                        });
-                    let chunk = reddb_wire::replication::WalStreamChunk {
-                        records: Vec::new(),
-                        current_lsn,
-                        oldest_available_lsn,
-                        partial_resync: false,
-                        partial_resync_count: repl.partial_resync_count(),
-                        needs_rebootstrap: true,
-                        invalidation_reason: Some(cause.as_str().to_string()),
-                        catchup,
-                    };
-                    return Ok(Response::new(PayloadReply {
-                        ok: true,
-                        payload: String::from_utf8(chunk.encode_json())
-                            .unwrap_or_else(|_| "{}".to_string()),
-                    }));
-                }
-                crate::replication::primary::ResumeMode::PartialResync { resume_lsn } => {
-                    since_lsn = resume_lsn;
-                    partial_resync = true;
-                }
-            }
-        }
-
-        if await_data && current_lsn <= since_lsn {
-            let timeout = std::time::Duration::from_millis(await_timeout_ms);
-            repl.await_logical_lsn_after(since_lsn, timeout).await;
-            current_lsn = repl
-                .logical_wal_spool
-                .as_ref()
-                .map(|spool| spool.current_lsn())
-                .unwrap_or_else(|| repl.wal_buffer.current_lsn());
-            oldest_available_lsn = repl
-                .logical_wal_spool
-                .as_ref()
-                .and_then(|spool| spool.oldest_lsn().ok().flatten())
-                .or_else(|| repl.wal_buffer.oldest_lsn());
+        let prepared = prepare_wal_pull(self, open, routing_endpoints, false).await?;
+        if prepared.needs_rebootstrap {
+            let chunk = reddb_wire::replication::WalStreamChunk {
+                records: Vec::new(),
+                current_lsn: prepared.current_lsn,
+                oldest_available_lsn: prepared.oldest_available_lsn,
+                partial_resync: false,
+                partial_resync_count: prepared.partial_resync_count,
+                needs_rebootstrap: true,
+                invalidation_reason: prepared.invalidation_reason,
+                catchup: prepared.catchup,
+            };
+            return Ok(Response::new(PayloadReply {
+                ok: true,
+                payload: String::from_utf8(chunk.encode_json()).unwrap_or_else(|_| "{}".to_string()),
+            }));
         }
 
         // Fan-out reads share ref-counted payloads: caught-up replicas read
@@ -3714,14 +3167,14 @@ impl RedDb for GrpcRuntime {
         // falling back to the durable spool only when lagging beyond RAM.
         let records = read_wal_records_fast_or_blocking(
             &self.runtime,
-            &repl,
-            since_lsn,
-            max_count,
+            &prepared.primary,
+            prepared.since_lsn,
+            prepared.max_count,
             usize::MAX,
         )
         .await?;
         let mut entries = Vec::with_capacity(records.len());
-        let mut max_sent_lsn = since_lsn;
+        let mut max_sent_lsn = prepared.since_lsn;
         // JSON hex doubles each payload; reserve envelope/protobuf/routing
         // overhead and never split a transaction record across replies.
         let budget = crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024);
@@ -3746,20 +3199,17 @@ impl RedDb for GrpcRuntime {
             }
         }
 
-        if let Some(id) = &replica_id {
-            // Issue #812 — the replica identifies itself on every pull. The
-            // first identified pull self-registers it (production path) so
-            // the primary is no longer blind to its existence; reconnects are
-            // idempotent. Per-replica `last_sent_lsn` then advances on pull.
-            repl.note_replica_pull(id, max_sent_lsn);
+        if let Some(id) = &prepared.replica_id {
+            // Issue #812 — the replica identifies itself on every pull.
+            prepared.primary.note_replica_pull(id, max_sent_lsn);
         }
 
         let chunk = reddb_wire::replication::WalStreamChunk {
             records: entries,
-            current_lsn,
-            oldest_available_lsn,
-            partial_resync,
-            partial_resync_count: repl.partial_resync_count(),
+            current_lsn: prepared.current_lsn,
+            oldest_available_lsn: prepared.oldest_available_lsn,
+            partial_resync: prepared.partial_resync,
+            partial_resync_count: prepared.primary.partial_resync_count(),
             needs_rebootstrap: false,
             invalidation_reason: None,
             catchup: None,
@@ -3787,9 +3237,7 @@ impl RedDb for GrpcRuntime {
         } else {
             None
         };
-        let primary = self.runtime.primary_replication().ok_or_else(|| {
-            Status::failed_precondition("this instance is not a replication primary")
-        })?;
+        let primary = self.primary_replication()?;
 
         let ack = reddb_wire::replication::WalStreamAck::decode_json(
             request.into_inner().payload_json.as_bytes(),
@@ -3864,9 +3312,7 @@ impl RedDb for GrpcRuntime {
             snapshot_metadata_string(request.metadata(), "x-reddb-snapshot-token")?;
         let resumed_snapshot_transfer = requested_snapshot_token.is_some();
         let db = self.runtime.db();
-        let repl = self.runtime.primary_replication().ok_or_else(|| {
-            Status::failed_precondition("this instance is not a replication primary")
-        })?;
+        let repl = self.primary_replication()?;
         let runtime = self.runtime.clone();
         let admission = repl.wal_read_admission.clone();
         let payload = grpc_spawn_blocking_admitted(&self.runtime, &admission, move || {
@@ -3900,23 +3346,8 @@ impl RedDb for GrpcRuntime {
             };
 
             if let Some((chunk_bytes, total_bytes, snapshot_lsn)) = pinned_chunk {
-                let basebackup_manifest = match (resumed_basebackup_lsn, &file_plan) {
-                    (Some(checkpoint_lsn), Some(plan)) => {
-                        let backup =
-                            reddb_file::BaseBackupPlan::new(plan.timeline, 0, checkpoint_lsn);
-                        Some(
-                            reddb_file::PrimaryReplicaBaseBackupManifest::read_from_path(
-                                plan.basebackup_path(&backup),
-                            )
-                            .map_err(|err| {
-                                Status::failed_precondition(format!(
-                                    "snapshot token basebackup is not available: {err}"
-                                ))
-                            })?,
-                        )
-                    }
-                    _ => None,
-                };
+                let basebackup_manifest =
+                    load_resumed_basebackup_manifest(resumed_basebackup_lsn, file_plan.as_ref())?;
                 let mut chunk = reddb_wire::replication::BaseBackupChunk::new(
                     replica_id.clone(),
                     slot_restart_lsn,
@@ -3963,27 +3394,10 @@ impl RedDb for GrpcRuntime {
             let publication = store.vault_publication_lock.lock();
             let snapshot = runtime.capture_serverless_snapshot().map_err(to_status)?;
 
-            let snapshot_lsn = repl
-                .logical_wal_spool
-                .as_ref()
-                .map(|spool| spool.current_lsn())
-                .unwrap_or_else(|| repl.wal_buffer.current_lsn());
-            let basebackup_manifest = if let Some(checkpoint_lsn) = resumed_basebackup_lsn {
-                if let Some(plan) = runtime.primary_replica_file_plan() {
-                    let backup = reddb_file::BaseBackupPlan::new(plan.timeline, 0, checkpoint_lsn);
-                    Some(
-                        reddb_file::PrimaryReplicaBaseBackupManifest::read_from_path(
-                            plan.basebackup_path(&backup),
-                        )
-                        .map_err(|err| {
-                            Status::failed_precondition(format!(
-                                "snapshot token basebackup is not available: {err}"
-                            ))
-                        })?,
-                    )
-                } else {
-                    None
-                }
+            let snapshot_lsn = repl.current_logical_lsn();
+            let live_file_plan = runtime.primary_replica_file_plan();
+            let basebackup_manifest = if resumed_basebackup_lsn.is_some() {
+                load_resumed_basebackup_manifest(resumed_basebackup_lsn, live_file_plan.as_ref())?
             } else {
                 runtime
                     .create_primary_replica_basebackup(basebackup_chunk_bytes)
@@ -4115,7 +3529,7 @@ impl RedDb for GrpcRuntime {
             .runtime
             .apply_primary_ask_side_effects_payload(&payload)
             .map_err(to_status)?;
-        Ok(Response::new(json_payload_reply(applied)))
+        ok_payload(applied)
     }
 
     // =========================================================================
@@ -4137,28 +3551,21 @@ impl RedDb for GrpcRuntime {
             ));
         }
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let username = json_string_field(&payload, "username")
-            .ok_or_else(|| Status::invalid_argument("missing field: username"))?;
-        let password = json_string_field(&payload, "password")
-            .ok_or_else(|| Status::invalid_argument("missing field: password"))?;
+        let username = req_json_string(&payload, "username")?;
+        let password = req_json_string(&payload, "password")?;
 
         let result = self
             .auth_store
             .bootstrap(&username, &password)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
 
-        let mut map = Map::new();
-        map.insert("ok".into(), JsonValue::Bool(true));
-        map.insert("username".into(), JsonValue::String(result.user.username));
-        map.insert(
-            "role".into(),
-            JsonValue::String(result.user.role.as_str().to_string()),
-        );
-        map.insert("api_key".into(), JsonValue::String(result.api_key.key));
-        map.insert(
-            "api_key_name".into(),
-            JsonValue::String(result.api_key.name),
-        );
+        let mut map = Map::from([
+            ("ok".into(), JsonValue::Bool(true)),
+            ("username".into(), JsonValue::String(result.user.username)),
+            ("role".into(), JsonValue::String(result.user.role.as_str().to_string())),
+            ("api_key".into(), JsonValue::String(result.api_key.key)),
+            ("api_key_name".into(), JsonValue::String(result.api_key.name)),
+        ]);
         if let Some(cert) = result.certificate {
             map.insert("certificate".into(), JsonValue::String(cert));
             map.insert(
@@ -4170,23 +3577,19 @@ impl RedDb for GrpcRuntime {
             );
         }
 
-        Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
+        ok_payload(JsonValue::Object(map))
     }
 
     async fn auth_login(
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        if !self.auth_store.is_enabled() {
-            return Err(Status::failed_precondition("authentication is disabled"));
-        }
+        self.require_auth_enabled()?;
 
         let source = request.remote_addr().map(|addr| addr.ip());
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let username = json_string_field(&payload, "username")
-            .ok_or_else(|| Status::invalid_argument("missing field: username"))?;
-        let password = json_string_field(&payload, "password")
-            .ok_or_else(|| Status::invalid_argument("missing field: password"))?;
+        let username = req_json_string(&payload, "username")?;
+        let password = req_json_string(&payload, "password")?;
 
         let store = &self.auth_store;
         let session = match store.guarded_password_login(None, &username, source, || {
@@ -4204,216 +3607,137 @@ impl RedDb for GrpcRuntime {
             Err(err) => return Err(Status::unauthenticated(err.to_string())),
         };
 
-        let mut map = Map::new();
-        map.insert("token".into(), JsonValue::String(session.token));
-        map.insert("username".into(), JsonValue::String(session.username));
-        map.insert(
-            "role".into(),
-            JsonValue::String(session.role.as_str().to_string()),
-        );
-        map.insert(
-            "expires_at".into(),
-            JsonValue::Number(session.expires_at as f64),
-        );
-
-        Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
+        ok_payload(grpc_json_obj([
+            ("token", JsonValue::String(session.token)),
+            ("username", JsonValue::String(session.username)),
+            ("role", JsonValue::String(session.role.as_str().to_string())),
+            ("expires_at", JsonValue::Number(session.expires_at as f64)),
+        ]))
     }
 
     async fn auth_create_user(
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        if !self.auth_store.is_enabled() {
-            return Err(Status::failed_precondition("authentication is disabled"));
-        }
-
-        let (actor, actor_role) = grpc_request_identity(&request)
-            .ok_or_else(|| Status::unauthenticated("authentication required"))?;
-
+        let (actor, actor_role) = self.require_auth_identity(&request)?;
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let username = json_string_field(&payload, "username")
-            .ok_or_else(|| Status::invalid_argument("missing field: username"))?;
-        let password = json_string_field(&payload, "password")
-            .ok_or_else(|| Status::invalid_argument("missing field: password"))?;
-        let role_str = json_string_field(&payload, "role").unwrap_or_else(|| "read".to_string());
-        let role = crate::auth::Role::from_str(&role_str)
-            .ok_or_else(|| Status::invalid_argument(format!("invalid role: {role_str}")))?;
+        let username = req_json_string(&payload, "username")?;
+        let password = req_json_string(&payload, "password")?;
+        let role = parse_auth_role(&payload)?;
 
         let target = crate::auth::UserId::from_parts(actor.tenant.as_deref(), &username);
-        if !self
-            .auth_store
-            .check_user_lifecycle_authz(&actor, actor_role, "user:create", &target)
-        {
-            return Err(Status::permission_denied(format!(
-                "policy denied user:create on user:{target}"
-            )));
-        }
+        self.require_user_lifecycle(&actor, actor_role, "user:create", &target)?;
 
         let user = self
             .auth_store
             .create_user_in_tenant(actor.tenant.as_deref(), &username, &password, role)
             .map_err(|e| Status::already_exists(e.to_string()))?;
 
-        let mut map = Map::new();
-        map.insert("username".into(), JsonValue::String(user.username));
-        map.insert(
-            "role".into(),
-            JsonValue::String(user.role.as_str().to_string()),
-        );
-        map.insert("enabled".into(), JsonValue::Bool(user.enabled));
-        map.insert(
-            "created_at".into(),
-            JsonValue::Number(user.created_at as f64),
-        );
-
-        Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
+        ok_payload(grpc_json_obj([
+            ("username", JsonValue::String(user.username)),
+            ("role", JsonValue::String(user.role.as_str().to_string())),
+            ("enabled", JsonValue::Bool(user.enabled)),
+            ("created_at", JsonValue::Number(user.created_at as f64)),
+        ]))
     }
 
     async fn auth_delete_user(
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        if !self.auth_store.is_enabled() {
-            return Err(Status::failed_precondition("authentication is disabled"));
-        }
-
-        let (actor, actor_role) = grpc_request_identity(&request)
-            .ok_or_else(|| Status::unauthenticated("authentication required"))?;
-
+        let (actor, actor_role) = self.require_auth_identity(&request)?;
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let username = json_string_field(&payload, "username")
-            .ok_or_else(|| Status::invalid_argument("missing field: username"))?;
+        let username = req_json_string(&payload, "username")?;
 
         let target = crate::auth::UserId::from_parts(actor.tenant.as_deref(), &username);
-        if !self
-            .auth_store
-            .check_user_lifecycle_authz(&actor, actor_role, "user:delete", &target)
-        {
-            return Err(Status::permission_denied(format!(
-                "policy denied user:delete on user:{target}"
-            )));
-        }
+        self.require_user_lifecycle(&actor, actor_role, "user:delete", &target)?;
 
         self.auth_store
             .delete_user_in_tenant(actor.tenant.as_deref(), &username)
             .map_err(|e| Status::not_found(e.to_string()))?;
 
-        let mut map = Map::new();
-        map.insert("deleted".into(), JsonValue::Bool(true));
-        map.insert("username".into(), JsonValue::String(username));
-
-        Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
+        ok_payload(grpc_json_obj([
+            ("deleted", JsonValue::Bool(true)),
+            ("username", JsonValue::String(username)),
+        ]))
     }
 
     async fn auth_list_users(
         &self,
         request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        if !self.auth_store.is_enabled() {
-            return Err(Status::failed_precondition("authentication is disabled"));
-        }
-        let (actor, _) = grpc_request_identity(&request)
-            .ok_or_else(|| Status::unauthenticated("authentication required"))?;
-        let tenant_filter = actor.tenant.as_deref().map(Some);
-        let users = self.auth_store.list_users_scoped(tenant_filter);
-        let user_list: Vec<JsonValue> = users
+        let (actor, _) = self.require_auth_identity(&request)?;
+        let users = self
+            .auth_store
+            .list_users_scoped(actor.tenant.as_deref().map(Some));
+        let user_list = users
             .into_iter()
             .map(|u| {
-                let mut m = Map::new();
-                m.insert("username".into(), JsonValue::String(u.username));
-                if let Some(tenant) = u.tenant_id {
-                    m.insert("tenant_id".into(), JsonValue::String(tenant));
-                }
-                m.insert(
-                    "role".into(),
-                    JsonValue::String(u.role.as_str().to_string()),
-                );
-                m.insert("enabled".into(), JsonValue::Bool(u.enabled));
-                m.insert("created_at".into(), JsonValue::Number(u.created_at as f64));
-                m.insert("updated_at".into(), JsonValue::Number(u.updated_at as f64));
-
-                let keys: Vec<JsonValue> = u
+                let keys = u
                     .api_keys
                     .iter()
                     .map(|k| {
-                        let mut km = Map::new();
                         let redacted = if k.key.len() > 6 {
                             format!("{}...", &k.key[..6])
                         } else {
                             k.key.clone()
                         };
-                        km.insert("key".into(), JsonValue::String(redacted));
-                        km.insert("name".into(), JsonValue::String(k.name.clone()));
-                        km.insert(
-                            "role".into(),
-                            JsonValue::String(k.role.as_str().to_string()),
-                        );
-                        km.insert("created_at".into(), JsonValue::Number(k.created_at as f64));
-                        JsonValue::Object(km)
+                        grpc_json_obj([
+                            ("key", JsonValue::String(redacted)),
+                            ("name", JsonValue::String(k.name.clone())),
+                            ("role", JsonValue::String(k.role.as_str().to_string())),
+                            ("created_at", JsonValue::Number(k.created_at as f64)),
+                        ])
                     })
                     .collect();
-                m.insert("api_keys".into(), JsonValue::Array(keys));
-
+                let mut m = Map::from([
+                    ("username".into(), JsonValue::String(u.username)),
+                    ("role".into(), JsonValue::String(u.role.as_str().to_string())),
+                    ("enabled".into(), JsonValue::Bool(u.enabled)),
+                    ("created_at".into(), JsonValue::Number(u.created_at as f64)),
+                    ("updated_at".into(), JsonValue::Number(u.updated_at as f64)),
+                    ("api_keys".into(), JsonValue::Array(keys)),
+                ]);
+                if let Some(tenant) = u.tenant_id {
+                    m.insert("tenant_id".into(), JsonValue::String(tenant));
+                }
                 JsonValue::Object(m)
             })
             .collect();
 
-        let mut map = Map::new();
-        map.insert("users".into(), JsonValue::Array(user_list));
-
-        Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
+        ok_payload(grpc_json_obj([("users", JsonValue::Array(user_list))]))
     }
 
     async fn auth_create_api_key(
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        if !self.auth_store.is_enabled() {
-            return Err(Status::failed_precondition("authentication is disabled"));
-        }
-        let (actor, _) = grpc_request_identity(&request)
-            .ok_or_else(|| Status::unauthenticated("authentication required"))?;
+        let (actor, _) = self.require_auth_identity(&request)?;
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let username = json_string_field(&payload, "username")
-            .ok_or_else(|| Status::invalid_argument("missing field: username"))?;
-        let name = json_string_field(&payload, "name")
-            .ok_or_else(|| Status::invalid_argument("missing field: name"))?;
-        let role_str = json_string_field(&payload, "role").unwrap_or_else(|| "read".to_string());
-        let role = crate::auth::Role::from_str(&role_str)
-            .ok_or_else(|| Status::invalid_argument(format!("invalid role: {role_str}")))?;
+        let username = req_json_string(&payload, "username")?;
+        let name = req_json_string(&payload, "name")?;
+        let role = parse_auth_role(&payload)?;
 
         let api_key = self
             .auth_store
             .create_api_key_in_tenant(actor.tenant.as_deref(), &username, &name, role)
             .map_err(|e| crate::grpc::control_support::internal_status(&e))?;
 
-        let mut map = Map::new();
-        map.insert("key".into(), JsonValue::String(api_key.key));
-        map.insert("name".into(), JsonValue::String(api_key.name));
-        map.insert(
-            "role".into(),
-            JsonValue::String(api_key.role.as_str().to_string()),
-        );
-        map.insert(
-            "created_at".into(),
-            JsonValue::Number(api_key.created_at as f64),
-        );
-
-        Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
+        ok_payload(grpc_json_obj([
+            ("key", JsonValue::String(api_key.key)),
+            ("name", JsonValue::String(api_key.name)),
+            ("role", JsonValue::String(api_key.role.as_str().to_string())),
+            ("created_at", JsonValue::Number(api_key.created_at as f64)),
+        ]))
     }
 
     async fn auth_revoke_api_key(
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        if !self.auth_store.is_enabled() {
-            return Err(Status::failed_precondition("authentication is disabled"));
-        }
-        let (actor, _) = grpc_request_identity(&request)
-            .ok_or_else(|| Status::unauthenticated("authentication required"))?;
+        let (actor, _) = self.require_auth_identity(&request)?;
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let key = json_string_field(&payload, "key")
-            .ok_or_else(|| Status::invalid_argument("missing field: key"))?;
+        let key = req_json_string(&payload, "key")?;
 
         let owner = self
             .auth_store
@@ -4426,47 +3750,26 @@ impl RedDb for GrpcRuntime {
             .revoke_api_key(&key)
             .map_err(|e| Status::not_found(e.to_string()))?;
 
-        let mut map = Map::new();
-        map.insert("revoked".into(), JsonValue::Bool(true));
-
-        Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
+        ok_payload(crate::json!({ "revoked": true }))
     }
 
     async fn auth_change_password(
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        if !self.auth_store.is_enabled() {
-            return Err(Status::failed_precondition("authentication is disabled"));
-        }
-
-        let (actor, actor_role) = grpc_request_identity(&request)
-            .ok_or_else(|| Status::unauthenticated("authentication required"))?;
-        let caller_username = actor.username.clone();
-
+        let (actor, actor_role) = self.require_auth_identity(&request)?;
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
         let target_username =
-            json_string_field(&payload, "username").unwrap_or_else(|| caller_username.clone());
-        let old_password = json_string_field(&payload, "old_password")
-            .ok_or_else(|| Status::invalid_argument("missing field: old_password"))?;
-        let new_password = json_string_field(&payload, "new_password")
-            .ok_or_else(|| Status::invalid_argument("missing field: new_password"))?;
+            json_string_field(&payload, "username").unwrap_or_else(|| actor.username.clone());
+        let old_password = req_json_string(&payload, "old_password")?;
+        let new_password = req_json_string(&payload, "new_password")?;
 
-        if target_username != caller_username {
+        if target_username != actor.username {
             if !actor_role.can_admin() {
                 return Err(Status::permission_denied("admin role required"));
             }
             let target = crate::auth::UserId::from_parts(actor.tenant.as_deref(), &target_username);
-            if !self.auth_store.check_user_lifecycle_authz(
-                &actor,
-                actor_role,
-                "user:password:change",
-                &target,
-            ) {
-                return Err(Status::permission_denied(format!(
-                    "policy denied user:password:change on user:{target}"
-                )));
-            }
+            self.require_user_lifecycle(&actor, actor_role, "user:password:change", &target)?;
         }
 
         self.auth_store
@@ -4478,62 +3781,57 @@ impl RedDb for GrpcRuntime {
             )
             .map_err(|e| Status::unauthenticated(e.to_string()))?;
 
-        let mut map = Map::new();
-        map.insert("changed".into(), JsonValue::Bool(true));
-        map.insert("username".into(), JsonValue::String(target_username));
-
-        Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
+        ok_payload(grpc_json_obj([
+            ("changed", JsonValue::Bool(true)),
+            ("username", JsonValue::String(target_username)),
+        ]))
     }
 
     async fn auth_who_am_i(
         &self,
         request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let auth = self.resolve_auth(request.metadata());
-
-        let mut map = Map::new();
-        match &auth {
+        let mut map = Map::from([(
+            "auth_enabled".into(),
+            JsonValue::Bool(self.auth_store.is_enabled()),
+        )]);
+        match self.resolve_auth(request.metadata()) {
             AuthResult::Authenticated {
                 principal,
                 role,
                 source,
             } => {
-                map.insert("authenticated".into(), JsonValue::Bool(true));
-                map.insert(
-                    "username".into(),
-                    JsonValue::String(principal.username.clone()),
-                );
-                if let Some(tenant) = &principal.tenant {
-                    map.insert("tenant_id".into(), JsonValue::String(tenant.clone()));
-                }
-                map.insert("role".into(), JsonValue::String(role.as_str().to_string()));
                 let method = match source {
-                    crate::auth::middleware::AuthSource::Password => "token",
-                    crate::auth::middleware::AuthSource::ClientCert => "client_cert",
-                    crate::auth::middleware::AuthSource::Oauth => "oauth",
+                    AuthSource::Password => "token",
+                    AuthSource::ClientCert => "client_cert",
+                    AuthSource::Oauth => "oauth",
                 };
-                map.insert("auth_method".into(), JsonValue::String(method.to_string()));
+                map.extend([
+                    ("authenticated".into(), JsonValue::Bool(true)),
+                    ("username".into(), JsonValue::String(principal.username)),
+                    ("role".into(), JsonValue::String(role.as_str().to_string())),
+                    ("auth_method".into(), JsonValue::String(method.to_string())),
+                ]);
+                if let Some(tenant) = principal.tenant {
+                    map.insert("tenant_id".into(), JsonValue::String(tenant));
+                }
             }
             AuthResult::Anonymous => {
-                map.insert("authenticated".into(), JsonValue::Bool(false));
-                map.insert(
-                    "auth_method".into(),
-                    JsonValue::String("anonymous".to_string()),
-                );
+                map.extend([
+                    ("authenticated".into(), JsonValue::Bool(false)),
+                    ("auth_method".into(), JsonValue::String("anonymous".to_string())),
+                ]);
             }
             AuthResult::Denied(reason) => {
-                map.insert("authenticated".into(), JsonValue::Bool(false));
-                map.insert("denied".into(), JsonValue::Bool(true));
-                map.insert("reason".into(), JsonValue::String(reason.clone()));
+                map.extend([
+                    ("authenticated".into(), JsonValue::Bool(false)),
+                    ("denied".into(), JsonValue::Bool(true)),
+                    ("reason".into(), JsonValue::String(reason)),
+                ]);
             }
         }
 
-        map.insert(
-            "auth_enabled".into(),
-            JsonValue::Bool(self.auth_store.is_enabled()),
-        );
-
-        Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
+        ok_payload(JsonValue::Object(map))
     }
 
     // =========================================================================
@@ -4545,8 +3843,7 @@ impl RedDb for GrpcRuntime {
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let name = json_string_field(&payload, "name")
-            .ok_or_else(|| Status::invalid_argument("missing field: name"))?;
+        let name = req_json_string(&payload, "name")?;
         let default_ttl_ms =
             crate::application::ttl_payload::parse_collection_default_ttl_ms(&payload)
                 .map_err(entity_error_to_status)?;
@@ -4566,22 +3863,12 @@ impl RedDb for GrpcRuntime {
             .persist_metadata()
             .map_err(|err| crate::grpc::control_support::internal_status(&err))?;
 
-        let mut map = Map::new();
-        map.insert("ok".into(), JsonValue::Bool(true));
-        map.insert("collection".into(), JsonValue::String(name));
-        if let Some(default_ttl_ms) = default_ttl_ms {
-            map.insert(
-                "default_ttl_ms".into(),
-                JsonValue::Number(default_ttl_ms as f64),
-            );
-            map.insert(
-                "default_ttl".into(),
-                JsonValue::String(crate::application::ttl_payload::format_ttl_ms(
-                    default_ttl_ms,
-                )),
-            );
-        }
-        Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
+        let mut map = Map::from([
+            ("ok".into(), JsonValue::Bool(true)),
+            ("collection".into(), JsonValue::String(name)),
+        ]);
+        insert_default_ttl(&mut map, default_ttl_ms);
+        ok_payload(JsonValue::Object(map))
     }
 
     async fn drop_collection(
@@ -4589,8 +3876,7 @@ impl RedDb for GrpcRuntime {
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<OperationReply>, Status> {
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let name = json_string_field(&payload, "name")
-            .ok_or_else(|| Status::invalid_argument("missing field: name"))?;
+        let name = req_json_string(&payload, "name")?;
 
         self.runtime
             .db()
@@ -4613,40 +3899,29 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<CollectionRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let collection = &request.into_inner().collection;
+        let collection = request.into_inner().collection;
         let store = self.runtime.db().store();
+        let count = store
+            .get_collection(&collection)
+            .ok_or_else(|| Status::not_found(format!("collection '{}' not found", collection)))?
+            .count();
 
-        let manager = store
-            .get_collection(collection)
-            .ok_or_else(|| Status::not_found(format!("collection '{}' not found", collection)))?;
-
-        let count = manager.count();
-        let mut map = Map::new();
-        map.insert("ok".into(), JsonValue::Bool(true));
-        map.insert("collection".into(), JsonValue::String(collection.clone()));
-        map.insert("entity_count".into(), JsonValue::Number(count as f64));
-        if let Some(default_ttl_ms) = self.runtime.db().collection_default_ttl_ms(collection) {
-            map.insert(
-                "default_ttl_ms".into(),
-                JsonValue::Number(default_ttl_ms as f64),
-            );
-            map.insert(
-                "default_ttl".into(),
-                JsonValue::String(crate::application::ttl_payload::format_ttl_ms(
-                    default_ttl_ms,
-                )),
-            );
-        }
-        if let Some(contract) = self.runtime.db().collection_contract(collection) {
-            map.insert("contract_present".into(), JsonValue::Bool(true));
+        let default_ttl_ms = self.runtime.db().collection_default_ttl_ms(&collection);
+        let contract = self.runtime.db().collection_contract(&collection);
+        let mut map = Map::from([
+            ("ok".into(), JsonValue::Bool(true)),
+            ("collection".into(), JsonValue::String(collection)),
+            ("entity_count".into(), JsonValue::Number(count as f64)),
+            ("contract_present".into(), JsonValue::Bool(contract.is_some())),
+        ]);
+        insert_default_ttl(&mut map, default_ttl_ms);
+        if let Some(contract) = contract {
             map.insert(
                 "contract".into(),
                 crate::presentation::catalog_json::collection_contract_json(&contract),
             );
-        } else {
-            map.insert("contract_present".into(), JsonValue::Bool(false));
         }
-        Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
+        ok_payload(JsonValue::Object(map))
     }
 }
 
@@ -4863,39 +4138,33 @@ mod tests {
 
     #[test]
     fn replication_snapshot_token_lsn_handles_colons_in_replica_id() {
-        assert_eq!(
-            replication_snapshot_token_lsn(
-                "snapshot:10.0.0.1:55055:42:16384:550e8400-e29b-41d4-a716-446655440000"
-            ),
-            Some(42)
-        );
-        assert_eq!(
-            replication_snapshot_token_lsn(
-                "snapshot:[::1]:55055:9001:4096:550e8400-e29b-41d4-a716-446655440000"
-            ),
-            Some(9001)
-        );
-        assert_eq!(
-            replication_snapshot_token_lsn("snapshot:10.0.0.1:55055:77:1024"),
-            Some(77)
-        );
-        assert_eq!(
-            replication_snapshot_token_lsn(
-                "snapshot:r1:12:512:550e8400-e29b-41d4-a716-446655440000"
-            ),
-            Some(12)
-        );
-        assert_eq!(replication_snapshot_token_lsn("not-a-snapshot:1:2:3"), None);
-        assert_eq!(replication_snapshot_token_lsn("snapshot::42:1024"), None);
+        for (token, expected) in [
+            ("snapshot:10.0.0.1:55055:42:16384:550e8400-e29b-41d4-a716-446655440000", Some(42)),
+            ("snapshot:[::1]:55055:9001:4096:550e8400-e29b-41d4-a716-446655440000", Some(9001)),
+            ("snapshot:10.0.0.1:55055:77:1024", Some(77)),
+            ("snapshot:r1:12:512:550e8400-e29b-41d4-a716-446655440000", Some(12)),
+            ("not-a-snapshot:1:2:3", None),
+            ("snapshot::42:1024", None),
+        ] {
+            assert_eq!(replication_snapshot_token_lsn(token), expected, "token={token}");
+        }
+    }
+
+    async fn next_wal_chunk(
+        stream: &mut <GrpcRuntime as RedDb>::StreamWalRecordsStream,
+        label: &str,
+    ) -> GrpcWalStreamChunk {
+        tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap_or_else(|_| panic!("{label} chunk timely"))
+            .unwrap_or_else(|| panic!("{label} chunk present"))
+            .unwrap_or_else(|e| panic!("{label} chunk ok: {e}"))
     }
 
     #[tokio::test]
     async fn persistent_binary_wal_stream_delivers_multiple_batches_without_reopening() {
         let service = grpc_primary_with_wal(&[(1, vec![0x11; 32])]);
-        let primary = service
-            .runtime
-            .primary_replication()
-            .expect("primary replication");
+        let primary = service.runtime.primary_replication().expect("primary replication");
         let mut request = wal_stream_request(4096);
         request.await_data = true;
         request.await_timeout_ms = 5_000;
@@ -4905,35 +4174,37 @@ mod tests {
             .expect("open persistent WAL stream");
         let mut stream = response.into_inner();
 
-        let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
-            .await
-            .expect("first chunk timely")
-            .expect("first chunk present")
-            .expect("first chunk ok");
-        assert_eq!(first.records.len(), 1);
-        assert_eq!(first.records[0].lsn, 1);
-
-        // Append two more batches while the same gRPC stream stays open.
-        primary.append_logical_record(2, vec![0x22; 32]);
-        let second = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
-            .await
-            .expect("second chunk timely")
-            .expect("second chunk present")
-            .expect("second chunk ok");
-        assert_eq!(second.records.len(), 1);
-        assert_eq!(second.records[0].lsn, 2);
-
-        primary.append_logical_record(3, vec![0x33; 32]);
-        let third = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
-            .await
-            .expect("third chunk timely")
-            .expect("third chunk present")
-            .expect("third chunk ok");
-        assert_eq!(third.records.len(), 1);
-        assert_eq!(third.records[0].lsn, 3);
+        for (expected_lsn, label, append_next) in [
+            (1u64, "first", Some((2u64, 0x22u8))),
+            (2u64, "second", Some((3u64, 0x33u8))),
+            (3u64, "third", None),
+        ] {
+            let chunk = next_wal_chunk(&mut stream, label).await;
+            assert_eq!(chunk.records.len(), 1);
+            assert_eq!(chunk.records[0].lsn, expected_lsn);
+            if let Some((lsn, byte)) = append_next {
+                primary.append_logical_record(lsn, vec![byte; 32]);
+            }
+        }
 
         // Only the initial open counted as a partial resync, not every live batch.
         assert_eq!(primary.partial_resync_count(), 1);
+    }
+
+    fn snapshot_chunk_request(
+        replica_id: &str,
+        max_bytes: u64,
+        offset: u64,
+        token: Option<&str>,
+    ) -> Request<Empty> {
+        let mut req = Request::new(Empty {});
+        req.metadata_mut().insert("x-reddb-replica-id", replica_id.parse().unwrap());
+        req.metadata_mut().insert("x-reddb-snapshot-max-bytes", max_bytes.to_string().parse().unwrap());
+        req.metadata_mut().insert("x-reddb-snapshot-offset", offset.to_string().parse().unwrap());
+        if let Some(token) = token {
+            req.metadata_mut().insert("x-reddb-snapshot-token", token.parse().unwrap());
+        }
+        req
     }
 
     #[tokio::test]
@@ -4945,15 +4216,11 @@ mod tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("primary runtime");
-        runtime
-            .execute_query("CREATE TABLE items (id INT, body TEXT)")
-            .expect("create table");
+        runtime.execute_query("CREATE TABLE items (id INT, body TEXT)").expect("create table");
         let big = "x".repeat(400);
         for i in 1..=20 {
             runtime
-                .execute_query(&format!(
-                    "INSERT INTO items (id, body) VALUES ({i}, '{big}')"
-                ))
+                .execute_query(&format!("INSERT INTO items (id, body) VALUES ({i}, '{big}')"))
                 .expect("insert");
         }
         // Promote timeline to 2 and reopen as the promoted primary on timeline 2,
@@ -4975,14 +4242,7 @@ mod tests {
 
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
         let replica_id = "10.0.0.1:55055";
-        let mut req1 = Request::new(Empty {});
-        req1.metadata_mut()
-            .insert("x-reddb-replica-id", replica_id.parse().unwrap());
-        req1.metadata_mut()
-            .insert("x-reddb-snapshot-max-bytes", "2048".parse().unwrap());
-        req1.metadata_mut()
-            .insert("x-reddb-snapshot-offset", "0".parse().unwrap());
-        let resp1 = RedDb::replication_snapshot(&service, req1)
+        let resp1 = RedDb::replication_snapshot(&service, snapshot_chunk_request(replica_id, 2048, 0, None))
             .await
             .expect("chunk 1");
         let chunk1 = reddb_wire::replication::BaseBackupChunk::decode_json(
@@ -4996,35 +4256,22 @@ mod tests {
         let next_offset = chunk1.next_snapshot_offset.expect("next offset");
 
         // Mutate and shrink the live DB before requesting chunk 2.
-        runtime
-            .execute_query("DELETE FROM items WHERE id > 1")
-            .expect("delete rows");
+        runtime.execute_query("DELETE FROM items WHERE id > 1").expect("delete rows");
         runtime.checkpoint().expect("checkpoint after shrink");
 
-        let mut req2 = Request::new(Empty {});
-        req2.metadata_mut()
-            .insert("x-reddb-replica-id", replica_id.parse().unwrap());
-        req2.metadata_mut()
-            .insert("x-reddb-snapshot-max-bytes", "2048".parse().unwrap());
-        req2.metadata_mut().insert(
-            "x-reddb-snapshot-offset",
-            next_offset.to_string().parse().unwrap(),
-        );
-        req2.metadata_mut()
-            .insert("x-reddb-snapshot-token", token.parse().unwrap());
-        let resp2 = RedDb::replication_snapshot(&service, req2)
-            .await
-            .expect("resumed chunk 2 must succeed on timeline 2 and pinned snapshot");
+        let resp2 = RedDb::replication_snapshot(
+            &service,
+            snapshot_chunk_request(replica_id, 2048, next_offset, Some(&token)),
+        )
+        .await
+        .expect("resumed chunk 2 must succeed on timeline 2 and pinned snapshot");
         let chunk2 = reddb_wire::replication::BaseBackupChunk::decode_json(
             resp2.into_inner().payload.as_bytes(),
         )
         .expect("decode chunk 2");
         assert_eq!(chunk2.snapshot_total_bytes, Some(total_bytes));
         assert_eq!(chunk2.snapshot_offset, next_offset);
-        assert!(chunk2
-            .snapshot_chunk
-            .as_ref()
-            .is_some_and(|b| !b.is_empty()));
+        assert!(chunk2.snapshot_chunk.as_ref().is_some_and(|b| !b.is_empty()));
         assert!(
             chunk2.basebackup_manifest.is_some(),
             "resumed chunk on timeline 2 must still resolve its basebackup manifest"

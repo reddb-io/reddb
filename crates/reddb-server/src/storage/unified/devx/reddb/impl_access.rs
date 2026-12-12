@@ -267,6 +267,19 @@ impl RedDB {
                     }
                 }
             }
+            let mut push_artifact =
+                |artifact_kind: &str, vector_count: u64, dimension: u32, max_layer: u32, bytes: Vec<u8>| {
+                    let summary = NativeVectorArtifactSummary {
+                        collection: collection.clone(),
+                        artifact_kind: artifact_kind.to_string(),
+                        vector_count,
+                        dimension,
+                        max_layer,
+                        serialized_bytes: bytes.len() as u64,
+                        checksum: crate::storage::engine::crc32(&bytes) as u64,
+                    };
+                    artifacts.push((summary, bytes));
+                };
             if !vectors.is_empty() {
                 let dimension = vectors[0].1.len();
                 let mut hnsw = HnswIndex::with_dimension(dimension);
@@ -277,17 +290,13 @@ impl RedDB {
                     hnsw.insert_with_id(id.raw(), vector);
                 }
                 let stats = hnsw.stats();
-                let bytes = hnsw.to_bytes();
-                let summary = NativeVectorArtifactSummary {
-                    collection: collection.clone(),
-                    artifact_kind: "hnsw".to_string(),
-                    vector_count: stats.node_count as u64,
-                    dimension: stats.dimension as u32,
-                    max_layer: stats.max_layer as u32,
-                    serialized_bytes: bytes.len() as u64,
-                    checksum: crate::storage::engine::crc32(&bytes) as u64,
-                };
-                artifacts.push((summary, bytes));
+                push_artifact(
+                    "hnsw",
+                    stats.node_count as u64,
+                    stats.dimension as u32,
+                    stats.max_layer as u32,
+                    hnsw.to_bytes(),
+                );
 
                 let n_lists = ((stats.node_count as f64).sqrt().ceil() as usize).max(1);
                 let mut ivf = IvfIndex::new(IvfConfig::new(dimension, n_lists));
@@ -314,33 +323,26 @@ impl RedDB {
                     .collect::<Vec<_>>();
                 ivf.add_batch_with_ids(items);
                 let ivf_stats = ivf.stats();
-                let ivf_bytes = ivf.to_bytes();
-                let ivf_summary = NativeVectorArtifactSummary {
-                    collection: collection.clone(),
-                    artifact_kind: "ivf".to_string(),
-                    vector_count: ivf_stats.total_vectors as u64,
-                    dimension: ivf_stats.dimension as u32,
-                    max_layer: ivf_stats.n_lists as u32,
-                    serialized_bytes: ivf_bytes.len() as u64,
-                    checksum: crate::storage::engine::crc32(&ivf_bytes) as u64,
-                };
-                artifacts.push((ivf_summary, ivf_bytes));
+                push_artifact(
+                    "ivf",
+                    ivf_stats.total_vectors as u64,
+                    ivf_stats.dimension as u32,
+                    ivf_stats.n_lists as u32,
+                    ivf.to_bytes(),
+                );
             }
 
             if !graph_edges.is_empty() {
                 let bytes = Self::serialize_native_graph_adjacency_artifact(&graph_edges);
                 let (edge_count, node_count, label_count) =
                     Self::inspect_native_graph_adjacency_artifact(&bytes).unwrap_or((0, 0, 0));
-                let summary = NativeVectorArtifactSummary {
-                    collection: collection.clone(),
-                    artifact_kind: "graph.adjacency".to_string(),
-                    vector_count: edge_count,
-                    dimension: node_count as u32,
-                    max_layer: label_count,
-                    serialized_bytes: bytes.len() as u64,
-                    checksum: crate::storage::engine::crc32(&bytes) as u64,
-                };
-                artifacts.push((summary, bytes));
+                push_artifact(
+                    "graph.adjacency",
+                    edge_count,
+                    node_count as u32,
+                    label_count,
+                    bytes,
+                );
             }
 
             if !fulltext_documents.is_empty() {
@@ -348,16 +350,13 @@ impl RedDB {
                     Self::serialize_native_fulltext_artifact(&collection, &fulltext_documents);
                 let (doc_count, term_count, posting_count) =
                     Self::inspect_native_fulltext_artifact(&bytes).unwrap_or((0, 0, 0));
-                let summary = NativeVectorArtifactSummary {
-                    collection: collection.clone(),
-                    artifact_kind: "text.fulltext".to_string(),
-                    vector_count: posting_count,
-                    dimension: doc_count as u32,
-                    max_layer: term_count as u32,
-                    serialized_bytes: bytes.len() as u64,
-                    checksum: crate::storage::engine::crc32(&bytes) as u64,
-                };
-                artifacts.push((summary, bytes));
+                push_artifact(
+                    "text.fulltext",
+                    posting_count,
+                    doc_count as u32,
+                    term_count as u32,
+                    bytes,
+                );
             }
 
             if !document_records.is_empty() {
@@ -365,20 +364,16 @@ impl RedDB {
                     &collection,
                     &document_records,
                 );
-                let (doc_count, path_count, value_count, unique_value_count) =
+                let (doc_count, path_count, value_count, _) =
                     Self::inspect_native_document_pathvalue_artifact(&bytes)
                         .unwrap_or((0, 0, 0, 0));
-                let _ = unique_value_count;
-                let summary = NativeVectorArtifactSummary {
-                    collection: collection.clone(),
-                    artifact_kind: "document.pathvalue".to_string(),
-                    vector_count: value_count,
-                    dimension: doc_count as u32,
-                    max_layer: path_count as u32,
-                    serialized_bytes: bytes.len() as u64,
-                    checksum: crate::storage::engine::crc32(&bytes) as u64,
-                };
-                artifacts.push((summary, bytes));
+                push_artifact(
+                    "document.pathvalue",
+                    value_count,
+                    doc_count as u32,
+                    path_count as u32,
+                    bytes,
+                );
             }
             let bytes = artifacts[first_artifact..]
                 .iter()
@@ -925,105 +920,35 @@ impl RedDB {
     ) -> NativeHeaderInspection {
         let expected = Self::native_header_from_metadata(metadata);
         let mut mismatches = Vec::new();
-
-        if native.format_version != expected.format_version {
-            mismatches.push(NativeHeaderMismatch {
-                field: "format_version",
-                native: native.format_version.to_string(),
-                expected: expected.format_version.to_string(),
-            });
+        macro_rules! check {
+            ($($field:ident),+ $(,)?) => {
+                $(
+                    if native.$field != expected.$field {
+                        mismatches.push(NativeHeaderMismatch {
+                            field: stringify!($field),
+                            native: native.$field.to_string(),
+                            expected: expected.$field.to_string(),
+                        });
+                    }
+                )+
+            };
         }
-        if native.sequence != expected.sequence {
-            mismatches.push(NativeHeaderMismatch {
-                field: "sequence",
-                native: native.sequence.to_string(),
-                expected: expected.sequence.to_string(),
-            });
-        }
-        if native.manifest_oldest_root != expected.manifest_oldest_root {
-            mismatches.push(NativeHeaderMismatch {
-                field: "manifest_oldest_root",
-                native: native.manifest_oldest_root.to_string(),
-                expected: expected.manifest_oldest_root.to_string(),
-            });
-        }
-        if native.manifest_root != expected.manifest_root {
-            mismatches.push(NativeHeaderMismatch {
-                field: "manifest_root",
-                native: native.manifest_root.to_string(),
-                expected: expected.manifest_root.to_string(),
-            });
-        }
-        if native.free_set_root != expected.free_set_root {
-            mismatches.push(NativeHeaderMismatch {
-                field: "free_set_root",
-                native: native.free_set_root.to_string(),
-                expected: expected.free_set_root.to_string(),
-            });
-        }
-        if native.collection_root_count != expected.collection_root_count {
-            mismatches.push(NativeHeaderMismatch {
-                field: "collection_root_count",
-                native: native.collection_root_count.to_string(),
-                expected: expected.collection_root_count.to_string(),
-            });
-        }
-        if native.snapshot_count != expected.snapshot_count {
-            mismatches.push(NativeHeaderMismatch {
-                field: "snapshot_count",
-                native: native.snapshot_count.to_string(),
-                expected: expected.snapshot_count.to_string(),
-            });
-        }
-        if native.index_count != expected.index_count {
-            mismatches.push(NativeHeaderMismatch {
-                field: "index_count",
-                native: native.index_count.to_string(),
-                expected: expected.index_count.to_string(),
-            });
-        }
-        if native.catalog_collection_count != expected.catalog_collection_count {
-            mismatches.push(NativeHeaderMismatch {
-                field: "catalog_collection_count",
-                native: native.catalog_collection_count.to_string(),
-                expected: expected.catalog_collection_count.to_string(),
-            });
-        }
-        if native.catalog_total_entities != expected.catalog_total_entities {
-            mismatches.push(NativeHeaderMismatch {
-                field: "catalog_total_entities",
-                native: native.catalog_total_entities.to_string(),
-                expected: expected.catalog_total_entities.to_string(),
-            });
-        }
-        if native.export_count != expected.export_count {
-            mismatches.push(NativeHeaderMismatch {
-                field: "export_count",
-                native: native.export_count.to_string(),
-                expected: expected.export_count.to_string(),
-            });
-        }
-        if native.graph_projection_count != expected.graph_projection_count {
-            mismatches.push(NativeHeaderMismatch {
-                field: "graph_projection_count",
-                native: native.graph_projection_count.to_string(),
-                expected: expected.graph_projection_count.to_string(),
-            });
-        }
-        if native.analytics_job_count != expected.analytics_job_count {
-            mismatches.push(NativeHeaderMismatch {
-                field: "analytics_job_count",
-                native: native.analytics_job_count.to_string(),
-                expected: expected.analytics_job_count.to_string(),
-            });
-        }
-        if native.manifest_event_count != expected.manifest_event_count {
-            mismatches.push(NativeHeaderMismatch {
-                field: "manifest_event_count",
-                native: native.manifest_event_count.to_string(),
-                expected: expected.manifest_event_count.to_string(),
-            });
-        }
+        check!(
+            format_version,
+            sequence,
+            manifest_oldest_root,
+            manifest_root,
+            free_set_root,
+            collection_root_count,
+            snapshot_count,
+            index_count,
+            catalog_collection_count,
+            catalog_total_entities,
+            export_count,
+            graph_projection_count,
+            analytics_job_count,
+            manifest_event_count,
+        );
 
         NativeHeaderInspection {
             native,

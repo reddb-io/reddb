@@ -307,6 +307,100 @@ pub struct InsertNormalizer<'a> {
     default_time_ms: i64,
 }
 
+fn has_declared_table_columns(contract: &CollectionContract) -> bool {
+    contract.declared_model == crate::catalog::CollectionModel::Table
+        && !(contract.declared_columns.is_empty()
+            && contract
+                .table_def
+                .as_ref()
+                .is_none_or(|table| table.columns.is_empty()))
+}
+
+fn is_table_or_mixed(contract: &CollectionContract) -> bool {
+    matches!(
+        contract.declared_model,
+        crate::catalog::CollectionModel::Table | crate::catalog::CollectionModel::Mixed
+    )
+}
+
+fn is_managed_timestamp(name: &str) -> bool {
+    matches!(name, "created_at" | "updated_at")
+}
+
+fn reject_managed_timestamps_on_insert(
+    contract: &CollectionContract,
+    collection: &str,
+    fields: &[(String, Value)],
+) -> ContractResult<()> {
+    if contract.timestamps_enabled {
+        for (name, _) in fields {
+            if is_managed_timestamp(name) {
+                return Err(ContractError::Query(format!(
+                    "collection '{}' manages '{}' automatically — do not set it in INSERT",
+                    collection, name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_strict_unknown_fields(
+    contract: &CollectionContract,
+    collection: &str,
+    fields: &[(String, Value)],
+    is_declared: impl Fn(&str) -> bool,
+) -> ContractResult<()> {
+    if matches!(contract.schema_mode, crate::catalog::SchemaMode::Strict) {
+        let unknown_fields: Vec<&str> = fields
+            .iter()
+            .filter(|(name, _)| !is_declared(name.as_str()))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !unknown_fields.is_empty() {
+            return Err(ContractError::Query(format!(
+                "collection '{}' is strict and does not allow undeclared fields: {}",
+                collection,
+                unknown_fields.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_missing_column(
+    contract: &CollectionContract,
+    collection: &str,
+    column: &ResolvedColumnRule,
+    now_ms: u64,
+    default_time_ms: i64,
+) -> ContractResult<Option<Value>> {
+    if contract.timestamps_enabled && is_managed_timestamp(&column.name) {
+        return Ok(Some(Value::UnsignedInteger(now_ms)));
+    }
+    if let Some(value) = column_default_value(contract, collection, column, default_time_ms)? {
+        return Ok(Some(value));
+    }
+    if column.not_null {
+        return Err(ContractError::Query(format!(
+            "missing required column '{}' for collection '{}'",
+            column.name, collection
+        )));
+    }
+    Ok(is_managed_timestamp(&column.name).then_some(Value::Null))
+}
+
+fn missing_primary_key_error(
+    rule: &UniquenessRule,
+    collection: &str,
+    column: &str,
+) -> ContractError {
+    ContractError::Query(format!(
+        "primary key '{}' in collection '{}' requires non-null column '{}'",
+        rule.name, collection, column
+    ))
+}
+
 impl<'a> InsertNormalizer<'a> {
     pub fn new(
         contract: &'a CollectionContract,
@@ -314,14 +408,7 @@ impl<'a> InsertNormalizer<'a> {
         now_ms: u64,
         default_time_ms: i64,
     ) -> ContractResult<Option<Self>> {
-        if contract.declared_model != crate::catalog::CollectionModel::Table
-            || (contract.declared_columns.is_empty()
-                && contract
-                    .table_def
-                    .as_ref()
-                    .map(|table| table.columns.is_empty())
-                    .unwrap_or(true))
-        {
+        if !has_declared_table_columns(contract) {
             return Ok(None);
         }
         let resolved_columns = resolved_contract_columns(contract)?;
@@ -381,16 +468,7 @@ impl<'a> InsertNormalizer<'a> {
         &self,
         mut fields: Vec<(String, Value)>,
     ) -> ContractResult<Vec<(String, Value)>> {
-        if self.contract.timestamps_enabled {
-            for (name, _) in &fields {
-                if name == "created_at" || name == "updated_at" {
-                    return Err(ContractError::Query(format!(
-                        "collection '{}' manages '{}' automatically — do not set it in INSERT",
-                        self.collection, name
-                    )));
-                }
-            }
-        }
+        reject_managed_timestamps_on_insert(self.contract, self.collection, &fields)?;
 
         // Fast path: incoming row columns already match declared order 1:1 with
         // no managed timestamps or generated columns — normalize in place with
@@ -415,23 +493,9 @@ impl<'a> InsertNormalizer<'a> {
             return Ok(fields);
         }
 
-        if matches!(
-            self.contract.schema_mode,
-            crate::catalog::SchemaMode::Strict
-        ) {
-            let unknown_fields: Vec<&str> = fields
-                .iter()
-                .filter(|(name, _)| !self.declared_names.contains(name.as_str()))
-                .map(|(name, _)| name.as_str())
-                .collect();
-            if !unknown_fields.is_empty() {
-                return Err(ContractError::Query(format!(
-                    "collection '{}' is strict and does not allow undeclared fields: {}",
-                    self.collection,
-                    unknown_fields.join(", ")
-                )));
-            }
-        }
+        reject_strict_unknown_fields(self.contract, self.collection, &fields, |name| {
+            self.declared_names.contains(name)
+        })?;
 
         let mut provided: std::collections::HashMap<String, Value> =
             std::collections::HashMap::with_capacity(fields.len());
@@ -450,36 +514,18 @@ impl<'a> InsertNormalizer<'a> {
                 provided.remove(&column.name);
                 continue;
             }
-            match provided.remove(&column.name) {
-                Some(value) => {
-                    normalized.push((
-                        column.name.clone(),
-                        normalize_contract_value(self.collection, column, value)?,
-                    ));
-                }
-                None => {
-                    if self.contract.timestamps_enabled
-                        && (column.name == "created_at" || column.name == "updated_at")
-                    {
-                        normalized.push((column.name.clone(), Value::UnsignedInteger(self.now_ms)));
-                        continue;
-                    }
-                    if let Some(value) = column_default_value(
-                        self.contract,
-                        self.collection,
-                        column,
-                        self.default_time_ms,
-                    )? {
-                        normalized.push((column.name.clone(), value));
-                    } else if column.not_null {
-                        return Err(ContractError::Query(format!(
-                            "missing required column '{}' for collection '{}'",
-                            column.name, self.collection
-                        )));
-                    } else if matches!(column.name.as_str(), "created_at" | "updated_at") {
-                        normalized.push((column.name.clone(), Value::Null));
-                    }
-                }
+            let resolved = match provided.remove(&column.name) {
+                Some(value) => Some(normalize_contract_value(self.collection, column, value)?),
+                None => resolve_missing_column(
+                    self.contract,
+                    self.collection,
+                    column,
+                    self.now_ms,
+                    self.default_time_ms,
+                )?,
+            };
+            if let Some(value) = resolved {
+                normalized.push((column.name.clone(), value));
             }
         }
         normalized.extend(extras);
@@ -500,75 +546,35 @@ pub fn normalize_row_fields_for_contract_with_default_time(
     now_ms: u64,
     default_time_ms: i64,
 ) -> ContractResult<Vec<(String, Value)>> {
-    if contract.declared_model != crate::catalog::CollectionModel::Table
-        || (contract.declared_columns.is_empty()
-            && contract
-                .table_def
-                .as_ref()
-                .map(|table| table.columns.is_empty())
-                .unwrap_or(true))
-    {
+    if !has_declared_table_columns(contract) {
         return Ok(fields);
     }
 
-    // Capture the pre-normalize value of created_at (if present) so
-    // Update mode can preserve it. Also capture updated_at to detect
-    // user attempts to set it via the patch payload.
-    //
-    // Heuristic for Update mode: if fields ALREADY contains a
-    // `created_at` whose value matches the row's on-disk entity, the
-    // caller is the patch pipeline carrying forward an auto-populated
-    // column — not a user mutation. Allow pass-through in that case,
-    // then restore the original value at the end.
-    let existing_created_at = if contract.timestamps_enabled && mode == NormalizeMode::Update {
-        fields
-            .iter()
-            .find(|(n, _)| n == "created_at")
-            .map(|(_, v)| v.clone())
-    } else {
-        None
-    };
-
-    // Reject user attempts to set runtime-managed timestamp columns.
-    // On Insert we reject any mention; on Update we only reject when
-    // the patch pipeline handed us a NEW value (not the one we
-    // auto-populated during the last insert).
-    if contract.timestamps_enabled && mode == NormalizeMode::Insert {
-        for (name, _) in &fields {
-            if name == "created_at" || name == "updated_at" {
-                return Err(ContractError::Query(format!(
-                    "collection '{}' manages '{}' automatically — do not set it in INSERT",
-                    collection, name
-                )));
-            }
-        }
+    // Capture the pre-normalize value of created_at (if present) so Update
+    // mode can preserve it. On Insert we reject any user-supplied timestamp.
+    let existing_created_at = (contract.timestamps_enabled && mode == NormalizeMode::Update)
+        .then(|| {
+            fields
+                .iter()
+                .find(|(n, _)| n == "created_at")
+                .map(|(_, v)| v.clone())
+        })
+        .flatten();
+    if mode == NormalizeMode::Insert {
+        reject_managed_timestamps_on_insert(contract, collection, &fields)?;
     }
 
-    let mut provided = std::collections::BTreeMap::new();
-    for (name, value) in &fields {
-        provided.insert(name.clone(), value.clone());
-    }
-
+    let mut provided: std::collections::BTreeMap<String, Value> =
+        fields.iter().cloned().collect();
     let resolved_columns = resolved_contract_columns(contract)?;
-    let declared_names: std::collections::BTreeSet<String> = resolved_columns
+    let declared_names: std::collections::BTreeSet<&str> = resolved_columns
         .iter()
-        .map(|column| column.name.clone())
+        .map(|column| column.name.as_str())
         .collect();
-    let unknown_fields: Vec<String> = fields
-        .iter()
-        .filter(|(name, _)| !declared_names.contains(name))
-        .map(|(name, _)| name.clone())
-        .collect();
-    if matches!(contract.schema_mode, crate::catalog::SchemaMode::Strict)
-        && !unknown_fields.is_empty()
-    {
-        return Err(ContractError::Query(format!(
-            "collection '{}' is strict and does not allow undeclared fields: {}",
-            collection,
-            unknown_fields.join(", ")
-        )));
-    }
-    let mut normalized = Vec::new();
+    reject_strict_unknown_fields(contract, collection, &fields, |name| {
+        declared_names.contains(name)
+    })?;
+
     let generated_names: std::collections::BTreeSet<&str> = contract
         .declared_columns
         .iter()
@@ -576,69 +582,40 @@ pub fn normalize_row_fields_for_contract_with_default_time(
         .map(|column| column.name.as_str())
         .collect();
 
+    let mut normalized = Vec::new();
     for column in &resolved_columns {
         if generated_names.contains(column.name.as_str()) {
             // A derived value is never trusted, including one carried forward by UPDATE.
             provided.remove(&column.name);
             continue;
         }
-        match provided.remove(&column.name) {
+        let resolved = match provided.remove(&column.name) {
             Some(value) => {
-                // Runtime-managed columns on Update: always overwrite
-                // with the runtime's own value (preserved created_at
-                // or fresh updated_at). User mutations are silently
-                // discarded because we reject them earlier.
+                // Runtime-managed columns on Update: overwrite with preserved
+                // created_at or fresh updated_at.
                 if contract.timestamps_enabled && mode == NormalizeMode::Update {
                     match column.name.as_str() {
-                        "created_at" => {
-                            normalized.push((
-                                column.name.clone(),
-                                existing_created_at
-                                    .clone()
-                                    .unwrap_or(Value::UnsignedInteger(now_ms)),
-                            ));
-                            continue;
-                        }
-                        "updated_at" => {
-                            normalized.push((column.name.clone(), Value::UnsignedInteger(now_ms)));
-                            continue;
-                        }
-                        _ => {}
+                        "created_at" => Some(
+                            existing_created_at
+                                .clone()
+                                .unwrap_or(Value::UnsignedInteger(now_ms)),
+                        ),
+                        "updated_at" => Some(Value::UnsignedInteger(now_ms)),
+                        _ => Some(normalize_contract_value(collection, column, value)?),
                     }
-                }
-                normalized.push((
-                    column.name.clone(),
-                    normalize_contract_value(collection, column, value)?,
-                ));
-            }
-            None => {
-                // Runtime-managed timestamp columns: auto-fill with now
-                // when the contract opted in. Both get the same value on
-                // first insert so callers can order by either.
-                if contract.timestamps_enabled
-                    && (column.name == "created_at" || column.name == "updated_at")
-                {
-                    normalized.push((column.name.clone(), Value::UnsignedInteger(now_ms)));
-                    continue;
-                }
-                if let Some(value) =
-                    column_default_value(contract, collection, column, default_time_ms)?
-                {
-                    normalized.push((column.name.clone(), value));
-                } else if column.not_null {
-                    return Err(ContractError::Query(format!(
-                        "missing required column '{}' for collection '{}'",
-                        column.name, collection
-                    )));
-                } else if matches!(column.name.as_str(), "created_at" | "updated_at") {
-                    normalized.push((column.name.clone(), Value::Null));
+                } else {
+                    Some(normalize_contract_value(collection, column, value)?)
                 }
             }
+            None => resolve_missing_column(contract, collection, column, now_ms, default_time_ms)?,
+        };
+        if let Some(value) = resolved {
+            normalized.push((column.name.clone(), value));
         }
     }
 
     for (name, value) in fields {
-        if !declared_names.contains(&name) {
+        if !declared_names.contains(name.as_str()) {
             normalized.push((name, value));
         }
     }
@@ -675,10 +652,7 @@ pub fn find_row_uniqueness_conflict_for_contract(
     target: Option<&[String]>,
     exclude_id: Option<crate::storage::entity::EntityId>,
 ) -> ContractResult<Option<UniquenessConflict>> {
-    if !matches!(
-        contract.declared_model,
-        crate::catalog::CollectionModel::Table | crate::catalog::CollectionModel::Mixed
-    ) {
+    if !is_table_or_mixed(contract) {
         return Ok(None);
     }
 
@@ -706,10 +680,7 @@ pub fn find_row_uniqueness_conflict_for_contract(
         for column in &rule.columns {
             match input_fields.get(column) {
                 Some(Value::Null) | None if rule.primary_key => {
-                    return Err(ContractError::Query(format!(
-                        "primary key '{}' in collection '{}' requires non-null column '{}'",
-                        rule.name, collection, column
-                    )))
+                    return Err(missing_primary_key_error(rule, collection, column));
                 }
                 Some(Value::Null) | None => {
                     skip_rule = true;
@@ -779,9 +750,7 @@ pub fn enforce_row_batch_uniqueness_for_contract(
     collection: &str,
     rows: &[Vec<(String, Value)>],
 ) -> ContractResult<()> {
-    if contract.declared_model != crate::catalog::CollectionModel::Table
-        && contract.declared_model != crate::catalog::CollectionModel::Mixed
-    {
+    if !is_table_or_mixed(contract) {
         return Ok(());
     }
 
@@ -804,10 +773,7 @@ pub fn enforce_row_batch_uniqueness_for_contract(
                     .map(|(_, value)| value)
                 {
                     Some(Value::Null) | None if rule.primary_key => {
-                        return Err(ContractError::Query(format!(
-                            "primary key '{}' in collection '{}' requires non-null column '{}'",
-                            rule.name, collection, column
-                        )))
+                        return Err(missing_primary_key_error(rule, collection, column));
                     }
                     Some(Value::Null) | None => {
                         skip_rule = true;
@@ -840,14 +806,7 @@ pub fn enforce_row_batch_uniqueness_for_contract(
 pub fn build_row_update_contract_plan_for_contract(
     contract: &CollectionContract,
 ) -> ContractResult<RowUpdateContractPlan> {
-    let declared_rules = if contract.declared_model == crate::catalog::CollectionModel::Table
-        && !(contract.declared_columns.is_empty()
-            && contract
-                .table_def
-                .as_ref()
-                .map(|table| table.columns.is_empty())
-                .unwrap_or(true))
-    {
+    let declared_rules = if has_declared_table_columns(contract) {
         resolved_contract_columns(contract)?
             .into_iter()
             .map(|rule| {
@@ -867,10 +826,7 @@ pub fn build_row_update_contract_plan_for_contract(
         HashMap::new()
     };
 
-    let unique_columns = if matches!(
-        contract.declared_model,
-        crate::catalog::CollectionModel::Table | crate::catalog::CollectionModel::Mixed
-    ) {
+    let unique_columns = if is_table_or_mixed(contract) {
         resolved_uniqueness_rules(contract)
             .into_iter()
             .flat_map(|rule| rule.columns.into_iter())
@@ -899,7 +855,7 @@ pub fn normalize_row_update_assignment_with_plan(
         return Ok(value);
     };
 
-    if plan.timestamps_enabled && (column == "created_at" || column == "updated_at") {
+    if plan.timestamps_enabled && is_managed_timestamp(column) {
         return Err(ContractError::Query(format!(
             "collection '{}' manages '{}' automatically — do not set it in UPDATE",
             collection, column
@@ -907,15 +863,7 @@ pub fn normalize_row_update_assignment_with_plan(
     }
 
     if let Some(rule) = plan.declared_rules.get(column) {
-        let rule = ResolvedColumnRule {
-            name: rule.name.clone(),
-            data_type: rule.data_type,
-            data_type_name: rule.data_type_name.clone(),
-            not_null: rule.not_null,
-            default: None,
-            enum_variants: rule.enum_variants.clone(),
-        };
-        normalize_contract_value(collection, &rule, value)
+        normalize_row_update_value_for_rule(collection, value, Some(rule))
     } else if plan.strict_schema {
         Err(ContractError::Query(format!(
             "collection '{}' is strict and does not allow undeclared fields: {}",
@@ -957,43 +905,29 @@ pub fn resolved_uniqueness_rules(contract: &CollectionContract) -> Vec<Uniquenes
                 primary_key: true,
             });
         }
-
         for constraint in &table_def.constraints {
-            if matches!(
-                constraint.constraint_type,
-                reddb_types::ConstraintType::PrimaryKey
-            ) && !constraint.columns.is_empty()
-            {
-                rules.push(UniquenessRule {
-                    name: constraint.name.clone(),
-                    columns: constraint.columns.clone(),
-                    primary_key: true,
-                });
-            } else if matches!(
-                constraint.constraint_type,
-                reddb_types::ConstraintType::Unique
-            ) && !constraint.columns.is_empty()
-            {
-                rules.push(UniquenessRule {
-                    name: constraint.name.clone(),
-                    columns: constraint.columns.clone(),
-                    primary_key: false,
-                });
+            if constraint.columns.is_empty() {
+                continue;
             }
+            let primary_key = match constraint.constraint_type {
+                reddb_types::ConstraintType::PrimaryKey => true,
+                reddb_types::ConstraintType::Unique => false,
+                _ => continue,
+            };
+            rules.push(UniquenessRule {
+                name: constraint.name.clone(),
+                columns: constraint.columns.clone(),
+                primary_key,
+            });
         }
     } else {
         for column in &contract.declared_columns {
-            if column.primary_key {
+            if column.primary_key || column.unique {
+                let prefix = if column.primary_key { "pk" } else { "uniq" };
                 rules.push(UniquenessRule {
-                    name: format!("pk_{}", column.name),
+                    name: format!("{prefix}_{}", column.name),
                     columns: vec![column.name.clone()],
-                    primary_key: true,
-                });
-            } else if column.unique {
-                rules.push(UniquenessRule {
-                    name: format!("uniq_{}", column.name),
-                    columns: vec![column.name.clone()],
-                    primary_key: false,
+                    primary_key: column.primary_key,
                 });
             }
         }
@@ -1141,6 +1075,12 @@ fn coerce_contract_literal(
     column: &ResolvedColumnRule,
     raw: &str,
 ) -> ContractResult<Value> {
+    let coerce_err = |err: &dyn std::fmt::Display| {
+        ContractError::Query(format!(
+            "failed to coerce column '{}' in collection '{}' to '{}': {}",
+            column_name, collection, column.data_type_name, err
+        ))
+    };
     let target = column.data_type;
     match target {
         DataType::Blob => Ok(Value::Blob(raw.as_bytes().to_vec())),
@@ -1158,18 +1098,13 @@ fn coerce_contract_literal(
             Err(_) => match coerce_schema_value(raw, DataType::TimestampMs, None) {
                 Ok(Value::TimestampMs(ms)) => Ok(Value::Timestamp(ms.div_euclid(1000))),
                 Ok(other) => Ok(other),
-                Err(err) => Err(ContractError::Query(format!(
-                    "failed to coerce column '{}' in collection '{}' to '{}': {}",
-                    column_name, collection, column.data_type_name, err
-                ))),
+                Err(err) => Err(coerce_err(&err)),
             },
         },
-        DataType::Duration => raw.parse::<i64>().map(Value::Duration).map_err(|err| {
-            ContractError::Query(format!(
-                "failed to coerce column '{}' in collection '{}' to '{}': {}",
-                column_name, collection, column.data_type_name, err
-            ))
-        }),
+        DataType::Duration => raw
+            .parse::<i64>()
+            .map(Value::Duration)
+            .map_err(|err| coerce_err(&err)),
         DataType::Cron => {
             let sql_type = reddb_types::SqlTypeName::parse_declared(&column.data_type_name);
             reddb_types::cron::column_timezone(&sql_type)
@@ -1183,126 +1118,62 @@ fn coerce_contract_literal(
             "column '{}' in collection '{}' requires '{}' and only typed values are accepted for this type",
             column_name, collection, column.data_type_name
         ))),
-        _ => coerce_schema_value(raw, target, Some(column.enum_variants.as_slice())).map_err(
-            |err| {
-                ContractError::Query(format!(
-                    "failed to coerce column '{}' in collection '{}' to '{}': {}",
-                    column_name, collection, column.data_type_name, err
-                ))
-            },
-        ),
+        _ => coerce_schema_value(raw, target, Some(column.enum_variants.as_slice()))
+            .map_err(|err| coerce_err(&err)),
     }
 }
 
 pub(crate) fn value_matches_declared_type(value: &Value, target: DataType) -> bool {
-    matches!(
-        (value, target),
-        (Value::Null, _)
-            | (Value::Integer(_), DataType::Integer)
-            | (Value::UnsignedInteger(_), DataType::UnsignedInteger)
-            | (Value::Float(_), DataType::Float)
-            | (Value::Temperature(_), DataType::Temperature)
-            | (Value::Cron(_), DataType::Cron)
-            | (Value::Text(_), DataType::Text)
-            | (Value::Blob(_), DataType::Blob)
-            | (Value::Boolean(_), DataType::Boolean)
-            | (Value::Timestamp(_), DataType::Timestamp)
-            | (Value::Duration(_), DataType::Duration)
-            | (Value::IpAddr(_), DataType::IpAddr)
-            | (Value::MacAddr(_), DataType::MacAddr)
-            | (Value::Vector(_), DataType::Vector)
-            | (Value::Json(_), DataType::Json)
-            | (Value::Uuid(_), DataType::Uuid)
-            | (Value::NodeRef(_), DataType::NodeRef)
-            | (Value::EdgeRef(_), DataType::EdgeRef)
-            | (Value::VectorRef(_, _), DataType::VectorRef)
-            | (Value::RowRef(_, _), DataType::RowRef)
-            | (Value::Color(_), DataType::Color)
-            | (Value::Email(_), DataType::Email)
-            | (Value::Url(_), DataType::Url)
-            | (Value::Phone(_), DataType::Phone)
-            | (Value::Semver(_), DataType::Semver)
-            | (Value::Cidr(_, _), DataType::Cidr)
-            | (Value::Date(_), DataType::Date)
-            | (Value::Time(_), DataType::Time)
-            | (Value::Decimal(_), DataType::Decimal)
-            | (Value::DecimalText(_), DataType::DecimalText)
-            | (Value::EnumValue(_), DataType::Enum)
-            | (Value::Array(_), DataType::Array)
-            | (Value::TimestampMs(_), DataType::TimestampMs)
-            | (Value::Ipv4(_), DataType::Ipv4)
-            | (Value::Ipv6(_), DataType::Ipv6)
-            | (Value::Subnet(_, _), DataType::Subnet)
-            | (Value::Port(_), DataType::Port)
-            | (Value::Latitude(_), DataType::Latitude)
-            | (Value::Longitude(_), DataType::Longitude)
-            | (Value::GeoPoint(_, _), DataType::GeoPoint)
-            | (Value::Country2(_), DataType::Country2)
-            | (Value::Country3(_), DataType::Country3)
-            | (Value::Lang2(_), DataType::Lang2)
-            | (Value::Lang5(_), DataType::Lang5)
-            | (Value::Currency(_), DataType::Currency)
-            | (Value::ColorAlpha(_), DataType::ColorAlpha)
-            | (Value::BigInt(_), DataType::BigInt)
-            | (Value::KeyRef(_), DataType::KeyRef)
-            | (Value::DocRef(_, _), DataType::DocRef)
-            | (Value::TableRef(_), DataType::TableRef)
-            | (Value::PageRef(_), DataType::PageRef)
-            | (Value::Secret(_), DataType::Secret)
-            | (Value::Password(_), DataType::Password)
-    )
+    value.is_null()
+        || (!matches!(value, Value::AssetCode(_) | Value::Money(_)) && value.data_type() == target)
 }
 
 fn value_to_coercion_input(value: &Value) -> Option<String> {
     match value {
-        Value::Null => None,
-        Value::Integer(value) => Some(value.to_string()),
-        Value::UnsignedInteger(value) => Some(value.to_string()),
-        Value::Float(value) => Some(value.to_string()),
-        Value::Text(value) => Some(value.to_string()),
-        Value::Blob(value) => String::from_utf8(value.clone()).ok(),
-        Value::Boolean(value) => Some(value.to_string()),
-        Value::Timestamp(value) => Some(value.to_string()),
-        Value::Duration(value) => Some(value.to_string()),
-        Value::IpAddr(value) => Some(value.to_string()),
-        Value::MacAddr(value) => Some(format!(
+        Value::Integer(v)
+        | Value::Timestamp(v)
+        | Value::Duration(v)
+        | Value::TimestampMs(v)
+        | Value::Decimal(v)
+        | Value::BigInt(v) => Some(v.to_string()),
+        Value::UnsignedInteger(v) | Value::Phone(v) => Some(v.to_string()),
+        Value::Time(v) | Value::PageRef(v) => Some(v.to_string()),
+        Value::Date(v) => Some(v.to_string()),
+        Value::Port(v) => Some(v.to_string()),
+        Value::Float(v) => Some(v.to_string()),
+        Value::Text(v) => Some(v.to_string()),
+        Value::Blob(v) => String::from_utf8(v.clone()).ok(),
+        Value::Boolean(v) => Some(v.to_string()),
+        Value::IpAddr(v) => Some(v.to_string()),
+        Value::MacAddr(v) => Some(format!(
             "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-            value[0], value[1], value[2], value[3], value[4], value[5]
+            v[0], v[1], v[2], v[3], v[4], v[5]
         )),
-        Value::Json(value) => Some(String::from_utf8_lossy(value).to_string()),
-        Value::Email(value) => Some(value.clone()),
-        Value::Url(value) => Some(value.clone()),
-        Value::Phone(value) => Some(value.to_string()),
-        Value::Semver(value) => Some(format!(
+        Value::Json(v) => Some(String::from_utf8_lossy(v).to_string()),
+        Value::Email(v)
+        | Value::Url(v)
+        | Value::DecimalText(v)
+        | Value::TableRef(v)
+        | Value::Password(v) => Some(v.clone()),
+        Value::Semver(v) => Some(format!(
             "{}.{}.{}",
-            value / 1_000_000,
-            (value / 1_000) % 1_000,
-            value % 1_000
+            v / 1_000_000,
+            (v / 1_000) % 1_000,
+            v % 1_000
         )),
-        Value::Date(value) => Some(value.to_string()),
-        Value::Time(value) => Some(value.to_string()),
-        Value::Decimal(value) => Some(value.to_string()),
-        Value::DecimalText(value) => Some(value.clone()),
-        Value::TimestampMs(value) => Some(value.to_string()),
-        Value::Ipv4(value) => Some(format!(
+        Value::Ipv4(v) => Some(format!(
             "{}.{}.{}.{}",
-            (value >> 24) & 0xFF,
-            (value >> 16) & 0xFF,
-            (value >> 8) & 0xFF,
-            value & 0xFF
+            (v >> 24) & 0xFF,
+            (v >> 16) & 0xFF,
+            (v >> 8) & 0xFF,
+            v & 0xFF
         )),
-        Value::Port(value) => Some(value.to_string()),
-        Value::Latitude(value) => Some((*value as f64 / 1_000_000.0).to_string()),
-        Value::Longitude(value) => Some((*value as f64 / 1_000_000.0).to_string()),
+        Value::Latitude(v) | Value::Longitude(v) => Some((*v as f64 / 1_000_000.0).to_string()),
         Value::GeoPoint(lat, lon) => Some(format!(
             "{},{}",
             *lat as f64 / 1_000_000.0,
             *lon as f64 / 1_000_000.0
         )),
-        Value::BigInt(value) => Some(value.to_string()),
-        Value::TableRef(value) => Some(value.clone()),
-        Value::PageRef(value) => Some(value.to_string()),
-        Value::Password(value) => Some(value.clone()),
         _ => None,
     }
 }

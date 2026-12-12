@@ -86,172 +86,89 @@ pub enum StoreWalActionFrameRef<'a> {
     },
 }
 
+fn invalid_data(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+fn invalid_input(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+fn eof(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, msg)
+}
+
 pub fn encode_store_wal_action_frame(frame: &StoreWalActionFrame) -> io::Result<Vec<u8>> {
+    use StoreWalActionFrame as Own;
+    use StoreWalActionFrameRef as Ref;
     let borrowed = match frame {
-        StoreWalActionFrame::CreateCollection { name } => {
-            StoreWalActionFrameRef::CreateCollection { name }
+        Own::CreateCollection { name } => Ref::CreateCollection { name },
+        Own::DropCollection { name } => Ref::DropCollection { name },
+        Own::UpsertEntityRecord { collection, record } => Ref::UpsertEntityRecord { collection, record },
+        Own::DeleteEntityRecord { collection, entity_id } => Ref::DeleteEntityRecord { collection, entity_id: *entity_id },
+        Own::BulkUpsertEntityRecords { collection, records } => Ref::BulkUpsertEntityRecords { collection, records },
+        Own::RefreshCollection { collection, records } => Ref::RefreshCollection { collection, records },
+        Own::SetAuxMetadata { bytes } => Ref::SetAuxMetadata { bytes },
+        Own::BulkStampXmax { collection, stamp, branch_epoch, entity_ids } => {
+            Ref::BulkStampXmax { collection, stamp: *stamp, branch_epoch: *branch_epoch, entity_ids }
         }
-        StoreWalActionFrame::DropCollection { name } => {
-            StoreWalActionFrameRef::DropCollection { name }
-        }
-        StoreWalActionFrame::UpsertEntityRecord { collection, record } => {
-            StoreWalActionFrameRef::UpsertEntityRecord { collection, record }
-        }
-        StoreWalActionFrame::DeleteEntityRecord {
-            collection,
-            entity_id,
-        } => StoreWalActionFrameRef::DeleteEntityRecord {
-            collection,
-            entity_id: *entity_id,
-        },
-        StoreWalActionFrame::BulkUpsertEntityRecords {
-            collection,
-            records,
-        } => StoreWalActionFrameRef::BulkUpsertEntityRecords {
-            collection,
-            records,
-        },
-        StoreWalActionFrame::RefreshCollection {
-            collection,
-            records,
-        } => StoreWalActionFrameRef::RefreshCollection {
-            collection,
-            records,
-        },
-        StoreWalActionFrame::SetAuxMetadata { bytes } => {
-            StoreWalActionFrameRef::SetAuxMetadata { bytes }
-        }
-        StoreWalActionFrame::BulkStampXmax {
-            collection,
-            stamp,
-            branch_epoch,
-            entity_ids,
-        } => StoreWalActionFrameRef::BulkStampXmax {
-            collection,
-            stamp: *stamp,
-            branch_epoch: *branch_epoch,
-            entity_ids,
-        },
-        StoreWalActionFrame::BulkDeleteEntityRecords {
-            collection,
-            entity_ids,
-        } => StoreWalActionFrameRef::BulkDeleteEntityRecords {
-            collection,
-            entity_ids,
-        },
+        Own::BulkDeleteEntityRecords { collection, entity_ids } => Ref::BulkDeleteEntityRecords { collection, entity_ids },
     };
     encode_store_wal_action_frame_ref(&borrowed)
 }
 
-pub fn encode_store_wal_action_frame_ref(
-    frame: &StoreWalActionFrameRef<'_>,
-) -> io::Result<Vec<u8>> {
+pub fn encode_store_wal_action_frame_ref(frame: &StoreWalActionFrameRef<'_>) -> io::Result<Vec<u8>> {
+    use StoreWalActionFrameRef as Ref;
     let exact_len = match frame {
-        StoreWalActionFrameRef::CreateCollection { name }
-        | StoreWalActionFrameRef::DropCollection { name } => 2 + 4 + name.len(),
-        StoreWalActionFrameRef::UpsertEntityRecord { collection, record } => {
-            2 + 4 + collection.len() + 4 + record.len()
+        Ref::CreateCollection { name } | Ref::DropCollection { name } => 6 + name.len(),
+        Ref::UpsertEntityRecord { collection, record } => 10 + collection.len() + record.len(),
+        Ref::DeleteEntityRecord { collection, .. } => 14 + collection.len(),
+        Ref::BulkUpsertEntityRecords { collection, records } | Ref::RefreshCollection { collection, records } => {
+            10 + collection.len() + records.iter().map(|r| 4 + r.len()).sum::<usize>()
         }
-        StoreWalActionFrameRef::DeleteEntityRecord { collection, .. } => {
-            2 + 4 + collection.len() + 8
+        Ref::SetAuxMetadata { bytes } => 6 + bytes.len(),
+        Ref::BulkStampXmax { collection, branch_epoch, entity_ids, .. } => {
+            19 + collection.len() + usize::from(branch_epoch.is_some()) * 8 + entity_ids.len() * 8
         }
-        StoreWalActionFrameRef::BulkUpsertEntityRecords {
-            collection,
-            records,
-        }
-        | StoreWalActionFrameRef::RefreshCollection {
-            collection,
-            records,
-        } => {
-            let payload_sum: usize = records.iter().map(|r| 4 + r.len()).sum();
-            2 + 4 + collection.len() + 4 + payload_sum
-        }
-        StoreWalActionFrameRef::SetAuxMetadata { bytes } => 2 + 4 + bytes.len(),
-        StoreWalActionFrameRef::BulkStampXmax {
-            collection,
-            branch_epoch,
-            entity_ids,
-            ..
-        } => {
-            2 + 4
-                + collection.len()
-                + 8
-                + 1
-                + if branch_epoch.is_some() { 8 } else { 0 }
-                + 4
-                + entity_ids.len() * 8
-        }
-        StoreWalActionFrameRef::BulkDeleteEntityRecords {
-            collection,
-            entity_ids,
-        } => 2 + 4 + collection.len() + 4 + entity_ids.len() * 8,
+        Ref::BulkDeleteEntityRecords { collection, entity_ids } => 10 + collection.len() + entity_ids.len() * 8,
     };
     let mut out = Vec::with_capacity(exact_len);
     out.push(STORE_WAL_ACTION_VERSION);
     match frame {
-        StoreWalActionFrameRef::CreateCollection { name } => {
-            out.push(1);
-            write_string(&mut out, name)?;
-        }
-        StoreWalActionFrameRef::DropCollection { name } => {
-            out.push(2);
-            write_string(&mut out, name)?;
-        }
-        StoreWalActionFrameRef::UpsertEntityRecord { collection, record } => {
+        Ref::CreateCollection { name } => { out.push(1); write_string(&mut out, name)?; }
+        Ref::DropCollection { name } => { out.push(2); write_string(&mut out, name)?; }
+        Ref::UpsertEntityRecord { collection, record } => {
             out.push(3);
             write_string(&mut out, collection)?;
             write_bytes(&mut out, record)?;
         }
-        StoreWalActionFrameRef::DeleteEntityRecord {
-            collection,
-            entity_id,
-        } => {
+        Ref::DeleteEntityRecord { collection, entity_id } => {
             out.push(4);
             write_string(&mut out, collection)?;
             out.extend_from_slice(&entity_id.to_le_bytes());
         }
-        StoreWalActionFrameRef::BulkUpsertEntityRecords {
-            collection,
-            records,
-        } => {
+        Ref::BulkUpsertEntityRecords { collection, records } => {
             out.push(5);
             write_string(&mut out, collection)?;
             write_record_list(&mut out, records)?;
         }
-        StoreWalActionFrameRef::RefreshCollection {
-            collection,
-            records,
-        } => {
+        Ref::RefreshCollection { collection, records } => {
             out.push(6);
             write_string(&mut out, collection)?;
             write_record_list(&mut out, records)?;
         }
-        StoreWalActionFrameRef::SetAuxMetadata { bytes } => {
-            out.push(7);
-            write_bytes(&mut out, bytes)?;
-        }
-        StoreWalActionFrameRef::BulkStampXmax {
-            collection,
-            stamp,
-            branch_epoch,
-            entity_ids,
-        } => {
+        Ref::SetAuxMetadata { bytes } => { out.push(7); write_bytes(&mut out, bytes)?; }
+        Ref::BulkStampXmax { collection, stamp, branch_epoch, entity_ids } => {
             out.push(8);
             write_string(&mut out, collection)?;
             out.extend_from_slice(&stamp.to_le_bytes());
             match branch_epoch {
-                Some(epoch) => {
-                    out.push(1);
-                    out.extend_from_slice(&epoch.to_le_bytes());
-                }
+                Some(epoch) => { out.push(1); out.extend_from_slice(&epoch.to_le_bytes()); }
                 None => out.push(0),
             }
             write_u64_list(&mut out, entity_ids)?;
         }
-        StoreWalActionFrameRef::BulkDeleteEntityRecords {
-            collection,
-            entity_ids,
-        } => {
+        Ref::BulkDeleteEntityRecords { collection, entity_ids } => {
             out.push(9);
             write_string(&mut out, collection)?;
             write_u64_list(&mut out, entity_ids)?;
@@ -272,8 +189,7 @@ pub fn store_wal_entity_record_count(bytes: &[u8]) -> Option<usize> {
             let mut pos = 2usize;
             let name_len = read_u32(bytes, &mut pos).ok()? as usize;
             pos = pos.checked_add(name_len)?;
-            let count = read_u32(bytes, &mut pos).ok()? as usize;
-            Some(count)
+            Some(read_u32(bytes, &mut pos).ok()? as usize)
         }
         _ => Some(0),
     }
@@ -286,173 +202,96 @@ pub fn visit_store_wal_entity_records(
     mut visit: impl FnMut(&str, usize, &[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     if bytes.len() < 2 || bytes[0] != STORE_WAL_ACTION_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid store WAL action header",
-        ));
+        return Err(invalid_data("invalid store WAL action header"));
     }
     if !matches!(bytes[1], 3 | 5) {
         return Ok(());
     }
-    fn field<'a>(bytes: &'a [u8], position: &mut usize) -> io::Result<(usize, &'a [u8])> {
-        let length = read_u32(bytes, position)? as usize;
-        let start = *position;
-        let end = start.checked_add(length).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "store WAL field length overflow",
-            )
-        })?;
-        let value = bytes.get(start..end).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "truncated store WAL field")
-        })?;
-        *position = end;
+    fn field<'a>(bytes: &'a [u8], pos: &mut usize) -> io::Result<(usize, &'a [u8])> {
+        let len = read_u32(bytes, pos)? as usize;
+        let start = *pos;
+        let end = start.checked_add(len).ok_or_else(|| invalid_data("store WAL field length overflow"))?;
+        let value = bytes.get(start..end).ok_or_else(|| eof("truncated store WAL field"))?;
+        *pos = end;
         Ok((start, value))
     }
-    let mut position = 2;
-    let (_, collection) = field(bytes, &mut position)?;
-    let collection = std::str::from_utf8(collection)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let count = if bytes[1] == 3 {
-        1
-    } else {
-        read_u32(bytes, &mut position)? as usize
-    };
-    if count > bytes.len().saturating_sub(position) / std::mem::size_of::<u32>() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "implausible store WAL record count",
-        ));
+    let mut pos = 2;
+    let (_, collection) = field(bytes, &mut pos)?;
+    let collection = std::str::from_utf8(collection).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let count = if bytes[1] == 3 { 1 } else { read_u32(bytes, &mut pos)? as usize };
+    if count > bytes.len().saturating_sub(pos) / 4 {
+        return Err(invalid_data("implausible store WAL record count"));
     }
     for _ in 0..count {
-        let (offset, record) = field(bytes, &mut position)?;
+        let (offset, record) = field(bytes, &mut pos)?;
         visit(collection, offset, record)?;
     }
-    if position != bytes.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "trailing store WAL action bytes",
-        ));
+    if pos != bytes.len() {
+        return Err(invalid_data("trailing store WAL action bytes"));
     }
     Ok(())
 }
 
+fn ensure_consumed(pos: usize, len: usize, msg: &'static str) -> io::Result<()> {
+    if pos != len { Err(invalid_data(msg)) } else { Ok(()) }
+}
+
 pub fn decode_store_wal_action_frame(bytes: &[u8]) -> io::Result<StoreWalActionFrame> {
     if bytes.len() < 2 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "store wal action too short",
-        ));
+        return Err(invalid_data("store wal action too short"));
     }
     if bytes[0] != STORE_WAL_ACTION_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported store wal version: {}", bytes[0]),
-        ));
+        return Err(invalid_data(format!("unsupported store wal version: {}", bytes[0])));
     }
-
     let mut pos = 2usize;
     match bytes[1] {
-        1 => Ok(StoreWalActionFrame::CreateCollection {
-            name: read_string(bytes, &mut pos)?,
-        }),
-        2 => Ok(StoreWalActionFrame::DropCollection {
-            name: read_string(bytes, &mut pos)?,
-        }),
+        1 => Ok(StoreWalActionFrame::CreateCollection { name: read_string(bytes, &mut pos)? }),
+        2 => Ok(StoreWalActionFrame::DropCollection { name: read_string(bytes, &mut pos)? }),
         3 => Ok(StoreWalActionFrame::UpsertEntityRecord {
             collection: read_string(bytes, &mut pos)?,
             record: read_bytes(bytes, &mut pos)?,
         }),
-        4 => {
-            let collection = read_string(bytes, &mut pos)?;
-            let entity_id = read_u64(bytes, &mut pos)?;
-            Ok(StoreWalActionFrame::DeleteEntityRecord {
-                collection,
-                entity_id,
-            })
-        }
-        5 => {
-            let collection = read_string(bytes, &mut pos)?;
-            let records = read_record_list(bytes, &mut pos, "bulk upsert wal action")?;
-            Ok(StoreWalActionFrame::BulkUpsertEntityRecords {
-                collection,
-                records,
-            })
-        }
-        6 => {
-            let collection = read_string(bytes, &mut pos)?;
-            let records = read_record_list(bytes, &mut pos, "refresh collection wal action")?;
-            Ok(StoreWalActionFrame::RefreshCollection {
-                collection,
-                records,
-            })
-        }
+        4 => Ok(StoreWalActionFrame::DeleteEntityRecord {
+            collection: read_string(bytes, &mut pos)?,
+            entity_id: read_u64(bytes, &mut pos)?,
+        }),
+        5 => Ok(StoreWalActionFrame::BulkUpsertEntityRecords {
+            collection: read_string(bytes, &mut pos)?,
+            records: read_record_list(bytes, &mut pos, "bulk upsert wal action")?,
+        }),
+        6 => Ok(StoreWalActionFrame::RefreshCollection {
+            collection: read_string(bytes, &mut pos)?,
+            records: read_record_list(bytes, &mut pos, "refresh collection wal action")?,
+        }),
         7 => {
             let value = read_bytes(bytes, &mut pos)?;
-            if pos != bytes.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "trailing auxiliary metadata WAL bytes",
-                ));
-            }
+            ensure_consumed(pos, bytes.len(), "trailing auxiliary metadata WAL bytes")?;
             Ok(StoreWalActionFrame::SetAuxMetadata { bytes: value })
         }
         8 => {
             let collection = read_string(bytes, &mut pos)?;
             let stamp = read_u64(bytes, &mut pos)?;
-            let has_branch = read_u8(bytes, &mut pos)?;
-            let branch_epoch = match has_branch {
+            let branch_epoch = match read_u8(bytes, &mut pos)? {
                 0 => None,
                 1 => Some(read_u64(bytes, &mut pos)?),
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "bulk stamp xmax wal action: invalid branch flag",
-                    ));
-                }
+                _ => return Err(invalid_data("bulk stamp xmax wal action: invalid branch flag")),
             };
             let entity_ids = read_u64_list(bytes, &mut pos, "bulk stamp xmax wal action")?;
-            if pos != bytes.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "trailing bulk stamp xmax WAL bytes",
-                ));
-            }
-            Ok(StoreWalActionFrame::BulkStampXmax {
-                collection,
-                stamp,
-                branch_epoch,
-                entity_ids,
-            })
+            ensure_consumed(pos, bytes.len(), "trailing bulk stamp xmax WAL bytes")?;
+            Ok(StoreWalActionFrame::BulkStampXmax { collection, stamp, branch_epoch, entity_ids })
         }
         9 => {
             let collection = read_string(bytes, &mut pos)?;
             let entity_ids = read_u64_list(bytes, &mut pos, "bulk delete wal action")?;
-            if pos != bytes.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "trailing bulk delete WAL bytes",
-                ));
-            }
-            Ok(StoreWalActionFrame::BulkDeleteEntityRecords {
-                collection,
-                entity_ids,
-            })
+            ensure_consumed(pos, bytes.len(), "trailing bulk delete WAL bytes")?;
+            Ok(StoreWalActionFrame::BulkDeleteEntityRecords { collection, entity_ids })
         }
-        other => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported store wal action tag: {other}"),
-        )),
+        other => Err(invalid_data(format!("unsupported store wal action tag: {other}"))),
     }
 }
 
 fn write_record_list(out: &mut Vec<u8>, records: &[Vec<u8>]) -> io::Result<()> {
-    let count = u32::try_from(records.len()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "store wal action record count exceeds u32",
-        )
-    })?;
+    let count = u32::try_from(records.len()).map_err(|_| invalid_input("store wal action record count exceeds u32"))?;
     out.extend_from_slice(&count.to_le_bytes());
     for record in records {
         write_bytes(out, record)?;
@@ -460,36 +299,24 @@ fn write_record_list(out: &mut Vec<u8>, records: &[Vec<u8>]) -> io::Result<()> {
     Ok(())
 }
 
-fn read_record_list(data: &[u8], pos: &mut usize, label: &'static str) -> io::Result<Vec<Vec<u8>>> {
+fn read_checked_count(data: &[u8], pos: &mut usize, label: &'static str, item: &'static str, min_width: usize) -> io::Result<usize> {
     if data.len().saturating_sub(*pos) < 4 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{label}: missing record count"),
-        ));
+        return Err(invalid_data(format!("{label}: missing {item} count")));
     }
     let count = read_u32(data, pos)? as usize;
-    // Every record needs at least its u32 byte-length prefix. Reject an
-    // impossible count before reserving a potentially enormous record vector.
-    if count > data.len().saturating_sub(*pos) / std::mem::size_of::<u32>() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{label}: implausible record count"),
-        ));
+    if count > data.len().saturating_sub(*pos) / min_width {
+        return Err(invalid_data(format!("{label}: implausible {item} count")));
     }
-    let mut records = Vec::with_capacity(count);
-    for _ in 0..count {
-        records.push(read_bytes(data, pos)?);
-    }
-    Ok(records)
+    Ok(count)
+}
+
+fn read_record_list(data: &[u8], pos: &mut usize, label: &'static str) -> io::Result<Vec<Vec<u8>>> {
+    let count = read_checked_count(data, pos, label, "record", 4)?;
+    (0..count).map(|_| read_bytes(data, pos)).collect()
 }
 
 fn write_u64_list(out: &mut Vec<u8>, ids: &[u64]) -> io::Result<()> {
-    let count = u32::try_from(ids.len()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "store wal action entity_id count exceeds u32",
-        )
-    })?;
+    let count = u32::try_from(ids.len()).map_err(|_| invalid_input("store wal action entity_id count exceeds u32"))?;
     out.extend_from_slice(&count.to_le_bytes());
     for &id in ids {
         out.extend_from_slice(&id.to_le_bytes());
@@ -498,33 +325,12 @@ fn write_u64_list(out: &mut Vec<u8>, ids: &[u64]) -> io::Result<()> {
 }
 
 fn read_u64_list(data: &[u8], pos: &mut usize, label: &'static str) -> io::Result<Vec<u64>> {
-    if data.len().saturating_sub(*pos) < 4 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{label}: missing entity_id count"),
-        ));
-    }
-    let count = read_u32(data, pos)? as usize;
-    if count > data.len().saturating_sub(*pos) / std::mem::size_of::<u64>() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{label}: implausible entity_id count"),
-        ));
-    }
-    let mut ids = Vec::with_capacity(count);
-    for _ in 0..count {
-        ids.push(read_u64(data, pos)?);
-    }
-    Ok(ids)
+    let count = read_checked_count(data, pos, label, "entity_id", 8)?;
+    (0..count).map(|_| read_u64(data, pos)).collect()
 }
 
 fn read_u8(data: &[u8], pos: &mut usize) -> io::Result<u8> {
-    let byte = *data.get(*pos).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "unexpected eof while reading u8",
-        )
-    })?;
+    let byte = *data.get(*pos).ok_or_else(|| eof("unexpected eof while reading u8"))?;
     *pos += 1;
     Ok(byte)
 }
@@ -534,66 +340,37 @@ fn write_string(out: &mut Vec<u8>, value: &str) -> io::Result<()> {
 }
 
 fn write_bytes(out: &mut Vec<u8>, value: &[u8]) -> io::Result<()> {
-    let len = u32::try_from(value.len()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "store wal action field exceeds u32",
-        )
-    })?;
+    let len = u32::try_from(value.len()).map_err(|_| invalid_input("store wal action field exceeds u32"))?;
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(value);
     Ok(())
 }
 
+fn read_fixed<const N: usize>(data: &[u8], pos: &mut usize, err: &'static str) -> io::Result<[u8; N]> {
+    let end = pos.checked_add(N).ok_or_else(|| eof(err))?;
+    let slice = data.get(*pos..end).ok_or_else(|| eof(err))?;
+    *pos = end;
+    Ok(slice.try_into().expect("checked length"))
+}
+
 fn read_u32(data: &[u8], pos: &mut usize) -> io::Result<u32> {
-    if data.len().saturating_sub(*pos) < 4 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "unexpected eof while reading u32",
-        ));
-    }
-    let value = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
-    *pos += 4;
-    Ok(value)
+    Ok(u32::from_le_bytes(read_fixed(data, pos, "unexpected eof while reading u32")?))
 }
 
 fn read_u64(data: &[u8], pos: &mut usize) -> io::Result<u64> {
-    if data.len().saturating_sub(*pos) < 8 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "unexpected eof while reading u64",
-        ));
-    }
-    let value = u64::from_le_bytes([
-        data[*pos],
-        data[*pos + 1],
-        data[*pos + 2],
-        data[*pos + 3],
-        data[*pos + 4],
-        data[*pos + 5],
-        data[*pos + 6],
-        data[*pos + 7],
-    ]);
-    *pos += 8;
-    Ok(value)
+    Ok(u64::from_le_bytes(read_fixed(data, pos, "unexpected eof while reading u64")?))
 }
 
 fn read_string(data: &[u8], pos: &mut usize) -> io::Result<String> {
-    let bytes = read_bytes(data, pos)?;
-    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    String::from_utf8(read_bytes(data, pos)?).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 fn read_bytes(data: &[u8], pos: &mut usize) -> io::Result<Vec<u8>> {
     let len = read_u32(data, pos)? as usize;
-    if data.len().saturating_sub(*pos) < len {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "unexpected eof while reading bytes",
-        ));
-    }
-    let value = data[*pos..*pos + len].to_vec();
-    *pos += len;
-    Ok(value)
+    let end = pos.checked_add(len).ok_or_else(|| eof("unexpected eof while reading bytes"))?;
+    let slice = data.get(*pos..end).ok_or_else(|| eof("unexpected eof while reading bytes"))?;
+    *pos = end;
+    Ok(slice.to_vec())
 }
 
 #[cfg(test)]
@@ -603,44 +380,16 @@ mod tests {
     #[test]
     fn store_wal_action_frames_round_trip() {
         let frames = [
-            StoreWalActionFrame::CreateCollection {
-                name: "users".into(),
-            },
+            StoreWalActionFrame::CreateCollection { name: "users".into() },
             StoreWalActionFrame::DropCollection { name: "old".into() },
-            StoreWalActionFrame::UpsertEntityRecord {
-                collection: "users".into(),
-                record: vec![1, 2, 3],
-            },
-            StoreWalActionFrame::DeleteEntityRecord {
-                collection: "users".into(),
-                entity_id: 42,
-            },
-            StoreWalActionFrame::BulkUpsertEntityRecords {
-                collection: "users".into(),
-                records: vec![vec![1], vec![2]],
-            },
-            StoreWalActionFrame::RefreshCollection {
-                collection: "users".into(),
-                records: vec![vec![3], vec![4]],
-            },
-            StoreWalActionFrame::BulkStampXmax {
-                collection: "users".into(),
-                stamp: 99,
-                branch_epoch: None,
-                entity_ids: vec![1, 2, 3],
-            },
-            StoreWalActionFrame::BulkStampXmax {
-                collection: "users".into(),
-                stamp: 100,
-                branch_epoch: Some(7),
-                entity_ids: vec![4, 5],
-            },
-            StoreWalActionFrame::BulkDeleteEntityRecords {
-                collection: "users".into(),
-                entity_ids: vec![10, 20, 30],
-            },
+            StoreWalActionFrame::UpsertEntityRecord { collection: "users".into(), record: vec![1, 2, 3] },
+            StoreWalActionFrame::DeleteEntityRecord { collection: "users".into(), entity_id: 42 },
+            StoreWalActionFrame::BulkUpsertEntityRecords { collection: "users".into(), records: vec![vec![1], vec![2]] },
+            StoreWalActionFrame::RefreshCollection { collection: "users".into(), records: vec![vec![3], vec![4]] },
+            StoreWalActionFrame::BulkStampXmax { collection: "users".into(), stamp: 99, branch_epoch: None, entity_ids: vec![1, 2, 3] },
+            StoreWalActionFrame::BulkStampXmax { collection: "users".into(), stamp: 100, branch_epoch: Some(7), entity_ids: vec![4, 5] },
+            StoreWalActionFrame::BulkDeleteEntityRecords { collection: "users".into(), entity_ids: vec![10, 20, 30] },
         ];
-
         for frame in frames {
             let encoded = encode_store_wal_action_frame(&frame).unwrap();
             assert_eq!(encoded[0], STORE_WAL_ACTION_VERSION);
@@ -650,104 +399,50 @@ mod tests {
 
     #[test]
     fn record_lists_reject_impossible_counts_before_allocation() {
+        let assert_invalid = |bytes: &[u8], msg: &str| {
+            assert_eq!(decode_store_wal_action_frame(bytes).expect_err(msg).kind(), io::ErrorKind::InvalidData);
+        };
         for tag in [5, 6, 9] {
             let mut bytes = vec![STORE_WAL_ACTION_VERSION, tag];
             write_string(&mut bytes, "data").expect("collection");
             bytes.extend_from_slice(&u32::MAX.to_le_bytes());
-            assert_eq!(
-                decode_store_wal_action_frame(&bytes)
-                    .expect_err("impossible count")
-                    .kind(),
-                io::ErrorKind::InvalidData
-            );
+            assert_invalid(&bytes, "impossible count");
         }
-        {
-            let mut bytes = vec![STORE_WAL_ACTION_VERSION, 8];
-            write_string(&mut bytes, "data").expect("collection");
-            bytes.extend_from_slice(&42u64.to_le_bytes());
-            bytes.push(0);
-            bytes.extend_from_slice(&u32::MAX.to_le_bytes());
-            assert_eq!(
-                decode_store_wal_action_frame(&bytes)
-                    .expect_err("impossible bulk stamp count")
-                    .kind(),
-                io::ErrorKind::InvalidData
-            );
-        }
-        // Reject invalid branch_epoch flag (> 1) and trailing bytes on tags 8 & 9.
-        {
-            let mut bad_flag = vec![STORE_WAL_ACTION_VERSION, 8];
-            write_string(&mut bad_flag, "data").expect("collection");
-            bad_flag.extend_from_slice(&1u64.to_le_bytes());
-            bad_flag.push(2);
-            bad_flag.extend_from_slice(&0u32.to_le_bytes());
-            assert_eq!(
-                decode_store_wal_action_frame(&bad_flag)
-                    .expect_err("invalid branch flag")
-                    .kind(),
-                io::ErrorKind::InvalidData
-            );
+        let mut stamp_huge = vec![STORE_WAL_ACTION_VERSION, 8];
+        write_string(&mut stamp_huge, "data").expect("collection");
+        stamp_huge.extend_from_slice(&42u64.to_le_bytes());
+        stamp_huge.push(0);
+        stamp_huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_invalid(&stamp_huge, "impossible bulk stamp count");
 
-            let mut trailing_stamp =
-                encode_store_wal_action_frame(&StoreWalActionFrame::BulkStampXmax {
-                    collection: "data".into(),
-                    stamp: 7,
-                    branch_epoch: None,
-                    entity_ids: vec![1],
-                })
-                .expect("encode stamp");
-            trailing_stamp.push(0xAA);
-            assert_eq!(
-                decode_store_wal_action_frame(&trailing_stamp)
-                    .expect_err("trailing stamp bytes")
-                    .kind(),
-                io::ErrorKind::InvalidData
-            );
+        let mut bad_flag = vec![STORE_WAL_ACTION_VERSION, 8];
+        write_string(&mut bad_flag, "data").expect("collection");
+        bad_flag.extend_from_slice(&1u64.to_le_bytes());
+        bad_flag.push(2);
+        bad_flag.extend_from_slice(&0u32.to_le_bytes());
+        assert_invalid(&bad_flag, "invalid branch flag");
 
-            let mut trailing_del =
-                encode_store_wal_action_frame(&StoreWalActionFrame::BulkDeleteEntityRecords {
-                    collection: "data".into(),
-                    entity_ids: vec![1],
-                })
-                .expect("encode del");
-            trailing_del.push(0xBB);
-            assert_eq!(
-                decode_store_wal_action_frame(&trailing_del)
-                    .expect_err("trailing del bytes")
-                    .kind(),
-                io::ErrorKind::InvalidData
-            );
+        for (frame, trailer) in [
+            (StoreWalActionFrame::BulkStampXmax { collection: "data".into(), stamp: 7, branch_epoch: None, entity_ids: vec![1] }, 0xAAu8),
+            (StoreWalActionFrame::BulkDeleteEntityRecords { collection: "data".into(), entity_ids: vec![1] }, 0xBBu8),
+        ] {
+            let mut encoded = encode_store_wal_action_frame(&frame).expect("encode");
+            encoded.push(trailer);
+            assert_invalid(&encoded, "trailing bytes");
         }
-        let valid = StoreWalActionFrame::BulkUpsertEntityRecords {
-            collection: "data".into(),
-            records: vec![Vec::new(); 64],
-        };
+        let valid = StoreWalActionFrame::BulkUpsertEntityRecords { collection: "data".into(), records: vec![Vec::new(); 64] };
         let encoded = encode_store_wal_action_frame(&valid).expect("empty opaque records");
-        assert_eq!(
-            decode_store_wal_action_frame(&encoded).expect("exact count bound"),
-            valid
-        );
+        assert_eq!(decode_store_wal_action_frame(&encoded).expect("exact count bound"), valid);
     }
 
     #[test]
     fn store_wal_action_frames_preserve_legacy_errors() {
-        assert_eq!(
-            decode_store_wal_action_frame(&[STORE_WAL_ACTION_VERSION])
-                .unwrap_err()
-                .to_string(),
-            "store wal action too short"
-        );
-        assert_eq!(
-            decode_store_wal_action_frame(&[99, 1])
-                .unwrap_err()
-                .to_string(),
-            "unsupported store wal version: 99"
-        );
-        assert_eq!(
-            decode_store_wal_action_frame(&[STORE_WAL_ACTION_VERSION, 99])
-                .unwrap_err()
-                .to_string(),
-            "unsupported store wal action tag: 99"
-        );
+        for (bytes, expected) in [
+            (&[STORE_WAL_ACTION_VERSION][..], "store wal action too short"),
+            (&[99, 1][..], "unsupported store wal version: 99"),
+            (&[STORE_WAL_ACTION_VERSION, 99][..], "unsupported store wal action tag: 99"),
+        ] {
+            assert_eq!(decode_store_wal_action_frame(bytes).unwrap_err().to_string(), expected);
+        }
     }
 }

@@ -1,8 +1,10 @@
 /// CLI parse error with context for helpful messages.
 ///
 /// Self-contained ANSI color constants -- no external terminal dependency.
-///
-/// Minimal ANSI escape codes for error formatting.
+use std::fmt::Write;
+
+use reddb_types::encoding::json_escape;
+
 mod ansi {
     pub const BOLD: &str = "\x1b[1m";
     pub const RESET: &str = "\x1b[0m";
@@ -59,315 +61,125 @@ pub enum ParseError {
     Other(String),
 }
 
+fn append_list(out: &mut String, heading: &str, items: &[String], prefix: &str) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\n  {}{heading}{}", ansi::YELLOW, ansi::RESET);
+    for item in items {
+        let _ = writeln!(out, "    {}{prefix}{item}{}", ansi::GREEN, ansi::RESET);
+    }
+}
+
+fn json_str_array(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|s| format!("\"{}\"", json_escape(s)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 impl ParseError {
     /// Format as human-readable error message with colors
     pub fn format_human(&self) -> String {
+        let (b, r, c, y) = (ansi::BOLD, ansi::RESET, ansi::CYAN, ansi::YELLOW);
         match self {
-            ParseError::UnknownFlag { flag, suggestions } => {
-                let mut out = format!(
-                    "{}error:{} unknown flag '{}{}{}'\n",
-                    ansi::BOLD,
-                    ansi::RESET,
-                    ansi::CYAN,
-                    flag,
-                    ansi::RESET,
-                );
-                if !suggestions.is_empty() {
-                    out.push_str(&format!(
-                        "\n  {}Did you mean:{}\n",
-                        ansi::YELLOW,
-                        ansi::RESET
-                    ));
-                    for s in suggestions {
-                        out.push_str(&format!("    {}{}{}\n", ansi::GREEN, s, ansi::RESET));
-                    }
-                }
+            Self::UnknownFlag { flag, suggestions } => {
+                let mut out = format!("{b}error:{r} unknown flag '{c}{flag}{r}'\n");
+                append_list(&mut out, "Did you mean:", suggestions, "");
                 out
             }
-            ParseError::MissingFlagValue {
-                flag,
-                expected_type,
-            } => {
-                format!(
-                    "{}error:{} flag '{}{}{}' requires a value of type {}{}{}\n",
-                    ansi::BOLD,
-                    ansi::RESET,
-                    ansi::CYAN,
-                    flag,
-                    ansi::RESET,
-                    ansi::YELLOW,
-                    expected_type,
-                    ansi::RESET,
-                )
+            Self::MissingFlagValue { flag, expected_type } => {
+                format!("{b}error:{r} flag '{c}{flag}{r}' requires a value of type {y}{expected_type}{r}\n")
             }
-            ParseError::InvalidValue {
-                flag,
-                value,
-                expected_type,
-                reason,
-            } => {
-                format!(
-                    "{}error:{} invalid value '{}{}{}' for {}{}{}\n\n  Expected {}{}{}: {}\n",
-                    ansi::BOLD,
-                    ansi::RESET,
-                    ansi::CYAN,
-                    value,
-                    ansi::RESET,
-                    ansi::CYAN,
-                    flag,
-                    ansi::RESET,
-                    ansi::YELLOW,
-                    expected_type,
-                    ansi::RESET,
-                    reason,
-                )
+            Self::InvalidValue { flag, value, expected_type, reason } => format!(
+                "{b}error:{r} invalid value '{c}{value}{r}' for {c}{flag}{r}\n\n  Expected {y}{expected_type}{r}: {reason}\n"
+            ),
+            Self::InvalidChoice { flag, value, allowed } => format!(
+                "{b}error:{r} invalid value '{c}{value}{r}' for {c}{flag}{r}\n\n  {y}Allowed values:{r} {}\n",
+                allowed.join(", ")
+            ),
+            Self::MissingRequired { flag } => {
+                format!("{b}error:{r} missing required flag '{c}{flag}{r}'\n")
             }
-            ParseError::InvalidChoice {
-                flag,
-                value,
-                allowed,
-            } => {
-                let mut out = format!(
-                    "{}error:{} invalid value '{}{}{}' for {}{}{}\n",
-                    ansi::BOLD,
-                    ansi::RESET,
-                    ansi::CYAN,
-                    value,
-                    ansi::RESET,
-                    ansi::CYAN,
-                    flag,
-                    ansi::RESET,
-                );
-                out.push_str(&format!(
-                    "\n  {}Allowed values:{} {}\n",
-                    ansi::YELLOW,
-                    ansi::RESET,
-                    allowed.join(", "),
-                ));
+            Self::UnknownCommand { tokens, suggestions } => {
+                let mut out = format!("{b}error:{r} unknown command '{c}{}{r}'\n", tokens.join(" "));
+                append_list(&mut out, "Did you mean:", suggestions, "red ");
                 out
             }
-            ParseError::MissingRequired { flag } => {
-                format!(
-                    "{}error:{} missing required flag '{}{}{}'\n",
-                    ansi::BOLD,
-                    ansi::RESET,
-                    ansi::CYAN,
-                    flag,
-                    ansi::RESET,
-                )
-            }
-            ParseError::UnknownCommand {
-                tokens,
-                suggestions,
-            } => {
-                let cmd = tokens.join(" ");
-                let mut out = format!(
-                    "{}error:{} unknown command '{}{}{}'\n",
-                    ansi::BOLD,
-                    ansi::RESET,
-                    ansi::CYAN,
-                    cmd,
-                    ansi::RESET,
-                );
-                if !suggestions.is_empty() {
-                    out.push_str(&format!(
-                        "\n  {}Did you mean:{}\n",
-                        ansi::YELLOW,
-                        ansi::RESET
-                    ));
-                    for s in suggestions {
-                        out.push_str(&format!("    {}red {}{}\n", ansi::GREEN, s, ansi::RESET));
-                    }
-                }
+            Self::MissingResource { domain, available } => {
+                let mut out = format!("{b}error:{r} missing resource for '{c}{domain}{r}'\n");
+                append_list(&mut out, "Available resources:", available, "");
                 out
             }
-            ParseError::MissingResource { domain, available } => {
-                let mut out = format!(
-                    "{}error:{} missing resource for '{}{}{}'\n",
-                    ansi::BOLD,
-                    ansi::RESET,
-                    ansi::CYAN,
-                    domain,
-                    ansi::RESET,
-                );
-                if !available.is_empty() {
-                    out.push_str(&format!(
-                        "\n  {}Available resources:{}\n",
-                        ansi::YELLOW,
-                        ansi::RESET,
-                    ));
-                    for r in available {
-                        out.push_str(&format!("    {}{}{}\n", ansi::GREEN, r, ansi::RESET));
-                    }
-                }
+            Self::MissingVerb { domain, resource, available } => {
+                let mut out = format!("{b}error:{r} missing verb for '{c}{domain} {resource}{r}'\n");
+                append_list(&mut out, "Available verbs:", available, "");
                 out
             }
-            ParseError::MissingVerb {
-                domain,
-                resource,
-                available,
-            } => {
-                let mut out = format!(
-                    "{}error:{} missing verb for '{}{} {}{}'\n",
-                    ansi::BOLD,
-                    ansi::RESET,
-                    ansi::CYAN,
-                    domain,
-                    resource,
-                    ansi::RESET,
-                );
-                if !available.is_empty() {
-                    out.push_str(&format!(
-                        "\n  {}Available verbs:{}\n",
-                        ansi::YELLOW,
-                        ansi::RESET,
-                    ));
-                    for v in available {
-                        out.push_str(&format!("    {}{}{}\n", ansi::GREEN, v, ansi::RESET));
-                    }
-                }
-                out
-            }
-            ParseError::HelpRequested { text } | ParseError::VersionRequested { text } => {
-                text.clone()
-            }
-            ParseError::Other(msg) => {
-                format!("{}error:{} {}\n", ansi::BOLD, ansi::RESET, msg)
-            }
+            Self::HelpRequested { text } | Self::VersionRequested { text } => text.clone(),
+            Self::Other(msg) => format!("{b}error:{r} {msg}\n"),
         }
     }
 
     /// Format as JSON error object
     pub fn format_json(&self) -> String {
-        // Manual JSON construction -- no serde, no external crates
-        let escape = |s: &str| -> String {
-            s.replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\t', "\\t")
-        };
-
         match self {
-            ParseError::UnknownFlag { flag, suggestions } => {
-                let suggestions_json: Vec<String> = suggestions
-                    .iter()
-                    .map(|s| format!("\"{}\"", escape(s)))
-                    .collect();
-                format!(
-                    "{{\"error\":\"unknown_flag\",\"flag\":\"{}\",\"suggestions\":[{}]}}",
-                    escape(flag),
-                    suggestions_json.join(","),
-                )
+            Self::UnknownFlag { flag, suggestions } => format!(
+                "{{\"error\":\"unknown_flag\",\"flag\":\"{}\",\"suggestions\":[{}]}}",
+                json_escape(flag),
+                json_str_array(suggestions),
+            ),
+            Self::MissingFlagValue { flag, expected_type } => format!(
+                "{{\"error\":\"missing_flag_value\",\"flag\":\"{}\",\"expected_type\":\"{}\"}}",
+                json_escape(flag),
+                json_escape(expected_type),
+            ),
+            Self::InvalidValue { flag, value, expected_type, reason } => format!(
+                "{{\"error\":\"invalid_value\",\"flag\":\"{}\",\"value\":\"{}\",\"expected_type\":\"{}\",\"reason\":\"{}\"}}",
+                json_escape(flag),
+                json_escape(value),
+                json_escape(expected_type),
+                json_escape(reason),
+            ),
+            Self::InvalidChoice { flag, value, allowed } => format!(
+                "{{\"error\":\"invalid_choice\",\"flag\":\"{}\",\"value\":\"{}\",\"allowed\":[{}]}}",
+                json_escape(flag),
+                json_escape(value),
+                json_str_array(allowed),
+            ),
+            Self::MissingRequired { flag } => {
+                format!("{{\"error\":\"missing_required\",\"flag\":\"{}\"}}", json_escape(flag))
             }
-            ParseError::MissingFlagValue {
-                flag,
-                expected_type,
-            } => {
-                format!(
-                    "{{\"error\":\"missing_flag_value\",\"flag\":\"{}\",\"expected_type\":\"{}\"}}",
-                    escape(flag),
-                    escape(expected_type),
-                )
+            Self::UnknownCommand { tokens, suggestions } => format!(
+                "{{\"error\":\"unknown_command\",\"tokens\":[{}],\"suggestions\":[{}]}}",
+                json_str_array(tokens),
+                json_str_array(suggestions),
+            ),
+            Self::MissingResource { domain, available } => format!(
+                "{{\"error\":\"missing_resource\",\"domain\":\"{}\",\"available\":[{}]}}",
+                json_escape(domain),
+                json_str_array(available),
+            ),
+            Self::MissingVerb { domain, resource, available } => format!(
+                "{{\"error\":\"missing_verb\",\"domain\":\"{}\",\"resource\":\"{}\",\"available\":[{}]}}",
+                json_escape(domain),
+                json_escape(resource),
+                json_str_array(available),
+            ),
+            Self::HelpRequested { text } => {
+                format!("{{\"type\":\"help\",\"text\":\"{}\"}}", json_escape(text))
             }
-            ParseError::InvalidValue {
-                flag,
-                value,
-                expected_type,
-                reason,
-            } => {
-                format!(
-                    "{{\"error\":\"invalid_value\",\"flag\":\"{}\",\"value\":\"{}\",\"expected_type\":\"{}\",\"reason\":\"{}\"}}",
-                    escape(flag),
-                    escape(value),
-                    escape(expected_type),
-                    escape(reason),
-                )
+            Self::VersionRequested { text } => {
+                format!("{{\"type\":\"version\",\"text\":\"{}\"}}", json_escape(text))
             }
-            ParseError::InvalidChoice {
-                flag,
-                value,
-                allowed,
-            } => {
-                let allowed_json: Vec<String> = allowed
-                    .iter()
-                    .map(|s| format!("\"{}\"", escape(s)))
-                    .collect();
-                format!(
-          "{{\"error\":\"invalid_choice\",\"flag\":\"{}\",\"value\":\"{}\",\"allowed\":[{}]}}",
-          escape(flag),
-          escape(value),
-          allowed_json.join(","),
-        )
-            }
-            ParseError::MissingRequired { flag } => {
-                format!(
-                    "{{\"error\":\"missing_required\",\"flag\":\"{}\"}}",
-                    escape(flag),
-                )
-            }
-            ParseError::UnknownCommand {
-                tokens,
-                suggestions,
-            } => {
-                let tokens_json: Vec<String> = tokens
-                    .iter()
-                    .map(|s| format!("\"{}\"", escape(s)))
-                    .collect();
-                let suggestions_json: Vec<String> = suggestions
-                    .iter()
-                    .map(|s| format!("\"{}\"", escape(s)))
-                    .collect();
-                format!(
-                    "{{\"error\":\"unknown_command\",\"tokens\":[{}],\"suggestions\":[{}]}}",
-                    tokens_json.join(","),
-                    suggestions_json.join(","),
-                )
-            }
-            ParseError::MissingResource { domain, available } => {
-                let available_json: Vec<String> = available
-                    .iter()
-                    .map(|s| format!("\"{}\"", escape(s)))
-                    .collect();
-                format!(
-                    "{{\"error\":\"missing_resource\",\"domain\":\"{}\",\"available\":[{}]}}",
-                    escape(domain),
-                    available_json.join(","),
-                )
-            }
-            ParseError::MissingVerb {
-                domain,
-                resource,
-                available,
-            } => {
-                let available_json: Vec<String> = available
-                    .iter()
-                    .map(|s| format!("\"{}\"", escape(s)))
-                    .collect();
-                format!(
-          "{{\"error\":\"missing_verb\",\"domain\":\"{}\",\"resource\":\"{}\",\"available\":[{}]}}",
-          escape(domain),
-          escape(resource),
-          available_json.join(","),
-        )
-            }
-            ParseError::HelpRequested { text } => {
-                format!("{{\"type\":\"help\",\"text\":\"{}\"}}", escape(text))
-            }
-            ParseError::VersionRequested { text } => {
-                format!("{{\"type\":\"version\",\"text\":\"{}\"}}", escape(text))
-            }
-            ParseError::Other(msg) => {
-                format!("{{\"error\":\"other\",\"message\":\"{}\"}}", escape(msg))
-            }
+            Self::Other(msg) => format!("{{\"error\":\"other\",\"message\":\"{}\"}}", json_escape(msg)),
         }
     }
 
     /// Is this a "not really an error" variant (help/version)?
     pub fn is_info(&self) -> bool {
-        matches!(
-            self,
-            ParseError::HelpRequested { .. } | ParseError::VersionRequested { .. }
-        )
+        matches!(self, Self::HelpRequested { .. } | Self::VersionRequested { .. })
     }
 }
 
@@ -380,49 +192,8 @@ impl std::fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// Levenshtein distance for suggestion generation.
-/// Standard dynamic programming O(n*m) with a flat Vec.
 pub fn levenshtein(a: &str, b: &str) -> usize {
-    let a_len = a.len();
-    let b_len = b.len();
-
-    if a_len == 0 {
-        return b_len;
-    }
-    if b_len == 0 {
-        return a_len;
-    }
-
-    let width = b_len + 1;
-    let mut matrix = vec![0usize; (a_len + 1) * width];
-
-    // Initialize first row and column
-    for i in 0..=a_len {
-        matrix[i * width] = i;
-    }
-    for (j, item) in matrix.iter_mut().enumerate().take(b_len + 1) {
-        *item = j;
-    }
-
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-
-    for i in 1..=a_len {
-        for j in 1..=b_len {
-            let cost = if a_bytes[i - 1] == b_bytes[j - 1] {
-                0
-            } else {
-                1
-            };
-
-            let delete = matrix[(i - 1) * width + j] + 1;
-            let insert = matrix[i * width + (j - 1)] + 1;
-            let substitute = matrix[(i - 1) * width + (j - 1)] + cost;
-
-            matrix[i * width + j] = delete.min(insert).min(substitute);
-        }
-    }
-
-    matrix[a_len * width + b_len]
+    strsim::levenshtein(a, b)
 }
 
 /// Generate suggestions for a mistyped string from candidates.
@@ -434,13 +205,8 @@ pub fn suggest(input: &str, candidates: &[&str], max_results: usize) -> Vec<Stri
         .map(|&c| (levenshtein(input, c), c))
         .filter(|(d, _)| *d <= threshold)
         .collect();
-
     scored.sort_by_key(|(d, _)| *d);
-    scored
-        .into_iter()
-        .take(max_results)
-        .map(|(_, c)| c.to_string())
-        .collect()
+    scored.into_iter().take(max_results).map(|(_, c)| c.to_string()).collect()
 }
 
 #[cfg(test)]
@@ -448,142 +214,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_levenshtein_identical() {
-        assert_eq!(levenshtein("hello", "hello"), 0);
-    }
+    fn levenshtein_and_suggest_behavior() {
+        for (a, b, dist) in [
+            ("hello", "hello", 0),
+            ("cat", "hat", 1),
+            ("ab", "ba", 2),
+            ("", "abc", 3),
+            ("xyz", "", 3),
+            ("", "", 0),
+        ] {
+            assert_eq!(levenshtein(a, b), dist, "({a:?}, {b:?})");
+        }
 
-    #[test]
-    fn test_levenshtein_one_char() {
-        assert_eq!(levenshtein("cat", "hat"), 1);
-    }
-
-    #[test]
-    fn test_levenshtein_transposition() {
-        // Standard Levenshtein treats transposition as 2 ops (delete+insert)
-        assert_eq!(levenshtein("ab", "ba"), 2);
-    }
-
-    #[test]
-    fn test_levenshtein_empty() {
-        assert_eq!(levenshtein("", "abc"), 3);
-        assert_eq!(levenshtein("xyz", ""), 3);
-        assert_eq!(levenshtein("", ""), 0);
-    }
-
-    #[test]
-    fn test_suggest_finds_close_match() {
         let candidates = &["json", "yaml", "text"];
         let results = suggest("jsno", candidates, 3);
-        assert!(!results.is_empty());
-        assert_eq!(results[0], "json");
+        assert_eq!(results.first().map(String::as_str), Some("json"));
+        assert!(suggest("zzzzzzzzz", candidates, 3).is_empty());
+        assert!(suggest("sca", &["scan", "span", "stan", "plan", "swan"], 2).len() <= 2);
     }
 
     #[test]
-    fn test_suggest_no_match_too_far() {
-        let candidates = &["json", "yaml", "text"];
-        let results = suggest("zzzzzzzzz", candidates, 3);
-        assert!(results.is_empty());
-    }
-
-    #[test]
-    fn test_suggest_respects_max_results() {
-        let candidates = &["scan", "span", "stan", "plan", "swan"];
-        let results = suggest("sca", candidates, 2);
-        assert!(results.len() <= 2);
-    }
-
-    #[test]
-    fn test_format_unknown_flag() {
-        let err = ParseError::UnknownFlag {
-            flag: "--jsno".to_string(),
-            suggestions: vec!["--json".to_string()],
+    fn format_human_display_is_info_and_json() {
+        let unknown_flag = ParseError::UnknownFlag {
+            flag: "--jsno".into(),
+            suggestions: vec!["--json".into()],
         };
-        let msg = err.format_human();
-        assert!(msg.contains("unknown flag"));
-        assert!(msg.contains("--jsno"));
-        assert!(msg.contains("--json"));
-    }
+        let human = unknown_flag.format_human();
+        assert!(human.contains("unknown flag") && human.contains("--jsno") && human.contains("--json"));
+        let json = unknown_flag.format_json();
+        assert!(
+            json.contains("\"error\":\"unknown_flag\"")
+                && json.contains("\"flag\":\"--jsno\"")
+                && json.contains("\"--json\"")
+        );
 
-    #[test]
-    fn test_format_unknown_command() {
-        let err = ParseError::UnknownCommand {
-            tokens: vec!["serv".to_string(), "start".to_string()],
-            suggestions: vec!["server".to_string()],
+        let unknown_cmd = ParseError::UnknownCommand {
+            tokens: vec!["serv".into(), "start".into()],
+            suggestions: vec!["server".into()],
         };
-        let msg = err.format_human();
-        assert!(msg.contains("unknown command"));
-        assert!(msg.contains("serv start"));
-        assert!(msg.contains("server"));
-    }
+        let cmd_msg = unknown_cmd.format_human();
+        assert!(cmd_msg.contains("unknown command") && cmd_msg.contains("serv start") && cmd_msg.contains("server"));
 
-    #[test]
-    fn test_format_invalid_choice() {
-        let err = ParseError::InvalidChoice {
-            flag: "--output".to_string(),
-            value: "xml".to_string(),
-            allowed: vec!["text".to_string(), "json".to_string(), "yaml".to_string()],
+        let bad_choice = ParseError::InvalidChoice {
+            flag: "--output".into(),
+            value: "xml".into(),
+            allowed: vec!["text".into(), "json".into(), "yaml".into()],
         };
-        let msg = err.format_human();
-        assert!(msg.contains("invalid value"));
-        assert!(msg.contains("xml"));
-        assert!(msg.contains("--output"));
-        assert!(msg.contains("text"));
-        assert!(msg.contains("json"));
-        assert!(msg.contains("yaml"));
-    }
+        let choice_msg = bad_choice.format_human();
+        for needle in ["invalid value", "xml", "--output", "text", "json", "yaml"] {
+            assert!(choice_msg.contains(needle), "missing {needle}");
+        }
 
-    #[test]
-    fn test_is_info_for_help() {
-        let err = ParseError::HelpRequested {
-            text: "usage: red ...".to_string(),
-        };
-        assert!(err.is_info());
-    }
+        assert!(ParseError::HelpRequested { text: "usage: red ...".into() }.is_info());
+        assert!(ParseError::VersionRequested { text: "red 0.1.0".into() }.is_info());
+        assert!(!ParseError::Other("something went wrong".into()).is_info());
+        assert!(!ParseError::MissingRequired { flag: "--target".into() }.is_info());
 
-    #[test]
-    fn test_is_info_for_version() {
-        let err = ParseError::VersionRequested {
-            text: "red 0.1.0".to_string(),
-        };
-        assert!(err.is_info());
-    }
+        let boom = ParseError::Other("boom".into());
+        assert_eq!(format!("{boom}"), boom.format_human());
 
-    #[test]
-    fn test_is_info_false_for_real_errors() {
-        let err = ParseError::Other("something went wrong".to_string());
-        assert!(!err.is_info());
-
-        let err = ParseError::MissingRequired {
-            flag: "--target".to_string(),
-        };
-        assert!(!err.is_info());
-    }
-
-    #[test]
-    fn test_display_delegates_to_format_human() {
-        let err = ParseError::Other("boom".to_string());
-        let display = format!("{}", err);
-        assert_eq!(display, err.format_human());
-    }
-
-    #[test]
-    fn test_format_json_unknown_flag() {
-        let err = ParseError::UnknownFlag {
-            flag: "--jsno".to_string(),
-            suggestions: vec!["--json".to_string()],
-        };
-        let json = err.format_json();
-        assert!(json.contains("\"error\":\"unknown_flag\""));
-        assert!(json.contains("\"flag\":\"--jsno\""));
-        assert!(json.contains("\"--json\""));
-    }
-
-    #[test]
-    fn test_format_json_escapes_special_chars() {
-        let err = ParseError::Other("line1\nline2\t\"quoted\"".to_string());
-        let json = err.format_json();
-        assert!(json.contains("\\n"));
-        assert!(json.contains("\\t"));
-        assert!(json.contains("\\\"quoted\\\""));
+        let escaped = ParseError::Other("line1\nline2\t\"quoted\"".into()).format_json();
+        assert!(escaped.contains("\\n") && escaped.contains("\\t") && escaped.contains("\\\"quoted\\\""));
     }
 }

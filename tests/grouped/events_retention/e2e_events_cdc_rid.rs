@@ -1,7 +1,6 @@
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use crate::support::{exec, http_get_json as http_get};
+use std::net::TcpListener;
 use std::thread;
-use std::time::Duration;
 
 use reddb::server::RedDBServer;
 use reddb::{RedDBOptions, RedDBRuntime};
@@ -9,11 +8,6 @@ use reddb_types::Value;
 
 fn runtime() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
 }
 
 fn read_event_payload(rt: &RedDBRuntime, queue: &str) -> serde_json::Value {
@@ -43,30 +37,6 @@ fn spawn_http(rt: RedDBRuntime) -> String {
         let _ = server.serve_one_on(listener);
     });
     addr
-}
-
-fn http_get(addr: &str, path: &str) -> (u16, serde_json::Value) {
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set timeout");
-    let req = format!(
-        "GET {path} HTTP/1.1\r\n\
-         Host: {addr}\r\n\
-         Connection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).expect("write request");
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp).expect("read response");
-    let status = resp
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body_idx = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
-    let json = serde_json::from_str(&resp[body_idx..])
-        .unwrap_or_else(|err| panic!("HTTP body should be JSON: {err}: {resp}"));
-    (status, json)
 }
 
 #[test]

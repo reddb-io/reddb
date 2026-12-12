@@ -262,7 +262,6 @@ pub fn pointer_head(stored: &[u8]) -> Option<u32> {
 /// this length (without actually spilling). Used by the leaf-fit check
 /// in `bulk_insert_sorted` to size cells before allocation.
 #[inline]
-#[allow(dead_code)]
 pub fn projected_cell_len(input: &[u8]) -> usize {
     let codec_len = value_codec::would_encode_to(input);
     reddb_file::btree_projected_cell_len(input.len(), codec_len)

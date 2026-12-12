@@ -686,276 +686,133 @@ mod tests {
     use proptest::prelude::*;
 
     fn make_tags(host: &str) -> HashMap<String, String> {
-        let mut tags = HashMap::new();
-        tags.insert("host".to_string(), host.to_string());
-        tags
+        HashMap::from([("host".to_string(), host.to_string())])
+    }
+
+    fn sort_points(mut v: Vec<TimeSeriesPoint>) -> Vec<TimeSeriesPoint> {
+        v.sort_by(|a, b| a.timestamp_ns.cmp(&b.timestamp_ns).then_with(|| a.value.to_bits().cmp(&b.value.to_bits())));
+        v
     }
 
     #[test]
-    fn test_chunk_basic() {
-        let mut chunk = TimeSeriesChunk::new("cpu.idle", make_tags("srv1"));
-        assert!(chunk.append(1000, 95.2));
-        assert!(chunk.append(2000, 94.8));
-        assert!(chunk.append(3000, 96.1));
+    fn chunk_basic_range_seal_max_points_bloom_and_compression() {
+        let mut c = TimeSeriesChunk::new("cpu.idle", make_tags("srv1"));
+        for (ts, v) in [(1000, 95.2), (2000, 94.8), (3000, 96.1)] {
+            assert!(c.append(ts, v));
+        }
+        assert_eq!((c.len(), c.min_timestamp(), c.max_timestamp()), (3, Some(1000), Some(3000)));
+        assert!(c.may_contain_timestamp(1000) && c.may_contain_timestamp(3000));
+        let _ = c.may_contain_timestamp(9999);
+        assert!(c.query_range(9999, 9999).is_empty());
 
-        assert_eq!(chunk.len(), 3);
-        assert_eq!(chunk.min_timestamp(), Some(1000));
-        assert_eq!(chunk.max_timestamp(), Some(3000));
-    }
-
-    #[test]
-    fn test_chunk_range_query() {
-        let mut chunk = TimeSeriesChunk::new("cpu.idle", make_tags("srv1"));
+        let mut c2 = TimeSeriesChunk::new("cpu.idle", make_tags("srv1"));
         for i in 0..10 {
-            chunk.append(i * 1000, 90.0 + i as f64);
+            c2.append(i * 1000, 90.0 + i as f64);
         }
+        let res = c2.query_range(3000, 6000);
+        assert_eq!((res.len(), res[0].timestamp_ns, res[3].timestamp_ns), (4, 3000, 6000));
 
-        let results = chunk.query_range(3000, 6000);
-        assert_eq!(results.len(), 4); // 3000, 4000, 5000, 6000
-        assert_eq!(results[0].timestamp_ns, 3000);
-        assert_eq!(results[3].timestamp_ns, 6000);
-    }
-
-    #[test]
-    fn test_chunk_seal_and_verify() {
-        let mut chunk = TimeSeriesChunk::new("mem.used", make_tags("srv1"));
+        let mut c3 = TimeSeriesChunk::new("mem.used", make_tags("srv1"));
         for i in 0..100 {
-            chunk.append(1_000_000 + i * 60_000, 72.5 + (i as f64) * 0.1);
+            c3.append(1_000_000_000 + i * 1_000_000_000, 95.0 + (i % 3) as f64 * 0.1);
         }
+        assert!(!c3.is_sealed());
+        c3.seal();
+        assert!(c3.is_sealed() && c3.verify() && !c3.append(9_999_999_999_999, 99.0));
+        let ratio = c3.compression_ratio().unwrap();
+        assert!(ratio > 0.0 && ratio <= 1.0);
 
-        assert!(!chunk.is_sealed());
-        chunk.seal();
-        assert!(chunk.is_sealed());
-        assert!(chunk.verify());
-
-        // Cannot append after seal
-        assert!(!chunk.append(9_999_999, 99.0));
-    }
-
-    #[test]
-    fn test_chunk_max_points() {
-        let mut chunk = TimeSeriesChunk::with_max_points("test", HashMap::new(), 5);
+        let mut cap = TimeSeriesChunk::with_max_points("test", HashMap::new(), 5);
         for i in 0..5 {
-            assert!(chunk.append(i, i as f64));
+            assert!(cap.append(i, i as f64));
         }
-        assert!(chunk.is_full());
-        assert!(!chunk.append(5, 5.0));
+        assert!(cap.is_full() && !cap.append(5, 5.0));
     }
 
     #[test]
-    fn test_chunk_bloom_point_lookup() {
+    fn columnar_seal_routing_and_durable_page_round_trip() {
+        use crate::storage::engine::{PageLocation, PageType, Pager};
         let mut chunk = TimeSeriesChunk::new("cpu.idle", make_tags("srv1"));
-        for ts in [1000u64, 2000, 3000, 4000] {
-            chunk.append(ts, 1.0);
-        }
-        // Inserted timestamps are always "possibly present".
-        assert!(chunk.may_contain_timestamp(1000));
-        assert!(chunk.may_contain_timestamp(4000));
-        // Unseen timestamp: bloom may prune it. If pruned, range query must
-        // also return empty — which it does either way because it's not in
-        // the data.
-        let _ = chunk.may_contain_timestamp(9999);
-        assert!(chunk.query_range(9999, 9999).is_empty());
-    }
-
-    // -----------------------------------------------------------------
-    // Columnar sealed-chunk layout v1 (PRD #850, Phase 1)
-    // -----------------------------------------------------------------
-
-    #[test]
-    fn seal_columnar_round_trips_points_value_for_value() {
-        let mut chunk = TimeSeriesChunk::new("cpu.idle", make_tags("srv1"));
-        let expected: Vec<TimeSeriesPoint> = (0..200)
-            .map(|i| TimeSeriesPoint {
-                timestamp_ns: 1_700_000_000_000 + i * 1_000_000,
-                value: 95.0 + (i % 11) as f64 * 0.125,
-            })
+        let expected: Vec<_> = (0..200)
+            .map(|i| TimeSeriesPoint { timestamp_ns: 1_700_000_000_000 + i * 1_000_000, value: 95.0 + (i % 11) as f64 * 0.125 })
             .collect();
         for p in &expected {
             assert!(chunk.append(p.timestamp_ns, p.value));
         }
-
         let block = chunk.seal_columnar(7, 42).expect("seal columnar");
         assert!(chunk.is_sealed());
+        assert_eq!(points_from_column_block(&block).unwrap(), expected);
 
-        let decoded = points_from_column_block(&block).expect("decode block");
-        assert_eq!(decoded.len(), expected.len());
-        assert_eq!(decoded, expected, "lossless value-for-value round-trip");
-    }
-
-    #[test]
-    fn seal_chunk_with_config_routes_columnar_vs_row() {
-        // Columnar-flagged → ColumnBlock bytes.
-        let mut columnar = TimeSeriesChunk::new("m", HashMap::new());
+        let cfg = |columnar| AnalyticalStorageConfig { columnar, time_key: "ts".into(), order_by_key: None };
+        let mut col = TimeSeriesChunk::new("m", HashMap::new());
         for i in 0..50 {
-            columnar.append(i * 1000, i as f64);
+            col.append(i * 1000, i as f64);
         }
-        let cfg = AnalyticalStorageConfig {
-            columnar: true,
-            time_key: "ts".to_string(),
-            order_by_key: None,
-        };
-        let routed = seal_chunk_with_config(&mut columnar, Some(&cfg), 1, 0).unwrap();
-        match routed {
-            SealedChunkStorage::Columnar(bytes) => {
-                assert_eq!(points_from_column_block(&bytes).unwrap().len(), 50);
-            }
-            SealedChunkStorage::Row => panic!("columnar flag must route to ColumnBlock writer"),
+        match seal_chunk_with_config(&mut col, Some(&cfg(true)), 1, 0).unwrap() {
+            SealedChunkStorage::Columnar(bytes) => assert_eq!(points_from_column_block(&bytes).unwrap().len(), 50),
+            SealedChunkStorage::Row => panic!("columnar flag must route to ColumnBlock"),
         }
-
-        // No config / columnar=false → row engine stays the default.
         let mut row = TimeSeriesChunk::new("m", HashMap::new());
-        for i in 0..50 {
-            row.append(i * 1000, i as f64);
-        }
-        assert!(matches!(
-            seal_chunk_with_config(&mut row, None, 1, 0).unwrap(),
-            SealedChunkStorage::Row
-        ));
-        assert!(row.is_sealed());
-
+        row.append(1, 1.0);
+        assert!(matches!(seal_chunk_with_config(&mut row, None, 1, 0).unwrap(), SealedChunkStorage::Row) && row.is_sealed());
         let mut row_off = TimeSeriesChunk::new("m", HashMap::new());
         row_off.append(1, 1.0);
-        let off = AnalyticalStorageConfig {
-            columnar: false,
-            time_key: "ts".to_string(),
-            order_by_key: None,
-        };
-        assert!(matches!(
-            seal_chunk_with_config(&mut row_off, Some(&off), 1, 0).unwrap(),
-            SealedChunkStorage::Row
-        ));
-    }
+        assert!(matches!(seal_chunk_with_config(&mut row_off, Some(&cfg(false)), 1, 0).unwrap(), SealedChunkStorage::Row));
 
-    #[test]
-    fn columnar_chunk_round_trips_through_durable_column_block_page() {
-        use crate::storage::engine::{PageLocation, PageType, Pager};
-
-        // Build + seal a columnar chunk.
-        let mut chunk = TimeSeriesChunk::new("mem.used", make_tags("srv1"));
-        for i in 0..200u64 {
-            chunk.append(1_000_000 + i * 60_000, 72.5 + (i as f64) * 0.1);
-        }
-        let block = chunk.seal_columnar(99, 3).expect("seal columnar");
-
-        // Emit a *durable* PageType::ColumnBlock page through a real Pager.
-        let path = std::env::temp_dir().join(format!(
-            "reddb-columnblock-{}-{}.rdb",
-            std::process::id(),
-            crate::utils::now_unix_nanos()
-        ));
-        let pager = Pager::open_default(&path).expect("open pager");
-        let mut page = pager
-            .allocate_page(PageType::ColumnBlock)
-            .expect("allocate column block page");
+        let dir = tempfile::tempdir().unwrap();
+        let pager = Pager::open_default(&dir.path().join("colblock.rdb")).unwrap();
+        let mut page = pager.allocate_page(PageType::ColumnBlock).unwrap();
         assert_eq!(page.page_type().unwrap(), PageType::ColumnBlock);
         let page_id = page.page_id();
         page.content_mut()[..block.len()].copy_from_slice(&block);
-        pager.write_page(page_id, page).expect("write page");
-
-        // The discriminant a sealed chunk records in ChunkMeta.columnar_page.
+        pager.write_page(page_id, page).unwrap();
         let loc = PageLocation::new(page_id, 0, block.len() as u32);
-
-        // Read it back from disk and decode by the recorded location.
-        let read = pager.read_page(loc.page_id).expect("read page");
+        let read = pager.read_page(loc.page_id).unwrap();
         assert_eq!(read.page_type().unwrap(), PageType::ColumnBlock);
-        let start = loc.offset as usize;
-        let stored = &read.content()[start..start + loc.length as usize];
-        let points = points_from_column_block(stored).expect("decode page block");
-
-        // "Query the collection" end-to-end: same rows back, value-for-value.
+        let stored = &read.content()[loc.offset as usize..loc.offset as usize + loc.length as usize];
+        let points = points_from_column_block(stored).unwrap();
         assert_eq!(points, chunk.points());
-        // And a range query over the reconstructed points matches the source.
-        let reconstructed = {
-            let mut c = TimeSeriesChunk::new("mem.used", make_tags("srv1"));
-            for p in &points {
-                c.append(p.timestamp_ns, p.value);
-            }
-            c.seal();
-            c
-        };
+        let mut reconstructed = TimeSeriesChunk::new("cpu.idle", make_tags("srv1"));
+        for p in &points {
+            reconstructed.append(p.timestamp_ns, p.value);
+        }
+        reconstructed.seal();
         assert_eq!(
-            reconstructed.query_range(1_000_000, 1_000_000 + 50 * 60_000),
-            chunk.query_range(1_000_000, 1_000_000 + 50 * 60_000)
+            reconstructed.query_range(1_700_000_000_000, 1_700_050_000_000),
+            chunk.query_range(1_700_000_000_000, 1_700_050_000_000)
         );
-
-        drop(pager);
-        let _ = std::fs::remove_file(&path);
     }
 
-    // -----------------------------------------------------------------
-    // Sparse granule index + min/max skip (PRD #850, Phase 1 — #854)
-    // -----------------------------------------------------------------
-
-    /// Criterion 1: a sealed columnar chunk carries granule marks +
-    /// per-granule min/max in the footer, for both numeric columns.
     #[test]
-    fn sealed_columnar_chunk_carries_granule_index_in_footer() {
-        let mut chunk = TimeSeriesChunk::with_max_points("cpu.idle", make_tags("srv1"), 1000);
+    fn granule_index_range_and_bloom_value_pruning() {
+        let mut c = TimeSeriesChunk::with_max_points("mem.used", make_tags("srv1"), 1000);
         for i in 0..1000u64 {
-            chunk.append(1_000 + i, 50.0 + (i % 7) as f64);
+            c.append(i * 10, i as f64);
         }
-        let block = chunk
-            .seal_columnar_with_granule_size(1, 0, 100)
-            .expect("seal columnar");
-
-        let decoded = read_column_block(&block).expect("decode");
+        let block = c.seal_columnar_with_granule_size(1, 0, 100).unwrap();
+        let decoded = read_column_block(&block).unwrap();
         for col in &decoded.columns {
-            let gi = col
-                .granule_index
-                .as_ref()
-                .expect("both numeric columns carry a granule index");
-            assert_eq!(gi.granule_size, 100);
-            assert_eq!(gi.granule_count(), 10); // 1000 / 100
-            assert_eq!(gi.granules.len(), 10);
-            // Each mark has a real min/max (8-byte values).
-            assert!(gi
-                .granules
-                .iter()
-                .all(|g| g.min.len() == 8 && g.max.len() == 8));
+            let gi = col.granule_index.as_ref().unwrap();
+            assert_eq!((gi.granule_size, gi.granule_count(), gi.granules.len()), (100, 10, 10));
+            assert!(gi.granules.iter().all(|g| g.min.len() == 8 && g.max.len() == 8));
         }
-    }
+        let scan = query_column_block_range(&block, 2_050, 2_150).unwrap();
+        assert_eq!((scan.granules_total, scan.granules_scanned, scan.points.len()), (10, 1, 11));
+        assert!(scan.points.iter().all(|p| p.timestamp_ns >= 2_050 && p.timestamp_ns <= 2_150));
+        assert!(scan.points.windows(2).all(|w| w[0].timestamp_ns <= w[1].timestamp_ns));
+        let empty = query_column_block_range(&block, 100_000, 200_000).unwrap();
+        assert!(empty.granules_scanned == 0 && empty.points.is_empty());
 
-    /// Criterion 2: a selective range query reads only the granules that
-    /// can match, and the pruning is observable (fewer granules scanned).
-    #[test]
-    fn range_query_prunes_non_matching_granules() {
-        let mut chunk = TimeSeriesChunk::with_max_points("mem.used", make_tags("srv1"), 1000);
-        // Monotonic timestamps 0,10,20,… → granule g covers [g*1000, …].
-        for i in 0..1000u64 {
-            chunk.append(i * 10, i as f64);
+        let mut c2 = TimeSeriesChunk::with_max_points("m", HashMap::new(), 512);
+        for i in 0..300u64 {
+            c2.append(1_000 + i * 10, (i % 4) as f64 * 100.0);
         }
-        let block = chunk
-            .seal_columnar_with_granule_size(1, 0, 100)
-            .expect("seal columnar");
-
-        // Window [2050, 2150] lands wholly inside the 3rd granule
-        // (rows 200..300 → ts 2000..2990).
-        let scan = query_column_block_range(&block, 2_050, 2_150).expect("scan");
-        assert_eq!(scan.granules_total, 10);
-        assert!(
-            scan.granules_scanned < scan.granules_total,
-            "pruning must skip granules: scanned {} of {}",
-            scan.granules_scanned,
-            scan.granules_total
-        );
-        assert_eq!(scan.granules_scanned, 1);
-        // ts 2050,2060,…,2150 (multiples of 10 in the window) → 11 points.
-        assert_eq!(scan.points.len(), 11);
-        assert!(scan
-            .points
-            .iter()
-            .all(|p| p.timestamp_ns >= 2_050 && p.timestamp_ns <= 2_150));
-        // Points come back in timestamp order.
-        assert!(scan
-            .points
-            .windows(2)
-            .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns));
-
-        // A window past the end prunes everything.
-        let empty = query_column_block_range(&block, 100_000, 200_000).expect("scan");
-        assert_eq!(empty.granules_scanned, 0);
-        assert!(empty.points.is_empty());
+        let b2 = c2.seal_columnar_with_granule_size(1, 0, 50).unwrap();
+        let hit = query_column_block_value_eq(&b2, 300.0).unwrap();
+        assert_eq!((hit.granules_total, hit.points.len()), (6, 75));
+        assert!(hit.points.iter().all(|p| p.value == 300.0));
+        let miss = query_column_block_value_eq(&b2, 12_345.0).unwrap();
+        assert!(miss.points.is_empty() && miss.granules_scanned <= miss.granules_total);
     }
 
     #[test]
@@ -965,12 +822,8 @@ mod tests {
             chunk.append(i, i as f64);
             chunk.append(10_000 + i, i as f64);
         }
-        let original = chunk
-            .seal_columnar_with_granule_size(1, 0, 100)
-            .expect("seal columnar");
-        let frame = reddb_file::decode_column_block_frame(&original).expect("valid frame");
-        // Rebuild a checksummed frame with a non-decodable value stream. This
-        // shows whether the negative range scan decodes a column it cannot need.
+        let original = chunk.seal_columnar_with_granule_size(1, 0, 100).unwrap();
+        let frame = reddb_file::decode_column_block_frame(&original).unwrap();
         let parts: Vec<_> = frame
             .columns
             .iter()
@@ -978,59 +831,21 @@ mod tests {
                 column_id: col.column_id,
                 logical_type: col.logical_type,
                 codec_tag: col.codec_tag,
-                stream: if col.column_id == COLUMNAR_VALUE_COLUMN_ID {
-                    &[0u8][..]
-                } else {
-                    col.stream
-                },
+                stream: if col.column_id == COLUMNAR_VALUE_COLUMN_ID { &[0u8][..] } else { col.stream },
                 granule_index: col.granule_index.unwrap_or_default(),
                 granule_bloom: col.granule_bloom.unwrap_or_default(),
             })
             .collect();
-        let block = reddb_file::encode_column_block_frame(
-            frame.chunk_id,
-            frame.schema_ref,
-            frame.row_count,
-            frame.min_ts_ns,
-            frame.max_ts_ns,
-            &parts,
-        );
+        let block = reddb_file::encode_column_block_frame(frame.chunk_id, frame.schema_ref, frame.row_count, frame.min_ts_ns, frame.max_ts_ns, &parts);
         assert!(read_column_block(&block).is_err());
         let scan = query_column_block_range(&block, 1_000, 9_000).expect("skip empty range");
-        assert!(scan.points.is_empty());
-        assert_eq!((scan.granules_scanned, scan.granules_total), (0, 2));
+        assert!(scan.points.is_empty() && (scan.granules_scanned, scan.granules_total) == (0, 2));
         assert!(query_column_block_range(&block, 0, 10).is_err());
-
-        // An index that cannot cover the declared row count cannot justify
-        // skipping the streams: the regular decode must report the error.
-        let incomplete = reddb_file::encode_column_block_frame(
-            frame.chunk_id,
-            frame.schema_ref,
-            frame.row_count + 1,
-            frame.min_ts_ns,
-            frame.max_ts_ns,
-            &parts,
-        );
+        let incomplete = reddb_file::encode_column_block_frame(frame.chunk_id, frame.schema_ref, frame.row_count + 1, frame.min_ts_ns, frame.max_ts_ns, &parts);
         assert!(query_column_block_range(&incomplete, 1_000, 9_000).is_err());
-
         let mut corrupted = block;
         corrupted[50] ^= 1;
-        assert!(matches!(
-            query_column_block_range(&corrupted, 1_000, 9_000),
-            Err(ColumnBlockError::ChecksumMismatch { .. })
-        ));
-    }
-
-    /// Criterion 3: pruning NEVER drops a row that matches the predicate,
-    /// regardless of granule boundaries. The pruned scan must equal a full
-    /// scan filtered to the same window — as a multiset of points.
-    fn sort_points(mut v: Vec<TimeSeriesPoint>) -> Vec<TimeSeriesPoint> {
-        v.sort_by(|a, b| {
-            a.timestamp_ns
-                .cmp(&b.timestamp_ns)
-                .then_with(|| a.value.to_bits().cmp(&b.value.to_bits()))
-        });
-        v
+        assert!(matches!(query_column_block_range(&corrupted, 1_000, 9_000), Err(ColumnBlockError::ChecksumMismatch { .. })));
     }
 
     proptest! {
@@ -1038,89 +853,26 @@ mod tests {
 
         #[test]
         fn granule_pruning_never_drops_a_matching_row(
-            rows in prop::collection::vec(
-                (0u64..5_000, prop::num::f64::NORMAL),
-                0..400,
-            ),
+            rows in prop::collection::vec((0u64..5_000, prop::num::f64::NORMAL), 0..400),
             granule_size in 1u32..50,
             a in 0u64..5_000,
             b in 0u64..5_000,
         ) {
             let (start, end) = (a.min(b), a.max(b));
-
             let mut chunk = TimeSeriesChunk::with_max_points("m", HashMap::new(), 512);
             for (ts, v) in &rows {
                 chunk.append(*ts, *v);
             }
-            let block = chunk
-                .seal_columnar_with_granule_size(1, 0, granule_size)
-                .expect("seal columnar");
-
-            let scan = query_column_block_range(&block, start, end).expect("pruned scan");
-
-            // Reference: full decode, filtered to the window. seal() sorted
-            // the points, so this is the ground-truth match set.
-            let expected: Vec<TimeSeriesPoint> = points_from_column_block(&block)
-                .expect("full decode")
-                .into_iter()
-                .filter(|p| p.timestamp_ns >= start && p.timestamp_ns <= end)
-                .collect();
-
-            prop_assert_eq!(
-                sort_points(scan.points.clone()),
-                sort_points(expected),
-                "granule pruning dropped or invented a row for [{}, {}] @ g={}",
-                start, end, granule_size
-            );
+            let block = chunk.seal_columnar_with_granule_size(1, 0, granule_size).unwrap();
+            let scan = query_column_block_range(&block, start, end).unwrap();
+            let expected: Vec<_> = points_from_column_block(&block).unwrap().into_iter().filter(|p| p.timestamp_ns >= start && p.timestamp_ns <= end).collect();
+            prop_assert_eq!(sort_points(scan.points), sort_points(expected));
             prop_assert!(scan.granules_scanned <= scan.granules_total);
         }
-    }
 
-    #[test]
-    fn value_eq_pruning_skips_granules_via_bloom() {
-        // 300 rows, 4 distinct value levels cycling, 50 rows/granule → the
-        // timestamps are monotonic but values repeat, so min/max can't prune
-        // equality — the bloom does. A value that appears keeps ≥1 granule.
-        let mut chunk = TimeSeriesChunk::with_max_points("m", HashMap::new(), 512);
-        for i in 0..300u64 {
-            chunk.append(1_000 + i * 10, (i % 4) as f64 * 100.0);
-        }
-        let block = chunk
-            .seal_columnar_with_granule_size(1, 0, 50)
-            .expect("seal columnar");
-
-        // 300/50 = 6 granules. Value 300.0 (i%4==3) appears in every granule
-        // (each 50-row span covers a full 0..4 cycle), so all survive but the
-        // pruner still returns exactly the matching rows.
-        let hit = query_column_block_value_eq(&block, 300.0).expect("scan");
-        assert_eq!(hit.granules_total, 6);
-        assert!(hit.points.iter().all(|p| p.value == 300.0));
-        assert_eq!(hit.points.len(), 300 / 4);
-
-        // A value never written must be definitely absent — the bloom should
-        // prune most granules and the result is empty.
-        let miss = query_column_block_value_eq(&block, 12_345.0).expect("scan");
-        assert!(miss.points.is_empty());
-        assert!(
-            miss.granules_scanned <= miss.granules_total,
-            "scanned more granules than exist"
-        );
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
-
-        /// Criterion 1 + 2: equality pruning over the value column's bloom
-        /// returns EXACTLY the rows whose value equals the target — never
-        /// dropping a match (the bloom has no false negatives) and never
-        /// inventing one. Proven against a full-scan reference, through the
-        /// real seal→serialize→read path.
         #[test]
         fn value_eq_pruning_never_drops_a_matching_row(
-            rows in prop::collection::vec(
-                (0u64..5_000, prop::sample::select(vec![0.0f64, 1.0, 2.0, 3.0, 4.0, 5.0])),
-                0..400,
-            ),
+            rows in prop::collection::vec((0u64..5_000, prop::sample::select(vec![0.0f64, 1.0, 2.0, 3.0, 4.0, 5.0])), 0..400),
             granule_size in 1u32..50,
             target in prop::sample::select(vec![0.0f64, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
         ) {
@@ -1128,44 +880,11 @@ mod tests {
             for (ts, v) in &rows {
                 chunk.append(*ts, *v);
             }
-            let block = chunk
-                .seal_columnar_with_granule_size(1, 0, granule_size)
-                .expect("seal columnar");
-
-            let scan = query_column_block_value_eq(&block, target).expect("pruned scan");
-
-            // Reference: full decode, filtered to value == target.
-            let expected: Vec<TimeSeriesPoint> = points_from_column_block(&block)
-                .expect("full decode")
-                .into_iter()
-                .filter(|p| p.value == target)
-                .collect();
-
-            prop_assert_eq!(
-                sort_points(scan.points.clone()),
-                sort_points(expected),
-                "bloom equality pruning dropped or invented a row for value {} @ g={}",
-                target, granule_size
-            );
+            let block = chunk.seal_columnar_with_granule_size(1, 0, granule_size).unwrap();
+            let scan = query_column_block_value_eq(&block, target).unwrap();
+            let expected: Vec<_> = points_from_column_block(&block).unwrap().into_iter().filter(|p| p.value == target).collect();
+            prop_assert_eq!(sort_points(scan.points), sort_points(expected));
             prop_assert!(scan.granules_scanned <= scan.granules_total);
         }
-    }
-
-    #[test]
-    fn test_chunk_compression_ratio() {
-        let mut chunk = TimeSeriesChunk::new("regular", HashMap::new());
-        // Regular 1-second intervals with similar values → compresses well
-        for i in 0..100 {
-            chunk.append(
-                1_000_000_000 + i * 1_000_000_000,
-                95.0 + (i % 3) as f64 * 0.1,
-            );
-        }
-        chunk.seal();
-
-        let ratio = chunk.compression_ratio().unwrap();
-        // Compressed data stored alongside raw, so ratio is of compressed vs raw
-        assert!(ratio > 0.0);
-        assert!(ratio <= 1.0);
     }
 }

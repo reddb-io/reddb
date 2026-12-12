@@ -4,15 +4,11 @@
 //! `TENANT BY`, so callers that needed either feature were forced
 //! through raw SQL. This pins the parity fix.
 
+use crate::support::in_memory_runtime as rt;
 use reddb::application::{
     CreateTableColumnInput, CreateTableInput, CreateTablePartitionKind, CreateTablePartitionSpec,
     SchemaUseCases,
 };
-use reddb::RedDBRuntime;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 fn column(name: &str, ty: &str) -> CreateTableColumnInput {
     CreateTableColumnInput {

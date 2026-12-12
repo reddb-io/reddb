@@ -11,61 +11,33 @@ const RELAY_CRASH_CHILD_ENV: &str = "REDDB_REPLICA_RELAY_RUNTIME_CRASH_CHILD";
 const RELAY_CRASH_DATA_PATH_ENV: &str = "REDDB_REPLICA_RELAY_RUNTIME_CRASH_DATA_PATH";
 const PRIMARY_REPLICA_CRASH_ENV: &str = "REDDB_PRIMARY_REPLICA_CRASH_AT";
 
+fn open(path: &std::path::Path) -> RedDBRuntime {
+    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("runtime boots")
+}
+
 #[test]
 fn replica_persists_relay_manifest_for_applied_batches() {
     let data_path = primary_replica_file::temp_data_path("replica_relay_manifest");
     primary_replica_file::cleanup(&data_path);
+    let rt = open(&data_path);
+    rt.record_replica_relay_batch("replica-a", &[(1, b"first".to_vec()), (2, b"second".to_vec())], 2).unwrap();
+    rt.record_replica_relay_batch("replica-a", &[(3, b"third".to_vec())], 3).unwrap();
 
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
-    runtime
-        .record_replica_relay_batch(
-            "replica-a",
-            &[(1, b"first".to_vec()), (2, b"second".to_vec())],
-            2,
+    let manifest_path = rt.replica_relay_manifest_path("replica-a").unwrap();
+    assert!(!manifest_path.exists());
+    let m = rt.replica_relay_manifest("replica-a").unwrap().unwrap();
+    assert_eq!((m.replica_id.as_str(), m.timeline, m.received_lsn, m.flushed_lsn, m.applied_lsn), ("replica-a", reddb_file::TimelineId::initial(), 3, 3, 3));
+    assert_eq!(m.segments.len(), 2);
+    assert_eq!((m.segments[0].start_lsn, m.segments[0].end_lsn), (1, 2));
+    assert_eq!((m.segments[1].start_lsn, m.segments[1].end_lsn), (3, 3));
+    for seg_ref in &m.segments {
+        let seg = reddb_file::ReplicaRelayLogSegment::read_from_path(
+            manifest_path.parent().unwrap().join(&seg_ref.relative_path),
         )
-        .expect("record first relay batch");
-    runtime
-        .record_replica_relay_batch("replica-a", &[(3, b"third".to_vec())], 3)
-        .expect("record second relay batch");
-
-    let manifest_path = runtime
-        .replica_relay_manifest_path("replica-a")
-        .expect("relay manifest path");
-    assert!(
-        !manifest_path.exists(),
-        "relay metadata stays inside database"
-    );
-    let manifest = runtime
-        .replica_relay_manifest("replica-a")
-        .expect("read internal relay manifest")
-        .expect("read relay manifest");
-    assert_eq!(manifest.replica_id, "replica-a");
-    assert_eq!(manifest.timeline, reddb_file::TimelineId::initial());
-    assert_eq!(manifest.received_lsn, 3);
-    assert_eq!(manifest.flushed_lsn, 3);
-    assert_eq!(manifest.applied_lsn, 3);
-    assert_eq!(manifest.segments.len(), 2);
-    assert_eq!(manifest.segments[0].start_lsn, 1);
-    assert_eq!(manifest.segments[0].end_lsn, 2);
-    assert_eq!(manifest.segments[1].start_lsn, 3);
-    assert_eq!(manifest.segments[1].end_lsn, 3);
-    for segment_ref in &manifest.segments {
-        let segment_path = manifest_path
-            .parent()
-            .expect("relay manifest parent")
-            .join(&segment_ref.relative_path);
-        let segment = reddb_file::ReplicaRelayLogSegment::read_from_path(&segment_path)
-            .expect("read relay segment");
-        assert_eq!(segment.timeline, manifest.timeline);
-        assert_eq!(segment.start_lsn, segment_ref.start_lsn);
-        assert_eq!(segment.end_lsn, segment_ref.end_lsn);
-        assert_eq!(
-            segment.checksum().expect("relay segment checksum"),
-            segment_ref.checksum
-        );
+        .unwrap();
+        assert_eq!((seg.timeline, seg.start_lsn, seg.end_lsn), (m.timeline, seg_ref.start_lsn, seg_ref.end_lsn));
+        assert_eq!(seg.checksum().unwrap(), seg_ref.checksum);
     }
-
     primary_replica_file::cleanup(&data_path);
 }
 
@@ -73,158 +45,70 @@ fn replica_persists_relay_manifest_for_applied_batches() {
 fn replica_relay_manifest_corruption_fails_closed() {
     let data_path = primary_replica_file::temp_data_path("replica_relay_manifest_corrupt");
     primary_replica_file::cleanup(&data_path);
-
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
-    runtime
-        .record_replica_relay_batch("replica-a", &[(1, b"first".to_vec())], 1)
-        .expect("record first relay batch");
+    let rt = open(&data_path);
+    rt.record_replica_relay_batch("replica-a", &[(1, b"first".to_vec())], 1).unwrap();
     let key = format!("replication.relay.{}", hex::encode("replica-a"));
     let corrupt = hex::encode(b"corrupt relay manifest");
-    runtime
-        .db()
-        .store()
-        .try_set_storage_metadata(&key, &reddb_server::json!(corrupt))
-        .expect("corrupt internal relay manifest");
+    rt.db().store().try_set_storage_metadata(&key, &reddb_server::json!(corrupt)).unwrap();
 
-    let err = runtime
-        .record_replica_relay_batch("replica-a", &[(2, b"second".to_vec())], 2)
-        .expect_err("corrupt relay manifest must fail closed");
-    let message = err.to_string();
-    assert!(
-        message.contains("relay") || message.contains("checksum") || message.contains("invalid"),
-        "error should identify relay manifest corruption, got {message}"
-    );
-    assert_eq!(
-        runtime
-            .db()
-            .store()
-            .try_get_storage_metadata(&key)
-            .expect("read corrupt relay manifest"),
-        Some(reddb_types::Value::text(corrupt)),
-        "failed closed path must not replace corrupt manifest with a reset state"
-    );
-
+    let msg = rt.record_replica_relay_batch("replica-a", &[(2, b"second".to_vec())], 2).unwrap_err().to_string();
+    assert!(msg.contains("relay") || msg.contains("checksum") || msg.contains("invalid"), "{msg}");
+    assert_eq!(rt.db().store().try_get_storage_metadata(&key).unwrap(), Some(reddb_types::Value::text(corrupt)));
     primary_replica_file::cleanup(&data_path);
 }
 
 #[test]
 fn replica_checks_retained_segments_at_promotion_and_recovery() {
     let data_path = primary_replica_file::temp_data_path("relay_history");
-    let mut options = RedDBOptions::persistent(&data_path);
-    // Seed the file locally. A replica with no base image must fetch a snapshot.
-    let runtime = RedDBRuntime::with_options(options.clone()).expect("open fixture database");
-    options.replication =
-        reddb_server::replication::ReplicationConfig::replica("http://127.0.0.1:1");
-    options.replica_loop_enabled = false;
-    runtime
-        .db()
-        .store()
-        .try_set_config_tree(
-            "replication",
-            &reddb_server::json!({ "replica_id": "replica-a" }),
-        )
-        .expect("persist local replica identity");
+    let mut opts = RedDBOptions::persistent(&data_path);
+    let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
+    opts.replication = reddb_server::replication::ReplicationConfig::replica("http://127.0.0.1:1");
+    opts.replica_loop_enabled = false;
+    rt.db().store().try_set_config_tree("replication", &reddb_server::json!({ "replica_id": "replica-a" })).unwrap();
     let id = "replica-a";
-    runtime
-        .record_replica_relay_batch(id, &[(1, b"first")], 1)
-        .expect("publish first segment");
-    runtime.flush().expect("checkpoint fixture database");
-    let plan = runtime.primary_replica_file_plan().expect("file plan");
-    let first = plan
-        .relay_dir(id)
-        .join(reddb_file::layout::relay_segment_relative_path(1, 1));
-    let original = fs::read(&first).expect("read first segment");
+    rt.record_replica_relay_batch(id, &[(1, b"first")], 1).unwrap();
+    rt.flush().unwrap();
+
+    let first = rt.primary_replica_file_plan().unwrap().relay_dir(id).join(reddb_file::layout::relay_segment_relative_path(1, 1));
+    let original = fs::read(&first).unwrap();
     let mut damaged = original.clone();
     damaged[42] ^= 1;
-    fs::write(&first, &damaged).expect("flip a bit in first record");
-    runtime
-        .record_replica_relay_batch(id, &[(2, b"second")], 2)
-        .expect("a new segment is validated independently");
-    let manifest = runtime
-        .replica_relay_manifest(id)
-        .expect("read manifest")
-        .expect("manifest");
+    fs::write(&first, &damaged).unwrap();
+    rt.record_replica_relay_batch(id, &[(2, b"second")], 2).unwrap();
+    let manifest = rt.replica_relay_manifest(id).unwrap().unwrap();
     assert_eq!((manifest.flushed_lsn, manifest.segments.len()), (2, 2));
-    let history = runtime
-        .primary_replica_timeline_history()
-        .expect("read timeline");
-    let err = runtime
-        .record_failover_timeline_promotion(id, 2)
-        .expect_err("old corruption must block promotion");
-    assert!(err.to_string().contains("checksum"), "{err}");
-    assert_eq!(
-        runtime
-            .primary_replica_timeline_history()
-            .expect("timeline after refusal"),
-        history
-    );
-    drop(runtime);
-    let err = RedDBRuntime::with_options(options.clone())
-        .err()
-        .expect("old corruption must block restart");
-    assert!(err.to_string().contains("checksum"), "{err}");
+    let history = rt.primary_replica_timeline_history().unwrap();
+    assert!(rt.record_failover_timeline_promotion(id, 2).unwrap_err().to_string().contains("checksum"));
+    assert_eq!(rt.primary_replica_timeline_history().unwrap(), history);
+    drop(rt);
 
-    fs::remove_file(&first).expect("remove historical segment");
-    let err = RedDBRuntime::with_options(options.clone())
-        .err()
-        .expect("missing history must block restart");
-    assert!(err.to_string().contains("relay history"), "{err}");
-    fs::write(&first, original).expect("restore exact bytes");
-    let runtime = RedDBRuntime::with_options(options).expect("intact history recovers");
-    assert_eq!(
-        runtime
-            .replica_relay_manifest(id)
-            .expect("read manifest after restart"),
-        Some(manifest)
-    );
-    runtime
-        .record_failover_timeline_promotion(id, 2)
-        .expect("intact replica promotes");
+    assert!(RedDBRuntime::with_options(opts.clone()).err().unwrap().to_string().contains("checksum"));
+    fs::remove_file(&first).unwrap();
+    assert!(RedDBRuntime::with_options(opts.clone()).err().unwrap().to_string().contains("relay history"));
+    fs::write(&first, original).unwrap();
+    let rt = RedDBRuntime::with_options(opts).unwrap();
+    assert_eq!(rt.replica_relay_manifest(id).unwrap(), Some(manifest));
+    rt.record_failover_timeline_promotion(id, 2).unwrap();
 }
 
 #[test]
 fn failed_relay_publication_keeps_the_previous_frontier() {
     let data_path = primary_replica_file::temp_data_path("relay_retry");
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
+    let rt = open(&data_path);
     let id = "replica-a";
-    runtime
-        .record_replica_relay_batch(id, &[(1, b"first")], 1)
-        .expect("record first batch");
-    let before = runtime.replica_relay_manifest(id).expect("read manifest");
-    let plan = runtime.primary_replica_file_plan().expect("file plan");
-    let destination = plan
-        .relay_dir(id)
-        .join(reddb_file::layout::relay_segment_relative_path(2, 2));
-    fs::create_dir(&destination).expect("block atomic segment publication");
-    runtime
-        .record_replica_relay_batch(id, &[(2, b"second")], 2)
-        .expect_err("a failed segment cannot advance the manifest");
-    assert_eq!(
-        runtime
-            .replica_relay_manifest(id)
-            .expect("read unchanged manifest"),
-        before
-    );
-    fs::remove_dir(&destination).expect("unblock publication");
-    runtime
-        .record_replica_relay_batch(id, &[(2, b"second")], 2)
-        .expect("retry second batch");
-    runtime
-        .record_replica_relay_batch(id, &[(2, b"second")], 2)
-        .expect("idempotent delivery");
-    let after = runtime
-        .replica_relay_manifest(id)
-        .expect("read manifest")
-        .expect("manifest");
-    assert_eq!(
-        (after.flushed_lsn, after.applied_lsn, after.segments.len()),
-        (2, 2, 2)
-    );
-    after
-        .validate_segments(plan.relay_dir(id))
-        .expect("durable segments after retry");
+    rt.record_replica_relay_batch(id, &[(1, b"first")], 1).unwrap();
+    let before = rt.replica_relay_manifest(id).unwrap();
+    let plan = rt.primary_replica_file_plan().unwrap();
+    let dest = plan.relay_dir(id).join(reddb_file::layout::relay_segment_relative_path(2, 2));
+    fs::create_dir(&dest).unwrap();
+    assert!(rt.record_replica_relay_batch(id, &[(2, b"second")], 2).is_err());
+    assert_eq!(rt.replica_relay_manifest(id).unwrap(), before);
+    fs::remove_dir(&dest).unwrap();
+    rt.record_replica_relay_batch(id, &[(2, b"second")], 2).unwrap();
+    rt.record_replica_relay_batch(id, &[(2, b"second")], 2).unwrap();
+    let after = rt.replica_relay_manifest(id).unwrap().unwrap();
+    assert_eq!((after.flushed_lsn, after.applied_lsn, after.segments.len()), (2, 2, 2));
+    after.validate_segments(plan.relay_dir(id)).unwrap();
 }
 
 #[test]
@@ -232,70 +116,37 @@ fn replica_relay_runtime_write_survives_atomic_crash_points() {
     if std::env::var(RELAY_CRASH_CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for point in [
         "atomic_after_tmp_write",
         "atomic_after_tmp_sync",
         "atomic_after_rename",
         "atomic_after_dir_sync",
     ] {
-        let data_path =
-            primary_replica_file::temp_data_path(&format!("replica_relay_runtime_crash_{point}"));
+        let data_path = primary_replica_file::temp_data_path(&format!("replica_relay_runtime_crash_{point}"));
         primary_replica_file::cleanup(&data_path);
-
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path))
-            .expect("runtime boots");
-        runtime
-            .record_replica_relay_batch("replica-a", &[(1, b"first".to_vec())], 1)
-            .expect("record first relay batch");
-        let manifest_path = runtime
-            .replica_relay_manifest_path("replica-a")
-            .expect("relay manifest path");
-        let initial = runtime
-            .replica_relay_manifest("replica-a")
-            .expect("read internal relay manifest")
-            .expect("read initial relay manifest");
-        // The child is the next writer; an embedded store admits one at a time.
-        drop(runtime);
-
-        let child = Command::new(std::env::current_exe().expect("current test exe"))
-            .arg("replica_relay_runtime_crash_child")
-            .arg("--exact")
-            .arg("--nocapture")
+        let (manifest_path, initial) = {
+            let rt = open(&data_path);
+            rt.record_replica_relay_batch("replica-a", &[(1, b"first".to_vec())], 1).unwrap();
+            (rt.replica_relay_manifest_path("replica-a").unwrap(), rt.replica_relay_manifest("replica-a").unwrap().unwrap())
+        };
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["replica_relay_runtime_crash_child", "--exact", "--nocapture"])
             .env(RELAY_CRASH_CHILD_ENV, "1")
             .env(RELAY_CRASH_DATA_PATH_ENV, &data_path)
             .env(PRIMARY_REPLICA_CRASH_ENV, point)
             .status()
-            .expect("run crash child");
-        assert_eq!(
-            child.code(),
-            Some(173),
-            "child should crash at {point}, status={child:?}"
-        );
-
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("recover WAL");
-        let manifest = runtime
-            .replica_relay_manifest("replica-a")
-            .expect("read internal relay manifest")
-            .expect("relay manifest remains decodable");
-        assert!(
-            manifest.flushed_lsn == initial.flushed_lsn || manifest.flushed_lsn == 2,
-            "relay manifest must be old or new after {point}, got flushed_lsn={}",
-            manifest.flushed_lsn
-        );
-        assert_eq!(manifest.applied_lsn, manifest.flushed_lsn);
-        manifest
-            .validate_segments(manifest_path.parent().expect("relay manifest parent"))
-            .expect("visible relay manifest references valid segments");
-        if manifest.flushed_lsn == 2 {
-            assert_eq!(manifest.segments.len(), 2);
-            assert_eq!(manifest.segments[1].start_lsn, 2);
-            assert_eq!(manifest.segments[1].end_lsn, 2);
+            .unwrap();
+        assert_eq!(child.code(), Some(173), "point={point}");
+        let rt = open(&data_path);
+        let m = rt.replica_relay_manifest("replica-a").unwrap().unwrap();
+        assert!(m.flushed_lsn == initial.flushed_lsn || m.flushed_lsn == 2);
+        assert_eq!(m.applied_lsn, m.flushed_lsn);
+        m.validate_segments(manifest_path.parent().unwrap()).unwrap();
+        if m.flushed_lsn == 2 {
+            assert_eq!((m.segments.len(), m.segments[1].start_lsn, m.segments[1].end_lsn), (2, 2, 2));
         } else {
-            assert_eq!(manifest, initial);
+            assert_eq!(m, initial);
         }
-
         primary_replica_file::cleanup(&data_path);
     }
 }
@@ -305,106 +156,48 @@ fn replica_relay_runtime_crash_child() -> ExitCode {
     if std::env::var(RELAY_CRASH_CHILD_ENV).ok().as_deref() != Some("1") {
         return ExitCode::SUCCESS;
     }
-    let data_path = PathBuf::from(std::env::var(RELAY_CRASH_DATA_PATH_ENV).expect("data path env"));
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
-    let _ = runtime.record_replica_relay_batch("replica-a", &[(2, b"second".to_vec())], 2);
+    let data_path = PathBuf::from(std::env::var(RELAY_CRASH_DATA_PATH_ENV).unwrap());
+    let _ = open(&data_path).record_replica_relay_batch("replica-a", &[(2, b"second".to_vec())], 2);
     ExitCode::from(1)
 }
 
 #[test]
 fn replica_relay_records_and_validates_on_promoted_timeline_ge_2() {
     let data_path = primary_replica_file::temp_data_path("replica_relay_timeline_2");
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
-    runtime
-        .record_failover_timeline_promotion("old-primary", 10)
-        .expect("promote timeline to 2");
-
-    runtime
-        .record_replica_relay_batch("replica-tl2", &[(11, b"tl2-rec-1".to_vec())], 11)
-        .expect("record relay batch on timeline 2");
-    runtime
-        .record_replica_relay_batch("replica-tl2", &[(12, b"tl2-rec-2".to_vec())], 12)
-        .expect("record second relay batch on timeline 2");
-
-    let manifest = runtime
-        .replica_relay_manifest("replica-tl2")
-        .expect("read manifest")
-        .expect("manifest present");
-    assert_eq!(manifest.timeline, reddb_file::TimelineId(2));
-    assert_eq!(manifest.applied_lsn, 12);
-    assert_eq!(manifest.segments.len(), 2);
-
-    // Promotion on timeline 2 must validate the timeline-2 relay segments cleanly.
-    let history = runtime
-        .record_failover_timeline_promotion("replica-tl2", 12)
-        .expect("promote timeline 2 -> 3");
-    assert_eq!(history.current(), Some(reddb_file::TimelineId(3)));
-
-    drop(runtime);
+    let rt = open(&data_path);
+    rt.record_failover_timeline_promotion("old-primary", 10).unwrap();
+    rt.record_replica_relay_batch("replica-tl2", &[(11, b"tl2-rec-1".to_vec())], 11).unwrap();
+    rt.record_replica_relay_batch("replica-tl2", &[(12, b"tl2-rec-2".to_vec())], 12).unwrap();
+    let m = rt.replica_relay_manifest("replica-tl2").unwrap().unwrap();
+    assert_eq!((m.timeline, m.applied_lsn, m.segments.len()), (reddb_file::TimelineId(2), 12, 2));
+    assert_eq!(rt.record_failover_timeline_promotion("replica-tl2", 12).unwrap().current(), Some(reddb_file::TimelineId(3)));
+    drop(rt);
     primary_replica_file::cleanup(&data_path);
 }
 
 #[test]
 fn replica_relay_prunes_oldest_applied_segments_above_cap() {
     let data_path = primary_replica_file::temp_data_path("replica_relay_bounded_pruning");
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
-    // SAFETY: unique process-local cap test; restored before exit.
+    let rt = open(&data_path);
     unsafe {
         std::env::set_var("RED_REPLICA_RELAY_MAX_SEGMENTS", "3");
     }
-    let mut created_paths = Vec::new();
-    let relay_dir = runtime
-        .primary_replica_file_plan()
-        .expect("file plan")
-        .relay_dir("replica-cap");
-    for lsn in 1..=8u64 {
-        runtime
-            .record_replica_relay_batch(
-                "replica-cap",
-                &[(lsn, format!("rec-{lsn}").into_bytes())],
-                lsn,
-            )
-            .expect("record relay batch");
-        created_paths
-            .push(relay_dir.join(reddb_file::layout::relay_segment_relative_path(lsn, lsn)));
-    }
+    let relay_dir = rt.primary_replica_file_plan().unwrap().relay_dir("replica-cap");
+    let created: Vec<_> = (1..=8u64)
+        .map(|lsn| {
+            rt.record_replica_relay_batch("replica-cap", &[(lsn, format!("rec-{lsn}").into_bytes())], lsn).unwrap();
+            relay_dir.join(reddb_file::layout::relay_segment_relative_path(lsn, lsn))
+        })
+        .collect();
     unsafe {
         std::env::remove_var("RED_REPLICA_RELAY_MAX_SEGMENTS");
     }
-
-    let manifest = runtime
-        .replica_relay_manifest("replica-cap")
-        .expect("read manifest")
-        .expect("manifest present");
-    assert_eq!(
-        manifest.segments.len(),
-        3,
-        "manifest must be capped to RED_REPLICA_RELAY_MAX_SEGMENTS"
-    );
-    assert_eq!(manifest.segments[0].start_lsn, 6);
-    assert_eq!(manifest.segments[2].end_lsn, 8);
-    assert_eq!(manifest.applied_lsn, 8);
-    for (idx, path) in created_paths.iter().enumerate() {
-        let lsn = idx + 1;
-        if lsn <= 5 {
-            assert!(
-                !path.exists(),
-                "pruned relay segment for lsn {lsn} should be deleted from disk"
-            );
-        } else {
-            assert!(
-                path.exists(),
-                "retained relay segment for lsn {lsn} must remain on disk"
-            );
-        }
+    let m = rt.replica_relay_manifest("replica-cap").unwrap().unwrap();
+    assert_eq!((m.segments.len(), m.segments[0].start_lsn, m.segments[2].end_lsn, m.applied_lsn), (3, 6, 8, 8));
+    for (idx, path) in created.iter().enumerate() {
+        assert_eq!(path.exists(), idx + 1 > 5, "lsn {}", idx + 1);
     }
-    manifest
-        .validate_segments(&relay_dir)
-        .expect("retained segments must validate cleanly");
-
-    drop(runtime);
+    m.validate_segments(&relay_dir).unwrap();
+    drop(rt);
     primary_replica_file::cleanup(&data_path);
 }

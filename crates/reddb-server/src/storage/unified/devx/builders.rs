@@ -15,6 +15,69 @@ use super::{run_preprocessors, SharedPreprocessors};
 use crate::json::{to_vec as json_to_vec, Value as JsonValue};
 use reddb_types::Value;
 
+fn stamp_mvcc(entity: &mut UnifiedEntity, xmin: Option<u64>, branch: Option<u64>) {
+    if let Some(xmin) = xmin {
+        entity.set_xmin(xmin);
+    }
+    if let Some(epoch) = branch {
+        entity.set_branch_origin(epoch);
+    }
+}
+
+fn save_graph_in_runtime(
+    runtime: &crate::runtime::RedDBRuntime,
+    store: &UnifiedStore,
+    collection: &str,
+    xmin: Option<u64>,
+    branch: Option<u64>,
+    save_inner: impl FnOnce(Option<u64>, Option<u64>) -> Result<EntityId, DevXError>,
+) -> Result<EntityId, DevXError> {
+    let _publication = store.vault_publication_lock.lock();
+    if runtime
+        .vcs_is_versioned(collection)
+        .map_err(|error| DevXError::Storage(error.to_string()))?
+        || runtime.needs_constraint_publication(collection)
+    {
+        let branch = runtime
+            .vcs_writer_epoch(collection)
+            .map_err(|error| DevXError::Storage(error.to_string()))?;
+        return runtime
+            .with_versioned_graph_insert(|| {
+                save_inner(
+                    runtime.current_xid().or_else(|| runtime.graph_insert_xid()),
+                    branch,
+                )
+                .map_err(crate::RedDBError::from)
+            })
+            .map_err(|error| DevXError::Storage(error.to_string()));
+    }
+    save_inner(xmin, branch)
+}
+
+fn finalize_entity(
+    store: &UnifiedStore,
+    preprocessors: &SharedPreprocessors,
+    collection: &str,
+    mut entity: UnifiedEntity,
+    links: Vec<(EntityId, String, RefType)>,
+    metadata: HashMap<String, MetadataValue>,
+    mvcc: (Option<u64>, Option<u64>),
+) -> Result<EntityId, DevXError> {
+    let id = entity.id;
+    stamp_mvcc(&mut entity, mvcc.0, mvcc.1);
+    for (target, target_collection, ref_type) in links {
+        entity.add_cross_ref(CrossRef::new(id, target, target_collection, ref_type));
+    }
+    run_preprocessors(preprocessors, &mut entity)?;
+    let id = store
+        .insert_auto(collection, entity)
+        .map_err(|e| DevXError::Storage(format!("{:?}", e)))?;
+    if !metadata.is_empty() {
+        let _ = store.set_metadata(collection, id, Metadata::with_fields(metadata));
+    }
+    Ok(id)
+}
+
 // ============================================================================
 // Node Builder
 // ============================================================================
@@ -157,32 +220,13 @@ impl NodeBuilder {
         xmin: Option<u64>,
         branch: Option<u64>,
     ) -> Result<EntityId, DevXError> {
-        let runtime = self.runtime.as_ref().and_then(|runtime| runtime.upgrade());
-        let store = self.store.clone();
-        let _publication = runtime
-            .as_ref()
-            .map(|_| store.vault_publication_lock.lock());
-        if let Some(runtime) = runtime.as_ref() {
-            if runtime
-                .vcs_is_versioned(&self.collection)
-                .map_err(|error| DevXError::Storage(error.to_string()))?
-                || runtime.needs_constraint_publication(&self.collection)
-            {
-                let branch = runtime
-                    .vcs_writer_epoch(&self.collection)
-                    .map_err(|error| DevXError::Storage(error.to_string()))?;
-                return runtime
-                    .with_versioned_graph_insert(|| {
-                        self.save_inner(
-                            runtime.current_xid().or_else(|| runtime.graph_insert_xid()),
-                            branch,
-                        )
-                        .map_err(crate::RedDBError::from)
-                    })
-                    .map_err(|error| DevXError::Storage(error.to_string()));
-            }
-        }
-        self.save_inner(xmin, branch)
+        let Some(runtime) = self.runtime.as_ref().and_then(|r| r.upgrade()) else {
+            return self.save_inner(xmin, branch);
+        };
+        let (store, collection) = (self.store.clone(), self.collection.clone());
+        save_graph_in_runtime(&runtime, &store, &collection, xmin, branch, |x, b| {
+            self.save_inner(x, b)
+        })
     }
 
     fn save_inner(self, xmin: Option<u64>, branch: Option<u64>) -> Result<EntityId, DevXError> {
@@ -197,12 +241,7 @@ impl NodeBuilder {
         let id = self.store.next_entity_id();
 
         let mut entity = UnifiedEntity::new(id, kind, data);
-        if let Some(xmin) = xmin {
-            entity.set_xmin(xmin);
-        }
-        if let Some(epoch) = branch {
-            entity.set_branch_origin(epoch);
-        }
+        stamp_mvcc(&mut entity, xmin, branch);
 
         // Add embeddings
         for (name, vector, model) in self.embeddings {
@@ -226,12 +265,7 @@ impl NodeBuilder {
             let edge_data = EntityData::Edge(Box::new(EdgeData::new(weight)));
             let edge_id = self.store.next_entity_id();
             let mut edge_entity = UnifiedEntity::new(edge_id, edge_kind, edge_data);
-            if let Some(xmin) = xmin {
-                edge_entity.set_xmin(xmin);
-            }
-            if let Some(epoch) = branch {
-                edge_entity.set_branch_origin(epoch);
-            }
+            stamp_mvcc(&mut edge_entity, xmin, branch);
 
             // Add cross-refs for fast traversal
             edge_entity.add_cross_ref(CrossRef::new(
@@ -369,32 +403,13 @@ impl EdgeBuilder {
         xmin: Option<u64>,
         branch: Option<u64>,
     ) -> Result<EntityId, DevXError> {
-        let runtime = self.runtime.as_ref().and_then(|runtime| runtime.upgrade());
-        let store = self.store.clone();
-        let _publication = runtime
-            .as_ref()
-            .map(|_| store.vault_publication_lock.lock());
-        if let Some(runtime) = runtime.as_ref() {
-            if runtime
-                .vcs_is_versioned(&self.collection)
-                .map_err(|error| DevXError::Storage(error.to_string()))?
-                || runtime.needs_constraint_publication(&self.collection)
-            {
-                let branch = runtime
-                    .vcs_writer_epoch(&self.collection)
-                    .map_err(|error| DevXError::Storage(error.to_string()))?;
-                return runtime
-                    .with_versioned_graph_insert(|| {
-                        self.save_inner(
-                            runtime.current_xid().or_else(|| runtime.graph_insert_xid()),
-                            branch,
-                        )
-                        .map_err(crate::RedDBError::from)
-                    })
-                    .map_err(|error| DevXError::Storage(error.to_string()));
-            }
-        }
-        self.save_inner(xmin, branch)
+        let Some(runtime) = self.runtime.as_ref().and_then(|r| r.upgrade()) else {
+            return self.save_inner(xmin, branch);
+        };
+        let (store, collection) = (self.store.clone(), self.collection.clone());
+        save_graph_in_runtime(&runtime, &store, &collection, xmin, branch, |x, b| {
+            self.save_inner(x, b)
+        })
     }
 
     fn save_inner(self, xmin: Option<u64>, branch: Option<u64>) -> Result<EntityId, DevXError> {
@@ -418,12 +433,7 @@ impl EdgeBuilder {
         let id = self.store.next_entity_id();
 
         let mut entity = UnifiedEntity::new(id, kind, EntityData::Edge(Box::new(edge_data)));
-        if let Some(xmin) = xmin {
-            entity.set_xmin(xmin);
-        }
-        if let Some(epoch) = branch {
-            entity.set_branch_origin(epoch);
-        }
+        stamp_mvcc(&mut entity, xmin, branch);
 
         // Add cross-refs for bidirectional traversal
         entity.add_cross_ref(CrossRef::new(
@@ -605,33 +615,16 @@ impl VectorBuilder {
         }
 
         let id = self.store.next_entity_id();
-        let mut entity = UnifiedEntity::new(id, kind, EntityData::Vector(Box::new(vec_data)));
-
-        // Add cross-refs
-        for (target, target_collection, ref_type) in self.links {
-            entity.add_cross_ref(CrossRef::new(id, target, target_collection, ref_type));
-        }
-        run_preprocessors(&self.preprocessors, &mut entity)?;
-        if let Some(xmin) = xmin {
-            entity.set_xmin(xmin);
-        }
-        if let Some(epoch) = branch {
-            entity.set_branch_origin(epoch);
-        }
-
-        let id = self
-            .store
-            .insert_auto(&self.collection, entity)
-            .map_err(|e| DevXError::Storage(format!("{:?}", e)))?;
-
-        // Store metadata
-        if !self.metadata.is_empty() {
-            let _ =
-                self.store
-                    .set_metadata(&self.collection, id, Metadata::with_fields(self.metadata));
-        }
-
-        Ok(id)
+        let entity = UnifiedEntity::new(id, kind, EntityData::Vector(Box::new(vec_data)));
+        finalize_entity(
+            &self.store,
+            &self.preprocessors,
+            &self.collection,
+            entity,
+            self.links,
+            self.metadata,
+            (xmin, branch),
+        )
     }
 }
 
@@ -726,33 +719,16 @@ impl RowBuilder {
         let mut row_data = RowData::new(self.columns);
         row_data.named = Some(Box::new(self.named));
 
-        let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row_data));
-        if let Some(xmin) = xmin {
-            entity.set_xmin(xmin);
-        }
-        if let Some(branch) = branch {
-            entity.set_branch_origin(branch);
-        }
-
-        // Add cross-refs
-        for (target, target_collection, ref_type) in self.links {
-            entity.add_cross_ref(CrossRef::new(id, target, target_collection, ref_type));
-        }
-        run_preprocessors(&self.preprocessors, &mut entity)?;
-
-        let id = self
-            .store
-            .insert_auto(&self.table, entity)
-            .map_err(|e| DevXError::Storage(format!("{:?}", e)))?;
-
-        // Store metadata
-        if !self.metadata.is_empty() {
-            let _ = self
-                .store
-                .set_metadata(&self.table, id, Metadata::with_fields(self.metadata));
-        }
-
-        Ok(id)
+        let entity = UnifiedEntity::new(id, kind, EntityData::Row(row_data));
+        finalize_entity(
+            &self.store,
+            &self.preprocessors,
+            &self.table,
+            entity,
+            self.links,
+            self.metadata,
+            (xmin, branch),
+        )
     }
 }
 
@@ -807,11 +783,13 @@ impl KvBuilder {
             metadata,
         } = self;
 
-        let columns = vec![("key", Value::text(key)), ("value", value)];
-        let mut builder = RowBuilder::new(store, preprocessors, &collection, columns);
-        for (k, v) in metadata {
-            builder = builder.metadata(k, v);
-        }
+        let mut builder = RowBuilder::new(
+            store,
+            preprocessors,
+            &collection,
+            vec![("key", Value::text(key)), ("value", value)],
+        );
+        builder.metadata = metadata;
         builder.save()
     }
 }
@@ -919,27 +897,16 @@ impl DocumentBuilder {
         let mut row_data = RowData::new(Vec::new());
         row_data.named = Some(Box::new(named));
 
-        let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row_data));
-
-        // Add cross-refs
-        for (target, target_collection, ref_type) in self.links {
-            entity.add_cross_ref(CrossRef::new(id, target, target_collection, ref_type));
-        }
-        run_preprocessors(&self.preprocessors, &mut entity)?;
-
-        let id = self
-            .store
-            .insert_auto(&self.collection, entity)
-            .map_err(|e| DevXError::Storage(format!("{:?}", e)))?;
-
-        // Store metadata
-        if !self.metadata.is_empty() {
-            let _ =
-                self.store
-                    .set_metadata(&self.collection, id, Metadata::with_fields(self.metadata));
-        }
-
-        Ok(id)
+        let entity = UnifiedEntity::new(id, kind, EntityData::Row(row_data));
+        finalize_entity(
+            &self.store,
+            &self.preprocessors,
+            &self.collection,
+            entity,
+            self.links,
+            self.metadata,
+            (None, None),
+        )
     }
 }
 

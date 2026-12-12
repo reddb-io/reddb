@@ -21,7 +21,6 @@
 use std::path::PathBuf;
 
 use super::{FdwError, FdwOptions, ForeignDataWrapper, WrapperState};
-use crate::storage::import::csv::{CsvConfig, CsvImporter};
 use crate::storage::query::unified::UnifiedRecord;
 use reddb_types::Value;
 

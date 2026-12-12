@@ -23,12 +23,9 @@ impl ServerlessExtentRef {
         payload: &[u8],
         hot: bool,
     ) -> RdbFileResult<Self> {
-        let range_start = range_start.into();
-        let range_end = range_end.into();
+        let (range_start, range_end) = (range_start.into(), range_end.into());
         if !range_end.is_empty() && range_start >= range_end {
-            return Err(RdbFileError::InvalidOperation(
-                "serverless extent range_start must be before range_end".into(),
-            ));
+            return Err(invalid("serverless extent range_start must be before range_end"));
         }
         Ok(Self {
             collection: collection.into(),
@@ -50,14 +47,9 @@ impl ServerlessExtentRef {
     }
 
     pub fn overlaps_range(&self, collection: &str, range_start: &[u8], range_end: &[u8]) -> bool {
-        if self.collection != collection {
-            return false;
-        }
-        let extent_ends_after_start =
-            self.range_end.is_empty() || self.range_end.as_slice() > range_start;
-        let extent_starts_before_end =
-            range_end.is_empty() || self.range_start.as_slice() < range_end;
-        extent_ends_after_start && extent_starts_before_end
+        self.collection == collection
+            && (self.range_end.is_empty() || self.range_end.as_slice() > range_start)
+            && (range_end.is_empty() || self.range_start.as_slice() < range_end)
     }
 }
 
@@ -69,35 +61,19 @@ pub struct ServerlessExtentIndex {
 
 impl ServerlessExtentIndex {
     pub fn new(generation: u64) -> Self {
-        Self {
-            generation,
-            extents: Vec::new(),
-        }
+        Self { generation, extents: Vec::new() }
     }
 
     pub fn push(&mut self, extent: ServerlessExtentRef) {
         self.extents.push(extent);
-        self.extents.sort_by(|left, right| {
-            (
-                left.collection.as_str(),
-                left.range_start.as_slice(),
-                left.relative_path.to_string_lossy(),
-                left.offset,
-            )
-                .cmp(&(
-                    right.collection.as_str(),
-                    right.range_start.as_slice(),
-                    right.relative_path.to_string_lossy(),
-                    right.offset,
-                ))
+        self.extents.sort_by(|l, r| {
+            (l.collection.as_str(), l.range_start.as_slice(), l.relative_path.to_string_lossy(), l.offset)
+                .cmp(&(r.collection.as_str(), r.range_start.as_slice(), r.relative_path.to_string_lossy(), r.offset))
         });
     }
 
     pub fn extents_for_key(&self, collection: &str, key: &[u8]) -> Vec<&ServerlessExtentRef> {
-        self.extents
-            .iter()
-            .filter(|extent| extent.contains_key(collection, key))
-            .collect()
+        self.extents.iter().filter(|e| e.contains_key(collection, key)).collect()
     }
 
     pub fn extents_for_range(
@@ -107,24 +83,13 @@ impl ServerlessExtentIndex {
         range_end: &[u8],
     ) -> RdbFileResult<Vec<&ServerlessExtentRef>> {
         if !range_end.is_empty() && range_start >= range_end {
-            return Err(RdbFileError::InvalidOperation(
-                "serverless hydration range_start must be before range_end".into(),
-            ));
+            return Err(invalid("serverless hydration range_start must be before range_end"));
         }
-        Ok(self
-            .extents
-            .iter()
-            .filter(|extent| extent.overlaps_range(collection, range_start, range_end))
-            .collect())
+        Ok(self.extents.iter().filter(|e| e.overlaps_range(collection, range_start, range_end)).collect())
     }
 
     pub fn hot_prefetch_paths(&self) -> Vec<PathBuf> {
-        let mut paths: Vec<PathBuf> = self
-            .extents
-            .iter()
-            .filter(|extent| extent.hot)
-            .map(|extent| extent.relative_path.clone())
-            .collect();
+        let mut paths: Vec<_> = self.extents.iter().filter(|e| e.hot).map(|e| e.relative_path.clone()).collect();
         paths.sort();
         paths.dedup();
         paths
@@ -133,11 +98,7 @@ impl ServerlessExtentIndex {
     pub fn hydration_plan_for_key(&self, collection: &str, key: &[u8]) -> ServerlessHydrationPlan {
         ServerlessHydrationPlan {
             generation: self.generation,
-            requests: self
-                .extents_for_key(collection, key)
-                .into_iter()
-                .map(ServerlessHydrationRequest::from_extent)
-                .collect(),
+            requests: self.extents_for_key(collection, key).into_iter().map(ServerlessHydrationRequest::from_extent).collect(),
         }
     }
 
@@ -149,8 +110,7 @@ impl ServerlessExtentIndex {
     ) -> RdbFileResult<ServerlessHydrationPlan> {
         Ok(ServerlessHydrationPlan {
             generation: self.generation,
-            requests: self
-                .extents_for_range(collection, range_start, range_end)?
+            requests: self.extents_for_range(collection, range_start, range_end)?
                 .into_iter()
                 .map(ServerlessHydrationRequest::from_extent)
                 .collect(),
@@ -160,12 +120,7 @@ impl ServerlessExtentIndex {
     pub fn hot_hydration_plan(&self) -> ServerlessHydrationPlan {
         ServerlessHydrationPlan {
             generation: self.generation,
-            requests: self
-                .extents
-                .iter()
-                .filter(|extent| extent.hot)
-                .map(ServerlessHydrationRequest::from_extent)
-                .collect(),
+            requests: self.extents.iter().filter(|e| e.hot).map(ServerlessHydrationRequest::from_extent).collect(),
         }
     }
 
@@ -178,68 +133,66 @@ impl ServerlessExtentIndex {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(SERVERLESS_EXTENT_INDEX_MAGIC);
-        put_u16(&mut out, SERVERLESS_ARTIFACT_VERSION);
+        let mut out = begin_frame(SERVERLESS_EXTENT_INDEX_MAGIC);
         put_u64(&mut out, self.generation);
         put_u32(&mut out, self.extents.len() as u32);
         for extent in &self.extents {
-            put_string(&mut out, &extent.collection);
-            put_bytes(&mut out, &extent.range_start);
-            put_bytes(&mut out, &extent.range_end);
-            put_string(&mut out, &extent.relative_path.to_string_lossy());
-            put_u64(&mut out, extent.offset);
-            put_u64(&mut out, extent.bytes);
-            put_u32(&mut out, extent.checksum);
-            put_content_hash(&mut out, extent.content_hash);
-            out.push(u8::from(extent.hot));
+            encode_extent_ref(&mut out, extent);
         }
-        let checksum = crc32(&out);
-        put_u32(&mut out, checksum);
-        out
+        finish_frame(out)
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        verify_checksum(bytes)?;
-        let mut cursor = 0usize;
-        expect_magic(bytes, &mut cursor, SERVERLESS_EXTENT_INDEX_MAGIC)?;
-        let version = take_u16(bytes, &mut cursor)?;
-        if version != SERVERLESS_ARTIFACT_VERSION {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "unsupported serverless extent index version {version}"
-            )));
-        }
+        let mut cursor = decode_frame_header(bytes, SERVERLESS_EXTENT_INDEX_MAGIC, "serverless extent index")?;
         let generation = take_u64(bytes, &mut cursor)?;
         let count = take_u32(bytes, &mut cursor)? as usize;
         let mut index = Self::new(generation);
         for _ in 0..count {
-            let collection = take_string(bytes, &mut cursor)?;
-            let range_start = take_vec_bytes(bytes, &mut cursor)?;
-            let range_end = take_vec_bytes(bytes, &mut cursor)?;
-            let relative_path = PathBuf::from(take_string(bytes, &mut cursor)?);
-            let offset = take_u64(bytes, &mut cursor)?;
-            let bytes_len = take_u64(bytes, &mut cursor)?;
-            let checksum = take_u32(bytes, &mut cursor)?;
-            let content_hash = take_content_hash(bytes, &mut cursor)?;
-            let hot = take_u8(bytes, &mut cursor)? != 0;
-            if !range_end.is_empty() && range_start >= range_end {
-                return Err(RdbFileError::InvalidOperation(
-                    "serverless extent range_start must be before range_end".into(),
-                ));
-            }
-            index.push(ServerlessExtentRef {
-                collection,
-                range_start,
-                range_end,
-                relative_path,
-                offset,
-                bytes: bytes_len,
-                checksum,
-                content_hash,
-                hot,
-            });
+            index.push(decode_extent_ref(bytes, &mut cursor, "serverless extent")?);
         }
         reject_trailing_bytes(bytes, cursor)?;
         Ok(index)
     }
+}
+
+pub(super) fn encode_extent_ref(out: &mut Vec<u8>, e: &ServerlessExtentRef) {
+    put_string(out, &e.collection);
+    put_bytes(out, &e.range_start);
+    put_bytes(out, &e.range_end);
+    put_string(out, &e.relative_path.to_string_lossy());
+    put_u64(out, e.offset);
+    put_u64(out, e.bytes);
+    put_u32(out, e.checksum);
+    put_content_hash(out, e.content_hash);
+    out.push(u8::from(e.hot));
+}
+
+pub(super) fn decode_extent_ref(
+    bytes: &[u8],
+    cursor: &mut usize,
+    label: &str,
+) -> RdbFileResult<ServerlessExtentRef> {
+    let collection = take_string(bytes, cursor)?;
+    let range_start = take_vec_bytes(bytes, cursor)?;
+    let range_end = take_vec_bytes(bytes, cursor)?;
+    let relative_path = PathBuf::from(take_string(bytes, cursor)?);
+    let offset = take_u64(bytes, cursor)?;
+    let bytes_len = take_u64(bytes, cursor)?;
+    let checksum = take_u32(bytes, cursor)?;
+    let content_hash = take_content_hash(bytes, cursor)?;
+    let hot = take_u8(bytes, cursor)? != 0;
+    if !range_end.is_empty() && range_start >= range_end {
+        return Err(invalid(format!("{label} range_start must be before range_end")));
+    }
+    Ok(ServerlessExtentRef {
+        collection,
+        range_start,
+        range_end,
+        relative_path,
+        offset,
+        bytes: bytes_len,
+        checksum,
+        content_hash,
+        hot,
+    })
 }

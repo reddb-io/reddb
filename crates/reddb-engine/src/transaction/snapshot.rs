@@ -1039,65 +1039,50 @@ impl Default for SnapshotManager {
 mod tests {
     use super::*;
 
+    fn commit_one(m: &SnapshotManager) -> Xid {
+        let x = m.begin();
+        m.commit(x);
+        x
+    }
+
     #[test]
     fn xids_are_monotonic() {
         let m = SnapshotManager::new();
-        let a = m.begin();
-        let b = m.begin();
-        let c = m.begin();
+        let (a, b, c) = (m.begin(), m.begin(), m.begin());
         assert!(a < b && b < c);
     }
 
     #[test]
     fn snapshot_excludes_concurrent_writers() {
         let m = SnapshotManager::new();
-        let writer = m.begin();
-        let reader = m.begin();
+        let (writer, reader) = (m.begin(), m.begin());
         let snap = m.snapshot(reader);
-        // Writer is active from reader's perspective → in_progress set.
-        assert!(snap.in_progress.contains(&writer));
-        // A row written by `writer` with xmin=writer must be invisible.
-        assert!(!snap.sees(writer, XID_NONE));
+        assert!(snap.in_progress.contains(&writer) && !snap.sees(writer, XID_NONE));
     }
 
     #[test]
     fn fresh_read_snapshot_sees_latest_committed_hides_active() {
         let m = SnapshotManager::new();
-        // A committed writer must be visible to a fresh read snapshot; an
-        // xid still active must be hidden. This is the RMW pre-image
-        // contract: latest committed, never an uncommitted sibling.
-        let committed = m.begin();
-        m.commit(committed);
-        let active = m.begin();
-
+        let (committed, active) = (commit_one(&m), m.begin());
         let snap = m.fresh_read_snapshot();
-        assert!(snap.sees(committed, XID_NONE));
-        assert!(!snap.sees(active, XID_NONE));
-        assert!(snap.in_progress.contains(&active));
+        assert!(snap.sees(committed, XID_NONE) && !snap.sees(active, XID_NONE) && snap.in_progress.contains(&active));
     }
 
     #[test]
     fn fresh_read_snapshot_refreshes_between_calls() {
         let m = SnapshotManager::new();
-        // Value committed *after* a first read must be visible to a second
-        // fresh read — proving the snapshot is re-evaluated, not pinned.
         let later = m.begin();
-        let first = m.fresh_read_snapshot();
-        assert!(!first.sees(later, XID_NONE));
+        assert!(!m.fresh_read_snapshot().sees(later, XID_NONE));
         m.commit(later);
-        let second = m.fresh_read_snapshot();
-        assert!(second.sees(later, XID_NONE));
+        assert!(m.fresh_read_snapshot().sees(later, XID_NONE));
     }
 
     #[test]
     fn committed_rows_become_visible() {
         let m = SnapshotManager::new();
-        let writer = m.begin();
-        m.commit(writer);
+        let writer = commit_one(&m);
         let reader = m.begin();
-        let snap = m.snapshot(reader);
-        // Row stamped with writer's xid is now visible (writer < reader & committed).
-        assert!(snap.sees(writer, XID_NONE));
+        assert!(m.snapshot(reader).sees(writer, XID_NONE));
     }
 
     #[test]
@@ -1106,28 +1091,20 @@ mod tests {
         let writer = m.begin();
         m.rollback(writer);
         assert!(m.is_aborted(writer));
-        // Future callers skip tuples with xmin == writer by also consulting is_aborted.
     }
 
     #[test]
     fn pre_mvcc_rows_always_visible() {
         let m = SnapshotManager::new();
         let reader = m.begin();
-        let snap = m.snapshot(reader);
-        assert!(snap.sees(XID_NONE, XID_NONE));
+        assert!(m.snapshot(reader).sees(XID_NONE, XID_NONE));
     }
 
     #[test]
     fn deletion_xmax_respected() {
         let m = SnapshotManager::new();
-        let creator = m.begin();
-        m.commit(creator);
-        let deleter = m.begin();
-        m.commit(deleter);
-        let reader = m.begin();
-        let snap = m.snapshot(reader);
-        // Reader opens *after* delete → row must be hidden.
-        assert!(!snap.sees(creator, deleter));
+        let (creator, deleter, reader) = (commit_one(&m), commit_one(&m), m.begin());
+        assert!(!m.snapshot(reader).sees(creator, deleter));
     }
 
     #[test]
@@ -1137,7 +1114,6 @@ mod tests {
         m.rollback(writer);
         assert!(m.is_aborted(writer));
         m.pin(writer);
-        // Even with a high watermark, pinned xid survives prune.
         m.prune_aborted(writer + 1);
         assert!(m.is_aborted(writer));
         m.unpin(writer);
@@ -1153,12 +1129,9 @@ mod tests {
         m.pin(x);
         assert_eq!(m.pin_count(x), 2);
         m.unpin(x);
-        assert_eq!(m.pin_count(x), 1);
-        assert!(m.is_pinned(x));
+        assert_eq!((m.pin_count(x), m.is_pinned(x)), (1, true));
         m.unpin(x);
-        assert_eq!(m.pin_count(x), 0);
-        assert!(!m.is_pinned(x));
-        // Extra unpin is a no-op.
+        assert_eq!((m.pin_count(x), m.is_pinned(x)), (0, false));
         m.unpin(x);
         assert_eq!(m.pin_count(x), 0);
     }
@@ -1167,39 +1140,25 @@ mod tests {
     fn pin_xid_none_is_noop() {
         let m = SnapshotManager::new();
         m.pin(XID_NONE);
-        assert!(!m.is_pinned(XID_NONE));
-        assert_eq!(m.pin_count(XID_NONE), 0);
+        assert!(!m.is_pinned(XID_NONE) && m.pin_count(XID_NONE) == 0);
     }
 
     #[test]
     fn reserved_autocommit_slots_are_not_writers_until_issued() {
         let m = SnapshotManager::new();
-        // An autocommit insert reserves a batch and uses one slot of it.
         let insert = m.allocate_committed_xid();
         let quiet = m.fresh_read_snapshot();
-        assert!(
-            !quiet.in_progress.is_empty(),
-            "unissued slots stay hidden from the snapshot"
-        );
-        assert!(!quiet.in_progress.contains(&insert));
-        assert!(
-            !m.snapshot_hides_writers(&quiet),
-            "slots that wrote nothing must not look like in-flight writers"
-        );
+        assert!(!quiet.in_progress.is_empty() && !quiet.in_progress.contains(&insert));
+        assert!(!m.snapshot_hides_writers(&quiet));
 
-        // Issuing a slot after the snapshot was taken is a concurrent writer.
         let later = m.allocate_committed_xid();
-        assert!(quiet.in_progress.contains(&later));
-        assert!(m.snapshot_hides_writers(&quiet));
+        assert!(quiet.in_progress.contains(&later) && m.snapshot_hides_writers(&quiet));
 
-        // A transaction in flight when the snapshot is taken always counts,
-        // also after it commits: the snapshot still must not see its writes.
         let writer = m.begin();
         let concurrent = m.fresh_read_snapshot();
         assert!(m.snapshot_hides_writers(&concurrent));
         m.commit(writer);
-        assert!(m.snapshot_hides_writers(&concurrent));
-        assert!(!m.snapshot_hides_writers(&m.fresh_read_snapshot()));
+        assert!(m.snapshot_hides_writers(&concurrent) && !m.snapshot_hides_writers(&m.fresh_read_snapshot()));
     }
 
     #[test]
@@ -1207,33 +1166,21 @@ mod tests {
         let m = SnapshotManager::new();
         let _insert = m.allocate_committed_xid();
         let quiet = m.fresh_read_snapshot();
-        assert!(!m.snapshot_hides_real_writers(&quiet));
-        assert!(!m.real_writer_began_after(&quiet));
-
-        // Inserts issued after the snapshot, across a pool refill, change
-        // nothing: they add rows and remove no index entry.
+        assert!(!m.snapshot_hides_real_writers(&quiet) && !m.real_writer_began_after(&quiet));
         for _ in 0..3 * AUTOCOMMIT_POOL_BATCH {
             m.allocate_committed_xid();
         }
-        assert!(!m.snapshot_hides_real_writers(&quiet));
-        assert!(!m.real_writer_began_after(&quiet));
+        assert!(!m.snapshot_hides_real_writers(&quiet) && !m.real_writer_began_after(&quiet));
         assert!(!m.snapshot_hides_real_writers(&m.fresh_read_snapshot()));
 
-        // A transaction in flight when the snapshot is taken is hidden by
-        // it, also after it commits.
         let writer = m.begin();
         let concurrent = m.fresh_read_snapshot();
-        assert!(m.snapshot_hides_real_writers(&concurrent));
-        assert!(!m.real_writer_began_after(&concurrent));
-        // One begun later is not in the older snapshot, but began after it.
-        assert!(!m.snapshot_hides_real_writers(&quiet));
-        assert!(m.real_writer_began_after(&quiet));
+        assert!(m.snapshot_hides_real_writers(&concurrent) && !m.real_writer_began_after(&concurrent));
+        assert!(!m.snapshot_hides_real_writers(&quiet) && m.real_writer_began_after(&quiet));
         m.commit(writer);
-        assert!(m.snapshot_hides_real_writers(&concurrent));
-        assert!(m.real_writer_began_after(&quiet));
+        assert!(m.snapshot_hides_real_writers(&concurrent) && m.real_writer_began_after(&quiet));
         let after = m.fresh_read_snapshot();
-        assert!(!m.snapshot_hides_real_writers(&after));
-        assert!(!m.real_writer_began_after(&after));
+        assert!(!m.snapshot_hides_real_writers(&after) && !m.real_writer_began_after(&after));
     }
 
     #[test]
@@ -1242,26 +1189,17 @@ mod tests {
         let quiet = m.fresh_read_snapshot();
         let update = m.begin_in("orders");
         let concurrent = m.fresh_read_snapshot();
-        // In flight when the snapshot was taken: hidden from it.
-        assert!(m.snapshot_hides_real_writers_of(&concurrent, "orders"));
-        assert!(!m.snapshot_hides_real_writers_of(&concurrent, "customers"));
-        assert!(m.snapshot_hides_real_writers(&concurrent));
-        // Begun after the older snapshot.
-        assert!(m.real_writer_of_began_after(&quiet, "orders"));
-        assert!(!m.real_writer_of_began_after(&quiet, "customers"));
+        assert!(m.snapshot_hides_real_writers_of(&concurrent, "orders") && !m.snapshot_hides_real_writers_of(&concurrent, "customers") && m.snapshot_hides_real_writers(&concurrent));
+        assert!(m.real_writer_of_began_after(&quiet, "orders") && !m.real_writer_of_began_after(&quiet, "customers"));
         m.commit(update);
-        assert!(m.snapshot_hides_real_writers_of(&concurrent, "orders"));
-        assert!(!m.snapshot_hides_real_writers_of(&concurrent, "customers"));
+        assert!(m.snapshot_hides_real_writers_of(&concurrent, "orders") && !m.snapshot_hides_real_writers_of(&concurrent, "customers"));
 
-        // A transaction that named no collection may change any of them.
         let transaction = m.begin();
         let during = m.fresh_read_snapshot();
-        assert!(m.snapshot_hides_real_writers_of(&during, "customers"));
-        assert!(m.real_writer_of_began_after(&quiet, "customers"));
+        assert!(m.snapshot_hides_real_writers_of(&during, "customers") && m.real_writer_of_began_after(&quiet, "customers"));
         m.commit(transaction);
         let after = m.fresh_read_snapshot();
-        assert!(!m.snapshot_hides_real_writers_of(&after, "orders"));
-        assert!(!m.real_writer_of_began_after(&after, "orders"));
+        assert!(!m.snapshot_hides_real_writers_of(&after, "orders") && !m.real_writer_of_began_after(&after, "orders"));
     }
 
     #[test]
@@ -1269,8 +1207,7 @@ mod tests {
         let m = Arc::new(SnapshotManager::new());
         let orders = m.begin_in("orders");
         let short = std::time::Duration::from_millis(5);
-        assert!(m.await_real_writers_of("customers", short));
-        assert!(!m.await_real_writers_of("orders", short));
+        assert!(m.await_real_writers_of("customers", short) && !m.await_real_writers_of("orders", short));
         let finisher = {
             let m = Arc::clone(&m);
             std::thread::spawn(move || {
@@ -1295,10 +1232,7 @@ mod tests {
             let later = m.begin_in("orders");
             m.commit(later);
         }
-        assert!(
-            m.snapshot_hides_real_writers_of(&during, "customers"),
-            "a writer whose scope left the history must count everywhere"
-        );
+        assert!(m.snapshot_hides_real_writers_of(&during, "customers"), "forgotten scope must count everywhere");
         m.commit(first);
     }
 
@@ -1308,14 +1242,10 @@ mod tests {
         m.allocate_committed_xid();
         let before = m.fresh_read_snapshot();
         assert!(!m.snapshot_hides_real_writers(&before));
-        // A replica replays an update with a pool xid.
         let replayed = m.allocate_replayed_xid();
-        assert!(before.in_progress.contains(&replayed));
-        assert!(m.snapshot_hides_real_writers(&before));
-        assert!(m.real_writer_began_after(&before));
+        assert!(before.in_progress.contains(&replayed) && m.snapshot_hides_real_writers(&before) && m.real_writer_began_after(&before));
         let after = m.fresh_read_snapshot();
-        assert!(!m.snapshot_hides_real_writers(&after));
-        assert!(!m.real_writer_began_after(&after));
+        assert!(!m.snapshot_hides_real_writers(&after) && !m.real_writer_began_after(&after));
     }
 
     #[test]
@@ -1326,90 +1256,59 @@ mod tests {
         for _ in 0..(AUTOCOMMIT_POOL_BATCH_HISTORY as u64 + 2) * AUTOCOMMIT_POOL_BATCH {
             m.allocate_committed_xid();
         }
-        assert!(
-            m.snapshot_hides_real_writers(&old),
-            "a reservation that left the history must err towards a writer"
-        );
+        assert!(m.snapshot_hides_real_writers(&old), "forgotten reservation must err towards a writer");
     }
 
     #[test]
     fn allocate_committed_xid_is_monotonic_and_unique() {
         let m = SnapshotManager::new();
-        let mut seen = HashSet::new();
-        let mut last = 0u64;
-        // Drive at least three pool refills (BATCH=16 → 50 covers it).
+        let (mut seen, mut last) = (HashSet::new(), 0u64);
         for _ in 0..50 {
             let x = m.allocate_committed_xid();
-            assert!(x > last, "xids must be strictly increasing: {x} > {last}");
-            assert!(seen.insert(x), "duplicate xid handed out: {x}");
+            assert!(x > last && seen.insert(x), "non-monotonic or duplicate xid {x} after {last}");
             last = x;
         }
     }
 
     #[test]
     fn mixed_allocations_preserve_transaction_order_and_reclaim_horizon() {
-        let manager = Arc::new(SnapshotManager::new());
-        let old = manager.allocate_committed_xid();
-        let deletion = manager.begin();
-        manager.commit(deletion);
-        let next_insert = manager.allocate_committed_xid();
-        assert!(
-            next_insert > deletion,
-            "a later insert cannot reuse an older reserved xid"
-        );
-        let (snapshot, _retention) = manager.fresh_retained_snapshot();
-        assert!(!snapshot.sees(old, deletion));
-        assert!(snapshot.sees(next_insert, XID_NONE));
-        assert!(
-            manager.oldest_required_xid().expect("retained statement") > deletion,
-            "unused allocator slots cannot keep already visible deletes resident"
-        );
+        let m = Arc::new(SnapshotManager::new());
+        let (old, deletion) = (m.allocate_committed_xid(), commit_one(&m));
+        let next_insert = m.allocate_committed_xid();
+        assert!(next_insert > deletion);
+        let (snapshot, _retention) = m.fresh_retained_snapshot();
+        assert!(!snapshot.sees(old, deletion) && snapshot.sees(next_insert, XID_NONE));
+        assert!(m.oldest_required_xid().expect("retained statement") > deletion);
     }
 
     #[test]
     fn allocate_committed_xid_skips_active_set() {
         let m = SnapshotManager::new();
         let _x = m.allocate_committed_xid();
-        // Pool xids must never appear in the active set — they are
-        // born committed. `oldest_active_xid` reflects only `begin()`
-        // callers (real BEGIN-wrapped transactions).
         assert_eq!(m.oldest_active_xid(), None);
     }
 
     #[test]
     fn allocate_committed_xid_visible_to_subsequent_snapshots() {
         let m = SnapshotManager::new();
-        let writer = m.allocate_committed_xid();
-        let reader = m.begin();
+        let (writer, reader) = (m.allocate_committed_xid(), m.begin());
         let snap = m.snapshot(reader);
-        // Pool xid must be invisible to in_progress/aborted (it's in
-        // neither) and visible because writer < reader. This matches
-        // the legacy begin()+commit() pair's visibility exactly.
-        assert!(!snap.in_progress.contains(&writer));
-        assert!(!m.is_aborted(writer));
-        assert!(snap.sees(writer, XID_NONE));
+        assert!(!snap.in_progress.contains(&writer) && !m.is_aborted(writer) && snap.sees(writer, XID_NONE));
     }
 
     #[test]
     fn allocate_committed_xid_does_not_block_concurrent_begin() {
-        // Smoke test: an open BEGIN-wrapped tx coexists with pool
-        // allocation; pool xids end up between the begin and commit
-        // without being added to `active`.
         let m = SnapshotManager::new();
         let tx = m.begin();
-        let auto1 = m.allocate_committed_xid();
-        let auto2 = m.allocate_committed_xid();
+        let (auto1, auto2) = (m.allocate_committed_xid(), m.allocate_committed_xid());
         m.commit(tx);
-        assert!(tx < auto1 && auto1 < auto2);
-        // `active` should be empty after commit.
-        assert_eq!(m.oldest_active_xid(), None);
+        assert!(tx < auto1 && auto1 < auto2 && m.oldest_active_xid().is_none());
     }
 
     #[test]
     fn oldest_active_is_min_live_xid() {
         let m = SnapshotManager::new();
-        let a = m.begin();
-        let b = m.begin();
+        let (a, b) = (m.begin(), m.begin());
         assert_eq!(m.oldest_active_xid(), Some(a));
         m.commit(a);
         assert_eq!(m.oldest_active_xid(), Some(b));
@@ -1419,88 +1318,68 @@ mod tests {
 
     #[test]
     fn cache_coherent_updates_remain_active_without_hiding_other_writers() {
-        let manager = SnapshotManager::new();
-        let update = manager.begin_cache_coherent_update();
-        assert_eq!(manager.oldest_active_xid(), Some(update));
-        assert!(!manager.has_cache_unsafe_active_xids());
-        let transaction = manager.begin();
-        assert!(manager.has_cache_unsafe_active_xids());
-        manager.commit(transaction);
-        assert!(!manager.has_cache_unsafe_active_xids());
-        manager.rollback(update);
-        assert_eq!(manager.oldest_active_xid(), None);
-        assert!(!manager.has_cache_unsafe_active_xids());
+        let m = SnapshotManager::new();
+        let update = m.begin_cache_coherent_update();
+        assert_eq!(m.oldest_active_xid(), Some(update));
+        assert!(!m.has_cache_unsafe_active_xids());
+        let tx = m.begin();
+        assert!(m.has_cache_unsafe_active_xids());
+        m.commit(tx);
+        assert!(!m.has_cache_unsafe_active_xids());
+        m.rollback(update);
+        assert_eq!(m.oldest_active_xid(), None);
+        assert!(!m.has_cache_unsafe_active_xids());
     }
+
     #[test]
     fn read_snapshot_excludes_first_future_writer_and_deleter() {
-        let manager = SnapshotManager::new();
-        let old = manager.begin();
-        manager.commit(old);
-        let snapshot = manager.fresh_read_snapshot();
-        let future = manager.begin();
-        manager.commit(future);
-        assert!(!snapshot.sees(future, XID_NONE));
-        assert!(snapshot.sees(old, future));
-        let fresh = manager.fresh_read_snapshot();
-        assert!(fresh.sees(future, XID_NONE));
-        assert!(!fresh.sees(old, future));
+        let m = SnapshotManager::new();
+        let old = commit_one(&m);
+        let snapshot = m.fresh_read_snapshot();
+        let future = commit_one(&m);
+        assert!(!snapshot.sees(future, XID_NONE) && snapshot.sees(old, future));
+        let fresh = m.fresh_read_snapshot();
+        assert!(fresh.sees(future, XID_NONE) && !fresh.sees(old, future));
     }
 
     #[test]
     fn snapshots_hide_autocommit_writers_allocated_after_begin() {
-        let manager = SnapshotManager::new();
-        let old = manager.allocate_committed_xid();
-        let reader = manager.begin();
-        let transaction_snapshot = manager.snapshot(reader);
-        let statement_snapshot = manager.fresh_read_snapshot();
-        let future = manager.allocate_committed_xid();
-        assert!(future > reader, "begin retires the older reserved range");
-        for snapshot in [transaction_snapshot, statement_snapshot] {
-            assert!(snapshot.sees(old, XID_NONE));
-            assert!(!snapshot.sees(future, XID_NONE));
-            assert!(snapshot.sees(old, future));
+        let m = SnapshotManager::new();
+        let old = m.allocate_committed_xid();
+        let reader = m.begin();
+        let (tx_snap, stmt_snap) = (m.snapshot(reader), m.fresh_read_snapshot());
+        let future = m.allocate_committed_xid();
+        assert!(future > reader);
+        for snap in [tx_snap, stmt_snap] {
+            assert!(snap.sees(old, XID_NONE) && !snap.sees(future, XID_NONE) && snap.sees(old, future));
         }
-        assert!(manager.fresh_read_snapshot().sees(future, XID_NONE));
-        manager.rollback(reader);
+        assert!(m.fresh_read_snapshot().sees(future, XID_NONE));
+        m.rollback(reader);
     }
 
     #[test]
     fn retiring_unused_slots_preserves_an_older_readers_history() {
-        let manager = Arc::new(SnapshotManager::new());
-        let old = manager.allocate_committed_xid();
-        let (snapshot, retention) = manager.fresh_retained_snapshot();
-        let deletion = manager.begin();
-        manager.commit(deletion);
-        let next_insert = manager.allocate_committed_xid();
-        let (_current, _current_retention) = manager.fresh_retained_snapshot();
-        assert!(snapshot.sees(old, deletion));
-        assert!(!snapshot.sees(next_insert, XID_NONE));
-        assert!(manager.oldest_required_xid().expect("old reader retained") <= deletion);
+        let m = Arc::new(SnapshotManager::new());
+        let old = m.allocate_committed_xid();
+        let (snapshot, retention) = m.fresh_retained_snapshot();
+        let deletion = commit_one(&m);
+        let next_insert = m.allocate_committed_xid();
+        let (_current, _current_retention) = m.fresh_retained_snapshot();
+        assert!(snapshot.sees(old, deletion) && !snapshot.sees(next_insert, XID_NONE));
+        assert!(m.oldest_required_xid().expect("old reader retained") <= deletion);
         drop(retention);
-        assert!(
-            manager
-                .oldest_required_xid()
-                .expect("current reader retained")
-                > deletion
-        );
+        assert!(m.oldest_required_xid().expect("current reader retained") > deletion);
     }
 
     #[test]
     fn replay_retires_reserved_xids_without_changing_captured_snapshots() {
-        let manager = SnapshotManager::new();
-        let first = manager.allocate_committed_xid();
-        let captured = manager.fresh_read_snapshot();
-        let replayed = first + 2;
-        manager.observe_committed_xid(replayed);
-        assert!(!captured.sees(replayed, XID_NONE));
-        assert!(manager.fresh_read_snapshot().sees(replayed, XID_NONE));
-        assert!(manager.allocate_committed_xid() > replayed);
-
-        let beyond_pool = manager.peek_next_xid() + 10;
-        let captured = manager.fresh_read_snapshot();
-        manager.observe_committed_xid(beyond_pool);
-        assert!(!captured.sees(beyond_pool, XID_NONE));
-        assert!(manager.fresh_read_snapshot().sees(beyond_pool, XID_NONE));
-        assert!(manager.allocate_committed_xid() > beyond_pool);
+        let m = SnapshotManager::new();
+        let first = m.allocate_committed_xid();
+        for replayed in [first + 2, m.peek_next_xid() + 10] {
+            let captured = m.fresh_read_snapshot();
+            m.observe_committed_xid(replayed);
+            assert!(!captured.sees(replayed, XID_NONE) && m.fresh_read_snapshot().sees(replayed, XID_NONE));
+            assert!(m.allocate_committed_xid() > replayed);
+        }
     }
 }

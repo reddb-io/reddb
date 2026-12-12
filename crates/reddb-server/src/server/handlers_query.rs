@@ -106,14 +106,7 @@ impl RedDBServer {
                     validation,
                 } = &err
                 {
-                    let mut object = crate::json::Map::new();
-                    object.insert("ok".to_string(), crate::json::Value::Bool(false));
-                    object.insert(
-                        "error".to_string(),
-                        crate::json_field::SerializedJsonField::tainted(message),
-                    );
-                    object.insert("validation".to_string(), validation.clone());
-                    return json_response(422, crate::json::Value::Object(object));
+                    return validation_error_response(message, validation);
                 }
                 if matches!(&err, RedDBError::CommitUncertain { .. }) {
                     return json_error(504, err.to_string());
@@ -121,20 +114,18 @@ impl RedDBServer {
                 if let RedDBError::MovedRedirect(moved) = &err {
                     let encoded_bytes = reddb_wire::encode_moved_redirect(moved);
                     let encoded_str = String::from_utf8(encoded_bytes).unwrap_or_default();
-                    let moved_val =
+                    let moved_val: crate::json::Value =
                         crate::json::from_str(&encoded_str).unwrap_or(crate::json::Value::Null);
-                    let mut object = crate::json::Map::new();
-                    object.insert("ok".to_string(), crate::json::Value::Bool(false));
-                    object.insert(
-                        "code".to_string(),
-                        crate::json::Value::String(reddb_wire::MOVED_CODE.to_string()),
+                    let err_msg = crate::json_field::SerializedJsonField::tainted(&err.to_string());
+                    let mut response = json_response(
+                        421,
+                        crate::json!({
+                            "ok": false,
+                            "code": reddb_wire::MOVED_CODE,
+                            "error": err_msg,
+                            "moved": moved_val,
+                        }),
                     );
-                    object.insert(
-                        "error".to_string(),
-                        crate::json_field::SerializedJsonField::tainted(&err.to_string()),
-                    );
-                    object.insert("moved".to_string(), moved_val);
-                    let mut response = json_response(421, crate::json::Value::Object(object));
                     if let Ok(header_val) =
                         crate::server::header_escape_guard::HeaderEscapeGuard::header_value(
                             &encoded_str,
@@ -144,52 +135,33 @@ impl RedDBServer {
                     }
                     return response;
                 }
-                // Issue #769 — an aggregating executor blew its
-                // materialization ceiling. Emit a structured envelope so
-                // the client can branch on the code and read which limit
-                // fired without parsing the (operator-controlled)
-                // message: `{ ok, error: { code, executor, limit,
-                // current, message } }`.
                 if let crate::api::RedDBError::MaterializationLimitExceeded {
                     executor,
                     limit,
                     current,
                 } = &err
                 {
-                    let mut error_obj = crate::json::Map::new();
-                    error_obj.insert(
-                        "code".to_string(),
-                        crate::json::Value::String(
-                            if *executor
-                                == crate::runtime::owned_query_result::SHARED_RESULT_EXECUTOR
-                            {
-                                "memory_limit_exceeded"
-                            } else {
-                                "materialization_limit_exceeded"
-                            }
-                            .to_string(),
-                        ),
+                    let code = if *executor
+                        == crate::runtime::owned_query_result::SHARED_RESULT_EXECUTOR
+                    {
+                        "memory_limit_exceeded"
+                    } else {
+                        "materialization_limit_exceeded"
+                    };
+                    let msg = crate::json_field::SerializedJsonField::tainted(&err.to_string());
+                    return json_response(
+                        507,
+                        crate::json!({
+                            "ok": false,
+                            "error": crate::json!({
+                                "code": code,
+                                "executor": *executor,
+                                "limit": *limit,
+                                "current": *current,
+                                "message": msg,
+                            }),
+                        }),
                     );
-                    error_obj.insert(
-                        "executor".to_string(),
-                        crate::json::Value::String((*executor).to_string()),
-                    );
-                    error_obj.insert(
-                        "limit".to_string(),
-                        crate::json::Value::Number(*limit as f64),
-                    );
-                    error_obj.insert(
-                        "current".to_string(),
-                        crate::json::Value::Number(*current as f64),
-                    );
-                    error_obj.insert(
-                        "message".to_string(),
-                        crate::json_field::SerializedJsonField::tainted(&err.to_string()),
-                    );
-                    let mut object = crate::json::Map::new();
-                    object.insert("ok".to_string(), crate::json::Value::Bool(false));
-                    object.insert("error".to_string(), crate::json::Value::Object(error_obj));
-                    return json_response(507, crate::json::Value::Object(object));
                 }
                 let (status, msg) = map_runtime_error(&err);
                 json_error(status, msg)
@@ -639,23 +611,16 @@ impl RedDBServer {
             // Issue #766 — every stream opens with an `open_ack`
             // envelope so the client learns `lease_id`, `snapshot_lsn`,
             // and `resumable` before any rows arrive.
-            {
-                let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert(
-                    "lease_id".to_string(),
-                    crate::json::Value::Number(lease.id as f64),
-                );
-                payload.insert(
-                    "snapshot_lsn".to_string(),
-                    crate::json::Value::Number(lease.snapshot_lsn as f64),
-                );
-                payload.insert("resumable".to_string(), crate::json::Value::Bool(resumable));
-                envelope.insert("open_ack".to_string(), crate::json::Value::Object(payload));
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
-            }
+            emit_ndjson_frame(
+                &mut producer,
+                &mut flush,
+                "open_ack",
+                crate::json!({
+                    "lease_id": lease.id,
+                    "snapshot_lsn": lease.snapshot_lsn,
+                    "resumable": resumable,
+                }),
+            )?;
 
             // Validate resume preconditions before re-executing.
             if let Some(rp) = resume_params.as_ref() {
@@ -809,44 +774,30 @@ impl RedDBServer {
             drop(execution_permit.take());
 
             if let Some((code, message)) = stream_error.as_ref() {
-                let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert("code".to_string(), crate::json::Value::String(code.clone()));
-                payload.insert(
-                    "message".to_string(),
-                    crate::json_field::SerializedJsonField::tainted(message),
-                );
-                envelope.insert("error".to_string(), crate::json::Value::Object(payload));
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
+                let msg = crate::json_field::SerializedJsonField::tainted(message);
+                emit_ndjson_frame(
+                    &mut producer,
+                    &mut flush,
+                    "error",
+                    crate::json!({ "code": code, "message": msg }),
+                )?;
             }
 
             // Terminal envelope. `prefix_hash` covers the rows actually
             // emitted in this stream (so a fresh open ships the hash of
             // its full result; a resume ships the hash of its suffix).
-            let mut envelope = crate::json::Map::new();
-            let mut payload = crate::json::Map::new();
-            payload.insert(
-                "row_count".to_string(),
-                crate::json::Value::Number(row_count as f64),
-            );
-            payload.insert(
-                "lease_handle".to_string(),
-                crate::json::Value::String(lease.lease_handle.clone()),
-            );
-            payload.insert(
-                "snapshot_lsn".to_string(),
-                crate::json::Value::Number(lease.snapshot_lsn as f64),
-            );
-            payload.insert(
-                "prefix_hash".to_string(),
-                crate::json::Value::String(prefix_hash_emit.finalize_hex()),
-            );
-            envelope.insert("end".to_string(), crate::json::Value::Object(payload));
-            let mut line = crate::json::Value::Object(envelope).to_string_compact();
-            line.push('\n');
-            producer.push_line(line.as_bytes(), &mut flush)?;
+            let prefix_hash = prefix_hash_emit.finalize_hex();
+            emit_ndjson_frame(
+                &mut producer,
+                &mut flush,
+                "end",
+                crate::json!({
+                    "row_count": row_count,
+                    "lease_handle": lease.lease_handle,
+                    "snapshot_lsn": lease.snapshot_lsn,
+                    "prefix_hash": prefix_hash,
+                }),
+            )?;
             producer.finish(&mut flush)?;
         }
 
@@ -1166,43 +1117,19 @@ impl RedDBServer {
             drop(execution_permit.take());
 
             if let Some((code, message)) = stream_error.as_ref() {
-                let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert("code".to_string(), crate::json::Value::String(code.clone()));
-                payload.insert(
-                    "message".to_string(),
-                    crate::json_field::SerializedJsonField::tainted(message),
-                );
-                payload.insert(
-                    "chunk_seq".to_string(),
-                    crate::json::Value::Number(chunk_seq as f64),
-                );
-                payload.insert(
-                    "recoverable_rid".to_string(),
-                    crate::json::Value::Number(committed_rid as f64),
-                );
-                envelope.insert("error".to_string(), crate::json::Value::Object(payload));
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
+                let msg = crate::json_field::SerializedJsonField::tainted(message);
+                emit_ndjson_frame(
+                    &mut producer,
+                    &mut flush,
+                    "error",
+                    crate::json!({
+                        "code": code,
+                        "message": msg,
+                        "chunk_seq": chunk_seq,
+                        "recoverable_rid": committed_rid,
+                    }),
+                )?;
             } else if let Some((expected, actual)) = integrity_failure.as_ref() {
-                // Issue #765 / S6 — integrity mismatch envelope. Rows are
-                // already durable (auto-commit); the RID range was tombstoned
-                // above and is reported so the client can correlate.
-                let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert(
-                    "code".to_string(),
-                    crate::json::Value::String("integrity_failed".to_string()),
-                );
-                payload.insert(
-                    "expected".to_string(),
-                    crate::json::Value::String(expected.clone()),
-                );
-                payload.insert(
-                    "actual".to_string(),
-                    crate::json::Value::String(actual.clone()),
-                );
                 let ranges: Vec<_> = committed_ranges
                     .iter()
                     .map(|range| {
@@ -1212,57 +1139,37 @@ impl RedDBServer {
                         ])
                     })
                     .collect();
-                // Keep the existing optional single-range field for contiguous
-                // streams; report every exact range in an additive field.
                 let range_value = if ranges.len() == 1 {
                     ranges[0].clone()
                 } else {
                     crate::json::Value::Null
                 };
-                payload.insert("tombstoned_rid_range".to_string(), range_value);
-                payload.insert(
-                    "tombstoned_rid_ranges".to_string(),
-                    crate::json::Value::Array(ranges),
-                );
-                envelope.insert("error".to_string(), crate::json::Value::Object(payload));
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
+                emit_ndjson_frame(
+                    &mut producer,
+                    &mut flush,
+                    "error",
+                    crate::json!({
+                        "code": "integrity_failed",
+                        "expected": expected,
+                        "actual": actual,
+                        "tombstoned_rid_range": range_value,
+                        "tombstoned_rid_ranges": crate::json::Value::Array(ranges),
+                    }),
+                )?;
             } else {
-                let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert(
-                    "row_count".to_string(),
-                    crate::json::Value::Number(row_count as f64),
-                );
-                payload.insert(
-                    "committed_rid".to_string(),
-                    crate::json::Value::Number(committed_rid as f64),
-                );
-                payload.insert(
-                    "chunk_count".to_string(),
-                    crate::json::Value::Number(chunk_seq as f64),
-                );
-                payload.insert(
-                    "lease_handle".to_string(),
-                    crate::json::Value::String(lease.lease_handle.clone()),
-                );
-                payload.insert(
-                    "snapshot_lsn".to_string(),
-                    crate::json::Value::Number(lease.snapshot_lsn as f64),
-                );
-                // Issue #765 / S6 — surface the verification result only when
-                // it ran. Without `verify`, no integrity field appears.
+                let crate::json::Value::Object(mut payload) = crate::json!({
+                    "row_count": row_count,
+                    "committed_rid": committed_rid,
+                    "chunk_count": chunk_seq,
+                    "lease_handle": lease.lease_handle,
+                    "snapshot_lsn": lease.snapshot_lsn,
+                }) else {
+                    unreachable!()
+                };
                 if integrity_ok {
-                    payload.insert(
-                        "integrity".to_string(),
-                        crate::json::Value::String("ok".to_string()),
-                    );
+                    payload.insert("integrity".to_string(), crate::json::Value::String("ok".to_string()));
                 }
-                envelope.insert("end".to_string(), crate::json::Value::Object(payload));
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
+                emit_ndjson_frame(&mut producer, &mut flush, "end", crate::json::Value::Object(payload))?;
             }
             producer.finish(&mut flush)?;
         }
@@ -1563,14 +1470,7 @@ impl RedDBServer {
                     validation,
                 } = &err
                 {
-                    let mut object = crate::json::Map::new();
-                    object.insert("ok".to_string(), crate::json::Value::Bool(false));
-                    object.insert(
-                        "error".to_string(),
-                        crate::json_field::SerializedJsonField::tainted(message),
-                    );
-                    object.insert("validation".to_string(), validation.clone());
-                    let response = json_response(422, crate::json::Value::Object(object));
+                    let response = validation_error_response(message, validation);
                     response.write_to(writer)?;
                     return writer.flush();
                 }
@@ -1611,54 +1511,27 @@ impl RedDBServer {
             };
 
             // 1. descriptor frame — first, before any row.
-            {
-                let descriptor =
-                    crate::presentation::query_result_json::stream_query_descriptor_json(
-                        &result.result,
-                        &records,
-                    );
-                let mut envelope = crate::json::Map::new();
-                envelope.insert("descriptor".to_string(), descriptor);
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
-            }
+            let descriptor = crate::presentation::query_result_json::stream_query_descriptor_json(
+                &result.result,
+                &records,
+            );
+            emit_ndjson_frame(&mut producer, &mut flush, "descriptor", descriptor)?;
 
-            // 2. cursor control frame (#807 / 750c) — the opaque resume
-            //    token, emitted as an early control frame right after the
-            //    descriptor so a client learns its cursor before any row.
-            //    Kept as its own frame (not folded into the descriptor)
-            //    so the descriptor wire shape stays frozen for #750.
-            {
-                let mut cursor = crate::json::Map::new();
-                cursor.insert(
-                    "token".to_string(),
-                    crate::json::Value::String(cursor_token.clone()),
-                );
-                cursor.insert(
-                    "snapshot_lsn".to_string(),
-                    crate::json::Value::Number(snapshot_lsn as f64),
-                );
-                cursor.insert(
-                    "ttl_ms".to_string(),
-                    crate::json::Value::Number(config.snapshot_ttl_ms as f64),
-                );
-                cursor.insert(
-                    "expires_at_ms".to_string(),
-                    crate::json::Value::Number(expires_at_ms as f64),
-                );
-                cursor.insert("resumable".to_string(), crate::json::Value::Bool(true));
-                let mut envelope = crate::json::Map::new();
-                envelope.insert("cursor".to_string(), crate::json::Value::Object(cursor));
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
-            }
+            // 2. cursor control frame (#807 / 750c)
+            emit_ndjson_frame(
+                &mut producer,
+                &mut flush,
+                "cursor",
+                crate::json!({
+                    "token": cursor_token,
+                    "snapshot_lsn": snapshot_lsn,
+                    "ttl_ms": config.snapshot_ttl_ms,
+                    "expires_at_ms": expires_at_ms,
+                    "resumable": true,
+                }),
+            )?;
 
-            // 3. row frames. The cancel token is polled before each row so a
-            //    cancel raised mid-stream stops production promptly rather
-            //    than draining the remaining rows to a client that asked to
-            //    stop (or has gone away).
+            // 3. row frames.
             for record in records.iter() {
                 if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                     cancelled_midstream = true;
@@ -1666,39 +1539,28 @@ impl RedDBServer {
                 }
                 let values =
                     crate::presentation::query_result_json::unified_record_json(record, columns);
-                let mut wrapper = crate::json::Map::new();
-                wrapper.insert("row".to_string(), values);
-                let mut line = crate::json::Value::Object(wrapper).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
+                emit_ndjson_frame(&mut producer, &mut flush, "row", values)?;
                 row_count += 1;
             }
 
-            // 4. terminal envelope — a documented `cancelled` frame when the
-            //    stream was cut short, otherwise the normal `end` frame.
-            {
-                let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert(
-                    "row_count".to_string(),
-                    crate::json::Value::Number(row_count as f64),
-                );
-                if cancelled_midstream {
-                    payload.insert(
-                        "reason".to_string(),
-                        crate::json::Value::String(
-                            crate::server::output_stream::CloseReason::Cancelled
-                                .as_str()
-                                .to_string(),
-                        ),
-                    );
-                    envelope.insert("cancelled".to_string(), crate::json::Value::Object(payload));
-                } else {
-                    envelope.insert("end".to_string(), crate::json::Value::Object(payload));
-                }
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
+            // 4. terminal envelope — `cancelled` or `end`.
+            if cancelled_midstream {
+                emit_ndjson_frame(
+                    &mut producer,
+                    &mut flush,
+                    "cancelled",
+                    crate::json!({
+                        "row_count": row_count,
+                        "reason": crate::server::output_stream::CloseReason::Cancelled.as_str(),
+                    }),
+                )?;
+            } else {
+                emit_ndjson_frame(
+                    &mut producer,
+                    &mut flush,
+                    "end",
+                    crate::json!({ "row_count": row_count }),
+                )?;
             }
 
             producer.finish(&mut flush)?;
@@ -1755,18 +1617,30 @@ impl RedDBServer {
             );
         };
         match self.cursor_registry.cancel(&token, tenant, principal) {
-            Ok(_token) => {
-                let mut object = crate::json::Map::new();
-                object.insert("ok".to_string(), crate::json::Value::Bool(true));
-                object.insert(
-                    "status".to_string(),
-                    crate::json::Value::String("cancelled".to_string()),
-                );
-                json_response(200, crate::json::Value::Object(object))
-            }
+            Ok(_token) => json_response(200, crate::json!({ "ok": true, "status": "cancelled" })),
             Err(reject) => cursor_reject_response(&reject),
         }
     }
+}
+
+fn validation_error_response(message: &str, validation: &JsonValue) -> HttpResponse {
+    let error = crate::json_field::SerializedJsonField::tainted(message);
+    json_response(
+        422,
+        crate::json!({ "ok": false, "error": error, "validation": validation }),
+    )
+}
+
+fn emit_ndjson_frame<F: FnMut(&[u8]) -> io::Result<()>>(
+    producer: &mut output_stream::ChunkProducer<'_>,
+    flush: &mut F,
+    key: &str,
+    payload: JsonValue,
+) -> io::Result<()> {
+    let mut line = JsonValue::Object(Map::from([(key.to_string(), payload)])).to_string_compact();
+    line.push('\n');
+    producer.push_line(line.as_bytes(), flush)?;
+    Ok(())
 }
 
 fn is_budgeted_stream_read(query: &str) -> bool {
@@ -2533,28 +2407,14 @@ fn schema_json_field(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn stream_read_budget_classifies_scoped_reads_and_excludes_mutation_acks() {
-        assert!(super::is_budgeted_stream_read("SELECT id FROM t"));
-        assert!(super::is_budgeted_stream_read(
-            "WITHIN TENANT 'acme' SELECT id FROM t"
-        ));
-        assert!(!super::is_budgeted_stream_read(
-            "INSERT INTO t (id) VALUES (1)"
-        ));
-        assert!(!super::is_budgeted_stream_read(
-            "CREATE TABLE t (id INTEGER)"
-        ));
-        assert!(!super::is_budgeted_stream_read("not a query"));
-    }
     use super::*;
     use crate::api::RedDBOptions;
     use crate::runtime::RedDBRuntime;
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
@@ -2562,20 +2422,46 @@ mod tests {
 
     const VERIFIED_INGEST: &[u8] = b"{\"open\":{\"target\":\"cold_ingest\",\"columns\":[\"value\"],\"verify\":\"sha256\"}}\n{\"row\":{\"value\":1}}\n{\"end\":{\"sha256\":\"incorrect\"}}\n";
 
+    #[test]
+    fn stream_read_budget_classifies_scoped_reads_and_excludes_mutation_acks() {
+        assert!(super::is_budgeted_stream_read("SELECT id FROM t"));
+        assert!(super::is_budgeted_stream_read("WITHIN TENANT 'acme' SELECT id FROM t"));
+        assert!(!super::is_budgeted_stream_read("INSERT INTO t (id) VALUES (1)"));
+        assert!(!super::is_budgeted_stream_read("CREATE TABLE t (id INTEGER)"));
+        assert!(!super::is_budgeted_stream_read("not a query"));
+    }
+
+    fn make_server() -> RedDBServer {
+        RedDBServer::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime"))
+    }
+
+    fn body_str(resp: &HttpResponse) -> String {
+        String::from_utf8_lossy(&resp.body).to_string()
+    }
+
+    fn exec_all(server: &RedDBServer, queries: &[&str]) {
+        for q in queries {
+            server.runtime.execute_query(q).expect("execute fixture query");
+        }
+    }
+
+    fn query_status(server: &RedDBServer, body: &str, expected: u16) -> String {
+        let r = server.handle_query(body.as_bytes().to_vec());
+        let text = body_str(&r);
+        assert_eq!(r.status, expected, "{text}");
+        text
+    }
+
     fn cold_integrity_ingest_runtime(read_bytes_max: usize) -> (tempfile::TempDir, RedDBRuntime) {
         let directory = tempfile::tempdir().expect("cold integrity fixture");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("ingest.rdb"))
                 .with_memory_budget(128 * 1024 * 1024)
-                .with_storage_profile(
-                    crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
-                )
+                .with_storage_profile(crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection())
                 .expect("profile"),
         )
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE cold_ingest (value INT)")
-            .expect("table");
+        runtime.execute_query("CREATE TABLE cold_ingest (value INT)").expect("table");
         let store = runtime.db().store();
         store
             .try_set_config_tree(
@@ -2600,8 +2486,7 @@ mod tests {
                     None,
                     store.format_version(),
                 );
-                data.insert(&entity.id.raw().to_be_bytes(), &bytes)
-                    .expect("private native config");
+                data.insert(&entity.id.raw().to_be_bytes(), &bytes).expect("private native config");
                 true
             })
             .expect("copy native config");
@@ -2616,73 +2501,42 @@ mod tests {
         (directory, runtime)
     }
 
-    #[test]
-    fn cold_integrity_unavailable_refuses_verified_ingest_before_commit() {
-        let (_directory, runtime) = cold_integrity_ingest_runtime(1);
-        let store = runtime.db().store();
-        let server = crate::RedDBServer::new(runtime.clone());
+    fn run_cold_ingest(server: &RedDBServer, body: Vec<u8>) -> String {
         let mut response = Vec::new();
         server
             .handle_query_ndjson_input_stream(
-                VERIFIED_INGEST.to_vec(),
-                &crate::server::routing::StreamAuditCtx {
-                    principal: "fixture",
-                    token: None,
-                },
+                body,
+                &crate::server::routing::StreamAuditCtx { principal: "fixture", token: None },
                 None,
                 &mut response,
             )
             .expect("HTTP response");
-        let response = String::from_utf8(response).expect("HTTP text");
-        assert!(response.contains("stream_config_unavailable"), "{response}");
-        assert!(
-            !response.starts_with("HTTP/1.1 200"),
-            "unavailable integrity state must reject ingress"
-        );
-        assert_eq!(
-            store.get_collection("cold_ingest").expect("table").count(),
-            0,
-            "no rows can commit after failed pre-ingest integrity read"
-        );
+        String::from_utf8(response).expect("HTTP text")
+    }
+
+    #[test]
+    fn cold_integrity_unavailable_refuses_verified_ingest_before_commit() {
+        let (_dir, runtime) = cold_integrity_ingest_runtime(1);
+        let store = runtime.db().store();
+        let response = run_cold_ingest(&RedDBServer::new(runtime.clone()), VERIFIED_INGEST.to_vec());
+        assert!(response.contains("stream_config_unavailable") && !response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(store.get_collection("cold_ingest").expect("table").count(), 0);
     }
 
     #[test]
     fn cold_integrity_failed_digest_quarantines_committed_rows_and_persists_ranges() {
-        let (_directory, runtime) = cold_integrity_ingest_runtime(128 * 1024);
+        let (_dir, runtime) = cold_integrity_ingest_runtime(128 * 1024);
         let store = runtime.db().store();
-        let server = RedDBServer::new(runtime.clone());
-        let mut response = Vec::new();
-        server
-            .handle_query_ndjson_input_stream(
-                VERIFIED_INGEST.to_vec(),
-                &crate::server::routing::StreamAuditCtx {
-                    principal: "fixture",
-                    token: None,
-                },
-                None,
-                &mut response,
-            )
-            .expect("HTTP response");
-        let response = String::from_utf8(response).expect("HTTP text");
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(response.contains("integrity_failed"), "{response}");
+        let response = run_cold_ingest(&RedDBServer::new(runtime.clone()), VERIFIED_INGEST.to_vec());
         assert!(
-            !response.contains("integrity_tombstone_persistence_failed"),
+            response.starts_with("HTTP/1.1 200")
+                && response.contains("integrity_failed")
+                && !response.contains("integrity_tombstone_persistence_failed"),
             "{response}"
         );
-        assert_eq!(
-            store.get_collection("cold_ingest").expect("table").count(),
-            1,
-            "quarantine must preserve the physical row"
-        );
-        assert!(runtime
-            .execute_query("SELECT * FROM cold_ingest")
-            .expect("quarantined read")
-            .result
-            .records
-            .is_empty());
-        let persisted =
-            crate::runtime::integrity_tombstone::load_ranges(&store).expect("durable ranges");
+        assert_eq!(store.get_collection("cold_ingest").expect("table").count(), 1);
+        assert!(runtime.execute_query("SELECT * FROM cold_ingest").unwrap().result.records.is_empty());
+        let persisted = crate::runtime::integrity_tombstone::load_ranges(&store).expect("durable ranges");
         assert_eq!(persisted.len(), 1);
         assert_eq!(persisted[0].table, "cold_ingest");
         assert_eq!(persisted[0].lo, persisted[0].hi);
@@ -2699,9 +2553,7 @@ mod tests {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
                 if !self.inserted {
                     self.inserted = true;
-                    self.runtime
-                        .execute_query("INSERT INTO cold_ingest (value) VALUES (99)")
-                        .expect("other writer commits after integrity admission");
+                    self.runtime.execute_query("INSERT INTO cold_ingest (value) VALUES (99)").expect("interleaved insert");
                 }
                 self.response.extend_from_slice(bytes);
                 Ok(bytes.len())
@@ -2710,20 +2562,13 @@ mod tests {
                 Ok(())
             }
         }
-        let (_directory, runtime) = cold_integrity_ingest_runtime(128 * 1024);
+        let (_dir, runtime) = cold_integrity_ingest_runtime(128 * 1024);
         let server = RedDBServer::new(runtime.clone());
-        let mut writer = InterleavedWriter {
-            runtime: runtime.clone(),
-            response: Vec::new(),
-            inserted: false,
-        };
+        let mut writer = InterleavedWriter { runtime: runtime.clone(), response: Vec::new(), inserted: false };
         server
             .handle_query_ndjson_input_stream(
                 VERIFIED_INGEST.to_vec(),
-                &crate::server::routing::StreamAuditCtx {
-                    principal: "fixture",
-                    token: None,
-                },
+                &crate::server::routing::StreamAuditCtx { principal: "fixture", token: None },
                 None,
                 &mut writer,
             )
@@ -2731,105 +2576,34 @@ mod tests {
         let response = String::from_utf8(writer.response).expect("HTTP text");
         assert!(response.contains("integrity_failed"), "{response}");
         runtime.invalidate_result_cache();
-        let visible = runtime
-            .execute_query("SELECT * FROM cold_ingest")
-            .expect("unrelated row remains readable");
-        assert_eq!(
-            visible.result.records.len(),
-            1,
-            "quarantine must exclude the other writer's committed row"
-        );
-        assert_eq!(
-            visible.result.records[0].get("value"),
-            Some(&reddb_types::Value::Integer(99))
-        );
+        let visible = runtime.execute_query("SELECT * FROM cold_ingest").expect("readable");
+        assert_eq!(visible.result.records.len(), 1);
+        assert_eq!(visible.result.records[0].get("value"), Some(&reddb_types::Value::Integer(99)));
     }
 
     #[test]
     fn cold_integrity_exact_large_ids_survive_the_terminal_envelope() {
-        let (_directory, runtime) = cold_integrity_ingest_runtime(128 * 1024);
+        let (_dir, runtime) = cold_integrity_ingest_runtime(128 * 1024);
         let store = runtime.db().store();
         let high_water = 1_u64 << 60;
         store.register_entity_id(crate::storage::EntityId::new(high_water));
-        let server = RedDBServer::new(runtime);
-        let mut response = Vec::new();
-        server
-            .handle_query_ndjson_input_stream(
-                VERIFIED_INGEST.to_vec(),
-                &crate::server::routing::StreamAuditCtx {
-                    principal: "fixture",
-                    token: None,
-                },
-                None,
-                &mut response,
-            )
-            .expect("HTTP response");
-        let ranges =
-            crate::runtime::integrity_tombstone::load_ranges(&store).expect("durable exact range");
+        let response = run_cold_ingest(&RedDBServer::new(runtime), VERIFIED_INGEST.to_vec());
+        let ranges = crate::runtime::integrity_tombstone::load_ranges(&store).expect("durable exact range");
         assert_eq!(ranges.len(), 1);
         let range = &ranges[0];
-        assert!(
-            range.lo > high_water && range.lo < high_water + 128,
-            "insert identity near seeded high water: {}",
-            range.lo
-        );
-        let response = String::from_utf8(response).expect("HTTP text");
+        assert!(range.lo > high_water && range.lo < high_water + 128, "{}", range.lo);
         let expected = format!("\"tombstoned_rid_range\":[{},{}]", range.lo, range.hi);
-        assert!(
-            response.contains(&expected),
-            "large quarantine IDs must not round through f64: {response}"
-        );
+        assert!(response.contains(&expected), "large quarantine IDs must not round through f64: {response}");
     }
 
     #[test]
     fn cold_stream_config_http_ingest_honors_persisted_verification_default() {
-        let (_directory, runtime) = cold_integrity_ingest_runtime(128 * 1024);
-        let server = RedDBServer::new(runtime.clone());
-        let body = String::from_utf8(VERIFIED_INGEST.to_vec())
-            .expect("fixture text")
-            .replace(",\"verify\":\"sha256\"", "");
-        let mut response = Vec::new();
-        server
-            .handle_query_ndjson_input_stream(
-                body.into_bytes(),
-                &crate::server::routing::StreamAuditCtx {
-                    principal: "fixture",
-                    token: None,
-                },
-                None,
-                &mut response,
-            )
-            .expect("HTTP response");
-        let response = String::from_utf8(response).expect("HTTP text");
-        assert!(
-            response.contains("integrity_failed"),
-            "cold persisted default must enable digest verification: {response}"
-        );
-        assert_eq!(
-            runtime
-                .db()
-                .store()
-                .get_collection("cold_ingest")
-                .expect("table")
-                .count(),
-            1,
-            "quarantine preserves the committed physical row"
-        );
-        assert!(runtime
-            .execute_query("SELECT * FROM cold_ingest")
-            .expect("filtered read")
-            .result
-            .records
-            .is_empty());
-    }
-
-    fn make_server() -> RedDBServer {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        RedDBServer::new(rt)
-    }
-
-    fn body_str(resp: &HttpResponse) -> String {
-        String::from_utf8_lossy(&resp.body).to_string()
+        let (_dir, runtime) = cold_integrity_ingest_runtime(128 * 1024);
+        let body = String::from_utf8(VERIFIED_INGEST.to_vec()).unwrap().replace(",\"verify\":\"sha256\"", "");
+        let response = run_cold_ingest(&RedDBServer::new(runtime.clone()), body.into_bytes());
+        assert!(response.contains("integrity_failed"), "{response}");
+        assert_eq!(runtime.db().store().get_collection("cold_ingest").expect("table").count(), 1);
+        assert!(runtime.execute_query("SELECT * FROM cold_ingest").unwrap().result.records.is_empty());
     }
 
     #[test]
@@ -2841,39 +2615,22 @@ mod tests {
                 format!("CREATE UNIQUE INDEX unique_http_id ON unique_http (id) USING {method}"),
                 "INSERT INTO unique_http (id, payload) VALUES (1, 'original')".to_string(),
             ] {
-                let body = format!(r#"{{"query":"{query}"}}"#);
-                let response = server.handle_query(body.into_bytes());
-                assert_eq!(response.status, 200, "{}", body_str(&response));
+                query_status(&server, &format!(r#"{{"query":"{query}"}}"#), 200);
             }
-
             for body in [
                 r#"{"query":"INSERT INTO unique_http (id,payload) VALUES (1,'duplicate')"}"#,
                 r#"{"query":"INSERT INTO unique_http (id,payload) VALUES ($1,$2)","params":[1,"duplicate"]}"#,
                 r#"{"query":"INSERT INTO unique_http (id,payload) VALUES (2,'new'),(1,'duplicate')"}"#,
                 r#"{"query":"INSERT INTO unique_http (id,payload) VALUES ($1,$2),($3,$4)","params":[2,"new",2,"duplicate"]}"#,
             ] {
-                let response = server.handle_query(body.as_bytes().to_vec());
-                assert_eq!(response.status, 400, "{method}: {}", body_str(&response));
-                assert!(body_str(&response).contains("duplicate key violates unique index"));
-                let rows = server
-                    .runtime
-                    .execute_query("SELECT id, payload FROM unique_http")
-                    .expect("read after rejected insert")
-                    .result
-                    .records;
-                assert_eq!(
-                    rows.len(),
-                    1,
-                    "a rejected batch must not install its prefix"
-                );
+                let text = query_status(&server, body, 400);
+                assert!(text.contains("duplicate key violates unique index"), "{method}: {text}");
+                let rows = server.runtime.execute_query("SELECT id, payload FROM unique_http").unwrap().result.records;
+                assert_eq!(rows.len(), 1, "rejected batch must not install prefix");
                 assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
                 assert_eq!(rows[0].get("payload"), Some(&Value::text("original")));
             }
-
-            let response = server.handle_query(
-                br#"{"query":"INSERT INTO unique_http (id,payload) VALUES (2,'retry')"}"#.to_vec(),
-            );
-            assert_eq!(response.status, 200, "{}", body_str(&response));
+            query_status(&server, r#"{"query":"INSERT INTO unique_http (id,payload) VALUES (2,'retry')"}"#, 200);
         }
     }
 
@@ -2881,15 +2638,15 @@ mod tests {
     fn http_query_prevalidated_unique_rejection_preserves_native_error() {
         use crate::application::ports::RuntimeEntityPort;
         use crate::application::{CreateRowInput, CreateRowsBatchInput};
-
         let server = make_server();
-        for query in [
-            "CREATE TABLE unique_prevalidated (id INTEGER)",
-            "CREATE UNIQUE INDEX unique_prevalidated_id ON unique_prevalidated (id) USING BTREE",
-            "INSERT INTO unique_prevalidated (id) VALUES (1)",
-        ] {
-            server.runtime.execute_query(query).expect("fixture");
-        }
+        exec_all(
+            &server,
+            &[
+                "CREATE TABLE unique_prevalidated (id INTEGER)",
+                "CREATE UNIQUE INDEX unique_prevalidated_id ON unique_prevalidated (id) USING BTREE",
+                "INSERT INTO unique_prevalidated (id) VALUES (1)",
+            ],
+        );
         let error = server
             .runtime
             .create_rows_batch_prevalidated_with_outputs(CreateRowsBatchInput {
@@ -2916,377 +2673,223 @@ mod tests {
 
     #[test]
     fn http_query_buffers_compete_with_storage_growth_and_release_it_for_retry() {
-        // The 256KiB insert also reserves its complete storage/WAL workspace.
-        // This larger control budget admits that write when responses are gone.
         assert_http_query_buffer_ownership(2 * 1024 * 1024, true);
     }
 
     fn assert_http_query_buffer_ownership(budget: u64, check_writes: bool) {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))
-                .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE response_buffers (payload TEXT)")
-            .expect("table");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget)).expect("runtime");
+        runtime.execute_query("CREATE TABLE response_buffers (payload TEXT)").expect("table");
         let payload = "x".repeat(64 * 1024);
         runtime
-            .execute_query_with_params(
-                "INSERT INTO response_buffers (payload) VALUES ($1)",
-                &[Value::text(payload.clone())],
-            )
+            .execute_query_with_params("INSERT INTO response_buffers (payload) VALUES ($1)", &[Value::text(payload.clone())])
             .expect("seed fits budget");
-        let servers = [
-            RedDBServer::new(runtime.clone()),
-            RedDBServer::new(runtime.clone()),
-        ];
-        let request = br#"{"query":"SELECT payload FROM response_buffers"}"#;
-        assert_eq!(servers[0].handle_query(request.to_vec()).status, 200);
+        let servers = [RedDBServer::new(runtime.clone()), RedDBServer::new(runtime.clone())];
+        let req = br#"{"query":"SELECT payload FROM response_buffers"}"#;
+        assert_eq!(servers[0].handle_query(req.to_vec()).status, 200);
+
         let mut responses = Vec::new();
         let mut refused = false;
-        for request_id in 0..32 {
-            let response = servers[request_id % 2].handle_query(request.to_vec());
-            if response.status != 200 {
-                assert_eq!(response.status, 507, "{}", body_str(&response));
-                assert!(body_str(&response).contains("memory_limit_exceeded"));
+        for id in 0..32 {
+            let r = servers[id % 2].handle_query(req.to_vec());
+            if r.status != 200 {
+                assert_eq!(r.status, 507, "{}", body_str(&r));
+                assert!(body_str(&r).contains("memory_limit_exceeded"));
                 refused = true;
                 break;
             }
-            responses.push(response);
+            responses.push(r);
         }
-        assert!(
-            refused,
-            "retained responses must compete for the shared runtime budget"
-        );
-        assert!(
-            !responses.is_empty(),
-            "a fitting response must succeed first"
-        );
+        assert!(refused && !responses.is_empty());
         runtime.refresh_memory_accounting();
         assert!(runtime.memory_accounting().total_used_bytes() <= budget);
 
-        let copies: Vec<_> = responses
-            .iter()
-            .map(|response| response.body.clone())
-            .collect();
-        for (response, copy) in responses.iter().zip(&copies) {
-            assert_eq!(
-                response.body.as_ptr(),
-                copy.as_ptr(),
-                "transport clones share their allocation"
-            );
+        let copies: Vec<_> = responses.iter().map(|r| r.body.clone()).collect();
+        for (r, c) in responses.iter().zip(&copies) {
+            assert_eq!(r.body.as_ptr(), c.as_ptr(), "transport clones share allocation");
         }
         let outgoing: Vec<_> = responses
             .into_iter()
             .map(super::super::axum_edge::buffered_response_to_axum)
             .collect();
-        assert_eq!(servers[0].handle_query(request.to_vec()).status, 507);
-        let competing_payload = Value::text("y".repeat(256 * 1024));
+        assert_eq!(servers[0].handle_query(req.to_vec()).status, 507);
+        let competing = Value::text("y".repeat(256 * 1024));
         let insert = "INSERT INTO response_buffers (payload) VALUES ($1)";
         if check_writes {
-            let refused_write = runtime
-                .execute_query_with_params(insert, std::slice::from_ref(&competing_payload))
-                .expect_err("retained responses and writes compete for the same budget");
-            assert!(
-                refused_write.to_string().contains("over budget"),
-                "{refused_write}"
-            );
+            let err = runtime
+                .execute_query_with_params(insert, std::slice::from_ref(&competing))
+                .expect_err("retained responses and writes compete for budget");
+            assert!(err.to_string().contains("over budget"), "{err}");
         }
         drop(copies);
-        assert_eq!(
-            servers[0].handle_query(request.to_vec()).status,
-            507,
-            "queued transport still owns responses"
-        );
-        assert_eq!(
-            servers[1]
-                .handle_query(br#"{"query":"SELECT 1 AS healthy"}"#.to_vec())
-                .status,
-            200
-        );
+        assert_eq!(servers[0].handle_query(req.to_vec()).status, 507);
+        assert_eq!(servers[1].handle_query(br#"{"query":"SELECT 1 AS healthy"}"#.to_vec()).status, 200);
         drop(outgoing);
 
-        let retried = servers[0].handle_query(request.to_vec());
-        assert_eq!(retried.status, 200, "last owner returns headroom");
-        assert!(
-            body_str(&retried).contains(&payload),
-            "response retains the complete value"
-        );
-        assert_eq!(
-            runtime
-                .execute_query("SELECT COUNT(*) AS n FROM response_buffers")
-                .expect("read after refusal")
-                .result
-                .records[0]
-                .get("n"),
-            Some(&Value::Integer(1))
-        );
+        let retried = servers[0].handle_query(req.to_vec());
+        assert_eq!(retried.status, 200);
+        assert!(body_str(&retried).contains(&payload));
+        let count = || runtime.execute_query("SELECT COUNT(*) AS n FROM response_buffers").unwrap().result.records[0].get("n").cloned();
+        assert_eq!(count(), Some(Value::Integer(1)));
         drop(retried);
         if check_writes {
-            runtime
-                .execute_query_with_params(insert, &[competing_payload])
-                .expect("the identical write fits after transport releases its buffers");
-            assert_eq!(
-                runtime
-                    .execute_query("SELECT COUNT(*) AS n FROM response_buffers")
-                    .expect("count after retry")
-                    .result
-                    .records[0]
-                    .get("n"),
-                Some(&Value::Integer(2))
-            );
+            runtime.execute_query_with_params(insert, &[competing]).expect("write fits after release");
+            assert_eq!(count(), Some(Value::Integer(2)));
         }
     }
 
     #[test]
     fn http_query_params_select_round_trip() {
-        // Mirrors `rpc_stdio::query_with_int_text_params_round_trips` over
-        // the HTTP transport. Inserts via unparameterized SQL, then issues
-        // a SELECT carrying both an int and a text `$N`.
         let server = make_server();
-        let ddl = br#"{"query": "CREATE TABLE p (id INTEGER, name TEXT)"}"#;
-        let r = server.handle_query(ddl.to_vec());
-        assert_eq!(r.status, 200, "ddl: {}", body_str(&r));
-
-        for ins in [
-            br#"{"query": "INSERT INTO p (id, name) VALUES (1, 'Alice')"}"# as &[u8],
-            br#"{"query": "INSERT INTO p (id, name) VALUES (2, 'Bob')"}"#,
+        for q in [
+            r#"{"query": "CREATE TABLE p (id INTEGER, name TEXT)"}"#,
+            r#"{"query": "INSERT INTO p (id, name) VALUES (1, 'Alice')"}"#,
+            r#"{"query": "INSERT INTO p (id, name) VALUES (2, 'Bob')"}"#,
         ] {
-            let r = server.handle_query(ins.to_vec());
-            assert_eq!(r.status, 200, "insert: {}", body_str(&r));
+            query_status(&server, q, 200);
         }
-
-        let sel = br#"{"query": "SELECT id, name FROM p WHERE id = $1 AND name = $2", "params": [1, "Alice"]}"#;
-        let r = server.handle_query(sel.to_vec());
-        assert_eq!(r.status, 200, "select: {}", body_str(&r));
-        let text = body_str(&r);
-        assert!(
-            text.contains("\"Alice\""),
-            "expected Alice in response: {text}"
-        );
-        assert!(
-            !text.contains("\"Bob\""),
-            "Bob should be filtered out: {text}"
-        );
+        let text = query_status(&server, r#"{"query": "SELECT id, name FROM p WHERE id = $1 AND name = $2", "params": [1, "Alice"]}"#, 200);
+        assert!(text.contains("\"Alice\"") && !text.contains("\"Bob\""), "{text}");
     }
 
     #[test]
     fn http_query_params_typed_json_values_round_trip() {
         let server = make_server();
-        let ddl = br#"{"query": "CREATE TABLE value_params (ok BOOLEAN, score FLOAT, payload BLOB, body JSON, seen_at TIMESTAMP, ident UUID)"}"#;
-        let r = server.handle_query(ddl.to_vec());
-        assert_eq!(r.status, 200, "ddl: {}", body_str(&r));
-
-        let insert = br#"{"query": "INSERT INTO value_params (ok, score, payload, body, seen_at, ident) VALUES ($1, $2, $3, $4, $5, $6)", "params": [true, 1.5, {"$bytes":"3q2+7w=="}, {"z":[1,{"a":true}],"a":null}, {"$ts":"1700000000"}, {"$uuid":"00112233-4455-6677-8899-aabbccddeeff"}]}"#;
-        let r = server.handle_query(insert.to_vec());
-        assert_eq!(r.status, 200, "insert: {}", body_str(&r));
-
-        let r = server.handle_query(br#"{"query": "SELECT * FROM value_params"}"#.to_vec());
-        assert_eq!(r.status, 200, "select: {}", body_str(&r));
-        let text = body_str(&r);
-        assert!(text.contains("true"), "bool missing: {text}");
-        assert!(text.contains("1.5"), "float missing: {text}");
-        assert!(text.contains("deadbeef"), "blob missing: {text}");
-        assert!(text.contains("\"a\":null"), "json missing: {text}");
-        assert!(text.contains("1700000000"), "timestamp missing: {text}");
-        assert!(
-            text.contains("00112233445566778899aabbccddeeff"),
-            "uuid missing: {text}"
-        );
+        query_status(&server, r#"{"query": "CREATE TABLE value_params (ok BOOLEAN, score FLOAT, payload BLOB, body JSON, seen_at TIMESTAMP, ident UUID)"}"#, 200);
+        query_status(&server, r#"{"query": "INSERT INTO value_params (ok, score, payload, body, seen_at, ident) VALUES ($1, $2, $3, $4, $5, $6)", "params": [true, 1.5, {"$bytes":"3q2+7w=="}, {"z":[1,{"a":true}],"a":null}, {"$ts":"1700000000"}, {"$uuid":"00112233-4455-6677-8899-aabbccddeeff"}]}"#, 200);
+        let text = query_status(&server, r#"{"query": "SELECT * FROM value_params"}"#, 200);
+        for needle in ["true", "1.5", "deadbeef", "\"a\":null", "1700000000", "00112233445566778899aabbccddeeff"] {
+            assert!(text.contains(needle), "missing {needle}: {text}");
+        }
     }
 
     #[test]
     fn http_query_params_arity_mismatch_returns_400() {
         let server = make_server();
-        let ddl = br#"{"query": "CREATE TABLE pa (id INTEGER)"}"#;
-        assert_eq!(server.handle_query(ddl.to_vec()).status, 200);
-
-        let body = br#"{"query": "SELECT * FROM pa WHERE id = $1", "params": [1, 2]}"#;
-        let r = server.handle_query(body.to_vec());
-        assert_eq!(r.status, 400, "body: {}", body_str(&r));
-        let text = body_str(&r).to_lowercase();
-        assert!(text.contains(r#""code":"invalid_params""#), "got: {text}");
-        assert!(
-            text.contains("param") || text.contains("arity"),
-            "got: {text}"
-        );
+        query_status(&server, r#"{"query": "CREATE TABLE pa (id INTEGER)"}"#, 200);
+        let text = query_status(&server, r#"{"query": "SELECT * FROM pa WHERE id = $1", "params": [1, 2]}"#, 400).to_lowercase();
+        assert!(text.contains(r#""code":"invalid_params""#) && (text.contains("param") || text.contains("arity")), "{text}");
     }
 
     #[test]
     fn http_query_params_must_be_array() {
-        let server = make_server();
-        let body = br#"{"query": "SELECT 1", "params": "not-an-array"}"#;
-        let r = server.handle_query(body.to_vec());
-        assert_eq!(r.status, 400);
-        let text = body_str(&r);
-        assert!(text.contains(r#""code":"INVALID_PARAMS""#), "got: {text}");
-        assert!(text.contains("params"), "got: {text}");
+        let text = query_status(&make_server(), r#"{"query": "SELECT 1", "params": "not-an-array"}"#, 400);
+        assert!(text.contains(r#""code":"INVALID_PARAMS""#) && text.contains("params"), "{text}");
     }
 
     #[test]
     fn http_query_malformed_json_returns_json_error_instead_of_sql_parse_error() {
-        let server = make_server();
-        let r = server.handle_query(br#"{"query": "#.to_vec());
-
-        assert_eq!(r.status, 400, "{}", body_str(&r));
-        let text = body_str(&r);
-        assert!(text.contains("invalid JSON body"), "got: {text}");
-        assert!(
-            !text.to_lowercase().contains("unexpected token"),
-            "malformed JSON should not fall through to SQL parsing: {text}"
-        );
+        let text = query_status(&make_server(), r#"{"query": "#, 400);
+        assert!(text.contains("invalid JSON body") && !text.to_lowercase().contains("unexpected token"), "{text}");
     }
 
     #[test]
     fn http_query_projected_values_do_not_include_internal_metadata() {
         let server = make_server();
-        assert_eq!(
-            server
-                .handle_query(
-                    br#"{"query": "CREATE TABLE products (id INTEGER, name TEXT, price INTEGER)"}"#
-                        .to_vec()
-                )
-                .status,
-            200
-        );
-        assert_eq!(
-            server
-                .handle_query(br#"{"query": "INSERT INTO products (id, name, price) VALUES (1, 'Red Cloud', 99)"}"#.to_vec())
-                .status,
-            200
-        );
-
-        let r = server.handle_query(
-            br#"{"query": "SELECT name, price FROM products WHERE id = 1"}"#.to_vec(),
-        );
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
-        let json: crate::json::Value = crate::json::from_str(&body_str(&r)).expect("query json");
-        let columns = json
-            .get("result")
-            .and_then(|value| value.get("columns"))
-            .and_then(crate::json::Value::as_array)
-            .expect("columns");
+        query_status(&server, r#"{"query": "CREATE TABLE products (id INTEGER, name TEXT, price INTEGER)"}"#, 200);
+        query_status(&server, r#"{"query": "INSERT INTO products (id, name, price) VALUES (1, 'Red Cloud', 99)"}"#, 200);
+        let text = query_status(&server, r#"{"query": "SELECT name, price FROM products WHERE id = 1"}"#, 200);
+        let json: crate::json::Value = crate::json::from_str(&text).expect("query json");
+        let columns = json["result"]["columns"].as_array().expect("columns");
         assert_eq!(columns, &vec![crate::json!("name"), crate::json!("price")]);
-        let values = json
-            .get("result")
-            .and_then(|value| value.get("records"))
-            .and_then(crate::json::Value::as_array)
-            .and_then(|records| records.first())
-            .and_then(|record| record.get("values"))
-            .and_then(crate::json::Value::as_object)
-            .expect("record values");
+        let values = json["result"]["records"].as_array().unwrap()[0]["values"].as_object().expect("values");
         let keys: Vec<&str> = values.keys().map(String::as_str).collect();
-        assert_eq!(keys, vec!["name", "price"], "values: {values:?}");
-        assert!(
-            !values.contains_key("rid")
-                && !values.contains_key("collection")
-                && !values.contains_key("kind"),
-            "internal metadata leaked into values: {values:?}"
-        );
+        assert_eq!(keys, vec!["name", "price"]);
+        assert!(!values.contains_key("rid") && !values.contains_key("collection") && !values.contains_key("kind"));
     }
 
     #[test]
     fn http_query_no_params_keeps_legacy_path() {
-        // Sanity: absence of `params` keeps the existing single-arg
-        // `execute_query(sql)` path so legacy clients are unaffected.
         let server = make_server();
-        let ddl = br#"{"query": "CREATE TABLE legacy (id INTEGER)"}"#;
-        assert_eq!(server.handle_query(ddl.to_vec()).status, 200);
-        let r = server.handle_query(br#"{"query": "SELECT * FROM legacy"}"#.to_vec());
-        assert_eq!(r.status, 200, "{}", body_str(&r));
+        query_status(&server, r#"{"query": "CREATE TABLE legacy (id INTEGER)"}"#, 200);
+        query_status(&server, r#"{"query": "SELECT * FROM legacy"}"#, 200);
+    }
+
+    // ───────────────── ASK & SSE tests ─────────────────
+
+    struct AskTestEnv {
+        // `_guards` MUST precede `_lock` so env vars restore before releasing the mutex.
+        _guards: Vec<EnvVarGuard>,
+        _lock: MutexGuard<'static, ()>,
+        server: RedDBServer,
+    }
+
+    impl AskTestEnv {
+        fn with_openai(addr: SocketAddr, configure_stub: bool) -> Self {
+            let lock = ASK_ENV_LOCK.lock().expect("env lock");
+            let guards = vec![
+                EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{addr}")),
+                EnvVarGuard::unset("REDDB_OPENAI_API_KEY"),
+            ];
+            let server = make_server();
+            if configure_stub {
+                exec_all(
+                    &server,
+                    &[
+                        "SET CONFIG ai.ask.planner = false",
+                        "SET CONFIG runtime.ai.transport_retry_max_attempts = 1",
+                    ],
+                );
+                std::env::set_var("REDDB_OPENAI_API_KEY", "sk-test");
+            }
+            Self { _guards: guards, _lock: lock, server }
+        }
+
+        fn with_groq_and_openai(groq_addr: SocketAddr, openai_addr: SocketAddr) -> Self {
+            let mut env = Self::with_openai(openai_addr, true);
+            env._guards.push(EnvVarGuard::set("REDDB_GROQ_API_BASE", &format!("http://{groq_addr}")));
+            env._guards.push(EnvVarGuard::unset("REDDB_GROQ_API_KEY"));
+            std::env::set_var("REDDB_GROQ_API_KEY", "sk-groq");
+            env
+        }
+    }
+
+    fn spawn_raw_http_post(server: RedDBServer, body: &str) -> (TcpStream, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("server bind");
+        let addr = listener.local_addr().expect("server addr");
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept request");
+            server.handle_connection(stream).expect("handle request");
+        });
+        let request = format!(
+            "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut client = TcpStream::connect(addr).expect("connect server");
+        client.write_all(request.as_bytes()).expect("write request");
+        client.shutdown(Shutdown::Write).expect("shutdown request");
+        (client, handle)
     }
 
     #[test]
     fn http_query_ask_prompt_token_guard_returns_413_with_limit_name() {
         let server = make_server();
-        server
-            .runtime
-            .execute_query("SET CONFIG ask.max_prompt_tokens = 1")
-            .expect("set prompt guard");
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
-        assert_eq!(r.status, 413, "{}", body_str(&r));
-        let text = body_str(&r);
-        assert!(
-            text.contains("max_prompt_tokens"),
-            "missing limit name: {text}"
-        );
+        exec_all(&server, &["SET CONFIG ask.max_prompt_tokens = 1"]);
+        assert!(query_status(&server, r#"{"query": "ASK 'why did login fail?'"}"#, 413).contains("max_prompt_tokens"));
     }
 
     #[test]
     fn http_query_ask_provider_timeout_guard_returns_504_with_limit_name() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SlowOpenAiStub::start(Duration::from_millis(25));
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        server
-            .runtime
-            .execute_query("SET CONFIG ask.timeout_ms = 1")
-            .expect("set timeout guard");
-        server
-            .runtime
-            .execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
-            .expect("disable retries");
-        // Legacy plaintext config path removed (#1745); provision via env.
+        let stub = MockOpenAiStub::slow(Duration::from_millis(25), 3);
+        let env = AskTestEnv::with_openai(stub.addr(), false);
+        exec_all(&env.server, &["SET CONFIG ask.timeout_ms = 1", "SET CONFIG runtime.ai.transport_retry_max_attempts = 1"]);
         std::env::set_var("REDDB_OPENAI_API_KEY", "sk-test");
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
-        assert_eq!(r.status, 504, "{}", body_str(&r));
-        let text = body_str(&r);
-        assert!(text.contains("timeout_ms"), "missing limit name: {text}");
+        assert!(query_status(&env.server, r#"{"query": "ASK 'why did login fail?'"}"#, 504).contains("timeout_ms"));
     }
 
     #[test]
     fn http_query_ask_completion_token_guard_returns_413_with_limit_name() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SlowOpenAiStub::start_with_completion(Duration::ZERO, 3);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        server
-            .runtime
-            .execute_query("SET CONFIG ask.max_completion_tokens = 1")
-            .expect("set completion guard");
-        server
-            .runtime
-            .execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
-            .expect("disable retries");
-        // Legacy plaintext config path removed (#1745); provision via env.
+        let stub = MockOpenAiStub::slow(Duration::ZERO, 3);
+        let env = AskTestEnv::with_openai(stub.addr(), false);
+        exec_all(&env.server, &["SET CONFIG ask.max_completion_tokens = 1", "SET CONFIG runtime.ai.transport_retry_max_attempts = 1"]);
         std::env::set_var("REDDB_OPENAI_API_KEY", "sk-test");
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
-        assert_eq!(r.status, 413, "{}", body_str(&r));
-        let text = body_str(&r);
-        assert!(
-            text.contains("max_completion_tokens"),
-            "missing limit name: {text}"
-        );
+        assert!(query_status(&env.server, r#"{"query": "ASK 'why did login fail?'"}"#, 413).contains("max_completion_tokens"));
     }
 
     #[test]
     fn http_query_ask_daily_cost_guard_returns_413_with_limit_name() {
         let server = make_server();
-        server
-            .runtime
-            .execute_query("SET CONFIG ask.daily_cost_cap_usd = 0")
-            .expect("set daily cost guard");
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
-        assert_eq!(r.status, 413, "{}", body_str(&r));
-        let text = body_str(&r);
-        assert!(
-            text.contains("daily_cost_cap_usd"),
-            "missing limit name: {text}"
-        );
+        exec_all(&server, &["SET CONFIG ask.daily_cost_cap_usd = 0"]);
+        assert!(query_status(&server, r#"{"query": "ASK 'why did login fail?'"}"#, 413).contains("daily_cost_cap_usd"));
     }
 
     #[test]
@@ -3296,58 +2899,45 @@ mod tests {
             clear_current_auth_identity, clear_current_tenant, set_current_auth_principal,
             set_current_tenant,
         };
-
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec![
+        let stub = MockOpenAiStub::sequence(vec![
             r#"{"intent":"factual","query":"SELECT username, tenant_id FROM red.users"}"#,
             "Alice pertence ao tenant acme [^1]",
         ]);
-        let _provider = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
-        let _url = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _key = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
+        let _lock = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guards = [
+            EnvVarGuard::set("REDDB_AI_PROVIDER", "openai"),
+            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr())),
+            EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock"),
+        ];
         let server = make_server();
-        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
+        let auth = Arc::new(AuthStore::new(AuthConfig::default()));
         for (tenant, user) in [("acme", "alice"), ("other", "hidden_user")] {
-            auth.create_user_in_tenant(Some(tenant), user, "test-password", Role::Read)
-                .expect("tenant user");
+            auth.create_user_in_tenant(Some(tenant), user, "test-password", Role::Read).unwrap();
         }
         server.runtime.set_auth_store(auth);
         set_current_tenant("acme".to_string());
         set_current_auth_principal(UserId::scoped("acme", "alice"), Role::Read);
-        let response = server.handle_ai_ask(
-            br#"{"question":"Quem sao os usuarios do meu tenant?","thread":"new"}"#.to_vec(),
-        );
+        let response = server.handle_ai_ask(br#"{"question":"Quem sao os usuarios do meu tenant?","thread":"new"}"#.to_vec());
         clear_current_auth_identity();
         clear_current_tenant();
 
         let body = body_str(&response);
         assert_eq!(response.status, 200, "{body}");
         let row: crate::json::Value = crate::json::from_str(&body).expect("ASK response");
-        assert_eq!(
-            row["final_query"].as_str(),
-            Some("SELECT username, tenant_id FROM red.users")
-        );
+        assert_eq!(row["final_query"].as_str(), Some("SELECT username, tenant_id FROM red.users"));
         assert!(row["sources"].as_object().is_some());
         let rows = row["sources_flat"].as_array().expect("grounding rows");
         assert_eq!(rows.len(), 1);
-        let content = rows[0]["content"].as_str().expect("text for RedUI");
-        let evidence: crate::json::Value = crate::json::from_str(content).expect("cited row");
+        let evidence: crate::json::Value = crate::json::from_str(rows[0]["content"].as_str().unwrap()).unwrap();
         assert_eq!(evidence["username"].as_str(), Some("alice"));
-        let citations = row["citations"].as_array().expect("citations");
-        assert_eq!(rows[0]["urn"], citations[0]["urn"]);
-        assert!(rows[0].get("payload").is_none());
-        assert!(!body.contains("hidden_user"));
-        let token = row["continuation"]
-            .as_str()
-            .expect("server-issued continuation");
+        assert_eq!(rows[0]["urn"], row["citations"].as_array().unwrap()[0]["urn"]);
+        assert!(rows[0].get("payload").is_none() && !body.contains("hidden_user"));
+
+        let token = row["continuation"].as_str().expect("continuation");
         for (tenant, user) in [("acme", "bob"), ("other", "alice")] {
             set_current_tenant(tenant.into());
             set_current_auth_principal(UserId::scoped(tenant, user), Role::Read);
-            let sql = format!("ASK 'e a segunda?' THREAD '{token}'");
-            let denied = server
-                .runtime
-                .execute_query(&sql)
-                .expect_err("foreign conversation");
+            let denied = server.runtime.execute_query(&format!("ASK 'e a segunda?' THREAD '{token}'")).expect_err("foreign");
             clear_current_auth_identity();
             clear_current_tenant();
             assert!(denied.to_string().contains("conversation unavailable"));
@@ -3357,65 +2947,24 @@ mod tests {
 
     #[test]
     fn http_query_ask_writes_five_audit_rows_with_fields() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec![
-            "answer one",
-            "answer two",
-            "answer three",
-            "answer four",
-            "answer five",
-        ]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        assert!(server
-            .runtime
-            .db()
-            .store()
-            .get_collection("red.ask.audit")
-            .is_none());
-
+        let stub = MockOpenAiStub::sequence(vec!["answer one", "answer two", "answer three", "answer four", "answer five"]);
+        let env = AskTestEnv::with_openai(stub.addr(), true);
+        assert!(env.server.runtime.db().store().get_collection("red.ask.audit").is_none());
         for _ in 0..5 {
-            let response =
-                server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-            assert_eq!(response.status, 200, "{}", body_str(&response));
+            query_status(&env.server, r#"{"query": "ASK 'why did login fail?'"}"#, 200);
         }
-
         assert_eq!(stub.request_count(), 5);
-        let rows = ask_audit_rows(&server);
+        let rows = ask_audit_rows(&env.server);
         assert_eq!(rows.len(), 5);
         let row = &rows[0];
         for key in [
-            "ts",
-            "tenant",
-            "user",
-            "role",
-            "question",
-            "sources_urns",
-            "provider",
-            "model",
-            "prompt_tokens",
-            "completion_tokens",
-            "cost_usd",
-            "answer_hash",
-            "citations",
-            "cache_hit",
-            "mode",
-            "temperature",
-            "seed",
-            "validation_ok",
-            "retry_count",
-            "errors",
+            "ts", "tenant", "user", "role", "question", "sources_urns", "provider", "model",
+            "prompt_tokens", "completion_tokens", "cost_usd", "answer_hash", "citations",
+            "cache_hit", "mode", "temperature", "seed", "validation_ok", "retry_count", "errors",
         ] {
             assert!(row.contains_key(key), "audit row missing `{key}`: {row:?}");
         }
-        assert!(
-            !row.contains_key("answer"),
-            "answer should be redacted by default"
-        );
+        assert!(!row.contains_key("answer"));
         assert_eq!(row["question"], crate::json!("why did login fail?"));
         assert_eq!(row["provider"], crate::json!("openai"));
         assert_eq!(row["model"], crate::json!("gpt-4.1-mini"));
@@ -3429,688 +2978,274 @@ mod tests {
 
     #[test]
     fn http_query_ask_audit_include_answer_toggle_changes_shape() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["redacted answer", "visible answer"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-
-        let response = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-        assert_eq!(response.status, 200, "{}", body_str(&response));
-        let rows = ask_audit_rows(&server);
+        let stub = MockOpenAiStub::sequence(vec!["redacted answer", "visible answer"]);
+        let env = AskTestEnv::with_openai(stub.addr(), true);
+        query_status(&env.server, r#"{"query": "ASK 'why did login fail?'"}"#, 200);
+        let rows = ask_audit_rows(&env.server);
         assert_eq!(rows.len(), 1);
-        assert!(!rows[0].contains_key("answer"), "{:?}", rows[0]);
-        assert!(rows[0].contains_key("answer_hash"), "{:?}", rows[0]);
+        assert!(!rows[0].contains_key("answer") && rows[0].contains_key("answer_hash"));
 
-        server
-            .runtime
-            .execute_query("SET CONFIG ask.audit.include_answer = true")
-            .expect("enable answer audit");
-        let response = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-        assert_eq!(response.status, 200, "{}", body_str(&response));
-        let rows = ask_audit_rows(&server);
+        exec_all(&env.server, &["SET CONFIG ask.audit.include_answer = true"]);
+        query_status(&env.server, r#"{"query": "ASK 'why did login fail?'"}"#, 200);
+        let rows = ask_audit_rows(&env.server);
         assert_eq!(rows.len(), 2);
-        let row = rows
-            .iter()
-            .find(|row| row.get("answer") == Some(&crate::json!("visible answer")))
-            .expect("visible answer audit row");
-        assert_eq!(
-            row["answer_hash"],
-            crate::json!(crate::runtime::ai::audit_record_builder::answer_hash(
-                "visible answer"
-            ))
-        );
+        let row = rows.iter().find(|r| r.get("answer") == Some(&crate::json!("visible answer"))).expect("visible answer");
+        assert_eq!(row["answer_hash"], crate::json!(crate::runtime::ai::audit_record_builder::answer_hash("visible answer")));
     }
 
     #[test]
     fn http_query_ask_cache_ttl_hits_and_writes_cache_hit_audit() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["cached answer"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-
-        let first = server
-            .handle_query(br#"{"query": "ASK 'why did login fail?' CACHE TTL '5m'"}"#.to_vec());
-        assert_eq!(first.status, 200, "{}", body_str(&first));
-        let second = server
-            .handle_query(br#"{"query": "ASK 'why did login fail?' CACHE TTL '5m'"}"#.to_vec());
-        assert_eq!(second.status, 200, "{}", body_str(&second));
-
+        let stub = MockOpenAiStub::sequence(vec!["cached answer"]);
+        let env = AskTestEnv::with_openai(stub.addr(), true);
+        let q = r#"{"query": "ASK 'why did login fail?' CACHE TTL '5m'"}"#;
+        query_status(&env.server, q, 200);
+        let text = query_status(&env.server, q, 200);
         assert_eq!(stub.request_count(), 1);
-        let text = body_str(&second);
-        assert!(text.contains(r#""cache_hit":true"#), "{text}");
-        assert!(text.contains(r#""prompt_tokens":0"#), "{text}");
-        assert!(text.contains(r#""completion_tokens":0"#), "{text}");
-        assert!(text.contains(r#""cost_usd":0"#), "{text}");
-
-        let rows = ask_audit_rows(&server);
+        for needle in [r#""cache_hit":true"#, r#""prompt_tokens":0"#, r#""completion_tokens":0"#, r#""cost_usd":0"#] {
+            assert!(text.contains(needle), "{text}");
+        }
+        let rows = ask_audit_rows(&env.server);
         assert_eq!(rows.len(), 2);
-        let hits = rows
-            .iter()
-            .filter(|row| row.get("cache_hit") == Some(&crate::json!(true)))
-            .count();
-        assert_eq!(hits, 1);
+        assert_eq!(rows.iter().filter(|r| r.get("cache_hit") == Some(&crate::json!(true))).count(), 1);
     }
 
     #[test]
     fn http_query_ask_cache_default_enabled_and_nocache_bypasses() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["default cached", "nocache fresh"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        server
-            .runtime
-            .execute_query("SET CONFIG ask.cache.enabled = true")
-            .expect("enable ask cache");
-        server
-            .runtime
-            .execute_query("SET CONFIG ask.cache.default_ttl = '5m'")
-            .expect("set default ttl");
-
-        let first = server.handle_query(br#"{"query": "ASK 'cache by default?'"}"#.to_vec());
-        assert_eq!(first.status, 200, "{}", body_str(&first));
-        let second = server.handle_query(br#"{"query": "ASK 'cache by default?'"}"#.to_vec());
-        assert_eq!(second.status, 200, "{}", body_str(&second));
+        let stub = MockOpenAiStub::sequence(vec!["default cached", "nocache fresh"]);
+        let env = AskTestEnv::with_openai(stub.addr(), true);
+        exec_all(&env.server, &["SET CONFIG ask.cache.enabled = true", "SET CONFIG ask.cache.default_ttl = '5m'"]);
+        query_status(&env.server, r#"{"query": "ASK 'cache by default?'"}"#, 200);
+        assert!(query_status(&env.server, r#"{"query": "ASK 'cache by default?'"}"#, 200).contains(r#""cache_hit":true"#));
         assert_eq!(stub.request_count(), 1);
-        assert!(body_str(&second).contains(r#""cache_hit":true"#));
-
-        let bypass =
-            server.handle_query(br#"{"query": "ASK 'cache by default?' NOCACHE"}"#.to_vec());
-        assert_eq!(bypass.status, 200, "{}", body_str(&bypass));
+        let bypass = query_status(&env.server, r#"{"query": "ASK 'cache by default?' NOCACHE"}"#, 200);
         assert_eq!(stub.request_count(), 2);
-        let text = body_str(&bypass);
-        assert!(text.contains("nocache fresh"), "{text}");
-        assert!(text.contains(r#""cache_hit":false"#), "{text}");
+        assert!(bypass.contains("nocache fresh") && bypass.contains(r#""cache_hit":false"#), "{bypass}");
     }
 
     #[test]
     fn http_query_ask_cache_invalidates_on_source_mutation() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["before mutation", "after mutation"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        server
-            .runtime
-            .execute_query("CREATE TABLE incidents (id INTEGER, notes TEXT)")
-            .expect("create incidents");
-        server
-            .runtime
-            .execute_query("INSERT INTO incidents (id, notes) VALUES (1, 'login failed FDD-1')")
-            .expect("insert incident");
-
-        let query =
-            br#"{"query": "ASK 'login failed FDD-1' STRICT OFF CACHE TTL '5m' LIMIT 1 MIN_SCORE 0"}"#;
-        let first = server.handle_query(query.to_vec());
-        assert_eq!(first.status, 200, "{}", body_str(&first));
-        let second = server.handle_query(query.to_vec());
-        assert_eq!(second.status, 200, "{}", body_str(&second));
+        let stub = MockOpenAiStub::sequence(vec!["before mutation", "after mutation"]);
+        let env = AskTestEnv::with_openai(stub.addr(), true);
+        exec_all(&env.server, &["CREATE TABLE incidents (id INTEGER, notes TEXT)", "INSERT INTO incidents (id, notes) VALUES (1, 'login failed FDD-1')"]);
+        let q = r#"{"query": "ASK 'login failed FDD-1' STRICT OFF CACHE TTL '5m' LIMIT 1 MIN_SCORE 0"}"#;
+        query_status(&env.server, q, 200);
+        assert!(query_status(&env.server, q, 200).contains(r#""cache_hit":true"#));
         assert_eq!(stub.request_count(), 1);
-        assert!(body_str(&second).contains(r#""cache_hit":true"#));
-
-        server
-            .runtime
-            .execute_query("INSERT INTO incidents (id, notes) VALUES (2, 'login failed FDD-2')")
-            .expect("mutate incidents");
-        let third = server.handle_query(query.to_vec());
-        assert_eq!(third.status, 200, "{}", body_str(&third));
+        exec_all(&env.server, &["INSERT INTO incidents (id, notes) VALUES (2, 'login failed FDD-2')"]);
+        let third = query_status(&env.server, q, 200);
         assert_eq!(stub.request_count(), 2);
-        let text = body_str(&third);
-        assert!(text.contains("after mutation"), "{text}");
-        assert!(text.contains(r#""cache_hit":false"#), "{text}");
+        assert!(third.contains("after mutation") && third.contains(r#""cache_hit":false"#), "{third}");
     }
 
     #[test]
     fn http_query_ask_retries_once_when_strict_citation_is_invalid() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["first invalid [^1]", "retry ok"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
+        let stub = MockOpenAiStub::sequence(vec!["first invalid [^1]", "retry ok"]);
+        let env = AskTestEnv::with_openai(stub.addr(), true);
+        let text = query_status(&env.server, r#"{"query": "ASK 'why did login fail?'"}"#, 200);
         assert_eq!(stub.request_count(), 2);
-        let text = body_str(&r);
         assert!(text.contains("retry ok"), "{text}");
     }
 
     #[test]
     fn http_query_ask_retry_exhaustion_returns_422_validation_errors() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["first invalid [^1]", "still invalid [^1]"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
-        assert_eq!(r.status, 422, "{}", body_str(&r));
+        let stub = MockOpenAiStub::sequence(vec!["first invalid [^1]", "still invalid [^1]"]);
+        let env = AskTestEnv::with_openai(stub.addr(), true);
+        let text = query_status(&env.server, r#"{"query": "ASK 'why did login fail?'"}"#, 422);
         assert_eq!(stub.request_count(), 2);
-        let text = body_str(&r);
-        assert!(text.contains(r#""validation""#), "{text}");
-        assert!(text.contains(r#""ok":false"#), "{text}");
-        assert!(text.contains(r#""errors""#), "{text}");
-        assert!(text.contains("out_of_range"), "{text}");
+        for needle in [r#""validation""#, r#""ok":false"#, r#""errors""#, "out_of_range"] {
+            assert!(text.contains(needle), "{text}");
+        }
     }
 
     #[test]
     fn http_query_ask_strict_off_surfaces_warning_without_retry() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["lenient invalid [^1]"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-
-        let r =
-            server.handle_query(br#"{"query": "ASK 'why did login fail?' STRICT OFF"}"#.to_vec());
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
+        let stub = MockOpenAiStub::sequence(vec!["lenient invalid [^1]"]);
+        let env = AskTestEnv::with_openai(stub.addr(), true);
+        let text = query_status(&env.server, r#"{"query": "ASK 'why did login fail?' STRICT OFF"}"#, 200);
         assert_eq!(stub.request_count(), 1);
-        let text = body_str(&r);
-        assert!(text.contains("lenient invalid"), "{text}");
-        assert!(text.contains(r#""warnings""#), "{text}");
-        assert!(text.contains("out_of_range"), "{text}");
+        assert!(text.contains("lenient invalid") && text.contains(r#""warnings""#) && text.contains("out_of_range"), "{text}");
     }
 
     #[test]
     fn http_query_ask_strict_falls_back_for_non_citing_provider() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["ollama invalid [^1]"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OLLAMA_API_BASE", &format!("http://{}", stub.addr()));
-
+        let _lock = ASK_ENV_LOCK.lock().expect("env lock");
+        let stub = MockOpenAiStub::sequence(vec!["ollama invalid [^1]"]);
+        let _api_base = EnvVarGuard::set("REDDB_OLLAMA_API_BASE", &format!("http://{}", stub.addr()));
         let server = make_server();
-        server
-            .runtime
-            .execute_query("SET CONFIG ai.ask.planner = false")
-            .expect("retrieval-only ASK");
-        server
-            .runtime
-            .execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
-            .expect("disable transport retries");
-
-        let r =
-            server.handle_query(br#"{"query": "ASK 'why did login fail?' USING ollama"}"#.to_vec());
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
+        exec_all(&server, &["SET CONFIG ai.ask.planner = false", "SET CONFIG runtime.ai.transport_retry_max_attempts = 1"]);
+        let text = query_status(&server, r#"{"query": "ASK 'why did login fail?' USING ollama"}"#, 200);
         assert_eq!(stub.request_count(), 1);
-        let text = body_str(&r);
-        assert!(text.contains("ollama invalid"), "{text}");
-        assert!(text.contains(r#""mode":"lenient""#), "{text}");
-        assert!(text.contains("mode_fallback"), "{text}");
-        assert!(text.contains("out_of_range"), "{text}");
+        for needle in ["ollama invalid", r#""mode":"lenient""#, "mode_fallback", "out_of_range"] {
+            assert!(text.contains(needle), "{text}");
+        }
     }
 
     #[test]
     fn http_query_ask_capability_setting_can_downgrade_provider() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["override invalid [^1]"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        server
-            .runtime
-            .execute_query(
-                "SET CONFIG ask.providers.capabilities.openai.supports_citations = false",
-            )
-            .expect("set provider capability override");
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
+        let stub = MockOpenAiStub::sequence(vec!["override invalid [^1]"]);
+        let env = AskTestEnv::with_openai(stub.addr(), true);
+        exec_all(&env.server, &["SET CONFIG ask.providers.capabilities.openai.supports_citations = false"]);
+        let text = query_status(&env.server, r#"{"query": "ASK 'why did login fail?'"}"#, 200);
         assert_eq!(stub.request_count(), 1);
-        let text = body_str(&r);
-        assert!(text.contains("override invalid"), "{text}");
-        assert!(text.contains(r#""mode":"lenient""#), "{text}");
-        assert!(text.contains("mode_fallback"), "{text}");
+        assert!(text.contains("override invalid") && text.contains(r#""mode":"lenient""#) && text.contains("mode_fallback"), "{text}");
     }
 
     #[test]
     fn http_query_ask_using_provider_list_fails_over_to_second_provider() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let groq = StatusOpenAiStub::start(502, "groq unavailable", None);
-        let openai = StatusOpenAiStub::start(200, "", Some("openai answered"));
-        let _groq_api_base =
-            EnvVarGuard::set("REDDB_GROQ_API_BASE", &format!("http://{}", groq.addr()));
-        let _openai_api_base = EnvVarGuard::set(
-            "REDDB_OPENAI_API_BASE",
-            &format!("http://{}", openai.addr()),
-        );
-        let _groq_api_key = EnvVarGuard::unset("REDDB_GROQ_API_KEY");
-        let _openai_api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        // Legacy plaintext config path removed (#1745); provision via env.
-        std::env::set_var("REDDB_GROQ_API_KEY", "sk-groq");
-
-        let r = server.handle_query(
-            br#"{"query": "ASK 'why did login fail?' USING 'groq,openai' TEMPERATURE 0.7 SEED 42"}"#.to_vec(),
-        );
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
-        assert_eq!(groq.request_count(), 1);
-        assert_eq!(openai.request_count(), 1);
+        let groq = MockOpenAiStub::status(502, "groq unavailable", None);
+        let openai = MockOpenAiStub::status(200, "", Some("openai answered"));
+        let env = AskTestEnv::with_groq_and_openai(groq.addr(), openai.addr());
+        let text = query_status(&env.server, r#"{"query": "ASK 'why did login fail?' USING 'groq,openai' TEMPERATURE 0.7 SEED 42"}"#, 200);
+        assert_eq!((groq.request_count(), openai.request_count()), (1, 1));
         for body in [groq.request_body(0), openai.request_body(0)] {
-            let payload = body.split("\r\n\r\n").nth(1).expect("request payload");
-            let parsed: crate::json::Value =
-                crate::json::from_str(payload).expect("request payload json");
-            let temperature = parsed
-                .get("temperature")
-                .and_then(crate::json::Value::as_f64)
-                .expect("temperature");
-            assert!((temperature - 0.7).abs() < 0.000_001, "{body}");
-            assert_eq!(
-                parsed.get("seed").and_then(crate::json::Value::as_u64),
-                Some(42)
-            );
+            let parsed: crate::json::Value = crate::json::from_str(body.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert!((parsed["temperature"].as_f64().unwrap() - 0.7).abs() < 0.000_001, "{body}");
+            assert_eq!(parsed["seed"].as_u64(), Some(42));
         }
-        let text = body_str(&r);
-        assert!(text.contains("openai answered"), "{text}");
-        assert!(text.contains(r#""provider":"openai""#), "{text}");
-        let rows = ask_audit_rows(&server);
+        assert!(text.contains("openai answered") && text.contains(r#""provider":"openai""#), "{text}");
+        let rows = ask_audit_rows(&env.server);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["provider"], crate::json!("openai"));
-        let audit_temperature = rows[0]["temperature"].as_f64().expect("audit temperature");
-        assert!((audit_temperature - 0.7).abs() < 0.000_001);
+        assert!((rows[0]["temperature"].as_f64().unwrap() - 0.7).abs() < 0.000_001);
         assert_eq!(rows[0]["seed"], crate::json::Value::Integer(42));
     }
 
     #[test]
     fn http_query_ask_global_provider_fallback_is_used_when_query_has_no_using() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let groq = StatusOpenAiStub::start(502, "groq unavailable", None);
-        let openai = StatusOpenAiStub::start(200, "", Some("global fallback answered"));
-        let _groq_api_base =
-            EnvVarGuard::set("REDDB_GROQ_API_BASE", &format!("http://{}", groq.addr()));
-        let _openai_api_base = EnvVarGuard::set(
-            "REDDB_OPENAI_API_BASE",
-            &format!("http://{}", openai.addr()),
-        );
-        let _groq_api_key = EnvVarGuard::unset("REDDB_GROQ_API_KEY");
-        let _openai_api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        // Legacy plaintext config path removed (#1745); provision via env.
-        std::env::set_var("REDDB_GROQ_API_KEY", "sk-groq");
-        server
-            .runtime
-            .execute_query("SET CONFIG ask.providers.fallback = 'groq,openai'")
-            .expect("set fallback list");
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
-        assert_eq!(groq.request_count(), 1);
-        assert_eq!(openai.request_count(), 1);
-        let text = body_str(&r);
-        assert!(text.contains("global fallback answered"), "{text}");
-        assert!(text.contains(r#""provider":"openai""#), "{text}");
+        let groq = MockOpenAiStub::status(502, "groq unavailable", None);
+        let openai = MockOpenAiStub::status(200, "", Some("global fallback answered"));
+        let env = AskTestEnv::with_groq_and_openai(groq.addr(), openai.addr());
+        exec_all(&env.server, &["SET CONFIG ask.providers.fallback = 'groq,openai'"]);
+        let text = query_status(&env.server, r#"{"query": "ASK 'why did login fail?'"}"#, 200);
+        assert_eq!((groq.request_count(), openai.request_count()), (1, 1));
+        assert!(text.contains("global fallback answered") && text.contains(r#""provider":"openai""#), "{text}");
     }
 
     #[test]
     fn http_query_ask_all_retryable_providers_failed_returns_503_with_attempts() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let groq = StatusOpenAiStub::start(502, "groq unavailable", None);
-        let openai = StatusOpenAiStub::start(503, "openai unavailable", None);
-        let _groq_api_base =
-            EnvVarGuard::set("REDDB_GROQ_API_BASE", &format!("http://{}", groq.addr()));
-        let _openai_api_base = EnvVarGuard::set(
-            "REDDB_OPENAI_API_BASE",
-            &format!("http://{}", openai.addr()),
-        );
-        let _groq_api_key = EnvVarGuard::unset("REDDB_GROQ_API_KEY");
-        let _openai_api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        // Legacy plaintext config path removed (#1745); provision via env.
-        std::env::set_var("REDDB_GROQ_API_KEY", "sk-groq");
-
-        let r = server.handle_query(
-            br#"{"query": "ASK 'why did login fail?' USING 'groq,openai'"}"#.to_vec(),
-        );
-
-        assert_eq!(r.status, 503, "{}", body_str(&r));
-        assert_eq!(groq.request_count(), 1);
-        assert_eq!(openai.request_count(), 1);
-        let text = body_str(&r);
-        assert!(text.contains("ask_provider_failover_exhausted"), "{text}");
-        assert!(text.contains("groq"), "{text}");
-        assert!(text.contains("openai"), "{text}");
-        assert!(text.contains("502"), "{text}");
-        assert!(text.contains("503"), "{text}");
+        let groq = MockOpenAiStub::status(502, "groq unavailable", None);
+        let openai = MockOpenAiStub::status(503, "openai unavailable", None);
+        let env = AskTestEnv::with_groq_and_openai(groq.addr(), openai.addr());
+        let text = query_status(&env.server, r#"{"query": "ASK 'why did login fail?' USING 'groq,openai'"}"#, 503);
+        assert_eq!((groq.request_count(), openai.request_count()), (1, 1));
+        for needle in ["ask_provider_failover_exhausted", "groq", "openai", "502", "503"] {
+            assert!(text.contains(needle), "{text}");
+        }
     }
 
     #[test]
     fn http_query_ask_stream_returns_ordered_sse_frames() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = StreamingOpenAiStub::start(vec!["streamed ", "answer"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?' STREAM"}"#.to_vec());
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
-        assert_eq!(r.content_type, "text/event-stream");
-        assert_eq!(stub.request_count(), 1);
+        let stub = MockOpenAiStub::streaming(vec!["streamed ", "answer"], None);
+        let env = AskTestEnv::with_openai(stub.addr(), true);
+        let r = env.server.handle_query(br#"{"query": "ASK 'why did login fail?' STREAM"}"#.to_vec());
         let text = body_str(&r);
-        let sources_pos = text.find("event: sources\n").expect("sources frame");
-        let token_pos = text
-            .find("event: answer_token\n")
-            .expect("answer_token frame");
-        let validation_pos = text.find("event: validation\n").expect("validation frame");
-        assert!(sources_pos < token_pos, "{text}");
-        assert!(token_pos < validation_pos, "{text}");
-        assert!(text.contains(r#"data: {"sources_flat":[]}"#), "{text}");
-        assert!(text.contains(r#"data: {"text":"streamed "}"#), "{text}");
-        assert!(text.contains(r#"data: {"text":"answer"}"#), "{text}");
-        assert_eq!(text.matches("event: answer_token\n").count(), 2, "{text}");
-        assert_eq!(text.matches("event: validation\n").count(), 1, "{text}");
-        assert!(text.contains(r#""audit":{"cache_hit":false"#), "{text}");
-        assert!(text.contains(r#""ok":true"#), "{text}");
-        assert!(!text.contains("event: error\n"), "{text}");
-        assert_eq!(ask_audit_rows(&server).len(), 1);
+        assert_eq!((r.status, r.content_type), (200, "text/event-stream"));
+        assert_eq!(stub.request_count(), 1);
+        let sources = text.find("event: sources\n").expect("sources");
+        let token = text.find("event: answer_token\n").expect("answer_token");
+        let validation = text.find("event: validation\n").expect("validation");
+        assert!(sources < token && token < validation, "{text}");
+        for needle in [r#"data: {"sources_flat":[]}"#, r#"data: {"text":"streamed "}"#, r#"data: {"text":"answer"}"#, r#""audit":{"cache_hit":false"#, r#""ok":true"#] {
+            assert!(text.contains(needle), "{text}");
+        }
+        assert_eq!((text.matches("event: answer_token\n").count(), text.matches("event: validation\n").count()), (2, 1));
+        assert!(!text.contains("event: error\n"));
+        assert_eq!(ask_audit_rows(&env.server).len(), 1);
     }
 
     #[test]
     fn http_query_ask_stream_socket_uses_sse_without_content_length() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = StreamingOpenAiStub::start(vec!["streamed ", "answer"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        let listener = TcpListener::bind("127.0.0.1:0").expect("server bind");
-        let addr = listener.local_addr().expect("server addr");
-        let handle = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept request");
-            server.handle_connection(stream).expect("handle request");
-        });
-
-        let body = br#"{"query": "ASK 'why did login fail?' STREAM"}"#;
-        let request = format!(
-            "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            std::str::from_utf8(body).expect("utf8 body")
-        );
-        let mut client = TcpStream::connect(addr).expect("connect server");
-        client.write_all(request.as_bytes()).expect("write request");
-        client.shutdown(Shutdown::Write).expect("shutdown request");
-
+        let stub = MockOpenAiStub::streaming(vec!["streamed ", "answer"], None);
+        let env = AskTestEnv::with_openai(stub.addr(), true);
+        let (mut client, handle) = spawn_raw_http_post(env.server.clone(), r#"{"query": "ASK 'why did login fail?' STREAM"}"#);
         let mut response = String::new();
         client.read_to_string(&mut response).expect("read response");
         handle.join().expect("server thread");
-
         assert_eq!(stub.request_count(), 1);
         let (headers, body) = response.split_once("\r\n\r\n").expect("http response");
-        let lower_headers = headers.to_ascii_lowercase();
-        assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
-        assert!(
-            lower_headers.contains("content-type: text/event-stream"),
-            "{headers}"
-        );
-        assert!(
-            lower_headers.contains("cache-control: no-cache"),
-            "{headers}"
-        );
-        assert!(!lower_headers.contains("content-length:"), "{headers}");
-        assert!(body.contains(r#"data: {"text":"streamed "}"#), "{body}");
-        assert!(body.contains(r#"data: {"text":"answer"}"#), "{body}");
-        assert_eq!(body.matches("event: answer_token\n").count(), 2, "{body}");
-        assert_eq!(body.matches("event: validation\n").count(), 1, "{body}");
+        let lower = headers.to_ascii_lowercase();
+        assert!(headers.starts_with("HTTP/1.1 200 OK") && lower.contains("content-type: text/event-stream") && lower.contains("cache-control: no-cache") && !lower.contains("content-length:"), "{headers}");
+        assert!(body.contains(r#"data: {"text":"streamed "}"#) && body.contains(r#"data: {"text":"answer"}"#));
+        assert_eq!((body.matches("event: answer_token\n").count(), body.matches("event: validation\n").count()), (2, 1));
     }
 
     #[test]
     fn http_query_ask_stream_socket_flushes_provider_tokens_before_completion() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = StreamingOpenAiStub::start_delayed(
-            vec!["streamed ", "answer"],
-            Duration::from_millis(250),
-        );
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        let audit_server = server.clone();
-        let listener = TcpListener::bind("127.0.0.1:0").expect("server bind");
-        let addr = listener.local_addr().expect("server addr");
-        let handle = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept request");
-            server.handle_connection(stream).expect("handle request");
-        });
-
-        let body = br#"{"query": "ASK 'why did login fail?' STREAM STRICT OFF"}"#;
-        let request = format!(
-            "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            std::str::from_utf8(body).expect("utf8 body")
-        );
-        let mut client = TcpStream::connect(addr).expect("connect server");
-        client.write_all(request.as_bytes()).expect("write request");
-        client.shutdown(Shutdown::Write).expect("shutdown request");
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("set read timeout");
-
+        let stub = MockOpenAiStub::streaming(vec!["streamed ", "answer"], Some(Duration::from_millis(250)));
+        let env = AskTestEnv::with_openai(stub.addr(), true);
+        let (mut client, handle) = spawn_raw_http_post(env.server.clone(), r#"{"query": "ASK 'why did login fail?' STREAM STRICT OFF"}"#);
+        client.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
         let mut response = String::new();
         read_until_contains(&mut client, &mut response, r#"data: {"text":"streamed "}"#);
-        assert!(response.contains("event: sources\n"), "{response}");
-        assert!(
-            response.contains(r#"data: {"text":"streamed "}"#),
-            "{response}"
-        );
-        assert!(
-            !response.contains(r#"data: {"text":"answer"}"#),
-            "{response}"
-        );
-        assert!(!response.contains("event: validation\n"), "{response}");
-
+        assert!(response.contains("event: sources\n") && response.contains(r#"data: {"text":"streamed "}"#) && !response.contains(r#"data: {"text":"answer"}"#) && !response.contains("event: validation\n"), "{response}");
         client.read_to_string(&mut response).expect("read response");
         handle.join().expect("server thread");
-
         assert_eq!(stub.request_count(), 1);
-        assert!(
-            response.contains(r#"data: {"text":"answer"}"#),
-            "{response}"
-        );
-        assert_eq!(
-            response.matches("event: answer_token\n").count(),
-            2,
-            "{response}"
-        );
-        assert_eq!(
-            response.matches("event: validation\n").count(),
-            1,
-            "{response}"
-        );
-        assert_eq!(ask_audit_rows(&audit_server).len(), 1);
+        assert!(response.contains(r#"data: {"text":"answer"}"#));
+        assert_eq!((response.matches("event: answer_token\n").count(), response.matches("event: validation\n").count()), (2, 1));
+        assert_eq!(ask_audit_rows(&env.server).len(), 1);
     }
 
     #[test]
     fn http_query_ask_stream_midstream_cost_guard_emits_error_after_partial_token() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = StreamingOpenAiStub::start(vec!["abcd", "efgh"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        server
-            .runtime
-            .execute_query("SET CONFIG ask.max_completion_tokens = 1")
-            .expect("set completion guard");
-        let listener = TcpListener::bind("127.0.0.1:0").expect("server bind");
-        let addr = listener.local_addr().expect("server addr");
-        let handle = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept request");
-            server.handle_connection(stream).expect("handle request");
-        });
-
-        let body = br#"{"query": "ASK 'why did login fail?' STREAM STRICT OFF"}"#;
-        let request = format!(
-            "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            std::str::from_utf8(body).expect("utf8 body")
-        );
-        let mut client = TcpStream::connect(addr).expect("connect server");
-        client.write_all(request.as_bytes()).expect("write request");
-        client.shutdown(Shutdown::Write).expect("shutdown request");
-
+        let stub = MockOpenAiStub::streaming(vec!["abcd", "efgh"], None);
+        let env = AskTestEnv::with_openai(stub.addr(), true);
+        exec_all(&env.server, &["SET CONFIG ask.max_completion_tokens = 1"]);
+        let (mut client, handle) = spawn_raw_http_post(env.server.clone(), r#"{"query": "ASK 'why did login fail?' STREAM STRICT OFF"}"#);
         let mut response = String::new();
         client.read_to_string(&mut response).expect("read response");
         handle.join().expect("server thread");
-
         assert_eq!(stub.request_count(), 1);
-        assert!(response.contains("event: sources\n"), "{response}");
-        assert!(response.contains(r#"data: {"text":"abcd"}"#), "{response}");
-        assert!(!response.contains(r#"data: {"text":"efgh"}"#), "{response}");
-        assert!(response.contains("event: error\n"), "{response}");
-        assert!(response.contains(r#""code":413"#), "{response}");
-        assert!(response.contains("max_completion_tokens"), "{response}");
-        assert!(!response.contains("event: validation\n"), "{response}");
+        for needle in ["event: sources\n", r#"data: {"text":"abcd"}"#, "event: error\n", r#""code":413"#, "max_completion_tokens"] {
+            assert!(response.contains(needle), "{response}");
+        }
+        assert!(!response.contains(r#"data: {"text":"efgh"}"#) && !response.contains("event: validation\n"));
     }
 
     #[test]
     fn http_query_ask_stream_cost_guard_returns_sse_error_frame() {
         let server = make_server();
-        server
-            .runtime
-            .execute_query("SET CONFIG ask.max_prompt_tokens = 1")
-            .expect("set prompt guard");
-
+        exec_all(&server, &["SET CONFIG ask.max_prompt_tokens = 1"]);
         let r = server.handle_query(br#"{"query": "ASK 'why did login fail?' STREAM"}"#.to_vec());
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
-        assert_eq!(r.content_type, "text/event-stream");
         let text = body_str(&r);
-        assert!(text.starts_with("event: error\n"), "{text}");
-        assert!(text.contains(r#""code":413"#), "{text}");
-        assert!(text.contains("max_prompt_tokens"), "{text}");
-        assert!(!text.contains("event: validation\n"), "{text}");
+        assert_eq!((r.status, r.content_type), (200, "text/event-stream"));
+        assert!(text.starts_with("event: error\n") && text.contains(r#""code":413"#) && text.contains("max_prompt_tokens") && !text.contains("event: validation\n"), "{text}");
     }
 
     #[test]
     fn http_query_explain_ask_returns_plan_without_llm_call() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["should not be called"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        server
-            .runtime
-            .execute_query("SET CONFIG ai.ask.planner = false")
-            .expect("retrieval-only ASK");
-        assert_eq!(
-            server
-                .handle_query(br#"{"query": "CREATE TABLE incidents (body TEXT)"}"#.to_vec())
-                .status,
-            200
-        );
-        assert_eq!(
-            server
-                .handle_query(
-                    br#"{"query": "INSERT INTO incidents (body) VALUES ('login failed FDD-12313')"}"#.to_vec(),
-                )
-                .status,
-            200
-        );
-
-        let r = server.handle_query(
-            br#"{"query": "EXPLAIN ASK 'incidents FDD-12313' USING openai LIMIT 3 MIN_SCORE 0.7 DEPTH 2"}"#.to_vec(),
-        );
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
+        let stub = MockOpenAiStub::sequence(vec!["should not be called"]);
+        let env = AskTestEnv::with_openai(stub.addr(), false);
+        exec_all(&env.server, &["SET CONFIG ai.ask.planner = false"]);
+        query_status(&env.server, r#"{"query": "CREATE TABLE incidents (body TEXT)"}"#, 200);
+        query_status(&env.server, r#"{"query": "INSERT INTO incidents (body) VALUES ('login failed FDD-12313')"}"#, 200);
+        let text = query_status(&env.server, r#"{"query": "EXPLAIN ASK 'incidents FDD-12313' USING openai LIMIT 3 MIN_SCORE 0.7 DEPTH 2"}"#, 200);
         assert_eq!(stub.request_count(), 0);
-        let text = body_str(&r);
-        assert!(text.contains(r#""statement":"explain_ask""#), "{text}");
-        assert!(text.contains(r#""retrieval""#), "{text}");
-        assert!(text.contains(r#""bucket":"bm25""#), "{text}");
-        assert!(text.contains(r#""bucket":"vector""#), "{text}");
-        assert!(text.contains(r#""bucket":"graph""#), "{text}");
-        assert!(text.contains(r#""limit":3"#), "{text}");
-        assert!(text.contains(r#""depth":2"#), "{text}");
-        assert!(text.contains(r#""provider":{"model":"#), "{text}");
-        assert!(text.contains(r#""name":"openai""#), "{text}");
-        assert!(text.contains(r#""prompt_tokens""#), "{text}");
-        assert!(text.contains("reddb:incidents/"), "{text}");
-        assert!(!text.contains("should not be called"), "{text}");
-    }
-
-    fn configure_ask_stub_runtime(server: &RedDBServer) {
-        server
-            .runtime
-            .execute_query("SET CONFIG ai.ask.planner = false")
-            .expect("exercise retrieval-only ASK");
-        server
-            .runtime
-            .execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
-            .expect("disable transport retries");
-        // Provision the credential via the env fallback. The legacy plaintext
-        // config path was removed (#1745); callers hold ASK_ENV_LOCK and an
-        // EnvVarGuard for this var, so the value is scoped to the test.
-        std::env::set_var("REDDB_OPENAI_API_KEY", "sk-test");
+        for needle in [
+            r#""statement":"explain_ask""#, r#""retrieval""#, r#""bucket":"bm25""#,
+            r#""bucket":"vector""#, r#""bucket":"graph""#, r#""limit":3"#, r#""depth":2"#,
+            r#""provider":{"model":"#, r#""name":"openai""#, r#""prompt_tokens""#, "reddb:incidents/",
+        ] {
+            assert!(text.contains(needle), "{text}");
+        }
+        assert!(!text.contains("should not be called"));
     }
 
     fn ask_audit_rows(server: &RedDBServer) -> Vec<BTreeMap<String, crate::json::Value>> {
-        let manager = server
+        server
             .runtime
             .db()
             .store()
             .get_collection("red.ask.audit")
-            .expect("red.ask.audit collection");
-        manager
-            .query_all(|entity| entity.data.as_row().is_some())
+            .expect("red.ask.audit collection")
+            .query_all(|e| e.data.as_row().is_some())
             .into_iter()
-            .map(|entity| {
-                let row = entity.data.as_row().expect("audit row");
-                row.iter_fields()
-                    .map(|(key, value)| {
-                        (
-                            key.to_string(),
-                            crate::presentation::entity_json::storage_value_to_json(value),
-                        )
-                    })
+            .map(|e| {
+                e.data
+                    .as_row()
+                    .unwrap()
+                    .iter_fields()
+                    .map(|(k, v)| (k.to_string(), crate::presentation::entity_json::storage_value_to_json(v)))
                     .collect()
             })
             .collect()
@@ -4127,7 +3262,6 @@ mod tests {
             std::env::set_var(name, value);
             Self { name, previous }
         }
-
         fn unset(name: &'static str) -> Self {
             let previous = std::env::var(name).ok();
             std::env::remove_var(name);
@@ -4137,395 +3271,77 @@ mod tests {
 
     impl Drop for EnvVarGuard {
         fn drop(&mut self) {
-            if let Some(value) = &self.previous {
-                std::env::set_var(self.name, value);
-            } else {
-                std::env::remove_var(self.name);
+            match &self.previous {
+                Some(v) => std::env::set_var(self.name, v),
+                None => std::env::remove_var(self.name),
             }
         }
     }
 
-    struct SlowOpenAiStub {
+    struct MockOpenAiStub {
         addr: SocketAddr,
         shutdown: Arc<AtomicBool>,
-        handle: Option<JoinHandle<()>>,
-    }
-
-    impl SlowOpenAiStub {
-        fn start(delay: Duration) -> Self {
-            Self::start_with_completion(delay, 3)
-        }
-
-        fn start_with_completion(delay: Duration, completion_tokens: u64) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let addr = listener.local_addr().expect("local addr");
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let server_shutdown = Arc::clone(&shutdown);
-            let handle = thread::spawn(move || {
-                while !server_shutdown.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            read_stub_request(&mut stream);
-                            thread::sleep(delay);
-                            write_openai_response(&mut stream, completion_tokens);
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-
-            Self {
-                addr,
-                shutdown,
-                handle: Some(handle),
-            }
-        }
-
-        fn addr(&self) -> SocketAddr {
-            self.addr
-        }
-    }
-
-    impl Drop for SlowOpenAiStub {
-        fn drop(&mut self) {
-            self.shutdown.store(true, Ordering::Relaxed);
-            let _ = TcpStream::connect(self.addr);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    fn read_stub_request(stream: &mut TcpStream) {
-        let _ = read_stub_request_text(stream);
-    }
-
-    fn read_stub_request_text(stream: &mut TcpStream) -> String {
-        stream
-            .set_nonblocking(false)
-            .expect("blocking mock request");
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-        let mut out = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        loop {
-            match stream.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(n) => {
-                    out.extend_from_slice(&buffer[..n]);
-                    if out.len() > 256 * 1024 {
-                        break;
-                    }
-                }
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::WouldBlock
-                        || err.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    break
-                }
-                Err(_) => break,
-            }
-        }
-        String::from_utf8_lossy(&out).to_string()
-    }
-
-    fn write_openai_response(stream: &mut TcpStream, completion_tokens: u64) {
-        let total_tokens = 12 + completion_tokens;
-        let body = format!(
-            r#"{{"model":"test-model","choices":[{{"message":{{"content":"login failed [^1]"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":12,"completion_tokens":{completion_tokens},"total_tokens":{total_tokens}}}}}"#
-        );
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write stub response");
-    }
-
-    fn read_until_contains(stream: &mut TcpStream, out: &mut String, needle: &str) {
-        let mut buffer = [0_u8; 256];
-        while !out.contains(needle) {
-            let read = stream.read(&mut buffer).expect("read response chunk");
-            assert!(read > 0, "connection closed before {needle}: {out}");
-            out.push_str(std::str::from_utf8(&buffer[..read]).expect("utf8 response"));
-        }
-    }
-
-    struct SequenceOpenAiStub {
-        addr: SocketAddr,
-        shutdown: Arc<AtomicBool>,
-        requests: Arc<std::sync::atomic::AtomicUsize>,
-        handle: Option<JoinHandle<()>>,
-    }
-
-    impl SequenceOpenAiStub {
-        fn start(outputs: Vec<&'static str>) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let addr = listener.local_addr().expect("local addr");
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let server_shutdown = Arc::clone(&shutdown);
-            let server_requests = Arc::clone(&requests);
-            let handle = thread::spawn(move || {
-                while !server_shutdown.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            read_stub_request(&mut stream);
-                            let index = server_requests.fetch_add(1, Ordering::Relaxed);
-                            let output = outputs
-                                .get(index)
-                                .or_else(|| outputs.last())
-                                .copied()
-                                .unwrap_or("");
-                            write_openai_text_response(&mut stream, output);
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-
-            Self {
-                addr,
-                shutdown,
-                requests,
-                handle: Some(handle),
-            }
-        }
-
-        fn addr(&self) -> SocketAddr {
-            self.addr
-        }
-
-        fn request_count(&self) -> usize {
-            self.requests.load(Ordering::Relaxed)
-        }
-    }
-
-    impl Drop for SequenceOpenAiStub {
-        fn drop(&mut self) {
-            self.shutdown.store(true, Ordering::Relaxed);
-            let _ = TcpStream::connect(self.addr);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    struct StreamingOpenAiStub {
-        addr: SocketAddr,
-        shutdown: Arc<AtomicBool>,
-        requests: Arc<std::sync::atomic::AtomicUsize>,
-        handle: Option<JoinHandle<()>>,
-    }
-
-    impl StreamingOpenAiStub {
-        fn start(chunks: Vec<&'static str>) -> Self {
-            Self::start_with_delay(chunks, None)
-        }
-
-        fn start_delayed(chunks: Vec<&'static str>, delay_between_chunks: Duration) -> Self {
-            Self::start_with_delay(chunks, Some(delay_between_chunks))
-        }
-
-        fn start_with_delay(
-            chunks: Vec<&'static str>,
-            delay_between_chunks: Option<Duration>,
-        ) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let addr = listener.local_addr().expect("local addr");
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let server_shutdown = Arc::clone(&shutdown);
-            let server_requests = Arc::clone(&requests);
-            let handle = thread::spawn(move || {
-                while !server_shutdown.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            read_stub_request(&mut stream);
-                            server_requests.fetch_add(1, Ordering::Relaxed);
-                            write_openai_streaming_response(
-                                &mut stream,
-                                &chunks,
-                                delay_between_chunks,
-                            );
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-
-            Self {
-                addr,
-                shutdown,
-                requests,
-                handle: Some(handle),
-            }
-        }
-
-        fn addr(&self) -> SocketAddr {
-            self.addr
-        }
-
-        fn request_count(&self) -> usize {
-            self.requests.load(Ordering::Relaxed)
-        }
-    }
-
-    impl Drop for StreamingOpenAiStub {
-        fn drop(&mut self) {
-            self.shutdown.store(true, Ordering::Relaxed);
-            let _ = TcpStream::connect(self.addr);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    fn write_openai_text_response(stream: &mut TcpStream, output: &str) {
-        let escaped = output.replace('\\', "\\\\").replace('"', "\\\"");
-        let body = format!(
-            r#"{{"model":"test-model","choices":[{{"message":{{"content":"{escaped}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}}}"#
-        );
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write stub response");
-        let _ = stream.shutdown(std::net::Shutdown::Write);
-        let _ = stream.read(&mut [0u8; 1]);
-    }
-
-    fn write_openai_streaming_response(
-        stream: &mut TcpStream,
-        chunks: &[&str],
-        delay_between_chunks: Option<Duration>,
-    ) {
-        if let Some(delay) = delay_between_chunks {
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
-                )
-                .expect("write stub streaming headers");
-            for chunk in chunks {
-                let escaped = chunk.replace('\\', "\\\\").replace('"', "\\\"");
-                let frame = format!(
-                    r#"data: {{"model":"test-model","choices":[{{"delta":{{"content":"{escaped}"}},"finish_reason":null}}]}}"#
-                );
-                stream
-                    .write_all(frame.as_bytes())
-                    .and_then(|_| stream.write_all(b"\n\n"))
-                    .and_then(|_| stream.flush())
-                    .expect("write delayed provider chunk");
-                thread::sleep(delay);
-            }
-            let usage = format!(
-                r#"data: {{"model":"test-model","choices":[{{"delta":{{}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":12,"completion_tokens":{},"total_tokens":{}}}}}"#,
-                chunks.len(),
-                12 + chunks.len()
-            );
-            stream
-                .write_all(usage.as_bytes())
-                .and_then(|_| stream.write_all(b"\n\ndata: [DONE]\n\n"))
-                .and_then(|_| stream.flush())
-                .expect("write delayed provider terminal chunk");
-            return;
-        }
-
-        let mut body = String::new();
-        for chunk in chunks {
-            let escaped = chunk.replace('\\', "\\\\").replace('"', "\\\"");
-            body.push_str(&format!(
-                r#"data: {{"model":"test-model","choices":[{{"delta":{{"content":"{escaped}"}},"finish_reason":null}}]}}"#
-            ));
-            body.push_str("\n\n");
-        }
-        body.push_str(&format!(
-            r#"data: {{"model":"test-model","choices":[{{"delta":{{}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":12,"completion_tokens":{},"total_tokens":{}}}}}"#,
-            chunks.len(),
-            12 + chunks.len()
-        ));
-        body.push_str("\n\ndata: [DONE]\n\n");
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write stub streaming response");
-    }
-
-    struct StatusOpenAiStub {
-        addr: SocketAddr,
-        shutdown: Arc<AtomicBool>,
-        requests: Arc<std::sync::atomic::AtomicUsize>,
+        requests: Arc<AtomicUsize>,
         request_bodies: Arc<Mutex<Vec<String>>>,
         handle: Option<JoinHandle<()>>,
     }
 
-    impl StatusOpenAiStub {
-        fn start(status: u16, body: &'static str, output: Option<&'static str>) -> Self {
+    impl MockOpenAiStub {
+        fn start(mut respond: impl FnMut(&mut TcpStream, usize) + Send + 'static) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
+            listener.set_nonblocking(true).expect("nonblocking listener");
             let addr = listener.local_addr().expect("local addr");
             let shutdown = Arc::new(AtomicBool::new(false));
-            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let requests = Arc::new(AtomicUsize::new(0));
             let request_bodies = Arc::new(Mutex::new(Vec::new()));
-            let server_shutdown = Arc::clone(&shutdown);
-            let server_requests = Arc::clone(&requests);
-            let server_request_bodies = Arc::clone(&request_bodies);
+            let (s_down, s_reqs, s_bodies) = (Arc::clone(&shutdown), Arc::clone(&requests), Arc::clone(&request_bodies));
             let handle = thread::spawn(move || {
-                while !server_shutdown.load(Ordering::Relaxed) {
+                while !s_down.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let request_body = read_stub_request_text(&mut stream);
-                            server_requests.fetch_add(1, Ordering::Relaxed);
-                            server_request_bodies
-                                .lock()
-                                .expect("request bodies lock")
-                                .push(request_body);
-                            if let Some(output) = output {
-                                write_openai_text_response(&mut stream, output);
-                            } else {
-                                write_status_response(&mut stream, status, body);
-                            }
+                            let body = read_stub_request_text(&mut stream);
+                            let idx = s_reqs.fetch_add(1, Ordering::Relaxed);
+                            s_bodies.lock().expect("request bodies lock").push(body);
+                            respond(&mut stream, idx);
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(1));
-                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),
                         Err(_) => break,
                     }
                 }
             });
+            Self { addr, shutdown, requests, request_bodies, handle: Some(handle) }
+        }
 
-            Self {
-                addr,
-                shutdown,
-                requests,
-                request_bodies,
-                handle: Some(handle),
-            }
+        fn slow(delay: Duration, completion_tokens: u64) -> Self {
+            Self::start(move |stream, _| {
+                thread::sleep(delay);
+                write_openai_json(stream, "login failed [^1]", completion_tokens, false);
+            })
+        }
+
+        fn sequence(outputs: Vec<&'static str>) -> Self {
+            Self::start(move |stream, idx| {
+                let output = outputs.get(idx).or_else(|| outputs.last()).copied().unwrap_or("");
+                write_openai_json(stream, output, 3, true);
+            })
+        }
+
+        fn streaming(chunks: Vec<&'static str>, delay: Option<Duration>) -> Self {
+            Self::start(move |stream, _| write_openai_streaming_response(stream, &chunks, delay))
+        }
+
+        fn status(status: u16, body: &'static str, output: Option<&'static str>) -> Self {
+            Self::start(move |stream, _| {
+                if let Some(output) = output {
+                    write_openai_json(stream, output, 3, true);
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 {status} Test\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).expect("write stub response");
+                }
+            })
         }
 
         fn addr(&self) -> SocketAddr {
@@ -4537,16 +3353,11 @@ mod tests {
         }
 
         fn request_body(&self, index: usize) -> String {
-            self.request_bodies
-                .lock()
-                .expect("request bodies lock")
-                .get(index)
-                .cloned()
-                .unwrap_or_default()
+            self.request_bodies.lock().unwrap().get(index).cloned().unwrap_or_default()
         }
     }
 
-    impl Drop for StatusOpenAiStub {
+    impl Drop for MockOpenAiStub {
         fn drop(&mut self) {
             self.shutdown.store(true, Ordering::Relaxed);
             let _ = TcpStream::connect(self.addr);
@@ -4556,13 +3367,84 @@ mod tests {
         }
     }
 
-    fn write_status_response(stream: &mut TcpStream, status: u16, body: &str) {
-        let response = format!(
-            "HTTP/1.1 {status} Test\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+    fn read_stub_request_text(stream: &mut TcpStream) -> String {
+        stream.set_nonblocking(false).expect("blocking mock request");
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+        let (mut out, mut buffer) = (Vec::new(), [0_u8; 4096]);
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&buffer[..n]);
+                    if out.len() > 256 * 1024 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    fn write_openai_json(stream: &mut TcpStream, output: &str, completion_tokens: u64, drain: bool) {
+        let escaped = output.replace('\\', "\\\\").replace('"', "\\\"");
+        let total = 12 + completion_tokens;
+        let body = format!(
+            r#"{{"model":"test-model","choices":[{{"message":{{"content":"{escaped}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":12,"completion_tokens":{completion_tokens},"total_tokens":{total}}}}}"#
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write stub response");
+        stream.write_all(resp.as_bytes()).expect("write stub response");
+        if drain {
+            let _ = stream.shutdown(Shutdown::Write);
+            let _ = stream.read(&mut [0u8; 1]);
+        }
+    }
+
+    fn read_until_contains(stream: &mut TcpStream, out: &mut String, needle: &str) {
+        let mut buffer = [0_u8; 256];
+        while !out.contains(needle) {
+            let read = stream.read(&mut buffer).expect("read response chunk");
+            assert!(read > 0, "connection closed before {needle}: {out}");
+            out.push_str(std::str::from_utf8(&buffer[..read]).expect("utf8 response"));
+        }
+    }
+
+    fn write_openai_streaming_response(stream: &mut TcpStream, chunks: &[&str], delay: Option<Duration>) {
+        let frames: Vec<String> = chunks
+            .iter()
+            .map(|c| {
+                let escaped = c.replace('\\', "\\\\").replace('"', "\\\"");
+                format!(r#"data: {{"model":"test-model","choices":[{{"delta":{{"content":"{escaped}"}},"finish_reason":null}}]}}"#)
+            })
+            .collect();
+        let usage = format!(
+            r#"data: {{"model":"test-model","choices":[{{"delta":{{}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":12,"completion_tokens":{},"total_tokens":{}}}}}"#,
+            chunks.len(),
+            12 + chunks.len()
+        );
+        if let Some(delay) = delay {
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").unwrap();
+            for frame in &frames {
+                stream.write_all(frame.as_bytes()).and_then(|_| stream.write_all(b"\n\n")).and_then(|_| stream.flush()).unwrap();
+                thread::sleep(delay);
+            }
+            stream.write_all(usage.as_bytes()).and_then(|_| stream.write_all(b"\n\ndata: [DONE]\n\n")).and_then(|_| stream.flush()).unwrap();
+        } else {
+            let mut body = String::new();
+            for frame in &frames {
+                body.push_str(frame);
+                body.push_str("\n\n");
+            }
+            body.push_str(&usage);
+            body.push_str("\n\ndata: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write stub streaming response");
+        }
     }
 }

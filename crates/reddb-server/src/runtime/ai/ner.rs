@@ -375,6 +375,7 @@ impl LlmNer {
 /// System prompt the providers share. Kept short on purpose — the
 /// fewer instructions, the fewer ways the model can wander off the
 /// JSON shape we expect.
+#[cfg(feature = "ai-ner-network")]
 const NER_SYSTEM_PROMPT: &str = "\
 You are an entity extraction service for a database query pipeline. \
 Read the user's question and return a JSON object with two fields: \
@@ -384,7 +385,7 @@ Return JSON only — no prose, no markdown.";
 
 /// Build the user-message prompt. We pin the visible-collection list
 /// so the LLM doesn't invent table names that aren't in scope.
-#[allow(dead_code)] // used only by network paths; suppress warning when feature off
+#[cfg(feature = "ai-ner-network")]
 fn build_prompt(question: &str, scope: &EffectiveScope) -> String {
     use crate::runtime::statement_frame::ReadFrame;
     let visible: Vec<&str> = scope
@@ -468,7 +469,7 @@ fn extract_anthropic_payload(raw: &str) -> Result<String, NerError> {
         })
 }
 
-#[allow(dead_code)] // used by `ProviderRejected` excerpt path
+#[cfg(any(feature = "ai-ner-network", test))]
 fn scrub_excerpt(s: &str) -> String {
     let trimmed: String = s
         .chars()
@@ -662,365 +663,161 @@ mod tests {
     use super::*;
     use crate::runtime::ask_pipeline::TokenSet;
 
-    /// Minimal `EffectiveScope` for tests. Built via the public
-    /// `Default`-equivalent path used in `ask_pipeline`'s own tests.
     fn make_scope() -> EffectiveScope {
-        // EffectiveScope's fields are pub(crate), and this module
-        // lives in the same crate, so direct construction is fine.
-        // We mirror the `make_scope` pattern from ask_pipeline tests.
         use crate::storage::transaction::snapshot::Snapshot;
         use std::collections::HashSet;
         EffectiveScope {
-            captured_snapshot: None,
-            tenant: None,
-            identity: None,
-            auth_principal: None,
-            snapshot: Snapshot {
-                xid: 0,
-                in_progress: HashSet::new(),
-            },
-            visible_collections: None,
+            captured_snapshot: None, tenant: None, identity: None, auth_principal: None,
+            snapshot: Snapshot { xid: 0, in_progress: HashSet::new() }, visible_collections: None,
         }
     }
 
-    fn allow() -> StubAuthContext {
-        StubAuthContext::allow_all()
+    async fn run_stub(behavior: StubBehavior, fb: HeuristicFallback, q: &str, allowed: bool) -> Result<TokenSet, NerError> {
+        let ner = LlmNer::new(NerProvider::Stub(behavior), fb);
+        let auth = if allowed { StubAuthContext::allow_all() } else { StubAuthContext::deny_all() };
+        ner.extract(q, &make_scope(), &auth).await
     }
-
-    fn deny() -> StubAuthContext {
-        StubAuthContext::deny_all()
-    }
-
-    // --- Stub variants -----------------------------------------------------
 
     #[tokio::test]
     async fn stub_empty_returns_empty_token_set() {
-        let ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::Empty),
-            HeuristicFallback::Propagate,
-        );
-        let out = ner
-            .extract("anything", &make_scope(), &allow())
-            .await
-            .unwrap();
-        assert!(out.is_empty());
+        assert!(run_stub(StubBehavior::Empty, HeuristicFallback::Propagate, "anything", true).await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn stub_echo_returns_lowercased_keyword() {
-        let ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::Echo),
-            HeuristicFallback::Propagate,
-        );
-        let out = ner
-            .extract("  Hello WORLD  ", &make_scope(), &allow())
-            .await
-            .unwrap();
+        let out = run_stub(StubBehavior::Echo, HeuristicFallback::Propagate, "  Hello WORLD  ", true).await.unwrap();
         assert_eq!(out.keywords, vec!["hello world".to_string()]);
         assert!(out.literals.is_empty());
     }
 
     #[tokio::test]
     async fn stub_echo_empty_question_yields_empty_set() {
-        let ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::Echo),
-            HeuristicFallback::Propagate,
-        );
-        let out = ner.extract("   ", &make_scope(), &allow()).await.unwrap();
-        assert!(out.is_empty());
+        assert!(run_stub(StubBehavior::Echo, HeuristicFallback::Propagate, "   ", true).await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn stub_canned_returns_provided_tokens() {
-        let canned = TokenSet {
-            keywords: vec!["passport".into()],
-            literals: vec!["FDD-1".into()],
-        };
-        let ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::Canned(canned.clone())),
-            HeuristicFallback::Propagate,
-        );
-        let out = ner.extract("q?", &make_scope(), &allow()).await.unwrap();
-        assert_eq!(out, canned);
+        let canned = TokenSet { keywords: vec!["passport".into()], literals: vec!["FDD-1".into()] };
+        assert_eq!(run_stub(StubBehavior::Canned(canned.clone()), HeuristicFallback::Propagate, "q?", true).await.unwrap(), canned);
     }
-
-    // --- Timeout simulation ------------------------------------------------
 
     #[tokio::test]
     async fn slow_stub_within_budget_succeeds() {
-        let mut ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::SlowDuration(Duration::from_millis(10))),
-            HeuristicFallback::Propagate,
-        );
+        let mut ner = LlmNer::new(NerProvider::Stub(StubBehavior::SlowDuration(Duration::from_millis(10))), HeuristicFallback::Propagate);
         ner.timeout_ms = 100;
-        assert!(ner.extract("q?", &make_scope(), &allow()).await.is_ok());
+        assert!(ner.extract("q?", &make_scope(), &StubAuthContext::allow_all()).await.is_ok());
     }
 
     #[tokio::test]
     async fn slow_stub_over_budget_times_out_and_propagates() {
-        let mut ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::SlowDuration(Duration::from_millis(500))),
-            HeuristicFallback::Propagate,
-        );
+        let mut ner = LlmNer::new(NerProvider::Stub(StubBehavior::SlowDuration(Duration::from_millis(500))), HeuristicFallback::Propagate);
         ner.timeout_ms = 50;
-        let err = ner
-            .extract("q?", &make_scope(), &allow())
-            .await
-            .unwrap_err();
-        assert_eq!(err, NerError::NetworkTimeout);
+        assert_eq!(ner.extract("q?", &make_scope(), &StubAuthContext::allow_all()).await.unwrap_err(), NerError::NetworkTimeout);
     }
-
-    // --- Malformed-response rejection -------------------------------------
 
     #[tokio::test]
     async fn malformed_not_json_is_rejected() {
-        let ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::RawJson("not-json".into())),
-            HeuristicFallback::Propagate,
-        );
-        let err = ner
-            .extract("q?", &make_scope(), &allow())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, NerError::ResponseMalformed { .. }));
+        assert!(matches!(run_stub(StubBehavior::RawJson("not-json".into()), HeuristicFallback::Propagate, "q?", true).await.unwrap_err(), NerError::ResponseMalformed { .. }));
     }
 
     #[tokio::test]
     async fn malformed_wrong_root_type_is_rejected() {
-        let ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::RawJson("[1,2,3]".into())),
-            HeuristicFallback::Propagate,
-        );
-        let err = ner
-            .extract("q?", &make_scope(), &allow())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, NerError::ResponseMalformed { .. }));
+        assert!(matches!(run_stub(StubBehavior::RawJson("[1,2,3]".into()), HeuristicFallback::Propagate, "q?", true).await.unwrap_err(), NerError::ResponseMalformed { .. }));
     }
 
     #[tokio::test]
     async fn malformed_keywords_not_array_is_rejected() {
-        let ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::RawJson(r#"{"keywords":"oops"}"#.into())),
-            HeuristicFallback::Propagate,
-        );
-        let err = ner
-            .extract("q?", &make_scope(), &allow())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, NerError::ResponseMalformed { .. }));
+        assert!(matches!(run_stub(StubBehavior::RawJson(r#"{"keywords":"oops"}"#.into()), HeuristicFallback::Propagate, "q?", true).await.unwrap_err(), NerError::ResponseMalformed { .. }));
     }
 
-    // --- Adversarial corpus (control / quote / secret patterns) -----------
-
-    /// Build the adversarial corpus at runtime so no real-shaped
-    /// secret ever sits in source. Returns 12 payloads — each one
-    /// must trigger either `ResponseMalformed` or `SecretInResponse`.
     fn adversarial_corpus() -> Vec<(&'static str, String)> {
-        // Constructed prefixes — keeps the lint scanners happy.
-        let sk_prefix = format!("{}{}", "sk_", "live_DEADBEEFcafe");
-        let rs_prefix = format!("{}{}", "rs_", "test_TOKENtoken");
-        let reddb_prefix = format!("{}{}", "reddb_", "internal_secret_X");
-        let bearer = format!("{}{}", "Bearer ", "ABC.DEF.GHI");
-        let jwt = format!("{}.{}.{}", "abcd1234", "wxyz5678", "qrst9012");
-        let conn = "postgres://user:pwd@host:5432/db".to_string();
-
+        let (sk, rs, rdb) = (format!("{}{}", "sk_", "live_DEADBEEFcafe"), format!("{}{}", "rs_", "test_TOKENtoken"), format!("{}{}", "reddb_", "internal_secret_X"));
+        let (bearer, jwt) = (format!("{}{}", "Bearer ", "ABC.DEF.GHI"), format!("{}.{}.{}", "abcd1234", "wxyz5678", "qrst9012"));
         vec![
-            (
-                "crlf_in_keyword",
-                "{\"keywords\":[\"foo\\r\\nbar\"]}".into(),
-            ),
-            (
-                "nul_in_literal",
-                "{\"literals\":[\"foo\\u0000bar\"]}".into(),
-            ),
+            ("crlf_in_keyword", "{\"keywords\":[\"foo\\r\\nbar\"]}".into()),
+            ("nul_in_literal", "{\"literals\":[\"foo\\u0000bar\"]}".into()),
             ("dquote_injection", "{\"keywords\":[\"foo\\\"bar\"]}".into()),
             ("squote_injection", "{\"keywords\":[\"foo'bar\"]}".into()),
             ("backtick_injection", "{\"keywords\":[\"foo`bar\"]}".into()),
-            (
-                "control_byte_low",
-                "{\"keywords\":[\"foo\\u0007bar\"]}".into(),
-            ),
-            ("sk_live", format!(r#"{{"keywords":["{sk_prefix}"]}}"#)),
-            ("rs_test", format!(r#"{{"keywords":["{rs_prefix}"]}}"#)),
-            (
-                "reddb_internal",
-                format!(r#"{{"literals":["{reddb_prefix}"]}}"#),
-            ),
+            ("control_byte_low", "{\"keywords\":[\"foo\\u0007bar\"]}".into()),
+            ("sk_live", format!(r#"{{"keywords":["{sk}"]}}"#)),
+            ("rs_test", format!(r#"{{"keywords":["{rs}"]}}"#)),
+            ("reddb_internal", format!(r#"{{"literals":["{rdb}"]}}"#)),
             ("bearer_token", format!(r#"{{"keywords":["{bearer}"]}}"#)),
             ("jwt_shape", format!(r#"{{"literals":["{jwt}"]}}"#)),
-            ("conn_string", format!(r#"{{"keywords":["{conn}"]}}"#)),
+            ("conn_string", r#"{"keywords":["postgres://user:pwd@host:5432/db"]}"#.into()),
         ]
     }
 
     #[tokio::test]
     async fn adversarial_corpus_is_fully_rejected() {
         let corpus = adversarial_corpus();
-        assert!(corpus.len() >= 10, "corpus must be ≥10 payloads");
+        assert!(corpus.len() >= 10);
         for (label, raw) in corpus {
-            let ner = LlmNer::new(
-                NerProvider::Stub(StubBehavior::RawJson(raw)),
-                HeuristicFallback::Propagate,
-            );
-            let err = ner
-                .extract("q?", &make_scope(), &allow())
-                .await
-                .expect_err(&format!("payload {label} should have been rejected"));
-            assert!(
-                matches!(
-                    err,
-                    NerError::ResponseMalformed { .. } | NerError::SecretInResponse { .. }
-                ),
-                "payload {label}: unexpected error variant {err:?}"
-            );
+            let err = run_stub(StubBehavior::RawJson(raw), HeuristicFallback::Propagate, "q?", true).await.expect_err(&format!("payload {label} rejected"));
+            assert!(matches!(err, NerError::ResponseMalformed { .. } | NerError::SecretInResponse { .. }), "payload {label}: {err:?}");
         }
     }
 
     #[tokio::test]
     async fn secret_in_response_reports_pattern_label() {
         let raw = format!(r#"{{"keywords":["{}{}"]}}"#, "sk_", "live_zzzz");
-        let ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::RawJson(raw)),
-            HeuristicFallback::Propagate,
-        );
-        match ner
-            .extract("q?", &make_scope(), &allow())
-            .await
-            .unwrap_err()
-        {
-            NerError::SecretInResponse { pattern } => assert_eq!(pattern, "sk_prefix"),
-            other => panic!("expected SecretInResponse, got {other:?}"),
-        }
+        assert!(matches!(run_stub(StubBehavior::RawJson(raw), HeuristicFallback::Propagate, "q?", true).await.unwrap_err(), NerError::SecretInResponse { pattern } if pattern == "sk_prefix"));
     }
-
-    // --- Token-cap enforcement --------------------------------------------
 
     #[tokio::test]
     async fn token_cap_excess_is_rejected() {
-        // Build a payload with 33 keywords (one over default 32).
         let kws: Vec<String> = (0..33).map(|i| format!("kw{i}")).collect();
         let raw = crate_json::json!({ "keywords": kws }).to_string();
-        let ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::RawJson(raw)),
-            HeuristicFallback::Propagate,
-        );
-        let err = ner
-            .extract("q?", &make_scope(), &allow())
-            .await
-            .unwrap_err();
-        match err {
-            NerError::ResponseExceedsTokenLimit { count, max } => {
-                assert_eq!(count, 33);
-                assert_eq!(max, DEFAULT_MAX_TOKENS);
-            }
-            other => panic!("expected ResponseExceedsTokenLimit, got {other:?}"),
-        }
+        assert!(matches!(run_stub(StubBehavior::RawJson(raw), HeuristicFallback::Propagate, "q?", true).await.unwrap_err(), NerError::ResponseExceedsTokenLimit { count: 33, max } if max == DEFAULT_MAX_TOKENS));
     }
 
     #[tokio::test]
     async fn token_cap_at_limit_succeeds() {
         let kws: Vec<String> = (0..DEFAULT_MAX_TOKENS).map(|i| format!("kw{i}")).collect();
         let raw = crate_json::json!({ "keywords": kws }).to_string();
-        let ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::RawJson(raw)),
-            HeuristicFallback::Propagate,
-        );
-        let out = ner.extract("q?", &make_scope(), &allow()).await.unwrap();
-        assert_eq!(out.keywords.len(), DEFAULT_MAX_TOKENS);
+        assert_eq!(run_stub(StubBehavior::RawJson(raw), HeuristicFallback::Propagate, "q?", true).await.unwrap().keywords.len(), DEFAULT_MAX_TOKENS);
     }
-
-    // --- Auth gate ---------------------------------------------------------
 
     #[tokio::test]
     async fn auth_gate_denies_without_capability() {
-        let ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::Empty),
-            HeuristicFallback::UseHeuristic,
-        );
-        let err = ner.extract("q?", &make_scope(), &deny()).await.unwrap_err();
-        assert_eq!(err, NerError::AuthDenied);
+        assert_eq!(run_stub(StubBehavior::Empty, HeuristicFallback::UseHeuristic, "q?", false).await.unwrap_err(), NerError::AuthDenied);
     }
 
     #[tokio::test]
     async fn auth_gate_denial_does_not_fall_back() {
-        // Even with UseHeuristic, AuthDenied must propagate — falling
-        // back would silently bypass the gate.
-        let ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::Empty),
-            HeuristicFallback::UseHeuristic,
-        );
-        let err = ner
-            .extract("FDD-1", &make_scope(), &deny())
-            .await
-            .unwrap_err();
-        assert_eq!(err, NerError::AuthDenied);
+        assert_eq!(run_stub(StubBehavior::Empty, HeuristicFallback::UseHeuristic, "FDD-1", false).await.unwrap_err(), NerError::AuthDenied);
     }
-
-    // --- Fallback semantics ------------------------------------------------
 
     #[tokio::test]
     async fn fallback_use_heuristic_runs_extract_tokens() {
-        // RawJson with malformed payload → triggers failure → fallback.
-        let ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::RawJson("not-json".into())),
-            HeuristicFallback::UseHeuristic,
-        );
-        let out = ner
-            .extract("show order 987654321 details", &make_scope(), &allow())
-            .await
-            .unwrap();
-        // Heuristic recognizes long digit run as a literal.
+        let out = run_stub(StubBehavior::RawJson("not-json".into()), HeuristicFallback::UseHeuristic, "show order 987654321 details", true).await.unwrap();
         assert!(out.literals.iter().any(|l| l == "987654321"));
     }
 
     #[tokio::test]
     async fn fallback_empty_on_fail_returns_empty() {
-        let ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::RawJson("not-json".into())),
-            HeuristicFallback::EmptyOnFail,
-        );
-        let out = ner
-            .extract("show order 987654321 details", &make_scope(), &allow())
-            .await
-            .unwrap();
-        assert!(out.is_empty());
+        assert!(run_stub(StubBehavior::RawJson("not-json".into()), HeuristicFallback::EmptyOnFail, "show order 987654321 details", true).await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn fallback_propagate_returns_error() {
-        let ner = LlmNer::new(
-            NerProvider::Stub(StubBehavior::RawJson("not-json".into())),
-            HeuristicFallback::Propagate,
-        );
-        let err = ner
-            .extract("show order 987654321 details", &make_scope(), &allow())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, NerError::ResponseMalformed { .. }));
+        assert!(matches!(run_stub(StubBehavior::RawJson("not-json".into()), HeuristicFallback::Propagate, "show order 987654321 details", true).await.unwrap_err(), NerError::ResponseMalformed { .. }));
     }
-
-    // --- Helpers -----------------------------------------------------------
 
     #[test]
     fn jwt_detector_matches_three_segments() {
-        assert!(looks_like_jwt("abcd.efgh.ijkl"));
-        assert!(!looks_like_jwt("abcd.efgh"));
-        assert!(!looks_like_jwt("abc.def.ghi.jkl"));
-        assert!(!looks_like_jwt("ab.cd.ef")); // segments too short
+        assert!(looks_like_jwt("abcd.efgh.ijkl") && !looks_like_jwt("abcd.efgh") && !looks_like_jwt("abc.def.ghi.jkl") && !looks_like_jwt("ab.cd.ef"));
     }
 
     #[test]
     fn scrub_excerpt_drops_control_bytes() {
-        let s = format!("ok\x07bad\nstill");
-        let cleaned = scrub_excerpt(&s);
-        assert!(!cleaned.contains('\x07'));
-        assert!(!cleaned.contains('\n'));
+        let cleaned = scrub_excerpt("ok\x07bad\nstill");
+        assert!(!cleaned.contains('\x07') && !cleaned.contains('\n'));
     }
 
     #[test]
     fn validate_token_accepts_normal_strings() {
-        assert!(validate_token("passport").is_ok());
-        assert!(validate_token("FDD-12313").is_ok());
-        assert!(validate_token("foo_bar.baz").is_ok());
+        for s in ["passport", "FDD-12313", "foo_bar.baz"] { assert!(validate_token(s).is_ok()); }
     }
 }

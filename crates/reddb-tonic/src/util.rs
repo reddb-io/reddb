@@ -1,7 +1,5 @@
 //! Various utilities used throughout tonic.
 
-// some combinations of features might cause things here not to be used
-#![allow(dead_code)]
 
 pub(crate) mod base64 {
     use base64::{

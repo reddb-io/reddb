@@ -400,114 +400,53 @@ mod tests {
     fn ident(cn: &str) -> NodeIdentity {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
-
     fn data_member(cn: &str) -> ClusterMember {
         ClusterMember::joined_empty(ident(cn), MemberKind::Data)
     }
 
     #[test]
-    fn cluster_id_rejects_empty() {
+    fn cluster_id_member_ranges_baseline_and_autodetect() {
         assert!(ClusterId::new("   ").is_err());
-        assert_eq!(ClusterId::new(" cluster-x ").unwrap().as_str(), "cluster-x");
-    }
+        let cid = ClusterId::new(" cluster-x ").unwrap();
+        assert_eq!(cid.as_str(), "cluster-x");
 
-    #[test]
-    fn member_identity_is_distinct_from_range_ownership() {
-        // A member's cluster identity is stable; assigning/removing ranges is a
-        // separate per-range role and does not change membership.
+        // Member identity stays stable across range assignment.
         let mut m = data_member("CN=node-a");
-        assert!(!m.holds_user_ranges());
-        assert_eq!(m.owned_range_count(), 0);
-
+        assert!(!m.holds_user_ranges() && m.owned_range_count() == 0);
         m.assign_ranges(4);
-        assert!(m.holds_user_ranges());
-        assert_eq!(m.identity(), &ident("CN=node-a")); // identity unchanged
-    }
+        assert!(m.holds_user_ranges() && m.identity() == &ident("CN=node-a"));
 
-    #[test]
-    fn data_member_count_excludes_witnesses() {
-        let cid = ClusterId::new("cluster-x").unwrap();
-        let catalog = MembershipCatalog::new(
-            cid,
+        // 2 data + 1 witness: excludes witness from data count, shortfall 1.
+        let two_plus_w = MembershipCatalog::new(
+            cid.clone(),
             [
                 data_member("CN=node-a"),
                 data_member("CN=node-b"),
                 ClusterMember::joined_empty(ident("CN=witness"), MemberKind::Witness),
             ],
         );
-        assert_eq!(catalog.len(), 3);
-        assert_eq!(catalog.data_member_count(), 2);
-    }
+        assert_eq!((two_plus_w.len(), two_plus_w.data_member_count()), (3, 2));
+        let b2 = two_plus_w.assess_baseline();
+        assert!(!b2.meets_baseline() && b2.shortfall() == 1);
 
-    #[test]
-    fn three_data_members_meet_resilient_baseline() {
-        let cid = ClusterId::new("cluster-x").unwrap();
-        let catalog = MembershipCatalog::new(
-            cid,
-            [
-                data_member("CN=node-a"),
-                data_member("CN=node-b"),
-                data_member("CN=node-c"),
-            ],
+        // 3 data members meet baseline.
+        let three = MembershipCatalog::new(
+            cid.clone(),
+            [data_member("CN=node-a"), data_member("CN=node-b"), data_member("CN=node-c")],
         );
-        let baseline = catalog.assess_baseline();
-        assert_eq!(baseline.recommended_data_members, 3);
-        assert!(baseline.meets_baseline());
-        assert_eq!(baseline.shortfall(), 0);
-    }
+        let b3 = three.assess_baseline();
+        assert_eq!((b3.recommended_data_members, b3.meets_baseline(), b3.shortfall()), (3, true, 0));
 
-    #[test]
-    fn two_data_plus_witness_does_not_meet_baseline() {
-        // A witness is not the recommended baseline: 2 data + 1 witness is
-        // below the three-data-member baseline.
-        let cid = ClusterId::new("cluster-x").unwrap();
-        let catalog = MembershipCatalog::new(
-            cid,
-            [
-                data_member("CN=node-a"),
-                data_member("CN=node-b"),
-                ClusterMember::joined_empty(ident("CN=witness"), MemberKind::Witness),
-            ],
-        );
-        let baseline = catalog.assess_baseline();
-        assert!(!baseline.meets_baseline());
-        assert_eq!(baseline.shortfall(), 1);
-    }
-
-    #[test]
-    fn admit_is_idempotent_and_preserves_ranges() {
-        let cid = ClusterId::new("cluster-x").unwrap();
+        // Idempotent admit preserves range count; autodetect limited to authorized members.
         let mut catalog = MembershipCatalog::new(cid, [data_member("CN=node-a")]);
-        catalog
-            .member_mut(&ident("CN=node-a"))
-            .unwrap()
-            .assign_ranges(3);
-
-        // Re-admitting must not reset an existing member's range count.
-        let outcome = catalog.admit(data_member("CN=node-a"));
-        assert_eq!(outcome, AdmissionOutcome::AlreadyMember);
-        assert_eq!(
-            catalog
-                .member(&ident("CN=node-a"))
-                .unwrap()
-                .owned_range_count(),
-            3
-        );
-
-        let outcome = catalog.admit(data_member("CN=node-b"));
-        assert_eq!(outcome, AdmissionOutcome::Admitted);
-        assert_eq!(catalog.len(), 2);
-    }
-
-    #[test]
-    fn autodetect_is_limited_to_authorized_members() {
-        let cid = ClusterId::new("cluster-x").unwrap();
-        let catalog = MembershipCatalog::new(cid, [data_member("CN=node-a")]);
-
-        // An authorized member is an autodetect candidate.
         assert!(catalog.is_autodetect_eligible(&ident("CN=node-a")));
-        // An arbitrary reachable network peer that never joined is not.
         assert!(!catalog.is_autodetect_eligible(&ident("CN=random-peer")));
         assert_eq!(catalog.autodetect_candidates().count(), 1);
+
+        catalog.member_mut(&ident("CN=node-a")).unwrap().assign_ranges(3);
+        assert_eq!(catalog.admit(data_member("CN=node-a")), AdmissionOutcome::AlreadyMember);
+        assert_eq!(catalog.member(&ident("CN=node-a")).unwrap().owned_range_count(), 3);
+        assert_eq!(catalog.admit(data_member("CN=node-b")), AdmissionOutcome::Admitted);
+        assert_eq!(catalog.len(), 2);
     }
 }

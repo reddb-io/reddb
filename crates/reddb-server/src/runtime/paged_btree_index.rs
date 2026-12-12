@@ -29,8 +29,12 @@ struct BtreeProjection {
 }
 
 impl BtreeProjection {
-    fn project_fields(&self, fields: &[(String, Value)]) -> Result<Option<Vec<u8>>, StoreError> {
-        let mut output = [0; SECONDARY_KEY_BYTES_MAX];
+    #[inline]
+    fn encode_fields(
+        &self,
+        fields: &[(String, Value)],
+        output: &mut [u8; SECONDARY_KEY_BYTES_MAX],
+    ) -> Result<Option<usize>, StoreError> {
         let mut length = 0;
         for column in &self.columns {
             let Some(value) = index_field_value(fields, column) else {
@@ -39,17 +43,24 @@ impl BtreeProjection {
             let uuid =
                 super::index_store::legacy_index_uuid(&self.uuid_columns, column, value.as_ref());
             let Some(key) = value_to_canonical_key(uuid.as_ref().unwrap_or(value.as_ref())) else {
-                return Ok(Some(vec![SCAN_REQUIRED]));
+                output[0] = SCAN_REQUIRED;
+                return Ok(Some(1));
             };
             match encode_ordered_key(&key, &mut output[length..]) {
                 Ok(written) => length += written,
                 Err(StoreError::ReadLimitExceeded { .. }) => {
-                    return Ok(Some(vec![SCAN_REQUIRED]));
+                    output[0] = SCAN_REQUIRED;
+                    return Ok(Some(1));
                 }
                 Err(error) => return Err(error),
             }
         }
-        Ok(Some(output[..length].to_vec()))
+        Ok(Some(length))
+    }
+
+    fn project_fields(&self, fields: &[(String, Value)]) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut output = [0; SECONDARY_KEY_BYTES_MAX];
+        Ok(self.encode_fields(fields, &mut output)?.map(|len| output[..len].to_vec()))
     }
 }
 
@@ -88,27 +99,7 @@ impl SecondaryIndexProjector for BtreeProjection {
         } else {
             Vec::new()
         };
-        let mut length = 0;
-        for column in &self.columns {
-            let Some(value) = index_field_value(&fields, column) else {
-                return Ok(None);
-            };
-            let uuid =
-                super::index_store::legacy_index_uuid(&self.uuid_columns, column, value.as_ref());
-            let Some(key) = value_to_canonical_key(uuid.as_ref().unwrap_or(value.as_ref())) else {
-                output[0] = SCAN_REQUIRED;
-                return Ok(Some(1));
-            };
-            match encode_ordered_key(&key, &mut output[length..]) {
-                Ok(written) => length += written,
-                Err(StoreError::ReadLimitExceeded { .. }) => {
-                    output[0] = SCAN_REQUIRED;
-                    return Ok(Some(1));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(Some(length))
+        self.encode_fields(&fields, output)
     }
 }
 
@@ -1651,11 +1642,10 @@ impl IndexStore {
         BtreeCheckpoint(cuts)
     }
 
-    pub(crate) fn paged_btree_overlay_insert(
+    fn for_each_paged_btree(
         &self,
         collection: &str,
-        entity_id: EntityId,
-        fields: &[(String, Value)],
+        f: impl Fn(&RuntimeBtreeIndex) -> Result<(), String>,
     ) -> Result<(), String> {
         if !self.has_paged_btrees.load(Ordering::Acquire) {
             return Ok(());
@@ -1668,9 +1658,18 @@ impl IndexStore {
             .cloned()
             .collect();
         for provider in providers {
-            provider.overlay_insert(entity_id, fields)?;
+            f(&provider)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn paged_btree_overlay_insert(
+        &self,
+        collection: &str,
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+    ) -> Result<(), String> {
+        self.for_each_paged_btree(collection, |p| p.overlay_insert(entity_id, fields))
     }
 
     pub(crate) fn paged_btree_overlay_delete(
@@ -1679,20 +1678,7 @@ impl IndexStore {
         entity_id: EntityId,
         fields: &[(String, Value)],
     ) -> Result<(), String> {
-        if !self.has_paged_btrees.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let providers: Vec<_> = self
-            .paged_btrees
-            .read()
-            .values()
-            .filter(|provider| provider.collection == collection)
-            .cloned()
-            .collect();
-        for provider in providers {
-            provider.overlay_delete(entity_id, fields)?;
-        }
-        Ok(())
+        self.for_each_paged_btree(collection, |p| p.overlay_delete(entity_id, fields))
     }
 
     pub(crate) fn paged_btree_overlay_update(
@@ -1702,20 +1688,7 @@ impl IndexStore {
         old_fields: &[(String, Value)],
         new_fields: &[(String, Value)],
     ) -> Result<(), String> {
-        if !self.has_paged_btrees.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let providers: Vec<_> = self
-            .paged_btrees
-            .read()
-            .values()
-            .filter(|provider| provider.collection == collection)
-            .cloned()
-            .collect();
-        for provider in providers {
-            provider.overlay_update(entity_id, old_fields, new_fields)?;
-        }
-        Ok(())
+        self.for_each_paged_btree(collection, |p| p.overlay_update(entity_id, old_fields, new_fields))
     }
 
     pub(crate) fn paged_btree_lookup(
@@ -2058,61 +2031,44 @@ mod tests {
     use reddb_engine::storage::collection_read::{
         CollectionCursor, CollectionRead, EncodedRecord, PagedCollection,
     };
-    use reddb_rql::ast::{FieldRef, Filter};
+    use reddb_rql::ast::{CompareOp, FieldRef, Filter};
     use reddb_types::Value;
-    use std::sync::Arc;
+    use std::path::Path;
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
 
     struct NoScan(Arc<dyn CollectionRead + Send + Sync>);
     impl CollectionRead for NoScan {
-        fn get_record(
-            &self,
-            id: EntityId,
-            limit: usize,
-        ) -> Result<Option<EncodedRecord>, StoreError> {
+        fn get_record(&self, id: EntityId, limit: usize) -> Result<Option<EncodedRecord>, StoreError> {
             self.0.get_record(id, limit)
         }
         fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
-            Err(StoreError::Serialization(
-                "unexpected BTREE source scan".into(),
-            ))
+            Err(StoreError::Serialization("unexpected BTREE source scan".into()))
         }
         fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
-            Err(StoreError::Serialization(
-                "unexpected BTREE source scan".into(),
-            ))
+            Err(StoreError::Serialization("unexpected BTREE source scan".into()))
         }
     }
 
-    fn fixture() -> (tempfile::TempDir, RedDBRuntime, RedDBOptions) {
-        let directory = tempfile::tempdir().expect("BTREE fixture");
-        let options = RedDBOptions::persistent(directory.path().join("btree.rdb"))
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_storage_profile(
-                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
-            .expect("profile");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query("CREATE TABLE ordered_rows (id INTEGER, label TEXT, payload TEXT)")
-            .expect("table");
-        seed.execute_query("CREATE UNIQUE INDEX ordered_id ON ordered_rows (id) USING BTREE")
-            .expect("numeric index");
-        seed.execute_query("CREATE INDEX ordered_label ON ordered_rows (label) USING BTREE")
-            .expect("text index");
-        for id in 0..32 {
-            seed.execute_query_with_params(
-                "INSERT INTO ordered_rows (id, label, payload) VALUES ($1, $2, $3)",
-                &[
-                    Value::Integer(id),
-                    Value::text(format!("key-{id:02}")),
-                    Value::text("payload".repeat(2048)),
-                ],
-            )
-            .expect("insert");
+    fn exec(rt: &RedDBRuntime, sql: &str) -> crate::RuntimeQueryResult {
+        rt.execute_query(sql).expect(sql)
+    }
+
+    fn exec_all(rt: &RedDBRuntime, stmts: &[&str]) {
+        for sql in stmts {
+            exec(rt, sql);
         }
-        seed.flush().expect("seed checkpoint");
-        drop(seed);
-        let runtime = open(&options);
-        (directory, runtime, options)
+    }
+
+    fn exec_p(rt: &RedDBRuntime, sql: &str, params: &[Value]) -> crate::RuntimeQueryResult {
+        rt.execute_query_with_params(sql, params).expect(sql)
+    }
+
+    fn paged_options(path: impl AsRef<Path>) -> RedDBOptions {
+        RedDBOptions::persistent(path.as_ref())
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection())
+            .expect("profile")
     }
 
     fn open(options: &RedDBOptions) -> RedDBRuntime {
@@ -2120,6 +2076,37 @@ mod tests {
             RedDBRuntime::with_options(options.clone())
         })
         .expect("cold runtime")
+    }
+
+    fn flush_reopen(rt: RedDBRuntime, options: &RedDBOptions) -> RedDBRuntime {
+        rt.flush().expect("checkpoint");
+        drop(rt);
+        open(options)
+    }
+
+    fn extract_1460_fixture(path: &Path) {
+        let fixture = include_bytes!("../../tests/fixtures/uuid-index-1.46.0.rdb.gz");
+        let mut source = flate2::read::GzDecoder::new(&fixture[..]);
+        std::io::copy(&mut source, &mut std::fs::File::create(path).unwrap()).unwrap();
+    }
+
+    fn fixture() -> (tempfile::TempDir, RedDBRuntime, RedDBOptions) {
+        let dir = tempfile::tempdir().expect("BTREE fixture");
+        let options = paged_options(dir.path().join("btree.rdb"));
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        exec_all(&seed, &[
+            "CREATE TABLE ordered_rows (id INTEGER, label TEXT, payload TEXT)",
+            "CREATE UNIQUE INDEX ordered_id ON ordered_rows (id) USING BTREE",
+            "CREATE INDEX ordered_label ON ordered_rows (label) USING BTREE",
+        ]);
+        for id in 0..32 {
+            exec_p(
+                &seed,
+                "INSERT INTO ordered_rows (id, label, payload) VALUES ($1, $2, $3)",
+                &[Value::Integer(id), Value::text(format!("key-{id:02}")), Value::text("payload".repeat(2048))],
+            );
+        }
+        (dir, flush_reopen(seed, &options), options)
     }
 
     fn deny_scan(runtime: &RedDBRuntime) {
@@ -2133,10 +2120,7 @@ mod tests {
         let count = manager.backing_count_at_root(root).expect("count");
         manager.install_backing(
             Arc::new(NoScan(Arc::new(PagedCollection::new(Arc::new(
-                crate::storage::engine::BTree::with_root(
-                    Arc::clone(store.pager().expect("pager")),
-                    root,
-                ),
+                crate::storage::engine::BTree::with_root(Arc::clone(store.pager().expect("pager")), root),
             ))))),
             root,
             store.format_version(),
@@ -2146,264 +2130,182 @@ mod tests {
     }
 
     fn ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
-        runtime
-            .execute_query(sql)
-            .expect(sql)
+        exec(runtime, sql)
             .result
             .records
             .iter()
-            .map(|record| match record.get("id").expect("id") {
+            .map(|r| match r.get("id").expect("id") {
                 Value::Integer(id) => *id,
                 other => panic!("unexpected id {other:?}"),
             })
             .collect()
     }
 
+    fn sorted_ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
+        let mut out = ids(runtime, sql);
+        out.sort_unstable();
+        out
+    }
+
+    fn cmp(table: &str, col: &str, op: CompareOp, value: Value) -> Filter {
+        Filter::Compare { field: FieldRef::column(table, col), op, value }
+    }
+
+    fn eq(table: &str, col: &str, value: Value) -> Filter {
+        cmp(table, col, CompareOp::Eq, value)
+    }
+
+    fn between(table: &str, col: &str, low: Value, high: Value) -> Filter {
+        Filter::Between { field: FieldRef::column(table, col), low, high }
+    }
+
+    fn and_all(filters: impl IntoIterator<Item = Filter>) -> Filter {
+        filters.into_iter().reduce(|a, b| Filter::And(Box::new(a), Box::new(b))).expect("non-empty filters")
+    }
+
+    fn lookup_len(rt: &RedDBRuntime, table: &str, filter: &Filter) -> Option<usize> {
+        rt.index_store_ref().paged_btree_lookup(table, filter).expect("lookup").map(|c| c.len())
+    }
+
+    fn enc_tuple(values: &[Value]) -> Vec<u8> {
+        values.iter().flat_map(|v| encode_bound(v).expect("ordered value")).collect()
+    }
+
     #[test]
     fn uuid_equality_and_conjunction_survive_reopen() {
-        let directory = tempfile::tempdir().expect("UUID fixture");
-        let options = RedDBOptions::persistent(directory.path().join("uuid.rdb"));
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
-        for sql in [
+        let dir = tempfile::tempdir().expect("UUID fixture");
+        let options = RedDBOptions::persistent(dir.path().join("uuid.rdb"));
+        let rt = RedDBRuntime::with_options(options.clone()).expect("create");
+        exec_all(&rt, &[
             "CREATE TABLE events (id INTEGER, uid UUID)",
             "CREATE INDEX events_uid ON events (uid) USING BTREE",
             "INSERT INTO events (id,uid) VALUES (7,'00112233-4455-6677-8899-aabbccddeeff')",
-        ] {
-            runtime.execute_query(sql).expect(sql);
-        }
-        let verify = |runtime: &RedDBRuntime| {
-            let literal = "'00112233-4455-6677-8899-aabbccddeeff'";
-            for predicate in [
-                format!("uid={literal}"),
-                format!("id=7 AND uid={literal}"),
-                format!("uid={literal} AND id=7"),
-                format!("uid=CAST({literal} AS UUID)"),
-                format!("uid={}", literal.to_uppercase()),
+        ]);
+        let verify = |rt: &RedDBRuntime| {
+            let lit = "'00112233-4455-6677-8899-aabbccddeeff'";
+            for pred in [
+                format!("uid={lit}"),
+                format!("id=7 AND uid={lit}"),
+                format!("uid={lit} AND id=7"),
+                format!("uid=CAST({lit} AS UUID)"),
+                format!("uid={}", lit.to_uppercase()),
             ] {
-                assert_eq!(
-                    ids(runtime, &format!("SELECT id FROM events WHERE {predicate}")),
-                    [7]
-                );
+                assert_eq!(ids(rt, &format!("SELECT id FROM events WHERE {pred}")), [7]);
             }
-            assert!(ids(
-                runtime,
-                &format!("SELECT id FROM events WHERE id=8 AND uid={literal}")
-            )
-            .is_empty());
+            assert!(ids(rt, &format!("SELECT id FROM events WHERE id=8 AND uid={lit}")).is_empty());
         };
-        verify(&runtime);
-        runtime.flush().expect("UUID checkpoint");
-        drop(runtime);
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
-        verify(&runtime);
-        runtime
-            .execute_query("CREATE INDEX events_id ON events (id) USING BTREE")
-            .expect("second index");
-        verify(&runtime);
-        runtime.flush().expect("checkpoint both indexes");
-        drop(runtime);
-        verify(&RedDBRuntime::with_options(options.clone()).expect("reopen"));
+        verify(&rt);
+        rt.flush().expect("UUID checkpoint");
+        drop(rt);
+        let rt = RedDBRuntime::with_options(options.clone()).expect("reopen");
+        verify(&rt);
+        exec(&rt, "CREATE INDEX events_id ON events (id) USING BTREE");
+        verify(&rt);
+        rt.flush().expect("checkpoint both indexes");
+        drop(rt);
+        verify(&RedDBRuntime::with_options(options).expect("reopen"));
     }
 
     #[test]
     fn uuid_equality_projects_mixed_legacy_and_native_rows() {
+        let uid = "uid='00112233-4455-6677-8899-aabbccddeeff'";
         for paged in [false, true] {
-            let directory = tempfile::tempdir().expect("mixed UUID fixture");
-            let database = directory.path().join("mixed.rdb");
-            let mut options = RedDBOptions::persistent(&database);
+            let dir = tempfile::tempdir().expect("mixed UUID fixture");
+            let database = dir.path().join("mixed.rdb");
+            let options = if paged { paged_options(&database) } else { RedDBOptions::persistent(&database) };
             if paged {
-                options = options
-                    .with_memory_budget(64 << 20)
-                    .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
-                    .expect("paged");
-                // Publish the historical paged layout: textual rows and postings beneath
-                // a UUID declaration. Changing the contract alone leaves the old root intact.
+                // Historical paged layout: textual rows and postings beneath a UUID declaration.
                 let seed = open(&options);
-                seed.execute_query("CREATE TABLE events (id INTEGER, uid TEXT)")
-                    .unwrap();
-                seed.execute_query("CREATE INDEX events_uid ON events (uid) USING BTREE")
-                    .unwrap();
-                seed.execute_query(
+                exec_all(&seed, &[
+                    "CREATE TABLE events (id INTEGER, uid TEXT)",
+                    "CREATE INDEX events_uid ON events (uid) USING BTREE",
                     "INSERT INTO events (id,uid) VALUES (7,'00112233445566778899AABBCCDDEEFF')",
-                )
-                .unwrap();
+                ]);
                 seed.flush().unwrap();
                 let mut contract = seed.db().collection_contract("events").unwrap();
-                let uid = contract
-                    .declared_columns
-                    .iter_mut()
-                    .find(|column| column.name == "uid")
-                    .unwrap();
-                uid.data_type = "UUID".into();
-                uid.sql_type = Some(reddb_types::SqlTypeName::new("UUID"));
+                let col = contract.declared_columns.iter_mut().find(|c| c.name == "uid").unwrap();
+                col.data_type = "UUID".into();
+                col.sql_type = Some(reddb_types::SqlTypeName::new("UUID"));
                 seed.db().save_collection_contract(contract).unwrap();
                 seed.flush().unwrap();
             } else {
-                // Same table, index and row created with the public embedded release 1.46.0.
-                let fixture = include_bytes!("../../tests/fixtures/uuid-index-1.46.0.rdb.gz");
-                let mut source = flate2::read::GzDecoder::new(&fixture[..]);
-                std::io::copy(&mut source, &mut std::fs::File::create(&database).unwrap()).unwrap();
+                extract_1460_fixture(&database);
             }
-            let open_fixture = || {
-                if paged {
-                    open(&options)
-                } else {
-                    RedDBRuntime::with_options(options.clone()).expect("open eager")
-                }
-            };
+            let open_fixture = || if paged { open(&options) } else { RedDBRuntime::with_options(options.clone()).expect("open eager") };
             let rt = open_fixture();
-            assert_eq!(
-                ids(&rt, "SELECT id FROM events WHERE id=7 AND uid='00112233-4455-6677-8899-aabbccddeeff'"),
-                [7],
-                "old index on first open, paged={paged}"
-            );
-            rt.execute_query(
-                "INSERT INTO events (id,uid) VALUES (8,'00112233-4455-6677-8899-aabbccddeeff')",
-            )
-            .expect("native row");
+            assert_eq!(ids(&rt, &format!("SELECT id FROM events WHERE id=7 AND {uid}")), [7], "old index on first open, paged={paged}");
+            exec(&rt, "INSERT INTO events (id,uid) VALUES (8,'00112233-4455-6677-8899-aabbccddeeff')");
             let verify = |rt: &RedDBRuntime| {
-                let predicate = "uid='00112233-4455-6677-8899-aabbccddeeff'";
-                let mut result = ids(rt, &format!("SELECT id FROM events WHERE {predicate}"));
-                result.sort_unstable();
-                assert_eq!(result, [7, 8]);
-                assert_eq!(
-                    ids(
-                        rt,
-                        &format!("SELECT id FROM events WHERE id=7 AND {predicate}")
-                    ),
-                    [7]
-                );
-                assert_eq!(
-                    ids(
-                        rt,
-                        &format!("SELECT id FROM events WHERE {predicate} AND id=8")
-                    ),
-                    [8]
-                );
+                assert_eq!(sorted_ids(rt, &format!("SELECT id FROM events WHERE {uid}")), [7, 8]);
+                assert_eq!(ids(rt, &format!("SELECT id FROM events WHERE id=7 AND {uid}")), [7]);
+                assert_eq!(ids(rt, &format!("SELECT id FROM events WHERE {uid} AND id=8")), [8]);
             };
             verify(&rt);
             rt.flush().expect("checkpoint");
             drop(rt);
             let rt = open_fixture();
             verify(&rt);
-            rt.execute_query("UPDATE events SET uid='00000000-0000-0000-0000-000000000009' WHERE id=7 AND uid='00112233-4455-6677-8899-aabbccddeeff'").expect("update legacy row");
-            assert_eq!(
-                ids(
-                    &rt,
-                    "SELECT id FROM events WHERE uid='00112233-4455-6677-8899-aabbccddeeff'"
-                ),
-                [8]
-            );
-            assert_eq!(
-                ids(
-                    &rt,
-                    "SELECT id FROM events WHERE uid='00000000-0000-0000-0000-000000000009'"
-                ),
-                [7]
-            );
+            exec(&rt, &format!("UPDATE events SET uid='00000000-0000-0000-0000-000000000009' WHERE id=7 AND {uid}"));
+            assert_eq!(ids(&rt, &format!("SELECT id FROM events WHERE {uid}")), [8]);
+            assert_eq!(ids(&rt, "SELECT id FROM events WHERE uid='00000000-0000-0000-0000-000000000009'"), [7]);
         }
     }
 
     #[test]
     fn embedded_1460_uuid_conversion_preserves_declared_type_and_conjunction() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("converted.rdb");
-        let fixture = include_bytes!("../../tests/fixtures/uuid-index-1.46.0.rdb.gz");
-        let mut source = flate2::read::GzDecoder::new(&fixture[..]);
-        std::io::copy(&mut source, &mut std::fs::File::create(&path).unwrap()).unwrap();
-        let options = RedDBOptions::persistent(&path)
-            .with_memory_budget(64 << 20)
-            .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.rdb");
+        extract_1460_fixture(&path);
+        let options = paged_options(&path);
         let uid = "uid='00112233-4455-6677-8899-aabbccddeeff'";
         for phase in ["conversion", "reopen"] {
-            let runtime = open(&options);
-            assert!(runtime.db().store().pager().is_some());
-            assert!(
-                runtime
-                    .index_store_ref()
-                    .find_hash_index_for_column("events", "uid")
-                    .is_some(),
-                "missing UUID index at {phase}"
-            );
-            let contract = runtime.db().collection_contract("events").expect(phase);
-            let column = contract
-                .declared_columns
-                .iter()
-                .find(|c| c.name == "uid")
-                .expect(phase);
-            assert_eq!(
-                reddb_types::knowledge::resolve_type_name(&column.data_type),
-                Some(reddb_types::DataType::Uuid),
-                "{phase}"
-            );
-            for predicate in [format!("id=7 AND {uid}"), format!("{uid} AND id=7")] {
-                assert_eq!(
-                    ids(
-                        &runtime,
-                        &format!("SELECT id FROM events WHERE {predicate}")
-                    ),
-                    [7],
-                    "{phase}: {predicate}"
-                );
+            let rt = open(&options);
+            assert!(rt.db().store().pager().is_some());
+            assert!(rt.index_store_ref().find_hash_index_for_column("events", "uid").is_some(), "missing UUID index at {phase}");
+            let contract = rt.db().collection_contract("events").expect(phase);
+            let col = contract.declared_columns.iter().find(|c| c.name == "uid").expect(phase);
+            assert_eq!(reddb_types::knowledge::resolve_type_name(&col.data_type), Some(reddb_types::DataType::Uuid), "{phase}");
+            for pred in [format!("id=7 AND {uid}"), format!("{uid} AND id=7")] {
+                assert_eq!(ids(&rt, &format!("SELECT id FROM events WHERE {pred}")), [7], "{phase}: {pred}");
             }
-            assert!(ids(
-                &runtime,
-                &format!("SELECT id FROM events WHERE {uid} AND id=8")
-            )
-            .is_empty());
-            runtime.flush().unwrap();
+            assert!(ids(&rt, &format!("SELECT id FROM events WHERE {uid} AND id=8")).is_empty());
+            rt.flush().unwrap();
         }
     }
 
     #[test]
     fn embedded_conversion_replays_committed_wal_before_publishing() {
-        let directory = tempfile::tempdir().unwrap();
-        let source = directory.path().join("embedded.rdb");
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&source)).unwrap();
-        runtime
-            .execute_query("CREATE TABLE events (id INTEGER, uid UUID)")
-            .unwrap();
-        runtime
-            .execute_query("CREATE INDEX events_uid ON events (uid) USING BTREE")
-            .unwrap();
-        runtime.flush().unwrap();
-        runtime
-            .execute_query(
-                "INSERT INTO events (id,uid) VALUES (42,'00112233-4455-6677-8899-aabbccddeeff')",
-            )
-            .unwrap();
-        // Copy before close checkpoints the committed insert out of the WAL.
-        let path = directory.path().join("copy.rdb");
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("embedded.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&source)).unwrap();
+        exec_all(&rt, &[
+            "CREATE TABLE events (id INTEGER, uid UUID)",
+            "CREATE INDEX events_uid ON events (uid) USING BTREE",
+        ]);
+        rt.flush().unwrap();
+        exec(&rt, "INSERT INTO events (id,uid) VALUES (42,'00112233-4455-6677-8899-aabbccddeeff')");
+        let path = dir.path().join("copy.rdb");
         std::fs::copy(&source, &path).unwrap();
-        drop(runtime);
+        drop(rt);
         let artifact = crate::storage::EmbeddedRdbArtifact::open(&path).unwrap();
-        assert!(
-            !crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&artifact)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(!crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&artifact).unwrap().is_empty());
         let options = RedDBOptions::persistent(&path)
             .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
             .unwrap();
         for _ in 0..2 {
-            let runtime = open(&options);
-            assert_eq!(ids(&runtime, "SELECT id FROM events WHERE uid='00112233-4455-6677-8899-aabbccddeeff' AND id=42"), [42]);
-            runtime.flush().unwrap();
+            let rt = open(&options);
+            assert_eq!(ids(&rt, "SELECT id FROM events WHERE uid='00112233-4455-6677-8899-aabbccddeeff' AND id=42"), [42]);
+            rt.flush().unwrap();
         }
     }
 
     #[test]
     fn embedded_conversion_keeps_source_on_invalid_contracts() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("invalid.rdb");
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
-        runtime
-            .db()
-            .store()
-            .persist_aux_metadata(vec![0xff])
-            .unwrap();
-        drop(runtime);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.db().store().persist_aux_metadata(vec![0xff]).unwrap();
+        drop(rt);
         let before = std::fs::read(&path).unwrap();
         let options = RedDBOptions::persistent(&path)
             .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
@@ -2412,178 +2314,72 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
-    /// `column IN (…)` and the targets of UPDATE and DELETE are found
-    /// through the paged BTREE indexes: the collection itself cannot be walked.
+    /// `column IN (…)` and UPDATE/DELETE targets use paged BTREE indexes without scanning.
     #[test]
     fn in_lists_and_dml_targets_are_answered_by_paged_indexes() {
-        let (_directory, runtime, _options) = fixture();
-        deny_scan(&runtime);
-        let affected = |sql: &str| runtime.execute_query(sql).expect(sql).affected_rows;
-        let mut found = ids(
-            &runtime,
-            "SELECT id FROM ordered_rows WHERE label IN ('key-03', 'key-07', 'missing')",
-        );
-        found.sort();
-        assert_eq!(found, vec![3, 7]);
-        assert_eq!(
-            affected(
-                "UPDATE ordered_rows SET payload = 'in' WHERE label IN ('key-03', 'key-07') \
-                 AND payload <> 'in'"
-            ),
-            2
-        );
-        assert_eq!(
-            affected("UPDATE ordered_rows SET payload = 'equal' WHERE label = 'key-05'"),
-            1
-        );
-        // A parenthesised key predicate is the same predicate.
-        let mut grouped = ids(
-            &runtime,
-            "SELECT id FROM ordered_rows WHERE payload <> 'none' AND (label = 'key-04' OR label = 'key-06')",
-        );
-        grouped.sort();
-        assert_eq!(grouped, vec![4, 6]);
-        assert_eq!(
-            ids(&runtime, "SELECT id FROM ordered_rows WHERE (id = 8)"),
-            [8]
-        );
-        assert_eq!(
-            affected(
-                "UPDATE ordered_rows SET payload = 'grouped' WHERE payload <> 'grouped' \
-                 AND (label = 'key-04' OR label = 'key-06')"
-            ),
-            2
-        );
-        let bound = |sql: &str, params: &[Value]| {
-            runtime
-                .execute_query_with_params(sql, params)
-                .expect(sql)
-                .affected_rows
-        };
-        assert_eq!(
-            bound(
-                "UPDATE ordered_rows SET payload = $1 WHERE payload <> $1 AND (id = $2)",
-                &[Value::text("bound"), Value::Integer(8)]
-            ),
-            1
-        );
-        assert_eq!(
-            bound(
-                "UPDATE ordered_rows SET payload = $1 WHERE payload <> $1 AND (id = $2 OR id = $3)",
-                &[Value::text("bound"), Value::Integer(8), Value::Integer(9)]
-            ),
-            1,
-            "row 8 already holds the value"
-        );
-        // Rows written after the published tree, in the overlay.
-        runtime
-            .execute_query(
-                "INSERT INTO ordered_rows (id, label, payload) VALUES (90, 'key-90', 'new')",
-            )
-            .expect("insert");
-        assert_eq!(
-            affected(
-                "UPDATE ordered_rows SET payload = 'later' WHERE label IN ('key-90', 'key-03')"
-            ),
-            2
-        );
-        let mut later = ids(
-            &runtime,
-            "SELECT id FROM ordered_rows WHERE label IN ('key-90', 'key-03') AND payload = 'later'",
-        );
-        later.sort();
-        assert_eq!(later, vec![3, 90]);
-        assert_eq!(
-            affected("DELETE FROM ordered_rows WHERE id IN (1, 2, 90)"),
-            3
-        );
-        assert!(ids(
-            &runtime,
-            "SELECT id FROM ordered_rows WHERE id IN (1, 2, 90)"
-        )
-        .is_empty());
-        assert_eq!(
-            ids(&runtime, "SELECT id FROM ordered_rows WHERE id IN (5, 6)").len(),
-            2,
-            "the untouched rows remain"
-        );
+        let (_dir, rt, _opts) = fixture();
+        deny_scan(&rt);
+        let affected = |sql: &str| exec(&rt, sql).affected_rows;
+        assert_eq!(sorted_ids(&rt, "SELECT id FROM ordered_rows WHERE label IN ('key-03', 'key-07', 'missing')"), [3, 7]);
+        assert_eq!(affected("UPDATE ordered_rows SET payload = 'in' WHERE label IN ('key-03', 'key-07') AND payload <> 'in'"), 2);
+        assert_eq!(affected("UPDATE ordered_rows SET payload = 'equal' WHERE label = 'key-05'"), 1);
+        assert_eq!(sorted_ids(&rt, "SELECT id FROM ordered_rows WHERE payload <> 'none' AND (label = 'key-04' OR label = 'key-06')"), [4, 6]);
+        assert_eq!(ids(&rt, "SELECT id FROM ordered_rows WHERE (id = 8)"), [8]);
+        assert_eq!(affected("UPDATE ordered_rows SET payload = 'grouped' WHERE payload <> 'grouped' AND (label = 'key-04' OR label = 'key-06')"), 2);
+        assert_eq!(exec_p(&rt, "UPDATE ordered_rows SET payload = $1 WHERE payload <> $1 AND (id = $2)", &[Value::text("bound"), Value::Integer(8)]).affected_rows, 1);
+        assert_eq!(exec_p(&rt, "UPDATE ordered_rows SET payload = $1 WHERE payload <> $1 AND (id = $2 OR id = $3)", &[Value::text("bound"), Value::Integer(8), Value::Integer(9)]).affected_rows, 1, "row 8 already holds the value");
+        exec(&rt, "INSERT INTO ordered_rows (id, label, payload) VALUES (90, 'key-90', 'new')");
+        assert_eq!(affected("UPDATE ordered_rows SET payload = 'later' WHERE label IN ('key-90', 'key-03')"), 2);
+        assert_eq!(sorted_ids(&rt, "SELECT id FROM ordered_rows WHERE label IN ('key-90', 'key-03') AND payload = 'later'"), [3, 90]);
+        assert_eq!(affected("DELETE FROM ordered_rows WHERE id IN (1, 2, 90)"), 3);
+        assert!(ids(&rt, "SELECT id FROM ordered_rows WHERE id IN (1, 2, 90)").is_empty());
+        assert_eq!(ids(&rt, "SELECT id FROM ordered_rows WHERE id IN (5, 6)").len(), 2, "the untouched rows remain");
     }
 
-    /// A checkpoint holds the publication lock while it writes; a range or
-    /// IN read through a paged index answers meanwhile instead of waiting.
     #[test]
     fn range_reads_do_not_wait_for_the_publication_lock() {
-        let (_directory, runtime, _options) = fixture();
-        runtime
-            .execute_query(
-                "INSERT INTO ordered_rows (id, label, payload) VALUES (40, 'key-40', 'new')",
-            )
-            .expect("resident row");
-        // A running store has its result-cache format fenced; the first
-        // statement fences it.
-        ids(&runtime, "SELECT id FROM ordered_rows WHERE id = 1");
-        assert!(runtime.db().store().result_cache_format_fenced());
-        let (held, wait_held) = std::sync::mpsc::channel();
-        let (release, wait_release) = std::sync::mpsc::channel::<()>();
+        let (_dir, rt, _opts) = fixture();
+        exec(&rt, "INSERT INTO ordered_rows (id, label, payload) VALUES (40, 'key-40', 'new')");
+        ids(&rt, "SELECT id FROM ordered_rows WHERE id = 1");
+        assert!(rt.db().store().result_cache_format_fenced());
+        let (held, wait_held) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel::<()>();
         let holder = {
-            let runtime = runtime.clone();
+            let rt = rt.clone();
             std::thread::spawn(move || {
-                let store = runtime.db().store();
-                let _publication = store.vault_publication_lock.lock();
+                let store = rt.db().store();
+                let _pub = store.vault_publication_lock.lock();
                 held.send(()).expect("held");
                 let _ = wait_release.recv();
             })
         };
         wait_held.recv().expect("lock taken");
-        let (done, finished) = std::sync::mpsc::channel();
+        let (done, finished) = mpsc::channel();
         let reader = {
-            let runtime = runtime.clone();
+            let rt = rt.clone();
             std::thread::spawn(move || {
-                let between = Filter::Between {
-                    field: FieldRef::column("ordered_rows", "id"),
-                    low: Value::Integer(3),
-                    high: Value::Integer(5),
-                };
-                let direct = runtime
-                    .index_store_ref()
-                    .paged_btree_lookup("ordered_rows", &between)
-                    .expect("range lookup")
-                    .map(|candidates| candidates.len());
-                let mut range = ids(
-                    &runtime,
-                    "SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND 5",
-                );
-                range.sort();
-                let mut listed = ids(
-                    &runtime,
-                    "SELECT id FROM ordered_rows WHERE label IN ('key-07', 'key-40', 'missing')",
-                );
-                listed.sort();
+                let direct = lookup_len(&rt, "ordered_rows", &between("ordered_rows", "id", Value::Integer(3), Value::Integer(5)));
+                let range = sorted_ids(&rt, "SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND 5");
+                let listed = sorted_ids(&rt, "SELECT id FROM ordered_rows WHERE label IN ('key-07', 'key-40', 'missing')");
                 let _ = done.send((direct, range, listed));
             })
         };
-        let found = finished
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("a range read waited for the publication lock");
+        let found = finished.recv_timeout(Duration::from_secs(10)).expect("a range read waited for the publication lock");
         release.send(()).expect("release");
         holder.join().expect("holder");
         reader.join().expect("reader");
         assert_eq!(found, (Some(3), vec![3, 4, 5], vec![7, 40]));
     }
 
-    /// Range reads without the publication lock see the published tree and the
-    /// overlay as one while checkpoints publish trees and retire the overlay.
     #[test]
     fn unfenced_range_reads_find_every_committed_row_across_checkpoints() {
         use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-        let (_directory, runtime, _options) = fixture();
+        let (_dir, rt, _opts) = fixture();
         let inserted = Arc::new(AtomicI64::new(100));
         let stop = Arc::new(AtomicBool::new(false));
         let readers: Vec<_> = (0..2)
             .map(|_| {
-                let runtime = runtime.clone();
-                let inserted = Arc::clone(&inserted);
-                let stop = Arc::clone(&stop);
+                let (rt, inserted, stop) = (rt.clone(), Arc::clone(&inserted), Arc::clone(&stop));
                 std::thread::spawn(move || {
                     let mut reads = 0usize;
                     while !stop.load(Ordering::SeqCst) {
@@ -2593,22 +2389,10 @@ mod tests {
                             continue;
                         }
                         let low = (upto - 6).max(100);
-                        let filter = Filter::Between {
-                            field: FieldRef::column("ordered_rows", "id"),
-                            low: Value::Integer(low),
-                            high: Value::Integer(upto - 1),
-                        };
+                        let filter = between("ordered_rows", "id", Value::Integer(low), Value::Integer(upto - 1));
                         let expected = usize::try_from(upto - low).expect("count");
-                        if let Some(candidates) = runtime
-                            .index_store_ref()
-                            .paged_btree_lookup("ordered_rows", &filter)
-                            .expect("range lookup")
-                        {
-                            assert!(
-                                candidates.len() >= expected,
-                                "rows {low}..{upto} committed, {} found",
-                                candidates.len()
-                            );
+                        if let Some(len) = lookup_len(&rt, "ordered_rows", &filter) {
+                            assert!(len >= expected, "rows {low}..{upto} committed, {len} found");
                         }
                         reads += 1;
                     }
@@ -2617,94 +2401,51 @@ mod tests {
             })
             .collect();
         for id in 100..140 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO ordered_rows (id, label, payload) VALUES ({id}, 'key-{id}', 'p')"
-                ))
-                .expect("insert");
+            exec(&rt, &format!("INSERT INTO ordered_rows (id, label, payload) VALUES ({id}, 'key-{id}', 'p')"));
             inserted.store(id + 1, Ordering::SeqCst);
             if id % 4 == 3 {
-                runtime.checkpoint().expect("checkpoint");
+                rt.checkpoint().expect("checkpoint");
             }
         }
         stop.store(true, Ordering::SeqCst);
         for reader in readers {
             assert!(reader.join().expect("reader") > 0);
         }
-        let mut all = ids(
-            &runtime,
-            "SELECT id FROM ordered_rows WHERE id BETWEEN 100 AND 139",
-        );
-        all.sort();
-        assert_eq!(all, (100..140).collect::<Vec<_>>());
+        assert_eq!(sorted_ids(&rt, "SELECT id FROM ordered_rows WHERE id BETWEEN 100 AND 139"), (100..140).collect::<Vec<_>>());
     }
 
-    /// Bounds no key lies between answer no rows; they used to panic in the
-    /// overlay's ordered map once a row was resident.
     #[test]
     fn a_range_with_no_key_between_its_bounds_finds_no_rows() {
-        let (_directory, runtime, _options) = fixture();
-        runtime
-            .execute_query(
-                "INSERT INTO ordered_rows (id, label, payload) VALUES (40, 'key-40', 'new')",
-            )
-            .expect("resident row");
-        assert!(ids(
-            &runtime,
-            "SELECT id FROM ordered_rows WHERE id BETWEEN 5 AND 3"
-        )
-        .is_empty());
-        assert!(ids(
-            &runtime,
-            "SELECT id FROM ordered_rows WHERE id >= 9 AND id <= 2"
-        )
-        .is_empty());
+        let (_dir, rt, _opts) = fixture();
+        exec(&rt, "INSERT INTO ordered_rows (id, label, payload) VALUES (40, 'key-40', 'new')");
+        assert!(ids(&rt, "SELECT id FROM ordered_rows WHERE id BETWEEN 5 AND 3").is_empty());
+        assert!(ids(&rt, "SELECT id FROM ordered_rows WHERE id >= 9 AND id <= 2").is_empty());
     }
 
     #[test]
     fn later_sql_writes_remain_searchable_after_an_older_index_cut_is_retired() {
-        let (_directory, runtime, _options) = fixture();
-        let cut = runtime.index_store_ref().paged_btree_checkpoint();
-        for stmt in [
+        let (_dir, rt, _opts) = fixture();
+        let cut = rt.index_store_ref().paged_btree_checkpoint();
+        exec_all(&rt, &[
             "UPDATE ordered_rows SET id = 40 WHERE id = 1",
             "DELETE FROM ordered_rows WHERE id = 2",
             "INSERT INTO ordered_rows (id, label, payload) VALUES (50, 'new', 'new')",
-        ] {
-            runtime.execute_query(stmt).expect(stmt);
-        }
+        ]);
         drop(cut.publish(&Default::default()));
         for key in [40, 50] {
-            let filter = Filter::Between {
-                field: FieldRef::column("ordered_rows", "id"),
-                low: Value::Integer(key),
-                high: Value::Integer(key),
-            };
-            let candidates = runtime
-                .index_store_ref()
-                .paged_btree_lookup("ordered_rows", &filter)
-                .expect("index lookup")
-                .expect("ordered index must answer without a scan");
-            assert_eq!(candidates.len(), 1, "missing key {key}");
+            let filter = between("ordered_rows", "id", Value::Integer(key), Value::Integer(key));
+            assert_eq!(lookup_len(&rt, "ordered_rows", &filter), Some(1), "missing key {key}");
         }
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM ordered_rows WHERE id >= 40 ORDER BY id"
-            ),
-            [40, 50]
-        );
-        assert!(ids(
-            &runtime,
-            "SELECT id FROM ordered_rows WHERE id BETWEEN 1 AND 2"
-        )
-        .is_empty());
+        assert_eq!(ids(&rt, "SELECT id FROM ordered_rows WHERE id >= 40 ORDER BY id"), [40, 50]);
+        assert!(ids(&rt, "SELECT id FROM ordered_rows WHERE id BETWEEN 1 AND 2").is_empty());
     }
 
     #[test]
     fn checkpoint_keeps_index_changes_after_its_cut() {
+        use crate::storage::unified::hash_index::DeferredRows;
         let mut overlay = super::OverlayBtree::default();
         let ids = [1, 2, 3, 4, 5].map(EntityId::new);
-        for id in ids[..3].iter().copied() {
+        for &id in &ids[..3] {
             overlay.insert(vec![1], id);
         }
         let cut = overlay.revision;
@@ -2713,34 +2454,18 @@ mod tests {
         overlay.insert(vec![2], ids[3]);
         overlay.insert(vec![super::SCAN_REQUIRED], ids[4]);
 
-        assert!(overlay
-            .retire_through(cut, crate::storage::unified::hash_index::DeferredRows::None)
-            .is_none());
+        assert!(overlay.retire_through(cut, DeferredRows::None).is_none());
         assert!(!overlay.touched.contains_key(&ids[0]));
         assert!(overlay.touched[&ids[1]].1.is_none());
         assert!(!overlay.postings.contains_key(&vec![1]));
-        assert_eq!(
-            overlay.postings[&vec![2]]
-                .iter()
-                .copied()
-                .collect::<Vec<_>>(),
-            ids[2..4]
-        );
+        assert_eq!(overlay.postings[&vec![2]].iter().copied().collect::<Vec<_>>(), ids[2..4]);
         assert!(overlay.scan_required.contains(&ids[4]));
         assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
         let next = overlay.revision;
-        drop(overlay.retire_through(
-            next,
-            crate::storage::unified::hash_index::DeferredRows::None,
-        ));
+        drop(overlay.retire_through(next, DeferredRows::None));
         assert_eq!(overlay.memory_bytes(), 0);
         overlay.insert(vec![3], ids[0]);
-        assert!(overlay
-            .retire_through(
-                next,
-                crate::storage::unified::hash_index::DeferredRows::None
-            )
-            .is_none());
+        assert!(overlay.retire_through(next, DeferredRows::None).is_none());
         assert!(overlay.postings[&vec![3]].contains(&ids[0]));
     }
 
@@ -2756,20 +2481,10 @@ mod tests {
         };
         for step in 0..20_000 {
             let id = EntityId::new(next() % 512);
-            let key = match next() % 5 {
-                0 => vec![super::SCAN_REQUIRED],
-                _ => vec![b'k'; 2 + (next() % 24) as usize],
-            };
-            match next() % 3 {
-                0 | 1 => overlay.insert(key, id),
-                _ => overlay.remove(id),
-            }
+            let key = if next() % 5 == 0 { vec![super::SCAN_REQUIRED] } else { vec![b'k'; 2 + (next() % 24) as usize] };
+            if next() % 3 < 2 { overlay.insert(key, id); } else { overlay.remove(id); }
             if step % 997 == 0 {
-                assert_eq!(
-                    overlay.memory_bytes(),
-                    overlay.recounted_bytes(),
-                    "step {step}"
-                );
+                assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes(), "step {step}");
             }
         }
         assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
@@ -2778,56 +2493,26 @@ mod tests {
 
     #[test]
     fn a_range_covering_much_of_the_collection_is_read_by_walking_it() {
-        let (_directory, runtime, options) = fixture();
+        let (_dir, rt, options) = fixture();
         for id in 100..400 {
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO ordered_rows (id, label, payload) VALUES ($1, $2, $3)",
-                    &[
-                        Value::Integer(id),
-                        Value::text("bulk"),
-                        Value::text("payload"),
-                    ],
-                )
-                .expect("insert");
+            exec_p(&rt, "INSERT INTO ordered_rows (id, label, payload) VALUES ($1, $2, $3)", &[Value::Integer(id), Value::text("bulk"), Value::text("payload")]);
         }
-        runtime.flush().expect("checkpoint");
-        drop(runtime);
-        let runtime = open(&options);
-        let bulk = "SELECT id FROM ordered_rows WHERE label = 'bulk' ORDER BY id";
-        let one = "SELECT id FROM ordered_rows WHERE label = 'key-05' ORDER BY id";
-        assert_eq!(ids(&runtime, bulk), (100..400).collect::<Vec<_>>());
-        assert_eq!(ids(&runtime, one), vec![5]);
-
-        // The selective read is answered by the index; the one matching most
-        // rows is declined, so the statement walks the collection instead.
-        let label = |value: &str| Filter::Compare {
-            field: FieldRef::column("ordered_rows", "label"),
-            op: reddb_rql::ast::CompareOp::Eq,
-            value: Value::text(value),
-        };
-        let lookup = |value: &str| {
-            runtime
-                .index_store_ref()
-                .paged_btree_lookup("ordered_rows", &label(value))
-                .expect("lookup")
-                .map(|candidates| candidates.len())
-        };
+        let rt = flush_reopen(rt, &options);
+        assert_eq!(ids(&rt, "SELECT id FROM ordered_rows WHERE label = 'bulk' ORDER BY id"), (100..400).collect::<Vec<_>>());
+        assert_eq!(ids(&rt, "SELECT id FROM ordered_rows WHERE label = 'key-05' ORDER BY id"), vec![5]);
+        let lookup = |value: &str| lookup_len(&rt, "ordered_rows", &eq("ordered_rows", "label", Value::text(value)));
         assert_eq!(lookup("key-05"), Some(1));
         assert_eq!(lookup("bulk"), None);
 
-        // A previous rejection lets the same range choose the authoritative
-        // walk while another thread owns publication. The selective key still
-        // resolves through the tree after that fence is released.
-        let store = runtime.db().store();
+        let store = rt.db().store();
         let publication = store.vault_publication_lock.lock();
-        let (done, result) = std::sync::mpsc::channel();
+        let (done, result) = mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 done.send(lookup("bulk")).expect("broad range");
                 assert_eq!(lookup("key-05"), Some(1));
             });
-            let broad = result.recv_timeout(std::time::Duration::from_secs(5));
+            let broad = result.recv_timeout(Duration::from_secs(5));
             drop(publication);
             assert_eq!(broad.expect("broad probe waited for publication"), None);
         });
@@ -2835,95 +2520,47 @@ mod tests {
 
     #[test]
     fn a_declined_index_gives_way_to_one_that_bounds_another_column() {
-        let (_directory, runtime, options) = fixture();
-        runtime
-            .execute_query(
-                "CREATE TABLE windows (id INTEGER, owner TEXT, opened INTEGER, closed INTEGER)",
-            )
-            .expect("table");
-        // Both match the owner and one bound of an overlap test. Every window
-        // opened before the new one closes; hardly any closed after it opens.
-        runtime
-            .execute_query("CREATE INDEX windows_opened ON windows (owner, opened) USING BTREE")
-            .expect("opened index");
-        runtime
-            .execute_query("CREATE INDEX windows_closed ON windows (owner, closed) USING BTREE")
-            .expect("closed index");
+        let (_dir, rt, options) = fixture();
+        exec_all(&rt, &[
+            "CREATE TABLE windows (id INTEGER, owner TEXT, opened INTEGER, closed INTEGER)",
+            "CREATE INDEX windows_opened ON windows (owner, opened) USING BTREE",
+            "CREATE INDEX windows_closed ON windows (owner, closed) USING BTREE",
+        ]);
         for id in 0..300 {
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO windows (id, owner, opened, closed) VALUES ($1, 'primary', $2, $3)",
-                    &[
-                        Value::Integer(id),
-                        Value::Integer(id * 10),
-                        Value::Integer(id * 10 + 10),
-                    ],
-                )
-                .expect("insert");
+            exec_p(&rt, "INSERT INTO windows (id, owner, opened, closed) VALUES ($1, 'primary', $2, $3)", &[Value::Integer(id), Value::Integer(id * 10), Value::Integer(id * 10 + 10)]);
         }
-        runtime.flush().expect("checkpoint");
-        drop(runtime);
-        let runtime = open(&options);
-        let compare = |column: &str, op, value| Filter::Compare {
-            field: FieldRef::column("windows", column),
-            op,
-            value,
-        };
-        use reddb_rql::ast::CompareOp::{Eq, Gt, Lt};
-        let overlap = Filter::And(
-            Box::new(compare("owner", Eq, Value::text("primary"))),
-            Box::new(Filter::And(
-                Box::new(compare("opened", Lt, Value::Integer(3010))),
-                Box::new(compare("closed", Gt, Value::Integer(2990))),
-            )),
-        );
-        let candidates = runtime
-            .index_store_ref()
-            .paged_btree_lookup("windows", &overlap)
-            .expect("lookup")
-            .expect("the index on the closing bound answers");
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM windows WHERE owner = 'primary' AND opened < 3010 AND closed > 2990"
-            ),
-            vec![299]
-        );
+        let rt = flush_reopen(rt, &options);
+        let overlap = and_all([
+            eq("windows", "owner", Value::text("primary")),
+            cmp("windows", "opened", CompareOp::Lt, Value::Integer(3010)),
+            cmp("windows", "closed", CompareOp::Gt, Value::Integer(2990)),
+        ]);
+        assert_eq!(lookup_len(&rt, "windows", &overlap), Some(1));
+        assert_eq!(ids(&rt, "SELECT id FROM windows WHERE owner = 'primary' AND opened < 3010 AND closed > 2990"), vec![299]);
     }
 
     #[test]
     fn statements_do_not_queue_behind_the_publication_fence() {
-        let (_directory, runtime, _options) = fixture();
-        let statements = [
-            "SELECT 1",
-            "SELECT id FROM ordered_rows WHERE payload = 'absent'",
-        ];
-        // Steady state: the first statement after a change to the versioning
-        // settings reads them. These exact statements have not run, so their
-        // results are not cached yet.
-        runtime.execute_query("SELECT 2").expect("warm-up");
-        let store = runtime.db().store();
-        let (held, holding) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let (done, finished) = std::sync::mpsc::channel();
+        let (_dir, rt, _opts) = fixture();
+        exec(&rt, "SELECT 2");
+        let store = rt.db().store();
+        let (held, holding) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let (done, finished) = mpsc::channel();
         std::thread::scope(|scope| {
-            // A publication, or a long index read, is in progress elsewhere.
             let store = &store;
             scope.spawn(move || {
-                let _publication = store.vault_publication_lock.lock();
+                let _pub = store.vault_publication_lock.lock();
                 held.send(()).expect("fence taken");
                 released.recv().expect("fence released");
             });
             holding.recv().expect("fence held");
-            let runtime = &runtime;
+            let rt = &rt;
             scope.spawn(move || {
-                for sql in statements {
-                    runtime.execute_query(sql).expect(sql);
-                }
+                exec_all(rt, &["SELECT 1", "SELECT id FROM ordered_rows WHERE payload = 'absent'"]);
                 done.send(()).expect("statements finished");
             });
-            let outcome = finished.recv_timeout(std::time::Duration::from_secs(20));
+            let outcome = finished.recv_timeout(Duration::from_secs(20));
             release.send(()).expect("release the fence");
             outcome.expect("a statement waited for the publication fence");
         });
@@ -2931,54 +2568,30 @@ mod tests {
 
     #[test]
     fn one_walk_after_a_restart_finds_the_live_version_of_every_row() {
-        let (_directory, runtime, options) = fixture();
-        // Rows 1..=4 each get a second version, which a checkpoint moves to
-        // the disk base. The hints to those versions do not survive a restart.
+        let (_dir, rt, options) = fixture();
         for id in 1..=4 {
-            runtime
-                .execute_query(&format!(
-                    "UPDATE ordered_rows SET payload = 'second' WHERE id = {id}"
-                ))
-                .expect("first update");
+            exec(&rt, &format!("UPDATE ordered_rows SET payload = 'second' WHERE id = {id}"));
         }
-        runtime.flush().expect("checkpoint");
-        drop(runtime);
-        let runtime = open(&options);
-
-        // The first statement to resolve such a row walks the collection...
-        runtime
-            .execute_query("UPDATE ordered_rows SET payload = 'third' WHERE id = 1")
-            .expect("update after restart");
-        // ...and that walk is the last one: the others are found directly.
-        deny_scan(&runtime);
+        let rt = flush_reopen(rt, &options);
+        exec(&rt, "UPDATE ordered_rows SET payload = 'third' WHERE id = 1");
+        deny_scan(&rt);
         for id in 2..=4 {
-            runtime
-                .execute_query(&format!(
-                    "UPDATE ordered_rows SET payload = 'third' WHERE id = {id}"
-                ))
-                .expect("update without another walk");
+            exec(&rt, &format!("UPDATE ordered_rows SET payload = 'third' WHERE id = {id}"));
         }
     }
 
     #[test]
     fn maintenance_removal_does_not_queue_behind_a_walk_of_the_collection() {
-        use std::time::{Duration, Instant};
-
-        let (_directory, runtime, _options) = fixture();
-        let store = runtime.db().store();
+        use std::time::Instant;
+        let (_dir, rt, _opts) = fixture();
+        let store = rt.db().store();
         let manager = store.get_collection("ordered_rows").expect("collection");
-        let mut ids = Vec::new();
-        manager
-            .try_for_each_entity(usize::MAX, |entity| {
-                ids.push(entity.id);
-                true
-            })
-            .expect("row ids");
-        let victim = ids[0];
-        let (walking, started) = std::sync::mpsc::channel();
-        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let mut row_ids = Vec::new();
+        manager.try_for_each_entity(usize::MAX, |e| { row_ids.push(e.id); true }).expect("row ids");
+        let victim = row_ids[0];
+        let (walking, started) = mpsc::channel();
+        let (finish, finished) = mpsc::channel::<()>();
         std::thread::scope(|scope| {
-            // A statement is part-way through walking the collection.
             let walk = &manager;
             scope.spawn(move || {
                 let mut reported = false;
@@ -2989,90 +2602,41 @@ mod tests {
                         finished.recv().expect("walk released");
                     }
                     true
-                })
-                .expect("walk");
+                }).expect("walk");
             });
             started.recv().expect("walk in flight");
-
-            // Maintenance gives up on the row instead of waiting for the walk.
             let began = Instant::now();
-            let removed = store
-                .delete_batch_between_walks("ordered_rows", &[victim])
-                .expect("maintenance removal");
+            let removed = store.delete_batch_between_walks("ordered_rows", &[victim]).expect("maintenance removal");
             assert!(removed.is_empty(), "the walk still excludes the removal");
-            assert!(
-                began.elapsed() < Duration::from_secs(2),
-                "maintenance waited for the walk"
-            );
-            // No writer is left queued: other readers of the collection go on.
+            assert!(began.elapsed() < Duration::from_secs(2), "maintenance waited for the walk");
             assert!(manager.try_get(victim, usize::MAX).expect("read").is_some());
-
             finish.send(()).expect("release the walk");
         });
-        let removed = store
-            .delete_batch_between_walks("ordered_rows", &[victim])
-            .expect("maintenance removal");
-        assert_eq!(removed, vec![victim]);
+        assert_eq!(store.delete_batch_between_walks("ordered_rows", &[victim]).expect("maintenance removal"), vec![victim]);
     }
 
     #[test]
     fn opening_the_store_does_not_checkpoint_for_an_index_a_user_declared() {
-        let (_directory, runtime, options) = fixture();
-        // Declared over rows that are already in the disk base: its tree is
-        // built by a checkpoint, and none has run when the store closes.
-        runtime
-            .execute_query("CREATE INDEX ordered_label_id ON ordered_rows (label, id) USING BTREE")
-            .expect("declare");
-        drop(runtime);
-
-        let runtime = open(&options);
-        let compare = |column: &str, value| Filter::Compare {
-            field: FieldRef::column("ordered_rows", column),
-            op: reddb_rql::ast::CompareOp::Eq,
-            value,
-        };
-        // Both columns: only the new index bounds the pair.
-        let pair = Filter::And(
-            Box::new(compare("label", Value::text("key-05"))),
-            Box::new(compare("id", Value::Integer(5))),
-        );
-        let lookup = |runtime: &RedDBRuntime| {
-            runtime
-                .index_store_ref()
-                .paged_btree_lookup("ordered_rows", &pair)
-                .expect("lookup")
-                .map(|candidates| candidates.len())
-        };
-        // Opening did not take a checkpoint to build it: the index declines
-        // and the statement reads the collection.
-        assert_eq!(lookup(&runtime), None);
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM ordered_rows WHERE label = 'key-05' AND id = 5"
-            ),
-            vec![5]
-        );
-        // The next checkpoint builds it.
-        runtime.flush().expect("checkpoint");
-        assert_eq!(lookup(&runtime), Some(1));
+        let (_dir, rt, options) = fixture();
+        exec(&rt, "CREATE INDEX ordered_label_id ON ordered_rows (label, id) USING BTREE");
+        drop(rt);
+        let rt = open(&options);
+        let pair = and_all([eq("ordered_rows", "label", Value::text("key-05")), eq("ordered_rows", "id", Value::Integer(5))]);
+        assert_eq!(lookup_len(&rt, "ordered_rows", &pair), None);
+        assert_eq!(ids(&rt, "SELECT id FROM ordered_rows WHERE label = 'key-05' AND id = 5"), vec![5]);
+        rt.flush().expect("checkpoint");
+        assert_eq!(lookup_len(&rt, "ordered_rows", &pair), Some(1));
     }
 
     #[test]
     fn paged_btree_prepared_restore_and_ranges_never_scan_source() {
-        let (_directory, runtime, options) = fixture();
-        drop(runtime);
-        let runtime = open(&options);
-        deny_scan(&runtime);
-        runtime
-            .rebuild_runtime_indexes_for_table("ordered_rows")
-            .expect("prepared metadata-only BTREE restore");
-        assert_eq!(
-            runtime.index_store_ref().sorted.memory_bytes(),
-            0,
-            "no resident sorted postings"
-        );
-        for (predicate, expected) in [
+        let (_dir, rt, options) = fixture();
+        drop(rt);
+        let rt = open(&options);
+        deny_scan(&rt);
+        rt.rebuild_runtime_indexes_for_table("ordered_rows").expect("prepared metadata-only BTREE restore");
+        assert_eq!(rt.index_store_ref().sorted.memory_bytes(), 0, "no resident sorted postings");
+        for (pred, expected) in [
             ("id BETWEEN 9 AND 12", vec![9, 10, 11, 12]),
             ("id > 28", vec![29, 30, 31]),
             ("id >= 30", vec![30, 31]),
@@ -3080,426 +2644,186 @@ mod tests {
             ("id <= 1", vec![0, 1]),
             ("label BETWEEN 'key-09' AND 'key-12'", vec![9, 10, 11, 12]),
         ] {
-            assert_eq!(
-                ids(
-                    &runtime,
-                    &format!("SELECT id FROM ordered_rows WHERE {predicate} ORDER BY id")
-                ),
-                expected
-            );
+            assert_eq!(ids(&rt, &format!("SELECT id FROM ordered_rows WHERE {pred} ORDER BY id")), expected);
         }
     }
+
     #[test]
     fn paged_btree_overlay_unique_rollback_and_checkpoint_preserve_results() {
-        let (_directory, runtime, options) = fixture();
-        for sql in [
+        let (_dir, rt, options) = fixture();
+        exec_all(&rt, &[
             "UPDATE ordered_rows SET id = 40 WHERE id = 1",
             "DELETE FROM ordered_rows WHERE id = 2",
             "INSERT INTO ordered_rows (id, label, payload) VALUES (50, 'new', 'new')",
-        ] {
-            runtime.execute_query(sql).expect(sql);
-        }
+        ]);
         let expected: Vec<_> = std::iter::once(0).chain(3..32).chain([40, 50]).collect();
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM ordered_rows WHERE id >= 0 ORDER BY id"
-            ),
-            expected
-        );
-        assert!(runtime
-            .execute_query("INSERT INTO ordered_rows (id, label) VALUES (40, 'duplicate')")
-            .is_err());
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query("UPDATE ordered_rows SET id = 60 WHERE id = 3")
-            .expect("own update");
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM ordered_rows WHERE id >= 40 ORDER BY id"
-            ),
-            [40, 50, 60]
-        );
-        runtime
-            .execute_query("SAVEPOINT nested")
-            .expect("savepoint");
-        runtime
-            .execute_query("DELETE FROM ordered_rows WHERE id = 40")
-            .expect("own delete");
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM ordered_rows WHERE id >= 40 ORDER BY id"
-            ),
-            [50, 60]
-        );
-        runtime
-            .execute_query("ROLLBACK TO SAVEPOINT nested")
-            .expect("rollback savepoint");
-        runtime.execute_query("ROLLBACK").expect("rollback");
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM ordered_rows WHERE id >= 0 ORDER BY id"
-            ),
-            expected
-        );
-        runtime.flush().expect("rebase");
-        drop(runtime);
-        let runtime = open(&options);
-        deny_scan(&runtime);
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM ordered_rows WHERE id >= 0 ORDER BY id"
-            ),
-            expected
-        );
-        assert_eq!(ids(&runtime, "SELECT id FROM ordered_rows WHERE id BETWEEN 9 AND 12 ORDER BY id DESC LIMIT 2 OFFSET 1"), [11, 10]);
-        assert!(runtime
-            .execute_query("INSERT INTO ordered_rows (id, label) VALUES (40, 'duplicate')")
-            .is_err());
+        let all_sql = "SELECT id FROM ordered_rows WHERE id >= 0 ORDER BY id";
+        assert_eq!(ids(&rt, all_sql), expected);
+        assert!(rt.execute_query("INSERT INTO ordered_rows (id, label) VALUES (40, 'duplicate')").is_err());
+        exec_all(&rt, &["BEGIN", "UPDATE ordered_rows SET id = 60 WHERE id = 3"]);
+        assert_eq!(ids(&rt, "SELECT id FROM ordered_rows WHERE id >= 40 ORDER BY id"), [40, 50, 60]);
+        exec_all(&rt, &["SAVEPOINT nested", "DELETE FROM ordered_rows WHERE id = 40"]);
+        assert_eq!(ids(&rt, "SELECT id FROM ordered_rows WHERE id >= 40 ORDER BY id"), [50, 60]);
+        exec_all(&rt, &["ROLLBACK TO SAVEPOINT nested", "ROLLBACK"]);
+        assert_eq!(ids(&rt, all_sql), expected);
+        let rt = flush_reopen(rt, &options);
+        deny_scan(&rt);
+        assert_eq!(ids(&rt, all_sql), expected);
+        assert_eq!(ids(&rt, "SELECT id FROM ordered_rows WHERE id BETWEEN 9 AND 12 ORDER BY id DESC LIMIT 2 OFFSET 1"), [11, 10]);
+        assert!(rt.execute_query("INSERT INTO ordered_rows (id, label) VALUES (40, 'duplicate')").is_err());
     }
 
     #[test]
     fn paged_btree_large_keys_fall_back_without_losing_rows() {
-        use super::*;
-        let (_directory, runtime, options) = fixture();
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO ordered_rows (id, label) VALUES (80, $1)",
-                &[Value::text("z".repeat(2048))],
-            )
-            .expect("large label");
-        let filter = Filter::Compare {
-            field: FieldRef::column("ordered_rows", "label"),
-            op: CompareOp::Ge,
-            value: Value::text("key-30"),
-        };
-        assert!(runtime
-            .index_store_ref()
-            .paged_btree_lookup("ordered_rows", &filter)
-            .expect("overlay overflow")
-            .is_none());
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM ordered_rows WHERE label >= 'key-30' ORDER BY id"
-            ),
-            [30, 31, 80]
-        );
-        runtime.flush().expect("publish overflow marker");
-        drop(runtime);
-        let runtime = open(&options);
-        assert!(runtime
-            .index_store_ref()
-            .paged_btree_lookup("ordered_rows", &filter)
-            .expect("base overflow")
-            .is_none());
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM ordered_rows WHERE label >= 'key-30' ORDER BY id"
-            ),
-            [30, 31, 80]
-        );
+        let (_dir, rt, options) = fixture();
+        exec_p(&rt, "INSERT INTO ordered_rows (id, label) VALUES (80, $1)", &[Value::text("z".repeat(2048))]);
+        let filter = cmp("ordered_rows", "label", CompareOp::Ge, Value::text("key-30"));
+        assert!(lookup_len(&rt, "ordered_rows", &filter).is_none());
+        assert_eq!(ids(&rt, "SELECT id FROM ordered_rows WHERE label >= 'key-30' ORDER BY id"), [30, 31, 80]);
+        let rt = flush_reopen(rt, &options);
+        assert!(lookup_len(&rt, "ordered_rows", &filter).is_none());
+        assert_eq!(ids(&rt, "SELECT id FROM ordered_rows WHERE label >= 'key-30' ORDER BY id"), [30, 31, 80]);
     }
 
     #[test]
     fn paged_btree_page_errors_are_authoritative() {
         use crate::storage::engine::{Page, PageType};
-        let (_directory, runtime, options) = fixture();
-        let store = runtime.db().store();
-        let provider = runtime
-            .index_store_ref()
-            .paged_btrees
-            .read()
-            .get(&("ordered_rows".into(), "ordered_id".into()))
-            .cloned()
-            .expect("paged BTREE");
-        let index = store
-            .secondary_index("ordered_rows", "ordered_id", &provider.identity)
-            .expect("root");
+        let (_dir, rt, options) = fixture();
+        let store = rt.db().store();
+        let provider = rt.index_store_ref().paged_btrees.read().get(&("ordered_rows".into(), "ordered_id".into())).cloned().expect("paged BTREE");
+        let index = store.secondary_index("ordered_rows", "ordered_id", &provider.identity).expect("root");
         let root = index.root_page_id();
         let pager = store.pager().expect("pager");
         let original = pager.read_page(root).expect("original");
-        pager
-            .write_page(root, Page::new(PageType::Overflow, root))
-            .expect("corrupt fixture");
-        runtime
-            .execute_query("SELECT id FROM ordered_rows WHERE id BETWEEN 9 AND 12")
-            .expect_err("an unreadable range must not become an empty result or fallback scan");
+        pager.write_page(root, Page::new(PageType::Overflow, root)).expect("corrupt fixture");
+        rt.execute_query("SELECT id FROM ordered_rows WHERE id BETWEEN 9 AND 12").expect_err("an unreadable range must not become an empty result or fallback scan");
         pager.write_page(root, original).expect("restore");
         let read = "SELECT id FROM ordered_rows WHERE id BETWEEN 9 AND 12 ORDER BY id";
-        let error = runtime
-            .execute_query(read)
-            .expect_err("failed proof stays fenced");
-        assert!(
-            error.to_string().contains("reopen before further access"),
-            "{error}"
-        );
-        drop(index);
-        drop(provider);
-        drop(store);
-        drop(runtime);
-        let runtime = open(&options);
-        assert_eq!(ids(&runtime, read), [9, 10, 11, 12]);
+        let error = rt.execute_query(read).expect_err("failed proof stays fenced");
+        assert!(error.to_string().contains("reopen before further access"), "{error}");
+        drop((index, provider, store, rt));
+        let rt = open(&options);
+        assert_eq!(ids(&rt, read), [9, 10, 11, 12]);
     }
 
     #[test]
     fn paged_btree_dangling_posting_requires_authoritative_scan() {
-        let (_directory, runtime, _options) = fixture();
-        let filter = Filter::Between {
-            field: FieldRef::column("ordered_rows", "id"),
-            low: Value::Integer(9),
-            high: Value::Integer(9),
-        };
-        let candidates = runtime
-            .index_store_ref()
-            .paged_btree_lookup("ordered_rows", &filter)
-            .expect("initial lookup")
-            .expect("paged provider");
+        let (_dir, rt, _opts) = fixture();
+        let filter = between("ordered_rows", "id", Value::Integer(9), Value::Integer(9));
+        let candidates = rt.index_store_ref().paged_btree_lookup("ordered_rows", &filter).expect("initial lookup").expect("paged provider");
         assert_eq!(candidates.len(), 1);
-        let physical_id = candidates[0];
-        runtime
-            .db()
-            .store()
-            .get_collection("ordered_rows")
-            .expect("ordered rows")
-            .delete(physical_id)
-            .expect("remove indexed physical row");
-
-        assert!(
-            runtime
-                .index_store_ref()
-                .paged_btree_lookup("ordered_rows", &filter)
-                .expect("dangling lookup")
-                .is_none(),
-            "a posting without its physical entity cannot prove an empty result"
-        );
+        rt.db().store().get_collection("ordered_rows").expect("ordered rows").delete(candidates[0]).expect("remove indexed physical row");
+        assert!(lookup_len(&rt, "ordered_rows", &filter).is_none(), "a posting without its physical entity cannot prove an empty result");
     }
 
     #[test]
     fn paged_btree_candidate_owner_retains_and_releases_admission() {
-        use super::*;
         use crate::storage::memory_pools::MemoryPool;
-        let (_directory, runtime, _options) = fixture();
-        let filter = Filter::Between {
-            field: FieldRef::column("ordered_rows", "id"),
-            low: Value::Integer(9),
-            high: Value::Integer(12),
-        };
-        let accounting = runtime.memory_accounting();
+        let (_dir, rt, _opts) = fixture();
+        let filter = between("ordered_rows", "id", Value::Integer(9), Value::Integer(12));
+        let accounting = rt.memory_accounting();
         let before = accounting.used_bytes(MemoryPool::QueryBuffers);
-        let candidates = runtime
-            .index_store_ref()
-            .paged_btree_lookup("ordered_rows", &filter)
-            .expect("range")
-            .expect("provider");
+        let candidates = rt.index_store_ref().paged_btree_lookup("ordered_rows", &filter).expect("range").expect("provider");
         assert_eq!(candidates.len(), 4);
         let retained = accounting.used_bytes(MemoryPool::QueryBuffers);
-        assert!(retained > before);
-        assert!(retained - before <= 64 * 1024);
-        let mut iterator = candidates.into_iter();
-        assert!(iterator.next().is_some());
+        assert!(retained > before && retained - before <= 64 * 1024);
+        let mut iter = candidates.into_iter();
+        assert!(iter.next().is_some());
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), retained);
-        drop(iterator);
+        drop(iter);
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
-        drop(runtime.try_reserve_query_buffer(0).expect("sample"));
+        drop(rt.try_reserve_query_buffer(0).expect("sample"));
         let available = accounting.budget().resolved_bytes - accounting.total_used_bytes();
-        let held = runtime
-            .try_reserve_query_buffer((available - 16 * 1024) as usize)
-            .expect("pressure");
-        runtime
-            .index_store_ref()
-            .paged_btree_lookup("ordered_rows", &filter)
-            .expect_err("deny before allocating");
+        let held = rt.try_reserve_query_buffer((available - 16 * 1024) as usize).expect("pressure");
+        rt.index_store_ref().paged_btree_lookup("ordered_rows", &filter).expect_err("deny before allocating");
         drop(held);
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM ordered_rows WHERE id BETWEEN 9 AND 12 ORDER BY id"
-            ),
-            [9, 10, 11, 12]
-        );
+        assert_eq!(ids(&rt, "SELECT id FROM ordered_rows WHERE id BETWEEN 9 AND 12 ORDER BY id"), [9, 10, 11, 12]);
     }
 
     #[test]
     fn paged_btree_sixteen_clients_retain_bounded_candidates() {
-        use super::*;
         use crate::storage::memory_pools::MemoryPool;
-        let (_directory, runtime, _options) = fixture();
-        let accounting = runtime.memory_accounting();
+        let (_dir, rt, _opts) = fixture();
+        let accounting = rt.memory_accounting();
         let before = accounting.used_bytes(MemoryPool::QueryBuffers);
         let barrier = Arc::new(std::sync::Barrier::new(17));
-        let (send, receive) = std::sync::mpsc::channel();
-        let mut workers = Vec::new();
-        for _ in 0..16 {
-            let runtime = runtime.clone();
-            let barrier = Arc::clone(&barrier);
-            let send = send.clone();
-            workers.push(std::thread::spawn(move || {
-                let filter = Filter::Between {
-                    field: FieldRef::column("ordered_rows", "id"),
-                    low: Value::Integer(9),
-                    high: Value::Integer(12),
-                };
-                let candidates = runtime
-                    .index_store_ref()
-                    .paged_btree_lookup("ordered_rows", &filter);
-                send.send(
-                    candidates
-                        .as_ref()
-                        .map(|ids| ids.as_ref().map(|ids| ids.len()))
-                        .map_err(ToString::to_string),
-                )
-                .expect("result");
-                barrier.wait();
-                drop(candidates);
-            }));
-        }
-        let results: Vec<_> = (0..16)
+        let (send, receive) = mpsc::channel();
+        let workers: Vec<_> = (0..16)
             .map(|_| {
-                receive
-                    .recv_timeout(std::time::Duration::from_secs(30))
-                    .expect("all clients finish admission")
+                let (rt, barrier, send) = (rt.clone(), Arc::clone(&barrier), send.clone());
+                std::thread::spawn(move || {
+                    let filter = between("ordered_rows", "id", Value::Integer(9), Value::Integer(12));
+                    let candidates = rt.index_store_ref().paged_btree_lookup("ordered_rows", &filter);
+                    send.send(candidates.as_ref().map(|ids| ids.as_ref().map(|ids| ids.len())).map_err(ToString::to_string)).expect("result");
+                    barrier.wait();
+                    drop(candidates);
+                })
             })
             .collect();
+        let results: Vec<_> = (0..16).map(|_| receive.recv_timeout(Duration::from_secs(30)).expect("all clients finish admission")).collect();
         let retained = accounting.used_bytes(MemoryPool::QueryBuffers) - before;
         barrier.wait();
-        for worker in workers {
-            worker.join().expect("client");
-        }
-        for result in results {
-            assert_eq!(result.expect("admitted"), Some(4));
-        }
+        for w in workers { w.join().expect("client"); }
+        for r in results { assert_eq!(r.expect("admitted"), Some(4)); }
         assert!(retained <= 16 * 64 * 1024, "{retained}");
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
     }
 
     #[test]
     fn paged_btree_drop_recreate_preserves_new_definition() {
-        let (_directory, runtime, options) = fixture();
-        runtime
-            .execute_query("DROP INDEX ordered_id ON ordered_rows")
-            .expect("drop");
-        assert!(!runtime
-            .index_store_ref()
-            .paged_btrees
-            .read()
-            .contains_key(&("ordered_rows".into(), "ordered_id".into())));
-        // Reuse the name with a different key; an old persisted numeric root
-        // must never qualify this new definition.
-        runtime
-            .execute_query("CREATE INDEX ordered_id ON ordered_rows (label) USING BTREE")
-            .expect("recreate");
-        runtime
-            .execute_query("INSERT INTO ordered_rows (id, label) VALUES (80, 'key-10')")
-            .expect("write after recreate");
-        runtime.flush().expect("checkpoint");
-        drop(runtime);
-        let runtime = open(&options);
-        deny_scan(&runtime);
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM ordered_rows WHERE label BETWEEN 'key-09' AND 'key-11' ORDER BY id"
-            ),
-            [9, 10, 11, 80]
-        );
+        let (_dir, rt, options) = fixture();
+        exec(&rt, "DROP INDEX ordered_id ON ordered_rows");
+        assert!(!rt.index_store_ref().paged_btrees.read().contains_key(&("ordered_rows".into(), "ordered_id".into())));
+        exec_all(&rt, &[
+            "CREATE INDEX ordered_id ON ordered_rows (label) USING BTREE",
+            "INSERT INTO ordered_rows (id, label) VALUES (80, 'key-10')",
+        ]);
+        let rt = flush_reopen(rt, &options);
+        deny_scan(&rt);
+        assert_eq!(ids(&rt, "SELECT id FROM ordered_rows WHERE label BETWEEN 'key-09' AND 'key-11' ORDER BY id"), [9, 10, 11, 80]);
     }
 
     #[test]
     fn paged_btree_null_family_and_numeric_coercion_keep_sql_fallback() {
-        use super::*;
-        let (_directory, runtime, options) = fixture();
-        runtime
-            .execute_query("INSERT INTO ordered_rows (id, label) VALUES (80, NULL)")
-            .expect("null");
-        let filter = Filter::Compare {
-            field: FieldRef::column("ordered_rows", "label"),
-            op: CompareOp::Ge,
-            value: Value::text("key-30"),
-        };
-        assert!(runtime
-            .index_store_ref()
-            .paged_btree_lookup("ordered_rows", &filter)
-            .expect("overlay mixed family")
-            .is_none());
-        runtime.flush().expect("publish mixed family");
-        drop(runtime);
-        let runtime = open(&options);
-        assert!(runtime
-            .index_store_ref()
-            .paged_btree_lookup("ordered_rows", &filter)
-            .expect("base mixed family")
-            .is_none());
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM ordered_rows WHERE label >= 'key-30' ORDER BY id"
-            ),
-            [30, 31]
-        );
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM ordered_rows WHERE id >= 29.0 ORDER BY id"
-            ),
-            [29, 30, 31, 80]
-        );
+        let (_dir, rt, options) = fixture();
+        exec(&rt, "INSERT INTO ordered_rows (id, label) VALUES (80, NULL)");
+        let filter = cmp("ordered_rows", "label", CompareOp::Ge, Value::text("key-30"));
+        assert!(lookup_len(&rt, "ordered_rows", &filter).is_none());
+        let rt = flush_reopen(rt, &options);
+        assert!(lookup_len(&rt, "ordered_rows", &filter).is_none());
+        assert_eq!(ids(&rt, "SELECT id FROM ordered_rows WHERE label >= 'key-30' ORDER BY id"), [30, 31]);
+        assert_eq!(ids(&rt, "SELECT id FROM ordered_rows WHERE id >= 29.0 ORDER BY id"), [29, 30, 31, 80]);
     }
 
     fn composite_fixture() -> (tempfile::TempDir, RedDBRuntime, RedDBOptions) {
-        let (directory, runtime, options) = fixture();
-        for (arity, columns) in [
-            (2, "account, id"),
-            (3, "account, bucket, id"),
-            (5, "account, bucket, category, shard, id"),
-        ] {
-            runtime.execute_query(&format!("CREATE TABLE compound_{arity} (account TEXT, bucket INTEGER, category TEXT, shard TEXT, id INTEGER)")).expect("compound table");
-            let uniqueness = if arity == 2 { "UNIQUE " } else { "" };
-            runtime
-                .execute_query(&format!(
-                    "CREATE {uniqueness}INDEX compound_key ON compound_{arity} ({columns}) USING BTREE"
-                ))
-                .expect("compound index");
+        let (dir, rt, options) = fixture();
+        for (arity, cols) in [(2, "account, id"), (3, "account, bucket, id"), (5, "account, bucket, category, shard, id")] {
+            exec(&rt, &format!("CREATE TABLE compound_{arity} (account TEXT, bucket INTEGER, category TEXT, shard TEXT, id INTEGER)"));
+            let uniq = if arity == 2 { "UNIQUE " } else { "" };
+            exec(&rt, &format!("CREATE {uniq}INDEX compound_key ON compound_{arity} ({cols}) USING BTREE"));
             for account in ["alpha", "alpha-prefix", "beta"] {
                 for id in 0..16 {
-                    runtime.execute_query_with_params(&format!("INSERT INTO compound_{arity} (account, bucket, category, shard, id) VALUES ($1, 1, 'events', 'west', $2)"), &[Value::text(account), Value::Integer(id)]).expect("compound row");
+                    exec_p(&rt, &format!("INSERT INTO compound_{arity} (account, bucket, category, shard, id) VALUES ($1, 1, 'events', 'west', $2)"), &[Value::text(account), Value::Integer(id)]);
                 }
             }
         }
-        runtime
-            .execute_query("CREATE INDEX range_only ON compound_3 (id) USING BTREE")
-            .expect("competing scalar range");
-        runtime.flush().expect("persist");
-        drop(runtime);
-        let runtime = open(&options);
-        runtime.flush().expect("prepared roots");
-        drop(runtime);
-        let runtime = open(&options);
-        (directory, runtime, options)
+        exec(&rt, "CREATE INDEX range_only ON compound_3 (id) USING BTREE");
+        let rt = flush_reopen(flush_reopen(rt, &options), &options);
+        (dir, rt, options)
     }
 
     #[test]
     fn paged_composite_btree_restore_and_prefix_ranges_do_not_scan_source() {
-        let (_directory, runtime, _options) = composite_fixture();
+        let (_dir, rt, _opts) = composite_fixture();
         for (arity, prefix) in [
             (2, "account = 'alpha'"),
             (3, "account = 'alpha' AND bucket = 1"),
-            (
-                5,
-                "account = 'alpha' AND bucket = 1 AND category = 'events' AND shard = 'west'",
-            ),
+            (5, "account = 'alpha' AND bucket = 1 AND category = 'events' AND shard = 'west'"),
         ] {
             let table = format!("compound_{arity}");
-            deny_scan_table(&runtime, &table);
-            runtime
-                .rebuild_runtime_indexes_for_table(&table)
-                .expect("prepared compound metadata-only restore");
-            for (predicate, expected) in [
+            deny_scan_table(&rt, &table);
+            rt.rebuild_runtime_indexes_for_table(&table).expect("prepared compound metadata-only restore");
+            for (pred, expected) in [
                 ("id BETWEEN 9 AND 12", vec![9, 10, 11, 12]),
                 ("id > 13", vec![14, 15]),
                 ("id >= 15", vec![15]),
@@ -3507,596 +2831,218 @@ mod tests {
                 ("id <= 1", vec![0, 1]),
                 ("id > 15", vec![]),
             ] {
-                assert_eq!(
-                    ids(
-                        &runtime,
-                        &format!(
-                            "SELECT id FROM {table} WHERE {prefix} AND {predicate} ORDER BY id"
-                        )
-                    ),
-                    expected,
-                    "arity={arity} {predicate}"
-                );
-                assert_eq!(
-                    ids(
-                        &runtime,
-                        &format!(
-                            "SELECT id FROM {table} WHERE {predicate} AND {prefix} ORDER BY id"
-                        )
-                    ),
-                    expected,
-                    "reversed arity={arity}"
-                );
+                assert_eq!(ids(&rt, &format!("SELECT id FROM {table} WHERE {prefix} AND {pred} ORDER BY id")), expected, "arity={arity} {pred}");
+                assert_eq!(ids(&rt, &format!("SELECT id FROM {table} WHERE {pred} AND {prefix} ORDER BY id")), expected, "reversed arity={arity}");
             }
         }
-        assert_eq!(runtime.index_store_ref().sorted.memory_bytes(), 0);
+        assert_eq!(rt.index_store_ref().sorted.memory_bytes(), 0);
     }
 
-    fn compound_filter(bucket: Value) -> reddb_rql::ast::Filter {
-        use reddb_rql::ast::{CompareOp, FieldRef, Filter};
-        Filter::And(
-            Box::new(Filter::Compare {
-                field: FieldRef::column("compound_3", "account"),
-                op: CompareOp::Eq,
-                value: Value::text("alpha"),
-            }),
-            Box::new(Filter::And(
-                Box::new(Filter::Compare {
-                    field: FieldRef::column("compound_3", "bucket"),
-                    op: CompareOp::Eq,
-                    value: bucket,
-                }),
-                Box::new(Filter::Between {
-                    field: FieldRef::column("compound_3", "id"),
-                    low: Value::Integer(9),
-                    high: Value::Integer(12),
-                }),
-            )),
-        )
+    fn compound_filter(bucket: Value) -> Filter {
+        and_all([
+            eq("compound_3", "account", Value::text("alpha")),
+            eq("compound_3", "bucket", bucket),
+            between("compound_3", "id", Value::Integer(9), Value::Integer(12)),
+        ])
     }
 
     #[test]
     fn composite_prefix_accepts_is_null_without_a_trailing_range() {
-        use reddb_rql::ast::{CompareOp, FieldRef, Filter};
-
-        let filter = Filter::And(
-            Box::new(Filter::Compare {
-                field: FieldRef::column("monitoring_exports", "status"),
-                op: CompareOp::Eq,
-                value: Value::text("accepted"),
-            }),
-            Box::new(Filter::IsNull(FieldRef::column(
-                "monitoring_exports",
-                "estimated_at",
-            ))),
-        );
-        let columns = [
-            "status".to_string(),
-            "estimated_at".to_string(),
-            "received_at".to_string(),
-        ];
-        let range = Range::for_index(&columns, &filter).expect("exact composite prefix");
-        let tuple = |values: &[Value]| {
-            values
-                .iter()
-                .flat_map(|value| encode_bound(value).expect("ordered value"))
-                .collect::<Vec<_>>()
-        };
-
-        assert!(range.contains(&tuple(&[
-            Value::text("accepted"),
-            Value::Null,
-            Value::text("2026-11-06T00:00:00Z"),
-        ])));
-        assert!(!range.contains(&tuple(&[
-            Value::text("accepted"),
-            Value::text("2026-11-06T00:01:00Z"),
-            Value::text("2026-11-06T00:00:00Z"),
-        ])));
-        assert!(!range.contains(&tuple(&[
-            Value::text("rejected"),
-            Value::Null,
-            Value::text("2026-11-06T00:00:00Z"),
-        ])));
+        let filter = and_all([
+            eq("monitoring_exports", "status", Value::text("accepted")),
+            Filter::IsNull(FieldRef::column("monitoring_exports", "estimated_at")),
+        ]);
+        let cols = ["status", "estimated_at", "received_at"].map(String::from);
+        let range = Range::for_index(&cols, &filter).expect("exact composite prefix");
+        assert!(range.contains(&enc_tuple(&[Value::text("accepted"), Value::Null, Value::text("2026-11-06T00:00:00Z")])));
+        assert!(!range.contains(&enc_tuple(&[Value::text("accepted"), Value::text("2026-11-06T00:01:00Z"), Value::text("2026-11-06T00:00:00Z")])));
+        assert!(!range.contains(&enc_tuple(&[Value::text("rejected"), Value::Null, Value::text("2026-11-06T00:00:00Z")])));
     }
 
     #[test]
     fn is_not_null_bounds_the_column_after_an_equal_prefix() {
-        use reddb_rql::ast::{CompareOp, FieldRef, Filter};
-
-        let field = |column: &str| FieldRef::column("allocations", column);
-        let equality = |column: &str, value: Value| Filter::Compare {
-            field: field(column),
-            op: CompareOp::Eq,
-            value,
-        };
-        // environment = 'stg' AND park_id = 'p1' AND completed_at IS NULL
-        // AND streamed_at IS NOT NULL
-        let filter = Filter::And(
-            Box::new(equality("environment", Value::text("stg"))),
-            Box::new(Filter::And(
-                Box::new(equality("park_id", Value::text("p1"))),
-                Box::new(Filter::And(
-                    Box::new(Filter::IsNull(field("completed_at"))),
-                    Box::new(Filter::IsNotNull(field("streamed_at"))),
-                )),
-            )),
-        );
-        let columns = [
-            "environment".to_string(),
-            "park_id".to_string(),
-            "completed_at".to_string(),
-            "streamed_at".to_string(),
-            "window_start".to_string(),
-        ];
-        let range = Range::for_index(&columns, &filter).expect("prefix and IS NOT NULL");
+        let field = |col: &str| FieldRef::column("allocations", col);
+        let filter = and_all([
+            eq("allocations", "environment", Value::text("stg")),
+            eq("allocations", "park_id", Value::text("p1")),
+            Filter::IsNull(field("completed_at")),
+            Filter::IsNotNull(field("streamed_at")),
+        ]);
+        let cols = ["environment", "park_id", "completed_at", "streamed_at", "window_start"].map(String::from);
+        let range = Range::for_index(&cols, &filter).expect("prefix and IS NOT NULL");
         assert_eq!(range.matched_columns, 4);
-        let key = |values: &[Value]| {
-            values
-                .iter()
-                .flat_map(|value| encode_bound(value).expect("ordered value"))
-                .collect::<Vec<_>>()
-        };
-        let streamed = |streamed_at: Value| {
-            key(&[
-                Value::text("stg"),
-                Value::text("p1"),
-                Value::Null,
-                streamed_at,
-                Value::text("2026-11-29T00:00:00Z"),
-            ])
-        };
+        let streamed = |v: Value| enc_tuple(&[Value::text("stg"), Value::text("p1"), Value::Null, v, Value::text("2026-11-29T00:00:00Z")]);
         assert!(range.contains(&streamed(Value::text("2026-11-29T00:05:00Z"))));
         assert!(range.contains(&streamed(Value::Integer(5))));
         assert!(!range.contains(&streamed(Value::Null)));
-        assert!(!range.contains(&key(&[
-            Value::text("stg"),
-            Value::text("p1"),
-            Value::text("2026-11-29T00:06:00Z"),
-            Value::text("2026-11-29T00:05:00Z"),
-        ])));
-        assert!(!range.contains(&key(&[
-            Value::text("stg"),
-            Value::text("p2"),
-            Value::Null,
-            Value::text("2026-11-29T00:05:00Z"),
-        ])));
-        // Combined with a comparison on the same column, the comparison bounds it.
-        let bounded = Filter::And(
-            Box::new(filter.clone()),
-            Box::new(Filter::Compare {
-                field: field("streamed_at"),
-                op: CompareOp::Lt,
-                value: Value::text("2026-11-29T00:01:00Z"),
-            }),
-        );
-        let range = Range::for_index(&columns, &bounded).expect("prefix and both");
+        assert!(!range.contains(&enc_tuple(&[Value::text("stg"), Value::text("p1"), Value::text("2026-11-29T00:06:00Z"), Value::text("2026-11-29T00:05:00Z")])));
+        assert!(!range.contains(&enc_tuple(&[Value::text("stg"), Value::text("p2"), Value::Null, Value::text("2026-11-29T00:05:00Z")])));
+        let bounded = and_all([filter, cmp("allocations", "streamed_at", CompareOp::Lt, Value::text("2026-11-29T00:01:00Z"))]);
+        let range = Range::for_index(&cols, &bounded).expect("prefix and both");
         assert!(range.contains(&streamed(Value::text("2026-11-29T00:00:30Z"))));
         assert!(!range.contains(&streamed(Value::text("2026-11-29T00:05:00Z"))));
     }
 
     #[test]
     fn two_conditions_on_the_range_column_bound_it_on_both_sides() {
-        use reddb_rql::ast::{CompareOp, FieldRef, Filter};
-
-        let compare = |column: &str, op: CompareOp, value: &str| Filter::Compare {
-            field: FieldRef::column("usage_ratings", column),
-            op,
-            value: Value::text(value),
-        };
         let within = |from: Filter, to: Filter| {
-            Filter::And(
-                Box::new(compare("environment", CompareOp::Eq, "stg")),
-                Box::new(Filter::And(
-                    Box::new(compare("organization_id", CompareOp::Eq, "org-main")),
-                    Box::new(Filter::And(Box::new(from), Box::new(to))),
-                )),
-            )
+            and_all([eq("usage_ratings", "environment", Value::text("stg")), eq("usage_ratings", "organization_id", Value::text("org-main")), from, to])
         };
-        let columns = [
-            "environment".to_string(),
-            "organization_id".to_string(),
-            "occurred_at".to_string(),
-        ];
-        let key = |occurred_at: &str| {
-            ["stg", "org-main", occurred_at]
-                .iter()
-                .flat_map(|value| encode_bound(&Value::text(*value)).expect("ordered value"))
-                .collect::<Vec<_>>()
-        };
+        let cols = ["environment", "organization_id", "occurred_at"].map(String::from);
+        let key = |at: &str| enc_tuple(&[Value::text("stg"), Value::text("org-main"), Value::text(at)]);
+        let ge = |v: &str| cmp("usage_ratings", "occurred_at", CompareOp::Ge, Value::text(v));
+        let lt = |v: &str| cmp("usage_ratings", "occurred_at", CompareOp::Lt, Value::text(v));
 
-        let day = Range::for_index(
-            &columns,
-            &within(
-                compare("occurred_at", CompareOp::Ge, "2026-11-20"),
-                compare("occurred_at", CompareOp::Lt, "2026-11-21"),
-            ),
-        )
-        .expect("prefix and both bounds");
-        assert!(day.contains(&key("2026-11-20")));
-        assert!(day.contains(&key("2026-11-20T23:59:59Z")));
-        assert!(!day.contains(&key("2026-11-19T23:59:59Z")));
-        assert!(!day.contains(&key("2026-11-21")));
-        assert!(!day.contains(&key("2026-11-22")));
-        // The same bounds in the other order.
-        let day = Range::for_index(
-            &columns,
-            &within(
-                compare("occurred_at", CompareOp::Lt, "2026-11-21"),
-                compare("occurred_at", CompareOp::Ge, "2026-11-20"),
-            ),
-        )
-        .expect("prefix and both bounds");
-        assert!(day.contains(&key("2026-11-20")));
-        assert!(!day.contains(&key("2026-11-19")));
-        assert!(!day.contains(&key("2026-11-21")));
-
-        // Bounds that admit nothing together still leave a range that can be
-        // walked: the first condition's.
-        let nothing = Range::for_index(
-            &columns,
-            &within(
-                compare("occurred_at", CompareOp::Ge, "2026-11-21"),
-                compare("occurred_at", CompareOp::Lt, "2026-11-20"),
-            ),
-        )
-        .expect("prefix and one bound");
-        assert!(nothing.contains(&key("2026-11-22")));
-        assert!(!nothing.contains(&key("2026-11-19")));
+        let day = Range::for_index(&cols, &within(ge("2026-11-20"), lt("2026-11-21"))).expect("prefix and both bounds");
+        for (ts, ok) in [("2026-11-20", true), ("2026-11-20T23:59:59Z", true), ("2026-11-19T23:59:59Z", false), ("2026-11-21", false), ("2026-11-22", false)] {
+            assert_eq!(day.contains(&key(ts)), ok, "{ts}");
+        }
+        let rev = Range::for_index(&cols, &within(lt("2026-11-21"), ge("2026-11-20"))).expect("prefix and both bounds");
+        assert!(rev.contains(&key("2026-11-20")) && !rev.contains(&key("2026-11-19")) && !rev.contains(&key("2026-11-21")));
+        let nothing = Range::for_index(&cols, &within(ge("2026-11-21"), lt("2026-11-20"))).expect("prefix and one bound");
+        assert!(nothing.contains(&key("2026-11-22")) && !nothing.contains(&key("2026-11-19")));
     }
 
     #[test]
     fn composite_range_bounds_the_first_column_after_equal_prefix() {
-        use reddb_rql::ast::{CompareOp, FieldRef, Filter};
-
-        let equality = |column: &str, value: Value| Filter::Compare {
-            field: FieldRef::column("jobs", column),
-            op: CompareOp::Eq,
-            value,
-        };
-        let filter = Filter::And(
-            Box::new(equality("park_id", Value::Integer(7))),
-            Box::new(Filter::And(
-                Box::new(equality("environment", Value::text("prod"))),
-                Box::new(Filter::Between {
-                    field: FieldRef::column("jobs", "completed_at"),
-                    low: Value::Integer(100),
-                    high: Value::Integer(200),
-                }),
-            )),
-        );
-        let columns = [
-            "park_id".to_string(),
-            "environment".to_string(),
-            "completed_at".to_string(),
-            "id".to_string(),
-            "window_end".to_string(),
-        ];
-        let range = Range::for_index(&columns, &filter).expect("prefix plus middle range");
+        let filter = and_all([
+            eq("jobs", "park_id", Value::Integer(7)),
+            eq("jobs", "environment", Value::text("prod")),
+            between("jobs", "completed_at", Value::Integer(100), Value::Integer(200)),
+        ]);
+        let cols = ["park_id", "environment", "completed_at", "id", "window_end"].map(String::from);
+        let range = Range::for_index(&cols, &filter).expect("prefix plus middle range");
         assert_eq!(range.matched_columns, 3);
-        let tuple = |values: &[Value]| {
-            values
-                .iter()
-                .flat_map(|value| encode_bound(value).expect("ordered value"))
-                .collect::<Vec<_>>()
-        };
-
         for completed_at in [100, 150, 200] {
-            assert!(range.contains(&tuple(&[
-                Value::Integer(7),
-                Value::text("prod"),
-                Value::Integer(completed_at),
-                Value::Integer(99),
-                Value::Integer(999),
-            ])));
+            assert!(range.contains(&enc_tuple(&[Value::Integer(7), Value::text("prod"), Value::Integer(completed_at), Value::Integer(99), Value::Integer(999)])));
         }
-        assert!(!range.contains(&tuple(&[
-            Value::Integer(7),
-            Value::text("prod"),
-            Value::Integer(201),
-            Value::Integer(1),
-            Value::Integer(1),
-        ])));
-        assert!(!range.contains(&tuple(&[
-            Value::Integer(8),
-            Value::text("prod"),
-            Value::Integer(150),
-            Value::Integer(1),
-            Value::Integer(1),
-        ])));
+        assert!(!range.contains(&enc_tuple(&[Value::Integer(7), Value::text("prod"), Value::Integer(201), Value::Integer(1), Value::Integer(1)])));
+        assert!(!range.contains(&enc_tuple(&[Value::Integer(8), Value::text("prod"), Value::Integer(150), Value::Integer(1), Value::Integer(1)])));
     }
 
     #[test]
     fn composite_middle_range_merges_overlay_in_order_before_limit() {
-        use reddb_rql::ast::{CompareOp, FieldRef, Filter};
-
-        let (directory, runtime, options) = fixture();
-        runtime
-            .execute_query(
-                "CREATE TABLE jobs (park_id INTEGER NOT NULL, environment TEXT NOT NULL, \
-                 completed_at INTEGER NOT NULL, id INTEGER NOT NULL, window_end INTEGER NOT NULL)",
-            )
-            .expect("jobs table");
-        runtime
-            .execute_query(
-                "CREATE INDEX jobs_window ON jobs \
-                 (park_id, environment, completed_at, id, window_end) USING BTREE",
-            )
-            .expect("jobs index");
+        let (dir, rt, options) = fixture();
+        exec_all(&rt, &[
+            "CREATE TABLE jobs (park_id INTEGER NOT NULL, environment TEXT NOT NULL, completed_at INTEGER NOT NULL, id INTEGER NOT NULL, window_end INTEGER NOT NULL)",
+            "CREATE INDEX jobs_window ON jobs (park_id, environment, completed_at, id, window_end) USING BTREE",
+        ]);
         for id in 0..256 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO jobs (park_id, environment, completed_at, id, window_end) \
-                     VALUES (7, 'prod', {id}, {id}, {})",
-                    id + 1_000
-                ))
-                .expect("job row");
+            exec(&rt, &format!("INSERT INTO jobs (park_id, environment, completed_at, id, window_end) VALUES (7, 'prod', {id}, {id}, {})", id + 1_000));
         }
-        runtime.flush().expect("jobs checkpoint");
-        drop(runtime);
-
-        let runtime = open(&options);
-        for statement in [
-            "DELETE FROM jobs WHERE id = 103".to_string(),
-            "UPDATE jobs SET completed_at = 300 WHERE id = 104".to_string(),
-            "INSERT INTO jobs (park_id, environment, completed_at, id, window_end) \
-             VALUES (7, 'prod', 105, 1050, 2050)"
-                .to_string(),
-        ] {
-            runtime.execute_query(&statement).expect(&statement);
-        }
-        let filter = Filter::And(
-            Box::new(Filter::Compare {
-                field: FieldRef::column("jobs", "park_id"),
-                op: CompareOp::Eq,
-                value: Value::Integer(7),
-            }),
-            Box::new(Filter::And(
-                Box::new(Filter::Compare {
-                    field: FieldRef::column("jobs", "environment"),
-                    op: CompareOp::Eq,
-                    value: Value::text("prod"),
-                }),
-                Box::new(Filter::Between {
-                    field: FieldRef::column("jobs", "completed_at"),
-                    low: Value::Integer(100),
-                    high: Value::Integer(110),
-                }),
-            )),
-        );
-        let (provider, range) = runtime
-            .index_store_ref()
-            .paged_btree_choices("jobs", &filter)
-            .into_iter()
-            .next()
-            .expect("jobs provider");
-        let inserted_key = provider
-            .projection
-            .project_fields(&[
-                ("park_id".into(), Value::Integer(7)),
-                ("environment".into(), Value::text("prod")),
-                ("completed_at".into(), Value::Integer(105)),
-                ("id".into(), Value::Integer(1050)),
-                ("window_end".into(), Value::Integer(2050)),
-            ])
-            .expect("insert projection")
-            .expect("insert key");
+        let rt = flush_reopen(rt, &options);
+        exec_all(&rt, &[
+            "DELETE FROM jobs WHERE id = 103",
+            "UPDATE jobs SET completed_at = 300 WHERE id = 104",
+            "INSERT INTO jobs (park_id, environment, completed_at, id, window_end) VALUES (7, 'prod', 105, 1050, 2050)",
+        ]);
+        let filter = and_all([
+            eq("jobs", "park_id", Value::Integer(7)),
+            eq("jobs", "environment", Value::text("prod")),
+            between("jobs", "completed_at", Value::Integer(100), Value::Integer(110)),
+        ]);
+        let (provider, range) = rt.index_store_ref().paged_btree_choices("jobs", &filter).into_iter().next().expect("jobs provider");
+        let inserted_key = provider.projection.project_fields(&[
+            ("park_id".into(), Value::Integer(7)),
+            ("environment".into(), Value::text("prod")),
+            ("completed_at".into(), Value::Integer(105)),
+            ("id".into(), Value::Integer(1050)),
+            ("window_end".into(), Value::Integer(2050)),
+        ]).expect("insert projection").expect("insert key");
         {
             let overlay = provider.overlay.read();
-            assert_eq!(
-                overlay.touched.len(),
-                4,
-                "delete, MVCC update pair and insert must leave authoritative overlay markers"
-            );
-            assert!(
-                overlay.postings.contains_key(&inserted_key),
-                "the inserted composite key must be present in the live overlay"
-            );
+            assert_eq!(overlay.touched.len(), 4, "delete, MVCC update pair and insert must leave authoritative overlay markers");
+            assert!(overlay.postings.contains_key(&inserted_key));
             assert!(range.contains(&inserted_key));
         }
-        let candidates = runtime
-            .index_store_ref()
-            .paged_btree_lookup("jobs", &filter)
-            .expect("jobs lookup")
-            .expect("jobs index");
-        let manager = runtime
-            .db()
-            .store()
-            .get_collection("jobs")
-            .expect("jobs manager");
-        let mut candidate_ids = candidates
+        let candidates = rt.index_store_ref().paged_btree_lookup("jobs", &filter).expect("jobs lookup").expect("jobs index");
+        let manager = rt.db().store().get_collection("jobs").expect("jobs manager");
+        let mut candidate_ids: Vec<_> = candidates
             .iter()
-            .map(|entity_id| {
-                let entity = manager
-                    .try_get(*entity_id, usize::MAX)
-                    .expect("candidate read")
-                    .expect("candidate entity");
+            .map(|eid| {
+                let entity = manager.try_get(*eid, usize::MAX).expect("read").expect("entity");
                 crate::application::ports::entity_row_fields_snapshot(&entity)
                     .into_iter()
-                    .find_map(|(name, value)| (name == "id").then_some(value))
-                    .and_then(|value| match value {
-                        Value::Integer(id) => Some(id),
-                        _ => None,
-                    })
+                    .find_map(|(n, v)| (n == "id").then_some(v))
+                    .and_then(|v| match v { Value::Integer(id) => Some(id), _ => None })
                     .expect("candidate id")
             })
-            .collect::<Vec<_>>();
+            .collect();
         candidate_ids.sort_unstable();
+        assert_eq!(candidate_ids, [100, 101, 102, 105, 106, 107, 108, 109, 110, 1050]);
         assert_eq!(
-            candidate_ids,
-            [100, 101, 102, 105, 106, 107, 108, 109, 110, 1050],
-            "the seek must return only the bounded physical and live-overlay entries"
-        );
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM jobs WHERE park_id = 7 AND environment = 'prod' \
-                 AND completed_at BETWEEN 100 AND 110 \
-                 ORDER BY completed_at, id, window_end LIMIT 4 OFFSET 2"
-            ),
+            ids(&rt, "SELECT id FROM jobs WHERE park_id = 7 AND environment = 'prod' AND completed_at BETWEEN 100 AND 110 ORDER BY completed_at, id, window_end LIMIT 4 OFFSET 2"),
             [102, 105, 1050, 106]
         );
-        drop(runtime);
-        drop(directory);
+        drop((rt, dir));
     }
 
     #[test]
     fn paged_composite_exact_null_prefix_without_trailing_range_never_scans_source() {
-        let (_directory, runtime, options) = fixture();
-        runtime
-            .execute_query("CREATE TABLE monitoring_exports (status TEXT, estimated_at TEXT, received_at TEXT, payload TEXT)")
-            .expect("monitoring table");
-        runtime
-            .execute_query("CREATE INDEX monitoring_pending ON monitoring_exports (status, estimated_at, received_at) USING BTREE")
-            .expect("monitoring index");
-        for values in [
-            "('accepted', NULL, '2026-11-06T00:00:02Z', 'second')",
-            "('accepted', NULL, '2026-11-06T00:00:01Z', 'first')",
-            "('accepted', '2026-11-06T00:01:00Z', '2026-11-06T00:00:00Z', 'estimated')",
-            "('rejected', NULL, '2026-11-06T00:00:00Z', 'rejected')",
-        ] {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO monitoring_exports (status, estimated_at, received_at, payload) VALUES {values}"
-                ))
-                .expect("monitoring row");
-        }
-        runtime.flush().expect("monitoring checkpoint");
-        drop(runtime);
-
-        let runtime = open(&options);
-        deny_scan_table(&runtime, "monitoring_exports");
-        runtime
-            .rebuild_runtime_indexes_for_table("monitoring_exports")
-            .expect("prepared monitoring metadata-only restore");
-        let result = runtime
-            .execute_query("SELECT payload FROM monitoring_exports WHERE status = 'accepted' AND estimated_at IS NULL ORDER BY received_at LIMIT 100")
-            .expect("pending monitoring exports");
-        let payloads: Vec<_> = result
-            .result
-            .records
-            .iter()
-            .map(|record| record.get("payload").expect("payload").clone())
-            .collect();
+        let (_dir, rt, options) = fixture();
+        exec_all(&rt, &[
+            "CREATE TABLE monitoring_exports (status TEXT, estimated_at TEXT, received_at TEXT, payload TEXT)",
+            "CREATE INDEX monitoring_pending ON monitoring_exports (status, estimated_at, received_at) USING BTREE",
+            "INSERT INTO monitoring_exports (status, estimated_at, received_at, payload) VALUES ('accepted', NULL, '2026-11-06T00:00:02Z', 'second')",
+            "INSERT INTO monitoring_exports (status, estimated_at, received_at, payload) VALUES ('accepted', NULL, '2026-11-06T00:00:01Z', 'first')",
+            "INSERT INTO monitoring_exports (status, estimated_at, received_at, payload) VALUES ('accepted', '2026-11-06T00:01:00Z', '2026-11-06T00:00:00Z', 'estimated')",
+            "INSERT INTO monitoring_exports (status, estimated_at, received_at, payload) VALUES ('rejected', NULL, '2026-11-06T00:00:00Z', 'rejected')",
+        ]);
+        let rt = flush_reopen(rt, &options);
+        deny_scan_table(&rt, "monitoring_exports");
+        rt.rebuild_runtime_indexes_for_table("monitoring_exports").expect("prepared monitoring metadata-only restore");
+        let res = exec(&rt, "SELECT payload FROM monitoring_exports WHERE status = 'accepted' AND estimated_at IS NULL ORDER BY received_at LIMIT 100");
+        let payloads: Vec<_> = res.result.records.iter().map(|r| r.get("payload").expect("payload").clone()).collect();
         assert_eq!(payloads, [Value::text("first"), Value::text("second")]);
     }
 
     #[test]
     fn paged_composite_btree_prefix_families_and_candidate_scope_are_exact() {
-        let (_directory, runtime, options) = composite_fixture();
+        let (_dir, rt, options) = composite_fixture();
         let filter = compound_filter(Value::Integer(1));
-        // Prefer the complete compound prefix over the competing id-only
-        // range, which would return twelve candidates from three accounts.
-        assert_eq!(
-            runtime
-                .index_store_ref()
-                .paged_btree_lookup("compound_3", &filter)
-                .expect("lookup")
-                .expect("compound provider")
-                .len(),
-            4
-        );
-        runtime
-            .execute_query("INSERT INTO compound_3 (account, bucket, id) VALUES ('beta', NULL, 80)")
-            .expect("other prefix");
-        runtime.flush().expect("publish other prefix family");
-        assert_eq!(
-            runtime
-                .index_store_ref()
-                .paged_btree_lookup("compound_3", &filter)
-                .expect("scoped family")
-                .expect("unrelated NULL does not disable alpha prefix")
-                .len(),
-            4
-        );
-        runtime
-            .execute_query(
-                "INSERT INTO compound_3 (account, bucket, id) VALUES ('alpha', NULL, 80)",
-            )
-            .expect("mixed target prefix");
-        // The mixed prefix requires SQL comparison; it must not silently lose
-        // a coerced candidate or treat NULL as an ordinary ordered value.
-        assert!(runtime
-            .index_store_ref()
-            .paged_btree_lookup("compound_3", &filter)
-            .expect("mixed overlay")
-            .is_none());
-        runtime.flush().expect("publish mixed target prefix");
-        drop(runtime);
-        let runtime = open(&options);
-        assert!(runtime
-            .index_store_ref()
-            .paged_btree_lookup("compound_3", &filter)
-            .expect("mixed base")
-            .is_none());
-        assert_eq!(ids(&runtime, "SELECT id FROM compound_3 WHERE account = 'alpha' AND bucket = 1 AND id BETWEEN 9 AND 12 ORDER BY id"), [9,10,11,12]);
-        assert_eq!(ids(&runtime, "SELECT id FROM compound_3 WHERE account = 'alpha' AND bucket = 1.0 AND id BETWEEN 9 AND 12 ORDER BY id"), [9,10,11,12]);
+        assert_eq!(lookup_len(&rt, "compound_3", &filter), Some(4));
+        exec(&rt, "INSERT INTO compound_3 (account, bucket, id) VALUES ('beta', NULL, 80)");
+        rt.flush().expect("publish other prefix family");
+        assert_eq!(lookup_len(&rt, "compound_3", &filter), Some(4));
+        exec(&rt, "INSERT INTO compound_3 (account, bucket, id) VALUES ('alpha', NULL, 80)");
+        assert!(lookup_len(&rt, "compound_3", &filter).is_none());
+        let rt = flush_reopen(rt, &options);
+        assert!(lookup_len(&rt, "compound_3", &filter).is_none());
+        assert_eq!(ids(&rt, "SELECT id FROM compound_3 WHERE account = 'alpha' AND bucket = 1 AND id BETWEEN 9 AND 12 ORDER BY id"), [9, 10, 11, 12]);
+        assert_eq!(ids(&rt, "SELECT id FROM compound_3 WHERE account = 'alpha' AND bucket = 1.0 AND id BETWEEN 9 AND 12 ORDER BY id"), [9, 10, 11, 12]);
     }
 
     #[test]
     fn paged_composite_btree_unique_overlay_and_rollback_survive_reopen() {
-        let (_directory, runtime, options) = composite_fixture();
-        runtime
-            .execute_query(
-                "UPDATE compound_2 SET account = 'moved' WHERE account = 'alpha' AND id = 1",
-            )
-            .expect("move prefix");
-        assert_eq!(ids(&runtime, "SELECT id FROM compound_2 WHERE account = 'alpha' AND id BETWEEN 0 AND 2 ORDER BY id"), [0,2]);
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM compound_2 WHERE account = 'moved' AND id >= 0 ORDER BY id"
-            ),
-            [1]
-        );
-        assert!(runtime
-            .execute_query("INSERT INTO compound_2 (account, id) VALUES ('moved', 1)")
-            .is_err());
-        runtime
-            .execute_query("INSERT INTO compound_2 (account, id) VALUES ('different', 1)")
-            .expect("same suffix, different prefix");
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query("UPDATE compound_2 SET id = 9 WHERE account = 'moved' AND id = 1")
-            .expect("own write");
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM compound_2 WHERE account = 'moved' AND id >= 0 ORDER BY id"
-            ),
-            [9]
-        );
-        runtime.execute_query("ROLLBACK").expect("rollback");
-        runtime.flush().expect("publish");
-        drop(runtime);
-        let runtime = open(&options);
-        deny_scan_table(&runtime, "compound_2");
-        assert_eq!(
-            ids(
-                &runtime,
-                "SELECT id FROM compound_2 WHERE account = 'moved' AND id >= 0 ORDER BY id"
-            ),
-            [1]
-        );
-        assert_eq!(ids(&runtime, "SELECT id FROM compound_2 WHERE account = 'alpha' AND id BETWEEN 0 AND 2 ORDER BY id"), [0,2]);
-        assert!(runtime
-            .execute_query("INSERT INTO compound_2 (account, id) VALUES ('moved', 1)")
-            .is_err());
+        let (_dir, rt, options) = composite_fixture();
+        let alpha_sql = "SELECT id FROM compound_2 WHERE account = 'alpha' AND id BETWEEN 0 AND 2 ORDER BY id";
+        let moved_sql = "SELECT id FROM compound_2 WHERE account = 'moved' AND id >= 0 ORDER BY id";
+        exec(&rt, "UPDATE compound_2 SET account = 'moved' WHERE account = 'alpha' AND id = 1");
+        assert_eq!(ids(&rt, alpha_sql), [0, 2]);
+        assert_eq!(ids(&rt, moved_sql), [1]);
+        assert!(rt.execute_query("INSERT INTO compound_2 (account, id) VALUES ('moved', 1)").is_err());
+        exec_all(&rt, &[
+            "INSERT INTO compound_2 (account, id) VALUES ('different', 1)",
+            "BEGIN",
+            "UPDATE compound_2 SET id = 9 WHERE account = 'moved' AND id = 1",
+        ]);
+        assert_eq!(ids(&rt, moved_sql), [9]);
+        exec(&rt, "ROLLBACK");
+        let rt = flush_reopen(rt, &options);
+        deny_scan_table(&rt, "compound_2");
+        assert_eq!(ids(&rt, moved_sql), [1]);
+        assert_eq!(ids(&rt, alpha_sql), [0, 2]);
+        assert!(rt.execute_query("INSERT INTO compound_2 (account, id) VALUES ('moved', 1)").is_err());
     }
 
     #[test]
     fn paged_composite_btree_oversized_tuple_keeps_scan_fallback() {
-        let (_directory, runtime, options) = composite_fixture();
+        let (_dir, rt, options) = composite_fixture();
         let text = Value::text("z".repeat(600));
-        runtime.execute_query_with_params("INSERT INTO compound_5 (account, bucket, category, shard, id) VALUES ('alpha', 1, $1, $2, 80)", &[text.clone(),text.clone()]).expect("combined key larger than native slot");
-        runtime.flush().expect("overflow marker");
-        drop(runtime);
-        let runtime = open(&options);
-        let result = runtime.execute_query_with_params("SELECT id FROM compound_5 WHERE account = 'alpha' AND bucket = 1 AND category = $1 AND shard = $2 AND id >= 0", &[text.clone(), text]).expect("overflow fallback");
-        assert_eq!(result.result.records.len(), 1);
-        assert_eq!(
-            result.result.records[0].get("id"),
-            Some(&Value::Integer(80))
-        );
+        exec_p(&rt, "INSERT INTO compound_5 (account, bucket, category, shard, id) VALUES ('alpha', 1, $1, $2, 80)", &[text.clone(), text.clone()]);
+        let rt = flush_reopen(rt, &options);
+        let res = exec_p(&rt, "SELECT id FROM compound_5 WHERE account = 'alpha' AND bucket = 1 AND category = $1 AND shard = $2 AND id >= 0", &[text.clone(), text]);
+        assert_eq!(res.result.records.len(), 1);
+        assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(80)));
     }
 }

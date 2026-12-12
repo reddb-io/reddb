@@ -27,9 +27,8 @@
 
 #![cfg(unix)]
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::pick_port;
+use crate::support;
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -37,16 +36,6 @@ use std::time::{Duration, Instant};
 
 use reddb::client::RedDBClient;
 use reddb::{RedDBOptions, RedDBRuntime};
-
-/// Pick an OS-allocated port via bind+drop. Race window between drop
-/// and the server's bind is small enough for serial CI runs; if it
-/// becomes flaky in practice, swap for `portpicker`.
-fn pick_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
 
 /// Spawn a `red server` child bound to `127.0.0.1:<port>` over gRPC
 /// with persistent storage at `data_path`. Returns the live `Child`.

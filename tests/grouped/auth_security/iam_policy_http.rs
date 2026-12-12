@@ -5,12 +5,10 @@
 //! simulator) over plain HTTP. The admin token gate is left unset so
 //! the assertions exercise pure routing + handler behaviour.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::http_request_str as http_request;
+use crate::support;
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -44,35 +42,6 @@ fn spawn_server() -> (support::TempDataDir, String) {
     });
     thread::sleep(Duration::from_millis(80));
     (dir, addr.to_string())
-}
-
-fn http_request(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
-    let mut tcp = TcpStream::connect(addr).expect("connect");
-    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n",);
-    if let Some(b) = body {
-        req.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            b.len(),
-            b
-        ));
-    } else {
-        req.push_str("\r\n");
-    }
-    tcp.write_all(req.as_bytes()).unwrap();
-    tcp.flush().unwrap();
-    let mut buf = Vec::new();
-    let _ = tcp.read_to_end(&mut buf);
-    let resp = String::from_utf8_lossy(&buf).to_string();
-    let status = resp
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body_idx = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
-    let body_text = resp[body_idx..].to_string();
-    (status, body_text)
 }
 
 #[test]

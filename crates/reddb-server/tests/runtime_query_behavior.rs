@@ -3,8 +3,30 @@ use std::sync::{Arc, Barrier};
 const TEST_CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
 use reddb_server::auth::{store::AuthStore, AuthConfig};
+use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::{RedDBOptions, RedDBRuntime, RuntimeQueryResult, StorageDeployPreset};
 use reddb_types::Value;
+
+fn rt() -> RedDBRuntime {
+    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+}
+
+fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
+    rt.execute_query(sql)
+        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err}"))
+}
+
+fn exec_all(rt: &RedDBRuntime, stmts: &[&str]) {
+    for sql in stmts {
+        exec(rt, sql);
+    }
+}
+
+fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
+    rt.execute_query(sql)
+        .expect_err(&format!("expected error for: {sql}"))
+        .to_string()
+}
 
 fn int_at(result: &RuntimeQueryResult, row: usize, column: &str) -> i64 {
     match result.result.records[row].get(column) {
@@ -48,9 +70,9 @@ fn number_at_any(result: &RuntimeQueryResult, row: usize, columns: &[&str]) -> f
         .find_map(|column| result.result.records[row].get(column))
         .unwrap_or_else(|| panic!("expected one of columns {columns:?} at row {row}"));
     match value {
-        Value::Integer(value) => *value as f64,
-        Value::UnsignedInteger(value) => *value as f64,
-        Value::Float(value) => *value,
+        Value::Integer(v) => *v as f64,
+        Value::UnsignedInteger(v) => *v as f64,
+        Value::Float(v) => *v,
         other => panic!("expected numeric value at row {row}, got {other:?}"),
     }
 }
@@ -71,535 +93,512 @@ fn collection_model(rt: &RedDBRuntime, name: &str) -> Option<reddb_server::Colle
         .catalog_model_snapshot()
         .collections
         .into_iter()
-        .find(|collection| collection.name == name)
-        .map(|collection| collection.model)
+        .find(|c| c.name == name)
+        .map(|c| c.model)
 }
 
 fn insert_graph_node(rt: &RedDBRuntime, label: &str, name: &str) -> u64 {
-    let res = rt
-        .execute_query(&format!(
-            "INSERT INTO tales NODE (label, name) VALUES ('{label}', '{name}') RETURNING *"
-        ))
-        .expect("insert graph node");
-    match res.result.records[0].get("rid") {
-        Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) => *value as u64,
-        other => panic!("expected graph node id, got {other:?}"),
-    }
+    let res = exec(
+        rt,
+        &format!("INSERT INTO tales NODE (label, name) VALUES ('{label}', '{name}') RETURNING *"),
+    );
+    uint_at(&res, 0, "rid")
 }
 
 fn sorted_text_column(result: &RuntimeQueryResult, column: &str) -> Vec<String> {
-    let mut values: Vec<String> = result
-        .result
-        .records
-        .iter()
-        .map(|record| match record.get(column) {
-            Some(Value::Text(value)) => value.as_ref().to_string(),
-            other => panic!("expected text column {column}, got {other:?}"),
-        })
+    let mut values: Vec<String> = (0..result.result.len())
+        .map(|row| text_at(result, row, column).to_string())
         .collect();
     values.sort();
     values
 }
 
+fn text_column(result: &RuntimeQueryResult, column: &str) -> Vec<String> {
+    (0..result.result.len())
+        .map(|row| text_at(result, row, column).to_string())
+        .collect()
+}
+
 fn describe_signature(
     result: &RuntimeQueryResult,
 ) -> Vec<(String, String, bool, Option<String>, bool)> {
-    let mut rows = result
-        .result
-        .records
-        .iter()
-        .map(|record| {
-            let text = |column: &str| match record.get(column) {
-                Some(Value::Text(value)) => value.as_ref().to_string(),
-                other => panic!("expected text column {column}, got {other:?}"),
-            };
-            let bool_value = |column: &str| match record.get(column) {
-                Some(Value::Boolean(value)) => *value,
-                other => panic!("expected bool column {column}, got {other:?}"),
-            };
-            let default = match record.get("default") {
-                Some(Value::Text(value)) => Some(value.as_ref().to_string()),
+    let mut rows: Vec<_> = (0..result.result.len())
+        .map(|row| {
+            let default = match result.result.records[row].get("default") {
+                Some(Value::Text(v)) => Some(v.as_ref().to_string()),
                 Some(Value::Null) => None,
                 other => panic!("expected default text/null, got {other:?}"),
             };
             (
-                text("name"),
-                text("type"),
-                bool_value("nullable"),
+                text_at(result, row, "name").to_string(),
+                text_at(result, row, "type").to_string(),
+                bool_at(result, row, "nullable"),
                 default,
-                bool_value("indexed"),
+                bool_at(result, row, "indexed"),
             )
         })
-        .collect::<Vec<_>>();
+        .collect();
     rows.sort();
     rows
 }
 
 #[test]
 fn join_query_executes_against_real_table_rows() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE TABLE users (id INT, name TEXT)")
-        .expect("create users");
-    rt.execute_query("CREATE TABLE orders (id INT, user_id INT, total INT)")
-        .expect("create orders");
-    rt.execute_query("INSERT INTO users (id, name) VALUES (1, 'Ada'), (2, 'Linus'), (3, 'Grace')")
-        .expect("insert users");
-    rt.execute_query(
-        "INSERT INTO orders (id, user_id, total) VALUES (10, 1, 50), (11, 2, 75), (12, 99, 999)",
-    )
-    .expect("insert orders");
-
-    let result = rt
-        .execute_query(
-            "FROM users u JOIN orders o ON u.id = o.user_id \
-             RETURN u.name, o.total ORDER BY o.total",
-        )
-        .expect("join executes");
-
-    assert_eq!(result.engine, "runtime-join");
-    assert_eq!(result.result.len(), 2);
-    assert_eq!(text_at(&result, 0, "name"), "Ada");
-    assert_eq!(int_at(&result, 0, "total"), 50);
-    assert_eq!(text_at(&result, 1, "name"), "Linus");
-    assert_eq!(int_at(&result, 1, "total"), 75);
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE users (id INT, name TEXT)",
+            "CREATE TABLE orders (id INT, user_id INT, total INT)",
+            "INSERT INTO users (id, name) VALUES (1, 'Ada'), (2, 'Linus'), (3, 'Grace')",
+            "INSERT INTO orders (id, user_id, total) VALUES (10, 1, 50), (11, 2, 75), (12, 99, 999)",
+        ],
+    );
+    let result = exec(
+        &rt,
+        "FROM users u JOIN orders o ON u.id = o.user_id RETURN u.name, o.total ORDER BY o.total",
+    );
+    assert_eq!(
+        (result.engine.as_str(), result.result.len()),
+        ("runtime-join", 2)
+    );
+    assert_eq!(
+        (text_at(&result, 0, "name"), int_at(&result, 0, "total")),
+        ("Ada", 50)
+    );
+    assert_eq!(
+        (text_at(&result, 1, "name"), int_at(&result, 1, "total")),
+        ("Linus", 75)
+    );
 }
 
 fn seed_select_led_join_tables(rt: &RedDBRuntime) {
-    rt.execute_query("CREATE TABLE users (id INT, name TEXT)")
-        .expect("create users");
-    rt.execute_query("CREATE TABLE orders (id INT, user_id INT, region_id INT, total INT)")
-        .expect("create orders");
-    rt.execute_query("CREATE TABLE regions (id INT, name TEXT)")
-        .expect("create regions");
-    rt.execute_query("INSERT INTO users (id, name) VALUES (1, 'Ada'), (2, 'Linus'), (3, 'Grace')")
-        .expect("insert users");
-    rt.execute_query(
-        "INSERT INTO orders (id, user_id, region_id, total) \
-         VALUES (10, 1, 100, 50), (11, 2, 200, 75), (12, 99, 999, 999)",
-    )
-    .expect("insert orders");
-    rt.execute_query("INSERT INTO regions (id, name) VALUES (100, 'NA'), (200, 'EU')")
-        .expect("insert regions");
+    exec_all(
+        rt,
+        &[
+            "CREATE TABLE users (id INT, name TEXT)",
+            "CREATE TABLE orders (id INT, user_id INT, region_id INT, total INT)",
+            "CREATE TABLE regions (id INT, name TEXT)",
+            "INSERT INTO users (id, name) VALUES (1, 'Ada'), (2, 'Linus'), (3, 'Grace')",
+            "INSERT INTO orders (id, user_id, region_id, total) VALUES (10, 1, 100, 50), (11, 2, 200, 75), (12, 99, 999, 999)",
+            "INSERT INTO regions (id, name) VALUES (100, 'NA'), (200, 'EU')",
+        ],
+    );
 }
 
 #[test]
 fn select_led_inner_join_executes_against_real_table_rows() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_select_led_join_tables(&rt);
-
-    let result = rt
-        .execute_query(
-            "SELECT u.name AS user_name, o.total AS total FROM users u JOIN orders o ON u.id = o.user_id \
-             ORDER BY o.total",
-        )
-        .expect("select-led join executes");
-
-    assert_eq!(result.engine, "runtime-join");
-    assert_eq!(result.result.len(), 2);
-    assert_eq!(text_at(&result, 0, "user_name"), "Ada");
-    assert_eq!(int_at(&result, 0, "total"), 50);
-    assert_eq!(text_at(&result, 1, "user_name"), "Linus");
-    assert_eq!(int_at(&result, 1, "total"), 75);
+    let result = exec(
+        &rt,
+        "SELECT u.name AS user_name, o.total AS total FROM users u JOIN orders o ON u.id = o.user_id ORDER BY o.total",
+    );
+    assert_eq!(
+        (result.engine.as_str(), result.result.len()),
+        ("runtime-join", 2)
+    );
+    assert_eq!(
+        (
+            text_at(&result, 0, "user_name"),
+            int_at(&result, 0, "total")
+        ),
+        ("Ada", 50)
+    );
+    assert_eq!(
+        (
+            text_at(&result, 1, "user_name"),
+            int_at(&result, 1, "total")
+        ),
+        ("Linus", 75)
+    );
 }
 
 #[test]
 fn select_led_outer_and_cross_join_flavors_execute() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_select_led_join_tables(&rt);
 
-    let left = rt
-        .execute_query(
-            "SELECT u.name AS user_name, o.total AS total FROM users u LEFT JOIN orders o ON u.id = o.user_id \
-             ORDER BY u.name",
-        )
-        .expect("left join executes");
+    let left = exec(
+        &rt,
+        "SELECT u.name AS user_name, o.total AS total FROM users u LEFT JOIN orders o ON u.id = o.user_id ORDER BY u.name",
+    );
     assert_eq!(left.result.len(), 3);
-    assert_eq!(text_at(&left, 0, "user_name"), "Ada");
-    assert_eq!(text_at(&left, 1, "user_name"), "Grace");
+    assert_eq!(
+        (
+            text_at(&left, 0, "user_name"),
+            text_at(&left, 1, "user_name")
+        ),
+        ("Ada", "Grace")
+    );
     assert!(is_null_at(&left, 1, "total"));
 
-    let right = rt
-        .execute_query(
-            "SELECT u.name AS user_name, o.total AS total FROM users u RIGHT JOIN orders o ON u.id = o.user_id \
-             ORDER BY o.total",
-        )
-        .expect("right join executes");
-    assert_eq!(right.result.len(), 3);
-    assert_eq!(int_at(&right, 2, "total"), 999);
+    let right = exec(
+        &rt,
+        "SELECT u.name AS user_name, o.total AS total FROM users u RIGHT JOIN orders o ON u.id = o.user_id ORDER BY o.total",
+    );
+    assert_eq!((right.result.len(), int_at(&right, 2, "total")), (3, 999));
     assert!(is_null_at(&right, 2, "user_name"));
 
-    let full = rt
-        .execute_query(
-            "SELECT u.name AS user_name, o.total AS total \
-             FROM users u FULL JOIN orders o ON u.id = o.user_id",
-        )
-        .expect("full join executes");
+    let full = exec(
+        &rt,
+        "SELECT u.name AS user_name, o.total AS total FROM users u FULL JOIN orders o ON u.id = o.user_id",
+    );
     assert_eq!(full.result.len(), 4);
 
-    let cross = rt
-        .execute_query(
-            "SELECT u.name AS user_name, r.name AS region_name FROM users u CROSS JOIN regions r",
-        )
-        .expect("cross join executes");
+    let cross = exec(
+        &rt,
+        "SELECT u.name AS user_name, r.name AS region_name FROM users u CROSS JOIN regions r",
+    );
     assert_eq!(cross.result.len(), 6);
 }
 
 #[test]
 fn select_led_multiple_table_joins_execute() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_select_led_join_tables(&rt);
-
-    let result = rt
-        .execute_query(
-            "SELECT u.name AS user_name, o.total AS total, r.name AS region_name \
-             FROM users u JOIN orders o ON u.id = o.user_id \
-             JOIN regions r ON o.region_id = r.id ORDER BY o.total",
-        )
-        .expect("multiple select-led joins execute");
-
-    assert_eq!(result.engine, "runtime-join");
-    assert_eq!(result.result.len(), 2);
-    assert_eq!(text_at(&result, 0, "user_name"), "Ada");
-    assert_eq!(int_at(&result, 0, "total"), 50);
-    assert_eq!(text_at(&result, 0, "region_name"), "NA");
-    assert_eq!(text_at(&result, 1, "user_name"), "Linus");
-    assert_eq!(text_at(&result, 1, "region_name"), "EU");
+    let result = exec(
+        &rt,
+        "SELECT u.name AS user_name, o.total AS total, r.name AS region_name FROM users u JOIN orders o ON u.id = o.user_id JOIN regions r ON o.region_id = r.id ORDER BY o.total",
+    );
+    assert_eq!(
+        (result.engine.as_str(), result.result.len()),
+        ("runtime-join", 2)
+    );
+    assert_eq!(
+        (
+            text_at(&result, 0, "user_name"),
+            int_at(&result, 0, "total"),
+            text_at(&result, 0, "region_name")
+        ),
+        ("Ada", 50, "NA")
+    );
+    assert_eq!(
+        (
+            text_at(&result, 1, "user_name"),
+            text_at(&result, 1, "region_name")
+        ),
+        ("Linus", "EU")
+    );
 }
 
 fn seed_subquery_expression_tables(rt: &RedDBRuntime) {
-    rt.execute_query("CREATE TABLE t (id INT, name TEXT)")
-        .expect("create t");
-    rt.execute_query("CREATE TABLE other (id INT, name TEXT, value INT)")
-        .expect("create other");
-    rt.execute_query("INSERT INTO t (id, name) VALUES (1, 'one'), (2, 'two'), (3, 'three')")
-        .expect("insert t");
-    rt.execute_query(
-        "INSERT INTO other (id, name, value) \
-         VALUES (1, 'x', 10), (2, 'y', 20), (3, 'x', 30)",
-    )
-    .expect("insert other");
+    exec_all(
+        rt,
+        &[
+            "CREATE TABLE t (id INT, name TEXT)",
+            "CREATE TABLE other (id INT, name TEXT, value INT)",
+            "INSERT INTO t (id, name) VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+            "INSERT INTO other (id, name, value) VALUES (1, 'x', 10), (2, 'y', 20), (3, 'x', 30)",
+        ],
+    );
 }
 
 #[test]
 fn subquery_expr_in_predicate_executes_uncorrelated_select() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_subquery_expression_tables(&rt);
-
-    let result = rt
-        .execute_query(
-            "SELECT id, name FROM t \
-             WHERE id IN (SELECT id FROM other WHERE name = 'x') ORDER BY id",
-        )
-        .expect("IN subquery executes");
-
+    let result = exec(
+        &rt,
+        "SELECT id, name FROM t WHERE id IN (SELECT id FROM other WHERE name = 'x') ORDER BY id",
+    );
     assert_eq!(result.result.len(), 2);
-    assert_eq!(int_at(&result, 0, "id"), 1);
-    assert_eq!(text_at(&result, 0, "name"), "one");
-    assert_eq!(int_at(&result, 1, "id"), 3);
+    assert_eq!(
+        (
+            int_at(&result, 0, "id"),
+            text_at(&result, 0, "name"),
+            int_at(&result, 1, "id")
+        ),
+        (1, "one", 3)
+    );
 }
 
 #[test]
 fn subquery_expr_scalar_comparison_executes() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_subquery_expression_tables(&rt);
-
-    let result = rt
-        .execute_query("SELECT id, name FROM t WHERE id = (SELECT MAX(id) FROM other)")
-        .expect("scalar subquery executes");
-
-    assert_eq!(result.result.len(), 1);
-    assert_eq!(int_at(&result, 0, "id"), 3);
-    assert_eq!(text_at(&result, 0, "name"), "three");
+    let result = exec(
+        &rt,
+        "SELECT id, name FROM t WHERE id = (SELECT MAX(id) FROM other)",
+    );
+    assert_eq!(
+        (
+            result.result.len(),
+            int_at(&result, 0, "id"),
+            text_at(&result, 0, "name")
+        ),
+        (1, 3, "three")
+    );
 }
 
 #[test]
 fn subquery_expr_scalar_projection_executes() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_subquery_expression_tables(&rt);
-
-    let result = rt
-        .execute_query("SELECT name, (SELECT COUNT(*) FROM other) AS n FROM t ORDER BY id LIMIT 1")
-        .expect("projection scalar subquery executes");
-
-    assert_eq!(result.result.len(), 1);
-    assert_eq!(text_at(&result, 0, "name"), "one");
-    assert_eq!(int_at(&result, 0, "n"), 3);
+    let result = exec(
+        &rt,
+        "SELECT name, (SELECT COUNT(*) FROM other) AS n FROM t ORDER BY id LIMIT 1",
+    );
+    assert_eq!(
+        (
+            result.result.len(),
+            text_at(&result, 0, "name"),
+            int_at(&result, 0, "n")
+        ),
+        (1, "one", 3)
+    );
 }
 
 #[test]
 fn subquery_expr_scalar_multi_row_errors() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_subquery_expression_tables(&rt);
-
-    let err = rt
-        .execute_query("SELECT id FROM t WHERE id = (SELECT id FROM other)")
-        .expect_err("multi-row scalar subquery must error");
-
+    let err = exec_err(&rt, "SELECT id FROM t WHERE id = (SELECT id FROM other)");
     assert!(
-        err.to_string()
-            .contains("scalar subquery returned more than one row"),
+        err.contains("scalar subquery returned more than one row"),
         "unexpected error: {err}"
     );
 }
 
 #[test]
 fn subquery_expr_correlated_subquery_errors() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_subquery_expression_tables(&rt);
-
-    let err = rt
-        .execute_query(
-            "SELECT id FROM t \
-             WHERE id = (SELECT id FROM other WHERE other.id = t.id)",
-        )
-        .expect_err("correlated subquery must error");
-
+    let err = exec_err(
+        &rt,
+        "SELECT id FROM t WHERE id = (SELECT id FROM other WHERE other.id = t.id)",
+    );
     assert!(
-        err.to_string().contains("NOT_YET_SUPPORTED")
-            && err.to_string().contains("correlated subqueries"),
+        err.contains("NOT_YET_SUPPORTED") && err.contains("correlated subqueries"),
         "unexpected error: {err}"
     );
 }
 
 fn seed_concat_tables(rt: &RedDBRuntime) {
-    rt.execute_query("CREATE TABLE concat_t (id INT, name TEXT, other TEXT)")
-        .expect("create concat_t");
-    rt.execute_query("INSERT INTO concat_t (id, name, other) VALUES (7, 'alice', 'smith')")
-        .expect("insert concat_t");
+    exec_all(
+        rt,
+        &[
+            "CREATE TABLE concat_t (id INT, name TEXT, other TEXT)",
+            "INSERT INTO concat_t (id, name, other) VALUES (7, 'alice', 'smith')",
+        ],
+    );
 }
 
 #[test]
 fn concat_operator_literal_column_and_mixed_values_return_plain_text() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_concat_tables(&rt);
-
-    let literal = rt
-        .execute_query("SELECT 'a' || 'b' AS v")
-        .expect("literal concat executes");
-    assert_eq!(text_at(&literal, 0, "v"), "ab");
-
-    let column_literal = rt
-        .execute_query("SELECT name || '!' AS v FROM concat_t LIMIT 1")
-        .expect("column literal concat executes");
-    assert_eq!(text_at(&column_literal, 0, "v"), "alice!");
-
-    let column_column = rt
-        .execute_query("SELECT name || other AS v FROM concat_t LIMIT 1")
-        .expect("column column concat executes");
-    assert_eq!(text_at(&column_column, 0, "v"), "alicesmith");
-
-    let mixed = rt
-        .execute_query("SELECT name || ' (' || id || ')' AS v FROM concat_t LIMIT 1")
-        .expect("mixed concat executes");
-    assert_eq!(text_at(&mixed, 0, "v"), "alice (7)");
+    for (sql, expected) in [
+        ("SELECT 'a' || 'b' AS v", "ab"),
+        ("SELECT name || '!' AS v FROM concat_t LIMIT 1", "alice!"),
+        (
+            "SELECT name || other AS v FROM concat_t LIMIT 1",
+            "alicesmith",
+        ),
+        (
+            "SELECT name || ' (' || id || ')' AS v FROM concat_t LIMIT 1",
+            "alice (7)",
+        ),
+    ] {
+        assert_eq!(text_at(&exec(&rt, sql), 0, "v"), expected);
+    }
 }
 
 #[test]
 fn concat_function_uses_same_plain_text_coercion_as_operator() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_concat_tables(&rt);
-
-    let literal = rt
-        .execute_query("SELECT CONCAT('a', 'b') AS v")
-        .expect("literal CONCAT executes");
-    assert_eq!(text_at(&literal, 0, "v"), "ab");
-
-    let column_literal = rt
-        .execute_query("SELECT CONCAT(name, '!') AS v FROM concat_t LIMIT 1")
-        .expect("column literal CONCAT executes");
-    assert_eq!(text_at(&column_literal, 0, "v"), "alice!");
+    assert_eq!(
+        text_at(&exec(&rt, "SELECT CONCAT('a', 'b') AS v"), 0, "v"),
+        "ab"
+    );
+    assert_eq!(
+        text_at(
+            &exec(&rt, "SELECT CONCAT(name, '!') AS v FROM concat_t LIMIT 1"),
+            0,
+            "v"
+        ),
+        "alice!"
+    );
 }
 
 #[test]
 fn unaliased_expression_columns_use_source_text_labels() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE TABLE expr_label_t (id INT, name TEXT)")
-        .expect("create expr_label_t");
-    rt.execute_query("INSERT INTO expr_label_t (id, name) VALUES (8, 'alice')")
-        .expect("insert expr_label_t");
-
-    let upper = rt
-        .execute_query("SELECT UPPER(name) FROM expr_label_t LIMIT 1")
-        .expect("UPPER projection executes");
-    assert_eq!(upper.result.columns, vec!["UPPER(name)"]);
-    assert_eq!(text_at(&upper, 0, "UPPER(name)"), "ALICE");
-
-    let mul = rt
-        .execute_query("SELECT id * 2 FROM expr_label_t LIMIT 1")
-        .expect("multiply projection executes");
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE expr_label_t (id INT, name TEXT)",
+            "INSERT INTO expr_label_t (id, name) VALUES (8, 'alice')",
+        ],
+    );
+    for (sql, col, expected) in [
+        (
+            "SELECT UPPER(name) FROM expr_label_t LIMIT 1",
+            "UPPER(name)",
+            "ALICE",
+        ),
+        (
+            "SELECT name || '!' FROM expr_label_t LIMIT 1",
+            "name || '!'",
+            "alice!",
+        ),
+        (
+            "SELECT COALESCE(name, 'fb') FROM expr_label_t LIMIT 1",
+            "COALESCE(name, 'fb')",
+            "alice",
+        ),
+        (
+            "SELECT UPPER(name) AS upn FROM expr_label_t LIMIT 1",
+            "upn",
+            "ALICE",
+        ),
+    ] {
+        let res = exec(&rt, sql);
+        assert_eq!(res.result.columns, vec![col]);
+        assert_eq!(text_at(&res, 0, col), expected);
+    }
+    let mul = exec(&rt, "SELECT id * 2 FROM expr_label_t LIMIT 1");
     assert_eq!(mul.result.columns, vec!["id * 2"]);
     assert_eq!(int_at(&mul, 0, "id * 2"), 16);
-
-    let concat = rt
-        .execute_query("SELECT name || '!' FROM expr_label_t LIMIT 1")
-        .expect("concat projection executes");
-    assert_eq!(concat.result.columns, vec!["name || '!'"]);
-    assert_eq!(text_at(&concat, 0, "name || '!'"), "alice!");
-
-    let coalesce = rt
-        .execute_query("SELECT COALESCE(name, 'fb') FROM expr_label_t LIMIT 1")
-        .expect("COALESCE projection executes");
-    assert_eq!(coalesce.result.columns, vec!["COALESCE(name, 'fb')"]);
-    assert_eq!(text_at(&coalesce, 0, "COALESCE(name, 'fb')"), "alice");
-
-    let aliased = rt
-        .execute_query("SELECT UPPER(name) AS upn FROM expr_label_t LIMIT 1")
-        .expect("aliased UPPER projection executes");
-    assert_eq!(aliased.result.columns, vec!["upn"]);
-    assert_eq!(text_at(&aliased, 0, "upn"), "ALICE");
 }
 
 #[test]
 fn current_time_bare_builtins_are_single_row_scalars_and_work_in_expressions() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-
-    let current_timestamp = rt
-        .execute_query("SELECT CURRENT_TIMESTAMP AS ts")
-        .expect("CURRENT_TIMESTAMP executes");
-    assert_eq!(current_timestamp.result.records.len(), 1);
-    let ts = timestamp_ms_at(&current_timestamp, 0, "ts");
-
-    let now = rt
-        .execute_query("SELECT NOW() AS ts")
-        .expect("NOW executes");
-    assert_eq!(now.result.records.len(), 1);
-    let now_ts = timestamp_ms_at(&now, 0, "ts");
+    let rt = rt();
+    let current_timestamp = exec(&rt, "SELECT CURRENT_TIMESTAMP AS ts");
+    let now = exec(&rt, "SELECT NOW() AS ts");
+    assert_eq!((current_timestamp.result.len(), now.result.len()), (1, 1));
+    let (ts, now_ts) = (
+        timestamp_ms_at(&current_timestamp, 0, "ts"),
+        timestamp_ms_at(&now, 0, "ts"),
+    );
     assert!(
         (ts - now_ts).abs() <= 1_000,
-        "CURRENT_TIMESTAMP {ts} should be close to NOW() {now_ts}"
+        "CURRENT_TIMESTAMP {ts} vs NOW() {now_ts}"
     );
 
-    let current_date = rt
-        .execute_query("SELECT CURRENT_DATE AS d")
-        .expect("CURRENT_DATE executes");
-    assert_eq!(current_date.result.records.len(), 1);
+    let current_date = exec(&rt, "SELECT CURRENT_DATE AS d");
+    assert_eq!(current_date.result.len(), 1);
     let date = display_at(&current_date, 0, "d");
-    assert_eq!(date.len(), 10);
-    assert_eq!(date.as_bytes()[4], b'-');
-    assert_eq!(date.as_bytes()[7], b'-');
+    assert_eq!(
+        (date.len(), date.as_bytes()[4], date.as_bytes()[7]),
+        (10, b'-', b'-')
+    );
 
-    let current_time = rt
-        .execute_query("SELECT CURRENT_TIME AS t")
-        .expect("CURRENT_TIME executes");
-    assert_eq!(current_time.result.records.len(), 1);
+    let current_time = exec(&rt, "SELECT CURRENT_TIME AS t");
+    assert_eq!(current_time.result.len(), 1);
     let time = display_at(&current_time, 0, "t");
-    assert_eq!(time.len(), 8);
-    assert_eq!(time.as_bytes()[2], b':');
-    assert_eq!(time.as_bytes()[5], b':');
+    assert_eq!(
+        (time.len(), time.as_bytes()[2], time.as_bytes()[5]),
+        (8, b':', b':')
+    );
 
-    // `created_at` is a reserved system-envelope field (ADR 0057) unless the
-    // table opts into managed timestamps; this test only needs an ordinary
-    // timestamp column to exercise CURRENT_TIMESTAMP, so use a non-reserved name.
-    rt.execute_query("CREATE TABLE time_t (recorded_at TIMESTAMP_MS, name TEXT)")
-        .expect("create time_t");
-    rt.execute_query("INSERT INTO time_t (recorded_at, name) VALUES (32503680000000, 'future')")
-        .expect("insert time_t");
-    let projected = rt
-        .execute_query("SELECT recorded_at >= CURRENT_TIMESTAMP - 86400000 AS keep_row FROM time_t")
-        .expect("CURRENT_TIMESTAMP expression projects");
-    assert_eq!(projected.result.records.len(), 1);
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE time_t (recorded_at TIMESTAMP_MS, name TEXT)",
+            "INSERT INTO time_t (recorded_at, name) VALUES (32503680000000, 'future')",
+        ],
+    );
+    let projected = exec(
+        &rt,
+        "SELECT recorded_at >= CURRENT_TIMESTAMP - 86400000 AS keep_row FROM time_t",
+    );
+    assert_eq!(projected.result.len(), 1);
     assert!(bool_at(&projected, 0, "keep_row"));
-    let filtered = rt
-        .execute_query("SELECT name FROM time_t WHERE recorded_at >= CURRENT_TIMESTAMP - 86400000")
-        .expect("CURRENT_TIMESTAMP works in WHERE expression");
-    assert_eq!(filtered.result.records.len(), 1);
-    assert_eq!(text_at(&filtered, 0, "name"), "future");
+    let filtered = exec(
+        &rt,
+        "SELECT name FROM time_t WHERE recorded_at >= CURRENT_TIMESTAMP - 86400000",
+    );
+    assert_eq!(
+        (filtered.result.len(), text_at(&filtered, 0, "name")),
+        (1, "future")
+    );
 }
 
 #[test]
 fn describe_table_returns_declared_columns_and_index_flags() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query(
-        "CREATE TABLE describe_users (\
-         id INT PRIMARY KEY, \
-         email TEXT NOT NULL, \
-         name TEXT DEFAULT = 'unknown', \
-         age INT\
-         )",
-    )
-    .expect("create describe_users");
-    rt.execute_query("CREATE INDEX idx_describe_users_email ON describe_users (email) USING HASH")
-        .expect("create email index");
-
-    let described = rt
-        .execute_query("DESCRIBE describe_users")
-        .expect("DESCRIBE executes");
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE describe_users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT DEFAULT = 'unknown', age INT)",
+            "CREATE INDEX idx_describe_users_email ON describe_users (email) USING HASH",
+        ],
+    );
+    let described = exec(&rt, "DESCRIBE describe_users");
     assert_eq!(
         described.result.columns,
         vec!["name", "type", "nullable", "default", "indexed"]
     );
-    assert_eq!(described.result.records.len(), 4);
+    assert_eq!(described.result.len(), 4);
     assert_eq!(
         sorted_text_column(&described, "name"),
         vec!["age", "email", "id", "name"]
     );
 
     let row_named = |name: &str| {
-        described
-            .result
-            .records
-            .iter()
-            .position(|record| {
-                matches!(record.get("name"), Some(Value::Text(value)) if value.as_ref() == name)
-            })
+        (0..described.result.len())
+            .find(|&r| text_at(&described, r, "name") == name)
             .unwrap_or_else(|| panic!("missing DESCRIBE row for {name}"))
     };
-
     let id = row_named("id");
-    assert_eq!(text_at(&described, id, "type"), "INT");
-    assert!(!bool_at(&described, id, "nullable"));
-
+    assert_eq!(
+        (
+            text_at(&described, id, "type"),
+            bool_at(&described, id, "nullable")
+        ),
+        ("INT", false)
+    );
     let email = row_named("email");
-    assert_eq!(text_at(&described, email, "type"), "TEXT");
-    assert!(!bool_at(&described, email, "nullable"));
-    assert!(bool_at(&described, email, "indexed"));
-
+    assert_eq!(
+        (
+            text_at(&described, email, "type"),
+            bool_at(&described, email, "nullable"),
+            bool_at(&described, email, "indexed")
+        ),
+        ("TEXT", false, true)
+    );
     let name = row_named("name");
-    assert!(bool_at(&described, name, "nullable"));
-    assert_eq!(text_at(&described, name, "default"), "unknown");
-
+    assert_eq!(
+        (
+            bool_at(&described, name, "nullable"),
+            text_at(&described, name, "default")
+        ),
+        (true, "unknown")
+    );
     let age = row_named("age");
-    assert!(bool_at(&described, age, "nullable"));
-    assert!(is_null_at(&described, age, "default"));
-    assert!(!bool_at(&described, age, "indexed"));
+    assert_eq!(
+        (
+            bool_at(&described, age, "nullable"),
+            is_null_at(&described, age, "default"),
+            bool_at(&described, age, "indexed")
+        ),
+        (true, true, false)
+    );
 }
 
 #[test]
 fn describe_unknown_collection_reports_clear_error() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let err = rt
-        .execute_query("DESCRIBE missing_collection")
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("COLLECTION_NOT_FOUND"), "{err}");
+    assert!(exec_err(&rt(), "DESCRIBE missing_collection").contains("COLLECTION_NOT_FOUND"));
 }
 
 #[test]
 fn show_create_table_round_trips_declared_schema_and_indexes() {
-    let original = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    original
-        .execute_query(
-            "CREATE TABLE show_create_users (\
-             id INT PRIMARY KEY, \
-             email TEXT NOT NULL UNIQUE, \
-             name TEXT DEFAULT = 'unknown', \
-             active BOOLEAN DEFAULT = true, \
-             score FLOAT DEFAULT = 1.5\
-             )",
-        )
-        .expect("create original table");
-    original
-        .execute_query(
+    let original = rt();
+    exec_all(
+        &original,
+        &[
+            "CREATE TABLE show_create_users (id INT PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT DEFAULT = 'unknown', active BOOLEAN DEFAULT = true, score FLOAT DEFAULT = 1.5)",
             "CREATE INDEX idx_show_create_users_email ON show_create_users (email) USING HASH",
-        )
-        .expect("create email index");
-
-    let shown = original
-        .execute_query("SHOW CREATE TABLE show_create_users")
-        .expect("SHOW CREATE TABLE executes");
-    assert_eq!(shown.result.columns, vec!["ddl"]);
-    assert_eq!(shown.result.records.len(), 1);
+        ],
+    );
+    let shown = exec(&original, "SHOW CREATE TABLE show_create_users");
+    assert_eq!(
+        (shown.result.columns.as_slice(), shown.result.len()),
+        (&["ddl".to_string()][..], 1)
+    );
     let ddl = text_at(&shown, 0, "ddl");
     assert!(ddl.contains("CREATE TABLE show_create_users"), "{ddl}");
     assert!(
@@ -609,65 +608,43 @@ fn show_create_table_round_trips_declared_schema_and_indexes() {
         "{ddl}"
     );
 
-    let fresh = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("fresh runtime boots");
-    for statement in ddl
-        .split(';')
-        .map(str::trim)
-        .filter(|stmt| !stmt.is_empty())
-    {
-        fresh
-            .execute_query(statement)
-            .unwrap_or_else(|err| panic!("DDL statement failed: {statement}\n{err}"));
+    let fresh = rt();
+    for stmt in ddl.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        exec(&fresh, stmt);
     }
-
-    let original_describe = original
-        .execute_query("DESCRIBE show_create_users")
-        .expect("describe original");
-    let fresh_describe = fresh
-        .execute_query("DESCRIBE show_create_users")
-        .expect("describe fresh");
     assert_eq!(
-        describe_signature(&fresh_describe),
-        describe_signature(&original_describe)
+        describe_signature(&exec(&fresh, "DESCRIBE show_create_users")),
+        describe_signature(&exec(&original, "DESCRIBE show_create_users"))
     );
 }
 
 #[test]
 fn show_create_unknown_collection_reports_clear_error() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let err = rt
-        .execute_query("SHOW CREATE TABLE missing_collection")
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("COLLECTION_NOT_FOUND"), "{err}");
+    assert!(
+        exec_err(&rt(), "SHOW CREATE TABLE missing_collection").contains("COLLECTION_NOT_FOUND")
+    );
 }
 
 #[test]
 fn config_reference_compares_stored_value_without_reparsing_sql() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE TABLE tokens (id INT, token TEXT)")
-        .expect("create tokens");
-    rt.execute_query("INSERT INTO tokens (id, token) VALUES (1, 'normal_id'), (2, 'other_id')")
-        .expect("insert tokens");
-
-    rt.execute_query("SET CONFIG my.attack = '1=1 OR 1=1'")
-        .expect("store injection-shaped config");
-    let blocked = rt
-        .execute_query("SELECT id FROM tokens WHERE token = $config.my.attack")
-        .expect("config predicate executes");
-    assert_eq!(
-        blocked.result.len(),
-        0,
-        "stored config payload must be compared as text, not parsed as SQL"
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE tokens (id INT, token TEXT)",
+            "INSERT INTO tokens (id, token) VALUES (1, 'normal_id'), (2, 'other_id')",
+            "SET CONFIG my.attack = '1=1 OR 1=1'",
+        ],
     );
-
-    rt.execute_query("SET CONFIG my.attack = 'normal_id'")
-        .expect("store matching config");
-    let matched = rt
-        .execute_query("SELECT id FROM tokens WHERE token = $config.my.attack")
-        .expect("config predicate executes");
-    assert_eq!(matched.result.len(), 1);
-    assert_eq!(int_at(&matched, 0, "id"), 1);
+    assert_eq!(
+        exec(&rt, "SELECT id FROM tokens WHERE token = $config.my.attack")
+            .result
+            .len(),
+        0
+    );
+    exec(&rt, "SET CONFIG my.attack = 'normal_id'");
+    let matched = exec(&rt, "SELECT id FROM tokens WHERE token = $config.my.attack");
+    assert_eq!((matched.result.len(), int_at(&matched, 0, "id")), (1, 1));
 }
 
 #[test]
@@ -676,272 +653,188 @@ fn secret_reference_masks_projection_and_updates_vault_value() {
         .prefix("reddb-test-runtime-secret-")
         .tempdir()
         .expect("temp dir");
-    let path = dir.path().join("runtime-secret-test.rdb");
-
-    let options = RedDBOptions::persistent(&path)
+    let options = RedDBOptions::persistent(dir.path().join("runtime-secret-test.rdb"))
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("serverless storage profile should expose pager");
+        .expect("serverless profile");
     let rt = RedDBRuntime::with_options(options).expect("runtime boots");
-    let pager = rt
-        .db()
-        .store()
-        .pager()
-        .expect("persistent runtime has pager")
-        .clone();
+    let pager = rt.db().store().pager().expect("pager").clone();
     let auth_store = Arc::new(
         AuthStore::with_vault_certificate(AuthConfig::default(), pager, TEST_CERTIFICATE)
             .expect("vault opens"),
     );
     rt.set_auth_store(Arc::clone(&auth_store));
-
-    rt.execute_query("CREATE TABLE tokens (id INT, token TEXT)")
-        .expect("create tokens");
-    rt.execute_query("INSERT INTO tokens (id, token) VALUES (1, 'normal_id'), (2, 'other_id')")
-        .expect("insert tokens");
-
-    rt.execute_query("SET SECRET my.attack = '1=1 OR 1=1'")
-        .expect("store injection-shaped secret");
-    let projected = rt
-        .execute_query("SELECT $secret.my.attack AS secret_value FROM tokens LIMIT 1")
-        .expect("secret projection executes");
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE tokens (id INT, token TEXT)",
+            "INSERT INTO tokens (id, token) VALUES (1, 'normal_id'), (2, 'other_id')",
+            "SET SECRET my.attack = '1=1 OR 1=1'",
+        ],
+    );
+    let projected = exec(
+        &rt,
+        "SELECT $secret.my.attack AS secret_value FROM tokens LIMIT 1",
+    );
     assert!(matches!(
         projected.result.records[0].get("secret_value"),
         Some(Value::Secret(_))
     ));
     assert_eq!(display_at(&projected, 0, "secret_value"), "***");
-    let revealed = rt
-        .execute_query("VAULT REVEAL red.vault.my.attack")
-        .expect("reveal canonical vault entry");
-    assert_eq!(text_at(&revealed, 0, "value"), "1=1 OR 1=1");
+    assert_eq!(
+        text_at(&exec(&rt, "VAULT REVEAL red.vault.my.attack"), 0, "value"),
+        "1=1 OR 1=1"
+    );
     assert!(auth_store.vault_kv_get("my.attack").is_none());
     assert_eq!(
-        rt.execute_query("SELECT id FROM tokens WHERE token = $secret.my.attack")
-            .expect("compare injection-shaped secret as data")
+        exec(&rt, "SELECT id FROM tokens WHERE token = $secret.my.attack")
             .result
             .len(),
         0
     );
 
-    rt.execute_query("SET SECRET my.attack = 'normal_id'")
-        .expect("store matching secret");
-    let revealed = rt
-        .execute_query("VAULT REVEAL red.vault.my.attack")
-        .expect("reveal updated canonical vault entry");
-    assert_eq!(text_at(&revealed, 0, "value"), "normal_id");
-    let matched = rt
-        .execute_query("SELECT id FROM tokens WHERE token = $secrets.default.my.attack")
-        .expect("filter by updated secret");
-    assert_eq!(matched.result.len(), 1);
-    assert_eq!(int_at(&matched, 0, "id"), 1);
-
-    drop(rt);
+    exec(&rt, "SET SECRET my.attack = 'normal_id'");
+    assert_eq!(
+        text_at(&exec(&rt, "VAULT REVEAL red.vault.my.attack"), 0, "value"),
+        "normal_id"
+    );
+    let matched = exec(
+        &rt,
+        "SELECT id FROM tokens WHERE token = $secrets.default.my.attack",
+    );
+    assert_eq!((matched.result.len(), int_at(&matched, 0, "id")), (1, 1));
 }
-
-// ── Issue #299 conformance: queue full → DLQ routing ─────────────────────────
 
 #[test]
 fn event_routes_to_outbox_dlq_when_target_queue_full() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE QUEUE user_events MAX_SIZE 1")
-        .expect("create queue");
-    rt.execute_query("CREATE TABLE users (id INT, name TEXT) WITH EVENTS TO user_events")
-        .expect("create table with events");
-
-    // First insert fills the queue (max_size=1).
-    rt.execute_query("INSERT INTO users (id, name) VALUES (1, 'Alice')")
-        .expect("first insert");
-
-    // Second insert should overflow and route to DLQ.
-    rt.execute_query("INSERT INTO users (id, name) VALUES (2, 'Bob')")
-        .expect("second insert");
-
-    // DLQ must exist and hold the overflow event.
-    let dlq_result = rt
-        .execute_query("QUEUE LEN user_events_outbox_dlq")
-        .expect("DLQ is queryable");
-    let dlq_len = match dlq_result.result.records[0].get("len") {
-        Some(Value::UnsignedInteger(n)) => *n as usize,
-        other => panic!("expected len, got {other:?}"),
-    };
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE QUEUE user_events MAX_SIZE 1",
+            "CREATE TABLE users (id INT, name TEXT) WITH EVENTS TO user_events",
+            "INSERT INTO users (id, name) VALUES (1, 'Alice')",
+            "INSERT INTO users (id, name) VALUES (2, 'Bob')",
+        ],
+    );
+    let dlq_len = uint_at(&exec(&rt, "QUEUE LEN user_events_outbox_dlq"), 0, "len");
     assert!(
         dlq_len >= 1,
-        "overflow event should be in user_events_outbox_dlq, got {dlq_len}"
+        "overflow event should be in DLQ, got {dlq_len}"
     );
 }
 
 #[test]
 fn target_queue_stays_at_max_size_on_overflow() {
-    // Verifies the drain retry path: the original queue is not written past
-    // its max_size — overflow goes to DLQ instead.
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE QUEUE orders_events MAX_SIZE 1")
-        .expect("create queue");
-    rt.execute_query("CREATE TABLE orders (id INT) WITH EVENTS TO orders_events")
-        .expect("create table");
-
-    rt.execute_query("INSERT INTO orders (id) VALUES (1)")
-        .expect("first insert");
-    rt.execute_query("INSERT INTO orders (id) VALUES (2)")
-        .expect("second insert");
-    rt.execute_query("INSERT INTO orders (id) VALUES (3)")
-        .expect("third insert");
-
-    // Original queue must not exceed max_size.
-    let q_result = rt
-        .execute_query("QUEUE LEN orders_events")
-        .expect("queue is queryable");
-    let q_len = match q_result.result.records[0].get("len") {
-        Some(Value::UnsignedInteger(n)) => *n as usize,
-        other => panic!("expected len, got {other:?}"),
-    };
-    assert_eq!(
-        q_len, 1,
-        "target queue must not exceed max_size; overflow routed to DLQ"
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE QUEUE orders_events MAX_SIZE 1",
+            "CREATE TABLE orders (id INT) WITH EVENTS TO orders_events",
+            "INSERT INTO orders (id) VALUES (1)",
+            "INSERT INTO orders (id) VALUES (2)",
+            "INSERT INTO orders (id) VALUES (3)",
+        ],
     );
-
-    // DLQ must have the 2 overflow events.
-    let dlq_result = rt
-        .execute_query("QUEUE LEN orders_events_outbox_dlq")
-        .expect("DLQ is queryable");
-    let dlq_len = match dlq_result.result.records[0].get("len") {
-        Some(Value::UnsignedInteger(n)) => *n as usize,
-        other => panic!("expected len, got {other:?}"),
-    };
-    assert_eq!(dlq_len, 2, "two overflow events should be in DLQ");
+    assert_eq!(uint_at(&exec(&rt, "QUEUE LEN orders_events"), 0, "len"), 1);
+    assert_eq!(
+        uint_at(&exec(&rt, "QUEUE LEN orders_events_outbox_dlq"), 0, "len"),
+        2
+    );
 }
 
 #[test]
 fn dlq_is_auto_created_on_first_overflow() {
-    // Verifies DLQ auto-creation — no explicit CREATE QUEUE for the DLQ.
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE QUEUE logs_events MAX_SIZE 1")
-        .expect("create queue");
-    rt.execute_query("CREATE TABLE logs (msg TEXT) WITH EVENTS TO logs_events")
-        .expect("create table");
-
-    rt.execute_query("INSERT INTO logs (msg) VALUES ('first')")
-        .expect("first insert");
-    rt.execute_query("INSERT INTO logs (msg) VALUES ('second')")
-        .expect("second insert → DLQ");
-
-    // DLQ was never explicitly created but must exist now.
-    let dlq_check = rt.execute_query("QUEUE LEN logs_events_outbox_dlq");
-    assert!(
-        dlq_check.is_ok(),
-        "DLQ should be auto-created on first overflow: {:?}",
-        dlq_check.err()
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE QUEUE logs_events MAX_SIZE 1",
+            "CREATE TABLE logs (msg TEXT) WITH EVENTS TO logs_events",
+            "INSERT INTO logs (msg) VALUES ('first')",
+            "INSERT INTO logs (msg) VALUES ('second')",
+        ],
     );
-    let dlq_len = match dlq_check.unwrap().result.records[0].get("len") {
-        Some(Value::UnsignedInteger(n)) => *n as usize,
-        other => panic!("expected len, got {other:?}"),
-    };
-    assert_eq!(dlq_len, 1, "one event in auto-created DLQ");
+    assert_eq!(
+        uint_at(&exec(&rt, "QUEUE LEN logs_events_outbox_dlq"), 0, "len"),
+        1
+    );
 }
-
-// ── Issue #414: SELECT row-projection must surface graph entities ────────────
 
 #[test]
 fn select_star_returns_graph_entities_inserted_into_collection() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')")
-        .expect("insert node");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('prince', 'Prince Charming')")
-        .expect("insert second node");
-    rt.execute_query(
-        "INSERT INTO tales EDGE (label, from, to) VALUES ('rescues', 'prince', 'cinderella')",
-    )
-    .expect("insert edge");
-
-    let all = rt
-        .execute_query("SELECT * FROM tales")
-        .expect("SELECT * executes");
-    assert_eq!(
-        all.result.len(),
-        3,
-        "graph nodes and edges must surface in SELECT * (got {} rows)",
-        all.result.len()
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')",
+            "INSERT INTO tales NODE (label, name) VALUES ('prince', 'Prince Charming')",
+            "INSERT INTO tales EDGE (label, from, to) VALUES ('rescues', 'prince', 'cinderella')",
+        ],
     );
-    let mut entity_types: Vec<String> = all
-        .result
-        .records
-        .iter()
-        .map(|record| match record.get("red_entity_type") {
-            Some(Value::Text(value)) => value.as_ref().to_string(),
-            other => panic!("expected red_entity_type text, got {other:?}"),
-        })
-        .collect();
-    entity_types.sort();
+    let all = exec(&rt, "SELECT * FROM tales");
+    assert_eq!(all.result.len(), 3);
     assert_eq!(
-        entity_types,
-        vec![
-            "graph_edge".to_string(),
-            "graph_node".to_string(),
-            "graph_node".to_string(),
-        ]
+        sorted_text_column(&all, "red_entity_type"),
+        vec!["graph_edge", "graph_node", "graph_node"]
     );
 
     let edge = all
         .result
         .records
         .iter()
-        .find(|record| matches!(record.get("red_entity_type"), Some(Value::Text(t)) if t.as_ref() == "graph_edge"))
-        .expect("edge row is present");
-    match edge.get("label") {
-        Some(Value::Text(value)) => assert_eq!(value.as_ref(), "rescues"),
-        other => panic!("expected edge label text, got {other:?}"),
-    }
-    // #1369 — edges surface their endpoints as canonical rid references
-    // (`from_rid`/`to_rid`), not raw `from`/`to`, keeping the public graph
-    // envelope rid-based.
-    assert!(edge.get("from_rid").is_some(), "edge exposes from_rid");
-    assert!(edge.get("to_rid").is_some(), "edge exposes to_rid");
-    assert!(edge.get("from").is_none(), "edge must not expose raw from");
-    assert!(edge.get("to").is_none(), "edge must not expose raw to");
+        .find(|r| matches!(r.get("red_entity_type"), Some(Value::Text(t)) if t.as_ref() == "graph_edge"))
+        .expect("edge row");
+    assert_eq!(edge.get("label"), Some(&Value::text("rescues")));
+    assert!(edge.get("from_rid").is_some() && edge.get("to_rid").is_some());
+    assert!(edge.get("from").is_none() && edge.get("to").is_none());
 
-    let filtered = rt
-        .execute_query("SELECT label, name FROM tales WHERE label = 'cinderella'")
-        .expect("SELECT with WHERE executes");
-    assert_eq!(
-        filtered.result.len(),
-        1,
-        "WHERE label='cinderella' matches one node"
+    let filtered = exec(
+        &rt,
+        "SELECT label, name FROM tales WHERE label = 'cinderella'",
     );
-    assert_eq!(text_at(&filtered, 0, "label"), "cinderella");
-    assert_eq!(text_at(&filtered, 0, "name"), "Cinderella");
+    assert_eq!(
+        (
+            filtered.result.len(),
+            text_at(&filtered, 0, "label"),
+            text_at(&filtered, 0, "name")
+        ),
+        (1, "cinderella", "Cinderella")
+    );
 }
 
 #[test]
 fn create_graph_declares_collection_before_node_insert() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE GRAPH g").expect("create graph");
+    let rt = rt();
+    exec(&rt, "CREATE GRAPH g");
     assert_eq!(
         collection_model(&rt, "g"),
         Some(reddb_server::CollectionModel::Graph)
     );
-
-    rt.execute_query("INSERT INTO g NODE (label, name) VALUES ('hero', 'Ada')")
-        .expect("insert node into declared graph");
-    let rows = rt
-        .execute_query("SELECT label, name FROM g")
-        .expect("select graph rows");
-    assert_eq!(rows.result.len(), 1);
-    assert_eq!(text_at(&rows, 0, "label"), "hero");
+    exec(
+        &rt,
+        "INSERT INTO g NODE (label, name) VALUES ('hero', 'Ada')",
+    );
+    let rows = exec(&rt, "SELECT label, name FROM g");
+    assert_eq!((rows.result.len(), text_at(&rows, 0, "label")), (1, "hero"));
 }
 
 #[test]
 fn create_vector_declares_dimension_and_metric() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE VECTOR embeddings DIM 4")
-        .expect("create vector");
-    rt.execute_query("CREATE VECTOR vec_rerank DIM 8 METRIC cosine")
-        .expect("create vector with metric");
-
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE VECTOR embeddings DIM 4",
+            "CREATE VECTOR vec_rerank DIM 8 METRIC cosine",
+        ],
+    );
     let snapshot = rt.db().catalog_model_snapshot();
     let embeddings = snapshot
         .collections
         .iter()
-        .find(|collection| collection.name == "embeddings")
-        .expect("embeddings collection");
+        .find(|c| c.name == "embeddings")
+        .expect("embeddings");
     assert_eq!(embeddings.model, reddb_server::CollectionModel::Vector);
     assert_eq!(embeddings.vector_dimension, Some(4));
     assert_eq!(
@@ -949,46 +842,51 @@ fn create_vector_declares_dimension_and_metric() {
         Some(reddb_server::storage::engine::distance::DistanceMetric::Cosine)
     );
 
-    let rows = rt
-        .execute_query("SHOW COLLECTIONS WHERE name IN ('embeddings', 'vec_rerank') ORDER BY name")
-        .expect("show vector collections");
+    let rows = exec(
+        &rt,
+        "SHOW COLLECTIONS WHERE name IN ('embeddings', 'vec_rerank') ORDER BY name",
+    );
     assert_eq!(rows.result.len(), 2);
-    assert_eq!(text_at(&rows, 0, "name"), "embeddings");
-    assert_eq!(uint_at(&rows, 0, "dimension"), 4);
-    assert_eq!(text_at(&rows, 0, "metric"), "cosine");
-    assert_eq!(text_at(&rows, 1, "name"), "vec_rerank");
-    assert_eq!(uint_at(&rows, 1, "dimension"), 8);
-    assert_eq!(text_at(&rows, 1, "metric"), "cosine");
+    assert_eq!(
+        (
+            text_at(&rows, 0, "name"),
+            uint_at(&rows, 0, "dimension"),
+            text_at(&rows, 0, "metric")
+        ),
+        ("embeddings", 4, "cosine")
+    );
+    assert_eq!(
+        (
+            text_at(&rows, 1, "name"),
+            uint_at(&rows, 1, "dimension"),
+            text_at(&rows, 1, "metric")
+        ),
+        ("vec_rerank", 8, "cosine")
+    );
 }
 
 #[test]
 fn show_collections_reports_declared_models_for_probabilistic_collections() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    for sql in [
-        "CREATE TABLE t_users (id INT)",
-        "CREATE GRAPH g_graph",
-        "CREATE VECTOR v_embed DIM 2",
-        "CREATE QUEUE q_jobs",
-        "CREATE KV kv_cache",
-        "CREATE TIMESERIES ts_metrics RETENTION 7 d",
-        "CREATE HLL h_visitors",
-        "CREATE SKETCH s_freqs",
-        "CREATE FILTER f_seen",
-    ] {
-        rt.execute_query(sql)
-            .unwrap_or_else(|err| panic!("{sql} failed: {err}"));
-    }
-
-    let rows = rt
-        .execute_query(
-            "SHOW COLLECTIONS WHERE name IN (\
-             'f_seen', 'g_graph', 'h_visitors', 'kv_cache', 'q_jobs', \
-             's_freqs', 't_users', 'ts_metrics', 'v_embed'\
-             )",
-        )
-        .expect("show collections");
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE t_users (id INT)",
+            "CREATE GRAPH g_graph",
+            "CREATE VECTOR v_embed DIM 2",
+            "CREATE QUEUE q_jobs",
+            "CREATE KV kv_cache",
+            "CREATE TIMESERIES ts_metrics RETENTION 7 d",
+            "CREATE HLL h_visitors",
+            "CREATE SKETCH s_freqs",
+            "CREATE FILTER f_seen",
+        ],
+    );
+    let rows = exec(
+        &rt,
+        "SHOW COLLECTIONS WHERE name IN ('f_seen', 'g_graph', 'h_visitors', 'kv_cache', 'q_jobs', 's_freqs', 't_users', 'ts_metrics', 'v_embed')",
+    );
     assert_eq!(rows.result.len(), 9);
-
     for (name, model) in [
         ("f_seen", "filter"),
         ("g_graph", "graph"),
@@ -1004,102 +902,91 @@ fn show_collections_reports_declared_models_for_probabilistic_collections() {
             .result
             .records
             .iter()
-            .find(
-                |record| matches!(record.get("name"), Some(Value::Text(value)) if &**value == name),
-            )
+            .find(|r| matches!(r.get("name"), Some(Value::Text(v)) if &**v == name))
             .unwrap_or_else(|| panic!("missing row for {name}"));
         assert_eq!(
             row.get("model"),
             Some(&Value::text(model)),
-            "unexpected model for {name}",
+            "unexpected model for {name}"
         );
     }
 }
 
 #[test]
 fn probabilistic_sql_read_forms_match_command_results() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-
-    rt.execute_query("CREATE HLL h_visitors")
-        .expect("create hll");
-    rt.execute_query("HLL ADD h_visitors 'alice' 'bob' 'carol'")
-        .expect("add hll elements");
-    let hll_command = rt
-        .execute_query("HLL COUNT h_visitors")
-        .expect("command hll count");
-    let hll_sql = rt
-        .execute_query("SELECT CARDINALITY FROM h_visitors")
-        .expect("sql hll count");
-    assert_eq!(hll_sql.result.len(), 1);
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE HLL h_visitors",
+            "HLL ADD h_visitors 'alice' 'bob' 'carol'",
+        ],
+    );
+    let hll_cmd = exec(&rt, "HLL COUNT h_visitors");
+    let hll_sql = exec(&rt, "SELECT CARDINALITY FROM h_visitors");
     assert_eq!(
-        uint_at(&hll_sql, 0, "cardinality"),
-        uint_at(&hll_command, 0, "count")
+        (hll_sql.result.len(), uint_at(&hll_sql, 0, "cardinality")),
+        (1, uint_at(&hll_cmd, 0, "count"))
     );
 
-    rt.execute_query("CREATE SKETCH s_freqs")
-        .expect("create sketch");
-    rt.execute_query("SKETCH ADD s_freqs 'red' 3")
-        .expect("add sketch red");
-    rt.execute_query("SKETCH ADD s_freqs 'blue' 1")
-        .expect("add sketch blue");
-    let sketch_command = rt
-        .execute_query("SKETCH COUNT s_freqs 'red'")
-        .expect("command sketch count");
-    let sketch_sql = rt
-        .execute_query("SELECT FREQ('red') AS red_count, FREQ('blue') FROM s_freqs")
-        .expect("sql sketch count");
-    assert_eq!(sketch_sql.result.len(), 1);
-    assert_eq!(
-        uint_at(&sketch_sql, 0, "red_count"),
-        uint_at(&sketch_command, 0, "estimate")
+    exec_all(
+        &rt,
+        &[
+            "CREATE SKETCH s_freqs",
+            "SKETCH ADD s_freqs 'red' 3",
+            "SKETCH ADD s_freqs 'blue' 1",
+        ],
     );
-    assert_eq!(uint_at(&sketch_sql, 0, "freq_2"), 1);
-
-    rt.execute_query("CREATE FILTER f_seen")
-        .expect("create filter");
-    rt.execute_query("FILTER ADD f_seen 'alice'")
-        .expect("add filter element");
-    let filter_command = rt
-        .execute_query("FILTER CHECK f_seen 'alice'")
-        .expect("command filter check");
-    let filter_sql = rt
-        .execute_query("SELECT CONTAINS('alice') AS hit FROM f_seen WHERE hit = true")
-        .expect("sql filter check");
-    assert_eq!(filter_sql.result.len(), 1);
+    let sketch_cmd = exec(&rt, "SKETCH COUNT s_freqs 'red'");
+    let sketch_sql = exec(
+        &rt,
+        "SELECT FREQ('red') AS red_count, FREQ('blue') FROM s_freqs",
+    );
     assert_eq!(
-        bool_at(&filter_sql, 0, "hit"),
-        bool_at(&filter_command, 0, "exists")
+        (
+            sketch_sql.result.len(),
+            uint_at(&sketch_sql, 0, "red_count"),
+            uint_at(&sketch_sql, 0, "freq_2")
+        ),
+        (1, uint_at(&sketch_cmd, 0, "estimate"), 1)
     );
 
-    let filtered_out = rt
-        .execute_query("SELECT CONTAINS('missing') AS hit FROM f_seen WHERE hit = true")
-        .expect("where applies to synthetic probabilistic row");
-    assert_eq!(filtered_out.result.len(), 0);
+    exec_all(&rt, &["CREATE FILTER f_seen", "FILTER ADD f_seen 'alice'"]);
+    let filter_cmd = exec(&rt, "FILTER CHECK f_seen 'alice'");
+    let filter_sql = exec(
+        &rt,
+        "SELECT CONTAINS('alice') AS hit FROM f_seen WHERE hit = true",
+    );
+    assert_eq!(
+        (filter_sql.result.len(), bool_at(&filter_sql, 0, "hit")),
+        (1, bool_at(&filter_cmd, 0, "exists"))
+    );
+    assert_eq!(
+        exec(
+            &rt,
+            "SELECT CONTAINS('missing') AS hit FROM f_seen WHERE hit = true"
+        )
+        .result
+        .len(),
+        0
+    );
 }
 
 #[test]
 fn probabilistic_sql_read_forms_reject_wrong_collection_kind() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE SKETCH s_freqs")
-        .expect("create sketch");
-
-    let err = rt
-        .execute_query("SELECT CARDINALITY FROM s_freqs")
-        .expect_err("hll read form must reject sketch collections");
-    let message = err.to_string();
+    let rt = rt();
+    exec(&rt, "CREATE SKETCH s_freqs");
+    let msg = exec_err(&rt, "SELECT CARDINALITY FROM s_freqs");
     assert!(
-        message.contains("only supported for hll collections"),
-        "{message}"
+        msg.contains("only supported for hll collections") && msg.contains("'s_freqs' is sketch"),
+        "{msg}"
     );
-    assert!(message.contains("'s_freqs' is sketch"), "{message}");
 }
 
 #[test]
 fn native_vector_collection_validates_inserts_and_searches_by_metric() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE VECTOR v DIM 2 METRIC cosine")
-        .expect("create vector collection");
-
+    let rt = rt();
+    exec(&rt, "CREATE VECTOR v DIM 2 METRIC cosine");
     for (name, x, y) in [
         ("a", 1.0, 0.0),
         ("b", 0.9, 0.1),
@@ -1112,35 +999,24 @@ fn native_vector_collection_validates_inserts_and_searches_by_metric() {
         ("i", 0.0, 2.0),
         ("j", 0.4, 0.4),
     ] {
-        rt.execute_query(&format!(
-            "INSERT INTO v VECTOR (embedding, content) VALUES ([{x}, {y}], '{name}')"
-        ))
-        .unwrap_or_else(|err| panic!("insert {name}: {err:?}"));
+        exec(
+            &rt,
+            &format!("INSERT INTO v VECTOR (embedding, content) VALUES ([{x}, {y}], '{name}')"),
+        );
     }
-
-    let wrong_dim = rt
-        .execute_query("INSERT INTO v VECTOR (embedding, content) VALUES ([1.0, 2.0, 3.0], 'bad')")
-        .expect_err("wrong vector dimension rejected");
-    let wrong_dim = wrong_dim.to_string();
-    assert!(wrong_dim.contains("expected 2"), "{wrong_dim}");
-    assert!(wrong_dim.contains("got 3"), "{wrong_dim}");
-
-    let cosine = rt
-        .execute_query("VECTOR SEARCH v SIMILAR TO [1.0, 0.0] LIMIT 3")
-        .expect("cosine search");
-    assert_eq!(
-        (0..cosine.result.len())
-            .map(|row| text_at(&cosine, row, "content").to_string())
-            .collect::<Vec<_>>(),
-        vec!["a", "h", "b"]
+    let wrong_dim = exec_err(
+        &rt,
+        "INSERT INTO v VECTOR (embedding, content) VALUES ([1.0, 2.0, 3.0], 'bad')",
     );
+    assert!(
+        wrong_dim.contains("expected 2") && wrong_dim.contains("got 3"),
+        "{wrong_dim}"
+    );
+
+    let cosine = exec(&rt, "VECTOR SEARCH v SIMILAR TO [1.0, 0.0] LIMIT 3");
+    assert_eq!(text_column(&cosine, "content"), vec!["a", "h", "b"]);
     let query = [1.0_f32, 0.0];
-    let cosine_fixture = [
-        ("a", [1.0_f32, 0.0]),
-        ("h", [2.0_f32, 0.0]),
-        ("b", [0.9_f32, 0.1]),
-    ];
-    for (row, (_, vector)) in cosine_fixture.iter().enumerate() {
+    for (row, vector) in [[1.0_f32, 0.0], [2.0, 0.0], [0.9, 0.1]].iter().enumerate() {
         let expected = 1.0
             - reddb_server::storage::engine::distance::distance(
                 &query,
@@ -1148,78 +1024,84 @@ fn native_vector_collection_validates_inserts_and_searches_by_metric() {
                 reddb_server::storage::engine::distance::DistanceMetric::Cosine,
             ) as f64;
         let actual = match cosine.result.records[row].get("score") {
-            Some(Value::Float(value)) => *value,
+            Some(Value::Float(v)) => *v,
             other => panic!("expected cosine score, got {other:?}"),
         };
         assert_eq!(actual.to_bits(), expected.to_bits());
     }
-
-    let l2 = rt
-        .execute_query("VECTOR SEARCH v SIMILAR TO [0.0, 0.0] METRIC l2 LIMIT 3")
-        .expect("l2 search");
     assert_eq!(
-        (0..l2.result.len())
-            .map(|row| text_at(&l2, row, "content").to_string())
-            .collect::<Vec<_>>(),
+        text_column(
+            &exec(
+                &rt,
+                "VECTOR SEARCH v SIMILAR TO [0.0, 0.0] METRIC l2 LIMIT 3"
+            ),
+            "content"
+        ),
         vec!["g", "f", "j"]
     );
-
-    let inner_product = rt
-        .execute_query("VECTOR SEARCH v SIMILAR TO [1.0, 0.0] METRIC inner_product LIMIT 3")
-        .expect("inner product search");
     assert_eq!(
-        (0..inner_product.result.len())
-            .map(|row| text_at(&inner_product, row, "content").to_string())
-            .collect::<Vec<_>>(),
+        text_column(
+            &exec(
+                &rt,
+                "VECTOR SEARCH v SIMILAR TO [1.0, 0.0] METRIC inner_product LIMIT 3"
+            ),
+            "content"
+        ),
         vec!["h", "a", "b"]
     );
-
-    let threshold = rt
-        .execute_query("VECTOR SEARCH v SIMILAR TO [0.0, 0.0] METRIC l2 THRESHOLD 0.1 LIMIT 10")
-        .expect("l2 threshold search");
-    assert_eq!(threshold.result.len(), 1);
-    assert_eq!(text_at(&threshold, 0, "content"), "g");
+    let threshold = exec(
+        &rt,
+        "VECTOR SEARCH v SIMILAR TO [0.0, 0.0] METRIC l2 THRESHOLD 0.1 LIMIT 10",
+    );
+    assert_eq!(
+        (threshold.result.len(), text_at(&threshold, 0, "content")),
+        (1, "g")
+    );
 }
 
 #[test]
 fn vector_turbo_collection_searches_with_inner_product_and_cosine() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE COLLECTION turbo_ip KIND vector.turbo DIM 2 METRIC IP")
-        .expect("create vector.turbo collection");
-
-    // Distinct enough angles to survive TurboQuant's 4-bit
-    // quantization: "unit" hugs the X-axis (cosine ≈ 1, small IP),
-    // "wide" sits at 45° with a much larger norm (cosine ≈ 0.707,
-    // big IP), "orthogonal" is on the Y-axis. Under IP the longer
-    // 45° vector wins; under cosine the X-aligned vector wins.
+    let rt = rt();
+    exec(
+        &rt,
+        "CREATE COLLECTION turbo_ip KIND vector.turbo DIM 2 METRIC IP",
+    );
     for (name, x, y) in [
         ("wide", 3.0, 3.0),
         ("unit", 1.0, 0.0),
         ("orthogonal", 0.0, 1.0),
     ] {
-        rt.execute_query(&format!(
-            "INSERT INTO turbo_ip VECTOR (embedding, content) VALUES ([{x}, {y}], '{name}')"
-        ))
-        .unwrap_or_else(|err| panic!("insert {name}: {err:?}"));
+        exec(
+            &rt,
+            &format!(
+                "INSERT INTO turbo_ip VECTOR (embedding, content) VALUES ([{x}, {y}], '{name}')"
+            ),
+        );
     }
-
-    let ip = rt
-        .execute_query("VECTOR SEARCH turbo_ip SIMILAR TO [1.0, 0.0] LIMIT 3")
-        .expect("inner product search uses collection metric");
-    assert_eq!(text_at(&ip, 0, "content"), "wide");
-    assert_eq!(text_at(&ip, 1, "content"), "unit");
-
-    let cosine = rt
-        .execute_query("VECTOR SEARCH turbo_ip SIMILAR TO [1.0, 0.0] METRIC cosine LIMIT 3")
-        .expect("cosine search can override collection metric");
-    assert_eq!(text_at(&cosine, 0, "content"), "unit");
-    assert_eq!(text_at(&cosine, 1, "content"), "wide");
-
-    let catalog = rt
-        .execute_query("SHOW COLLECTIONS WHERE name = 'turbo_ip'")
-        .expect("show vector.turbo collection");
-    assert_eq!(uint_at(&catalog, 0, "dimension"), 2);
-    assert_eq!(text_at(&catalog, 0, "metric"), "inner_product");
+    let ip = exec(&rt, "VECTOR SEARCH turbo_ip SIMILAR TO [1.0, 0.0] LIMIT 3");
+    assert_eq!(
+        (text_at(&ip, 0, "content"), text_at(&ip, 1, "content")),
+        ("wide", "unit")
+    );
+    let cosine = exec(
+        &rt,
+        "VECTOR SEARCH turbo_ip SIMILAR TO [1.0, 0.0] METRIC cosine LIMIT 3",
+    );
+    assert_eq!(
+        (
+            text_at(&cosine, 0, "content"),
+            text_at(&cosine, 1, "content")
+        ),
+        ("unit", "wide")
+    );
+    let catalog = exec(&rt, "SHOW COLLECTIONS WHERE name = 'turbo_ip'");
+    assert_eq!(
+        (
+            uint_at(&catalog, 0, "dimension"),
+            text_at(&catalog, 0, "metric")
+        ),
+        (2, "inner_product")
+    );
 }
 
 #[test]
@@ -1229,33 +1111,32 @@ fn vector_turbo_collection_reopens_without_tv_snapshot() {
         .tempdir()
         .expect("temp dir");
     let path = dir.path().join("reddb-vector-turbo-reopen.db");
-
     {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime boots");
-        rt.execute_query("CREATE COLLECTION turbo_reopen KIND vector.turbo DIM 2 METRIC cosine")
-            .expect("create vector.turbo collection");
-        rt.execute_query(
-            "INSERT INTO turbo_reopen VECTOR (embedding, content) VALUES ([1.0, 0.0], 'persisted')",
-        )
-        .expect("insert vector");
+        exec_all(
+            &rt,
+            &[
+                "CREATE COLLECTION turbo_reopen KIND vector.turbo DIM 2 METRIC cosine",
+                "INSERT INTO turbo_reopen VECTOR (embedding, content) VALUES ([1.0, 0.0], 'persisted')",
+            ],
+        );
     }
-
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime reopens");
-    let result = rt
-        .execute_query("VECTOR SEARCH turbo_reopen SIMILAR TO [1.0, 0.0] LIMIT 1")
-        .expect("search after reopen");
-    assert_eq!(text_at(&result, 0, "content"), "persisted");
+    assert_eq!(
+        text_at(
+            &exec(
+                &rt,
+                "VECTOR SEARCH turbo_reopen SIMILAR TO [1.0, 0.0] LIMIT 1"
+            ),
+            0,
+            "content"
+        ),
+        "persisted"
+    );
     assert!(!path.with_extension("tv").exists());
 }
 
-/// Acceptance check for issue #693 — `vector.turbo` SEARCH must
-/// agree with the scalar oracle (`TurboQuantIndex::search` is the
-/// reference implementation; the runtime SEARCH path goes through
-/// the same scorer via `select_scorer()`). We insert N vectors,
-/// run a query through the SQL surface, recompute the expected
-/// top-k ranking through `TurboQuantIndex` directly with the same
-/// codec seed, and assert order + score agreement.
 #[test]
 fn vector_turbo_search_matches_scalar_oracle_top_k() {
     use reddb_server::runtime::vector_turbo_kind::TURBO_CODEC_SEED;
@@ -1263,1856 +1144,1304 @@ fn vector_turbo_search_matches_scalar_oracle_top_k() {
     use reddb_server::storage::engine::turboquant::index::TurboQuantIndex;
     use reddb_server::storage::EntityId;
 
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE COLLECTION turbo_oracle KIND vector.turbo DIM 8 METRIC cosine")
-        .expect("create vector.turbo collection");
-
-    // 32 vectors with deliberately distinct directions so the
-    // 4-bit quantization preserves the top-k ranking against the
-    // FP32 oracle. Each vector lives mostly along one axis with a
-    // small jitter on a second axis — that's plenty of angular
-    // separation for the 8-dim codec.
-    let mut dataset: Vec<Vec<f32>> = Vec::with_capacity(32);
-    for i in 0..32u32 {
-        let axis = (i as usize) % 8;
-        let off = ((i / 8) as f32) * 0.05;
-        let mut v = vec![off; 8];
-        v[axis] = 1.0 + (i as f32) * 0.001;
-        dataset.push(v);
-    }
+    let rt = rt();
+    exec(
+        &rt,
+        "CREATE COLLECTION turbo_oracle KIND vector.turbo DIM 8 METRIC cosine",
+    );
+    let dataset: Vec<Vec<f32>> = (0..32u32)
+        .map(|i| {
+            let mut v = vec![((i / 8) as f32) * 0.05; 8];
+            v[(i as usize) % 8] = 1.0 + (i as f32) * 0.001;
+            v
+        })
+        .collect();
     for (i, vector) in dataset.iter().enumerate() {
         let lit = vector
             .iter()
             .map(|v| format!("{v}"))
             .collect::<Vec<_>>()
             .join(", ");
-        rt.execute_query(&format!(
-            "INSERT INTO turbo_oracle VECTOR (embedding, content) VALUES ([{lit}], 'v{i}')"
-        ))
-        .unwrap_or_else(|err| panic!("insert v{i}: {err:?}"));
+        exec(
+            &rt,
+            &format!(
+                "INSERT INTO turbo_oracle VECTOR (embedding, content) VALUES ([{lit}], 'v{i}')"
+            ),
+        );
     }
-
-    // Query aligned with axis 3 — vectors 3, 11, 19, 27 are the
-    // axis-3 cohort and should occupy the top 4 by cosine.
     let query_vec = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
     let query_lit = query_vec
         .iter()
         .map(|v| format!("{v}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let runtime_result = rt
-        .execute_query(&format!(
-            "VECTOR SEARCH turbo_oracle SIMILAR TO [{query_lit}] LIMIT 4"
-        ))
-        .expect("turbo search");
+    let runtime_result = exec(
+        &rt,
+        &format!("VECTOR SEARCH turbo_oracle SIMILAR TO [{query_lit}] LIMIT 4"),
+    );
     assert_eq!(runtime_result.result.len(), 4);
 
-    // Rebuild the same index through TurboQuantIndex with the
-    // canonical codec seed and compare top-k ordering. This is the
-    // scalar-oracle assertion: same dataset → same ordering, no
-    // matter which scorer kernel `select_scorer()` picks at runtime.
-    let mut oracle = TurboQuantIndex::new(8, TURBO_CODEC_SEED);
+    let mut reference = TurboQuantIndex::new(8, TURBO_CODEC_SEED);
     for (i, vector) in dataset.iter().enumerate() {
-        oracle.insert(EntityId::new((i + 1) as u64), vector.clone());
+        reference.insert(EntityId::new((i + 1) as u64), vector.clone());
     }
-    let oracle_hits = oracle.search(&query_vec, 4, DistanceMetric::Cosine);
-    assert_eq!(oracle_hits.len(), 4);
-
-    let runtime_ranks: Vec<String> = (0..4)
-        .map(|row| text_at(&runtime_result, row, "content").to_string())
-        .collect();
-    let oracle_ranks: Vec<String> = oracle_hits
+    let expected_ranks: Vec<String> = reference
+        .search(&query_vec, 4, DistanceMetric::Cosine)
         .iter()
         .map(|hit| format!("v{}", hit.entity_id.raw() - 1))
         .collect();
-    assert_eq!(
-        runtime_ranks, oracle_ranks,
-        "runtime SEARCH ranking must match the scalar TurboQuant oracle (issue #693)"
-    );
+    assert_eq!(text_column(&runtime_result, "content"), expected_ranks);
 }
 
 #[test]
 fn create_document_creates_a_usable_document_collection() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    // #1364 — CREATE DOCUMENT is supported: it provisions a document-model
-    // collection that accepts DOCUMENT inserts and is queryable end-to-end.
-    rt.execute_query("CREATE DOCUMENT docs")
-        .expect("CREATE DOCUMENT provisions a document collection");
-    rt.execute_query("INSERT INTO docs DOCUMENT VALUES ({\"title\":\"one\"})")
-        .expect("document insert into the created collection");
-    let res = rt
-        .execute_query("SELECT * FROM docs")
-        .expect("SELECT * over the document collection");
-    assert_eq!(res.result.len(), 1, "the inserted document is returned");
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE DOCUMENT docs",
+            "INSERT INTO docs DOCUMENT VALUES ({\"title\":\"one\"})",
+        ],
+    );
+    assert_eq!(exec(&rt, "SELECT * FROM docs").result.len(), 1);
 }
 
 #[test]
 fn create_collection_kind_graph_matches_create_graph() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE COLLECTION cg KIND graph")
-        .expect("create graph collection");
+    let rt = rt();
+    exec(&rt, "CREATE COLLECTION cg KIND graph");
     assert_eq!(
         collection_model(&rt, "cg"),
         Some(reddb_server::CollectionModel::Graph)
     );
-
-    rt.execute_query("INSERT INTO cg NODE (label, name) VALUES ('hero', 'Ada')")
-        .expect("insert node into graph collection");
-    let rows = rt
-        .execute_query("SELECT label, name FROM cg")
-        .expect("select graph collection rows");
-    assert_eq!(rows.result.len(), 1);
-    assert_eq!(text_at(&rows, 0, "name"), "Ada");
+    exec(
+        &rt,
+        "INSERT INTO cg NODE (label, name) VALUES ('hero', 'Ada')",
+    );
+    let rows = exec(&rt, "SELECT label, name FROM cg");
+    assert_eq!((rows.result.len(), text_at(&rows, 0, "name")), (1, "Ada"));
 }
 
 #[test]
 fn create_collection_unknown_kind_is_executor_not_yet_supported() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let err = rt
-        .execute_query("CREATE COLLECTION c KIND mystery")
-        .expect_err("unknown collection kind rejected by executor");
-    let msg = err.to_string();
-    assert!(msg.contains("NOT_YET_SUPPORTED"), "{msg}");
-    assert!(msg.contains("mystery"), "{msg}");
+    let msg = exec_err(&rt(), "CREATE COLLECTION c KIND mystery");
+    assert!(
+        msg.contains("NOT_YET_SUPPORTED") && msg.contains("mystery"),
+        "{msg}"
+    );
 }
 
 #[test]
 fn create_hll_precision_is_reflected_in_hll_info() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE HLL h PRECISION 14")
-        .expect("create hll with precision");
-    let info = rt.execute_query("HLL INFO h").expect("hll info");
-    assert_eq!(uint_at(&info, 0, "precision"), 14);
+    let rt = rt();
+    exec(&rt, "CREATE HLL h PRECISION 14");
+    assert_eq!(uint_at(&exec(&rt, "HLL INFO h"), 0, "precision"), 14);
 }
 
 #[test]
 fn aggregate_over_graph_collection_still_works() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('a', 'A')")
-        .expect("insert a");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('b', 'B')")
-        .expect("insert b");
-
-    let agg = rt
-        .execute_query("SELECT COUNT(*) AS n FROM tales")
-        .expect("aggregate executes");
-    let n = match agg.result.records[0].get("n") {
-        Some(Value::UnsignedInteger(v)) => *v as usize,
-        Some(Value::Integer(v)) => *v as usize,
-        other => panic!("expected count value, got {other:?}"),
-    };
-    assert!(n >= 1, "aggregate must still see graph entities (got {n})");
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO tales NODE (label, name) VALUES ('a', 'A')",
+            "INSERT INTO tales NODE (label, name) VALUES ('b', 'B')",
+        ],
+    );
+    assert!(uint_at(&exec(&rt, "SELECT COUNT(*) AS n FROM tales"), 0, "n") >= 1);
 }
 
 #[test]
 fn aggregate_keyword_columns_parse_and_execute_as_columns() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE TABLE tw (word TEXT, count INTEGER, tale TEXT)")
-        .expect("create tw");
-    rt.execute_query("INSERT INTO tw (word, count, tale) VALUES ('wolf', 5, 'lrc')")
-        .expect("insert tw");
-
-    let projected = rt
-        .execute_query("SELECT count FROM tw")
-        .expect("select count column");
-    assert_eq!(int_at(&projected, 0, "count"), 5);
-
-    let aggregate = rt
-        .execute_query("SELECT word, SUM(count) FROM tw GROUP BY word")
-        .expect("aggregate count column");
-    assert_eq!(text_at(&aggregate, 0, "word"), "wolf");
-    assert_eq!(
-        number_at_any(&aggregate, 0, &["SUM(count)", "sum(count)"]),
-        5.0
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE tw (word TEXT, count INTEGER, tale TEXT)",
+            "INSERT INTO tw (word, count, tale) VALUES ('wolf', 5, 'lrc')",
+        ],
     );
-
-    let count_star = rt
-        .execute_query("SELECT COUNT(*) AS n FROM tw")
-        .expect("count star still works");
-    assert_eq!(int_at(&count_star, 0, "n"), 1);
+    assert_eq!(int_at(&exec(&rt, "SELECT count FROM tw"), 0, "count"), 5);
+    let agg = exec(&rt, "SELECT word, SUM(count) FROM tw GROUP BY word");
+    assert_eq!(
+        (
+            text_at(&agg, 0, "word"),
+            number_at_any(&agg, 0, &["SUM(count)", "sum(count)"])
+        ),
+        ("wolf", 5.0)
+    );
+    assert_eq!(
+        int_at(&exec(&rt, "SELECT COUNT(*) AS n FROM tw"), 0, "n"),
+        1
+    );
 }
 
 #[test]
 fn aggregate_function_keywords_can_all_be_user_column_names() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query(
-        "CREATE TABLE metrics (word TEXT, sum INTEGER, avg INTEGER, min INTEGER, max INTEGER)",
-    )
-    .expect("create metrics");
-    rt.execute_query(
-        "INSERT INTO metrics (word, sum, avg, min, max) VALUES \
-         ('wolf', 2, 4, 9, 10), ('wolf', 3, 8, 5, 12)",
-    )
-    .expect("insert metrics");
-
-    let projected = rt
-        .execute_query("SELECT sum, avg, min, max FROM metrics")
-        .expect("select aggregate-keyword columns");
-    assert_eq!(int_at(&projected, 0, "sum"), 2);
-    assert_eq!(int_at(&projected, 0, "avg"), 4);
-    assert_eq!(int_at(&projected, 0, "min"), 9);
-    assert_eq!(int_at(&projected, 0, "max"), 10);
-
-    let aggregate = rt
-        .execute_query(
-            "SELECT word, SUM(sum), AVG(avg), MIN(min), MAX(max) FROM metrics GROUP BY word",
-        )
-        .expect("aggregate keyword-named columns");
-    assert_eq!(text_at(&aggregate, 0, "word"), "wolf");
-    assert_eq!(number_at_any(&aggregate, 0, &["SUM(sum)", "sum(sum)"]), 5.0);
-    assert_eq!(number_at_any(&aggregate, 0, &["AVG(avg)", "avg(avg)"]), 6.0);
-    assert_eq!(number_at_any(&aggregate, 0, &["MIN(min)", "min(min)"]), 5.0);
-    assert_eq!(
-        number_at_any(&aggregate, 0, &["MAX(max)", "max(max)"]),
-        12.0
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE metrics (word TEXT, sum INTEGER, avg INTEGER, min INTEGER, max INTEGER)",
+            "INSERT INTO metrics (word, sum, avg, min, max) VALUES ('wolf', 2, 4, 9, 10), ('wolf', 3, 8, 5, 12)",
+        ],
     );
+    let proj = exec(&rt, "SELECT sum, avg, min, max FROM metrics");
+    assert_eq!(
+        (
+            int_at(&proj, 0, "sum"),
+            int_at(&proj, 0, "avg"),
+            int_at(&proj, 0, "min"),
+            int_at(&proj, 0, "max")
+        ),
+        (2, 4, 9, 10)
+    );
+    let agg = exec(
+        &rt,
+        "SELECT word, SUM(sum), AVG(avg), MIN(min), MAX(max) FROM metrics GROUP BY word",
+    );
+    assert_eq!(text_at(&agg, 0, "word"), "wolf");
+    assert_eq!(number_at_any(&agg, 0, &["SUM(sum)", "sum(sum)"]), 5.0);
+    assert_eq!(number_at_any(&agg, 0, &["AVG(avg)", "avg(avg)"]), 6.0);
+    assert_eq!(number_at_any(&agg, 0, &["MIN(min)", "min(min)"]), 5.0);
+    assert_eq!(number_at_any(&agg, 0, &["MAX(max)", "max(max)"]), 12.0);
 }
-
-// ── Issue #416: GRAPH algorithms must resolve labels to ids ─────────────────
 
 #[test]
 fn graph_traverse_resolves_label_to_node_id() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')")
-        .expect("insert");
-
-    let by_label = rt
-        .execute_query("GRAPH TRAVERSE 'cinderella'")
-        .expect("traverse by label");
-    assert!(
-        !by_label.result.records.is_empty(),
-        "GRAPH TRAVERSE must resolve a label to its node id"
+    let rt = rt();
+    exec(
+        &rt,
+        "INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')",
     );
-    let label0 = by_label
-        .result
-        .records
-        .iter()
-        .find_map(|r| match r.get("label") {
-            Some(Value::Text(s)) => Some(s.as_ref().to_string()),
-            _ => None,
-        })
-        .expect("label column present");
-    assert_eq!(label0, "cinderella");
+    let by_label = exec(&rt, "GRAPH TRAVERSE 'cinderella'");
+    assert!(!by_label.result.records.is_empty());
+    assert_eq!(text_at(&by_label, 0, "label"), "cinderella");
     let node_id = text_at(&by_label, 0, "node_id").to_string();
-
-    let by_id = rt
-        .execute_query(&format!("GRAPH TRAVERSE '{node_id}'"))
-        .expect("traverse by numeric id");
-    assert_eq!(text_at(&by_id, 0, "node_id"), node_id);
-    assert_eq!(text_at(&by_id, 0, "label"), "cinderella");
+    let by_id = exec(&rt, &format!("GRAPH TRAVERSE '{node_id}'"));
+    assert_eq!(
+        (text_at(&by_id, 0, "node_id"), text_at(&by_id, 0, "label")),
+        (node_id.as_str(), "cinderella")
+    );
 }
 
 #[test]
 fn graph_neighborhood_resolves_label_to_node_id() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')")
-        .expect("insert");
-
-    let res = rt
-        .execute_query("GRAPH NEIGHBORHOOD 'cinderella'")
-        .expect("neighborhood by label");
-    assert!(
-        !res.result.records.is_empty(),
-        "GRAPH NEIGHBORHOOD must resolve a label to its node id"
+    let rt = rt();
+    exec(
+        &rt,
+        "INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')",
     );
+    let res = exec(&rt, "GRAPH NEIGHBORHOOD 'cinderella'");
+    assert!(!res.result.records.is_empty());
     let node_id = text_at(&res, 0, "node_id").to_string();
-
-    let by_id = rt
-        .execute_query(&format!("GRAPH NEIGHBORHOOD '{node_id}'"))
-        .expect("neighborhood by numeric id");
-    assert_eq!(text_at(&by_id, 0, "node_id"), node_id);
-    assert_eq!(text_at(&by_id, 0, "label"), "cinderella");
+    let by_id = exec(&rt, &format!("GRAPH NEIGHBORHOOD '{node_id}'"));
+    assert_eq!(
+        (text_at(&by_id, 0, "node_id"), text_at(&by_id, 0, "label")),
+        (node_id.as_str(), "cinderella")
+    );
 }
 
 #[test]
 fn graph_neighborhood_edges_in_filters_edge_labels() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')")
-        .expect("alice");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')")
-        .expect("bob");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('carol', 'Carol')")
-        .expect("carol");
-    rt.execute_query("INSERT INTO tales EDGE (label, from, to) VALUES ('EATS', 'alice', 'bob')")
-        .expect("eats edge");
-    rt.execute_query("INSERT INTO tales EDGE (label, from, to) VALUES ('KILLS', 'alice', 'carol')")
-        .expect("kills edge");
-
-    let res = rt
-        .execute_query("GRAPH NEIGHBORHOOD 'alice' EDGES IN ('EATS') DEPTH 1")
-        .expect("filtered neighborhood");
-    let labels: Vec<String> = res
-        .result
-        .records
-        .iter()
-        .map(|record| first_text(record.get("label")))
-        .collect();
-    assert!(labels.iter().any(|label| label == "alice"), "{labels:?}");
-    assert!(labels.iter().any(|label| label == "bob"), "{labels:?}");
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')",
+            "INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')",
+            "INSERT INTO tales NODE (label, name) VALUES ('carol', 'Carol')",
+            "INSERT INTO tales EDGE (label, from, to) VALUES ('EATS', 'alice', 'bob')",
+            "INSERT INTO tales EDGE (label, from, to) VALUES ('KILLS', 'alice', 'carol')",
+        ],
+    );
+    let labels = text_column(
+        &exec(&rt, "GRAPH NEIGHBORHOOD 'alice' EDGES IN ('EATS') DEPTH 1"),
+        "label",
+    );
     assert!(
-        !labels.iter().any(|label| label == "carol"),
+        labels.iter().any(|l| l == "alice") && labels.iter().any(|l| l == "bob"),
+        "{labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| l == "carol"),
         "KILLS edge must be filtered out: {labels:?}"
     );
 }
 
 #[test]
 fn graph_traverse_ambiguous_label_errors() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('hero', 'A')")
-        .expect("insert a");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('hero', 'B')")
-        .expect("insert b");
-
-    let err = rt
-        .execute_query("GRAPH TRAVERSE 'hero'")
-        .expect_err("ambiguous label must error");
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("ambiguous"),
-        "error should mention ambiguity, got: {msg}"
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO tales NODE (label, name) VALUES ('hero', 'A')",
+            "INSERT INTO tales NODE (label, name) VALUES ('hero', 'B')",
+        ],
     );
+    assert!(exec_err(&rt, "GRAPH TRAVERSE 'hero'").contains("ambiguous"));
 }
 
 #[test]
 fn graph_neighborhood_ambiguous_label_errors() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('hero', 'A')")
-        .expect("insert a");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('hero', 'B')")
-        .expect("insert b");
-
-    let err = rt
-        .execute_query("GRAPH NEIGHBORHOOD 'hero'")
-        .expect_err("ambiguous label must error");
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("ambiguous"),
-        "error should mention ambiguity, got: {msg}"
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO tales NODE (label, name) VALUES ('hero', 'A')",
+            "INSERT INTO tales NODE (label, name) VALUES ('hero', 'B')",
+        ],
     );
+    assert!(exec_err(&rt, "GRAPH NEIGHBORHOOD 'hero'").contains("ambiguous"));
 }
 
 #[test]
 fn graph_traverse_unknown_reference_errors() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')")
-        .expect("insert");
-
+    let rt = rt();
+    exec(
+        &rt,
+        "INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')",
+    );
     rt.execute_query("GRAPH TRAVERSE 'does_not_exist'")
         .expect_err("unknown reference must error");
 }
 
 #[test]
 fn graph_shortest_path_resolves_labels_for_both_endpoints() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')")
-        .expect("insert a");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')")
-        .expect("insert b");
-
-    let res = rt
-        .execute_query("GRAPH SHORTEST_PATH 'alice' TO 'bob'")
-        .expect("shortest path by labels");
-    assert_eq!(
-        res.result.records.len(),
-        1,
-        "SHORTEST_PATH always returns a single summary row"
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')",
+            "INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')",
+        ],
     );
-    let rec = &res.result.records[0];
-    match rec.get("source") {
-        Some(Value::Text(s)) => {
-            assert_ne!(s.as_ref(), "alice", "source must be resolved to numeric id");
-            assert!(s.as_ref().parse::<u64>().is_ok(), "source must be numeric");
-        }
-        other => panic!("expected text source, got {other:?}"),
-    }
+    let res = exec(&rt, "GRAPH SHORTEST_PATH 'alice' TO 'bob'");
+    assert_eq!(res.result.len(), 1);
     let source_id = text_at(&res, 0, "source").to_string();
     let target_id = text_at(&res, 0, "target").to_string();
-
-    let by_id = rt
-        .execute_query(&format!(
-            "GRAPH SHORTEST_PATH '{source_id}' TO '{target_id}'"
-        ))
-        .expect("shortest path by numeric ids");
-    assert_eq!(text_at(&by_id, 0, "source"), source_id);
-    assert_eq!(text_at(&by_id, 0, "target"), target_id);
+    assert!(source_id != "alice" && source_id.parse::<u64>().is_ok());
+    let by_id = exec(
+        &rt,
+        &format!("GRAPH SHORTEST_PATH '{source_id}' TO '{target_id}'"),
+    );
+    assert_eq!(
+        (text_at(&by_id, 0, "source"), text_at(&by_id, 0, "target")),
+        (source_id.as_str(), target_id.as_str())
+    );
 }
 
 #[test]
 fn directed_path_keeps_visible_native_edge_identity_after_a_policy_change() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE GRAPH tales")
-        .expect("create graph");
+    let rt = rt();
+    exec(&rt, "CREATE GRAPH tales");
     let source = insert_graph_node(&rt, "LIS", "Lisbon");
     let target = insert_graph_node(&rt, "CIA", "Rome");
-    let mut ids = Vec::new();
-    for (weight, visible) in [(90, true), (10, false)] {
-        let added = rt.execute_query(&format!(
-            "INSERT INTO tales EDGE (label, from, to, weight, visible) VALUES ('flight',{source},{target},{weight},{visible}) RETURNING *"
-        )).expect("insert parallel edge");
-        ids.push(uint_at(&added, 0, "rid"));
-    }
+    let ids: Vec<u64> = [(90, true), (10, false)]
+        .into_iter()
+        .map(|(w, v)| {
+            uint_at(
+                &exec(
+                    &rt,
+                    &format!("INSERT INTO tales EDGE (label, from, to, weight, visible) VALUES ('flight',{source},{target},{w},{v}) RETURNING *"),
+                ),
+                0,
+                "rid",
+            )
+        })
+        .collect();
     let sql = r#"SELECT * FROM directed_path_edges(tales, 'dijkstra', '["LIS"]', '["CIA"]') ORDER BY step"#;
-    assert_eq!(
-        uint_at(&rt.execute_query(sql).expect("initial path"), 0, "edge_rid"),
-        ids[1]
+    assert_eq!(uint_at(&exec(&rt, sql), 0, "edge_rid"), ids[1]);
+    exec_all(
+        &rt,
+        &[
+            "CREATE POLICY all_nodes ON NODES OF tales USING (true)",
+            "CREATE POLICY visible_edges ON EDGES OF tales USING (properties.visible=true)",
+            "ALTER TABLE tales ENABLE ROW LEVEL SECURITY",
+        ],
     );
-    for ddl in [
-        "CREATE POLICY all_nodes ON NODES OF tales USING (true)",
-        "CREATE POLICY visible_edges ON EDGES OF tales USING (properties.visible=true)",
-        "ALTER TABLE tales ENABLE ROW LEVEL SECURITY",
-    ] {
-        rt.execute_query(ddl).expect("configure graph policies");
-    }
-    assert_eq!(
-        uint_at(&rt.execute_query(sql).expect("visible path"), 0, "edge_rid"),
-        ids[0]
-    );
+    assert_eq!(uint_at(&exec(&rt, sql), 0, "edge_rid"), ids[0]);
 }
 
 #[test]
 fn graph_shortest_path_no_path_is_explicit() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')")
-        .expect("insert alice");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')")
-        .expect("insert bob");
-
-    let res = rt
-        .execute_query("GRAPH SHORTEST_PATH 'alice' TO 'bob'")
-        .expect("shortest path without edge executes");
-
-    assert_eq!(res.result.records.len(), 1);
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')",
+            "INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')",
+        ],
+    );
+    let res = exec(&rt, "GRAPH SHORTEST_PATH 'alice' TO 'bob'");
+    assert_eq!(res.result.len(), 1);
     assert!(!bool_at(&res, 0, "path_found"));
-    assert!(is_null_at(&res, 0, "hop_count"));
-    assert!(is_null_at(&res, 0, "total_weight"));
+    assert!(is_null_at(&res, 0, "hop_count") && is_null_at(&res, 0, "total_weight"));
 }
 
 #[test]
 fn grimms_showcase_graph_commands_resolve_labels() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     let hansel = insert_graph_node(&rt, "hansel", "Hansel");
     let gretel = insert_graph_node(&rt, "gretel", "Gretel");
-    rt.execute_query(&format!(
-        "INSERT INTO tales EDGE (label, from, to, evidence) VALUES \
-         ('HAS_TRAIT', {hansel}, {gretel}, 'siblings in the forest')"
-    ))
-    .expect("insert trait edge");
-
-    let path = rt
-        .execute_query("GRAPH SHORTEST_PATH 'hansel' TO 'gretel' ALGORITHM dijkstra")
-        .expect("showcase shortest path resolves labels");
-    assert_eq!(uint_at(&path, 0, "hop_count"), 1);
-
-    let props = rt
-        .execute_query("GRAPH PROPERTIES 'hansel'")
-        .expect("showcase properties resolves label");
-    assert_eq!(text_at(&props, 0, "name"), "Hansel");
-
-    let centrality = rt
-        .execute_query("GRAPH CENTRALITY LIMIT 2")
-        .expect("showcase centrality limit executes");
-    assert_eq!(centrality.result.len(), 2);
-}
-
-// ── Issue #420: EDGE insert accepts node labels in from/to ─────────────────
-
-fn first_text(rec_field: Option<&Value>) -> String {
-    match rec_field {
-        Some(Value::Text(s)) => s.as_ref().to_string(),
-        other => panic!("expected text, got {other:?}"),
-    }
+    exec(&rt, &format!("INSERT INTO tales EDGE (label, from, to, evidence) VALUES ('HAS_TRAIT', {hansel}, {gretel}, 'siblings in the forest')"));
+    assert_eq!(
+        uint_at(
+            &exec(
+                &rt,
+                "GRAPH SHORTEST_PATH 'hansel' TO 'gretel' ALGORITHM dijkstra"
+            ),
+            0,
+            "hop_count"
+        ),
+        1
+    );
+    assert_eq!(
+        text_at(&exec(&rt, "GRAPH PROPERTIES 'hansel'"), 0, "name"),
+        "Hansel"
+    );
+    assert_eq!(exec(&rt, "GRAPH CENTRALITY LIMIT 2").result.len(), 2);
 }
 
 #[test]
 fn edge_insert_resolves_labels_in_from_to() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')")
-        .expect("insert alice");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')")
-        .expect("insert bob");
-
-    rt.execute_query("INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', 'alice', 'bob')")
-        .expect("edge by label must succeed");
-
-    // Verify edge is reachable via TRAVERSE
-    let res = rt
-        .execute_query("GRAPH TRAVERSE 'alice'")
-        .expect("traverse from alice");
-    let labels: Vec<String> = res
-        .result
-        .records
-        .iter()
-        .map(|r| first_text(r.get("label")))
-        .collect();
-    assert!(
-        labels.iter().any(|l| l == "bob"),
-        "edge alice→bob should make 'bob' reachable; got {labels:?}"
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')",
+            "INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')",
+            "INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', 'alice', 'bob')",
+        ],
     );
+    let labels = text_column(&exec(&rt, "GRAPH TRAVERSE 'alice'"), "label");
+    assert!(labels.iter().any(|l| l == "bob"), "got {labels:?}");
 }
 
 #[test]
 fn graph_traverse_edges_in_filters_every_hop() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')")
-        .expect("alice");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')")
-        .expect("bob");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('carol', 'Carol')")
-        .expect("carol");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('dan', 'Dan')")
-        .expect("dan");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('eve', 'Eve')")
-        .expect("eve");
-    rt.execute_query("INSERT INTO tales EDGE (label, from, to) VALUES ('EATS', 'alice', 'bob')")
-        .expect("alice eats bob");
-    rt.execute_query("INSERT INTO tales EDGE (label, from, to) VALUES ('KILLS', 'alice', 'carol')")
-        .expect("alice kills carol");
-    rt.execute_query("INSERT INTO tales EDGE (label, from, to) VALUES ('KILLS', 'bob', 'dan')")
-        .expect("bob kills dan");
-    rt.execute_query("INSERT INTO tales EDGE (label, from, to) VALUES ('EATS', 'bob', 'eve')")
-        .expect("bob eats eve");
-
-    let res = rt
-        .execute_query("GRAPH TRAVERSE FROM 'alice' EDGES IN ('EATS') DEPTH 2")
-        .expect("filtered traverse");
-    let labels: Vec<String> = res
-        .result
-        .records
-        .iter()
-        .map(|record| first_text(record.get("label")))
-        .collect();
-    assert!(labels.iter().any(|label| label == "alice"), "{labels:?}");
-    assert!(labels.iter().any(|label| label == "bob"), "{labels:?}");
-    assert!(labels.iter().any(|label| label == "eve"), "{labels:?}");
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')",
+            "INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')",
+            "INSERT INTO tales NODE (label, name) VALUES ('carol', 'Carol')",
+            "INSERT INTO tales NODE (label, name) VALUES ('dan', 'Dan')",
+            "INSERT INTO tales NODE (label, name) VALUES ('eve', 'Eve')",
+            "INSERT INTO tales EDGE (label, from, to) VALUES ('EATS', 'alice', 'bob')",
+            "INSERT INTO tales EDGE (label, from, to) VALUES ('KILLS', 'alice', 'carol')",
+            "INSERT INTO tales EDGE (label, from, to) VALUES ('KILLS', 'bob', 'dan')",
+            "INSERT INTO tales EDGE (label, from, to) VALUES ('EATS', 'bob', 'eve')",
+        ],
+    );
+    let labels = text_column(
+        &exec(&rt, "GRAPH TRAVERSE FROM 'alice' EDGES IN ('EATS') DEPTH 2"),
+        "label",
+    );
     assert!(
-        !labels
+        ["alice", "bob", "eve"]
             .iter()
-            .any(|label| label == "carol" || label == "dan"),
-        "KILLS edges must be filtered at every hop: {labels:?}"
+            .all(|n| labels.iter().any(|l| l == n)),
+        "{labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| l == "carol" || l == "dan"),
+        "{labels:?}"
     );
 }
 
 #[test]
 fn edge_insert_still_accepts_numeric_ids() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')")
-        .expect("alice");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')")
-        .expect("bob");
-    // First user entity id is 102 (#421). Use TRAVERSE to discover ids.
-    let res = rt
-        .execute_query("GRAPH TRAVERSE 'alice'")
-        .expect("traverse");
-    let aid: u64 = match res.result.records[0].get("node_id") {
-        Some(Value::Text(s)) => s.as_ref().parse().expect("numeric id"),
-        other => panic!("unexpected node_id: {other:?}"),
-    };
-    let res = rt.execute_query("GRAPH TRAVERSE 'bob'").expect("traverse");
-    let bid: u64 = match res.result.records[0].get("node_id") {
-        Some(Value::Text(s)) => s.as_ref().parse().expect("numeric id"),
-        other => panic!("unexpected node_id: {other:?}"),
-    };
-    rt.execute_query(&format!(
-        "INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', {aid}, {bid})"
-    ))
-    .expect("numeric edge");
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')",
+            "INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')",
+        ],
+    );
+    let aid: u64 = text_at(&exec(&rt, "GRAPH TRAVERSE 'alice'"), 0, "node_id")
+        .parse()
+        .expect("numeric");
+    let bid: u64 = text_at(&exec(&rt, "GRAPH TRAVERSE 'bob'"), 0, "node_id")
+        .parse()
+        .expect("numeric");
+    exec(
+        &rt,
+        &format!("INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', {aid}, {bid})"),
+    );
 }
 
 #[test]
 fn edge_insert_mixed_label_and_id() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')")
-        .expect("alice");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')")
-        .expect("bob");
-    let res = rt.execute_query("GRAPH TRAVERSE 'bob'").expect("traverse");
-    let bid: u64 = match res.result.records[0].get("node_id") {
-        Some(Value::Text(s)) => s.as_ref().parse().expect("numeric"),
-        other => panic!("{other:?}"),
-    };
-    // label for `from`, numeric for `to`
-    rt.execute_query(&format!(
-        "INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', 'alice', {bid})"
-    ))
-    .expect("mixed label+id");
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')",
+            "INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')",
+        ],
+    );
+    let bid: u64 = text_at(&exec(&rt, "GRAPH TRAVERSE 'bob'"), 0, "node_id")
+        .parse()
+        .expect("numeric");
+    exec(
+        &rt,
+        &format!("INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', 'alice', {bid})"),
+    );
 }
 
 #[test]
 fn edge_insert_ambiguous_label_errors() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('hero', 'A')")
-        .expect("hero a");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('hero', 'B')")
-        .expect("hero b");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('villain', 'V')")
-        .expect("villain");
-
-    let err = rt
-        .execute_query(
-            "INSERT INTO tales EDGE (label, from, to) VALUES ('FIGHTS', 'hero', 'villain')",
-        )
-        .expect_err("ambiguous label must error");
-    assert!(
-        format!("{err}").contains("ambiguous"),
-        "error should mention ambiguity, got: {err}"
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO tales NODE (label, name) VALUES ('hero', 'A')",
+            "INSERT INTO tales NODE (label, name) VALUES ('hero', 'B')",
+            "INSERT INTO tales NODE (label, name) VALUES ('villain', 'V')",
+        ],
     );
+    assert!(exec_err(
+        &rt,
+        "INSERT INTO tales EDGE (label, from, to) VALUES ('FIGHTS', 'hero', 'villain')"
+    )
+    .contains("ambiguous"));
 }
 
 #[test]
 fn edge_insert_unknown_label_errors() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')")
-        .expect("alice");
-
-    let err = rt
-        .execute_query("INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', 'alice', 'nope')")
-        .expect_err("unknown label must error");
-    let msg = format!("{err}");
+    let rt = rt();
+    exec(
+        &rt,
+        "INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')",
+    );
+    let msg = exec_err(
+        &rt,
+        "INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', 'alice', 'nope')",
+    );
     assert!(
         msg.contains("no graph node") && msg.contains("nope"),
-        "error should name missing label, got: {msg}"
+        "{msg}"
     );
 }
 
-// ── Issue #415: MATCH WHERE / RETURN n.foo on single-node patterns ──────────
-
 #[test]
 fn match_where_filters_nodes_by_label_property() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')")
-        .expect("insert cinderella");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('prince', 'Prince')")
-        .expect("insert prince");
-
-    let res = rt
-        .execute_query("MATCH (n) WHERE n.label = 'cinderella' RETURN n.name")
-        .expect("MATCH executes");
-    assert_eq!(
-        res.result.len(),
-        1,
-        "WHERE n.label='cinderella' must keep exactly one node, got {}",
-        res.result.len()
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')",
+            "INSERT INTO tales NODE (label, name) VALUES ('prince', 'Prince')",
+        ],
     );
-    let name = match res.result.records[0].get("n.name") {
-        Some(Value::Text(s)) => s.as_ref().to_string(),
-        other => panic!("expected n.name text, got {other:?}"),
-    };
-    assert_eq!(name, "Cinderella");
+    let res = exec(&rt, "MATCH (n) WHERE n.label = 'cinderella' RETURN n.name");
+    assert_eq!(
+        (res.result.len(), text_at(&res, 0, "n.name")),
+        (1, "Cinderella")
+    );
 }
 
 #[test]
 fn match_return_property_projects_actual_values() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('a', 'Alice')")
-        .expect("insert a");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('b', 'Bob')")
-        .expect("insert b");
-
-    let res = rt
-        .execute_query("MATCH (n) RETURN n.name")
-        .expect("MATCH RETURN n.name executes");
-    assert_eq!(res.result.len(), 2);
-    let mut names: Vec<String> = res
-        .result
-        .records
-        .iter()
-        .map(|r| match r.get("n.name") {
-            Some(Value::Text(s)) => s.as_ref().to_string(),
-            other => panic!("expected n.name text, got {other:?}"),
-        })
-        .collect();
-    names.sort();
-    assert_eq!(names, vec!["Alice".to_string(), "Bob".to_string()]);
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO tales NODE (label, name) VALUES ('a', 'Alice')",
+            "INSERT INTO tales NODE (label, name) VALUES ('b', 'Bob')",
+        ],
+    );
+    let res = exec(&rt, "MATCH (n) RETURN n.name");
+    assert_eq!(sorted_text_column(&res, "n.name"), vec!["Alice", "Bob"]);
 }
 
 #[test]
 fn match_return_whole_node_surfaces_property_bag() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')")
-        .expect("insert");
-
-    let res = rt
-        .execute_query("MATCH (n) WHERE n.label = 'cinderella' RETURN n")
-        .expect("MATCH RETURN n executes");
-    assert_eq!(res.result.len(), 1);
-    // The whole-entity projection should populate at least the node's
-    // user-supplied properties as record fields.
-    let rec = &res.result.records[0];
-    let name = rec
-        .get("n.name")
-        .and_then(|v| match v {
-            Value::Text(s) => Some(s.as_ref().to_string()),
-            _ => None,
-        })
-        .expect("RETURN n must surface property 'name'");
-    assert_eq!(name, "Cinderella");
+    let rt = rt();
+    exec(
+        &rt,
+        "INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')",
+    );
+    let res = exec(&rt, "MATCH (n) WHERE n.label = 'cinderella' RETURN n");
+    assert_eq!(
+        (res.result.len(), text_at(&res, 0, "n.name")),
+        (1, "Cinderella")
+    );
 }
 
 #[test]
 fn match_edge_expansion_honors_label_and_direction() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let alice = insert_graph_node(&rt, "alice", "Alice");
-    let bob = insert_graph_node(&rt, "bob", "Bob");
-    let clara = insert_graph_node(&rt, "clara", "Clara");
-    let dave = insert_graph_node(&rt, "dave", "Dave");
-
-    rt.execute_query(&format!(
-        "INSERT INTO tales EDGE (label, from, to) VALUES \
-         ('likes', {alice}, {bob}), ('likes', {clara}, {alice}), ('hates', {alice}, {dave})"
-    ))
-    .expect("insert graph edges");
-
-    let outgoing = rt
-        .execute_query("MATCH (a)-[:likes]->(b) WHERE a.name = 'Alice' RETURN b.name")
-        .expect("outgoing MATCH executes");
-    assert_eq!(sorted_text_column(&outgoing, "b.name"), vec!["Bob"]);
-
-    let incoming = rt
-        .execute_query("MATCH (a)<-[:likes]-(b) WHERE a.name = 'Alice' RETURN b.name")
-        .expect("incoming MATCH executes");
-    assert_eq!(sorted_text_column(&incoming, "b.name"), vec!["Clara"]);
-
-    let undirected = rt
-        .execute_query("MATCH (a)-[:likes]-(b) WHERE a.name = 'Alice' RETURN b.name")
-        .expect("undirected MATCH executes");
+    let rt = rt();
+    let (alice, bob, clara, dave) = (
+        insert_graph_node(&rt, "alice", "Alice"),
+        insert_graph_node(&rt, "bob", "Bob"),
+        insert_graph_node(&rt, "clara", "Clara"),
+        insert_graph_node(&rt, "dave", "Dave"),
+    );
+    exec(&rt, &format!("INSERT INTO tales EDGE (label, from, to) VALUES ('likes', {alice}, {bob}), ('likes', {clara}, {alice}), ('hates', {alice}, {dave})"));
     assert_eq!(
-        sorted_text_column(&undirected, "b.name"),
+        sorted_text_column(
+            &exec(
+                &rt,
+                "MATCH (a)-[:likes]->(b) WHERE a.name = 'Alice' RETURN b.name"
+            ),
+            "b.name"
+        ),
+        vec!["Bob"]
+    );
+    assert_eq!(
+        sorted_text_column(
+            &exec(
+                &rt,
+                "MATCH (a)<-[:likes]-(b) WHERE a.name = 'Alice' RETURN b.name"
+            ),
+            "b.name"
+        ),
+        vec!["Clara"]
+    );
+    assert_eq!(
+        sorted_text_column(
+            &exec(
+                &rt,
+                "MATCH (a)-[:likes]-(b) WHERE a.name = 'Alice' RETURN b.name"
+            ),
+            "b.name"
+        ),
         vec!["Bob", "Clara"]
     );
 }
 
 #[test]
 fn match_unlabeled_edge_returns_all_direct_pairs() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let alice = insert_graph_node(&rt, "alice", "Alice");
-    let bob = insert_graph_node(&rt, "bob", "Bob");
-    let clara = insert_graph_node(&rt, "clara", "Clara");
-
-    rt.execute_query(&format!(
-        "INSERT INTO tales EDGE (label, from, to) VALUES \
-         ('likes', {alice}, {bob}), ('hates', {alice}, {clara})"
-    ))
-    .expect("insert graph edges");
-
-    let res = rt
-        .execute_query("MATCH (a)-[]->(b) WHERE a.name = 'Alice' RETURN b.name")
-        .expect("unlabeled MATCH executes");
-    assert_eq!(sorted_text_column(&res, "b.name"), vec!["Bob", "Clara"]);
+    let rt = rt();
+    let (alice, bob, clara) = (
+        insert_graph_node(&rt, "alice", "Alice"),
+        insert_graph_node(&rt, "bob", "Bob"),
+        insert_graph_node(&rt, "clara", "Clara"),
+    );
+    exec(&rt, &format!("INSERT INTO tales EDGE (label, from, to) VALUES ('likes', {alice}, {bob}), ('hates', {alice}, {clara})"));
+    assert_eq!(
+        sorted_text_column(
+            &exec(
+                &rt,
+                "MATCH (a)-[]->(b) WHERE a.name = 'Alice' RETURN b.name"
+            ),
+            "b.name"
+        ),
+        vec!["Bob", "Clara"]
+    );
 }
 
 #[test]
 fn match_return_edge_alias_projects_edge_properties() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let alice = insert_graph_node(&rt, "alice", "Alice");
-    let bob = insert_graph_node(&rt, "bob", "Bob");
+    let rt = rt();
+    let (alice, bob) = (
+        insert_graph_node(&rt, "alice", "Alice"),
+        insert_graph_node(&rt, "bob", "Bob"),
+    );
+    exec(
+        &rt,
+        &format!("INSERT INTO tales EDGE (label, from, to) VALUES ('likes', {alice}, {bob})"),
+    );
 
-    rt.execute_query(&format!(
-        "INSERT INTO tales EDGE (label, from, to) VALUES ('likes', {alice}, {bob})"
-    ))
-    .expect("insert graph edge");
-
-    let props = rt
-        .execute_query("MATCH (a)-[r:likes]->(b) RETURN r.label, r.source, r.target")
-        .expect("edge property projection executes");
+    let props = exec(
+        &rt,
+        "MATCH (a)-[r:likes]->(b) RETURN r.label, r.source, r.target",
+    );
     assert_eq!(props.result.len(), 1);
-    assert_eq!(text_at(&props, 0, "r.label"), "likes");
-    assert_eq!(text_at(&props, 0, "r.source"), alice.to_string());
-    assert_eq!(text_at(&props, 0, "r.target"), bob.to_string());
+    assert_eq!(
+        (
+            text_at(&props, 0, "r.label"),
+            text_at(&props, 0, "r.source"),
+            text_at(&props, 0, "r.target")
+        ),
+        (
+            "likes",
+            alice.to_string().as_str(),
+            bob.to_string().as_str()
+        )
+    );
 
-    let whole = rt
-        .execute_query("MATCH (a)-[r:likes]->(b) RETURN r")
-        .expect("whole edge projection executes");
+    let whole = exec(&rt, "MATCH (a)-[r:likes]->(b) RETURN r");
     assert_eq!(whole.result.len(), 1);
-    assert_eq!(text_at(&whole, 0, "r.label"), "likes");
-    assert_eq!(text_at(&whole, 0, "r.from"), alice.to_string());
-    assert_eq!(text_at(&whole, 0, "r.to"), bob.to_string());
+    assert_eq!(
+        (
+            text_at(&whole, 0, "r.label"),
+            text_at(&whole, 0, "r.from"),
+            text_at(&whole, 0, "r.to")
+        ),
+        (
+            "likes",
+            alice.to_string().as_str(),
+            bob.to_string().as_str()
+        )
+    );
 }
 
 #[test]
 fn grimms_showcase_match_projects_trait_evidence() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let hansel = insert_graph_node(&rt, "hansel", "Hansel");
-    let gretel = insert_graph_node(&rt, "gretel", "Gretel");
-
-    rt.execute_query(&format!(
-        "INSERT INTO tales EDGE (label, from, to, evidence) VALUES \
-         ('HAS_TRAIT', {hansel}, {gretel}, 'siblings in the forest')"
-    ))
-    .expect("insert trait edge");
-
-    let res = rt
-        .execute_query(
-            "MATCH (a)-[r:HAS_TRAIT]->(b) \
-             WHERE a.label = 'hansel' \
-             RETURN a.name, b.name, r.evidence",
-        )
-        .expect("showcase MATCH executes");
-    assert_eq!(res.result.len(), 1);
-    assert_eq!(text_at(&res, 0, "a.name"), "Hansel");
-    assert_eq!(text_at(&res, 0, "b.name"), "Gretel");
-    assert_eq!(text_at(&res, 0, "r.evidence"), "siblings in the forest");
+    let rt = rt();
+    let (hansel, gretel) = (
+        insert_graph_node(&rt, "hansel", "Hansel"),
+        insert_graph_node(&rt, "gretel", "Gretel"),
+    );
+    exec(&rt, &format!("INSERT INTO tales EDGE (label, from, to, evidence) VALUES ('HAS_TRAIT', {hansel}, {gretel}, 'siblings in the forest')"));
+    let res = exec(
+        &rt,
+        "MATCH (a)-[r:HAS_TRAIT]->(b) WHERE a.label = 'hansel' RETURN a.name, b.name, r.evidence",
+    );
+    assert_eq!(
+        (
+            res.result.len(),
+            text_at(&res, 0, "a.name"),
+            text_at(&res, 0, "b.name"),
+            text_at(&res, 0, "r.evidence")
+        ),
+        (1, "Hansel", "Gretel", "siblings in the forest")
+    );
 }
 
 #[test]
 fn match_limit_caps_projected_rows_after_filtering() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     insert_graph_node(&rt, "hero", "Alice");
     insert_graph_node(&rt, "hero", "Bob");
     insert_graph_node(&rt, "villain", "Clara");
-
-    let res = rt
-        .execute_query("MATCH (n) WHERE n.label = 'hero' RETURN n.name LIMIT 1")
-        .expect("MATCH LIMIT executes");
-    assert_eq!(res.result.len(), 1, "LIMIT 1 must cap filtered MATCH rows");
-    assert!(
-        matches!(res.result.records[0].get("n.name"), Some(Value::Text(_))),
-        "LIMIT applies after projection, so projected n.name must exist"
+    let res = exec(
+        &rt,
+        "MATCH (n) WHERE n.label = 'hero' RETURN n.name LIMIT 1",
     );
+    assert_eq!(res.result.len(), 1);
+    assert!(matches!(
+        res.result.records[0].get("n.name"),
+        Some(Value::Text(_))
+    ));
 }
 
 #[test]
 fn match_limit_zero_returns_no_rows() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     insert_graph_node(&rt, "hero", "Alice");
     insert_graph_node(&rt, "hero", "Bob");
-
-    let res = rt
-        .execute_query("MATCH (n) RETURN n.name LIMIT 0")
-        .expect("MATCH LIMIT 0 executes");
-    assert_eq!(res.result.len(), 0, "LIMIT 0 returns zero MATCH rows");
+    assert_eq!(exec(&rt, "MATCH (n) RETURN n.name LIMIT 0").result.len(), 0);
 }
 
 #[test]
 fn match_limit_caps_edge_expansion_rows() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let alice = insert_graph_node(&rt, "alice", "Alice");
-    let bob = insert_graph_node(&rt, "bob", "Bob");
-    let clara = insert_graph_node(&rt, "clara", "Clara");
-
-    rt.execute_query(&format!(
-        "INSERT INTO tales EDGE (label, from, to) VALUES \
-         ('likes', {alice}, {bob}), ('likes', {alice}, {clara})"
-    ))
-    .expect("insert graph edges");
-
-    let res = rt
-        .execute_query(
-            "MATCH (a)-[:likes]->(b) WHERE a.name = 'Alice' RETURN a.name, b.name LIMIT 1",
+    let rt = rt();
+    let (alice, bob, clara) = (
+        insert_graph_node(&rt, "alice", "Alice"),
+        insert_graph_node(&rt, "bob", "Bob"),
+        insert_graph_node(&rt, "clara", "Clara"),
+    );
+    exec(&rt, &format!("INSERT INTO tales EDGE (label, from, to) VALUES ('likes', {alice}, {bob}), ('likes', {alice}, {clara})"));
+    assert_eq!(
+        exec(
+            &rt,
+            "MATCH (a)-[:likes]->(b) WHERE a.name = 'Alice' RETURN a.name, b.name LIMIT 1"
         )
-        .expect("MATCH edge LIMIT executes");
-    assert_eq!(res.result.len(), 1, "LIMIT 1 must cap edge MATCH rows");
-}
-
-// ── Issue #419: INSERT surfaces the engine-assigned entity id ───────────────
-
-fn u64_at(result: &RuntimeQueryResult, row: usize, column: &str) -> u64 {
-    match result.result.records[row].get(column) {
-        Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) => *value as u64,
-        other => panic!("expected unsigned int at row {row} column {column}, got {other:?}"),
-    }
+        .result
+        .len(),
+        1
+    );
 }
 
 #[test]
 fn insert_node_returning_star_exposes_entity_id() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let res = rt
-        .execute_query(
-            "INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella') RETURNING *",
-        )
-        .expect("INSERT NODE RETURNING * executes");
-    assert_eq!(res.affected_rows, 1, "one node inserted");
-    assert_eq!(res.result.len(), 1, "one RETURNING row");
-    let id = u64_at(&res, 0, "rid");
-    assert!(id > 0, "engine-assigned id must be present (got {id})");
-    assert_eq!(text_at(&res, 0, "label"), "cinderella");
-    assert_eq!(text_at(&res, 0, "name"), "Cinderella");
+    let rt = rt();
+    let res = exec(
+        &rt,
+        "INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella') RETURNING *",
+    );
+    assert_eq!((res.affected_rows, res.result.len()), (1, 1));
+    assert!(uint_at(&res, 0, "rid") > 0);
+    assert_eq!(
+        (text_at(&res, 0, "label"), text_at(&res, 0, "name")),
+        ("cinderella", "Cinderella")
+    );
 }
 
 #[test]
 fn insert_returning_star_exposes_entity_id_for_non_graph_entities() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let cases = [
+    let rt = rt();
+    for sql in [
         "INSERT INTO users (name) VALUES ('Alice') RETURNING *",
         "INSERT INTO docs DOCUMENT VALUES ({\"title\":\"one\"}) RETURNING *",
         "INSERT INTO settings KV (key, value) VALUES ('max_retries', 5) RETURNING *",
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'axis') RETURNING *",
-    ];
-
-    for sql in cases {
-        let res = rt.execute_query(sql).expect("INSERT RETURNING * executes");
-        assert_eq!(res.affected_rows, 1, "{sql}");
-        assert_eq!(res.result.len(), 1, "{sql}");
-        let id = u64_at(&res, 0, "rid");
-        assert!(id > 0, "{sql} must expose rid");
+    ] {
+        let res = exec(&rt, sql);
+        assert_eq!((res.affected_rows, res.result.len()), (1, 1), "{sql}");
+        assert!(uint_at(&res, 0, "rid") > 0, "{sql} must expose rid");
     }
+}
+
+fn seed_profiles_doc(rt: &RedDBRuntime, with_ada: bool) {
+    exec_all(
+        rt,
+        &[
+            "CREATE DOCUMENT profiles",
+            "CREATE UNIQUE INDEX profiles_email ON profiles (email) USING HASH",
+        ],
+    );
+    if with_ada {
+        exec(rt, "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada@example.com\",\"name\":\"Ada\"})");
+    }
+}
+
+fn seed_people_graph(rt: &RedDBRuntime, with_ada: bool) {
+    exec_all(
+        rt,
+        &[
+            "CREATE GRAPH people",
+            "CREATE UNIQUE INDEX people_email ON people (email) USING HASH",
+        ],
+    );
+    if with_ada {
+        exec(rt, "INSERT INTO people NODE (label, email, name) VALUES ('person', 'ada@example.com', 'Ada')");
+    }
+}
+
+fn seed_network_edge(rt: &RedDBRuntime) {
+    exec_all(
+        rt,
+        &[
+            "CREATE GRAPH network",
+            "INSERT INTO network NODE (label) VALUES ('ada'), ('grace')",
+            "CREATE UNIQUE INDEX edge_external_id ON network (external_id) USING HASH",
+            "INSERT INTO network EDGE (label, from, to, external_id, note) VALUES ('knows', 'ada', 'grace', 'edge-1', 'original')",
+        ],
+    );
 }
 
 #[test]
 fn insert_on_conflict_do_nothing_skips_the_duplicate_row() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE TABLE users (id INT PRIMARY KEY, name TEXT)")
-        .expect("create users");
-    runtime
-        .execute_query("INSERT INTO users (id, name) VALUES (1, 'Ada')")
-        .expect("insert original user");
-
-    let result = runtime
-        .execute_query("INSERT INTO users (id, name) VALUES (1, 'Grace') ON CONFLICT DO NOTHING")
-        .expect("duplicate insert should be ignored");
-
-    assert_eq!(result.affected_rows, 0);
-    let selected = runtime
-        .execute_query("SELECT name FROM users WHERE id = 1")
-        .expect("select original user");
-    assert_eq!(selected.result.records.len(), 1);
-    assert_eq!(text_at(&selected, 0, "name"), "Ada");
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT)",
+            "INSERT INTO users (id, name) VALUES (1, 'Ada')",
+        ],
+    );
+    assert_eq!(
+        exec(
+            &rt,
+            "INSERT INTO users (id, name) VALUES (1, 'Grace') ON CONFLICT DO NOTHING"
+        )
+        .affected_rows,
+        0
+    );
+    let sel = exec(&rt, "SELECT name FROM users WHERE id = 1");
+    assert_eq!((sel.result.len(), text_at(&sel, 0, "name")), (1, "Ada"));
 }
 
 #[test]
 fn insert_document_on_conflict_do_nothing_uses_a_unique_index() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE DOCUMENT profiles")
-        .expect("create document collection");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX profiles_email ON profiles (email) USING HASH")
-        .expect("create document identity index");
-    runtime
-        .execute_query(
-            "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada@example.com\",\"name\":\"Ada\"})",
-        )
-        .expect("insert original document");
-
-    let ignored = runtime
-        .execute_query(
-            "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada@example.com\",\"name\":\"Grace\"}) \
-             ON CONFLICT (email) DO NOTHING",
-        )
-        .expect("duplicate document should be ignored");
-
-    assert_eq!(ignored.affected_rows, 0);
-    let selected = runtime
-        .execute_query("SELECT name FROM profiles WHERE email = 'ada@example.com'")
-        .expect("select original document");
-    assert_eq!(selected.result.len(), 1);
-    assert_eq!(text_at(&selected, 0, "name"), "Ada");
+    let rt = rt();
+    seed_profiles_doc(&rt, true);
+    assert_eq!(
+        exec(&rt, "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada@example.com\",\"name\":\"Grace\"}) ON CONFLICT (email) DO NOTHING").affected_rows,
+        0
+    );
+    let sel = exec(
+        &rt,
+        "SELECT name FROM profiles WHERE email = 'ada@example.com'",
+    );
+    assert_eq!((sel.result.len(), text_at(&sel, 0, "name")), (1, "Ada"));
 }
 
 #[test]
 fn insert_document_on_conflict_target_does_not_hide_another_unique_index() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE DOCUMENT profiles")
-        .expect("create document collection");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX profiles_email ON profiles (email) USING HASH")
-        .expect("create email identity index");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX profiles_username ON profiles (username) USING HASH")
-        .expect("create username identity index");
-    runtime
-        .execute_query(
-            "INSERT INTO profiles DOCUMENT \
-             VALUES ({\"email\":\"ada@example.com\",\"username\":\"ada\"})",
-        )
-        .expect("insert original document");
-
-    let error = runtime
-        .execute_query(
-            "INSERT INTO profiles DOCUMENT \
-             VALUES ({\"email\":\"grace@example.com\",\"username\":\"ada\"}) \
-             ON CONFLICT (email) DO NOTHING",
-        )
-        .expect_err("an email target must not hide a username conflict");
-    assert!(error.to_string().contains("unique index"));
-
-    let selected = runtime
-        .execute_query("SELECT email FROM profiles")
-        .expect("verify the rejected document was not persisted");
-    assert_eq!(selected.result.len(), 1);
-    assert_eq!(text_at(&selected, 0, "email"), "ada@example.com");
+    let rt = rt();
+    seed_profiles_doc(&rt, false);
+    exec_all(
+        &rt,
+        &[
+            "CREATE UNIQUE INDEX profiles_username ON profiles (username) USING HASH",
+            "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada@example.com\",\"username\":\"ada\"})",
+        ],
+    );
+    assert!(exec_err(&rt, "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"grace@example.com\",\"username\":\"ada\"}) ON CONFLICT (email) DO NOTHING").contains("unique index"));
+    let sel = exec(&rt, "SELECT email FROM profiles");
+    assert_eq!(
+        (sel.result.len(), text_at(&sel, 0, "email")),
+        (1, "ada@example.com")
+    );
 }
 
 #[test]
 fn insert_document_on_conflict_do_update_uses_excluded_fields() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE DOCUMENT profiles")
-        .expect("create document collection");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX profiles_email ON profiles (email) USING HASH")
-        .expect("create document identity index");
-    runtime
-        .execute_query(
-            "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada@example.com\",\"name\":\"Ada\"})",
-        )
-        .expect("insert original document");
-
-    let updated = runtime
-        .execute_query(
-            "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada@example.com\",\"name\":\"Grace\"}) \
-             ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name",
-        )
-        .expect("conflicting document should be updated");
-
-    assert_eq!(updated.affected_rows, 1);
-    let selected = runtime
-        .execute_query("SELECT name FROM profiles WHERE email = 'ada@example.com'")
-        .expect("select updated document");
-    assert_eq!(selected.result.len(), 1);
-    assert_eq!(text_at(&selected, 0, "name"), "Grace");
+    let rt = rt();
+    seed_profiles_doc(&rt, true);
+    assert_eq!(
+        exec(&rt, "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada@example.com\",\"name\":\"Grace\"}) ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name").affected_rows,
+        1
+    );
+    let sel = exec(
+        &rt,
+        "SELECT name FROM profiles WHERE email = 'ada@example.com'",
+    );
+    assert_eq!((sel.result.len(), text_at(&sel, 0, "name")), (1, "Grace"));
 }
 
 #[test]
 fn insert_document_on_conflict_do_update_returning_exposes_the_updated_document() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE DOCUMENT profiles")
-        .expect("create document collection");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX profiles_email ON profiles (email) USING HASH")
-        .expect("create document identity index");
-    runtime
-        .execute_query(
-            "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada@example.com\",\"name\":\"Ada\"})",
-        )
-        .expect("insert original document");
-
-    let returned = runtime
-        .execute_query(
-            "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada@example.com\",\"name\":\"Grace\"}) \
-             ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name RETURNING email, name",
-        )
-        .expect("conflicting document update should return its post-image");
-
-    assert_eq!(returned.affected_rows, 1);
-    assert_eq!(returned.result.len(), 1);
-    assert_eq!(text_at(&returned, 0, "email"), "ada@example.com");
-    assert_eq!(text_at(&returned, 0, "name"), "Grace");
+    let rt = rt();
+    seed_profiles_doc(&rt, true);
+    let ret = exec(&rt, "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada@example.com\",\"name\":\"Grace\"}) ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name RETURNING email, name");
+    assert_eq!(
+        (
+            ret.affected_rows,
+            ret.result.len(),
+            text_at(&ret, 0, "email"),
+            text_at(&ret, 0, "name")
+        ),
+        (1, 1, "ada@example.com", "Grace")
+    );
 }
 
 #[test]
 fn insert_node_on_conflict_do_nothing_uses_a_unique_index() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE GRAPH people")
-        .expect("create graph collection");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX people_email ON people (email) USING HASH")
-        .expect("create node identity index");
-    runtime
-        .execute_query(
-            "INSERT INTO people NODE (label, email, name) \
-             VALUES ('person', 'ada@example.com', 'Ada')",
-        )
-        .expect("insert original node");
-
-    let ignored = runtime
-        .execute_query(
-            "INSERT INTO people NODE (label, email, name) \
-             VALUES ('person', 'ada@example.com', 'Grace') \
-             ON CONFLICT (email) DO NOTHING",
-        )
-        .expect("duplicate node should be ignored");
-
-    assert_eq!(ignored.affected_rows, 0);
-    let selected = runtime
-        .execute_query("SELECT name FROM people WHERE email = 'ada@example.com'")
-        .expect("select original node");
-    assert_eq!(selected.result.len(), 1);
-    assert_eq!(text_at(&selected, 0, "name"), "Ada");
+    let rt = rt();
+    seed_people_graph(&rt, true);
+    assert_eq!(exec(&rt, "INSERT INTO people NODE (label, email, name) VALUES ('person', 'ada@example.com', 'Grace') ON CONFLICT (email) DO NOTHING").affected_rows, 0);
+    let sel = exec(
+        &rt,
+        "SELECT name FROM people WHERE email = 'ada@example.com'",
+    );
+    assert_eq!((sel.result.len(), text_at(&sel, 0, "name")), (1, "Ada"));
 }
 
 #[test]
 fn insert_node_on_conflict_do_nothing_skips_duplicates_in_the_same_batch() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE GRAPH people")
-        .expect("create graph collection");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX people_email ON people (email) USING HASH")
-        .expect("create node identity index");
-
-    let inserted = runtime
-        .execute_query(
-            "INSERT INTO people NODE (label, email, name) VALUES \
-             ('person', 'ada@example.com', 'Ada'), \
-             ('person', 'ada@example.com', 'Duplicate'), \
-             ('person', 'grace@example.com', 'Grace') \
-             ON CONFLICT (email) DO NOTHING RETURNING email, name",
-        )
-        .expect("later duplicate node should be ignored before the graph batch");
-
-    assert_eq!(inserted.affected_rows, 2);
-    assert_eq!(inserted.result.len(), 2);
-    assert_eq!(text_at(&inserted, 0, "email"), "ada@example.com");
-    assert_eq!(text_at(&inserted, 0, "name"), "Ada");
-    assert_eq!(text_at(&inserted, 1, "email"), "grace@example.com");
-    assert_eq!(text_at(&inserted, 1, "name"), "Grace");
+    let rt = rt();
+    seed_people_graph(&rt, false);
+    let ins = exec(&rt, "INSERT INTO people NODE (label, email, name) VALUES ('person', 'ada@example.com', 'Ada'), ('person', 'ada@example.com', 'Duplicate'), ('person', 'grace@example.com', 'Grace') ON CONFLICT (email) DO NOTHING RETURNING email, name");
+    assert_eq!((ins.affected_rows, ins.result.len()), (2, 2));
+    assert_eq!(
+        (text_at(&ins, 0, "email"), text_at(&ins, 0, "name")),
+        ("ada@example.com", "Ada")
+    );
+    assert_eq!(
+        (text_at(&ins, 1, "email"), text_at(&ins, 1, "name")),
+        ("grace@example.com", "Grace")
+    );
 }
 
 #[test]
 fn insert_node_on_conflict_do_update_uses_excluded_properties() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE GRAPH people")
-        .expect("create graph collection");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX people_email ON people (email) USING HASH")
-        .expect("create node identity index");
-    runtime
-        .execute_query(
-            "INSERT INTO people NODE (label, email, name) \
-             VALUES ('person', 'ada@example.com', 'Ada')",
-        )
-        .expect("insert original node");
-
-    let updated = runtime
-        .execute_query(
-            "INSERT INTO people NODE (label, email, name) \
-             VALUES ('person', 'ada@example.com', 'Grace') \
-             ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name",
-        )
-        .expect("conflicting node should be updated");
-
-    assert_eq!(updated.affected_rows, 1);
-    let selected = runtime
-        .execute_query("SELECT name FROM people WHERE email = 'ada@example.com'")
-        .expect("select updated node");
-    assert_eq!(selected.result.len(), 1);
-    assert_eq!(text_at(&selected, 0, "name"), "Grace");
+    let rt = rt();
+    seed_people_graph(&rt, true);
+    assert_eq!(exec(&rt, "INSERT INTO people NODE (label, email, name) VALUES ('person', 'ada@example.com', 'Grace') ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name").affected_rows, 1);
+    let sel = exec(
+        &rt,
+        "SELECT name FROM people WHERE email = 'ada@example.com'",
+    );
+    assert_eq!((sel.result.len(), text_at(&sel, 0, "name")), (1, "Grace"));
 }
 
 #[test]
 fn insert_edge_on_conflict_do_nothing_uses_a_unique_index() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE GRAPH network")
-        .expect("create graph collection");
-    runtime
-        .execute_query("INSERT INTO network NODE (label) VALUES ('ada'), ('grace')")
-        .expect("insert edge endpoints");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX edge_external_id ON network (external_id) USING HASH")
-        .expect("create edge identity index");
-    runtime
-        .execute_query(
-            "INSERT INTO network EDGE (label, from, to, external_id, note) \
-             VALUES ('knows', 'ada', 'grace', 'edge-1', 'original')",
-        )
-        .expect("insert original edge");
-
-    let ignored = runtime
-        .execute_query(
-            "INSERT INTO network EDGE (label, from, to, external_id, note) \
-             VALUES ('knows', 'ada', 'grace', 'edge-1', 'duplicate') \
-             ON CONFLICT (external_id) DO NOTHING",
-        )
-        .expect("duplicate edge should be ignored");
-
-    assert_eq!(ignored.affected_rows, 0);
-    let selected = runtime
-        .execute_query("SELECT note FROM network WHERE external_id = 'edge-1'")
-        .expect("select original edge");
-    assert_eq!(selected.result.len(), 1);
-    assert_eq!(text_at(&selected, 0, "note"), "original");
+    let rt = rt();
+    seed_network_edge(&rt);
+    assert_eq!(exec(&rt, "INSERT INTO network EDGE (label, from, to, external_id, note) VALUES ('knows', 'ada', 'grace', 'edge-1', 'duplicate') ON CONFLICT (external_id) DO NOTHING").affected_rows, 0);
+    let sel = exec(&rt, "SELECT note FROM network WHERE external_id = 'edge-1'");
+    assert_eq!(
+        (sel.result.len(), text_at(&sel, 0, "note")),
+        (1, "original")
+    );
 }
 
 #[test]
 fn insert_edge_on_conflict_do_update_uses_excluded_properties() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE GRAPH network")
-        .expect("create graph collection");
-    runtime
-        .execute_query("INSERT INTO network NODE (label) VALUES ('ada'), ('grace')")
-        .expect("insert edge endpoints");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX edge_external_id ON network (external_id) USING HASH")
-        .expect("create edge identity index");
-    runtime
-        .execute_query(
-            "INSERT INTO network EDGE (label, from, to, external_id, note) \
-             VALUES ('knows', 'ada', 'grace', 'edge-1', 'original')",
-        )
-        .expect("insert original edge");
-
-    let updated = runtime
-        .execute_query(
-            "INSERT INTO network EDGE (label, from, to, external_id, note) \
-             VALUES ('knows', 'ada', 'grace', 'edge-1', 'updated') \
-             ON CONFLICT (external_id) DO UPDATE SET note = EXCLUDED.note",
-        )
-        .expect("conflicting edge should be updated");
-
-    assert_eq!(updated.affected_rows, 1);
-    let selected = runtime
-        .execute_query("SELECT note FROM network WHERE external_id = 'edge-1'")
-        .expect("select updated edge");
-    assert_eq!(selected.result.len(), 1);
-    assert_eq!(text_at(&selected, 0, "note"), "updated");
+    let rt = rt();
+    seed_network_edge(&rt);
+    assert_eq!(exec(&rt, "INSERT INTO network EDGE (label, from, to, external_id, note) VALUES ('knows', 'ada', 'grace', 'edge-1', 'updated') ON CONFLICT (external_id) DO UPDATE SET note = EXCLUDED.note").affected_rows, 1);
+    let sel = exec(&rt, "SELECT note FROM network WHERE external_id = 'edge-1'");
+    assert_eq!((sel.result.len(), text_at(&sel, 0, "note")), (1, "updated"));
 }
 
 #[test]
 fn insert_on_conflict_column_target_only_handles_the_selected_unique_rule() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE TABLE users (id INT PRIMARY KEY, email TEXT UNIQUE)")
-        .expect("create users");
-    runtime
-        .execute_query("INSERT INTO users (id, email) VALUES (1, 'ada@example.com')")
-        .expect("insert original user");
-
-    let primary_key_error = runtime
-        .execute_query(
-            "INSERT INTO users (id, email) VALUES (1, 'grace@example.com') \
-             ON CONFLICT (email) DO NOTHING",
-        )
-        .expect_err("an email target must not hide a primary-key conflict");
-    assert!(primary_key_error.to_string().contains("primary key"));
-
-    let ignored = runtime
-        .execute_query(
-            "INSERT INTO users (id, email) VALUES (2, 'ada@example.com') \
-             ON CONFLICT (email) DO NOTHING",
-        )
-        .expect("the selected email conflict should be ignored");
-    assert_eq!(ignored.affected_rows, 0);
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE users (id INT PRIMARY KEY, email TEXT UNIQUE)",
+            "INSERT INTO users (id, email) VALUES (1, 'ada@example.com')",
+        ],
+    );
+    assert!(exec_err(&rt, "INSERT INTO users (id, email) VALUES (1, 'grace@example.com') ON CONFLICT (email) DO NOTHING").contains("primary key"));
+    assert_eq!(exec(&rt, "INSERT INTO users (id, email) VALUES (2, 'ada@example.com') ON CONFLICT (email) DO NOTHING").affected_rows, 0);
 }
 
 #[test]
 fn insert_on_conflict_do_update_uses_the_excluded_row() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE TABLE users (email TEXT UNIQUE, name TEXT)")
-        .expect("create users");
-    runtime
-        .execute_query("INSERT INTO users (email, name) VALUES ('ada@example.com', 'Ada')")
-        .expect("insert original user");
-
-    let result = runtime
-        .execute_query(
-            "INSERT INTO users (email, name) VALUES ('ada@example.com', 'Grace') \
-             ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name",
-        )
-        .expect("conflicting insert should update the existing row");
-
-    assert_eq!(result.affected_rows, 1);
-    let selected = runtime
-        .execute_query("SELECT name FROM users WHERE email = 'ada@example.com'")
-        .expect("select updated user");
-    assert_eq!(selected.result.records.len(), 1);
-    assert_eq!(text_at(&selected, 0, "name"), "Grace");
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE users (email TEXT UNIQUE, name TEXT)",
+            "INSERT INTO users (email, name) VALUES ('ada@example.com', 'Ada')",
+        ],
+    );
+    assert_eq!(exec(&rt, "INSERT INTO users (email, name) VALUES ('ada@example.com', 'Grace') ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name").affected_rows, 1);
+    let sel = exec(
+        &rt,
+        "SELECT name FROM users WHERE email = 'ada@example.com'",
+    );
+    assert_eq!((sel.result.len(), text_at(&sel, 0, "name")), (1, "Grace"));
 }
 
 #[test]
 fn insert_on_conflict_do_update_combines_existing_and_excluded_values() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE TABLE counters (name TEXT PRIMARY KEY, value INT)")
-        .expect("create counters");
-    runtime
-        .execute_query("INSERT INTO counters (name, value) VALUES ('jobs', 2)")
-        .expect("insert original counter");
-
-    runtime
-        .execute_query(
-            "INSERT INTO counters (name, value) VALUES ('jobs', 3) \
-             ON CONFLICT (name) DO UPDATE SET value = value + EXCLUDED.value",
-        )
-        .expect("conflict update expression should execute");
-
-    let selected = runtime
-        .execute_query("SELECT value FROM counters WHERE name = 'jobs'")
-        .expect("select updated counter");
-    assert_eq!(int_at(&selected, 0, "value"), 5);
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE counters (name TEXT PRIMARY KEY, value INT)",
+            "INSERT INTO counters (name, value) VALUES ('jobs', 2)",
+        ],
+    );
+    exec(&rt, "INSERT INTO counters (name, value) VALUES ('jobs', 3) ON CONFLICT (name) DO UPDATE SET value = value + EXCLUDED.value");
+    assert_eq!(
+        int_at(
+            &exec(&rt, "SELECT value FROM counters WHERE name = 'jobs'"),
+            0,
+            "value"
+        ),
+        5
+    );
 }
 
 #[test]
 fn insert_on_conflict_do_update_returning_exposes_the_updated_row() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE TABLE users (email TEXT UNIQUE, name TEXT)")
-        .expect("create users");
-    runtime
-        .execute_query("INSERT INTO users (email, name) VALUES ('ada@example.com', 'Ada')")
-        .expect("insert original user");
-
-    let result = runtime
-        .execute_query(
-            "INSERT INTO users (email, name) VALUES ('ada@example.com', 'Grace') \
-             ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name RETURNING email, name",
-        )
-        .expect("conflict update returning should execute");
-
-    assert_eq!(result.affected_rows, 1);
-    assert_eq!(result.result.records.len(), 1);
-    assert_eq!(text_at(&result, 0, "email"), "ada@example.com");
-    assert_eq!(text_at(&result, 0, "name"), "Grace");
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "CREATE TABLE users (email TEXT UNIQUE, name TEXT)",
+            "INSERT INTO users (email, name) VALUES ('ada@example.com', 'Ada')",
+        ],
+    );
+    let res = exec(&rt, "INSERT INTO users (email, name) VALUES ('ada@example.com', 'Grace') ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name RETURNING email, name");
+    assert_eq!(
+        (
+            res.affected_rows,
+            res.result.len(),
+            text_at(&res, 0, "email"),
+            text_at(&res, 0, "name")
+        ),
+        (1, 1, "ada@example.com", "Grace")
+    );
 }
 
 #[test]
 fn insert_on_conflict_do_nothing_skips_later_duplicates_in_the_same_batch() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE TABLE users (id INT PRIMARY KEY, name TEXT)")
-        .expect("create users");
-
-    let result = runtime
-        .execute_query(
-            "INSERT INTO users (id, name) VALUES (1, 'Ada'), (1, 'Grace'), (2, 'Linus') \
-             ON CONFLICT DO NOTHING RETURNING id, name",
-        )
-        .expect("later duplicate input rows should be ignored");
-
-    assert_eq!(result.affected_rows, 2);
-    assert_eq!(result.result.records.len(), 2);
-    assert_eq!(int_at(&result, 0, "id"), 1);
-    assert_eq!(text_at(&result, 0, "name"), "Ada");
-    assert_eq!(int_at(&result, 1, "id"), 2);
-    assert_eq!(text_at(&result, 1, "name"), "Linus");
+    let rt = rt();
+    exec(&rt, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT)");
+    let res = exec(&rt, "INSERT INTO users (id, name) VALUES (1, 'Ada'), (1, 'Grace'), (2, 'Linus') ON CONFLICT DO NOTHING RETURNING id, name");
+    assert_eq!((res.affected_rows, res.result.len()), (2, 2));
+    assert_eq!(
+        (int_at(&res, 0, "id"), text_at(&res, 0, "name")),
+        (1, "Ada")
+    );
+    assert_eq!(
+        (int_at(&res, 1, "id"), text_at(&res, 1, "name")),
+        (2, "Linus")
+    );
 }
 
 #[test]
 fn insert_on_conflict_do_select_returns_existing_row_without_cdc() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE TABLE accounts (id INT PRIMARY KEY, email TEXT UNIQUE, name TEXT) WITH timestamps = true")
-        .expect("create accounts");
-    let before_insert = runtime.cdc_current_lsn();
-    let created = runtime
-        .execute_query(
-            "INSERT INTO accounts (id, email, name) VALUES (1, 'ada@example.com', 'Ada') \
-         ON CONFLICT (email) DO SELECT RETURNING rid, id, name, created_at",
-        )
-        .expect("create account");
-    let after_insert = runtime.cdc_current_lsn();
-    assert!(after_insert > before_insert);
-    let selected = runtime
-        .execute_query(
-            "INSERT INTO accounts (id, email, name) VALUES (2, 'ada@example.com', 'Grace') \
-         ON CONFLICT (email) DO SELECT RETURNING rid, id, name, created_at",
-        )
-        .expect("return existing account");
-    assert_eq!(created.affected_rows, 1);
-    assert_eq!(selected.affected_rows, 1);
-    assert_eq!(selected.result.records.len(), 1);
-    assert_eq!(uint_at(&selected, 0, "rid"), uint_at(&created, 0, "rid"));
-    assert_eq!(int_at(&selected, 0, "id"), 1);
-    assert_eq!(text_at(&selected, 0, "name"), "Ada");
+    let rt = rt();
+    exec(&rt, "CREATE TABLE accounts (id INT PRIMARY KEY, email TEXT UNIQUE, name TEXT) WITH timestamps = true");
+    let before = rt.cdc_current_lsn();
+    let created = exec(&rt, "INSERT INTO accounts (id, email, name) VALUES (1, 'ada@example.com', 'Ada') ON CONFLICT (email) DO SELECT RETURNING rid, id, name, created_at");
+    let after = rt.cdc_current_lsn();
+    assert!(after > before);
+    let sel = exec(&rt, "INSERT INTO accounts (id, email, name) VALUES (2, 'ada@example.com', 'Grace') ON CONFLICT (email) DO SELECT RETURNING rid, id, name, created_at");
     assert_eq!(
-        selected.result.records[0].get("created_at"),
-        created.result.records[0].get("created_at"),
+        (created.affected_rows, sel.affected_rows, sel.result.len()),
+        (1, 1, 1)
     );
-    assert_eq!(runtime.cdc_current_lsn(), after_insert);
+    assert_eq!(
+        (
+            uint_at(&sel, 0, "rid"),
+            int_at(&sel, 0, "id"),
+            text_at(&sel, 0, "name")
+        ),
+        (uint_at(&created, 0, "rid"), 1, "Ada")
+    );
+    assert_eq!(
+        sel.result.records[0].get("created_at"),
+        created.result.records[0].get("created_at")
+    );
+    assert_eq!(rt.cdc_current_lsn(), after);
 
-    let other_key = runtime
-        .execute_query(
-            "INSERT INTO accounts (id, email) VALUES (1, 'grace@example.com') \
-         ON CONFLICT (email) DO SELECT RETURNING id",
-        )
-        .expect_err("the email target cannot handle a primary-key conflict");
-    assert!(other_key.to_string().contains("primary key"), "{other_key}");
-    let invalid_target = runtime
-        .execute_query(
-            "INSERT INTO accounts (id, name) VALUES (2, 'Grace') \
-         ON CONFLICT (name) DO SELECT RETURNING id",
-        )
-        .expect_err("name is not unique");
-    assert!(
-        invalid_target.to_string().contains("no unique"),
-        "{invalid_target}"
-    );
+    assert!(exec_err(&rt, "INSERT INTO accounts (id, email) VALUES (1, 'grace@example.com') ON CONFLICT (email) DO SELECT RETURNING id").contains("primary key"));
+    assert!(exec_err(&rt, "INSERT INTO accounts (id, name) VALUES (2, 'Grace') ON CONFLICT (name) DO SELECT RETURNING id").contains("no unique"));
 }
 
 #[test]
 fn concurrent_insert_on_conflict_do_select_returns_one_rid() {
     const WRITERS: usize = 8;
-    let runtime =
-        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots"));
-    runtime
-        .execute_query("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)")
-        .expect("create accounts");
+    let runtime = Arc::new(rt());
+    exec(
+        &runtime,
+        "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+    );
     let start_lsn = runtime.cdc_current_lsn();
     let barrier = Arc::new(Barrier::new(WRITERS));
-    let writers: Vec<_> = (0..WRITERS)
+    let results: Vec<_> = (0..WRITERS)
         .map(|writer| {
-            let runtime = Arc::clone(&runtime);
-            let barrier = Arc::clone(&barrier);
+            let (runtime, barrier) = (Arc::clone(&runtime), Arc::clone(&barrier));
             std::thread::spawn(move || {
                 barrier.wait();
-                let result = runtime
-                    .execute_query(&format!(
-                        "INSERT INTO accounts (id, name) VALUES (1, 'writer-{writer}') \
-                 ON CONFLICT (id) DO SELECT RETURNING rid, name"
-                    ))
-                    .expect("create or read account");
-                assert_eq!(result.affected_rows, 1);
-                (
-                    uint_at(&result, 0, "rid"),
-                    text_at(&result, 0, "name").to_string(),
-                )
+                let res = exec(&runtime, &format!("INSERT INTO accounts (id, name) VALUES (1, 'writer-{writer}') ON CONFLICT (id) DO SELECT RETURNING rid, name"));
+                assert_eq!(res.affected_rows, 1);
+                (uint_at(&res, 0, "rid"), text_at(&res, 0, "name").to_string())
             })
         })
-        .collect();
-    let results: Vec<_> = writers
+        .collect::<Vec<_>>()
         .into_iter()
-        .map(|writer| writer.join().expect("writer thread"))
+        .map(|w| w.join().expect("writer thread"))
         .collect();
     assert!(results.iter().all(|row| row == &results[0]));
-    let stored = runtime
-        .execute_query("SELECT id FROM accounts")
-        .expect("read accounts");
-    assert_eq!(stored.result.records.len(), 1);
+    assert_eq!(exec(&runtime, "SELECT id FROM accounts").result.len(), 1);
     assert_eq!(runtime.cdc_current_lsn(), start_lsn + 1);
 }
 
 #[test]
 fn insert_on_conflict_do_select_respects_transaction_visibility() {
-    use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)")
-        .expect("create accounts");
+    let rt = rt();
+    exec(&rt, "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)");
     let sql = "INSERT INTO accounts (id, name) VALUES (1, 'Ada') ON CONFLICT (id) DO SELECT RETURNING rid";
     set_current_connection_id(93_001);
-    runtime
-        .execute_query("BEGIN")
-        .expect("begin writer transaction");
-    let inserted = runtime.execute_query(sql).expect("insert uncommitted row");
-    let own = runtime.execute_query(sql).expect("read own pending row");
+    exec(&rt, "BEGIN");
+    let inserted = exec(&rt, sql);
+    let own = exec(&rt, sql);
     assert_eq!(uint_at(&own, 0, "rid"), uint_at(&inserted, 0, "rid"));
 
     set_current_connection_id(93_002);
-    runtime
-        .execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
-        .expect("begin reader transaction");
-    let pending = runtime
-        .execute_query(sql)
-        .expect_err("another transaction owns this key");
-    assert!(
-        pending.to_string().contains("serialization conflict"),
-        "{pending}"
-    );
-    runtime
-        .execute_query("ROLLBACK")
-        .expect("end reader transaction");
-    runtime
-        .execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
-        .expect("capture snapshot before commit");
+    exec(&rt, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    assert!(exec_err(&rt, sql).contains("serialization conflict"));
+    exec_all(&rt, &["ROLLBACK", "BEGIN ISOLATION LEVEL REPEATABLE READ"]);
 
     set_current_connection_id(93_001);
-    runtime
-        .execute_query("COMMIT")
-        .expect("publish writer transaction");
+    exec(&rt, "COMMIT");
     set_current_connection_id(93_002);
-    let hidden = runtime
-        .execute_query(sql)
-        .expect_err("row was committed after the snapshot");
-    assert!(
-        hidden.to_string().contains("serialization conflict"),
-        "{hidden}"
-    );
-    runtime
-        .execute_query("ROLLBACK")
-        .expect("release stale snapshot");
+    assert!(exec_err(&rt, sql).contains("serialization conflict"));
+    exec(&rt, "ROLLBACK");
 
     set_current_connection_id(93_001);
-    runtime
-        .execute_query("BEGIN")
-        .expect("begin another writer transaction");
     let rollback_sql = sql.replace("(1, 'Ada')", "(2, 'Ada')");
-    runtime
-        .execute_query(&rollback_sql)
-        .expect("insert row to roll back");
+    exec_all(&rt, &["BEGIN", &rollback_sql]);
     set_current_connection_id(93_002);
-    let pending = runtime
-        .execute_query(&rollback_sql)
-        .expect_err("wait for the conflicting transaction");
-    assert!(
-        pending.to_string().contains("serialization conflict"),
-        "{pending}"
-    );
+    assert!(exec_err(&rt, &rollback_sql).contains("serialization conflict"));
     set_current_connection_id(93_001);
-    runtime
-        .execute_query("ROLLBACK")
-        .expect("release unique key");
+    exec(&rt, "ROLLBACK");
     set_current_connection_id(93_002);
-    runtime
-        .execute_query(&rollback_sql)
-        .expect("create row after rollback");
+    exec(&rt, &rollback_sql);
     clear_current_connection_id();
+}
+
+fn assert_concurrent_one_winner(
+    setup: &[&str],
+    make_sql: impl Fn(usize) -> String + Send + Sync + 'static,
+    verify_sql: &str,
+) {
+    const WRITERS: usize = 8;
+    let runtime = Arc::new(rt());
+    exec_all(&runtime, setup);
+    let barrier = Arc::new(Barrier::new(WRITERS));
+    let make_sql = Arc::new(make_sql);
+    let affected: u64 = (0..WRITERS)
+        .map(|writer| {
+            let (runtime, barrier, make_sql) = (
+                Arc::clone(&runtime),
+                Arc::clone(&barrier),
+                Arc::clone(&make_sql),
+            );
+            std::thread::spawn(move || {
+                barrier.wait();
+                exec(&runtime, &make_sql(writer)).affected_rows
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|w| w.join().expect("writer"))
+        .sum();
+    assert_eq!(affected, 1);
+    assert_eq!(exec(&runtime, verify_sql).result.len(), 1);
 }
 
 #[test]
 fn concurrent_insert_on_conflict_do_nothing_has_one_winner() {
-    const WRITERS: usize = 8;
-
-    let runtime =
-        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots"));
-    runtime
-        .execute_query("CREATE TABLE users (id INT PRIMARY KEY, name TEXT)")
-        .expect("create users");
-    let barrier = Arc::new(Barrier::new(WRITERS));
-    let mut writers = Vec::new();
-    for writer in 0..WRITERS {
-        let runtime = Arc::clone(&runtime);
-        let barrier = Arc::clone(&barrier);
-        writers.push(std::thread::spawn(move || {
-            barrier.wait();
-            runtime.execute_query(&format!(
-                "INSERT INTO users (id, name) VALUES (1, 'writer-{writer}') \
-                 ON CONFLICT DO NOTHING"
-            ))
-        }));
-    }
-
-    let affected_rows = writers
-        .into_iter()
-        .map(|writer| {
-            writer
-                .join()
-                .expect("writer thread should not panic")
-                .expect("conflicting writers should not error")
-                .affected_rows
-        })
-        .sum::<u64>();
-    assert_eq!(affected_rows, 1);
-    let selected = runtime
-        .execute_query("SELECT id FROM users")
-        .expect("select winner");
-    assert_eq!(selected.result.records.len(), 1);
+    assert_concurrent_one_winner(
+        &["CREATE TABLE users (id INT PRIMARY KEY, name TEXT)"],
+        |w| format!("INSERT INTO users (id, name) VALUES (1, 'writer-{w}') ON CONFLICT DO NOTHING"),
+        "SELECT id FROM users",
+    );
 }
 
 #[test]
 fn concurrent_document_on_conflict_do_nothing_has_one_winner() {
-    const WRITERS: usize = 8;
+    assert_concurrent_one_winner(
+        &[
+            "CREATE DOCUMENT profiles",
+            "CREATE UNIQUE INDEX profiles_email ON profiles (email) USING HASH",
+        ],
+        |w| {
+            format!("INSERT INTO profiles DOCUMENT VALUES ({{\"email\":\"ada@example.com\",\"writer\":{w}}}) ON CONFLICT (email) DO NOTHING")
+        },
+        "SELECT email FROM profiles",
+    );
+}
 
-    let runtime =
-        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots"));
-    runtime
-        .execute_query("CREATE DOCUMENT profiles")
-        .expect("create document collection");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX profiles_email ON profiles (email) USING HASH")
-        .expect("create document identity index");
-    let barrier = Arc::new(Barrier::new(WRITERS));
-    let mut writers = Vec::new();
-    for writer in 0..WRITERS {
-        let runtime = Arc::clone(&runtime);
-        let barrier = Arc::clone(&barrier);
-        writers.push(std::thread::spawn(move || {
-            barrier.wait();
-            runtime.execute_query(&format!(
-                "INSERT INTO profiles DOCUMENT \
-                 VALUES ({{\"email\":\"ada@example.com\",\"writer\":{writer}}}) \
-                 ON CONFLICT (email) DO NOTHING"
-            ))
-        }));
-    }
-
-    let affected_rows = writers
-        .into_iter()
-        .map(|writer| {
-            writer
-                .join()
-                .expect("writer thread should not panic")
-                .expect("conflicting document writers should not error")
-                .affected_rows
-        })
-        .sum::<u64>();
-    assert_eq!(affected_rows, 1);
-    let selected = runtime
-        .execute_query("SELECT email FROM profiles")
-        .expect("select winner");
-    assert_eq!(selected.result.len(), 1);
+fn assert_uncommitted_conflict_retries(
+    conn_a: u64,
+    conn_b: u64,
+    setup: &[&str],
+    sql_a: &str,
+    sql_b: &str,
+) {
+    let rt = rt();
+    exec_all(&rt, setup);
+    set_current_connection_id(conn_a);
+    exec_all(&rt, &["BEGIN", sql_a]);
+    set_current_connection_id(conn_b);
+    exec(&rt, "BEGIN");
+    assert!(exec_err(&rt, sql_b).contains("serialization conflict"));
+    set_current_connection_id(conn_a);
+    exec(&rt, "ROLLBACK");
+    set_current_connection_id(conn_b);
+    assert_eq!(exec(&rt, sql_b).affected_rows, 1);
+    exec(&rt, "COMMIT");
+    clear_current_connection_id();
 }
 
 #[test]
 fn insert_on_conflict_retries_when_the_conflicting_key_is_uncommitted() {
-    use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    set_current_connection_id(91_001);
-    runtime
-        .execute_query("CREATE TABLE users (id INT PRIMARY KEY, name TEXT)")
-        .expect("create users");
-    runtime
-        .execute_query("BEGIN")
-        .expect("begin first transaction");
-    runtime
-        .execute_query("INSERT INTO users (id, name) VALUES (1, 'Ada') ON CONFLICT DO NOTHING")
-        .expect("stage first insert");
-
-    set_current_connection_id(91_002);
-    runtime
-        .execute_query("BEGIN")
-        .expect("begin second transaction");
-    let error = runtime
-        .execute_query("INSERT INTO users (id, name) VALUES (1, 'Grace') ON CONFLICT DO NOTHING")
-        .expect_err("an uncommitted conflicting key should require a retry");
-    assert!(error.to_string().contains("serialization conflict"));
-
-    set_current_connection_id(91_001);
-    runtime
-        .execute_query("ROLLBACK")
-        .expect("rollback first transaction");
-    set_current_connection_id(91_002);
-    let retried = runtime
-        .execute_query("INSERT INTO users (id, name) VALUES (1, 'Grace') ON CONFLICT DO NOTHING")
-        .expect("retry after rollback should insert");
-    assert_eq!(retried.affected_rows, 1);
-    runtime.execute_query("COMMIT").expect("commit retry");
-
-    clear_current_connection_id();
+    assert_uncommitted_conflict_retries(
+        91_001,
+        91_002,
+        &["CREATE TABLE users (id INT PRIMARY KEY, name TEXT)"],
+        "INSERT INTO users (id, name) VALUES (1, 'Ada') ON CONFLICT DO NOTHING",
+        "INSERT INTO users (id, name) VALUES (1, 'Grace') ON CONFLICT DO NOTHING",
+    );
 }
 
 #[test]
 fn document_on_conflict_retries_when_the_conflicting_key_is_uncommitted() {
-    use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE DOCUMENT profiles")
-        .expect("create document collection");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX profiles_email ON profiles (email) USING HASH")
-        .expect("create document identity index");
-
-    set_current_connection_id(92_001);
-    runtime
-        .execute_query("BEGIN")
-        .expect("begin first transaction");
-    runtime
-        .execute_query(
-            "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada@example.com\"}) \
-             ON CONFLICT (email) DO NOTHING",
-        )
-        .expect("stage first document");
-
-    set_current_connection_id(92_002);
-    runtime
-        .execute_query("BEGIN")
-        .expect("begin second transaction");
-    let error = runtime
-        .execute_query(
-            "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada@example.com\"}) \
-             ON CONFLICT (email) DO NOTHING",
-        )
-        .expect_err("an uncommitted document identity should require a retry");
-    assert!(error.to_string().contains("serialization conflict"));
-
-    set_current_connection_id(92_001);
-    runtime
-        .execute_query("ROLLBACK")
-        .expect("rollback first transaction");
-    set_current_connection_id(92_002);
-    let retried = runtime
-        .execute_query(
-            "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada@example.com\"}) \
-             ON CONFLICT (email) DO NOTHING",
-        )
-        .expect("retry after rollback should insert the document");
-    assert_eq!(retried.affected_rows, 1);
-    runtime.execute_query("COMMIT").expect("commit retry");
-
-    clear_current_connection_id();
+    let sql = "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada@example.com\"}) ON CONFLICT (email) DO NOTHING";
+    assert_uncommitted_conflict_retries(
+        92_001,
+        92_002,
+        &[
+            "CREATE DOCUMENT profiles",
+            "CREATE UNIQUE INDEX profiles_email ON profiles (email) USING HASH",
+        ],
+        sql,
+        sql,
+    );
 }
 
 #[test]
 fn insert_on_conflict_rejects_timeseries_and_multi_row_update_shapes() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime
-        .execute_query("CREATE TIMESERIES metrics")
-        .expect("create metrics");
-    let model_error = runtime
-        .execute_query(
-            "INSERT INTO metrics (metric, value, timestamp) VALUES ('cpu', 1.0, 1) \
-             ON CONFLICT DO NOTHING",
-        )
-        .expect_err("ON CONFLICT should reject time-series ambiguity");
-    assert!(model_error
-        .to_string()
-        .contains("not supported for time-series"));
-
-    runtime
-        .execute_query("CREATE TABLE users (id INT PRIMARY KEY, name TEXT)")
-        .expect("create users");
-    let batch_error = runtime
-        .execute_query(
-            "INSERT INTO users (id, name) VALUES (1, 'Ada'), (2, 'Grace') \
-             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name",
-        )
-        .expect_err("multi-row conflict updates should fail before mutation");
-    assert!(batch_error
-        .to_string()
-        .contains("multi-row ON CONFLICT DO UPDATE"));
-    let selected = runtime
-        .execute_query("SELECT id FROM users")
-        .expect("verify no partial rows");
-    assert!(selected.result.records.is_empty());
+    let rt = rt();
+    exec(&rt, "CREATE TIMESERIES metrics");
+    assert!(exec_err(&rt, "INSERT INTO metrics (metric, value, timestamp) VALUES ('cpu', 1.0, 1) ON CONFLICT DO NOTHING").contains("not supported for time-series"));
+    exec(&rt, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT)");
+    assert!(exec_err(&rt, "INSERT INTO users (id, name) VALUES (1, 'Ada'), (2, 'Grace') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name").contains("multi-row ON CONFLICT DO UPDATE"));
+    assert!(exec(&rt, "SELECT id FROM users").result.records.is_empty());
 }
 
 #[test]
 fn insert_edge_returning_star_exposes_entity_id() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let a = rt
-        .execute_query("INSERT INTO tales NODE (label, name) VALUES ('a', 'A') RETURNING *")
-        .expect("insert a");
-    let b = rt
-        .execute_query("INSERT INTO tales NODE (label, name) VALUES ('b', 'B') RETURNING *")
-        .expect("insert b");
-    let a_id = u64_at(&a, 0, "rid");
-    let b_id = u64_at(&b, 0, "rid");
-
-    let res = rt
-        .execute_query(&format!(
+    let rt = rt();
+    let (a_id, b_id) = (
+        insert_graph_node(&rt, "a", "A"),
+        insert_graph_node(&rt, "b", "B"),
+    );
+    let res = exec(
+        &rt,
+        &format!(
             "INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', {a_id}, {b_id}) RETURNING *"
-        ))
-        .expect("INSERT EDGE RETURNING * executes");
-    assert_eq!(res.affected_rows, 1);
-    assert_eq!(res.result.len(), 1);
-    let id = u64_at(&res, 0, "rid");
-    assert!(id > 0);
-    assert_eq!(text_at(&res, 0, "label"), "KNOWS");
+        ),
+    );
+    assert_eq!(
+        (
+            res.affected_rows,
+            res.result.len(),
+            text_at(&res, 0, "label")
+        ),
+        (1, 1, "KNOWS")
+    );
+    assert!(uint_at(&res, 0, "rid") > 0);
 }
 
 #[test]
 fn insert_multi_row_node_returning_star_emits_one_row_per_insert() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let res = rt
-        .execute_query(
-            "INSERT INTO tales NODE (label, name) VALUES ('a', 'A'), ('b', 'B') RETURNING *",
-        )
-        .expect("multi-row NODE insert executes");
-    assert_eq!(res.affected_rows, 2);
-    assert_eq!(res.result.len(), 2);
-    let id_a = u64_at(&res, 0, "rid");
-    let id_b = u64_at(&res, 1, "rid");
+    let rt = rt();
+    let res = exec(
+        &rt,
+        "INSERT INTO tales NODE (label, name) VALUES ('a', 'A'), ('b', 'B') RETURNING *",
+    );
+    assert_eq!((res.affected_rows, res.result.len()), (2, 2));
+    let (id_a, id_b) = (uint_at(&res, 0, "rid"), uint_at(&res, 1, "rid"));
     assert!(id_a > 0 && id_b > 0 && id_a != id_b);
 }
 
 #[test]
 fn insert_multi_row_edge_returning_star_emits_one_row_per_insert() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let a = rt
-        .execute_query("INSERT INTO tales NODE (label, name) VALUES ('a', 'A') RETURNING *")
-        .expect("insert a");
-    let b = rt
-        .execute_query("INSERT INTO tales NODE (label, name) VALUES ('b', 'B') RETURNING *")
-        .expect("insert b");
-    let c = rt
-        .execute_query("INSERT INTO tales NODE (label, name) VALUES ('c', 'C') RETURNING *")
-        .expect("insert c");
-    let a_id = u64_at(&a, 0, "rid");
-    let b_id = u64_at(&b, 0, "rid");
-    let c_id = u64_at(&c, 0, "rid");
-
-    let res = rt
-        .execute_query(&format!(
-            "INSERT INTO tales EDGE (label, from, to) VALUES \
-             ('KNOWS', {a_id}, {b_id}), ('KNOWS', {b_id}, {c_id}) RETURNING *"
-        ))
-        .expect("multi-row EDGE insert executes");
-    assert_eq!(res.affected_rows, 2);
-    assert_eq!(res.result.len(), 2);
-    let id_a = u64_at(&res, 0, "rid");
-    let id_b = u64_at(&res, 1, "rid");
+    let rt = rt();
+    let (a, b, c) = (
+        insert_graph_node(&rt, "a", "A"),
+        insert_graph_node(&rt, "b", "B"),
+        insert_graph_node(&rt, "c", "C"),
+    );
+    let res = exec(&rt, &format!("INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', {a}, {b}), ('KNOWS', {b}, {c}) RETURNING *"));
+    assert_eq!((res.affected_rows, res.result.len()), (2, 2));
+    let (id_a, id_b) = (uint_at(&res, 0, "rid"), uint_at(&res, 1, "rid"));
     assert!(id_a > 0 && id_b > 0 && id_a != id_b);
-    assert_eq!(text_at(&res, 0, "label"), "KNOWS");
-    assert_eq!(text_at(&res, 1, "label"), "KNOWS");
+    assert_eq!(
+        (text_at(&res, 0, "label"), text_at(&res, 1, "label")),
+        ("KNOWS", "KNOWS")
+    );
 }
 
 #[test]
 fn insert_multi_row_node_failure_is_atomic() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let err = rt
-        .execute_query(
-            "INSERT INTO tales NODE (label, name, _ttl_ms) VALUES \
-             ('a', 'A', 60000), ('b', 'B', -1) RETURNING *",
-        )
-        .expect_err("invalid second NODE row must fail");
-    assert!(
-        err.to_string().contains("_ttl_ms"),
-        "expected TTL metadata validation error, got {err}"
-    );
-
-    let all = rt
-        .execute_query("SELECT * FROM tales")
-        .expect("SELECT after failed insert executes");
-    assert_eq!(all.result.len(), 0, "failed batch must leave no graph rows");
+    let rt = rt();
+    assert!(exec_err(&rt, "INSERT INTO tales NODE (label, name, _ttl_ms) VALUES ('a', 'A', 60000), ('b', 'B', -1) RETURNING *").contains("_ttl_ms"));
+    assert_eq!(exec(&rt, "SELECT * FROM tales").result.len(), 0);
 }
 
 #[test]
 fn insert_multi_row_edge_failure_is_atomic() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let a = rt
-        .execute_query("INSERT INTO tales NODE (label, name) VALUES ('a', 'A') RETURNING *")
-        .expect("insert a");
-    let b = rt
-        .execute_query("INSERT INTO tales NODE (label, name) VALUES ('b', 'B') RETURNING *")
-        .expect("insert b");
-    let a_id = u64_at(&a, 0, "rid");
-    let b_id = u64_at(&b, 0, "rid");
-
-    let err = rt
-        .execute_query(&format!(
-            "INSERT INTO tales EDGE (label, from, to) VALUES \
-             ('KNOWS', {a_id}, {b_id}), ('TREE_CHILD', {b_id}, {a_id}) RETURNING *"
-        ))
-        .expect_err("invalid second EDGE row must fail");
-    assert!(
-        err.to_string().contains("TREE_CHILD"),
-        "expected reserved edge label error, got {err}"
+    let rt = rt();
+    let (a, b) = (
+        insert_graph_node(&rt, "a", "A"),
+        insert_graph_node(&rt, "b", "B"),
     );
-
-    let all = rt
-        .execute_query("SELECT * FROM tales")
-        .expect("SELECT after failed insert executes");
-    let edge_count = all
+    assert!(exec_err(&rt, &format!("INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', {a}, {b}), ('TREE_CHILD', {b}, {a}) RETURNING *")).contains("TREE_CHILD"));
+    let edge_count = exec(&rt, "SELECT * FROM tales")
         .result
         .records
         .iter()
-        .filter(|record| {
-            matches!(
-                record.get("red_entity_type"),
-                Some(Value::Text(value)) if value.as_ref() == "graph_edge"
-            )
-        })
+        .filter(|r| matches!(r.get("red_entity_type"), Some(Value::Text(v)) if v.as_ref() == "graph_edge"))
         .count();
-    assert_eq!(edge_count, 0, "failed batch must leave no graph edges");
+    assert_eq!(edge_count, 0);
 }
-
-// ── Issue #421: first user-inserted entity id is documented & pinned ────────
-//
-// Ids `1..FIRST_USER_ENTITY_ID` are reserved for internal collection-descriptor
-// and config-default entities seeded at boot; the engine bumps the allocator up
-// to `FIRST_USER_ENTITY_ID` after seeding so the first user INSERT always gets
-// that id — stable regardless of how many config defaults the build ships
-// (#1369; previously the offset drifted up by one per config default). The
-// offset is part of the documented contract in `docs/legacy/data-models/graphs.md` and
-// `docs/legacy/engine/file-format.md`. If you change `FIRST_USER_ENTITY_ID`, update the
-// docs in the same commit — the number IS the contract for users computing ids
-// off-thread.
 
 #[test]
 fn first_user_entity_id_is_the_reserved_floor() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let res = rt
-        .execute_query(
-            "INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella') RETURNING *",
-        )
-        .expect("first user insert");
-    let id = u64_at(&res, 0, "rid");
-    assert_eq!(
-        id, 1024,
-        "first user-inserted entity id must be FIRST_USER_ENTITY_ID (1024, the \
-         reserved internal-id floor). If you changed FIRST_USER_ENTITY_ID, update \
-         docs/legacy/data-models/graphs.md AND docs/legacy/engine/file-format.md."
-    );
+    assert_eq!(insert_graph_node(&rt(), "cinderella", "Cinderella"), 1024);
 }
 
 #[test]
@@ -3121,351 +2450,269 @@ fn first_file_backed_user_entity_id_is_the_reserved_floor() {
         .prefix("reddb-test-first-user-entity-id-")
         .tempdir()
         .expect("temp dir");
-    let path = dir.path().join("first-user-entity-id.rdb");
-
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime boots");
-    let res = rt
-        .execute_query(
-            "INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella') RETURNING *",
-        )
-        .expect("first persistent user insert");
-    let id = u64_at(&res, 0, "rid");
-    drop(rt);
-
-    assert_eq!(
-        id, 1024,
-        "first file-backed user-inserted entity id must match FIRST_USER_ENTITY_ID (1024)"
-    );
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(
+        dir.path().join("first-user-entity-id.rdb"),
+    ))
+    .expect("runtime boots");
+    assert_eq!(insert_graph_node(&rt, "cinderella", "Cinderella"), 1024);
 }
-
-// ── Issue #423: GRAPH PROPERTIES '<id-or-label>' per-node lookup ────────────
 
 #[test]
 fn graph_properties_no_arg_returns_graph_wide_stats() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')")
-        .expect("insert");
-    let res = rt
-        .execute_query("GRAPH PROPERTIES")
-        .expect("no-arg form still works");
-    assert_eq!(res.result.records.len(), 1);
+    let rt = rt();
+    exec(
+        &rt,
+        "INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')",
+    );
+    let res = exec(&rt, "GRAPH PROPERTIES");
+    assert_eq!(res.result.len(), 1);
     assert!(res.result.records[0].get("node_count").is_some());
 }
 
 #[test]
 fn graph_properties_by_label_returns_property_bag() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')")
-        .expect("insert");
-    let res = rt
-        .execute_query("GRAPH PROPERTIES 'cinderella'")
-        .expect("by label resolves");
-    assert_eq!(res.result.records.len(), 1);
-    let rec = &res.result.records[0];
-    match rec.get("label") {
-        Some(Value::Text(s)) => assert_eq!(s.as_ref(), "cinderella"),
-        other => panic!("expected label text, got {other:?}"),
-    }
-    match rec.get("name") {
-        Some(Value::Text(s)) => assert_eq!(s.as_ref(), "Cinderella"),
-        other => panic!("expected property 'name' surfaced as column, got {other:?}"),
-    }
+    let rt = rt();
+    exec(
+        &rt,
+        "INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')",
+    );
+    let res = exec(&rt, "GRAPH PROPERTIES 'cinderella'");
+    assert_eq!(
+        (
+            res.result.len(),
+            text_at(&res, 0, "label"),
+            text_at(&res, 0, "name")
+        ),
+        (1, "cinderella", "Cinderella")
+    );
 }
 
 #[test]
 fn graph_properties_by_numeric_id_returns_property_bag() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let ins = rt
-        .execute_query(
-            "INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella') RETURNING *",
-        )
-        .expect("insert");
-    let id = u64_at(&ins, 0, "rid");
-    let res = rt
-        .execute_query(&format!("GRAPH PROPERTIES '{id}'"))
-        .expect("by numeric id resolves");
-    assert_eq!(res.result.records.len(), 1);
-    let rec = &res.result.records[0];
-    match rec.get("node_id") {
-        Some(Value::Text(s)) => assert_eq!(s.as_ref(), &id.to_string()),
-        other => panic!("expected node_id={id}, got {other:?}"),
-    }
+    let rt = rt();
+    let id = insert_graph_node(&rt, "cinderella", "Cinderella");
+    let res = exec(&rt, &format!("GRAPH PROPERTIES '{id}'"));
+    assert_eq!(
+        (res.result.len(), text_at(&res, 0, "node_id")),
+        (1, id.to_string().as_str())
+    );
 }
 
 #[test]
 fn graph_properties_missing_label_errors() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')")
-        .expect("insert");
-    let err = rt
-        .execute_query("GRAPH PROPERTIES 'does_not_exist'")
-        .expect_err("missing must error");
-    let msg = format!("{err}");
+    let rt = rt();
+    exec(
+        &rt,
+        "INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')",
+    );
+    let msg = exec_err(&rt, "GRAPH PROPERTIES 'does_not_exist'");
     assert!(
         msg.contains("does_not_exist") || msg.to_lowercase().contains("not found"),
-        "error must surface missing reference, got: {msg}"
+        "{msg}"
     );
 }
 
 #[test]
 fn graph_properties_ambiguous_label_errors() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('hero', 'A')")
-        .expect("hero a");
-    rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('hero', 'B')")
-        .expect("hero b");
-    let err = rt
-        .execute_query("GRAPH PROPERTIES 'hero'")
-        .expect_err("ambiguous must error");
-    assert!(
-        format!("{err}").contains("ambiguous"),
-        "error must mention ambiguity, got: {err}"
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO tales NODE (label, name) VALUES ('hero', 'A')",
+            "INSERT INTO tales NODE (label, name) VALUES ('hero', 'B')",
+        ],
     );
+    assert!(exec_err(&rt, "GRAPH PROPERTIES 'hero'").contains("ambiguous"));
 }
-
-// ── Issue #422 tracer: GRAPH CENTRALITY LIMIT N ─────────────────────────────
 
 fn seed_centrality_graph(rt: &RedDBRuntime, n: usize) {
     for i in 0..n {
-        rt.execute_query(&format!(
-            "INSERT INTO net NODE (label, name) VALUES ('n{i}', 'Node {i}')"
-        ))
-        .unwrap_or_else(|e| panic!("seed node {i}: {e}"));
+        exec(
+            rt,
+            &format!("INSERT INTO net NODE (label, name) VALUES ('n{i}', 'Node {i}')"),
+        );
     }
-    // Build a hub-and-spoke so degrees differ — n0 connects to every other node.
     for i in 1..n {
-        rt.execute_query(&format!(
-            "INSERT INTO net EDGE (label, from, to) VALUES ('e', 'n0', 'n{i}')"
-        ))
-        .unwrap_or_else(|e| panic!("seed edge n0->n{i}: {e}"));
+        exec(
+            rt,
+            &format!("INSERT INTO net EDGE (label, from, to) VALUES ('e', 'n0', 'n{i}')"),
+        );
     }
 }
 
 #[test]
 fn graph_centrality_limit_caps_returned_rows() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_centrality_graph(&rt, 6);
-    let res = rt
-        .execute_query("GRAPH CENTRALITY LIMIT 3")
-        .expect("limit 3 parses+executes");
-    assert_eq!(res.result.records.len(), 3, "LIMIT 3 must cap output rows");
+    assert_eq!(exec(&rt, "GRAPH CENTRALITY LIMIT 3").result.len(), 3);
 }
 
 #[test]
 fn graph_centrality_limit_zero_returns_no_rows() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_centrality_graph(&rt, 4);
-    let res = rt
-        .execute_query("GRAPH CENTRALITY LIMIT 0")
-        .expect("limit 0 parses+executes");
-    assert_eq!(
-        res.result.records.len(),
-        0,
-        "LIMIT 0 returns zero rows (SQL semantics)"
-    );
+    assert_eq!(exec(&rt, "GRAPH CENTRALITY LIMIT 0").result.len(), 0);
 }
 
 #[test]
 fn graph_centrality_without_limit_uses_implicit_top_100() {
-    // Sanity: omitted LIMIT keeps the historical implicit cap (verified by
-    // simply executing and producing rows; cap exercised in scale tests).
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_centrality_graph(&rt, 4);
-    let res = rt
-        .execute_query("GRAPH CENTRALITY")
-        .expect("no-limit form still works");
-    assert!(
-        !res.result.records.is_empty(),
-        "default centrality must surface at least one row"
-    );
-    assert!(
-        res.result.records.len() <= 100,
-        "default cap is 100, got {}",
-        res.result.records.len()
-    );
+    let len = exec(&rt, "GRAPH CENTRALITY").result.len();
+    assert!((1..=100).contains(&len), "got {len}");
 }
 
 #[test]
 fn graph_centrality_limit_combined_with_algorithm() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_centrality_graph(&rt, 8);
-    let res = rt
-        .execute_query("GRAPH CENTRALITY ALGORITHM pagerank LIMIT 2")
-        .expect("ALGORITHM + LIMIT both parse");
     assert_eq!(
-        res.result.records.len(),
-        2,
-        "ALGORITHM pagerank LIMIT 2 must cap output rows"
+        exec(&rt, "GRAPH CENTRALITY ALGORITHM pagerank LIMIT 2")
+            .result
+            .len(),
+        2
     );
 }
 
-// ── Issue #422 slice: GRAPH COMPONENTS LIMIT N ─────────────────────────────
-
 fn seed_components_graph(rt: &RedDBRuntime) {
     for label in ["a1", "a2", "a3", "b1", "b2", "c1"] {
-        rt.execute_query(&format!(
-            "INSERT INTO components_net NODE (label, name) VALUES ('{label}', '{label}')"
-        ))
-        .unwrap_or_else(|e| panic!("seed node {label}: {e}"));
+        exec(
+            rt,
+            &format!("INSERT INTO components_net NODE (label, name) VALUES ('{label}', '{label}')"),
+        );
     }
     for (from, to) in [("a1", "a2"), ("a2", "a3"), ("b1", "b2")] {
-        rt.execute_query(&format!(
-            "INSERT INTO components_net EDGE (label, from, to) VALUES ('link', '{from}', '{to}')"
-        ))
-        .unwrap_or_else(|e| panic!("seed edge {from}->{to}: {e}"));
+        exec(rt, &format!("INSERT INTO components_net EDGE (label, from, to) VALUES ('link', '{from}', '{to}')"));
     }
 }
 
 #[test]
 fn graph_components_limit_caps_returned_rows() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_components_graph(&rt);
-    let res = rt
-        .execute_query("GRAPH COMPONENTS MODE weak LIMIT 2")
-        .expect("components limit parses+executes");
-    assert_eq!(res.result.records.len(), 2, "LIMIT 2 must cap output rows");
+    assert_eq!(
+        exec(&rt, "GRAPH COMPONENTS MODE weak LIMIT 2").result.len(),
+        2
+    );
 }
 
 #[test]
 fn graph_components_order_by_size_asc_then_limit() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_components_graph(&rt);
-    let res = rt
-        .execute_query("GRAPH COMPONENTS MODE weak ORDER BY component_size ASC LIMIT 2")
-        .expect("components order+limit parses+executes");
-    assert_eq!(res.result.records.len(), 2, "LIMIT 2 must cap output rows");
-    assert_eq!(int_at(&res, 0, "size"), 1, "smallest component first");
+    let res = exec(
+        &rt,
+        "GRAPH COMPONENTS MODE weak ORDER BY component_size ASC LIMIT 2",
+    );
     assert_eq!(
-        int_at(&res, 1, "size"),
-        2,
-        "second-smallest component second"
+        (
+            res.result.len(),
+            int_at(&res, 0, "size"),
+            int_at(&res, 1, "size")
+        ),
+        (2, 1, 2)
     );
 }
 
 #[test]
 fn graph_community_order_by_size_desc_limit_executes() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_components_graph(&rt);
-    let res = rt
-        .execute_query("GRAPH COMMUNITY ALGORITHM louvain ORDER BY size DESC LIMIT 1")
-        .expect("community order+limit parses+executes");
     assert!(
-        res.result.records.len() <= 1,
-        "LIMIT 1 must cap community output rows"
+        exec(
+            &rt,
+            "GRAPH COMMUNITY ALGORITHM louvain ORDER BY size DESC LIMIT 1"
+        )
+        .result
+        .len()
+            <= 1
     );
 }
 
 #[test]
 fn graph_community_return_assignments_emits_per_node_rows() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_components_graph(&rt);
-    let res = rt
-        .execute_query("GRAPH COMMUNITY ALGORITHM louvain RETURN ASSIGNMENTS")
-        .expect("community RETURN ASSIGNMENTS parses+executes");
-    // Per-node shape: node_id + community_id, not the aggregate community_id+size.
-    assert_eq!(
-        res.result.columns,
-        vec!["node_id".to_string(), "community_id".to_string()],
-        "RETURN ASSIGNMENTS exposes node->community columns"
-    );
-    assert!(
-        !res.result.records.is_empty(),
-        "the seed graph has connected nodes to assign"
-    );
+    let res = exec(&rt, "GRAPH COMMUNITY ALGORITHM louvain RETURN ASSIGNMENTS");
+    assert_eq!(res.result.columns, vec!["node_id", "community_id"]);
+    assert!(!res.result.records.is_empty());
+    let mut ids = Vec::new();
     for rec in &res.result.records {
-        let node_id = rec.get("node_id").and_then(|v| v.as_text());
-        let community_id = rec.get("community_id").and_then(|v| v.as_text());
-        assert!(
-            node_id.is_some_and(|s| !s.is_empty()),
-            "every assignment row carries a node_id"
-        );
-        assert!(
-            community_id.is_some_and(|s| s.starts_with("community:")),
-            "every assignment row carries a community_id"
-        );
+        let node_id = rec
+            .get("node_id")
+            .and_then(|v| v.as_text())
+            .expect("node_id");
+        let community_id = rec
+            .get("community_id")
+            .and_then(|v| v.as_text())
+            .expect("community_id");
+        assert!(!node_id.is_empty() && community_id.starts_with("community:"));
+        ids.push(node_id.to_string());
     }
-    // node_id is unique per row (one assignment per node)
-    let mut ids: Vec<_> = res
-        .result
-        .records
-        .iter()
-        .filter_map(|r| {
-            r.get("node_id")
-                .and_then(|v| v.as_text())
-                .map(str::to_string)
-        })
-        .collect();
     let total = ids.len();
     ids.sort();
     ids.dedup();
-    assert_eq!(
-        ids.len(),
-        total,
-        "each node appears in exactly one assignment row"
-    );
+    assert_eq!(ids.len(), total);
 }
 
 #[test]
 fn graph_community_return_assignments_limit_caps_rows() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = rt();
     seed_components_graph(&rt);
-    let res = rt
-        .execute_query("GRAPH COMMUNITY ALGORITHM louvain RETURN ASSIGNMENTS LIMIT 2")
-        .expect("community RETURN ASSIGNMENTS LIMIT parses+executes");
     assert!(
-        res.result.records.len() <= 2,
-        "LIMIT 2 caps per-node assignment rows"
+        exec(
+            &rt,
+            "GRAPH COMMUNITY ALGORITHM louvain RETURN ASSIGNMENTS LIMIT 2"
+        )
+        .result
+        .len()
+            <= 2
     );
 }
 
 #[test]
 fn graph_shortest_path_limit_zero_returns_no_rows() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("INSERT INTO path_net NODE (label, name) VALUES ('alice', 'Alice')")
-        .expect("insert alice");
-    rt.execute_query("INSERT INTO path_net NODE (label, name) VALUES ('bob', 'Bob')")
-        .expect("insert bob");
-    let res = rt
-        .execute_query("GRAPH SHORTEST_PATH 'alice' TO 'bob' LIMIT 0")
-        .expect("shortest path limit parses+executes");
-    assert_eq!(res.result.records.len(), 0, "LIMIT 0 returns zero rows");
+    let rt = rt();
+    exec_all(
+        &rt,
+        &[
+            "INSERT INTO path_net NODE (label, name) VALUES ('alice', 'Alice')",
+            "INSERT INTO path_net NODE (label, name) VALUES ('bob', 'Bob')",
+        ],
+    );
+    assert_eq!(
+        exec(&rt, "GRAPH SHORTEST_PATH 'alice' TO 'bob' LIMIT 0")
+            .result
+            .len(),
+        0
+    );
 }
-
-// ── H3 spatial scalar functions (PRD #1574 slice 1, #1575) ──────────
 
 #[test]
 fn h3_index_encodes_paris_to_known_cell() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    // Paris (Notre-Dame) at resolution 9. The expected cell id is the
-    // value h3o produces for these coordinates — pinned here so a codec
-    // change is caught.
-    let res = rt
-        .execute_query("SELECT h3_index(48.8566, 2.3522, 9) AS cell")
-        .expect("h3_index executes");
-    assert_eq!(uint_at(&res, 0, "cell"), 617_550_903_642_685_439);
+    assert_eq!(
+        uint_at(
+            &exec(&rt(), "SELECT h3_index(48.8566, 2.3522, 9) AS cell"),
+            0,
+            "cell"
+        ),
+        617_550_903_642_685_439
+    );
 }
 
 #[test]
 fn h3_to_latlng_round_trips_the_cell_center() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let res = rt
-        .execute_query("SELECT h3_to_latlng(h3_index(48.8566, 2.3522, 9)) AS center")
-        .expect("h3_to_latlng executes");
+    let res = exec(
+        &rt(),
+        "SELECT h3_to_latlng(h3_index(48.8566, 2.3522, 9)) AS center",
+    );
     match res.result.records[0].get("center") {
         Some(Value::Array(elems)) => {
-            assert_eq!(elems.len(), 2, "expected [lat, lon] pair, got {elems:?}");
-            let lat = match &elems[0] {
-                Value::Float(v) => *v,
-                other => panic!("lat not float: {other:?}"),
+            assert_eq!(elems.len(), 2);
+            let (Value::Float(lat), Value::Float(lon)) = (&elems[0], &elems[1]) else {
+                panic!("expected [lat, lon] floats, got {elems:?}");
             };
-            let lon = match &elems[1] {
-                Value::Float(v) => *v,
-                other => panic!("lon not float: {other:?}"),
-            };
-            assert!(
-                (lat - 48.8566).abs() < 0.05 && (lon - 2.3522).abs() < 0.05,
-                "cell center drifted: ({lat}, {lon})"
-            );
+            assert!((lat - 48.8566).abs() < 0.05 && (lon - 2.3522).abs() < 0.05);
         }
         other => panic!("expected Array center, got {other:?}"),
     }
@@ -3473,21 +2720,15 @@ fn h3_to_latlng_round_trips_the_cell_center() {
 
 #[test]
 fn h3_ring_k1_returns_self_plus_six_neighbors() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let res = rt
-        .execute_query("SELECT h3_ring(h3_index(48.8566, 2.3522, 9), 1) AS ring")
-        .expect("h3_ring executes");
+    let res = exec(
+        &rt(),
+        "SELECT h3_ring(h3_index(48.8566, 2.3522, 9), 1) AS ring",
+    );
     match res.result.records[0].get("ring") {
         Some(Value::Array(cells)) => {
-            assert_eq!(cells.len(), 7, "k=1 kRing over a hexagon is self + 6");
-            assert!(
-                cells.contains(&Value::UnsignedInteger(617_550_903_642_685_439)),
-                "ring must include the center cell: {cells:?}"
-            );
-            assert!(
-                cells.iter().all(|c| matches!(c, Value::UnsignedInteger(_))),
-                "every ring entry is a u64 cell id"
-            );
+            assert_eq!(cells.len(), 7);
+            assert!(cells.contains(&Value::UnsignedInteger(617_550_903_642_685_439)));
+            assert!(cells.iter().all(|c| matches!(c, Value::UnsignedInteger(_))));
         }
         other => panic!("expected Array ring, got {other:?}"),
     }

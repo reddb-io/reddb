@@ -115,73 +115,16 @@ pub fn infer_dependencies(
 }
 
 fn is_sql_keyword(name: &str) -> bool {
-    matches!(
-        name,
-        "select"
-            | "insert"
-            | "update"
-            | "delete"
-            | "create"
-            | "drop"
-            | "alter"
-            | "table"
-            | "from"
-            | "where"
-            | "set"
-            | "into"
-            | "values"
-            | "join"
-            | "inner"
-            | "outer"
-            | "left"
-            | "right"
-            | "on"
-            | "as"
-            | "and"
-            | "or"
-            | "not"
-            | "null"
-            | "true"
-            | "false"
-            | "if"
-            | "exists"
-            | "column"
-            | "index"
-            | "unique"
-            | "primary"
-            | "key"
-            | "foreign"
-            | "references"
-            | "cascade"
-            | "restrict"
-            | "default"
-            | "constraint"
-            | "add"
-            | "rename"
-            | "to"
-            | "all"
-            | "distinct"
-            | "order"
-            | "by"
-            | "group"
-            | "having"
-            | "limit"
-            | "offset"
-            | "union"
-            | "intersect"
-            | "except"
-            | "with"
-            | "returning"
-            | "in"
-            | "like"
-            | "between"
-            | "is"
-            | "case"
-            | "when"
-            | "then"
-            | "else"
-            | "end"
-    )
+    const KEYWORDS: &[&str] = &[
+        "select", "insert", "update", "delete", "create", "drop", "alter", "table", "from",
+        "where", "set", "into", "values", "join", "inner", "outer", "left", "right", "on", "as",
+        "and", "or", "not", "null", "true", "false", "if", "exists", "column", "index", "unique",
+        "primary", "key", "foreign", "references", "cascade", "restrict", "default", "constraint",
+        "add", "rename", "to", "all", "distinct", "order", "by", "group", "having", "limit",
+        "offset", "union", "intersect", "except", "with", "returning", "in", "like", "between",
+        "is", "case", "when", "then", "else", "end",
+    ];
+    KEYWORDS.contains(&name)
 }
 
 #[cfg(test)]
@@ -189,65 +132,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_from_clause() {
-        let cols = referenced_collections("SELECT * FROM users WHERE id = 1");
-        assert!(cols.contains("users"));
+    fn referenced_collections_extracts_targets_and_filters_keywords_and_system() {
+        for (sql, expected, absent) in [
+            ("SELECT * FROM users WHERE id = 1", Some("users"), None),
+            ("UPDATE users SET email = lower(email)", Some("users"), None),
+            ("INSERT INTO profiles (user_id) VALUES (1)", Some("profiles"), None),
+            ("SELECT * FROM red.migration.definitions", None, Some("red.migration.definitions")),
+            ("CREATE TABLE users (id INT)", Some("users"), Some("create")),
+        ] {
+            let cols = referenced_collections(sql);
+            if let Some(present) = expected {
+                assert!(cols.contains(present), "{sql}");
+            }
+            if let Some(excluded) = absent {
+                assert!(!cols.contains(excluded), "{sql}");
+            }
+        }
     }
 
     #[test]
-    fn extracts_update_target() {
-        let cols = referenced_collections("UPDATE users SET email = lower(email)");
-        assert!(cols.contains("users"));
-    }
-
-    #[test]
-    fn extracts_insert_into() {
-        let cols = referenced_collections("INSERT INTO profiles (user_id) VALUES (1)");
-        assert!(cols.contains("profiles"));
-    }
-
-    #[test]
-    fn excludes_system_collections() {
-        let cols = referenced_collections("SELECT * FROM red.migration.definitions");
-        assert!(!cols.contains("red.migration.definitions"));
-    }
-
-    #[test]
-    fn excludes_sql_keywords() {
-        let cols = referenced_collections("CREATE TABLE users (id INT)");
-        // "users" should be captured (after TABLE keyword), "create" should not
-        assert!(cols.contains("users"));
-        assert!(!cols.contains("create"));
-    }
-
-    #[test]
-    fn infers_unambiguous_dep() {
-        let existing = vec![(
+    fn infers_unambiguous_and_skips_ambiguous_deps() {
+        let single = vec![(
             "add_email".to_string(),
             "ALTER TABLE users ADD COLUMN email TEXT".to_string(),
         )];
         let edges = infer_dependencies(
             "add_email_index",
             "CREATE INDEX idx_email ON users (email)",
-            &existing,
+            &single,
         );
         assert!(edges.contains(&("add_email_index".to_string(), "add_email".to_string())));
-    }
 
-    #[test]
-    fn skips_ambiguous_dep() {
-        let existing = vec![
-            (
-                "mig_a".to_string(),
-                "ALTER TABLE users ADD COLUMN a INT".to_string(),
-            ),
-            (
-                "mig_b".to_string(),
-                "ALTER TABLE users ADD COLUMN b INT".to_string(),
-            ),
+        let ambiguous = vec![
+            ("mig_a".to_string(), "ALTER TABLE users ADD COLUMN a INT".to_string()),
+            ("mig_b".to_string(), "ALTER TABLE users ADD COLUMN b INT".to_string()),
         ];
-        // Two migrations touch "users" → ambiguous → no inferred edge
-        let edges = infer_dependencies("mig_c", "UPDATE users SET a = 1", &existing);
-        assert!(edges.is_empty());
+        assert!(infer_dependencies("mig_c", "UPDATE users SET a = 1", &ambiguous).is_empty());
     }
 }

@@ -160,19 +160,16 @@ impl RedDBServer {
             return json_error(500, err);
         }
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("name".to_string(), JsonValue::String(name));
-        object.insert(
-            "status".to_string(),
-            JsonValue::String(STATUS_INSTALLED.into()),
-        );
-        object.insert(
-            "cache_dir".to_string(),
-            JsonValue::String(model_dir.display().to_string()),
-        );
-        object.insert("manifest".to_string(), manifest_to_json(&manifest));
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "name": name,
+                "status": STATUS_INSTALLED,
+                "cache_dir": model_dir.display().to_string(),
+                "manifest": manifest_to_json(&manifest),
+            }),
+        )
     }
 
     /// GET /ai/models/{name}/cache — inspect installed/missing/unhealthy.
@@ -192,27 +189,21 @@ impl RedDBServer {
         let model_dir = cache_root.join(&name);
 
         let report = inspect_cache(&model_dir);
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("name".to_string(), JsonValue::String(name));
-        object.insert(
-            "status".to_string(),
-            JsonValue::String(report.status.to_string()),
-        );
-        object.insert(
-            "cache_dir".to_string(),
-            JsonValue::String(model_dir.display().to_string()),
-        );
+        let JsonValue::Object(mut object) = crate::json!({
+            "ok": true,
+            "name": name,
+            "status": report.status,
+            "cache_dir": model_dir.display().to_string(),
+            "footprint_bytes": report.footprint_bytes as f64,
+        }) else {
+            unreachable!()
+        };
         if let Some(manifest) = report.manifest {
             object.insert("manifest".to_string(), manifest_to_json(&manifest));
         }
         if let Some(detail) = report.detail {
             object.insert("detail".to_string(), JsonValue::String(detail));
         }
-        object.insert(
-            "footprint_bytes".to_string(),
-            JsonValue::Number(report.footprint_bytes as f64),
-        );
         json_response(200, JsonValue::Object(object))
     }
 
@@ -245,15 +236,15 @@ impl RedDBServer {
             return json_error(500, err);
         }
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("name".to_string(), JsonValue::String(name));
-        object.insert("removed".to_string(), JsonValue::Bool(removed));
-        object.insert(
-            "status".to_string(),
-            JsonValue::String(STATUS_REGISTERED.into()),
-        );
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "name": name,
+                "removed": removed,
+                "status": STATUS_REGISTERED,
+            }),
+        )
     }
 
     /// Resolve provider credentials for a pull request, when the

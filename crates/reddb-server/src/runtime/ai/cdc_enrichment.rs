@@ -201,7 +201,7 @@ impl CdcEnrichmentConsumer {
                 self.cursor = event.lsn;
             }
             if let Some(policy) = rt.collection_embed_policy(&event.collection) {
-                if change_touches_embed_fields(event, &policy)
+                if change_touches_fields(event, &policy.fields)
                     && self.enqueue(
                         event.collection.clone(),
                         event.entity_id,
@@ -212,7 +212,7 @@ impl CdcEnrichmentConsumer {
                 }
             }
             if let Some(policy) = rt.collection_vision_policy(&event.collection) {
-                if change_touches_vision_field(event, &policy)
+                if change_touches_fields(event, std::slice::from_ref(&policy.image_field))
                     && self.enqueue(
                         event.collection.clone(),
                         event.entity_id,
@@ -222,13 +222,8 @@ impl CdcEnrichmentConsumer {
                     stats.ingested += 1;
                 }
             }
-            // Re-moderation rides the same lane, but only quarantine-pending
-            // rows are eligible: the synchronous gate already screened
-            // everything that committed clean, so a normal insert/update
-            // must NOT be re-screened here. We gate on the row actually
-            // carrying the pending marker (see `row_is_moderation_pending`).
             if let Some(policy) = rt.collection_moderate_policy(&event.collection) {
-                if change_touches_moderate_fields(event, &policy)
+                if change_touches_fields(event, &policy.fields)
                     && rt.row_is_moderation_pending(&event.collection, event.entity_id)
                     && self.enqueue(
                         event.collection.clone(),
@@ -321,75 +316,19 @@ impl CdcEnrichmentConsumer {
     }
 }
 
-/// Whether a change event should (re)enrich the row under `policy`.
+/// Whether a change event should (re)enrich/vision/moderate a row for `fields`.
 ///
-/// Inserts always enrich. Updates enrich when the damage vector intersects
-/// the declared embed fields, or when no damage vector is available (the
-/// emitter didn't compute one — enrich conservatively). Deletes/refreshes
-/// never enrich.
-fn change_touches_embed_fields(
+/// Inserts always qualify; updates qualify when any declared field changed
+/// (or no damage vector is available, so we act conservatively). Consumer
+/// write-backs only touch derived/marker columns and never re-trigger loops.
+fn change_touches_fields(
     event: &crate::replication::cdc::ChangeEvent,
-    policy: &EmbedPolicy,
+    fields: &[String],
 ) -> bool {
     match event.operation {
         ChangeOperation::Insert => true,
         ChangeOperation::Update => match &event.changed_columns {
-            Some(columns) => columns
-                .iter()
-                .any(|column| policy.fields.iter().any(|field| field == column)),
-            None => true,
-        },
-        ChangeOperation::Delete
-        | ChangeOperation::Refresh
-        | ChangeOperation::Transaction
-        | ChangeOperation::CreateKv
-        | ChangeOperation::CreateTenantTable => false,
-    }
-}
-
-/// Whether a change event should (re)run vision over the row under
-/// `policy`. Inserts always run. Updates run only when the declared
-/// image-reference field changed (or no damage vector is available, so we
-/// run conservatively). Crucially, an update that only touched the derived
-/// detections field — the consumer's own write-back — does NOT match,
-/// because that field is not the image-reference field, so vision never
-/// re-triggers itself into a loop. Deletes/refreshes never run.
-fn change_touches_vision_field(
-    event: &crate::replication::cdc::ChangeEvent,
-    policy: &VisionPolicy,
-) -> bool {
-    match event.operation {
-        ChangeOperation::Insert => true,
-        ChangeOperation::Update => match &event.changed_columns {
-            Some(columns) => columns.iter().any(|column| column == &policy.image_field),
-            None => true,
-        },
-        ChangeOperation::Delete
-        | ChangeOperation::Refresh
-        | ChangeOperation::Transaction
-        | ChangeOperation::CreateKv
-        | ChangeOperation::CreateTenantTable => false,
-    }
-}
-
-/// Whether a change event should (re)moderate the row under `policy`.
-///
-/// Inserts always qualify; updates qualify when a declared moderated field
-/// changed (or no damage vector is available, so we screen conservatively).
-/// Crucially the consumer's own write-backs — clearing the pending marker
-/// or stamping a reject — touch only [`MODERATION_STATUS_FIELD`], never a
-/// declared field, so re-moderation never re-triggers itself into a loop.
-/// Deletes/refreshes never qualify.
-fn change_touches_moderate_fields(
-    event: &crate::replication::cdc::ChangeEvent,
-    policy: &ModeratePolicy,
-) -> bool {
-    match event.operation {
-        ChangeOperation::Insert => true,
-        ChangeOperation::Update => match &event.changed_columns {
-            Some(columns) => columns
-                .iter()
-                .any(|column| policy.fields.iter().any(|field| field == column)),
+            Some(columns) => columns.iter().any(|c| fields.iter().any(|f| f == c)),
             None => true,
         },
         ChangeOperation::Delete
@@ -829,20 +768,7 @@ fn combine_moderate_text(fields: &[(String, Value)], declared: &[String]) -> Str
 /// `EntityData`. Empty when the entity is not a row or no declared field
 /// holds non-empty text.
 fn combine_moderate_text_named(data: &EntityData, declared: &[String]) -> String {
-    let EntityData::Row(row) = data else {
-        return String::new();
-    };
-    let Some(named) = row.named.as_ref() else {
-        return String::new();
-    };
-    let parts: Vec<String> = declared
-        .iter()
-        .filter_map(|field| match named.get(field) {
-            Some(Value::Text(t)) if !t.is_empty() => Some(t.to_string()),
-            _ => None,
-        })
-        .collect();
-    parts.join(" ")
+    combine_embed_text(data, declared).unwrap_or_default()
 }
 
 /// Stamp the reserved moderation marker onto a pre-commit row's field list,

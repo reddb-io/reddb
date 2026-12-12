@@ -6,7 +6,7 @@
 use std::io::BufRead;
 use std::time::Duration;
 
-use crate::json::{parse_json, Map, Value as JsonValue};
+use crate::json::{parse_json, Value as JsonValue};
 use crate::{RedDBError, RedDBResult};
 
 /// Shared HTTP helper for every outbound AI provider call. Centralises
@@ -188,55 +188,68 @@ pub struct AnthropicChatRequest {
     pub chat: AiChatRequest,
 }
 
+fn post_json_checked(
+    url: &str,
+    api_key: &str,
+    extra_headers: &[(&str, &str)],
+    payload: String,
+    timeout_secs: u64,
+    transport_label: &str,
+    failure_label: &str,
+    fallback_raw_body: bool,
+) -> RedDBResult<String> {
+    let (status, body) = http_post_json(url, api_key, extra_headers, payload, timeout_secs)
+        .map_err(|err| RedDBError::Query(format!("{transport_label}: {err}")))?;
+    if !(200..300).contains(&status) {
+        let message = provider_error_message(&body).unwrap_or_else(|| {
+            if fallback_raw_body && !body.trim().is_empty() {
+                body.clone()
+            } else {
+                failure_label.to_string()
+            }
+        });
+        return Err(RedDBError::Query(format!(
+            "{failure_label} (status {status}): {message}"
+        )));
+    }
+    Ok(body)
+}
+
 #[deprecated(
     since = "1.0.0",
     note = "use AiBatchClient::embed_batch for embeddings or openai_embeddings_async with AiTransport when token usage metadata is required"
 )]
 pub fn openai_embeddings(request: OpenAiEmbeddingRequest) -> RedDBResult<OpenAiEmbeddingResponse> {
     if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI embedding model cannot be empty".to_string(),
-        ));
+        return Err(RedDBError::Query("OpenAI embedding model cannot be empty".to_string()));
     }
     if request.inputs.is_empty() {
-        return Err(RedDBError::Query(
-            "at least one input is required for embeddings".to_string(),
-        ));
+        return Err(RedDBError::Query("at least one input is required for embeddings".to_string()));
     }
-
     let url = format!("{}/embeddings", request.api_base.trim_end_matches('/'));
-    let payload =
-        build_openai_embedding_payload(&request.model, &request.inputs, request.dimensions);
-
-    let (status, body) = http_post_json(&url, &request.api_key, &[], payload, 90)
-        .map_err(|err| RedDBError::Query(format!("OpenAI transport error: {err}")))?;
-
-    if !(200..300).contains(&status) {
-        let message = openai_error_message(&body)
-            .unwrap_or_else(|| "OpenAI embeddings request failed".to_string());
-        return Err(RedDBError::Query(format!(
-            "OpenAI embeddings request failed (status {status}): {message}"
-        )));
-    }
-
+    let payload = build_openai_embedding_payload(&request.model, &request.inputs, request.dimensions);
+    let body = post_json_checked(
+        &url,
+        &request.api_key,
+        &[],
+        payload,
+        90,
+        "OpenAI transport error",
+        "OpenAI embeddings request failed",
+        false,
+    )?;
     parse_openai_embedding_response(&body)
 }
 
 #[deprecated(since = "1.0.0", note = "use openai_prompt_async with AiTransport")]
 pub fn openai_prompt(request: OpenAiPromptRequest) -> RedDBResult<AiPromptResponse> {
     if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI prompt model cannot be empty".to_string(),
-        ));
+        return Err(RedDBError::Query("OpenAI prompt model cannot be empty".to_string()));
     }
     if request.prompt.trim().is_empty() {
         return Err(RedDBError::Query("prompt cannot be empty".to_string()));
     }
-
-    let url = format!(
-        "{}/chat/completions",
-        request.api_base.trim_end_matches('/')
-    );
+    let url = format!("{}/chat/completions", request.api_base.trim_end_matches('/'));
     let payload = build_openai_prompt_payload(
         &request.model,
         &request.prompt,
@@ -245,37 +258,30 @@ pub fn openai_prompt(request: OpenAiPromptRequest) -> RedDBResult<AiPromptRespon
         request.max_output_tokens,
         false,
     );
-
-    let (status, body) = http_post_json(&url, &request.api_key, &[], payload, 120)
-        .map_err(|err| RedDBError::Query(format!("OpenAI transport error: {err}")))?;
-
-    if !(200..300).contains(&status) {
-        let message = openai_error_message(&body)
-            .unwrap_or_else(|| "OpenAI prompt request failed".to_string());
-        return Err(RedDBError::Query(format!(
-            "OpenAI prompt request failed (status {status}): {message}"
-        )));
-    }
-
+    let body = post_json_checked(
+        &url,
+        &request.api_key,
+        &[],
+        payload,
+        120,
+        "OpenAI transport error",
+        "OpenAI prompt request failed",
+        false,
+    )?;
     parse_openai_prompt_response(&body, &request.model)
 }
 
 #[deprecated(since = "1.0.0", note = "use anthropic_prompt_async with AiTransport")]
 pub fn anthropic_prompt(request: AnthropicPromptRequest) -> RedDBResult<AiPromptResponse> {
     if request.api_key.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "Anthropic API key cannot be empty".to_string(),
-        ));
+        return Err(RedDBError::Query("Anthropic API key cannot be empty".to_string()));
     }
     if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "Anthropic model cannot be empty".to_string(),
-        ));
+        return Err(RedDBError::Query("Anthropic model cannot be empty".to_string()));
     }
     if request.prompt.trim().is_empty() {
         return Err(RedDBError::Query("prompt cannot be empty".to_string()));
     }
-
     let url = format!("{}/messages", request.api_base.trim_end_matches('/'));
     let payload = build_anthropic_prompt_payload(
         &request.model,
@@ -283,26 +289,20 @@ pub fn anthropic_prompt(request: AnthropicPromptRequest) -> RedDBResult<AiPrompt
         request.temperature,
         request.max_output_tokens,
     );
-
-    // Anthropic uses its own `x-api-key` header instead of
-    // `Authorization: Bearer`, so skip the shared helper's default
-    // auth header path — we pass an empty API key and set
-    // `x-api-key` via extra_headers instead.
     let extra = [
         ("x-api-key", request.api_key.as_str()),
         ("anthropic-version", request.anthropic_version.as_str()),
     ];
-    let (status, body) = http_post_json(&url, "", &extra, payload, 120)
-        .map_err(|err| RedDBError::Query(format!("Anthropic transport error: {err}")))?;
-
-    if !(200..300).contains(&status) {
-        let message = anthropic_error_message(&body)
-            .unwrap_or_else(|| "Anthropic prompt request failed".to_string());
-        return Err(RedDBError::Query(format!(
-            "Anthropic prompt request failed (status {status}): {message}"
-        )));
-    }
-
+    let body = post_json_checked(
+        &url,
+        "",
+        &extra,
+        payload,
+        120,
+        "Anthropic transport error",
+        "Anthropic prompt request failed",
+        false,
+    )?;
     parse_anthropic_prompt_response(&body, &request.model)
 }
 
@@ -670,26 +670,21 @@ fn build_openai_embedding_payload(
     inputs: &[String],
     dimensions: Option<usize>,
 ) -> String {
-    let mut object = Map::new();
-    object.insert("model".to_string(), JsonValue::String(model.to_string()));
-    if inputs.len() == 1 {
-        object.insert("input".to_string(), JsonValue::String(inputs[0].clone()));
+    let input = if inputs.len() == 1 {
+        JsonValue::String(inputs[0].clone())
     } else {
-        object.insert(
-            "input".to_string(),
-            JsonValue::Array(inputs.iter().cloned().map(JsonValue::String).collect()),
-        );
-    }
+        JsonValue::Array(inputs.iter().cloned().map(JsonValue::String).collect())
+    };
+    let JsonValue::Object(mut object) = crate::json!({
+        "model": model,
+        "encoding_format": "float",
+    }) else {
+        unreachable!()
+    };
+    object.insert("input".to_string(), input);
     if let Some(dimensions) = dimensions {
-        object.insert(
-            "dimensions".to_string(),
-            JsonValue::Number(dimensions as f64),
-        );
+        object.insert("dimensions".to_string(), JsonValue::Number(dimensions as f64));
     }
-    object.insert(
-        "encoding_format".to_string(),
-        JsonValue::String("float".to_string()),
-    );
     JsonValue::Object(object).to_string_compact()
 }
 
@@ -739,213 +734,131 @@ fn validate_chat_request(model: &str, request: &AiChatRequest) -> RedDBResult<()
 }
 
 fn openai_tool_call_json(call: &AiToolCall) -> JsonValue {
-    let mut function = Map::new();
-    function.insert("name".to_string(), JsonValue::String(call.name.clone()));
-    function.insert(
-        "arguments".to_string(),
-        JsonValue::String(call.arguments.to_string_compact()),
-    );
-
-    let mut object = Map::new();
-    object.insert("id".to_string(), JsonValue::String(call.id.clone()));
-    object.insert(
-        "type".to_string(),
-        JsonValue::String("function".to_string()),
-    );
-    object.insert("function".to_string(), JsonValue::Object(function));
-    JsonValue::Object(object)
+    let arguments = call.arguments.to_string_compact();
+    crate::json!({
+        "id": call.id,
+        "type": "function",
+        "function": crate::json!({ "name": call.name, "arguments": arguments }),
+    })
 }
 
 fn build_openai_chat_payload(model: &str, request: &AiChatRequest) -> String {
-    let mut object = Map::new();
-    object.insert("model".to_string(), JsonValue::String(model.to_string()));
-
-    let messages = request
+    let messages: Vec<JsonValue> = request
         .messages
         .iter()
-        .map(|message| {
-            let mut item = Map::new();
-            match message {
-                AiChatMessage::System(content) => {
-                    item.insert("role".to_string(), JsonValue::String("system".to_string()));
-                    item.insert("content".to_string(), JsonValue::String(content.clone()));
-                }
-                AiChatMessage::User(content) => {
-                    item.insert("role".to_string(), JsonValue::String("user".to_string()));
-                    item.insert("content".to_string(), JsonValue::String(content.clone()));
-                }
-                AiChatMessage::Assistant {
-                    content,
-                    tool_calls,
-                } => {
+        .map(|message| match message {
+            AiChatMessage::System(content) => crate::json!({ "role": "system", "content": content }),
+            AiChatMessage::User(content) => crate::json!({ "role": "user", "content": content }),
+            AiChatMessage::Assistant { content, tool_calls } => {
+                let JsonValue::Object(mut item) =
+                    crate::json!({ "role": "assistant", "content": content })
+                else {
+                    unreachable!()
+                };
+                if !tool_calls.is_empty() {
                     item.insert(
-                        "role".to_string(),
-                        JsonValue::String("assistant".to_string()),
+                        "tool_calls".to_string(),
+                        JsonValue::Array(tool_calls.iter().map(openai_tool_call_json).collect()),
                     );
-                    item.insert(
-                        "content".to_string(),
-                        content
-                            .as_ref()
-                            .map(|value| JsonValue::String(value.clone()))
-                            .unwrap_or(JsonValue::Null),
-                    );
-                    if !tool_calls.is_empty() {
-                        item.insert(
-                            "tool_calls".to_string(),
-                            JsonValue::Array(
-                                tool_calls.iter().map(openai_tool_call_json).collect(),
-                            ),
-                        );
-                    }
                 }
-                AiChatMessage::ToolResult {
-                    call_id, content, ..
-                } => {
-                    item.insert("role".to_string(), JsonValue::String("tool".to_string()));
-                    item.insert(
-                        "tool_call_id".to_string(),
-                        JsonValue::String(call_id.clone()),
-                    );
-                    item.insert("content".to_string(), JsonValue::String(content.clone()));
-                }
+                JsonValue::Object(item)
             }
-            JsonValue::Object(item)
+            AiChatMessage::ToolResult { call_id, content, .. } => {
+                crate::json!({ "role": "tool", "tool_call_id": call_id, "content": content })
+            }
         })
         .collect();
-    object.insert("messages".to_string(), JsonValue::Array(messages));
 
+    let JsonValue::Object(mut object) = crate::json!({ "model": model }) else {
+        unreachable!()
+    };
+    object.insert("messages".to_string(), JsonValue::Array(messages));
     if !request.tools.is_empty() {
         let tools = request
             .tools
             .iter()
             .map(|tool| {
-                let mut function = Map::new();
-                function.insert("name".to_string(), JsonValue::String(tool.name.clone()));
-                function.insert(
-                    "description".to_string(),
-                    JsonValue::String(tool.description.clone()),
-                );
-                function.insert("parameters".to_string(), tool.input_schema.clone());
-                let mut item = Map::new();
-                item.insert(
-                    "type".to_string(),
-                    JsonValue::String("function".to_string()),
-                );
-                item.insert("function".to_string(), JsonValue::Object(function));
-                JsonValue::Object(item)
+                crate::json!({
+                    "type": "function",
+                    "function": crate::json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.input_schema,
+                    }),
+                })
             })
             .collect();
         object.insert("tools".to_string(), JsonValue::Array(tools));
-        object.insert(
-            "tool_choice".to_string(),
-            JsonValue::String("auto".to_string()),
-        );
+        object.insert("tool_choice".to_string(), JsonValue::String("auto".to_string()));
     }
     if let Some(temperature) = request.temperature {
-        object.insert(
-            "temperature".to_string(),
-            JsonValue::Number(temperature as f64),
-        );
+        object.insert("temperature".to_string(), JsonValue::Number(temperature as f64));
     }
     if let Some(seed) = request.seed {
         object.insert("seed".to_string(), JsonValue::Number(seed as f64));
     }
     if let Some(max_output_tokens) = request.max_output_tokens {
-        object.insert(
-            "max_tokens".to_string(),
-            JsonValue::Number(max_output_tokens as f64),
-        );
+        object.insert("max_tokens".to_string(), JsonValue::Number(max_output_tokens as f64));
     }
     JsonValue::Object(object).to_string_compact()
 }
 
 fn anthropic_text_block(text: &str) -> JsonValue {
-    let mut block = Map::new();
-    block.insert("type".to_string(), JsonValue::String("text".to_string()));
-    block.insert("text".to_string(), JsonValue::String(text.to_string()));
-    JsonValue::Object(block)
+    crate::json!({ "type": "text", "text": text })
 }
 
 fn build_anthropic_chat_payload(model: &str, request: &AiChatRequest) -> String {
-    let mut object = Map::new();
-    object.insert("model".to_string(), JsonValue::String(model.to_string()));
-    object.insert(
-        "max_tokens".to_string(),
-        JsonValue::Number(request.max_output_tokens.unwrap_or(512) as f64),
-    );
-
-    let systems = request
+    let JsonValue::Object(mut object) = crate::json!({
+        "model": model,
+        "max_tokens": request.max_output_tokens.unwrap_or(512),
+    }) else {
+        unreachable!()
+    };
+    let systems: Vec<&str> = request
         .messages
         .iter()
-        .filter_map(|message| match message {
+        .filter_map(|m| match m {
             AiChatMessage::System(content) => Some(content.as_str()),
             _ => None,
         })
-        .collect::<Vec<_>>();
+        .collect();
     if !systems.is_empty() {
-        object.insert(
-            "system".to_string(),
-            JsonValue::String(systems.join("\n\n")),
-        );
+        object.insert("system".to_string(), JsonValue::String(systems.join("\n\n")));
     }
 
-    let messages = request
+    let messages: Vec<JsonValue> = request
         .messages
         .iter()
-        .filter_map(|message| {
-            let mut item = Map::new();
-            match message {
-                AiChatMessage::System(_) => return None,
-                AiChatMessage::User(content) => {
-                    item.insert("role".to_string(), JsonValue::String("user".to_string()));
-                    item.insert("content".to_string(), JsonValue::String(content.clone()));
+        .filter_map(|message| match message {
+            AiChatMessage::System(_) => None,
+            AiChatMessage::User(content) => Some(crate::json!({ "role": "user", "content": content })),
+            AiChatMessage::Assistant { content, tool_calls } => {
+                let mut blocks = Vec::new();
+                if let Some(text) = content.as_deref().filter(|v| !v.is_empty()) {
+                    blocks.push(anthropic_text_block(text));
                 }
-                AiChatMessage::Assistant {
-                    content,
-                    tool_calls,
-                } => {
-                    item.insert(
-                        "role".to_string(),
-                        JsonValue::String("assistant".to_string()),
-                    );
-                    let mut blocks = Vec::new();
-                    if let Some(content) = content.as_deref().filter(|value| !value.is_empty()) {
-                        blocks.push(anthropic_text_block(content));
-                    }
-                    for call in tool_calls {
-                        let mut block = Map::new();
-                        block.insert(
-                            "type".to_string(),
-                            JsonValue::String("tool_use".to_string()),
-                        );
-                        block.insert("id".to_string(), JsonValue::String(call.id.clone()));
-                        block.insert("name".to_string(), JsonValue::String(call.name.clone()));
-                        block.insert("input".to_string(), call.arguments.clone());
-                        blocks.push(JsonValue::Object(block));
-                    }
-                    item.insert("content".to_string(), JsonValue::Array(blocks));
+                for call in tool_calls {
+                    blocks.push(crate::json!({
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.name,
+                        "input": call.arguments,
+                    }));
                 }
-                AiChatMessage::ToolResult {
-                    call_id, content, ..
-                } => {
-                    item.insert("role".to_string(), JsonValue::String("user".to_string()));
-                    let mut block = Map::new();
-                    block.insert(
-                        "type".to_string(),
-                        JsonValue::String("tool_result".to_string()),
-                    );
-                    block.insert(
-                        "tool_use_id".to_string(),
-                        JsonValue::String(call_id.clone()),
-                    );
-                    block.insert("content".to_string(), JsonValue::String(content.clone()));
-                    item.insert(
-                        "content".to_string(),
-                        JsonValue::Array(vec![JsonValue::Object(block)]),
-                    );
-                }
+                let JsonValue::Object(mut item) = crate::json!({ "role": "assistant" }) else {
+                    unreachable!()
+                };
+                item.insert("content".to_string(), JsonValue::Array(blocks));
+                Some(JsonValue::Object(item))
             }
-            Some(JsonValue::Object(item))
+            AiChatMessage::ToolResult { call_id, content, .. } => Some(crate::json!({
+                "role": "user",
+                "content": vec![crate::json!({
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "content": content,
+                })],
+            })),
         })
         .collect();
     object.insert("messages".to_string(), JsonValue::Array(messages));
@@ -955,23 +868,17 @@ fn build_anthropic_chat_payload(model: &str, request: &AiChatRequest) -> String 
             .tools
             .iter()
             .map(|tool| {
-                let mut item = Map::new();
-                item.insert("name".to_string(), JsonValue::String(tool.name.clone()));
-                item.insert(
-                    "description".to_string(),
-                    JsonValue::String(tool.description.clone()),
-                );
-                item.insert("input_schema".to_string(), tool.input_schema.clone());
-                JsonValue::Object(item)
+                crate::json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema,
+                })
             })
             .collect();
         object.insert("tools".to_string(), JsonValue::Array(tools));
     }
     if let Some(temperature) = request.temperature {
-        object.insert(
-            "temperature".to_string(),
-            JsonValue::Number(temperature as f64),
-        );
+        object.insert("temperature".to_string(), JsonValue::Number(temperature as f64));
     }
     JsonValue::Object(object).to_string_compact()
 }
@@ -984,42 +891,25 @@ fn build_openai_prompt_payload(
     max_output_tokens: Option<usize>,
     stream: bool,
 ) -> String {
-    let mut object = Map::new();
-    object.insert("model".to_string(), JsonValue::String(model.to_string()));
-
-    let mut message = Map::new();
-    message.insert("role".to_string(), JsonValue::String("user".to_string()));
-    message.insert("content".to_string(), JsonValue::String(prompt.to_string()));
-    object.insert(
-        "messages".to_string(),
-        JsonValue::Array(vec![JsonValue::Object(message)]),
-    );
-
+    let JsonValue::Object(mut object) = crate::json!({
+        "model": model,
+        "messages": vec![crate::json!({ "role": "user", "content": prompt })],
+    }) else {
+        unreachable!()
+    };
     if let Some(temperature) = temperature {
-        object.insert(
-            "temperature".to_string(),
-            JsonValue::Number(temperature as f64),
-        );
+        object.insert("temperature".to_string(), JsonValue::Number(temperature as f64));
     }
-
     if let Some(seed) = seed {
         object.insert("seed".to_string(), JsonValue::Number(seed as f64));
     }
-
     if let Some(max_output_tokens) = max_output_tokens {
-        object.insert(
-            "max_tokens".to_string(),
-            JsonValue::Number(max_output_tokens as f64),
-        );
+        object.insert("max_tokens".to_string(), JsonValue::Number(max_output_tokens as f64));
     }
-
     if stream {
         object.insert("stream".to_string(), JsonValue::Bool(true));
-        let mut options = Map::new();
-        options.insert("include_usage".to_string(), JsonValue::Bool(true));
-        object.insert("stream_options".to_string(), JsonValue::Object(options));
+        object.insert("stream_options".to_string(), crate::json!({ "include_usage": true }));
     }
-
     JsonValue::Object(object).to_string_compact()
 }
 
@@ -1029,28 +919,16 @@ fn build_anthropic_prompt_payload(
     temperature: Option<f32>,
     max_output_tokens: Option<usize>,
 ) -> String {
-    let mut object = Map::new();
-    object.insert("model".to_string(), JsonValue::String(model.to_string()));
-    object.insert(
-        "max_tokens".to_string(),
-        JsonValue::Number(max_output_tokens.unwrap_or(512) as f64),
-    );
-
-    let mut message = Map::new();
-    message.insert("role".to_string(), JsonValue::String("user".to_string()));
-    message.insert("content".to_string(), JsonValue::String(prompt.to_string()));
-    object.insert(
-        "messages".to_string(),
-        JsonValue::Array(vec![JsonValue::Object(message)]),
-    );
-
+    let JsonValue::Object(mut object) = crate::json!({
+        "model": model,
+        "max_tokens": max_output_tokens.unwrap_or(512),
+        "messages": vec![crate::json!({ "role": "user", "content": prompt })],
+    }) else {
+        unreachable!()
+    };
     if let Some(temperature) = temperature {
-        object.insert(
-            "temperature".to_string(),
-            JsonValue::Number(temperature as f64),
-        );
+        object.insert("temperature".to_string(), JsonValue::Number(temperature as f64));
     }
-
     JsonValue::Object(object).to_string_compact()
 }
 
@@ -1573,13 +1451,47 @@ fn parse_openai_embedding_response(body: &str) -> RedDBResult<OpenAiEmbeddingRes
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
 
-    fn object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
-        let mut map = Map::new();
-        for (key, value) in entries {
-            map.insert(key.to_string(), value);
+    fn parse_payload(payload: &str) -> JsonValue {
+        JsonValue::from(parse_json(payload).expect("valid JSON"))
+    }
+
+    fn kv_map<'a>(
+        entries: &'a [(&'a str, &'a str)],
+    ) -> impl Fn(&str) -> crate::RedDBResult<Option<String>> + 'a {
+        move |key| {
+            Ok(entries
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_string()))
         }
-        JsonValue::Object(map)
+    }
+
+    fn empty_kv(_: &str) -> crate::RedDBResult<Option<String>> {
+        Ok(None)
+    }
+
+    fn with_env(name: &str, value: &str, f: impl FnOnce()) {
+        std::env::set_var(name, value);
+        f();
+        std::env::remove_var(name);
+    }
+
+    fn compat_chat_req(api_base: &str, api_key: &str, model: &str, prompt: &str) -> OpenAiCompatChatRequest {
+        OpenAiCompatChatRequest {
+            api_base: api_base.to_string(),
+            api_key: api_key.to_string(),
+            model: model.to_string(),
+            prompt: prompt.to_string(),
+            temperature: None,
+            seed: None,
+            max_output_tokens: None,
+            extra_headers: vec![],
+        }
     }
 
     fn chat_fixture() -> AiChatRequest {
@@ -1592,10 +1504,7 @@ mod tests {
                     tool_calls: vec![AiToolCall {
                         id: "call_1".to_string(),
                         name: "reddb_find_field".to_string(),
-                        arguments: object(vec![(
-                            "field",
-                            JsonValue::String("passport_number".to_string()),
-                        )]),
+                        arguments: crate::json!({ "field": "passport_number" }),
                     }],
                 },
                 AiChatMessage::ToolResult {
@@ -1607,7 +1516,7 @@ mod tests {
             tools: vec![AiToolDefinition {
                 name: "reddb_find_field".to_string(),
                 description: "Find a visible field".to_string(),
-                input_schema: object(vec![("type", JsonValue::String("object".to_string()))]),
+                input_schema: crate::json!({ "type": "object" }),
             }],
             temperature: Some(0.0),
             seed: Some(7),
@@ -1617,63 +1526,23 @@ mod tests {
 
     #[test]
     fn openai_chat_uses_native_tool_wire_contract() {
-        let payload = build_openai_chat_payload("gpt-test", &chat_fixture());
-        let json = JsonValue::from(parse_json(&payload).expect("payload JSON"));
-
+        let json = parse_payload(&build_openai_chat_payload("gpt-test", &chat_fixture()));
+        let messages = json["messages"].as_array().expect("messages");
         assert_eq!(
-            json.get("messages")
-                .and_then(JsonValue::as_array)
-                .and_then(|messages| messages.get(2))
-                .and_then(|message| message.get("tool_calls"))
-                .and_then(JsonValue::as_array)
-                .and_then(|calls| calls.first())
-                .and_then(|call| call.get("function"))
-                .and_then(|function| function.get("name"))
-                .and_then(JsonValue::as_str),
+            messages[2]["tool_calls"].as_array().unwrap()[0]["function"]["name"].as_str(),
             Some("reddb_find_field")
         );
-        assert_eq!(
-            json.get("messages")
-                .and_then(JsonValue::as_array)
-                .and_then(|messages| messages.get(3))
-                .and_then(|message| message.get("tool_call_id"))
-                .and_then(JsonValue::as_str),
-            Some("call_1")
-        );
-        assert!(json.get("tools").and_then(JsonValue::as_array).is_some());
+        assert_eq!(messages[3]["tool_call_id"].as_str(), Some("call_1"));
+        assert!(json["tools"].as_array().is_some());
     }
 
     #[test]
     fn anthropic_chat_uses_native_tool_wire_contract() {
-        let payload = build_anthropic_chat_payload("claude-test", &chat_fixture());
-        let json = JsonValue::from(parse_json(&payload).expect("payload JSON"));
-
-        assert_eq!(
-            json.get("system").and_then(JsonValue::as_str),
-            Some("system policy")
-        );
-        let messages = json
-            .get("messages")
-            .and_then(JsonValue::as_array)
-            .expect("messages");
-        assert_eq!(
-            messages[1]
-                .get("content")
-                .and_then(JsonValue::as_array)
-                .and_then(|content| content.first())
-                .and_then(|block| block.get("type"))
-                .and_then(JsonValue::as_str),
-            Some("tool_use")
-        );
-        assert_eq!(
-            messages[2]
-                .get("content")
-                .and_then(JsonValue::as_array)
-                .and_then(|content| content.first())
-                .and_then(|block| block.get("tool_use_id"))
-                .and_then(JsonValue::as_str),
-            Some("call_1")
-        );
+        let json = parse_payload(&build_anthropic_chat_payload("claude-test", &chat_fixture()));
+        assert_eq!(json["system"].as_str(), Some("system policy"));
+        let messages = json["messages"].as_array().expect("messages");
+        assert_eq!(messages[1]["content"].as_array().unwrap()[0]["type"].as_str(), Some("tool_use"));
+        assert_eq!(messages[2]["content"].as_array().unwrap()[0]["tool_use_id"].as_str(), Some("call_1"));
     }
 
     #[test]
@@ -1683,38 +1552,24 @@ mod tests {
             "fallback",
         )
         .expect("OpenAI response");
-        assert_eq!(openai.tool_calls[0].name, "reddb_final_query");
-        assert_eq!(openai.total_tokens, Some(14));
+        assert_eq!((openai.tool_calls[0].name.as_str(), openai.total_tokens), ("reddb_final_query", Some(14)));
 
         let anthropic = parse_anthropic_chat_response(
             r#"{"model":"claude-test","content":[{"type":"tool_use","id":"tool_2","name":"reddb_query","input":{"sql":"SELECT 1","params":[],"purpose":"inspect"}}],"stop_reason":"tool_use","usage":{"input_tokens":8,"output_tokens":3}}"#,
             "fallback",
         )
         .expect("Anthropic response");
-        assert_eq!(anthropic.tool_calls[0].id, "tool_2");
-        assert_eq!(anthropic.total_tokens, Some(11));
+        assert_eq!((anthropic.tool_calls[0].id.as_str(), anthropic.total_tokens), ("tool_2", Some(11)));
     }
 
     #[test]
     fn parse_openai_embedding_response_extracts_vectors() {
-        let body = r#"{
-          "object":"list",
-          "data":[
-            {"object":"embedding","index":1,"embedding":[0.3,0.4]},
-            {"object":"embedding","index":0,"embedding":[0.1,0.2]}
-          ],
-          "model":"text-embedding-3-small",
-          "usage":{"prompt_tokens":12,"total_tokens":12}
-        }"#;
-
+        let body = r#"{"object":"list","data":[{"object":"embedding","index":1,"embedding":[0.3,0.4]},{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":12,"total_tokens":12}}"#;
         let result = parse_openai_embedding_response(body).expect("response should parse");
         assert_eq!(result.provider, "openai");
         assert_eq!(result.model, "text-embedding-3-small");
-        assert_eq!(result.embeddings.len(), 2);
-        assert_eq!(result.embeddings[0], vec![0.1, 0.2]);
-        assert_eq!(result.embeddings[1], vec![0.3, 0.4]);
-        assert_eq!(result.prompt_tokens, Some(12));
-        assert_eq!(result.total_tokens, Some(12));
+        assert_eq!(result.embeddings, vec![vec![0.1, 0.2], vec![0.3, 0.4]]);
+        assert_eq!((result.prompt_tokens, result.total_tokens), (Some(12), Some(12)));
     }
 
     #[test]
@@ -1725,322 +1580,158 @@ mod tests {
 
     #[test]
     fn parse_openai_prompt_response_extracts_text_and_usage() {
-        let body = r#"{
-          "id":"chatcmpl_1",
-          "object":"chat.completion",
-          "model":"gpt-4.1-mini",
-          "choices":[
-            {
-              "index":0,
-              "finish_reason":"stop",
-              "message":{"role":"assistant","content":"Resumo pronto."}
-            }
-          ],
-          "usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}
-        }"#;
-
-        let parsed =
-            parse_openai_prompt_response(body, DEFAULT_OPENAI_PROMPT_MODEL).expect("parse");
-        assert_eq!(parsed.provider, "openai");
-        assert_eq!(parsed.model, "gpt-4.1-mini");
-        assert_eq!(parsed.output_text, "Resumo pronto.");
-        assert_eq!(parsed.prompt_tokens, Some(10));
-        assert_eq!(parsed.completion_tokens, Some(4));
-        assert_eq!(parsed.total_tokens, Some(14));
-        assert_eq!(parsed.stop_reason.as_deref(), Some("stop"));
+        let body = r#"{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-4.1-mini","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Resumo pronto."}}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}"#;
+        let p = parse_openai_prompt_response(body, DEFAULT_OPENAI_PROMPT_MODEL).expect("parse");
+        assert_eq!((p.provider, p.model.as_str(), p.output_text.as_str()), ("openai", "gpt-4.1-mini", "Resumo pronto."));
+        assert_eq!((p.prompt_tokens, p.completion_tokens, p.total_tokens), (Some(10), Some(4), Some(14)));
+        assert_eq!(p.stop_reason.as_deref(), Some("stop"));
     }
 
     #[test]
     fn parse_anthropic_prompt_response_extracts_text_and_usage() {
-        let body = r#"{
-          "id":"msg_1",
-          "model":"claude-3-5-haiku-latest",
-          "type":"message",
-          "content":[{"type":"text","text":"Action complete."}],
-          "usage":{"input_tokens":11,"output_tokens":5},
-          "stop_reason":"end_turn"
-        }"#;
-
-        let parsed =
-            parse_anthropic_prompt_response(body, DEFAULT_ANTHROPIC_PROMPT_MODEL).expect("parse");
-        assert_eq!(parsed.provider, "anthropic");
-        assert_eq!(parsed.model, "claude-3-5-haiku-latest");
-        assert_eq!(parsed.output_text, "Action complete.");
-        assert_eq!(parsed.prompt_tokens, Some(11));
-        assert_eq!(parsed.completion_tokens, Some(5));
-        assert_eq!(parsed.total_tokens, Some(16));
-        assert_eq!(parsed.stop_reason.as_deref(), Some("end_turn"));
+        let body = r#"{"id":"msg_1","model":"claude-3-5-haiku-latest","type":"message","content":[{"type":"text","text":"Action complete."}],"usage":{"input_tokens":11,"output_tokens":5},"stop_reason":"end_turn"}"#;
+        let p = parse_anthropic_prompt_response(body, DEFAULT_ANTHROPIC_PROMPT_MODEL).expect("parse");
+        assert_eq!((p.provider, p.model.as_str(), p.output_text.as_str()), ("anthropic", "claude-3-5-haiku-latest", "Action complete."));
+        assert_eq!((p.prompt_tokens, p.completion_tokens, p.total_tokens), (Some(11), Some(5), Some(16)));
+        assert_eq!(p.stop_reason.as_deref(), Some("end_turn"));
     }
 
     #[test]
     fn resolve_api_key_prefers_new_vault_path_over_removed_paths() {
-        let provider = AiProvider::OpenAi;
-        let alias = "vault_unit_alias";
-        let secret_path = ai_api_secret_path(&provider, alias);
-        let removed_legacy = removed_plaintext_config_key(&provider, alias);
-        let removed_vault = removed_vault_api_key_path(&provider, alias);
-
-        let resolved = resolve_api_key(&provider, Some(alias), |key| {
-            if key == secret_path {
-                Ok(Some("vault-key".to_string()))
-            } else if key == removed_legacy || key == removed_vault {
-                Ok(Some("stale-key".to_string()))
-            } else {
-                Ok(None)
-            }
-        })
+        let (provider, alias) = (AiProvider::OpenAi, "vault_unit_alias");
+        let secret = ai_api_secret_path(&provider, alias);
+        let legacy = removed_plaintext_config_key(&provider, alias);
+        let old_vault = removed_vault_api_key_path(&provider, alias);
+        let resolved = resolve_api_key(
+            &provider,
+            Some(alias),
+            kv_map(&[(&secret, "vault-key"), (&legacy, "stale-key"), (&old_vault, "stale-key")]),
+        )
         .expect("resolve");
-
         assert_eq!(resolved, "vault-key");
     }
 
     #[test]
     fn resolve_api_key_rejects_removed_plaintext_config_path() {
         let provider = AiProvider::Custom("cred1745legacy".to_string());
-        let alias = "prod";
-        let removed_legacy = removed_plaintext_config_key(&provider, alias);
-        let new_path = ai_api_secret_path(&provider, alias);
-
-        // Only the removed plaintext config path holds a value: resolution
-        // must reject didactically, naming the new vault path.
-        let err = resolve_api_key(&provider, Some(alias), |key| {
-            if key == removed_legacy {
-                Ok(Some("stale-plaintext-key".to_string()))
-            } else {
-                Ok(None)
-            }
-        })
-        .expect_err("must reject removed path");
-        let msg = err.to_string();
-        assert!(msg.contains(&removed_legacy), "names removed path: {msg}");
-        assert!(msg.contains(&new_path), "names new vault path: {msg}");
+        let removed = removed_plaintext_config_key(&provider, "prod");
+        let new_path = ai_api_secret_path(&provider, "prod");
+        let msg = resolve_api_key(&provider, Some("prod"), kv_map(&[(&removed, "stale-plaintext-key")]))
+            .expect_err("must reject removed path")
+            .to_string();
+        assert!(msg.contains(&removed) && msg.contains(&new_path), "{msg}");
     }
 
     #[test]
     fn resolve_api_key_rejects_removed_vault_api_key_path() {
         let provider = AiProvider::Custom("cred1745oldvault".to_string());
-        let removed_vault = removed_vault_api_key_path(&provider, "default");
+        let removed = removed_vault_api_key_path(&provider, "default");
         let new_path = ai_api_secret_path(&provider, "default");
-
-        let err = resolve_api_key(&provider, None, |key| {
-            if key == removed_vault {
-                Ok(Some("stale-vault-key".to_string()))
-            } else {
-                Ok(None)
-            }
-        })
-        .expect_err("must reject removed vault path");
-        let msg = err.to_string();
-        assert!(msg.contains(&removed_vault), "names removed path: {msg}");
-        assert!(msg.contains(&new_path), "names new vault path: {msg}");
+        let msg = resolve_api_key(&provider, None, kv_map(&[(&removed, "stale-vault-key")]))
+            .expect_err("must reject removed vault path")
+            .to_string();
+        assert!(msg.contains(&removed) && msg.contains(&new_path), "{msg}");
     }
 
     #[test]
     fn resolve_api_key_alias_token_overrides_default_per_request() {
         let provider = AiProvider::OpenAi;
-        let default_path = ai_api_secret_path(&provider, "default");
-        let prod_path = ai_api_secret_path(&provider, "prod");
-        let getter = |key: &str| {
-            if key == default_path {
-                Ok(Some("default-token".to_string()))
-            } else if key == prod_path {
-                Ok(Some("prod-token".to_string()))
-            } else {
-                Ok(None)
-            }
-        };
-        // A request naming the `prod` alias resolves the tenant token; a
-        // request naming no credential resolves the implicit `default`.
-        assert_eq!(
-            resolve_api_key(&provider, Some("prod"), getter).expect("prod"),
-            "prod-token"
-        );
-        assert_eq!(
-            resolve_api_key(&provider, None, getter).expect("default"),
-            "default-token"
-        );
+        let def_p = ai_api_secret_path(&provider, "default");
+        let prod_p = ai_api_secret_path(&provider, "prod");
+        let entries = [(def_p.as_str(), "default-token"), (prod_p.as_str(), "prod-token")];
+        assert_eq!(resolve_api_key(&provider, Some("prod"), kv_map(&entries)).expect("prod"), "prod-token");
+        assert_eq!(resolve_api_key(&provider, None, kv_map(&entries)).expect("default"), "default-token");
     }
 
     #[test]
     fn ai_api_secret_path_uses_providers_tokens_shape() {
-        let path = ai_api_secret_path(&AiProvider::OpenAi, "default");
-        assert_eq!(path, "red.secret.ai.providers.openai.tokens.default");
-        let aliased = ai_api_secret_path(&AiProvider::OpenAi, "Prod");
-        assert_eq!(aliased, "red.secret.ai.providers.openai.tokens.prod");
+        assert_eq!(ai_api_secret_path(&AiProvider::OpenAi, "default"), "red.secret.ai.providers.openai.tokens.default");
+        assert_eq!(ai_api_secret_path(&AiProvider::OpenAi, "Prod"), "red.secret.ai.providers.openai.tokens.prod");
     }
 
     #[test]
     fn resolve_api_key_uses_default_vault_secret_path() {
         let provider = AiProvider::OpenAi;
-        let secret_path = ai_api_secret_path(&provider, "default");
-
-        let resolved = resolve_api_key(&provider, None, |key| {
-            if key == secret_path {
-                Ok(Some("default-vault-key".to_string()))
-            } else {
-                Ok(None)
-            }
-        })
-        .expect("resolve");
-
-        assert_eq!(resolved, "default-vault-key");
+        let path = ai_api_secret_path(&provider, "default");
+        assert_eq!(resolve_api_key(&provider, None, kv_map(&[(&path, "default-vault-key")])).unwrap(), "default-vault-key");
     }
-
-    // Vault-first credential resolution with env fallback (issue #1270).
-    // Each test uses a unique `Custom` provider token so the derived env
-    // var name (`REDDB_<TOKEN>_API_KEY`) is process-unique and the tests
-    // can set/unset env without racing other tests.
 
     #[test]
     fn resolve_api_key_uses_env_when_no_vault_entry() {
         let provider = AiProvider::Custom("cred1270envonly".to_string());
-        let env_name = provider.default_key_env_name();
-        std::env::set_var(&env_name, "env-fallback-key");
-
-        // kv_getter returns nothing → no vault/legacy entry exists.
-        let resolved = resolve_api_key(&provider, None, |_| Ok(None));
-
-        std::env::remove_var(&env_name);
-        assert_eq!(resolved.expect("resolve"), "env-fallback-key");
+        with_env(&provider.default_key_env_name(), "env-fallback-key", || {
+            assert_eq!(resolve_api_key(&provider, None, empty_kv).unwrap(), "env-fallback-key");
+        });
     }
 
     #[test]
     fn resolve_api_key_prefers_vault_over_env() {
         let provider = AiProvider::Custom("cred1270both".to_string());
-        let env_name = provider.default_key_env_name();
-        let secret_path = ai_api_secret_path(&provider, "default");
-        std::env::set_var(&env_name, "env-fallback-key");
-
-        // Both the vault secret and the env var are set; vault wins.
-        let resolved = resolve_api_key(&provider, None, |key| {
-            if key == secret_path {
-                Ok(Some("vault-managed-key".to_string()))
-            } else {
-                Ok(None)
-            }
+        let secret = ai_api_secret_path(&provider, "default");
+        with_env(&provider.default_key_env_name(), "env-fallback-key", || {
+            assert_eq!(resolve_api_key(&provider, None, kv_map(&[(&secret, "vault-managed-key")])).unwrap(), "vault-managed-key");
         });
-
-        std::env::remove_var(&env_name);
-        assert_eq!(resolved.expect("resolve"), "vault-managed-key");
     }
 
     #[test]
     fn resolve_api_key_alias_prefers_vault_over_env() {
         let provider = AiProvider::Custom("cred1270alias".to_string());
-        let alias = "prod";
-        let env_name = provider.alias_key_env_name(alias);
-        let secret_path = ai_api_secret_path(&provider, alias);
-        std::env::set_var(&env_name, "env-alias-key");
-
-        let resolved = resolve_api_key(&provider, Some(alias), |key| {
-            if key == secret_path {
-                Ok(Some("vault-alias-key".to_string()))
-            } else {
-                Ok(None)
-            }
+        let secret = ai_api_secret_path(&provider, "prod");
+        with_env(&provider.alias_key_env_name("prod"), "env-alias-key", || {
+            assert_eq!(resolve_api_key(&provider, Some("prod"), kv_map(&[(&secret, "vault-alias-key")])).unwrap(), "vault-alias-key");
         });
-
-        std::env::remove_var(&env_name);
-        assert_eq!(resolved.expect("resolve"), "vault-alias-key");
     }
 
     #[test]
     fn resolve_api_key_alias_falls_back_to_env_without_vault() {
         let provider = AiProvider::Custom("cred1270aliasenv".to_string());
-        let alias = "prod";
-        let env_name = provider.alias_key_env_name(alias);
-        std::env::set_var(&env_name, "env-alias-key");
-
-        let resolved = resolve_api_key(&provider, Some(alias), |_| Ok(None));
-
-        std::env::remove_var(&env_name);
-        assert_eq!(resolved.expect("resolve"), "env-alias-key");
+        with_env(&provider.alias_key_env_name("prod"), "env-alias-key", || {
+            assert_eq!(resolve_api_key(&provider, Some("prod"), empty_kv).unwrap(), "env-alias-key");
+        });
     }
 
     #[test]
     fn openai_prompt_payload_includes_temperature_and_seed_when_present() {
-        let payload = build_openai_prompt_payload(
-            "gpt-4.1-mini",
-            "hello",
-            Some(0.0),
-            Some(42),
-            Some(128),
-            false,
-        );
-        let parsed = JsonValue::from(parse_json(&payload).expect("valid json"));
-
-        assert_eq!(
-            parsed.get("temperature").and_then(JsonValue::as_f64),
-            Some(0.0)
-        );
-        assert_eq!(parsed.get("seed").and_then(JsonValue::as_u64), Some(42));
-        assert_eq!(
-            parsed.get("max_tokens").and_then(JsonValue::as_u64),
-            Some(128)
-        );
+        let parsed = parse_payload(&build_openai_prompt_payload("gpt-4.1-mini", "hello", Some(0.0), Some(42), Some(128), false));
+        assert_eq!(parsed["temperature"].as_f64(), Some(0.0));
+        assert_eq!(parsed["seed"].as_u64(), Some(42));
+        assert_eq!(parsed["max_tokens"].as_u64(), Some(128));
     }
 
     #[test]
     fn openai_prompt_payload_omits_seed_when_none() {
-        let payload =
-            build_openai_prompt_payload("gpt-4.1-mini", "hello", Some(0.0), None, None, false);
-        let parsed = JsonValue::from(parse_json(&payload).expect("valid json"));
-
-        assert!(parsed.get("seed").is_none());
-        assert!(parsed.get("stream").is_none());
-        assert_eq!(
-            parsed.get("temperature").and_then(JsonValue::as_f64),
-            Some(0.0)
-        );
+        let parsed = parse_payload(&build_openai_prompt_payload("gpt-4.1-mini", "hello", Some(0.0), None, None, false));
+        assert!(parsed.get("seed").is_none() && parsed.get("stream").is_none());
+        assert_eq!(parsed["temperature"].as_f64(), Some(0.0));
     }
 
     #[test]
     fn openai_prompt_payload_default_seed_is_portable_and_matches_audit() {
         use crate::runtime::ai::{determinism_decider, provider_capabilities::Registry};
-
         let applied = determinism_decider::decide(
-            determinism_decider::Inputs {
-                question: "what is the meaning of life?",
-                sources_fingerprint: "abc123",
-            },
+            determinism_decider::Inputs { question: "what is the meaning of life?", sources_fingerprint: "abc123" },
             Registry::default().capabilities("openrouter"),
             determinism_decider::Overrides::default(),
             determinism_decider::Settings::default(),
         );
-        let payload = build_openai_prompt_payload(
+        let parsed = parse_payload(&build_openai_prompt_payload(
             "google/gemini-2.5-flash-lite",
             "hello",
             applied.temperature,
             applied.seed,
             None,
             false,
-        );
-        let parsed = JsonValue::from(parse_json(&payload).expect("valid json"));
-        let seed = parsed
-            .get("seed")
-            .and_then(JsonValue::as_u64)
-            .expect("default seed");
+        ));
+        let seed = parsed["seed"].as_u64().expect("default seed");
         assert!(seed <= i32::MAX as u64);
         assert_eq!(Some(seed), applied.seed);
     }
 
     #[test]
     fn openai_prompt_payload_enables_stream_options() {
-        let payload =
-            build_openai_prompt_payload("gpt-4.1-mini", "hello", Some(0.0), None, None, true);
-        let parsed = JsonValue::from(parse_json(&payload).expect("valid json"));
-
-        assert_eq!(
-            parsed.get("stream").and_then(JsonValue::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            parsed
-                .get("stream_options")
-                .and_then(|value| value.get("include_usage"))
-                .and_then(JsonValue::as_bool),
-            Some(true)
-        );
+        let parsed = parse_payload(&build_openai_prompt_payload("gpt-4.1-mini", "hello", Some(0.0), None, None, true));
+        assert_eq!(parsed["stream"].as_bool(), Some(true));
+        assert_eq!(parsed["stream_options"]["include_usage"].as_bool(), Some(true));
     }
 
     #[test]
@@ -2052,66 +1743,42 @@ mod tests {
             "data: [DONE]\n\n",
         );
         let parsed = parse_openai_streaming_prompt_response(body, "fallback").unwrap();
-
-        assert_eq!(parsed.model, "gpt-test");
-        assert_eq!(parsed.output_text, "login failed");
-        assert_eq!(
-            parsed.output_chunks.as_deref(),
-            Some(["login ".to_string(), "failed".to_string()].as_slice())
-        );
-        assert_eq!(parsed.prompt_tokens, Some(12));
-        assert_eq!(parsed.completion_tokens, Some(2));
-        assert_eq!(parsed.total_tokens, Some(14));
+        assert_eq!((parsed.model.as_str(), parsed.output_text.as_str()), ("gpt-test", "login failed"));
+        assert_eq!(parsed.output_chunks.as_deref(), Some(["login ".to_string(), "failed".to_string()].as_slice()));
+        assert_eq!((parsed.prompt_tokens, parsed.completion_tokens, parsed.total_tokens), (Some(12), Some(2), Some(14)));
         assert_eq!(parsed.stop_reason.as_deref(), Some("stop"));
     }
 
-    #[tokio::test]
-    async fn openai_prompt_async_rejects_empty_model() {
-        let transport = crate::runtime::ai::transport::AiTransport::new(Default::default());
-        let request = OpenAiPromptRequest {
+    fn openai_prompt_req(model: &str, prompt: &str) -> OpenAiPromptRequest {
+        OpenAiPromptRequest {
             api_key: "key".to_string(),
-            model: "  ".to_string(),
-            prompt: "hello".to_string(),
+            model: model.to_string(),
+            prompt: prompt.to_string(),
             temperature: None,
             seed: None,
             max_output_tokens: None,
             api_base: "https://api.openai.com/v1".to_string(),
             stream: false,
-        };
-        let err = openai_prompt_async(&transport, request).await.unwrap_err();
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_prompt_async_rejects_empty_model() {
+        let transport = crate::runtime::ai::transport::AiTransport::new(Default::default());
+        let err = openai_prompt_async(&transport, openai_prompt_req("  ", "hello")).await.unwrap_err();
         assert!(err.to_string().contains("model cannot be empty"));
     }
 
     #[tokio::test]
     async fn openai_prompt_async_rejects_empty_prompt() {
         let transport = crate::runtime::ai::transport::AiTransport::new(Default::default());
-        let request = OpenAiPromptRequest {
-            api_key: "key".to_string(),
-            model: "gpt-4.1-mini".to_string(),
-            prompt: "".to_string(),
-            temperature: None,
-            seed: None,
-            max_output_tokens: None,
-            api_base: "https://api.openai.com/v1".to_string(),
-            stream: false,
-        };
-        let err = openai_prompt_async(&transport, request).await.unwrap_err();
+        let err = openai_prompt_async(&transport, openai_prompt_req("gpt-4.1-mini", "")).await.unwrap_err();
         assert!(err.to_string().contains("prompt cannot be empty"));
     }
 
     // ========================================================================
     // openai-compat client tests (issue gh-516)
-    //
-    // Each test spins up a tiny TCP server, hands its base URL to the
-    // new generic client, and asserts on the captured request +
-    // synthesised response. Tests run in parallel-safe fashion (each
-    // server binds to port 0).
     // ========================================================================
-
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
-    use std::thread;
 
     struct CapturedRequest {
         method: String,
@@ -2121,8 +1788,7 @@ mod tests {
     }
 
     fn parse_http_request(stream: &mut std::net::TcpStream) -> CapturedRequest {
-        let mut buf = [0u8; 8192];
-        let mut data = Vec::new();
+        let (mut buf, mut data) = ([0u8; 8192], Vec::new());
         loop {
             let read = stream.read(&mut buf).unwrap_or(0);
             if read == 0 {
@@ -2133,16 +1799,13 @@ mod tests {
                 let header_len = idx + 4;
                 let header_str = String::from_utf8_lossy(&data[..idx]).to_string();
                 let mut lines = header_str.split("\r\n");
-                let request_line = lines.next().unwrap_or("");
-                let mut parts = request_line.split_whitespace();
+                let mut parts = lines.next().unwrap_or("").split_whitespace();
                 let method = parts.next().unwrap_or("").to_string();
                 let path = parts.next().unwrap_or("").to_string();
-                let mut headers = Vec::new();
-                let mut content_length: usize = 0;
+                let (mut headers, mut content_length) = (Vec::new(), 0usize);
                 for line in lines {
                     if let Some((k, v)) = line.split_once(':') {
-                        let k = k.trim().to_string();
-                        let v = v.trim().to_string();
+                        let (k, v) = (k.trim().to_string(), v.trim().to_string());
                         if k.eq_ignore_ascii_case("content-length") {
                             content_length = v.parse().unwrap_or(0);
                         }
@@ -2156,57 +1819,35 @@ mod tests {
                     }
                     data.extend_from_slice(&buf[..read]);
                 }
-                let body = String::from_utf8_lossy(&data[header_len..header_len + content_length])
-                    .to_string();
-                return CapturedRequest {
-                    method,
-                    path,
-                    headers,
-                    body,
-                };
+                let body = String::from_utf8_lossy(&data[header_len..header_len + content_length]).to_string();
+                return CapturedRequest { method, path, headers, body };
             }
         }
-        CapturedRequest {
-            method: String::new(),
-            path: String::new(),
-            headers: Vec::new(),
-            body: String::new(),
-        }
+        CapturedRequest { method: String::new(), path: String::new(), headers: Vec::new(), body: String::new() }
     }
 
-    /// Spawn a one-shot HTTP server that replies with `(status, body)`
-    /// to a single request, captures it, and returns `(base_url, captured)`.
-    fn spawn_mock(
-        status: u16,
-        response_body: &'static str,
-    ) -> (String, Arc<Mutex<Option<CapturedRequest>>>) {
+    fn spawn_mock(status: u16, response_body: &'static str) -> (String, Arc<Mutex<Option<CapturedRequest>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let captured: Arc<Mutex<Option<CapturedRequest>>> = Arc::new(Mutex::new(None));
+        let captured = Arc::new(Mutex::new(None));
         let captured_clone = Arc::clone(&captured);
         thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let req = parse_http_request(&mut stream);
-                *captured_clone.lock().unwrap() = Some(req);
+                *captured_clone.lock().unwrap() = Some(parse_http_request(&mut stream));
                 let status_line = match status {
-                    200 => "200 OK",
                     400 => "400 Bad Request",
                     401 => "401 Unauthorized",
                     500 => "500 Internal Server Error",
                     _ => "200 OK",
                 };
                 let resp = format!(
-                    "HTTP/1.1 {status_line}\r\n\
-                     Content-Type: application/json\r\n\
-                     Content-Length: {}\r\n\
-                     Connection: close\r\n\r\n{}",
-                    response_body.len(),
-                    response_body
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
                 );
                 let _ = stream.write_all(resp.as_bytes());
             }
         });
-        (format!("http://{}", addr), captured)
+        (format!("http://{addr}"), captured)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2217,10 +1858,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "reddb_gateway_roundtrip_{}_{}.rdb",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_nanos(),
         ));
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path)
@@ -2240,150 +1878,65 @@ mod tests {
             .expect("vault"),
         );
         let server = crate::server::RedDBServer::new(runtime.clone()).with_auth(auth);
-        let embedding_body =
-            r#"{"data":[{"index":0,"embedding":[0.1,0.2]}],"model":"Gateway/Embedding"}"#;
-        for operation in [
-            "prompt",
-            "ask",
-            "http-embeddings",
-            "grpc-embeddings",
-            "batch",
-            "auto-embed",
-        ] {
-            let response_body = if operation == "prompt" {
-                r#"{"choices":[{"message":{"content":"hello"}}],"model":"Gateway/Chat"}"#
-            } else if operation == "ask" {
-                r#"{"choices":[{"message":{"content":"{\"intent\":\"synthesis\",\"query\":null,\"rationale\":\"summarize the matching rows\"}"}}],"model":"Gateway/Chat"}"#
-            } else {
-                embedding_body
+        let embedding_body = r#"{"data":[{"index":0,"embedding":[0.1,0.2]}],"model":"Gateway/Embedding"}"#;
+        for operation in ["prompt", "ask", "http-embeddings", "grpc-embeddings", "batch", "auto-embed"] {
+            let response_body = match operation {
+                "prompt" => r#"{"choices":[{"message":{"content":"hello"}}],"model":"Gateway/Chat"}"#,
+                "ask" => r#"{"choices":[{"message":{"content":"{\"intent\":\"synthesis\",\"query\":null,\"rationale\":\"summarize the matching rows\"}"}}],"model":"Gateway/Chat"}"#,
+                _ => embedding_body,
             };
             let (base, captured) = spawn_mock(200, response_body);
             let endpoint = format!("{base}/Gateway/v1");
             let registration = format!(
                 r#"{{"provider":"red-router","alias":"mine","api_key":"synthetic-gateway-key","endpoint":"{endpoint}","default":true,"model":"Gateway/Chat"}}"#
             );
-            let response = server.handle_ai_credentials(registration.into_bytes());
-            assert_eq!(
-                response.status,
-                200,
-                "{}",
-                String::from_utf8_lossy(&response.body)
-            );
-            assert!(!String::from_utf8_lossy(&response.body).contains("synthetic-gateway-key"));
-            assert_eq!(
-                runtime
-                    .db()
-                    .store()
-                    .get_config("ai.providers.red-router.base_url"),
-                Some(reddb_types::Value::text(endpoint.clone())),
-                "registration must replace the endpoint in red.config"
-            );
-            assert_eq!(
-                runtime
-                    .red_config_entry("ai.providers.red-router.base_url")
-                    .expect("read registered gateway endpoint")
-                    .map(|(value, _)| value),
-                Some(reddb_types::Value::text(endpoint.clone())),
-                "registration must replace the endpoint visible to runtime readers"
-            );
-            assert_eq!(
-                runtime
-                    .red_config_entry("ai.inference.provider")
-                    .expect("read registered gateway provider")
-                    .map(|(value, _)| value),
-                Some(reddb_types::Value::text("red-router")),
-                "registration must select the canonical inference provider key"
-            );
+            let resp = server.handle_ai_credentials(registration.into_bytes());
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            assert!(!String::from_utf8_lossy(&resp.body).contains("synthetic-gateway-key"));
+            assert_eq!(runtime.db().store().get_config("ai.providers.red-router.base_url"), Some(reddb_types::Value::text(endpoint.clone())));
+            assert_eq!(runtime.red_config_entry("ai.providers.red-router.base_url").unwrap().map(|(v, _)| v), Some(reddb_types::Value::text(endpoint.clone())));
+            assert_eq!(runtime.red_config_entry("ai.inference.provider").unwrap().map(|(v, _)| v), Some(reddb_types::Value::text("red-router")));
             match operation {
                 "prompt" => {
-                    let response = server.handle_ai_prompt(br#"{"prompt":"hi"}"#.to_vec());
-                    assert_eq!(
-                        response.status,
-                        200,
-                        "{}",
-                        String::from_utf8_lossy(&response.body)
-                    );
+                    let r = server.handle_ai_prompt(br#"{"prompt":"hi"}"#.to_vec());
+                    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
                 }
                 "ask" => {
-                    let response = server.handle_ai_ask(
-                        br#"{"question":"summarize yesterday","credential":"mine"}"#.to_vec(),
-                    );
-                    assert_eq!(
-                        response.status,
-                        200,
-                        "{}",
-                        String::from_utf8_lossy(&response.body)
-                    );
+                    let r = server.handle_ai_ask(br#"{"question":"summarize yesterday","credential":"mine"}"#.to_vec());
+                    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
                 }
                 "auto-embed" => {
                     runtime.execute_query("INSERT INTO gateway_batch (body) VALUES ('hi') WITH AUTO EMBED (body) USING 'red-router' MODEL 'Gateway/Embedding'").expect("auto embed");
-                    let rows = runtime
-                        .execute_query("SELECT * FROM gateway_batch")
-                        .expect("rows");
-                    assert_eq!(
-                        rows.result.records.len(),
-                        2,
-                        "one row and its embedding vector"
-                    );
+                    assert_eq!(runtime.execute_query("SELECT * FROM gateway_batch").unwrap().result.records.len(), 2);
                 }
                 "http-embeddings" => {
-                    let response = server.handle_ai_embeddings(
-                        br#"{"model":"Gateway/Embedding","input":"hi"}"#.to_vec(),
-                    );
-                    assert_eq!(
-                        response.status,
-                        200,
-                        "{}",
-                        String::from_utf8_lossy(&response.body)
-                    );
+                    let r = server.handle_ai_embeddings(br#"{"model":"Gateway/Embedding","input":"hi"}"#.to_vec());
+                    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
                 }
                 "grpc-embeddings" => {
-                    let payload =
-                        crate::serde_json::json!({"model":"Gateway/Embedding","input":"hi"});
+                    let payload = crate::serde_json::json!({"model":"Gateway/Embedding","input":"hi"});
                     grpc_embeddings(&runtime, &payload).expect("gRPC embedding");
                 }
                 "batch" => {
-                    let connection =
-                        resolve_connection_from_runtime(&AiProvider::RedRouter, None, &runtime)
-                            .expect("connection");
-                    let client =
-                        crate::runtime::ai::batch_client::AiBatchClient::from_runtime(&runtime);
+                    let conn = resolve_connection_from_runtime(&AiProvider::RedRouter, None, &runtime).expect("connection");
+                    let client = crate::runtime::ai::batch_client::AiBatchClient::from_runtime(&runtime);
                     let vectors = client
-                        .embed_batch_at(
-                            &AiProvider::RedRouter,
-                            "Gateway/Embedding",
-                            &connection.api_key,
-                            &connection.api_base,
-                            vec!["hi".to_string()],
-                        )
+                        .embed_batch_at(&AiProvider::RedRouter, "Gateway/Embedding", &conn.api_key, &conn.api_base, vec!["hi".to_string()])
                         .await
                         .expect("batch");
                     assert_eq!(vectors, vec![vec![0.1, 0.2]]);
                 }
                 _ => unreachable!("listed operation"),
             }
-            let request = captured
-                .lock()
-                .expect("capture lock")
-                .take()
-                .expect("request");
-            let suffix = if matches!(operation, "prompt" | "ask") {
-                "chat/completions"
+            let req = captured.lock().unwrap().take().expect("request");
+            let (suffix, model) = if matches!(operation, "prompt" | "ask") {
+                ("chat/completions", "Gateway/Chat")
             } else {
-                "embeddings"
+                ("embeddings", "Gateway/Embedding")
             };
-            assert_eq!(request.path, format!("/Gateway/v1/{suffix}"));
-            assert!(request
-                .headers
-                .iter()
-                .any(|(name, value)| name.eq_ignore_ascii_case("authorization")
-                    && value == "Bearer synthetic-gateway-key"));
-            let model = if matches!(operation, "prompt" | "ask") {
-                "Gateway/Chat"
-            } else {
-                "Gateway/Embedding"
-            };
-            assert!(request.body.contains(model), "{}", request.body);
+            assert_eq!(req.path, format!("/Gateway/v1/{suffix}"));
+            assert!(req.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer synthetic-gateway-key"));
+            assert!(req.body.contains(model), "{}", req.body);
         }
         drop(server);
         drop(runtime);
@@ -2393,74 +1946,36 @@ mod tests {
 
     #[test]
     fn openai_compat_chat_roundtrip_honors_arbitrary_api_base_and_headers() {
-        let body = r#"{
-            "id":"chatcmpl_x",
-            "model":"custom-model",
-            "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"hi"}}],
-            "usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}
-        }"#;
+        let body = r#"{"id":"chatcmpl_x","model":"custom-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}}"#;
         let (base, captured) = spawn_mock(200, body);
-
-        let req = OpenAiCompatChatRequest {
-            api_base: base.clone(),
-            api_key: "sk-test".to_string(),
-            model: "custom-model".to_string(),
-            prompt: "say hi".to_string(),
-            temperature: None,
-            seed: None,
-            max_output_tokens: None,
-            extra_headers: vec![("X-Custom-Tag".to_string(), "abc".to_string())],
-        };
+        let mut req = compat_chat_req(&base, "sk-test", "custom-model", "say hi");
+        req.extra_headers.push(("X-Custom-Tag".to_string(), "abc".to_string()));
         let resp = openai_compat_chat(req).expect("ok");
-
-        assert_eq!(resp.output_text, "hi");
-        assert_eq!(resp.model, "custom-model");
-        assert_eq!(resp.usage.input_tokens, Some(7));
-        assert_eq!(resp.usage.output_tokens, Some(2));
-        assert_eq!(resp.usage.total_tokens, Some(9));
-        assert_eq!(resp.stop_reason.as_deref(), Some("stop"));
+        assert_eq!((resp.output_text.as_str(), resp.model.as_str(), resp.stop_reason.as_deref()), ("hi", "custom-model", Some("stop")));
+        assert_eq!((resp.usage.input_tokens, resp.usage.output_tokens, resp.usage.total_tokens), (Some(7), Some(2), Some(9)));
 
         let cap = captured.lock().unwrap().take().expect("captured");
-        assert_eq!(cap.method, "POST");
-        assert_eq!(cap.path, "/chat/completions");
-        let has_auth = cap
-            .headers
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer sk-test");
-        assert!(has_auth, "Authorization header missing");
-        let has_custom = cap
-            .headers
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("x-custom-tag") && v == "abc");
-        assert!(has_custom, "extra header missing");
+        assert_eq!((cap.method.as_str(), cap.path.as_str()), ("POST", "/chat/completions"));
+        assert!(cap.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer sk-test"));
+        assert!(cap.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("x-custom-tag") && v == "abc"));
         assert!(cap.body.contains("\"model\":\"custom-model\""));
     }
 
     #[test]
     fn openai_compat_embeddings_roundtrip_with_dimensions() {
-        let body = r#"{
-            "object":"list",
-            "model":"embed-model",
-            "data":[{"object":"embedding","index":0,"embedding":[0.5,0.25]}],
-            "usage":{"prompt_tokens":4,"total_tokens":4}
-        }"#;
+        let body = r#"{"object":"list","model":"embed-model","data":[{"object":"embedding","index":0,"embedding":[0.5,0.25]}],"usage":{"prompt_tokens":4,"total_tokens":4}}"#;
         let (base, captured) = spawn_mock(200, body);
-
-        let req = OpenAiCompatEmbeddingsRequest {
+        let resp = openai_compat_embeddings(OpenAiCompatEmbeddingsRequest {
             api_base: base,
             api_key: "sk-emb".to_string(),
             model: "embed-model".to_string(),
             inputs: vec!["hello".to_string()],
             dimensions: Some(2),
             extra_headers: vec![],
-        };
-        let resp = openai_compat_embeddings(req).expect("ok");
-
-        assert_eq!(resp.embeddings.len(), 1);
-        assert_eq!(resp.embeddings[0], vec![0.5_f32, 0.25_f32]);
-        assert_eq!(resp.usage.total_tokens, Some(4));
-        assert_eq!(resp.usage.input_tokens, Some(4));
-
+        })
+        .expect("ok");
+        assert_eq!(resp.embeddings, vec![vec![0.5_f32, 0.25_f32]]);
+        assert_eq!((resp.usage.input_tokens, resp.usage.total_tokens), (Some(4), Some(4)));
         let cap = captured.lock().unwrap().take().expect("captured");
         assert_eq!(cap.path, "/embeddings");
         assert!(cap.body.contains("\"dimensions\":2"));
@@ -2468,97 +1983,37 @@ mod tests {
 
     #[test]
     fn openai_compat_chat_non_2xx_returns_structured_error() {
-        let body = r#"{"error":{"message":"bad api key","type":"invalid_request_error"}}"#;
-        let (base, _captured) = spawn_mock(401, body);
-
-        let req = OpenAiCompatChatRequest {
-            api_base: base,
-            api_key: "bad".to_string(),
-            model: "m".to_string(),
-            prompt: "hi".to_string(),
-            temperature: None,
-            seed: None,
-            max_output_tokens: None,
-            extra_headers: vec![],
-        };
-        let err = openai_compat_chat(req).unwrap_err().to_string();
-        assert!(err.contains("status 401"), "got: {err}");
-        assert!(err.contains("bad api key"), "got: {err}");
+        let (base, _captured) = spawn_mock(401, r#"{"error":{"message":"bad api key","type":"invalid_request_error"}}"#);
+        let err = openai_compat_chat(compat_chat_req(&base, "bad", "m", "hi")).unwrap_err().to_string();
+        assert!(err.contains("status 401") && err.contains("bad api key"), "got: {err}");
     }
 
     #[test]
     fn openai_compat_chat_rejects_empty_model_and_prompt() {
-        let req = OpenAiCompatChatRequest {
-            api_base: "http://localhost:1".to_string(),
-            api_key: "k".to_string(),
-            model: "  ".to_string(),
-            prompt: "hi".to_string(),
-            temperature: None,
-            seed: None,
-            max_output_tokens: None,
-            extra_headers: vec![],
-        };
-        let err = openai_compat_chat(req).unwrap_err().to_string();
-        assert!(err.contains("model cannot be empty"), "got: {err}");
-
-        let req = OpenAiCompatChatRequest {
-            api_base: "http://localhost:1".to_string(),
-            api_key: "k".to_string(),
-            model: "m".to_string(),
-            prompt: "  ".to_string(),
-            temperature: None,
-            seed: None,
-            max_output_tokens: None,
-            extra_headers: vec![],
-        };
-        let err = openai_compat_chat(req).unwrap_err().to_string();
-        assert!(err.contains("prompt cannot be empty"), "got: {err}");
+        assert!(openai_compat_chat(compat_chat_req("http://localhost:1", "k", "  ", "hi")).unwrap_err().to_string().contains("model cannot be empty"));
+        assert!(openai_compat_chat(compat_chat_req("http://localhost:1", "k", "m", "  ")).unwrap_err().to_string().contains("prompt cannot be empty"));
     }
 
     #[test]
     fn parse_provider_mode_recognizes_all_three_tokens() {
-        assert_eq!(
-            parse_provider_mode("openai-compat"),
-            Some(AiProviderMode::OpenAiCompat)
-        );
-        assert_eq!(
-            parse_provider_mode("OPENAI_NATIVE"),
-            Some(AiProviderMode::OpenAiNative)
-        );
-        assert_eq!(
-            parse_provider_mode("anthropic-native"),
-            Some(AiProviderMode::AnthropicNative)
-        );
+        assert_eq!(parse_provider_mode("openai-compat"), Some(AiProviderMode::OpenAiCompat));
+        assert_eq!(parse_provider_mode("OPENAI_NATIVE"), Some(AiProviderMode::OpenAiNative));
+        assert_eq!(parse_provider_mode("anthropic-native"), Some(AiProviderMode::AnthropicNative));
         assert_eq!(parse_provider_mode("groq"), None);
     }
 
     #[test]
     fn resolve_provider_mode_reads_kv_key() {
-        let kv = |key: &str| -> crate::RedDBResult<Option<String>> {
-            if key == "ai.provider" {
-                Ok(Some("anthropic-native".to_string()))
-            } else {
-                Ok(None)
-            }
-        };
         assert_eq!(
-            resolve_provider_mode(&kv),
+            resolve_provider_mode(&kv_map(&[("ai.provider", "anthropic-native")])),
             Some(AiProviderMode::AnthropicNative)
         );
     }
 
     #[test]
     fn resolve_default_provider_keeps_vendor_when_mode_is_configured() {
-        // A wire protocol must not replace the configured provider identity.
-        let kv = |key: &str| -> crate::RedDBResult<Option<String>> {
-            match key {
-                "ai.provider" => Ok(Some("anthropic-native".to_string())),
-                "ai.inference.provider" => Ok(Some("groq".to_string())),
-                _ => Ok(None),
-            }
-        };
         assert_eq!(
-            resolve_default_provider(&kv).expect("provider"),
+            resolve_default_provider(&kv_map(&[("ai.provider", "anthropic-native"), ("ai.inference.provider", "groq")])).unwrap(),
             AiProvider::Groq
         );
     }
@@ -2566,64 +2021,50 @@ mod tests {
     #[test]
     fn auto_embed_missing_gateway_connection_fails_before_row_write() {
         let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE gateway_docs (id INT, body TEXT)")
-            .expect("table");
-        let error = runtime.execute_query(
-            "INSERT INTO gateway_docs (id, body) VALUES (1, 'hello') WITH AUTO EMBED (body) USING 'red-router' MODEL 'Gateway/Embedding'",
-        ).expect_err("missing connection");
-        assert!(error.to_string().contains("endpoint"), "{error}");
-        let result = runtime
-            .execute_query("SELECT * FROM gateway_docs")
-            .expect("rows");
-        assert!(
-            result.result.records.is_empty(),
-            "invalid connection must leave no rows"
-        );
+        runtime.execute_query("CREATE TABLE gateway_docs (id INT, body TEXT)").expect("table");
+        let err = runtime
+            .execute_query("INSERT INTO gateway_docs (id, body) VALUES (1, 'hello') WITH AUTO EMBED (body) USING 'red-router' MODEL 'Gateway/Embedding'")
+            .expect_err("missing connection");
+        assert!(err.to_string().contains("endpoint"), "{err}");
+        assert!(runtime.execute_query("SELECT * FROM gateway_docs").unwrap().result.records.is_empty());
     }
 
     #[test]
     fn gateway_connections_fail_closed_when_either_part_is_missing() {
         let provider = parse_provider("red-router").expect("router");
         let no_endpoint = |key: &str| -> crate::RedDBResult<Option<String>> {
-            assert!(
-                !key.starts_with("red.secret."),
-                "validate endpoint before reading secrets"
-            );
+            assert!(!key.starts_with("red.secret."), "validate endpoint before reading secrets");
             Ok(None)
         };
-        let err = resolve_connection(&provider, None, &no_endpoint)
+        assert!(resolve_connection(&provider, None, &no_endpoint)
             .err()
-            .expect("endpoint required");
-        assert!(err.to_string().contains("endpoint"));
-        let endpoint_only = |key: &str| -> crate::RedDBResult<Option<String>> {
-            Ok((key == "ai.providers.red-router.base_url")
-                .then(|| "https://example.com/v1".to_string()))
-        };
-        let err = resolve_connection(&provider, None, &endpoint_only)
-            .err()
-            .expect("key required");
+            .expect("endpoint required")
+            .to_string()
+            .contains("endpoint"));
+        let err = resolve_connection(
+            &provider,
+            None,
+            &kv_map(&[("ai.providers.red-router.base_url", "https://example.com/v1")]),
+        )
+        .err()
+        .expect("key required");
         assert!(err.to_string().contains("API key"));
     }
 
     #[test]
     fn gateway_connections_preserve_endpoint_and_selected_credential() {
         let provider = parse_provider("openai-compat").expect("gateway");
-        let getter = |key: &str| -> crate::RedDBResult<Option<String>> {
-            Ok(match key {
-                "ai.providers.openai-compat.base_url" => {
-                    Some("https://example.com/Gateway/v1".to_string())
-                }
-                "ai.providers.openai-compat.credential" => Some("my-key".to_string()),
-                "red.secret.ai.providers.openai-compat.tokens.my-key" => {
-                    Some("synthetic-key".to_string())
-                }
-                _ => None,
-            })
-        };
-        let connection = resolve_connection(&provider, None, &getter).expect("connection");
-        assert_eq!(connection.api_base, "https://example.com/Gateway/v1");
-        assert_eq!(connection.api_key, "synthetic-key");
+        let conn = resolve_connection(
+            &provider,
+            None,
+            &kv_map(&[
+                ("ai.providers.openai-compat.base_url", "https://example.com/Gateway/v1"),
+                ("ai.providers.openai-compat.credential", "my-key"),
+                ("red.secret.ai.providers.openai-compat.tokens.my-key", "synthetic-key"),
+            ]),
+        )
+        .expect("connection");
+        assert_eq!((conn.api_base.as_str(), conn.api_key.as_str()), ("https://example.com/Gateway/v1", "synthetic-key"));
     }
 
     #[test]
@@ -2636,10 +2077,7 @@ mod tests {
             "https://example.com/v1?key=secret",
             "https://example.com/v1#fragment",
         ] {
-            assert!(
-                validate_custom_provider_url(endpoint).is_err(),
-                "{endpoint}"
-            );
+            assert!(validate_custom_provider_url(endpoint).is_err(), "{endpoint}");
         }
         assert!(validate_custom_provider_url("http://127.0.0.1:8000/MyGateway/v1").is_ok());
     }
@@ -2647,16 +2085,12 @@ mod tests {
     #[test]
     fn gateway_provider_names_and_url_paths_keep_their_identity() {
         for name in ["openai-compat", "red-router"] {
-            let provider = parse_provider(name).expect("named gateway");
-            assert_eq!(provider.token(), name);
-            assert!(provider.is_openai_compatible());
-            assert!(provider.requires_api_key());
-            assert_eq!(provider.default_api_base(), "");
-            assert!(!provider.default_key_env_name().contains('-'));
+            let p = parse_provider(name).expect("named gateway");
+            assert_eq!((p.token(), p.default_api_base()), (name, ""));
+            assert!(p.is_openai_compatible() && p.requires_api_key() && !p.default_key_env_name().contains('-'));
         }
         let url = "https://example.com/MyGateway/v1";
-        let provider = parse_provider(url).expect("URL provider");
-        assert_eq!(provider.default_api_base(), url);
+        assert_eq!(parse_provider(url).unwrap().default_api_base(), url);
     }
 
     #[test]
@@ -2678,251 +2112,125 @@ mod tests {
 
     #[test]
     fn invalid_provider_selection_does_not_fall_back_to_vendor_credentials() {
-        let getter = |key: &str| -> crate::RedDBResult<Option<String>> {
-            Ok((key == "ai.inference.provider").then(|| "typo-provider".to_string()))
-        };
+        let getter = kv_map(&[("ai.inference.provider", "typo-provider")]);
         assert!(resolve_default_provider(&getter).is_err());
         assert!(resolve_embeddings_provider(&getter).is_err());
     }
 
     #[test]
     fn inference_provider_ask_specific_beats_task_pointer() {
-        let kv = |key: &str| -> crate::RedDBResult<Option<String>> {
-            match key {
-                "ai.ask.provider" => Ok(Some("groq".to_string())),
-                "ai.inference.provider" => Ok(Some("deepseek".to_string())),
-                _ => Ok(None),
-            }
-        };
-        assert_eq!(
-            resolve_default_provider(&kv).expect("provider"),
-            AiProvider::Groq
-        );
+        let kv = kv_map(&[("ai.ask.provider", "groq"), ("ai.inference.provider", "deepseek")]);
+        assert_eq!(resolve_default_provider(&kv).unwrap(), AiProvider::Groq);
     }
 
     #[test]
     fn inference_provider_falls_through_task_pointer_then_global_default() {
-        let pointer = |key: &str| -> crate::RedDBResult<Option<String>> {
-            match key {
-                "ai.inference.provider" => Ok(Some("deepseek".to_string())),
-                _ => Ok(None),
-            }
-        };
-        assert_eq!(
-            resolve_default_provider(&pointer).expect("provider"),
-            AiProvider::DeepSeek
-        );
-
-        let global = |key: &str| -> crate::RedDBResult<Option<String>> {
-            Ok((key == "ai.default.provider").then(|| "groq".to_string()))
-        };
-        assert_eq!(
-            resolve_default_provider(&global).expect("provider"),
-            AiProvider::Groq
-        );
-
-        let empty = |_: &str| -> crate::RedDBResult<Option<String>> { Ok(None) };
-        assert_eq!(
-            resolve_default_provider(&empty).expect("provider"),
-            AiProvider::OpenAi
-        );
+        assert_eq!(resolve_default_provider(&kv_map(&[("ai.inference.provider", "deepseek")])).unwrap(), AiProvider::DeepSeek);
+        assert_eq!(resolve_default_provider(&kv_map(&[("ai.default.provider", "groq")])).unwrap(), AiProvider::Groq);
+        assert_eq!(resolve_default_provider(&empty_kv).unwrap(), AiProvider::OpenAi);
     }
 
     #[test]
     fn inference_model_ask_specific_beats_models_block_then_global_default() {
-        let ask = |key: &str| -> crate::RedDBResult<Option<String>> {
-            match key {
-                "ai.ask.model" => Ok(Some("gpt-ask".to_string())),
-                "ai.providers.openai.models.inference" => Ok(Some("gpt-block".to_string())),
-                _ => Ok(None),
-            }
-        };
-        assert_eq!(resolve_default_model(&AiProvider::OpenAi, &ask), "gpt-ask");
-
-        let block = |key: &str| -> crate::RedDBResult<Option<String>> {
-            match key {
-                "ai.providers.openai.models.inference" => Ok(Some("gpt-block".to_string())),
-                _ => Ok(None),
-            }
-        };
         assert_eq!(
-            resolve_default_model(&AiProvider::OpenAi, &block),
-            "gpt-block"
+            resolve_default_model(&AiProvider::OpenAi, &kv_map(&[("ai.ask.model", "gpt-ask"), ("ai.providers.openai.models.inference", "gpt-block")])),
+            "gpt-ask"
         );
-
-        let global = |key: &str| -> crate::RedDBResult<Option<String>> {
-            Ok((key == "ai.default.model").then(|| "gpt-global".to_string()))
-        };
-        assert_eq!(
-            resolve_default_model(&AiProvider::OpenAi, &global),
-            "gpt-global"
-        );
-
-        let empty = |_: &str| -> crate::RedDBResult<Option<String>> { Ok(None) };
-        assert_eq!(
-            resolve_default_model(&AiProvider::OpenAi, &empty),
-            AiProvider::OpenAi.default_prompt_model()
-        );
+        assert_eq!(resolve_default_model(&AiProvider::OpenAi, &kv_map(&[("ai.providers.openai.models.inference", "gpt-block")])), "gpt-block");
+        assert_eq!(resolve_default_model(&AiProvider::OpenAi, &kv_map(&[("ai.default.model", "gpt-global")])), "gpt-global");
+        assert_eq!(resolve_default_model(&AiProvider::OpenAi, &empty_kv), AiProvider::OpenAi.default_prompt_model());
     }
 
     #[test]
     fn embeddings_provider_follows_task_pointer() {
-        let kv = |key: &str| -> crate::RedDBResult<Option<String>> {
-            match key {
-                "ai.embeddings.provider" => Ok(Some("ollama".to_string())),
-                _ => Ok(None),
-            }
-        };
-        assert_eq!(
-            resolve_embeddings_provider(&kv).unwrap(),
-            AiProvider::Ollama
-        );
-
-        let empty = |_: &str| -> crate::RedDBResult<Option<String>> { Ok(None) };
-        assert_eq!(
-            resolve_embeddings_provider(&empty).unwrap(),
-            AiProvider::OpenAi
-        );
+        assert_eq!(resolve_embeddings_provider(&kv_map(&[("ai.embeddings.provider", "ollama")])).unwrap(), AiProvider::Ollama);
+        assert_eq!(resolve_embeddings_provider(&empty_kv).unwrap(), AiProvider::OpenAi);
     }
 
     #[test]
     fn embeddings_selection_rejects_chat_only_providers_and_accepts_routers() {
         for token in ["anthropic", "groq", "deepseek"] {
-            let provider = parse_provider(token).expect("provider");
-            assert!(!provider.supports_embeddings());
-            assert!(ensure_provider_supports_embeddings(&provider).is_err());
+            let p = parse_provider(token).unwrap();
+            assert!(!p.supports_embeddings() && ensure_provider_supports_embeddings(&p).is_err());
         }
         for token in ["openrouter", "venice", "openai-compat", "red-router"] {
-            let provider = parse_provider(token).expect("provider");
-            assert!(ensure_provider_supports_embeddings(&provider).is_ok());
+            assert!(ensure_provider_supports_embeddings(&parse_provider(token).unwrap()).is_ok());
         }
     }
 
     #[test]
     fn embeddings_provider_rejects_modality_incapable_pointer() {
-        let kv = |key: &str| -> crate::RedDBResult<Option<String>> {
-            match key {
-                "ai.embeddings.provider" => Ok(Some("anthropic".to_string())),
-                _ => Ok(None),
-            }
-        };
-        let err = resolve_embeddings_provider(&kv).unwrap_err().to_string();
-        assert!(
-            err.contains("ai.embeddings.provider"),
-            "error must name the pointer to fix: {err}"
-        );
-        assert!(
-            err.contains("openai") && err.contains("no embeddings API"),
-            "error must name capable alternatives: {err}"
-        );
+        let err = resolve_embeddings_provider(&kv_map(&[("ai.embeddings.provider", "anthropic")])).unwrap_err().to_string();
+        assert!(err.contains("ai.embeddings.provider") && err.contains("openai") && err.contains("no embeddings API"), "{err}");
     }
 
     #[test]
     fn embeddings_provider_falls_back_to_default_provider_chain() {
-        // With no embeddings-specific override, the embeddings provider
-        // follows the general default-provider chain (here the inference
-        // task pointer). This keeps a single-global-config deployment
-        // routing embeddings through the one provider it named — the
-        // regression the local-vector text-search tests guard against.
-        let kv = |key: &str| -> crate::RedDBResult<Option<String>> {
-            match key {
-                "ai.inference.provider" => Ok(Some("ollama".to_string())),
-                _ => Ok(None),
-            }
-        };
-        assert_eq!(
-            resolve_embeddings_provider(&kv).unwrap(),
-            AiProvider::Ollama
-        );
+        assert_eq!(resolve_embeddings_provider(&kv_map(&[("ai.inference.provider", "ollama")])).unwrap(), AiProvider::Ollama);
     }
 
     #[test]
     fn embeddings_model_block_beats_builtin() {
-        let block = |key: &str| -> crate::RedDBResult<Option<String>> {
-            match key {
-                "ai.providers.openai.models.embeddings" => {
-                    Ok(Some("text-embedding-custom".to_string()))
-                }
-                _ => Ok(None),
-            }
-        };
         assert_eq!(
-            resolve_embeddings_model(&AiProvider::OpenAi, &block),
+            resolve_embeddings_model(&AiProvider::OpenAi, &kv_map(&[("ai.providers.openai.models.embeddings", "text-embedding-custom")])),
             "text-embedding-custom"
         );
-
-        let empty = |_: &str| -> crate::RedDBResult<Option<String>> { Ok(None) };
-        assert_eq!(
-            resolve_embeddings_model(&AiProvider::Ollama, &empty),
-            AiProvider::Ollama.default_embedding_model()
-        );
+        assert_eq!(resolve_embeddings_model(&AiProvider::Ollama, &empty_kv), AiProvider::Ollama.default_embedding_model());
     }
 
     #[test]
     fn base_url_reads_provider_block_key() {
-        let kv = |key: &str| -> crate::RedDBResult<Option<String>> {
-            if key == "ai.providers.openai.base_url" {
-                Ok(Some("https://proxy.example/v1".to_string()))
-            } else {
-                Ok(None)
-            }
-        };
         assert_eq!(
             AiProvider::OpenAi
-                .resolve_api_base_checked(&kv)
-                .expect("endpoint"),
+                .resolve_api_base_checked(&kv_map(&[("ai.providers.openai.base_url", "https://proxy.example/v1")]))
+                .unwrap(),
             "https://proxy.example/v1"
         );
     }
 
     #[test]
     fn removed_config_keys_rejected_naming_replacements() {
-        let err = validate_ai_config_key_on_write("ai.openai.default.base_url")
+        assert!(validate_ai_config_key_on_write("ai.openai.default.base_url")
             .unwrap_err()
-            .to_string();
-        assert!(err.contains("ai.providers.<provider>.base_url"), "{err}");
-
-        // Global defaults reported by existing databases remain valid,
-        // alongside the task/provider-specific schema.
-        assert!(validate_ai_config_key_on_write("ai.default.provider").is_ok());
-        assert!(validate_ai_config_key_on_write("ai.default.model").is_ok());
-        assert!(validate_ai_config_key_on_write("ai.inference.provider").is_ok());
-        assert!(validate_ai_config_key_on_write("ai.providers.openai.base_url").is_ok());
-        assert!(validate_ai_config_key_on_write("acme.some.other.key").is_ok());
+            .to_string()
+            .contains("ai.providers.<provider>.base_url"));
+        for valid in [
+            "ai.default.provider",
+            "ai.default.model",
+            "ai.inference.provider",
+            "ai.providers.openai.base_url",
+            "acme.some.other.key",
+        ] {
+            assert!(validate_ai_config_key_on_write(valid).is_ok(), "{valid}");
+        }
     }
 
     #[test]
     fn ask_planner_model_and_effort_resolve() {
-        let kv = |key: &str| -> crate::RedDBResult<Option<String>> {
-            match key {
-                "ai.ask.planner_model" => Ok(Some("planner-x".to_string())),
-                "ai.ask.effort" => Ok(Some("high".to_string())),
-                _ => Ok(None),
-            }
-        };
+        let kv = kv_map(&[("ai.ask.planner_model", "planner-x"), ("ai.ask.effort", "high")]);
         assert_eq!(resolve_ask_planner_model(&kv, "fallback"), "planner-x");
         assert_eq!(resolve_ask_effort(&kv), Some("high".to_string()));
-
-        let empty = |_: &str| -> crate::RedDBResult<Option<String>> { Ok(None) };
-        assert_eq!(resolve_ask_planner_model(&empty, "fallback"), "fallback");
-        assert_eq!(resolve_ask_effort(&empty), None);
+        assert_eq!(resolve_ask_planner_model(&empty_kv, "fallback"), "fallback");
+        assert_eq!(resolve_ask_effort(&empty_kv), None);
     }
 
     #[tokio::test]
     async fn anthropic_prompt_async_rejects_empty_api_key() {
         let transport = crate::runtime::ai::transport::AiTransport::new(Default::default());
-        let request = AnthropicPromptRequest {
-            api_key: "  ".to_string(),
-            model: "claude-3-5-haiku-latest".to_string(),
-            prompt: "hello".to_string(),
-            temperature: None,
-            max_output_tokens: None,
-            api_base: "https://api.anthropic.com/v1".to_string(),
-            anthropic_version: DEFAULT_ANTHROPIC_VERSION.to_string(),
-        };
-        let err = anthropic_prompt_async(&transport, request)
-            .await
-            .unwrap_err();
+        let err = anthropic_prompt_async(
+            &transport,
+            AnthropicPromptRequest {
+                api_key: "  ".to_string(),
+                model: "claude-3-5-haiku-latest".to_string(),
+                prompt: "hello".to_string(),
+                temperature: None,
+                max_output_tokens: None,
+                api_base: "https://api.anthropic.com/v1".to_string(),
+                anthropic_version: DEFAULT_ANTHROPIC_VERSION.to_string(),
+            },
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("API key cannot be empty"));
     }
 }
@@ -3919,14 +3227,14 @@ pub fn huggingface_prompt(
     api_base: &str,
 ) -> crate::RedDBResult<AiPromptResponse> {
     let url = format!("{api_base}/models/{model}");
-    let mut params = Map::new();
+    let JsonValue::Object(mut params) =
+        crate::json!({ "max_new_tokens": max_tokens.unwrap_or(512) })
+    else {
+        unreachable!()
+    };
     if let Some(t) = temperature {
         params.insert("temperature".into(), JsonValue::Number(t as f64));
     }
-    params.insert(
-        "max_new_tokens".into(),
-        JsonValue::Number(max_tokens.unwrap_or(512) as f64),
-    );
     let payload = crate::serde_json::json!({
         "inputs": prompt,
         "parameters": JsonValue::Object(params)
@@ -4143,6 +3451,15 @@ fn grpc_collect_inputs_from_source_query(
 // gRPC stubs — delegate to the same logic as HTTP handlers
 // ============================================================================
 
+fn embeddings_to_json(embeddings: Vec<Vec<f32>>) -> JsonValue {
+    JsonValue::Array(
+        embeddings
+            .into_iter()
+            .map(|vec| JsonValue::Array(vec.into_iter().map(|f| JsonValue::Number(f as f64)).collect()))
+            .collect(),
+    )
+}
+
 /// gRPC embeddings — shared entrypoint that mirrors the HTTP handler.
 ///
 /// Accepts the same JSON payload shape as `POST /ai/embeddings`:
@@ -4236,25 +3553,13 @@ pub fn grpc_embeddings(
         }
     };
 
-    let embeddings_json: Vec<JsonValue> = response
-        .embeddings
-        .into_iter()
-        .map(|vec| {
-            JsonValue::Array(
-                vec.into_iter()
-                    .map(|f| JsonValue::Number(f as f64))
-                    .collect(),
-            )
-        })
-        .collect();
-
-    let mut obj = Map::new();
-    obj.insert(
-        "provider".to_string(),
-        JsonValue::String(response.provider.to_string()),
-    );
-    obj.insert("model".to_string(), JsonValue::String(response.model));
-    obj.insert("embeddings".to_string(), JsonValue::Array(embeddings_json));
+    let JsonValue::Object(mut obj) = crate::json!({
+        "provider": response.provider,
+        "model": response.model,
+    }) else {
+        unreachable!()
+    };
+    obj.insert("embeddings".to_string(), embeddings_to_json(response.embeddings));
     if let Some(pt) = response.prompt_tokens {
         obj.insert("prompt_tokens".to_string(), JsonValue::Number(pt as f64));
     }
@@ -4295,41 +3600,17 @@ fn grpc_embeddings_local(
     let inputs = grpc_collect_embedding_inputs(runtime, payload)?;
     let response = crate::runtime::ai::local_embedding::embed_local(runtime, &model_name, inputs)?;
 
-    let embeddings_json: Vec<JsonValue> = response
-        .embeddings
-        .into_iter()
-        .map(|vec| {
-            JsonValue::Array(
-                vec.into_iter()
-                    .map(|f| JsonValue::Number(f as f64))
-                    .collect(),
-            )
-        })
-        .collect();
-
-    let mut obj = Map::new();
-    obj.insert(
-        "provider".to_string(),
-        JsonValue::String(response.provider.to_string()),
-    );
-    obj.insert("model".to_string(), JsonValue::String(response.name));
-    obj.insert(
-        "model_source".to_string(),
-        JsonValue::String(response.source),
-    );
-    obj.insert(
-        "model_revision".to_string(),
-        JsonValue::String(response.revision),
-    );
-    obj.insert(
-        "model_engine".to_string(),
-        JsonValue::String(response.engine),
-    );
-    obj.insert(
-        "dimensions".to_string(),
-        JsonValue::Number(response.dimensions as f64),
-    );
-    obj.insert("embeddings".to_string(), JsonValue::Array(embeddings_json));
+    let JsonValue::Object(mut obj) = crate::json!({
+        "provider": response.provider,
+        "model": response.name,
+        "model_source": response.source,
+        "model_revision": response.revision,
+        "model_engine": response.engine,
+        "dimensions": response.dimensions,
+    }) else {
+        unreachable!()
+    };
+    obj.insert("embeddings".to_string(), embeddings_to_json(response.embeddings));
     Ok(JsonValue::Object(obj))
 }
 
@@ -4430,20 +3711,12 @@ pub fn openai_compat_chat(
     request: OpenAiCompatChatRequest,
 ) -> RedDBResult<OpenAiCompatChatResponse> {
     if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "openai-compat: model cannot be empty".to_string(),
-        ));
+        return Err(RedDBError::Query("openai-compat: model cannot be empty".to_string()));
     }
     if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "openai-compat: prompt cannot be empty".to_string(),
-        ));
+        return Err(RedDBError::Query("openai-compat: prompt cannot be empty".to_string()));
     }
-
-    let url = format!(
-        "{}/chat/completions",
-        request.api_base.trim_end_matches('/')
-    );
+    let url = format!("{}/chat/completions", request.api_base.trim_end_matches('/'));
     let payload = build_openai_prompt_payload(
         &request.model,
         &request.prompt,
@@ -4452,24 +3725,17 @@ pub fn openai_compat_chat(
         request.max_output_tokens,
         false,
     );
-
     let extra = extra_header_refs(&request.extra_headers);
-    let (status, body) = http_post_json(&url, &request.api_key, &extra, payload, 120)
-        .map_err(|err| RedDBError::Query(format!("openai-compat transport error: {err}")))?;
-
-    if !(200..300).contains(&status) {
-        let message = openai_error_message(&body).unwrap_or_else(|| {
-            if body.trim().is_empty() {
-                "openai-compat chat request failed".to_string()
-            } else {
-                body.clone()
-            }
-        });
-        return Err(RedDBError::Query(format!(
-            "openai-compat chat request failed (status {status}): {message}"
-        )));
-    }
-
+    let body = post_json_checked(
+        &url,
+        &request.api_key,
+        &extra,
+        payload,
+        120,
+        "openai-compat transport error",
+        "openai-compat chat request failed",
+        true,
+    )?;
     let parsed = parse_openai_prompt_response(&body, &request.model)?;
     Ok(OpenAiCompatChatResponse {
         model: parsed.model,
@@ -4488,37 +3754,24 @@ pub fn openai_compat_embeddings(
     request: OpenAiCompatEmbeddingsRequest,
 ) -> RedDBResult<OpenAiCompatEmbeddingsResponse> {
     if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "openai-compat: embedding model cannot be empty".to_string(),
-        ));
+        return Err(RedDBError::Query("openai-compat: embedding model cannot be empty".to_string()));
     }
     if request.inputs.is_empty() {
-        return Err(RedDBError::Query(
-            "openai-compat: at least one input is required".to_string(),
-        ));
+        return Err(RedDBError::Query("openai-compat: at least one input is required".to_string()));
     }
-
     let url = format!("{}/embeddings", request.api_base.trim_end_matches('/'));
-    let payload =
-        build_openai_embedding_payload(&request.model, &request.inputs, request.dimensions);
-
+    let payload = build_openai_embedding_payload(&request.model, &request.inputs, request.dimensions);
     let extra = extra_header_refs(&request.extra_headers);
-    let (status, body) = http_post_json(&url, &request.api_key, &extra, payload, 90)
-        .map_err(|err| RedDBError::Query(format!("openai-compat transport error: {err}")))?;
-
-    if !(200..300).contains(&status) {
-        let message = openai_error_message(&body).unwrap_or_else(|| {
-            if body.trim().is_empty() {
-                "openai-compat embeddings request failed".to_string()
-            } else {
-                body.clone()
-            }
-        });
-        return Err(RedDBError::Query(format!(
-            "openai-compat embeddings request failed (status {status}): {message}"
-        )));
-    }
-
+    let body = post_json_checked(
+        &url,
+        &request.api_key,
+        &extra,
+        payload,
+        90,
+        "openai-compat transport error",
+        "openai-compat embeddings request failed",
+        true,
+    )?;
     let parsed = parse_openai_embedding_response(&body)?;
     Ok(OpenAiCompatEmbeddingsResponse {
         model: parsed.model,

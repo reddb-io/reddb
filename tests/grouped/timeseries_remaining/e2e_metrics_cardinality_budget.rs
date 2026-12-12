@@ -1,17 +1,11 @@
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::exec_ok as exec;
 
 use reddb::RedDBRuntime;
 use serde_json::Value as JsonValue;
-use support::prometheus::{
+use crate::support::prometheus::{
     encode_query_value, get, label, post_remote_write, sample, TimeSeries, WriteRequest,
 };
-use support::{checkpoint_and_reopen, PersistentDbPath};
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"));
-}
+use crate::support::{checkpoint_and_reopen, PersistentDbPath};
 
 fn series(instance: &str, value: f64) -> TimeSeries {
     TimeSeries {

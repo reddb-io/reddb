@@ -30,7 +30,6 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::helpers::evaluate_entity_filter;
 use super::*;
 use crate::storage::unified::entity::{field_name_bloom, EntityData, EntityKind, UnifiedEntity};
 use reddb_rql::ast::{CompareOp, FieldRef, Filter};
@@ -176,21 +175,6 @@ pub(crate) struct EntityColumnResolver {
 }
 
 impl EntityColumnResolver {
-    /// Classify `column_names` against `(table_name, table_alias)`.
-    pub fn build(column_names: &[String], table_name: &str, table_alias: &str) -> Self {
-        let kinds = column_names
-            .iter()
-            .map(|col| {
-                let field = reddb_rql::ast::FieldRef::TableColumn {
-                    table: String::new(),
-                    column: col.clone(),
-                };
-                classify_field(&field, table_name, table_alias)
-            })
-            .collect();
-        Self { kinds }
-    }
-
     /// Try to read column `idx` directly from `entity`.
     /// Returns `None` for complex kinds (DocumentPath, Unknown) that need
     /// a full record.
@@ -205,17 +189,6 @@ impl EntityColumnResolver {
             EntityFieldKind::DocumentPath(_) | EntityFieldKind::Unknown => None,
             other => resolve_kind(other, entity),
         }
-    }
-
-    /// Returns `true` when every column in this resolver can be
-    /// answered directly from the entity (no record needed).
-    pub fn is_all_fast(&self) -> bool {
-        self.kinds.iter().all(|k| {
-            !matches!(
-                k,
-                EntityFieldKind::DocumentPath(_) | EntityFieldKind::Unknown
-            )
-        })
     }
 }
 
@@ -520,8 +493,6 @@ pub enum CompiledEntityOp {
 #[derive(Debug, Clone)]
 pub struct CompiledEntityFilter {
     ops: Vec<CompiledEntityOp>,
-    table_name: String,
-    table_alias: String,
     has_fallback: bool,
     /// Bloom bits for user fields that must be present for this filter to
     /// match. 0 means presence cannot be proved from the filter shape.
@@ -553,16 +524,6 @@ impl CompiledEntityFilterDecision {
         match self {
             Self::Match => Ok(true),
             Self::Reject => Ok(false),
-            Self::NeedsFallback => fallback(),
-        }
-    }
-
-    /// Convert the three-way decision to a match only after supplying the
-    /// runtime evaluation required by an undecided compiled predicate.
-    pub fn resolve_with_fallback(self, fallback: impl FnOnce() -> bool) -> bool {
-        match self {
-            Self::Match => true,
-            Self::Reject => false,
             Self::NeedsFallback => fallback(),
         }
     }
@@ -662,19 +623,7 @@ impl CompiledEntityFilter {
 
     /// Walk the AST filter once and produce a flat opcode list.
     pub fn compile(filter: &Filter, table_name: &str, table_alias: &str) -> Self {
-        let mut ops = Vec::new();
-        compile_into(filter, table_name, table_alias, None, &mut ops);
-        let has_fallback = ops
-            .iter()
-            .any(|op| matches!(op, CompiledEntityOp::Fallback(_)));
-        let required_bloom = collect_required_bloom(filter);
-        Self {
-            ops,
-            table_name: table_name.to_string(),
-            table_alias: table_alias.to_string(),
-            has_fallback,
-            required_bloom,
-        }
+        Self::compile_inner(filter, table_name, table_alias, None)
     }
 
     /// Like `compile`, but with a collection schema for pre-resolving column
@@ -690,16 +639,23 @@ impl CompiledEntityFilter {
         table_alias: &str,
         schema_cols: &[String],
     ) -> Self {
+        Self::compile_inner(filter, table_name, table_alias, Some(schema_cols))
+    }
+
+    fn compile_inner(
+        filter: &Filter,
+        table_name: &str,
+        table_alias: &str,
+        schema_cols: Option<&[String]>,
+    ) -> Self {
         let mut ops = Vec::new();
-        compile_into(filter, table_name, table_alias, Some(schema_cols), &mut ops);
+        compile_into(filter, table_name, table_alias, schema_cols, &mut ops);
         let has_fallback = ops
             .iter()
             .any(|op| matches!(op, CompiledEntityOp::Fallback(_)));
         let required_bloom = collect_required_bloom(filter);
         Self {
             ops,
-            table_name: table_name.to_string(),
-            table_alias: table_alias.to_string(),
             has_fallback,
             required_bloom,
         }
@@ -707,6 +663,7 @@ impl CompiledEntityFilter {
 
     /// Number of opcodes in the compiled program — useful for
     /// tests and for diagnostics.
+    #[cfg(test)]
     pub fn op_count(&self) -> usize {
         self.ops.len()
     }
@@ -1215,248 +1172,100 @@ mod tests {
     use reddb_rql::ast::{CompareOp, FieldRef, Filter};
     use reddb_types::Value;
 
+    fn col(table: &str, column: &str) -> FieldRef {
+        FieldRef::TableColumn { table: table.into(), column: column.into() }
+    }
+
+    fn cmp(column: &str, op: CompareOp, value: Value) -> Filter {
+        Filter::Compare { field: col("", column), op, value }
+    }
+
+    fn make_row_entity(id: u64, columns: Vec<(String, Value)>) -> UnifiedEntity {
+        let kind = crate::storage::EntityKind::TableRow { table: Arc::from("users"), row_id: id };
+        let (names, cols): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+        let row = crate::storage::unified::entity::RowData::with_names(cols, names);
+        UnifiedEntity::new(crate::storage::EntityId::new(id), kind, EntityData::Row(row))
+    }
+
     #[test]
     fn classify_system_entity_id() {
-        let f = FieldRef::TableColumn {
-            table: String::new(),
-            column: "rid".to_string(),
-        };
-        assert!(matches!(
-            classify_field(&f, "users", "u"),
-            EntityFieldKind::SystemEntityId
-        ));
+        assert!(matches!(classify_field(&col("", "rid"), "users", "u"), EntityFieldKind::SystemEntityId));
     }
 
     #[test]
     fn classify_user_column_as_row_field() {
-        let f = FieldRef::TableColumn {
-            table: "users".to_string(),
-            column: "name".to_string(),
-        };
-        match classify_field(&f, "users", "u") {
-            EntityFieldKind::RowField(name) => assert_eq!(name, "name"),
-            other => panic!("expected RowField(name), got {other:?}"),
-        }
+        assert!(matches!(classify_field(&col("users", "name"), "users", "u"), EntityFieldKind::RowField(ref n) if n == "name"));
     }
 
     #[test]
     fn classify_positional_column() {
-        let f = FieldRef::TableColumn {
-            table: String::new(),
-            column: "c3".to_string(),
-        };
-        match classify_field(&f, "users", "u") {
-            EntityFieldKind::RowFieldPosition(3) => {}
-            other => panic!("expected RowFieldPosition(3), got {other:?}"),
-        }
+        assert!(matches!(classify_field(&col("", "c3"), "users", "u"), EntityFieldKind::RowFieldPosition(3)));
     }
 
     #[test]
     fn classify_document_path() {
-        let f = FieldRef::TableColumn {
-            table: String::new(),
-            column: "data.nested.value".to_string(),
-        };
-        match classify_field(&f, "users", "u") {
-            EntityFieldKind::DocumentPath(path) => {
-                assert_eq!(path, "data.nested.value");
-            }
-            other => panic!("expected DocumentPath, got {other:?}"),
-        }
+        assert!(matches!(classify_field(&col("", "data.nested.value"), "users", "u"), EntityFieldKind::DocumentPath(ref p) if p == "data.nested.value"));
     }
 
     #[test]
     fn compile_simple_eq() {
-        let filter = Filter::Compare {
-            field: FieldRef::TableColumn {
-                table: String::new(),
-                column: "name".to_string(),
-            },
-            op: CompareOp::Eq,
-            value: Value::text("alice".to_string()),
-        };
-        let compiled = CompiledEntityFilter::compile(&filter, "users", "u");
-        assert_eq!(compiled.op_count(), 1);
+        assert_eq!(CompiledEntityFilter::compile(&cmp("name", CompareOp::Eq, Value::text("alice")), "users", "u").op_count(), 1);
     }
 
     #[test]
     fn compile_and_two_predicates() {
-        let lhs = Filter::Compare {
-            field: FieldRef::TableColumn {
-                table: String::new(),
-                column: "age".to_string(),
-            },
-            op: CompareOp::Gt,
-            value: Value::Integer(18),
-        };
-        let rhs = Filter::Compare {
-            field: FieldRef::TableColumn {
-                table: String::new(),
-                column: "active".to_string(),
-            },
-            op: CompareOp::Eq,
-            value: Value::Boolean(true),
-        };
-        let f = Filter::And(Box::new(lhs), Box::new(rhs));
-        let c = CompiledEntityFilter::compile(&f, "users", "u");
-        // Two leaves + And opcode
-        assert_eq!(c.op_count(), 3);
+        let f = Filter::And(Box::new(cmp("age", CompareOp::Gt, Value::Integer(18))), Box::new(cmp("active", CompareOp::Eq, Value::Boolean(true))));
+        assert_eq!(CompiledEntityFilter::compile(&f, "users", "u").op_count(), 3);
     }
 
     #[test]
     fn compile_falls_back_on_document_path() {
-        let f = Filter::Compare {
-            field: FieldRef::TableColumn {
-                table: String::new(),
-                column: "data.nested".to_string(),
-            },
-            op: CompareOp::Eq,
-            value: Value::Integer(1),
-        };
-        let c = CompiledEntityFilter::compile(&f, "users", "u");
+        let c = CompiledEntityFilter::compile(&cmp("data.nested", CompareOp::Eq, Value::Integer(1)), "users", "u");
         assert_eq!(c.op_count(), 1);
-        match &c.ops[0] {
-            CompiledEntityOp::Fallback(_) => {}
-            other => panic!("expected Fallback, got {other:?}"),
-        }
+        assert!(matches!(&c.ops[0], CompiledEntityOp::Fallback(_)));
     }
 
     #[test]
     fn compile_with_schema_emits_row_field_fast() {
-        let schema = vec!["id".to_string(), "name".to_string(), "age".to_string()];
-        let f = Filter::Compare {
-            field: FieldRef::TableColumn {
-                table: String::new(),
-                column: "name".to_string(),
-            },
-            op: CompareOp::Eq,
-            value: Value::text("alice".to_string()),
-        };
-        let c = CompiledEntityFilter::compile_with_schema(&f, "users", "u", &schema);
+        let schema = vec!["id".into(), "name".into(), "age".into()];
+        let c = CompiledEntityFilter::compile_with_schema(&cmp("name", CompareOp::Eq, Value::text("alice")), "users", "u", &schema);
         assert_eq!(c.op_count(), 1);
-        match &c.ops[0] {
-            CompiledEntityOp::Compare {
-                kind: EntityFieldKind::RowFieldFast { name, idx },
-                ..
-            } => {
-                assert_eq!(name, "name");
-                assert_eq!(*idx, 1); // "name" is at index 1 in schema
-            }
-            other => panic!("expected RowFieldFast, got {other:?}"),
-        }
+        assert!(matches!(&c.ops[0], CompiledEntityOp::Compare { kind: EntityFieldKind::RowFieldFast { name, idx: 1 }, .. } if name == "name"));
     }
 
     #[test]
     fn compile_with_schema_unknown_column_falls_back_to_row_field() {
-        let schema = vec!["id".to_string(), "name".to_string()];
-        let f = Filter::Compare {
-            field: FieldRef::TableColumn {
-                table: String::new(),
-                column: "email".to_string(), // not in schema
-            },
-            op: CompareOp::Eq,
-            value: Value::text("a@b.com".to_string()),
-        };
-        let c = CompiledEntityFilter::compile_with_schema(&f, "users", "u", &schema);
-        match &c.ops[0] {
-            CompiledEntityOp::Compare {
-                kind: EntityFieldKind::RowField(name),
-                ..
-            } => assert_eq!(name, "email"),
-            other => panic!("expected RowField fallback, got {other:?}"),
-        }
+        let schema = vec!["id".into(), "name".into()];
+        let c = CompiledEntityFilter::compile_with_schema(&cmp("email", CompareOp::Eq, Value::text("a@b.com")), "users", "u", &schema);
+        assert!(matches!(&c.ops[0], CompiledEntityOp::Compare { kind: EntityFieldKind::RowField(name), .. } if name == "email"));
     }
 
     #[test]
     fn compile_with_schema_system_fields_unchanged() {
-        let schema = vec!["id".to_string(), "name".to_string()];
-        let f = Filter::Compare {
-            field: FieldRef::TableColumn {
-                table: String::new(),
-                column: "rid".to_string(),
-            },
-            op: CompareOp::Eq,
-            value: Value::UnsignedInteger(42),
-        };
-        let c = CompiledEntityFilter::compile_with_schema(&f, "users", "u", &schema);
-        match &c.ops[0] {
-            CompiledEntityOp::Compare {
-                kind: EntityFieldKind::SystemEntityId,
-                ..
-            } => {}
-            other => panic!("expected SystemEntityId, got {other:?}"),
-        }
+        let schema = vec!["id".into(), "name".into()];
+        let c = CompiledEntityFilter::compile_with_schema(&cmp("rid", CompareOp::Eq, Value::UnsignedInteger(42)), "users", "u", &schema);
+        assert!(matches!(&c.ops[0], CompiledEntityOp::Compare { kind: EntityFieldKind::SystemEntityId, .. }));
     }
 
     #[test]
     fn compiled_filter_matches_timeseries_native_fields() {
-        let filter = Filter::Compare {
-            field: FieldRef::TableColumn {
-                table: String::new(),
-                column: "metric".to_string(),
-            },
-            op: CompareOp::Eq,
-            value: Value::text("cpu.usage".to_string()),
-        };
-        let compiled = CompiledEntityFilter::compile(&filter, "metrics", "m");
+        let compiled = CompiledEntityFilter::compile(&cmp("metric", CompareOp::Eq, Value::text("cpu.usage")), "metrics", "m");
         let entity = UnifiedEntity::new(
             crate::storage::EntityId::new(1),
-            crate::storage::EntityKind::TimeSeriesPoint(Box::new(
-                crate::storage::TimeSeriesPointKind {
-                    series: "metrics".to_string(),
-                    metric: "cpu.usage".to_string(),
-                },
-            )),
-            crate::storage::EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
-                metric: "cpu.usage".to_string(),
-                series_id: None,
-                timestamp_ns: 42,
-                value: 10.5,
-                tags: std::collections::HashMap::new(),
-                fields: std::collections::HashMap::new(),
+            crate::storage::EntityKind::TimeSeriesPoint(Box::new(crate::storage::TimeSeriesPointKind { series: "metrics".into(), metric: "cpu.usage".into() })),
+            EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
+                metric: "cpu.usage".into(), series_id: None, timestamp_ns: 42, value: 10.5,
+                tags: std::collections::HashMap::new(), fields: std::collections::HashMap::new(),
             })),
         );
-
-        assert_eq!(
-            compiled.evaluate(&entity),
-            CompiledEntityFilterDecision::Match
-        );
-    }
-
-    // Note: full evaluate() correctness is covered by the runtime
-    // integration tests under src/runtime/ that exercise table scans
-    // — those already have ~hundreds of WHERE-clause assertions, and
-    // wiring `CompiledEntityFilter` into table.rs runs every one of
-    // them through this path.
-
-    fn make_row_entity(id: u64, columns: Vec<(String, Value)>) -> UnifiedEntity {
-        let kind = crate::storage::EntityKind::TableRow {
-            table: std::sync::Arc::from("users"),
-            row_id: id,
-        };
-        let cols: Vec<Value> = columns.iter().map(|(_, v)| v.clone()).collect();
-        let names: Vec<String> = columns.iter().map(|(k, _)| k.clone()).collect();
-        let row = crate::storage::unified::entity::RowData::with_names(cols, names);
-        UnifiedEntity::new(
-            crate::storage::EntityId::new(id),
-            kind,
-            crate::storage::EntityData::Row(row),
-        )
+        assert_eq!(compiled.evaluate(&entity), CompiledEntityFilterDecision::Match);
     }
 
     #[test]
     fn physical_integer_equality_only_proves_exact_results() {
-        let filter = Filter::Compare {
-            field: FieldRef::TableColumn {
-                table: String::new(),
-                column: "amount".into(),
-            },
-            op: CompareOp::Eq,
-            value: Value::UnsignedInteger(1 << 63),
-        };
+        let filter = cmp("amount", CompareOp::Eq, Value::UnsignedInteger(1 << 63));
         let schema = vec!["amount".into(), "other".into()];
-        let compiled =
-            CompiledEntityFilter::compile_with_schema(&filter, "users", "users", &schema);
+        let compiled = CompiledEntityFilter::compile_with_schema(&filter, "users", "users", &schema);
         let mut compare = compiled.physical_integer_equality().unwrap();
         for (value, expected) in [
             (Value::Integer(i64::MAX), Some(false)),
@@ -1468,169 +1277,62 @@ mod tests {
             let entity = make_row_entity(1, vec![("amount".into(), value)]);
             assert_eq!(compare(&entity), expected);
             if let Some(matched) = expected {
-                assert_eq!(
-                    matches!(
-                        compiled.try_evaluate(&entity).unwrap(),
-                        CompiledEntityFilterDecision::Match
-                    ),
-                    matched
-                );
+                assert_eq!(matches!(compiled.try_evaluate(&entity).unwrap(), CompiledEntityFilterDecision::Match), matched);
             }
         }
-        let promoted = make_row_entity(
-            1,
-            vec![
-                ("amount".into(), Value::Integer(0)),
-                ("body".into(), Value::Json(Vec::new().into())),
-            ],
-        );
-        assert_eq!(compare(&promoted), None);
+        assert_eq!(compare(&make_row_entity(1, vec![("amount".into(), Value::Integer(0)), ("body".into(), Value::Json(Vec::new()))])), None);
         let mut reordered = make_row_entity(2, Vec::new());
         if let EntityData::Row(row) = &mut reordered.data {
             row.named = None;
-            row.schema = Some(std::sync::Arc::new(vec!["other".into(), "amount".into()]));
+            row.schema = Some(Arc::new(vec!["other".into(), "amount".into()]));
             row.columns = vec![Value::Integer(0), Value::UnsignedInteger(1 << 63)];
         }
         assert_eq!(compare(&reordered), Some(true));
-        if let EntityData::Row(row) = &mut reordered.data {
-            row.schema = Some(Arc::new(vec!["amount".into(), "other".into()]));
-        }
+        if let EntityData::Row(row) = &mut reordered.data { row.schema = Some(Arc::new(vec!["amount".into(), "other".into()])); }
         assert_eq!(compare(&reordered), Some(false));
         if let EntityData::Row(row) = &mut reordered.data {
             row.schema = Some(Arc::new(vec!["body".into(), "amount".into()]));
-            row.columns[0] = Value::Json(Vec::new().into());
+            row.columns[0] = Value::Json(Vec::new());
         }
         assert_eq!(compare(&reordered), None);
-        let mut bloom_reject =
-            make_row_entity(3, vec![("amount".into(), Value::UnsignedInteger(1 << 63))]);
+        let mut bloom_reject = make_row_entity(3, vec![("amount".into(), Value::UnsignedInteger(1 << 63))]);
         bloom_reject.field_bloom = !field_name_bloom("amount");
         assert_eq!(compare(&bloom_reject), Some(false));
-        assert!(matches!(
-            compiled.try_evaluate(&bloom_reject).unwrap(),
-            CompiledEntityFilterDecision::Reject
-        ));
+        assert!(matches!(compiled.try_evaluate(&bloom_reject).unwrap(), CompiledEntityFilterDecision::Reject));
     }
 
     #[test]
     fn evaluate_batch_matches_per_row_results() {
-        let filter = Filter::Compare {
-            field: FieldRef::TableColumn {
-                table: String::new(),
-                column: "age".to_string(),
-            },
-            op: CompareOp::Gt,
-            value: Value::Integer(30),
-        };
-        let compiled = CompiledEntityFilter::compile(&filter, "users", "u");
-        let entities = vec![
-            make_row_entity(1, vec![("age".to_string(), Value::Integer(25))]),
-            make_row_entity(2, vec![("age".to_string(), Value::Integer(40))]),
-            make_row_entity(3, vec![("age".to_string(), Value::Integer(31))]),
-            make_row_entity(4, vec![("age".to_string(), Value::Integer(30))]),
-        ];
-        let refs: Vec<&UnifiedEntity> = entities.iter().collect();
-
+        use CompiledEntityFilterDecision::{Match, Reject};
+        let compiled = CompiledEntityFilter::compile(&cmp("age", CompareOp::Gt, Value::Integer(30)), "users", "u");
+        let entities: Vec<_> = [(1, 25), (2, 40), (3, 31), (4, 30)].into_iter().map(|(id, age)| make_row_entity(id, vec![("age".into(), Value::Integer(age))])).collect();
+        let refs: Vec<_> = entities.iter().collect();
         let mut mask = Vec::new();
         compiled.evaluate_batch(&refs, &mut mask);
-        assert_eq!(
-            mask,
-            vec![
-                CompiledEntityFilterDecision::Reject,
-                CompiledEntityFilterDecision::Match,
-                CompiledEntityFilterDecision::Match,
-                CompiledEntityFilterDecision::Reject,
-            ]
-        );
+        assert_eq!(mask, vec![Reject, Match, Match, Reject]);
     }
 
     #[test]
     fn fallback_evaluation_requires_an_explicit_runtime_decision() {
-        let filter = Filter::Compare {
-            field: FieldRef::TableColumn {
-                table: String::new(),
-                column: "profile.role".to_string(),
-            },
-            op: CompareOp::Eq,
-            value: Value::text("admin"),
-        };
-        let compiled = CompiledEntityFilter::compile(&filter, "users", "u");
-        let entity = make_row_entity(1, vec![]);
-
-        assert_eq!(
-            compiled.evaluate(&entity),
-            CompiledEntityFilterDecision::NeedsFallback
-        );
+        let compiled = CompiledEntityFilter::compile(&cmp("profile.role", CompareOp::Eq, Value::text("admin")), "users", "u");
+        assert_eq!(compiled.evaluate(&make_row_entity(1, vec![])), CompiledEntityFilterDecision::NeedsFallback);
     }
 
     #[test]
     fn missing_field_bloom_does_not_override_null_or_boolean_semantics() {
-        let marker = FieldRef::TableColumn {
-            table: String::new(),
-            column: "marker".to_string(),
-        };
-        let id = FieldRef::TableColumn {
-            table: String::new(),
-            column: "id".to_string(),
-        };
-        let entity = make_row_entity(1, vec![("id".to_string(), Value::Integer(1))]);
-
-        let is_null =
-            CompiledEntityFilter::compile(&Filter::IsNull(marker.clone()), "users", "users");
-        assert_eq!(
-            is_null.evaluate(&entity),
-            CompiledEntityFilterDecision::Match
-        );
-
-        let alternative = CompiledEntityFilter::compile(
-            &Filter::Or(
-                Box::new(Filter::Compare {
-                    field: marker.clone(),
-                    op: CompareOp::Eq,
-                    value: Value::text("present"),
-                }),
-                Box::new(Filter::Compare {
-                    field: id,
-                    op: CompareOp::Eq,
-                    value: Value::Integer(1),
-                }),
-            ),
-            "users",
-            "users",
-        );
-        assert_eq!(
-            alternative.evaluate(&entity),
-            CompiledEntityFilterDecision::Match
-        );
-
-        let negated = CompiledEntityFilter::compile(
-            &Filter::Not(Box::new(Filter::Compare {
-                field: marker,
-                op: CompareOp::Eq,
-                value: Value::text("present"),
-            })),
-            "users",
-            "users",
-        );
-        assert_eq!(
-            negated.evaluate(&entity),
-            CompiledEntityFilterDecision::Match
-        );
+        let entity = make_row_entity(1, vec![("id".into(), Value::Integer(1))]);
+        let eq_present = cmp("marker", CompareOp::Eq, Value::text("present"));
+        assert_eq!(CompiledEntityFilter::compile(&Filter::IsNull(col("", "marker")), "users", "users").evaluate(&entity), CompiledEntityFilterDecision::Match);
+        let alt = Filter::Or(Box::new(eq_present.clone()), Box::new(cmp("id", CompareOp::Eq, Value::Integer(1))));
+        assert_eq!(CompiledEntityFilter::compile(&alt, "users", "users").evaluate(&entity), CompiledEntityFilterDecision::Match);
+        assert_eq!(CompiledEntityFilter::compile(&Filter::Not(Box::new(eq_present)), "users", "users").evaluate(&entity), CompiledEntityFilterDecision::Match);
     }
 
     #[test]
     fn evaluate_batch_on_empty_slice_is_noop() {
-        let filter = Filter::Compare {
-            field: FieldRef::TableColumn {
-                table: String::new(),
-                column: "age".to_string(),
-            },
-            op: CompareOp::Eq,
-            value: Value::Integer(1),
-        };
-        let compiled = CompiledEntityFilter::compile(&filter, "users", "u");
-        let entities: Vec<&UnifiedEntity> = Vec::new();
+        let compiled = CompiledEntityFilter::compile(&cmp("age", CompareOp::Eq, Value::Integer(1)), "users", "u");
         let mut mask = Vec::new();
-        compiled.evaluate_batch(&entities, &mut mask);
+        compiled.evaluate_batch(&[], &mut mask);
         assert!(mask.is_empty());
     }
 }

@@ -11,8 +11,8 @@
 //! ```
 
 use crate::ast::{
-    BinOp, CompareOp, DeleteQuery, Expr, FieldRef, Filter, InsertQuery, Projection, QueryExpr,
-    QueueCommand, TableQuery, UpdateQuery, UpdateTarget,
+    BinOp, DeleteQuery, Expr, FieldRef, Filter, InsertQuery, Projection, QueryExpr, QueueCommand,
+    TableQuery, UpdateQuery, UpdateTarget,
 };
 use reddb_types::types::Value;
 

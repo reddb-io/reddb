@@ -3,13 +3,9 @@
 //! Covers INSERT Row, UPDATE, and DELETE. UPDATE returns the
 //! post-image of the mutated row (matches PG).
 
+use crate::support::in_memory_runtime as rt;
 use reddb::application::ExecuteQueryInput;
-use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 #[test]
 fn returning_star_on_insert_returns_inserted_row() {

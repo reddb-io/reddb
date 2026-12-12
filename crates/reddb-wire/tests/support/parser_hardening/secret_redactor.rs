@@ -18,7 +18,6 @@
 //! insta::assert_snapshot!(name, formatted);
 //! ```
 
-#![allow(dead_code)]
 
 use insta::internals::SettingsBindDropGuard;
 use insta::Settings;

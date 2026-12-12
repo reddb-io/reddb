@@ -337,571 +337,111 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    #[test]
-    fn page_ownership_intent_round_trips_through_native_wal() {
-        let record = WalRecord::PageOwnership {
-            record: reddb_file::page_ownership_journal::PageOwnershipRecord::Reserve {
-                epoch: 7,
-                page_id: 67,
-            },
-        };
-        let bytes = record.encode();
-        let decoded = WalRecord::read(&mut Cursor::new(bytes))
-            .expect("decode WAL record")
-            .expect("record is present");
-        assert_eq!(decoded, record);
-    }
-
-    // ==================== WalRecord::encode Tests ====================
-
-    #[test]
-    fn test_encode_begin() {
-        let record = WalRecord::Begin { tx_id: 12345 };
-        let encoded = record.encode();
-        assert!(!encoded.is_empty());
-    }
-
-    #[test]
-    fn test_encode_commit() {
-        let record = WalRecord::Commit { tx_id: 99999 };
-        let encoded = record.encode();
-        assert!(!encoded.is_empty());
-    }
-
-    #[test]
-    fn test_encode_rollback() {
-        let record = WalRecord::Rollback { tx_id: 54321 };
-        let encoded = record.encode();
-        assert!(!encoded.is_empty());
-    }
-
-    #[test]
-    fn test_encode_checkpoint() {
-        let record = WalRecord::Checkpoint { lsn: 1000000 };
-        let encoded = record.encode();
-        assert!(!encoded.is_empty());
-    }
-
-    #[test]
-    fn test_encode_page_write_small() {
-        // Small data (< COMPRESS_THRESHOLD) stays uncompressed.
-        let data = vec![1, 2, 3, 4, 5];
-        let record = WalRecord::PageWrite {
-            tx_id: 100,
-            page_id: 42,
-            data: data.clone(),
-        };
-        let encoded = record.encode();
-        assert!(!encoded.is_empty());
-    }
-
-    #[test]
-    fn test_encode_page_write_empty_data() {
-        let record = WalRecord::PageWrite {
-            tx_id: 1,
-            page_id: 0,
-            data: vec![],
-        };
-        let encoded = record.encode();
-        assert!(!encoded.is_empty());
-    }
-
-    #[test]
-    fn test_encode_tx_commit_batch() {
-        let record = WalRecord::TxCommitBatch {
-            tx_id: 7,
-            actions: vec![b"insert".to_vec(), b"update".to_vec()],
-        };
-        let encoded = record.encode();
-        assert!(!encoded.is_empty());
-    }
-
-    // ==================== WalRecord::read Tests ====================
-
-    #[test]
-    fn test_read_begin_roundtrip() {
-        let original = WalRecord::Begin { tx_id: 42 };
-        let encoded = original.encode();
-
-        let mut cursor = Cursor::new(encoded);
-        let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn test_read_begin_roundtrip_preserves_term() {
-        let original = WalRecord::Begin { tx_id: 42 };
-        let encoded = original.encode_with_term(9);
-
-        let mut cursor = Cursor::new(encoded);
-        let (term, decoded) = WalRecord::read_with_term(&mut cursor).unwrap().unwrap();
-
-        assert_eq!(term, 9);
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn test_read_begin_roundtrip_preserves_authority_epoch() {
-        let original = WalRecord::Begin { tx_id: 42 };
-        let authority = WalRecordAuthority {
-            term: 9,
-            ownership_epoch: Some(12),
-        };
-        let mut encoded = Vec::new();
-        original.encode_with_authority_into(&mut encoded, authority);
-
-        let mut cursor = Cursor::new(encoded);
-        let (decoded_authority, decoded) = WalRecord::read_with_authority(&mut cursor)
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(decoded_authority, authority);
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn test_read_commit_roundtrip() {
-        let original = WalRecord::Commit { tx_id: 999 };
-        let encoded = original.encode();
-
-        let mut cursor = Cursor::new(encoded);
-        let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn test_read_rollback_roundtrip() {
-        let original = WalRecord::Rollback { tx_id: 777 };
-        let encoded = original.encode();
-
-        let mut cursor = Cursor::new(encoded);
-        let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn test_read_checkpoint_roundtrip() {
-        let original = WalRecord::Checkpoint { lsn: 123456789 };
-        let encoded = original.encode();
-
-        let mut cursor = Cursor::new(encoded);
-        let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn test_read_page_write_roundtrip() {
-        let original = WalRecord::PageWrite {
-            tx_id: 50,
-            page_id: 100,
-            data: vec![10, 20, 30, 40, 50, 60, 70, 80],
-        };
-        let encoded = original.encode();
-
-        let mut cursor = Cursor::new(encoded);
-        let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn test_read_tx_commit_batch_roundtrip() {
-        let original = WalRecord::TxCommitBatch {
-            tx_id: 42,
-            actions: vec![b"old-version".to_vec(), b"new-version".to_vec()],
-        };
-        let encoded = original.encode();
-
-        let mut cursor = Cursor::new(encoded);
-        let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn test_vector_insert_roundtrip() {
-        let original = WalRecord::VectorInsert {
-            collection: "turbo".to_string(),
-            entity_id: 42,
-            vector: vec![1.0, -0.5, 0.25],
-        };
-        let encoded = original.encode();
-
-        let mut cursor = Cursor::new(encoded);
-        let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn test_read_page_write_large_data() {
-        // Large enough to trigger compression.
-        let data: Vec<u8> = (0..4096).map(|i| (i % 256) as u8).collect();
-        let original = WalRecord::PageWrite {
-            tx_id: 1,
-            page_id: 0,
-            data,
-        };
-        let encoded = original.encode();
-
-        let mut cursor = Cursor::new(encoded);
-        let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
-        // Round-trip: decoded data matches original (even if encoded differently).
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn page_write_compressed_roundtrip() {
-        // Highly compressible payload: 1 KiB of repeated bytes.
-        let data = vec![0xABu8; 1024];
-        let record = WalRecord::PageWrite {
-            tx_id: 7,
-            page_id: 3,
-            data: data.clone(),
-        };
-        let encoded = record.encode();
-
-        let mut cursor = Cursor::new(encoded);
-        let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-        assert_eq!(
-            decoded,
-            WalRecord::PageWrite {
-                tx_id: 7,
-                page_id: 3,
-                data
-            }
-        );
-    }
-
-    #[test]
-    fn full_page_image_roundtrip() {
-        let data: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
-        let original = WalRecord::FullPageImage {
-            tx_id: 11,
-            page_id: 9,
-            ckpt_epoch: 42,
-            data: data.clone(),
-        };
-        let encoded = original.encode();
-
-        let mut cursor = Cursor::new(encoded);
-        let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn full_page_image_checksum_mismatch_detected() {
-        let original = WalRecord::FullPageImage {
-            tx_id: 1,
-            page_id: 2,
-            ckpt_epoch: 3,
-            data: vec![0xAA; 32],
-        };
-        let mut encoded = original.encode();
-        let mid = encoded.len() / 2;
-        encoded[mid] ^= 0xFF;
-        let mut cursor = Cursor::new(encoded);
-        assert!(WalRecord::read(&mut cursor).is_err());
-    }
-
-    #[test]
-    fn test_read_eof() {
-        let mut cursor = Cursor::new(Vec::<u8>::new());
-        let result = WalRecord::read(&mut cursor).unwrap();
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_read_invalid_record_type() {
-        let buf = vec![99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; // Invalid type 99
-        let mut cursor = Cursor::new(buf);
-        let result = WalRecord::read(&mut cursor);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_read_checksum_mismatch() {
-        let record = WalRecord::Begin { tx_id: 42 };
-        let mut encoded = record.encode();
-
-        // Corrupt the last byte (checksum)
-        let len = encoded.len();
-        encoded[len - 1] ^= 0xFF;
-
-        let mut cursor = Cursor::new(encoded);
-        let result = WalRecord::read(&mut cursor);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_read_data_corruption() {
-        let record = WalRecord::PageWrite {
-            tx_id: 1,
-            page_id: 2,
-            data: vec![1, 2, 3, 4],
-        };
-        let mut encoded = record.encode();
-
-        // Corrupt a data byte
-        encoded[15] ^= 0xFF;
-
-        let mut cursor = Cursor::new(encoded);
-        let result = WalRecord::read(&mut cursor);
-        assert!(result.is_err()); // Checksum will fail
-    }
-
-    // ==================== Multiple Records Tests ====================
-
-    #[test]
-    fn test_multiple_records_sequential() {
-        let records = vec![
-            WalRecord::Begin { tx_id: 1 },
-            WalRecord::PageWrite {
-                tx_id: 1,
-                page_id: 10,
-                data: vec![1, 2, 3],
-            },
-            WalRecord::PageWrite {
-                tx_id: 1,
-                page_id: 20,
-                data: vec![4, 5, 6],
-            },
-            WalRecord::Commit { tx_id: 1 },
-            WalRecord::Checkpoint { lsn: 100 },
-        ];
-
-        // Encode all
-        let mut buf = Vec::new();
-        for r in &records {
-            buf.extend_from_slice(&r.encode());
-        }
-
-        // Read them back
-        let mut cursor = Cursor::new(buf);
-        for expected in &records {
-            let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-            assert_eq!(&decoded, expected);
-        }
-
-        // Next read should return None (EOF)
-        assert!(WalRecord::read(&mut cursor).unwrap().is_none());
-    }
-
-    // ==================== Constants Tests ====================
-
-    // ==================== encode_into scratch-buffer Tests ====================
-
-    /// `encode_into` appended to a fresh scratch must be byte-identical to the
-    /// per-allocation `encode()` baseline, for every record variant.
-    #[test]
-    fn test_encode_into_matches_encode_for_all_variants() {
-        let records = vec![
-            WalRecord::Begin { tx_id: 12345 },
-            WalRecord::Commit { tx_id: 99999 },
-            WalRecord::Rollback { tx_id: 54321 },
-            WalRecord::Checkpoint { lsn: 1_000_000 },
-            WalRecord::PageWrite {
-                tx_id: 100,
-                page_id: 42,
-                data: vec![1, 2, 3, 4, 5],
-            },
-            // Large, highly compressible payload → exercises the
-            // PageWriteCompressed early-return branch.
-            WalRecord::PageWrite {
-                tx_id: 7,
-                page_id: 3,
-                data: vec![0xABu8; 1024],
-            },
-            WalRecord::TxCommitBatch {
-                tx_id: 7,
-                actions: vec![b"insert".to_vec(), b"update".to_vec()],
-            },
-            WalRecord::FullPageImage {
-                tx_id: 11,
-                page_id: 9,
-                ckpt_epoch: 42,
-                data: (0..4096).map(|i| (i % 251) as u8).collect(),
-            },
-            WalRecord::VectorInsert {
-                collection: "turbo".to_string(),
-                entity_id: 42,
-                vector: vec![1.0, -0.5, 0.25],
-            },
-        ];
-
-        for record in &records {
-            let baseline = record.encode();
-            let mut scratch = Vec::new();
-            record.encode_into(&mut scratch);
-            assert_eq!(scratch, baseline, "encode_into mismatch for {record:?}");
-        }
-    }
-
-    /// Reusing one scratch buffer across several records yields exactly the
-    /// concatenation of the per-record `encode()` baselines — proving the
-    /// checksum is computed over each record's own slice, not the whole buffer.
-    #[test]
-    fn test_encode_into_reuses_scratch_across_records() {
-        let records = vec![
-            WalRecord::Begin { tx_id: 1 },
-            WalRecord::PageWrite {
-                tx_id: 1,
-                page_id: 10,
-                data: vec![1, 2, 3],
-            },
-            WalRecord::Commit { tx_id: 1 },
-        ];
-
-        let mut expected = Vec::new();
-        for r in &records {
-            expected.extend_from_slice(&r.encode());
-        }
-
-        // One scratch, reused for every record — no per-record allocation.
-        let mut scratch = Vec::new();
-        for r in &records {
-            r.encode_into(&mut scratch);
-        }
-
-        assert_eq!(scratch, expected);
-
-        // And the concatenation round-trips back to the original records.
-        let mut cursor = Cursor::new(scratch);
-        for expected in &records {
-            let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-            assert_eq!(&decoded, expected);
-        }
-        assert!(WalRecord::read(&mut cursor).unwrap().is_none());
-    }
-
-    /// Every record variant, including empty/large/compressible payloads and
-    /// the edge cases each variant can carry.
     fn every_record_variant() -> Vec<WalRecord> {
         vec![
+            WalRecord::PageOwnership {
+                record: reddb_file::page_ownership_journal::PageOwnershipRecord::Reserve { epoch: 7, page_id: 67 },
+            },
             WalRecord::Begin { tx_id: 12345 },
             WalRecord::Commit { tx_id: 99999 },
             WalRecord::Rollback { tx_id: 54321 },
             WalRecord::Checkpoint { lsn: 1_000_000 },
-            // Below the compression threshold → literal PageWrite frame.
-            WalRecord::PageWrite {
-                tx_id: 100,
-                page_id: 42,
-                data: vec![1, 2, 3, 4, 5],
-            },
-            WalRecord::PageWrite {
-                tx_id: 1,
-                page_id: 0,
-                data: Vec::new(),
-            },
-            // Compressible and above the threshold → PageWriteCompressed frame.
-            WalRecord::PageWrite {
-                tx_id: 7,
-                page_id: 3,
-                data: vec![0xABu8; 1024],
-            },
-            // Above the threshold but incompressible → stays a literal PageWrite.
+            WalRecord::PageWrite { tx_id: 100, page_id: 42, data: vec![1, 2, 3, 4, 5] },
+            WalRecord::PageWrite { tx_id: 1, page_id: 0, data: Vec::new() },
+            WalRecord::PageWrite { tx_id: 7, page_id: 3, data: vec![0xABu8; 1024] },
+            WalRecord::PageWrite { tx_id: 1, page_id: 0, data: (0..4096).map(|i| (i % 256) as u8).collect() },
             WalRecord::PageWrite {
                 tx_id: 8,
                 page_id: 4,
-                data: (0..300u32)
-                    .map(|i| i.wrapping_mul(2_654_435_761) as u8)
-                    .collect(),
+                data: (0..300u32).map(|i| i.wrapping_mul(2_654_435_761) as u8).collect(),
             },
-            WalRecord::TxCommitBatch {
-                tx_id: 7,
-                actions: vec![b"insert".to_vec(), Vec::new(), b"update".to_vec()],
-            },
-            WalRecord::TxCommitBatch {
-                tx_id: 8,
-                actions: Vec::new(),
-            },
-            WalRecord::FullPageImage {
-                tx_id: 11,
-                page_id: 9,
-                ckpt_epoch: 42,
-                data: (0..4096).map(|i| (i % 251) as u8).collect(),
-            },
-            WalRecord::VectorInsert {
-                collection: "turbo".to_string(),
-                entity_id: 42,
-                vector: vec![1.0, -0.5, 0.25],
-            },
+            WalRecord::TxCommitBatch { tx_id: 7, actions: vec![b"insert".to_vec(), Vec::new(), b"update".to_vec()] },
+            WalRecord::TxCommitBatch { tx_id: 8, actions: Vec::new() },
+            WalRecord::FullPageImage { tx_id: 11, page_id: 9, ckpt_epoch: 42, data: (0..4096).map(|i| (i % 251) as u8).collect() },
+            WalRecord::VectorInsert { collection: "turbo".into(), entity_id: 42, vector: vec![1.0, -0.5, 0.25] },
             WalRecord::ProbabilisticDelta {
                 kind: 1,
                 operation: 2,
-                name: "visitors".to_string(),
+                name: "visitors".into(),
                 operands: vec![b"alice".to_vec(), b"bob".to_vec()],
             },
         ]
     }
 
-    /// The borrowed encode path (#2013) must persist *exactly* the bytes the
-    /// pre-#2013 owning path persisted, for every record variant and for both
-    /// the term-only and the full-authority envelope. The on-disk format is
-    /// frozen; only the in-memory representation changed.
     #[test]
-    fn borrowed_encode_is_byte_identical_to_the_owning_frame_path() {
+    fn all_variants_roundtrip_encode_into_and_match_owning_frame() {
+        let authority = WalRecordAuthority { term: 17, ownership_epoch: Some(5) };
         for record in every_record_variant() {
-            // Old path: clone the payload into an owned frame, then encode.
-            let mut owned_bytes = Vec::new();
-            encode_main_wal_record_frame_into(&record.to_file_frame(), 17, &mut owned_bytes)
-                .expect("owning encode");
+            let encoded = record.encode();
+            assert!(!encoded.is_empty());
+            assert_eq!(WalRecord::read(&mut Cursor::new(&encoded)).unwrap().unwrap(), record);
 
-            // New path: encode straight from the borrowed record.
-            let mut borrowed_bytes = Vec::new();
-            record.encode_with_term_into(&mut borrowed_bytes, 17);
+            let mut scratch = Vec::new();
+            record.encode_into(&mut scratch);
+            assert_eq!(scratch, encoded, "encode_into mismatch for {record:?}");
 
-            assert_eq!(
-                borrowed_bytes, owned_bytes,
-                "borrowed encode diverged from the owning baseline for {record:?}"
-            );
+            let mut owned_term = Vec::new();
+            encode_main_wal_record_frame_into(&record.to_file_frame(), 17, &mut owned_term).unwrap();
+            let mut borrowed_term = Vec::new();
+            record.encode_with_term_into(&mut borrowed_term, 17);
+            assert_eq!(borrowed_term, owned_term, "borrowed term encode diverged for {record:?}");
+            let (term, decoded) = WalRecord::read_with_term(&mut Cursor::new(&borrowed_term)).unwrap().unwrap();
+            assert_eq!((term, decoded), (17, record.clone()));
 
-            // Same again through the authority envelope (with an ownership epoch).
-            let authority = WalRecordAuthority {
-                term: 17,
-                ownership_epoch: Some(5),
-            };
             let mut owned_auth = Vec::new();
-            encode_main_wal_record_frame_with_authority_into(
-                &record.to_file_frame(),
-                authority,
-                &mut owned_auth,
-            )
-            .expect("owning authority encode");
-
+            encode_main_wal_record_frame_with_authority_into(&record.to_file_frame(), authority, &mut owned_auth).unwrap();
             let mut borrowed_auth = Vec::new();
             record.encode_with_authority_into(&mut borrowed_auth, authority);
-
-            assert_eq!(
-                borrowed_auth, owned_auth,
-                "borrowed authority encode diverged from the owning baseline for {record:?}"
-            );
-
-            // And the persisted bytes still decode back to the original record.
-            let mut cursor = Cursor::new(borrowed_bytes);
-            let (term, decoded) = WalRecord::read_with_term(&mut cursor).unwrap().unwrap();
-            assert_eq!(term, 17);
-            assert_eq!(decoded, record);
+            assert_eq!(borrowed_auth, owned_auth, "borrowed auth encode diverged for {record:?}");
+            let (decoded_auth, decoded) = WalRecord::read_with_authority(&mut Cursor::new(&borrowed_auth)).unwrap().unwrap();
+            assert_eq!((decoded_auth, decoded), (authority, record));
         }
+
+        let prefix = b"PREFIX-BYTES".to_vec();
+        let rec = WalRecord::Begin { tx_id: 42 };
+        let mut scratch = prefix.clone();
+        rec.encode_with_term_into(&mut scratch, 9);
+        assert_eq!(&scratch[..prefix.len()], &prefix[..]);
+        assert_eq!(&scratch[prefix.len()..], &rec.encode_with_term(9)[..]);
     }
 
-    /// `encode_with_term_into` honours the term and matches the allocating
-    /// `encode_with_term` baseline even when appended after existing bytes.
     #[test]
-    fn test_encode_with_term_into_matches_and_preserves_prefix() {
-        let prefix = b"PREFIX-BYTES".to_vec();
-        let record = WalRecord::Begin { tx_id: 42 };
+    fn sequential_stream_and_scratch_reuse_roundtrip() {
+        let records = vec![
+            WalRecord::Begin { tx_id: 1 },
+            WalRecord::PageWrite { tx_id: 1, page_id: 10, data: vec![1, 2, 3] },
+            WalRecord::PageWrite { tx_id: 1, page_id: 20, data: vec![4, 5, 6] },
+            WalRecord::Commit { tx_id: 1 },
+            WalRecord::Checkpoint { lsn: 100 },
+        ];
+        let mut expected = Vec::new();
+        let mut scratch = Vec::new();
+        for r in &records {
+            expected.extend_from_slice(&r.encode());
+            r.encode_into(&mut scratch);
+        }
+        assert_eq!(scratch, expected);
+        let mut cursor = Cursor::new(scratch);
+        for exp in &records {
+            assert_eq!(&WalRecord::read(&mut cursor).unwrap().unwrap(), exp);
+        }
+        assert!(WalRecord::read(&mut cursor).unwrap().is_none());
+    }
 
-        let mut scratch = prefix.clone();
-        record.encode_with_term_into(&mut scratch, 9);
+    #[test]
+    fn eof_invalid_type_and_corruption_detected() {
+        assert!(WalRecord::read(&mut Cursor::new(Vec::<u8>::new())).unwrap().is_none());
+        assert!(WalRecord::read(&mut Cursor::new(vec![99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])).is_err());
 
-        // Prefix untouched; suffix equals the allocating baseline.
-        assert_eq!(&scratch[..prefix.len()], &prefix[..]);
-        assert_eq!(&scratch[prefix.len()..], &record.encode_with_term(9)[..]);
+        for (record, flip_at) in [
+            (WalRecord::Begin { tx_id: 42 }, usize::MAX),
+            (WalRecord::PageWrite { tx_id: 1, page_id: 2, data: vec![1, 2, 3, 4] }, 15),
+            (WalRecord::FullPageImage { tx_id: 1, page_id: 2, ckpt_epoch: 3, data: vec![0xAA; 32] }, 25),
+        ] {
+            let mut encoded = record.encode();
+            let idx = flip_at.min(encoded.len() - 1);
+            encoded[idx] ^= 0xFF;
+            assert!(WalRecord::read(&mut Cursor::new(encoded)).is_err());
+        }
     }
 }

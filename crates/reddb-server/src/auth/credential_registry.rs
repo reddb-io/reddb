@@ -51,6 +51,12 @@ struct RemoteRecord {
     grants: Grants,
 }
 
+const UNSUPPORTED_ERR: &str = "shared credentials require a CAS-capable backend";
+
+fn is_owner_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub(crate) fn owner_key(id: &UserId) -> String {
     let bytes = ::serde_json::to_vec(&(&id.tenant, &id.username)).expect("serializing strings");
     hex::encode(crate::crypto::sha256::sha256(&bytes))
@@ -58,10 +64,7 @@ pub(crate) fn owner_key(id: &UserId) -> String {
 
 pub(crate) fn session_keys(token: &str) -> Option<(&str, String)> {
     let (secret, owner) = token.rsplit_once('.')?;
-    if !secret.starts_with("rs_")
-        || owner.len() != 64
-        || !owner.bytes().all(|c| c.is_ascii_hexdigit())
-    {
+    if !secret.starts_with("rs_") || !is_owner_hex(owner) {
         return None;
     }
     Some((
@@ -123,17 +126,13 @@ impl CredentialRegistry {
                 let prefix = format!("{root}/");
                 let mut total = 0;
                 for key in backend.list(&prefix).map_err(|e| e.to_string())? {
-                    if key
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                    {
+                    if key.rsplit(['/', '\\']).next().is_some_and(is_owner_hex) {
                         total += count(&Self::remote_read(&**backend, &key)?.grants);
                     }
                 }
                 Ok(total)
             }
-            Self::Unsupported => Err("shared credentials require a CAS-capable backend".into()),
+            Self::Unsupported => Err(UNSUPPORTED_ERR.into()),
         }
     }
 
@@ -147,6 +146,24 @@ impl CredentialRegistry {
         }
     }
 
+    fn evict_local_cache(cache: &RwLock<HashMap<String, CachedLocalGrants>>, owner: &str) {
+        if cache.read().contains_key(owner) {
+            cache.write().remove(owner);
+        }
+    }
+
+    fn store_local_cache(
+        cache: &RwLock<HashMap<String, CachedLocalGrants>>,
+        owner: &str,
+        entry: CachedLocalGrants,
+    ) {
+        let mut guard = cache.write();
+        if guard.len() >= LOCAL_CACHE_MAX_OWNERS && !guard.contains_key(owner) {
+            guard.clear();
+        }
+        guard.insert(owner.to_owned(), entry);
+    }
+
     fn read_local_grants(
         backend: &dyn AtomicRemoteBackend,
         root: &str,
@@ -154,12 +171,10 @@ impl CredentialRegistry {
         owner: &str,
     ) -> Result<Option<Arc<Grants>>, String> {
         let key = format!("{root}/{owner}");
-        let stamp = local_control_record_stamp(&key).map_err(|e| e.to_string())?;
-        let Some((modified, len)) = stamp else {
+        let Some((modified, len)) = local_control_record_stamp(&key).map_err(|e| e.to_string())?
+        else {
             // File disappeared / never existed: purge any stale cache entry.
-            if cache.read().contains_key(owner) {
-                cache.write().remove(owner);
-            }
+            Self::evict_local_cache(cache, owner);
             return Ok(None);
         };
 
@@ -182,9 +197,7 @@ impl CredentialRegistry {
             .read_control_record(&key)
             .map_err(|e| e.to_string())?
         else {
-            if cache.read().contains_key(owner) {
-                cache.write().remove(owner);
-            }
+            Self::evict_local_cache(cache, owner);
             return Ok(None);
         };
         let hash = blake3::hash(&bytes);
@@ -207,18 +220,10 @@ impl CredentialRegistry {
 
         let record: RemoteRecord = ::serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let grants = Arc::new(record.grants);
-        let mut guard = cache.write();
-        if guard.len() >= LOCAL_CACHE_MAX_OWNERS && !guard.contains_key(owner) {
-            guard.clear();
-        }
-        guard.insert(
-            owner.to_owned(),
-            CachedLocalGrants {
-                modified,
-                len,
-                hash,
-                grants: Arc::clone(&grants),
-            },
+        Self::store_local_cache(
+            cache,
+            owner,
+            CachedLocalGrants { modified, len, hash, grants: Arc::clone(&grants) },
         );
         Ok(Some(grants))
     }
@@ -230,19 +235,15 @@ impl CredentialRegistry {
     ) -> Result<Option<Grant>, String> {
         match self {
             Self::Memory(all) => Ok(all.lock().get(owner).and_then(select)),
-            Self::Local {
-                backend,
-                root,
-                cache,
-            } => Ok(
-                Self::read_local_grants(&**backend, root, cache, owner)?
-                    .and_then(|grants| select(&grants)),
-            ),
+            Self::Local { backend, root, cache } => {
+                Ok(Self::read_local_grants(&**backend, root, cache, owner)?
+                    .and_then(|grants| select(&grants)))
+            }
             Self::Shared(backend, root) => {
                 let record = Self::remote_read(&**backend, &format!("{root}/{owner}"))?;
                 Ok(select(&record.grants))
             }
-            Self::Unsupported => Err("shared credentials require a CAS-capable backend".into()),
+            Self::Unsupported => Err(UNSUPPORTED_ERR.into()),
         }
     }
 
@@ -264,11 +265,7 @@ impl CredentialRegistry {
         };
         let (backend, root) = match self {
             Self::Local { backend, root, .. } | Self::Shared(backend, root) => (backend, root),
-            _ => {
-                return self
-                    .read_grant(owner, select)
-                    .map(|grant| grant.map(Arc::new));
-            }
+            _ => return self.read_grant(owner, select).map(|g| g.map(Arc::new)),
         };
         let Some(bytes) = backend
             .read_control_record(&format!("{root}/{owner}"))
@@ -293,92 +290,58 @@ impl CredentialRegistry {
         owner: &str,
         apply: impl Fn(&mut Grants) -> bool,
     ) -> Result<bool, String> {
-        match self {
-            Self::Memory(all) => Ok(apply(all.lock().entry(owner.to_owned()).or_default())),
-            Self::Local {
-                backend,
-                root,
-                cache,
-            } => {
-                let key = format!("{root}/{owner}");
-                for _ in 0..32 {
-                    let version = backend.object_version(&key).map_err(|e| e.to_string())?;
-                    let mut record = Self::remote_read(&**backend, &key)?;
-                    if !apply(&mut record.grants) {
-                        return Ok(false);
-                    }
-                    record.revision = record
-                        .revision
-                        .checked_add(1)
-                        .ok_or("credential revision exhausted")?;
-                    let bytes = ::serde_json::to_vec(&record).map_err(|e| e.to_string())?;
-                    let hash = blake3::hash(&bytes);
-                    let mut tmp = tempfile::Builder::new()
-                        .prefix("reddb-credential-")
-                        .tempfile_in(reddb_file::host::scratch_dir())
-                        .map_err(|e| e.to_string())?;
-                    std::io::Write::write_all(&mut tmp, &bytes).map_err(|e| e.to_string())?;
-                    let cond = version.map_or(ConditionalPut::IfAbsent, ConditionalPut::IfVersion);
-                    match backend.upload_conditional(tmp.path(), &key, cond) {
-                        Ok(_) => {
-                            let (modified, len) = local_control_record_stamp(&key)
-                                .ok()
-                                .flatten()
-                                .unwrap_or((None, bytes.len() as u64));
-                            let mut guard = cache.write();
-                            if guard.len() >= LOCAL_CACHE_MAX_OWNERS && !guard.contains_key(owner)
-                            {
-                                guard.clear();
-                            }
-                            guard.insert(
-                                owner.to_owned(),
-                                CachedLocalGrants {
-                                    modified,
-                                    len,
-                                    hash,
-                                    grants: Arc::new(record.grants),
-                                },
-                            );
-                            return Ok(true);
-                        }
-                        Err(BackendError::PreconditionFailed(_)) => continue,
-                        Err(e) => return Err(e.to_string()),
-                    }
-                }
-                Err("credential registry is busy".into())
+        let (backend, root, cache) = match self {
+            Self::Memory(all) => return Ok(apply(all.lock().entry(owner.to_owned()).or_default())),
+            Self::Local { backend, root, cache } => (backend, root, Some(cache)),
+            Self::Shared(backend, root) => (backend, root, None),
+            Self::Unsupported => return Err(UNSUPPORTED_ERR.into()),
+        };
+        let key = format!("{root}/{owner}");
+        for _ in 0..32 {
+            let version = backend.object_version(&key).map_err(|e| e.to_string())?;
+            let mut record = Self::remote_read(&**backend, &key)?;
+            if !apply(&mut record.grants) {
+                return Ok(false);
             }
-            Self::Shared(backend, root) => {
-                let key = format!("{root}/{owner}");
-                for _ in 0..32 {
-                    let version = backend.object_version(&key).map_err(|e| e.to_string())?;
-                    let mut record = Self::remote_read(&**backend, &key)?;
-                    if !apply(&mut record.grants) {
-                        return Ok(false);
+            record.revision = record
+                .revision
+                .checked_add(1)
+                .ok_or("credential revision exhausted")?;
+            // Serialize in memory and write once: `to_writer` on the bare file
+            // issued one write(2) per JSON token, ~40 per live grant, on every login.
+            let bytes = ::serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+            let mut tmp = tempfile::Builder::new()
+                .prefix("reddb-credential-")
+                .tempfile_in(reddb_file::host::scratch_dir())
+                .map_err(|e| e.to_string())?;
+            std::io::Write::write_all(&mut tmp, &bytes).map_err(|e| e.to_string())?;
+            let cond = version.map_or(ConditionalPut::IfAbsent, ConditionalPut::IfVersion);
+            match backend.upload_conditional(tmp.path(), &key, cond) {
+                Ok(_) => {
+                    if let Some(cache) = cache {
+                        let hash = blake3::hash(&bytes);
+                        let (modified, len) = local_control_record_stamp(&key)
+                            .ok()
+                            .flatten()
+                            .unwrap_or((None, bytes.len() as u64));
+                        Self::store_local_cache(
+                            cache,
+                            owner,
+                            CachedLocalGrants {
+                                modified,
+                                len,
+                                hash,
+                                grants: Arc::new(record.grants),
+                            },
+                        );
                     }
-                    record.revision = record
-                        .revision
-                        .checked_add(1)
-                        .ok_or("credential revision exhausted")?;
-                    // Serialize in memory and write once: `to_writer` on the
-                    // bare file issued one write(2) per JSON token, ~40 per
-                    // live grant, on every login.
-                    let bytes = ::serde_json::to_vec(&record).map_err(|e| e.to_string())?;
-                    let mut tmp = tempfile::Builder::new()
-                        .prefix("reddb-credential-")
-                        .tempfile_in(reddb_file::host::scratch_dir())
-                        .map_err(|e| e.to_string())?;
-                    std::io::Write::write_all(&mut tmp, &bytes).map_err(|e| e.to_string())?;
-                    let cond = version.map_or(ConditionalPut::IfAbsent, ConditionalPut::IfVersion);
-                    match backend.upload_conditional(tmp.path(), &key, cond) {
-                        Ok(_) => return Ok(true),
-                        Err(BackendError::PreconditionFailed(_)) => continue,
-                        Err(e) => return Err(e.to_string()),
-                    }
+                    return Ok(true);
                 }
-                Err("credential registry is busy".into())
+                Err(BackendError::PreconditionFailed(_)) => continue,
+                Err(e) => return Err(e.to_string()),
             }
-            Self::Unsupported => Err("shared credentials require a CAS-capable backend".into()),
         }
+        Err("credential registry is busy".into())
     }
 }
 

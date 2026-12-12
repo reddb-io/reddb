@@ -11,34 +11,22 @@
 //! `handle_query_binary`, streaming bulk, prepared statements) are
 //! exposed as native RedWire frame kinds.
 
-use std::sync::Arc;
-
-use super::protocol::encode_value;
 use crate::application::ports::RuntimeEntityPort;
 use crate::runtime::query_request::{
     ParamValue, PreparedId, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
 use crate::runtime::RedDBRuntime;
-use crate::storage::unified::{EntityData, EntityId};
-use reddb_rql::sql_lowering::effective_table_filter;
-use reddb_types::Value;
 use reddb_wire::legacy::{
-    build_legacy_bulk_ok_frame, build_legacy_bulk_stream_ack_frame,
-    build_legacy_cursor_batch_frame, build_legacy_cursor_ok_frame, build_legacy_error_frame,
-    build_legacy_prepared_ok_frame, build_legacy_result_frame, encode_result_payload_header,
-    MSG_BULK_INSERT_BINARY, MSG_BULK_INSERT_PREVALIDATED, MSG_BULK_OK, MSG_BULK_STREAM_COMMIT,
-    MSG_BULK_STREAM_ROWS, MSG_BULK_STREAM_START, MSG_CURSOR_BATCH, MSG_CURSOR_OK, MSG_ERROR,
-    MSG_PREPARED_OK, MSG_QUERY, MSG_QUERY_BINARY, MSG_RESULT, VAL_F64, VAL_I64, VAL_TEXT, VAL_U64,
+    build_legacy_bulk_ok_frame, build_legacy_bulk_stream_ack_frame, build_legacy_error_frame,
+    build_legacy_prepared_ok_frame,
 };
 use reddb_wire::redwire::{
-    decode_bulk_binary_payload, decode_bulk_json_payload, decode_bulk_ok_count_payload,
-    decode_bulk_stream_rows_payload, decode_bulk_stream_start_payload, decode_close_cursor_payload,
-    decode_deallocate_payload, decode_declare_cursor_payload, decode_execute_prepared_payload,
-    decode_fetch_payload, decode_prepare_payload, encode_bulk_ok_count_payload,
-    encode_cursor_batch_payload, encode_cursor_ok_payload, encode_prepared_ok_payload,
-    BulkBinaryFlavor,
+    decode_bulk_binary_payload, decode_bulk_stream_rows_payload, decode_bulk_stream_start_payload,
+    decode_execute_prepared_payload, decode_prepare_payload, encode_bulk_ok_count_payload,
+    encode_prepared_ok_payload, BulkBinaryFlavor,
 };
 
+#[cfg(test)]
 pub(crate) fn handle_query(runtime: &RedDBRuntime, payload: &[u8]) -> LegacyQueryResponse {
     match handle_query_or_moved(runtime, payload) {
         Ok(resp) => resp,
@@ -96,6 +84,7 @@ fn direct_scan_disabled() -> bool {
 /// on the wire. The only observable difference between MSG_QUERY
 /// and MSG_QUERY_BINARY is the client-side intent marker — useful
 /// for routing/telemetry, but no longer a functional divergence.
+#[cfg(test)]
 pub(crate) fn handle_query_binary(runtime: &RedDBRuntime, payload: &[u8]) -> LegacyQueryResponse {
     handle_query(runtime, payload)
 }
@@ -107,47 +96,9 @@ pub(crate) fn handle_query_binary_or_moved(
     handle_query_or_moved(runtime, payload)
 }
 
-fn encode_entity_binary(entity: &crate::storage::unified::UnifiedEntity) -> Vec<u8> {
-    let mut cols: Vec<String> = vec!["rid".into(), "created_at".into(), "updated_at".into()];
-    if let EntityData::Row(ref row) = entity.data {
-        if let Some(ref named) = row.named {
-            cols.extend(named.keys().cloned());
-        }
-    }
-
-    let mut body = Vec::with_capacity(256);
-    encode_result_payload_header(&mut body, cols.iter().map(String::as_str), 1);
-    for col in &cols {
-        let val = match col.as_str() {
-            "rid" => Value::UnsignedInteger(entity.logical_id().raw()),
-            "created_at" => Value::UnsignedInteger(entity.created_at),
-            "updated_at" => Value::UnsignedInteger(entity.updated_at),
-            other => {
-                if let EntityData::Row(ref r) = entity.data {
-                    r.named
-                        .as_ref()
-                        .and_then(|n| n.get(other))
-                        .cloned()
-                        .unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                }
-            }
-        };
-        encode_value(&mut body, &val);
-    }
-
-    build_legacy_result_frame(&body)
-}
-
-fn encode_empty_result() -> Vec<u8> {
-    let mut body = Vec::with_capacity(6);
-    encode_result_payload_header(&mut body, std::iter::empty::<&str>(), 0);
-    build_legacy_result_frame(&body)
-}
-
+#[cfg(test)]
 pub(crate) fn handle_bulk_insert(runtime: &RedDBRuntime, payload: &[u8]) -> Vec<u8> {
-    let decoded = match decode_bulk_json_payload(payload) {
+    let decoded = match reddb_wire::redwire::decode_bulk_json_payload(payload) {
         Ok(decoded) => decoded,
         Err(err) => return make_error(err.to_string().as_bytes()),
     };
@@ -215,8 +166,18 @@ fn encode_result(
 /// Routing goes through `create_rows_batch_columnar`, which fast-paths
 /// to the prevalidated columnar kernel when the collection carries no
 /// contract — same shape `MSG_BULK_INSERT_PREVALIDATED` already uses.
-pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) -> Vec<u8> {
-    let decoded = match decode_bulk_binary_payload(payload, BulkBinaryFlavor::Binary) {
+fn handle_bulk_insert_binary_with_flavor(
+    runtime: &RedDBRuntime,
+    payload: &[u8],
+    flavor: BulkBinaryFlavor,
+) -> Vec<u8> {
+    let prevalidated = matches!(flavor, BulkBinaryFlavor::Prevalidated);
+    let (decode_prefix, insert_prefix) = if prevalidated {
+        ("prevalidated", "prevalidated bulk insert")
+    } else {
+        ("binary bulk", "bulk insert")
+    };
+    let decoded = match decode_bulk_binary_payload(payload, flavor) {
         Ok(decoded) => decoded,
         Err(err) => return make_error(err.to_string().as_bytes()),
     };
@@ -226,18 +187,15 @@ pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) 
                 decoded.collection,
                 decoded.columns,
                 decoded.rows,
-                false,
+                prevalidated,
                 None,
                 0,
             ) {
-                Ok(count) => {
-                    let payload = encode_bulk_ok_count_payload(count);
-                    build_legacy_bulk_ok_frame(&payload)
-                }
+                Ok(count) => build_legacy_bulk_ok_frame(&encode_bulk_ok_count_payload(count)),
                 Err(crate::api::RedDBError::MovedRedirect(moved)) => {
                     make_error(format!("MOVED {}", moved.owner_addr).as_bytes())
                 }
-                Err(e) => make_error(format!("bulk insert: {e}").as_bytes()),
+                Err(e) => make_error(format!("{insert_prefix}: {e}").as_bytes()),
             };
         }
     }
@@ -249,24 +207,32 @@ pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) 
         for value in row {
             match reddb_types::Value::try_from(value) {
                 Ok(value) => values.push(value),
-                Err(err) => return make_error(format!("binary bulk: {err}").as_bytes()),
+                Err(err) => return make_error(format!("{decode_prefix}: {err}").as_bytes()),
             }
         }
         rows.push(values);
     }
 
-    match runtime.create_rows_batch_columnar(collection, column_names, rows) {
+    let result = if prevalidated {
+        runtime.create_rows_batch_prevalidated_columnar(collection, column_names, rows)
+    } else {
+        runtime.create_rows_batch_columnar(collection, column_names, rows)
+    };
+    match result {
         Ok(count) => {
             if count > 0 {
                 if let Err(response) = enforce_wire_commit_policy_after_write(runtime) {
                     return response;
                 }
             }
-            let payload = encode_bulk_ok_count_payload(count as u64);
-            build_legacy_bulk_ok_frame(&payload)
+            build_legacy_bulk_ok_frame(&encode_bulk_ok_count_payload(count as u64))
         }
-        Err(e) => make_error(format!("bulk insert: {e}").as_bytes()),
+        Err(e) => make_error(format!("{insert_prefix}: {e}").as_bytes()),
     }
+}
+
+pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) -> Vec<u8> {
+    handle_bulk_insert_binary_with_flavor(runtime, payload, BulkBinaryFlavor::Binary)
 }
 
 /// `MSG_BULK_INSERT_PREVALIDATED` handler — same wire format as
@@ -278,57 +244,7 @@ pub(crate) fn handle_bulk_insert_binary_prevalidated(
     runtime: &RedDBRuntime,
     payload: &[u8],
 ) -> Vec<u8> {
-    let decoded = match decode_bulk_binary_payload(payload, BulkBinaryFlavor::Prevalidated) {
-        Ok(decoded) => decoded,
-        Err(err) => return make_error(err.to_string().as_bytes()),
-    };
-    if let Some(cluster) = runtime.cluster_coordinator() {
-        if !crate::cluster::live_coordinator::in_cluster_local_exec() {
-            return match cluster.execute_cluster_bulk_insert(
-                decoded.collection,
-                decoded.columns,
-                decoded.rows,
-                true,
-                None,
-                0,
-            ) {
-                Ok(count) => {
-                    let payload = encode_bulk_ok_count_payload(count);
-                    build_legacy_bulk_ok_frame(&payload)
-                }
-                Err(crate::api::RedDBError::MovedRedirect(moved)) => {
-                    make_error(format!("MOVED {}", moved.owner_addr).as_bytes())
-                }
-                Err(e) => make_error(format!("prevalidated bulk insert: {e}").as_bytes()),
-            };
-        }
-    }
-    let collection = decoded.collection;
-    let schema = std::sync::Arc::new(decoded.columns);
-    let mut rows: Vec<Vec<reddb_types::Value>> = Vec::with_capacity(decoded.rows.len());
-    for row in decoded.rows {
-        let mut values = Vec::with_capacity(row.len());
-        for value in row {
-            match reddb_types::Value::try_from(value) {
-                Ok(value) => values.push(value),
-                Err(err) => return make_error(format!("prevalidated: {err}").as_bytes()),
-            }
-        }
-        rows.push(values);
-    }
-
-    match runtime.create_rows_batch_prevalidated_columnar(collection, schema, rows) {
-        Ok(count) => {
-            if count > 0 {
-                if let Err(response) = enforce_wire_commit_policy_after_write(runtime) {
-                    return response;
-                }
-            }
-            let payload = encode_bulk_ok_count_payload(count as u64);
-            build_legacy_bulk_ok_frame(&payload)
-        }
-        Err(e) => make_error(format!("prevalidated bulk insert: {e}").as_bytes()),
-    }
+    handle_bulk_insert_binary_with_flavor(runtime, payload, BulkBinaryFlavor::Prevalidated)
 }
 
 // ── Streaming bulk insert handlers ────────────────────────────────
@@ -587,6 +503,7 @@ pub(crate) fn handle_prepare(
     build_legacy_prepared_ok_frame(&payload_body)
 }
 
+#[cfg(test)]
 pub(crate) fn handle_execute_prepared(
     runtime: &RedDBRuntime,
     payload: &[u8],
@@ -694,11 +611,12 @@ fn enforce_wire_commit_policy_after_write(runtime: &RedDBRuntime) -> Result<(), 
         .map_err(|err| make_error(err.to_string().as_bytes()))
 }
 
+#[cfg(test)]
 pub(crate) fn handle_deallocate(payload: &[u8], stmts: &mut PreparedStatements) -> Vec<u8> {
     if !stmts.registry.is_enabled() {
         return make_error(b"prepared statements disabled");
     }
-    let request = match decode_deallocate_payload(payload) {
+    let request = match reddb_wire::redwire::decode_deallocate_payload(payload) {
         Ok(request) => request,
         Err(err) => return make_error(err.to_string().as_bytes()),
     };
@@ -708,32 +626,19 @@ pub(crate) fn handle_deallocate(payload: &[u8], stmts: &mut PreparedStatements) 
     Vec::new() // empty response — like STREAM_ROWS success path
 }
 
-// ── Cursors ───────────────────────────────────────────────────────
-//
-// V1 cursor: DECLARE runs the query once, parks the full result in a
-// `CursorState`. FETCH slices the next batch out of the parked
-// `records` Vec and encodes rows into `MSG_CURSOR_BATCH` frames.
-// Zero re-execution, zero re-planning — just a pointer bump + encode.
-//
-// Streaming semantics (scan-as-you-fetch, MVCC snapshot pinning)
-// land in V2 once the snapshot bundle capture API from the plan
-// file is exposed. Until then this is the safe subset: correct for
-// any isolation level because the snapshot is implicitly pinned for
-// exactly one statement at DECLARE time, same as any other SELECT.
-
+// ── Cursors (retained under #[cfg(test)] with unit coverage) ─────
+#[cfg(test)]
 const MAX_CURSORS_PER_CONN: usize = 16;
 
+#[cfg(test)]
 struct CursorState {
     columns: Vec<std::sync::Arc<str>>,
     records: Vec<crate::storage::query::unified::UnifiedRecord>,
     pos: usize,
-    /// MVCC + identity bundle frozen at DECLARE time. V1 pre-materialises
-    /// the result inside DECLARE so the bundle is currently a no-op for
-    /// visibility — kept here so V2 (streaming FETCH) can reinstall it
-    /// for each batch without an API change.
     bundle: crate::runtime::mvcc::SnapshotBundle,
 }
 
+#[cfg(test)]
 fn cursor_disabled() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| {
@@ -744,6 +649,7 @@ fn cursor_disabled() -> bool {
     })
 }
 
+#[cfg(test)]
 fn handle_declare_cursor(
     runtime: &RedDBRuntime,
     payload: &[u8],
@@ -755,27 +661,15 @@ fn handle_declare_cursor(
     if cursors.len() >= MAX_CURSORS_PER_CONN {
         return make_error(b"cursor limit exceeded");
     }
-
-    let request = match decode_declare_cursor_payload(payload) {
+    let request = match reddb_wire::redwire::decode_declare_cursor_payload(payload) {
         Ok(request) => request,
         Err(err) => return make_error(err.to_string().as_bytes()),
     };
-
-    // Reuse the same entry MSG_QUERY uses — every planner path, RLS
-    // injection and snapshot guard applies identically.
     let result = match runtime.execute_query(&request.sql) {
         Ok(r) => r,
         Err(e) => return make_error(e.to_string().as_bytes()),
     };
-
-    // Capture the MVCC + identity context AFTER the query so the bundle
-    // reflects the same snapshot that produced the materialised
-    // records. For V1 this is informational (records are already
-    // materialised); V2 will reinstall on every FETCH.
     let bundle = crate::runtime::mvcc::snapshot_bundle();
-
-    // Derive the column list the same way `encode_result` does so
-    // FETCH frames share schema order with inline MSG_RESULT.
     let records = result.result.records;
     let columns: Vec<std::sync::Arc<str>> = if !result.result.columns.is_empty() {
         result
@@ -790,7 +684,6 @@ fn handle_declare_cursor(
         Vec::new()
     };
     let total_rows = records.len() as u64;
-
     cursors.insert(
         request.cursor_id,
         CursorState {
@@ -800,17 +693,15 @@ fn handle_declare_cursor(
             bundle,
         },
     );
-
     let column_names: Vec<&str> = columns.iter().map(|col| col.as_ref()).collect();
-    let payload_body = match encode_cursor_ok_payload(request.cursor_id, &column_names, total_rows)
+    match reddb_wire::redwire::encode_cursor_ok_payload(request.cursor_id, &column_names, total_rows)
     {
-        Ok(payload_body) => payload_body,
-        Err(err) => return make_error(err.to_string().as_bytes()),
-    };
-
-    build_legacy_cursor_ok_frame(&payload_body)
+        Ok(body) => reddb_wire::legacy::build_legacy_cursor_ok_frame(&body),
+        Err(err) => make_error(err.to_string().as_bytes()),
+    }
 }
 
+#[cfg(test)]
 fn handle_fetch(
     payload: &[u8],
     cursors: &mut std::collections::HashMap<u32, CursorState>,
@@ -818,46 +709,41 @@ fn handle_fetch(
     if cursor_disabled() {
         return make_error(b"cursors disabled");
     }
-    let request = match decode_fetch_payload(payload) {
+    let request = match reddb_wire::redwire::decode_fetch_payload(payload) {
         Ok(request) => request,
         Err(err) => return make_error(err.to_string().as_bytes()),
     };
-
-    let state = match cursors.get_mut(&request.cursor_id) {
-        Some(s) => s,
-        None => return make_error(b"unknown cursor_id"),
+    let Some(state) = cursors.get_mut(&request.cursor_id) else {
+        return make_error(b"unknown cursor_id");
     };
-
     let remaining = state.records.len().saturating_sub(state.pos);
     let take = (request.max_rows as usize).min(remaining);
     let end = state.pos + take;
     let has_more = end < state.records.len();
-
     let mut rows: Vec<Vec<reddb_wire::legacy::WireValue>> = Vec::with_capacity(take);
-
-    // Reinstall the bundle captured at DECLARE so any value resolution
-    // path (`record.get` under columnar fallback, document-column
-    // expansion) consulting thread-locals sees the cursor's frozen
-    // MVCC + identity view, not the worker thread's current state.
     crate::runtime::mvcc::with_snapshot_bundle(&state.bundle, || {
         for record in &state.records[state.pos..end] {
-            let mut row = Vec::with_capacity(state.columns.len());
-            for col in &state.columns {
-                let val = record.get(col.as_ref()).unwrap_or(&Value::Null);
-                row.push(reddb_wire::legacy::WireValue::from(val));
-            }
+            let row = state
+                .columns
+                .iter()
+                .map(|col| {
+                    let val = record
+                        .get(col.as_ref())
+                        .unwrap_or(&reddb_types::Value::Null);
+                    reddb_wire::legacy::WireValue::from(val)
+                })
+                .collect();
             rows.push(row);
         }
     });
     state.pos = end;
-
-    let body = match encode_cursor_batch_payload(request.cursor_id, &rows, has_more) {
-        Ok(body) => body,
-        Err(err) => return make_error(err.to_string().as_bytes()),
-    };
-    build_legacy_cursor_batch_frame(&body)
+    match reddb_wire::redwire::encode_cursor_batch_payload(request.cursor_id, &rows, has_more) {
+        Ok(body) => reddb_wire::legacy::build_legacy_cursor_batch_frame(&body),
+        Err(err) => make_error(err.to_string().as_bytes()),
+    }
 }
 
+#[cfg(test)]
 fn handle_close_cursor(
     payload: &[u8],
     cursors: &mut std::collections::HashMap<u32, CursorState>,
@@ -865,12 +751,12 @@ fn handle_close_cursor(
     if cursor_disabled() {
         return make_error(b"cursors disabled");
     }
-    let request = match decode_close_cursor_payload(payload) {
+    let request = match reddb_wire::redwire::decode_close_cursor_payload(payload) {
         Ok(request) => request,
         Err(err) => return make_error(err.to_string().as_bytes()),
     };
     match cursors.remove(&request.cursor_id) {
-        Some(_) => Vec::new(), // silent success
+        Some(_) => Vec::new(),
         None => make_error(b"unknown cursor_id"),
     }
 }
@@ -878,6 +764,12 @@ fn handle_close_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reddb_types::Value;
+    use reddb_wire::legacy::{
+        MSG_BULK_OK, MSG_CURSOR_BATCH, MSG_CURSOR_OK, MSG_ERROR, MSG_PREPARED_OK, MSG_RESULT,
+        VAL_F64, VAL_I64, VAL_TEXT, VAL_U64,
+    };
+    use reddb_wire::redwire::decode_bulk_ok_count_payload;
 
     #[test]
     fn binary_encoder_releases_allocations_after_large_then_small_responses() {
@@ -999,15 +891,47 @@ mod tests {
         String::from_utf8(response[5..].to_vec()).expect("wire error should be utf-8")
     }
 
+    fn with_ack_n_primary<F: FnOnce(&RedDBRuntime)>(name: &str, f: F) {
+        let _env_lock = env_lock().lock().expect("env lock");
+        let _env = EnvGuard::set(&[
+            ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
+            ("RED_REPLICATION_ACK_TIMEOUT_MS", "20"),
+            ("RED_COMMIT_FAIL_ON_TIMEOUT", "false"),
+        ]);
+        let data_path = temp_data_path(name);
+        cleanup(&data_path);
+        let runtime = create_primary_runtime(&data_path);
+        f(&runtime);
+        cleanup(&data_path);
+    }
+
+    fn assert_commit_timeout(response: &[u8], context: &str) {
+        let message = decode_error_message(response);
+        assert!(
+            message.contains("commit policy timed out")
+                && message.contains("local commit is durable"),
+            "{context} should identify commit timeout, got {message}"
+        );
+    }
+
+    fn reader_bundle() -> crate::runtime::mvcc::SnapshotBundle {
+        crate::runtime::mvcc::SnapshotBundle {
+            anonymous: false,
+            snapshot: None,
+            auth: Some(("reader".to_string(), crate::auth::Role::Read)),
+            auth_principal: Some(crate::auth::UserId::platform("reader")),
+            tenant: None,
+        }
+    }
+
+    fn alice_row() -> (u64, &'static str, &'static str, i64, &'static str, f64, &'static str) {
+        (1, "alice", "alice@example.com", 30, "NYC", 1.5, "2026-05-04T00:00:00Z")
+    }
+
     #[test]
     fn bulk_insert_rejects_truncated_json_payload() {
         let runtime = create_runtime();
-        let payload = vec![
-            1, 0, b't', // collection "t"
-            1, 0, 0, 0, // one row
-            5, 0, 0, 0, b'{', b'}', // declares len 5 but only 2 bytes
-        ];
-
+        let payload = vec![1, 0, b't', 1, 0, 0, 0, 5, 0, 0, 0, b'{', b'}'];
         let response = handle_bulk_insert(&runtime, &payload);
         assert_eq!(
             decode_error_message(&response),
@@ -1018,25 +942,13 @@ mod tests {
     #[test]
     fn binary_bulk_rejects_invalid_collection_name() {
         let runtime = create_runtime();
-        let payload = vec![
-            1, 0, 0xff, // invalid utf-8 collection
-            0, 0, // ncols
-            0, 0, 0, 0, // nrows
-        ];
-
+        let payload = vec![1, 0, 0xff, 0, 0, 0, 0, 0, 0];
         let response = handle_bulk_insert_binary(&runtime, &payload);
         assert_eq!(
             decode_error_message(&response),
             "binary bulk: invalid collection name"
         );
     }
-
-    // ── Prepared-statement handler tests ─────────────────────────
-    //
-    // These drive `handle_prepare` / `handle_execute_prepared` /
-    // `handle_deallocate` directly (same crate, private items) so we
-    // can assert wire response bytes without standing up a TCP
-    // server. End-to-end TCP round-trips are covered elsewhere.
 
     fn prepare_payload(stmt_id: u32, sql: &str) -> Vec<u8> {
         reddb_wire::redwire::encode_prepare_payload(stmt_id, sql).expect("encode prepare payload")
@@ -1063,18 +975,26 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prepare_ok_returns_stmt_id_and_param_count() {
+    fn seeded_users_runtime() -> (RedDBRuntime, PreparedStatements) {
         let runtime = create_runtime();
         seed_users_table(&runtime);
-        let mut stmts = PreparedStatements::default();
+        (runtime, PreparedStatements::default())
+    }
 
-        let payload = prepare_payload(42, "SELECT * FROM users WHERE id = 5");
-        let resp = handle_prepare(&runtime, &payload, &mut stmts);
+    fn decode_prepared_ok(resp: &[u8]) -> (u32, u16) {
         assert_eq!(resp.get(4), Some(&MSG_PREPARED_OK));
         let body = &resp[5..];
-        let sid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-        let npc = u16::from_le_bytes([body[4], body[5]]);
+        (
+            u32::from_le_bytes(body[0..4].try_into().unwrap()),
+            u16::from_le_bytes(body[4..6].try_into().unwrap()),
+        )
+    }
+
+    #[test]
+    fn prepare_ok_returns_stmt_id_and_param_count() {
+        let (runtime, mut stmts) = seeded_users_runtime();
+        let resp = handle_prepare(&runtime, &prepare_payload(42, "SELECT * FROM users WHERE id = 5"), &mut stmts);
+        let (sid, npc) = decode_prepared_ok(&resp);
         assert_eq!(sid, 42);
         assert_eq!(npc, 1, "WHERE id = 5 should parameterize one literal");
         assert!(stmts.wire_ids.contains_key(&42));
@@ -1083,143 +1003,59 @@ mod tests {
 
     #[test]
     fn prepare_with_no_literals_returns_zero_params() {
-        let runtime = create_runtime();
-        seed_users_table(&runtime);
-        let mut stmts = PreparedStatements::default();
-
-        let payload = prepare_payload(7, "SELECT * FROM users");
-        let resp = handle_prepare(&runtime, &payload, &mut stmts);
-        assert_eq!(resp.get(4), Some(&MSG_PREPARED_OK));
-        let body = &resp[5..];
-        let npc = u16::from_le_bytes([body[4], body[5]]);
-        assert_eq!(npc, 0);
+        let (runtime, mut stmts) = seeded_users_runtime();
+        let resp = handle_prepare(&runtime, &prepare_payload(7, "SELECT * FROM users"), &mut stmts);
+        assert_eq!(decode_prepared_ok(&resp).1, 0);
     }
 
     #[test]
     fn execute_prepared_returns_same_rows_as_inline_query() {
-        let runtime = create_runtime();
-        seed_users_table(&runtime);
-        let mut stmts = PreparedStatements::default();
-
-        // Prepare: SELECT ... WHERE id = ?
-        let _ = handle_prepare(
-            &runtime,
-            &prepare_payload(1, "SELECT * FROM users WHERE id = 5"),
-            &mut stmts,
-        );
-
-        let prepared_resp =
-            handle_execute_prepared(&runtime, &execute_payload(1, &[Value::Integer(5)]), &stmts);
+        let (runtime, mut stmts) = seeded_users_runtime();
+        let _ = handle_prepare(&runtime, &prepare_payload(1, "SELECT * FROM users WHERE id = 5"), &mut stmts);
+        let prepared_resp = handle_execute_prepared(&runtime, &execute_payload(1, &[Value::Integer(5)]), &stmts);
         assert_eq!(prepared_resp.get(4), Some(&MSG_RESULT));
-
-        // Same query inline — should be byte-equivalent result frame
-        // for this trivial point lookup.
         let inline = handle_query(&runtime, b"SELECT * FROM users WHERE id = 5");
         assert_eq!(prepared_resp, inline, "prepared result must match inline");
     }
 
     #[test]
     fn execute_prepared_insert_enforces_ack_n_commit_policy_fail_closed() {
-        let _env_lock = env_lock().lock().expect("env lock");
-        let _env = EnvGuard::set(&[
-            ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
-            ("RED_REPLICATION_ACK_TIMEOUT_MS", "20"),
-            ("RED_COMMIT_FAIL_ON_TIMEOUT", "false"),
-        ]);
-        let data_path = temp_data_path("wire_prepared_ack_n_timeout");
-        cleanup(&data_path);
-        let runtime = create_primary_runtime(&data_path);
-        let mut stmts = PreparedStatements::default();
-
-        let prepare = handle_prepare(
-            &runtime,
-            &prepare_payload(
-                77,
-                "INSERT INTO wire_prepared_ack (id, name) VALUES (1, 'alpha')",
-            ),
-            &mut stmts,
-        );
-        assert_eq!(prepare.get(4), Some(&MSG_PREPARED_OK));
-        let body = &prepare[5..];
-        let parameter_count = u16::from_le_bytes([body[4], body[5]]);
-        let binds = vec![Value::Integer(1); parameter_count as usize];
-        let response = handle_execute_prepared(&runtime, &execute_payload(77, &binds), &stmts);
-        let message = decode_error_message(&response);
-        assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
-            "prepared write should identify commit timeout, got {message}"
-        );
-        assert!(runtime.cdc_current_lsn() > 0);
-
-        cleanup(&data_path);
+        with_ack_n_primary("wire_prepared_ack_n_timeout", |runtime| {
+            let mut stmts = PreparedStatements::default();
+            let prepare = handle_prepare(
+                runtime,
+                &prepare_payload(77, "INSERT INTO wire_prepared_ack (id, name) VALUES (1, 'alpha')"),
+                &mut stmts,
+            );
+            let (_, parameter_count) = decode_prepared_ok(&prepare);
+            let binds = vec![Value::Integer(1); parameter_count as usize];
+            let response = handle_execute_prepared(runtime, &execute_payload(77, &binds), &stmts);
+            assert_commit_timeout(&response, "prepared write");
+            assert!(runtime.cdc_current_lsn() > 0);
+        });
     }
 
     #[test]
     fn execute_prepared_after_ddl_returns_needs_replan() {
-        // PREPARE captures runtime.ddl_epoch(); any subsequent
-        // invalidate_plan_cache (CREATE INDEX, DROP TABLE, ALTER TABLE…)
-        // bumps the epoch and EXECUTE must refuse with the
-        // `prepared_needs_replan` sentinel so the client can re-PREPARE
-        // against the new schema instead of running a stale plan.
-        let runtime = create_runtime();
-        seed_users_table(&runtime);
-        let mut stmts = PreparedStatements::default();
-
-        let _ = handle_prepare(
-            &runtime,
-            &prepare_payload(101, "SELECT * FROM users WHERE id = 1"),
-            &mut stmts,
-        );
-        // Sanity: same-epoch EXECUTE works.
-        let ok = handle_execute_prepared(
-            &runtime,
-            &execute_payload(101, &[Value::Integer(1)]),
-            &stmts,
-        );
+        let (runtime, mut stmts) = seeded_users_runtime();
+        let _ = handle_prepare(&runtime, &prepare_payload(101, "SELECT * FROM users WHERE id = 1"), &mut stmts);
+        let ok = handle_execute_prepared(&runtime, &execute_payload(101, &[Value::Integer(1)]), &stmts);
         assert_eq!(ok.get(4), Some(&MSG_RESULT));
-
-        // CREATE INDEX bumps the epoch.
-        runtime
-            .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
-            .unwrap();
-
-        let stale = handle_execute_prepared(
-            &runtime,
-            &execute_payload(101, &[Value::Integer(1)]),
-            &stmts,
-        );
+        runtime.execute_query("CREATE INDEX idx_id ON users (id) USING HASH").unwrap();
+        let stale = handle_execute_prepared(&runtime, &execute_payload(101, &[Value::Integer(1)]), &stmts);
         assert_eq!(decode_error_message(&stale), "prepared_needs_replan");
     }
 
     #[test]
     fn execute_prepared_uses_direct_scan_for_eligible_shape() {
-        // `SELECT * FROM t WHERE id = ?` is the canonical direct-scan
-        // shape — once bound, the EXECUTE_PREPARED handler should route
-        // through `execute_direct_scan` and return a byte-equivalent
-        // frame to the same inline SQL hitting MSG_QUERY's direct path.
-        let runtime = create_runtime();
-        seed_users_table(&runtime);
-        // Index makes the shape eligible.
-        runtime
-            .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
-            .unwrap();
-
-        let mut stmts = PreparedStatements::default();
-        let _ = handle_prepare(
-            &runtime,
-            &prepare_payload(50, "SELECT * FROM users WHERE id = 5"),
-            &mut stmts,
-        );
-        let prepared =
-            handle_execute_prepared(&runtime, &execute_payload(50, &[Value::Integer(5)]), &stmts);
+        let (runtime, mut stmts) = seeded_users_runtime();
+        runtime.execute_query("CREATE INDEX idx_id ON users (id) USING HASH").unwrap();
+        let _ = handle_prepare(&runtime, &prepare_payload(50, "SELECT * FROM users WHERE id = 5"), &mut stmts);
+        let prepared = handle_execute_prepared(&runtime, &execute_payload(50, &[Value::Integer(5)]), &stmts);
         let inline = handle_query(&runtime, b"SELECT * FROM users WHERE id = 5");
         assert_eq!(prepared, inline, "prepared+direct-scan must match inline");
     }
 
-    /// The wire's unsigned parameter type keeps its full range and its
-    /// engine type across the Request seam — narrowing it through `i64`
-    /// would reject every value above `i64::MAX`.
     #[test]
     fn wire_unsigned_param_keeps_full_range_and_type() {
         assert_eq!(
@@ -1244,33 +1080,18 @@ mod tests {
 
     #[test]
     fn execute_prepared_rejects_wrong_param_count() {
-        let runtime = create_runtime();
-        seed_users_table(&runtime);
-        let mut stmts = PreparedStatements::default();
-        let _ = handle_prepare(
-            &runtime,
-            &prepare_payload(1, "SELECT * FROM users WHERE id = 5"),
-            &mut stmts,
-        );
-
-        // Expected 1 param, sending 0.
+        let (runtime, mut stmts) = seeded_users_runtime();
+        let _ = handle_prepare(&runtime, &prepare_payload(1, "SELECT * FROM users WHERE id = 5"), &mut stmts);
         let resp = handle_execute_prepared(&runtime, &execute_payload(1, &[]), &stmts);
         assert_eq!(decode_error_message(&resp), "prepared param count mismatch");
     }
 
     #[test]
     fn deallocate_removes_stmt() {
-        let runtime = create_runtime();
-        seed_users_table(&runtime);
-        let mut stmts = PreparedStatements::default();
-        let _ = handle_prepare(
-            &runtime,
-            &prepare_payload(3, "SELECT * FROM users WHERE id = 1"),
-            &mut stmts,
-        );
+        let (runtime, mut stmts) = seeded_users_runtime();
+        let _ = handle_prepare(&runtime, &prepare_payload(3, "SELECT * FROM users WHERE id = 1"), &mut stmts);
         assert!(stmts.wire_ids.contains_key(&3));
         let prepared_id = stmts.wire_ids[&3].0;
-
         let payload = reddb_wire::redwire::encode_deallocate_payload(3);
         let resp = handle_deallocate(&payload, &mut stmts);
         assert!(resp.is_empty(), "deallocate success sends no response");
@@ -1281,58 +1102,23 @@ mod tests {
         );
     }
 
-    /// Issue #2139 AC2 — the binary listener's write path resolves its
-    /// commit policy through the Request module (`enforce_commit_policy_
-    /// for_request`) instead of the old global-only call, so the policy the
-    /// request resolves to is the one enforced. With no per-request override
-    /// on the frame, that resolution is the server floor.
     #[test]
     fn binary_listener_write_enforces_resolved_request_commit_policy() {
-        let _env_lock = env_lock().lock().expect("env lock");
-        let _env = EnvGuard::set(&[
-            ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
-            ("RED_REPLICATION_ACK_TIMEOUT_MS", "20"),
-            ("RED_COMMIT_FAIL_ON_TIMEOUT", "false"),
-        ]);
-        let data_path = temp_data_path("wire_query_request_commit_policy");
-        cleanup(&data_path);
-        let runtime = create_primary_runtime(&data_path);
-
-        let response = handle_query(
-            &runtime,
-            b"INSERT INTO wire_request_policy (id, name) VALUES (1, 'alpha')",
-        );
-        let message = decode_error_message(&response);
-        assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
-            "listener write should report the resolved commit policy, got {message}"
-        );
-
-        // A read resolves no commit policy at all — it must not inherit the
-        // write path's enforcement.
-        let read = handle_query(&runtime, b"SELECT id FROM wire_request_policy");
-        assert_eq!(read.get(4), Some(&MSG_RESULT));
-
-        cleanup(&data_path);
+        with_ack_n_primary("wire_query_request_commit_policy", |runtime| {
+            let response = handle_query(
+                runtime,
+                b"INSERT INTO wire_request_policy (id, name) VALUES (1, 'alpha')",
+            );
+            assert_commit_timeout(&response, "listener write");
+            let read = handle_query(runtime, b"SELECT id FROM wire_request_policy");
+            assert_eq!(read.get(4), Some(&MSG_RESULT));
+        });
     }
 
     #[test]
     fn prepare_disabled_flag_errors_out() {
-        // A subprocess-style test would be cleaner, but the registry
-        // caches `REDDB_DISABLE_PREPARED` per process. Skip the flag
-        // toggle and just verify a happy-path parse runs under the
-        // default (enabled) state — the disabled path's error message
-        // is pinned by the connection-scope test below.
-        let runtime = create_runtime();
-        seed_users_table(&runtime);
-        let mut stmts = PreparedStatements::default();
-        let resp = handle_prepare(
-            &runtime,
-            &prepare_payload(11, "SELECT * FROM users WHERE id = 1"),
-            &mut stmts,
-        );
-        // Default path — expect OK, not the disabled error.
+        let (runtime, mut stmts) = seeded_users_runtime();
+        let resp = handle_prepare(&runtime, &prepare_payload(11, "SELECT * FROM users WHERE id = 1"), &mut stmts);
         assert_eq!(resp.get(4), Some(&MSG_PREPARED_OK));
     }
 
@@ -1340,7 +1126,6 @@ mod tests {
     fn prepare_rejects_truncated_payload() {
         let runtime = create_runtime();
         let mut stmts = PreparedStatements::default();
-        // Only 3 bytes — can't even read the stmt_id.
         let resp = handle_prepare(&runtime, &[0, 0, 0], &mut stmts);
         assert_eq!(
             decode_error_message(&resp),
@@ -1363,68 +1148,34 @@ mod tests {
         reddb_wire::redwire::encode_close_cursor_payload(cursor_id)
     }
 
-    /// Parse MSG_CURSOR_BATCH frame: returns (nrows, has_more).
     fn decode_batch_header(frame: &[u8]) -> (u32, bool) {
         assert_eq!(frame.get(4), Some(&MSG_CURSOR_BATCH));
         let body = &frame[5..];
-        // skip cursor_id (4)
-        let nrows = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
-        let has_more = body[8] != 0;
-        (nrows, has_more)
+        (u32::from_le_bytes(body[4..8].try_into().unwrap()), body[8] != 0)
     }
 
     #[test]
     fn declare_cursor_returns_schema_and_total_rows() {
-        let runtime = create_runtime();
-        seed_users_table(&runtime);
+        let (runtime, _) = seeded_users_runtime();
         let mut cursors = std::collections::HashMap::new();
-
-        let resp = handle_declare_cursor(
-            &runtime,
-            &declare_cursor_payload(100, "SELECT id, name FROM users"),
-            &mut cursors,
-        );
+        let resp = handle_declare_cursor(&runtime, &declare_cursor_payload(100, "SELECT id, name FROM users"), &mut cursors);
         assert_eq!(resp.get(4), Some(&MSG_CURSOR_OK));
         let body = &resp[5..];
-        let cid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-        let ncols = u16::from_le_bytes([body[4], body[5]]);
-        assert_eq!(cid, 100);
-        assert_eq!(ncols, 2);
+        assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 100);
+        assert_eq!(u16::from_le_bytes(body[4..6].try_into().unwrap()), 2);
         assert!(cursors.contains_key(&100));
         assert_eq!(cursors[&100].records.len(), 20);
     }
 
     #[test]
     fn fetch_returns_batches_and_signals_end() {
-        let runtime = create_runtime();
-        seed_users_table(&runtime);
+        let (runtime, _) = seeded_users_runtime();
         let mut cursors = std::collections::HashMap::new();
-        let _ = handle_declare_cursor(
-            &runtime,
-            &declare_cursor_payload(1, "SELECT id, name FROM users"),
-            &mut cursors,
-        );
-
-        // First 7 rows → has_more=1.
-        let r1 = handle_fetch(&fetch_payload(1, 7), &mut cursors);
-        let (n1, more1) = decode_batch_header(&r1);
-        assert_eq!(n1, 7);
-        assert!(more1);
-        // Next 7 → has_more=1 (14 of 20 consumed).
-        let r2 = handle_fetch(&fetch_payload(1, 7), &mut cursors);
-        let (n2, more2) = decode_batch_header(&r2);
-        assert_eq!(n2, 7);
-        assert!(more2);
-        // Final FETCH asks for 50, gets remaining 6 → has_more=0.
-        let r3 = handle_fetch(&fetch_payload(1, 50), &mut cursors);
-        let (n3, more3) = decode_batch_header(&r3);
-        assert_eq!(n3, 6);
-        assert!(!more3);
-        // Past the end: empty batch, has_more=0.
-        let r4 = handle_fetch(&fetch_payload(1, 10), &mut cursors);
-        let (n4, more4) = decode_batch_header(&r4);
-        assert_eq!(n4, 0);
-        assert!(!more4);
+        let _ = handle_declare_cursor(&runtime, &declare_cursor_payload(1, "SELECT id, name FROM users"), &mut cursors);
+        for (req_rows, exp_rows, exp_more) in [(7, 7, true), (7, 7, true), (50, 6, false), (10, 0, false)] {
+            let resp = handle_fetch(&fetch_payload(1, req_rows), &mut cursors);
+            assert_eq!(decode_batch_header(&resp), (exp_rows, exp_more));
+        }
     }
 
     #[test]
@@ -1436,114 +1187,52 @@ mod tests {
 
     #[test]
     fn close_cursor_removes_state() {
-        let runtime = create_runtime();
-        seed_users_table(&runtime);
+        let (runtime, _) = seeded_users_runtime();
         let mut cursors = std::collections::HashMap::new();
-        let _ = handle_declare_cursor(
-            &runtime,
-            &declare_cursor_payload(5, "SELECT id FROM users"),
-            &mut cursors,
-        );
+        let _ = handle_declare_cursor(&runtime, &declare_cursor_payload(5, "SELECT id FROM users"), &mut cursors);
         assert!(cursors.contains_key(&5));
-
-        let resp = handle_close_cursor(&close_cursor_payload(5), &mut cursors);
-        assert!(resp.is_empty());
+        assert!(handle_close_cursor(&close_cursor_payload(5), &mut cursors).is_empty());
         assert!(!cursors.contains_key(&5));
-
-        // Double-close errors cleanly.
         let resp2 = handle_close_cursor(&close_cursor_payload(5), &mut cursors);
         assert_eq!(decode_error_message(&resp2), "unknown cursor_id");
     }
 
     #[test]
     fn cursor_captures_snapshot_bundle() {
-        let runtime = create_runtime();
-        seed_users_table(&runtime);
+        let (runtime, _) = seeded_users_runtime();
         let mut cursors = std::collections::HashMap::new();
-        let _ = handle_declare_cursor(
-            &runtime,
-            &declare_cursor_payload(77, "SELECT id FROM users"),
-            &mut cursors,
-        );
-        // V1 doesn't pin a snapshot for embedded callers (autocommit
-        // path captures None), but the bundle must still exist on the
-        // cursor — V2 streaming will use it.
-        let state = cursors.get(&77).unwrap();
-        let _ = &state.bundle;
+        let _ = handle_declare_cursor(&runtime, &declare_cursor_payload(77, "SELECT id FROM users"), &mut cursors);
+        let _ = &cursors.get(&77).unwrap().bundle;
     }
 
     #[test]
     fn fetch_runs_inside_bundle_scope_without_leaking_thread_locals() {
-        // Set a tenant on the worker thread, declare a cursor (which
-        // captures it), clear the worker's tenant, then FETCH — the
-        // FETCH path reinstalls the captured tenant for the encoding
-        // step but must restore the cleared state on exit so the
-        // worker doesn't leak the cursor's tenant into later requests.
-        let runtime = create_runtime();
-        seed_users_table(&runtime);
+        let (runtime, _) = seeded_users_runtime();
         let mut cursors = std::collections::HashMap::new();
-
         crate::runtime::mvcc::set_current_tenant("tenant-A".to_string());
-        let _ = handle_declare_cursor(
-            &runtime,
-            &declare_cursor_payload(88, "SELECT id FROM users"),
-            &mut cursors,
-        );
+        let _ = handle_declare_cursor(&runtime, &declare_cursor_payload(88, "SELECT id FROM users"), &mut cursors);
         crate::runtime::mvcc::clear_current_tenant();
         assert_eq!(crate::runtime::mvcc::current_tenant(), None);
-
         let _ = handle_fetch(&fetch_payload(88, 5), &mut cursors);
-        // Worker's tenant must still be None after FETCH — bundle
-        // installs/restores around the encode loop only.
         assert_eq!(crate::runtime::mvcc::current_tenant(), None);
     }
 
     #[test]
     fn declare_cursor_limit_exceeded() {
-        let runtime = create_runtime();
-        seed_users_table(&runtime);
+        let (runtime, _) = seeded_users_runtime();
         let mut cursors = std::collections::HashMap::new();
         for i in 0..MAX_CURSORS_PER_CONN as u32 {
-            let resp = handle_declare_cursor(
-                &runtime,
-                &declare_cursor_payload(i, "SELECT id FROM users"),
-                &mut cursors,
-            );
+            let resp = handle_declare_cursor(&runtime, &declare_cursor_payload(i, "SELECT id FROM users"), &mut cursors);
             assert_eq!(resp.get(4), Some(&MSG_CURSOR_OK), "i={i}");
         }
-        // One past the cap → error.
-        let over = handle_declare_cursor(
-            &runtime,
-            &declare_cursor_payload(999, "SELECT id FROM users"),
-            &mut cursors,
-        );
+        let over = handle_declare_cursor(&runtime, &declare_cursor_payload(999, "SELECT id FROM users"), &mut cursors);
         assert_eq!(decode_error_message(&over), "cursor limit exceeded");
     }
 
     // ── Bounded bulk-stream tests ────────────────────────────────
-    //
-    // Exercise the flush-on-threshold path that keeps peak RSS O(k)
-    // regardless of total rows streamed. These tests construct
-    // BulkStreamSession with small row/byte thresholds so a handful
-    // of ROWS frames triggers multiple flushes, then assert that
-    // COMMIT returns the cumulative count and the rows are all
-    // queryable (proving every flush actually hit the runtime).
 
     fn seed_target_table(rt: &RedDBRuntime) {
-        rt.execute_query("CREATE TABLE target (id INT, name TEXT)")
-            .unwrap();
-    }
-
-    fn stream_start_payload(coll: &str, cols: &[&str]) -> Vec<u8> {
-        let mut p = Vec::new();
-        p.extend_from_slice(&(coll.len() as u16).to_le_bytes());
-        p.extend_from_slice(coll.as_bytes());
-        p.extend_from_slice(&(cols.len() as u16).to_le_bytes());
-        for c in cols {
-            p.extend_from_slice(&(c.len() as u16).to_le_bytes());
-            p.extend_from_slice(c.as_bytes());
-        }
-        p
+        rt.execute_query("CREATE TABLE target (id INT, name TEXT)").unwrap();
     }
 
     fn stream_rows_payload(rows: &[(i64, &str)]) -> Vec<u8> {
@@ -1568,21 +1257,17 @@ mod tests {
         })
     }
 
+    fn run_stream_rows(runtime: &RedDBRuntime, session: &mut Option<BulkStreamSession>, count: i64) -> Vec<u8> {
+        let rows: Vec<(i64, &str)> = (0..count).map(|i| (i, "x")).collect();
+        handle_stream_rows(runtime, &stream_rows_payload(&rows), session)
+    }
+
     #[test]
     fn bounded_stream_flushes_on_row_threshold() {
         let runtime = create_runtime();
         seed_target_table(&runtime);
-
-        // Manually construct session with tiny row threshold so the
-        // default env-based value doesn't interfere.
         let mut session = with_test_session(3, 0);
-
-        // 7 rows in one ROWS frame → flush after row 3, after row 6,
-        // leave row 7 pending.
-        let rows: Vec<(i64, &str)> = (0..7).map(|i| (i, "x")).collect();
-        let resp = handle_stream_rows(&runtime, &stream_rows_payload(&rows), &mut session);
-        assert!(resp.is_empty(), "success path emits no ack");
-
+        assert!(run_stream_rows(&runtime, &mut session, 7).is_empty(), "success path emits no ack");
         let state = session.as_ref().unwrap();
         assert_eq!(state.total_flushed, 6, "two flushes of 3 rows each");
         assert_eq!(state.pending.len(), 1, "residual row not yet flushed");
@@ -1592,20 +1277,10 @@ mod tests {
     fn bounded_stream_commit_reports_total_and_persists() {
         let runtime = create_runtime();
         seed_target_table(&runtime);
-
         let mut session = with_test_session(3, 0);
-        let rows: Vec<(i64, &str)> = (0..10).map(|i| (i, "x")).collect();
-        let _ = handle_stream_rows(&runtime, &stream_rows_payload(&rows), &mut session);
-
+        let _ = run_stream_rows(&runtime, &mut session, 10);
         let resp = handle_stream_commit(&runtime, &mut session);
-        assert_eq!(resp.get(4), Some(&MSG_BULK_OK));
-        let body = &resp[5..];
-        let count = u64::from_le_bytes([
-            body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
-        ]);
-        assert_eq!(count, 10);
-
-        // Verify rows are queryable — proves every flush landed.
+        assert_eq!(decode_bulk_ok_count(&resp), 10);
         let got = runtime.execute_query("SELECT id FROM target").unwrap();
         assert_eq!(got.result.records.len(), 10);
     }
@@ -1614,12 +1289,8 @@ mod tests {
     fn bounded_stream_byte_threshold_triggers_flush() {
         let runtime = create_runtime();
         seed_target_table(&runtime);
-
-        // Row size: 9 (i64) + 5 + len("x") = 15 bytes estimated.
-        // Byte threshold 40 → flush after every 3rd row (15*3 = 45 ≥ 40).
         let mut session = with_test_session(0, 40);
-        let rows: Vec<(i64, &str)> = (0..9).map(|i| (i, "x")).collect();
-        let _ = handle_stream_rows(&runtime, &stream_rows_payload(&rows), &mut session);
+        let _ = run_stream_rows(&runtime, &mut session, 9);
         let state = session.as_ref().unwrap();
         assert_eq!(state.total_flushed, 9, "byte threshold caught every 3 rows");
         assert_eq!(state.pending.len(), 0);
@@ -1629,96 +1300,40 @@ mod tests {
     fn bounded_stream_disabled_thresholds_behave_as_legacy() {
         let runtime = create_runtime();
         seed_target_table(&runtime);
-
-        // Both 0 → never auto-flush; everything sits in pending
-        // until COMMIT, matching the pre-P2 behaviour.
         let mut session = with_test_session(0, 0);
-        let rows: Vec<(i64, &str)> = (0..25).map(|i| (i, "x")).collect();
-        let _ = handle_stream_rows(&runtime, &stream_rows_payload(&rows), &mut session);
+        let _ = run_stream_rows(&runtime, &mut session, 25);
         assert_eq!(session.as_ref().unwrap().total_flushed, 0);
         assert_eq!(session.as_ref().unwrap().pending.len(), 25);
-
         let resp = handle_stream_commit(&runtime, &mut session);
-        assert_eq!(resp.get(4), Some(&MSG_BULK_OK));
-        let body = &resp[5..];
-        let count = u64::from_le_bytes([
-            body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
-        ]);
-        assert_eq!(count, 25);
+        assert_eq!(decode_bulk_ok_count(&resp), 25);
     }
 
     #[test]
     fn bounded_stream_value_bytes_estimate_is_monotonic() {
-        use reddb_types::Value;
         assert!(value_bytes_estimate(&Value::Null) < value_bytes_estimate(&Value::Boolean(true)));
-        assert!(
-            value_bytes_estimate(&Value::Boolean(true)) < value_bytes_estimate(&Value::Integer(1))
-        );
-        assert!(
-            value_bytes_estimate(&Value::text("hello".to_string()))
-                > value_bytes_estimate(&Value::Integer(1))
-        );
-        assert!(
-            value_bytes_estimate(&Value::text("a".repeat(100)))
-                > value_bytes_estimate(&Value::text("a".to_string()))
-        );
+        assert!(value_bytes_estimate(&Value::Boolean(true)) < value_bytes_estimate(&Value::Integer(1)));
+        assert!(value_bytes_estimate(&Value::text("hello".to_string())) > value_bytes_estimate(&Value::Integer(1)));
+        assert!(value_bytes_estimate(&Value::text("a".repeat(100))) > value_bytes_estimate(&Value::text("a".to_string())));
     }
 
     #[test]
     fn binary_bulk_rejects_truncated_value_payload() {
         let runtime = create_runtime();
-        let payload = vec![
-            1, 0, b't', // collection "t"
-            1, 0, // ncols = 1
-            1, 0, b'x', // column "x"
-            1, 0, 0, 0,       // nrows = 1
-            VAL_I64, // truncated i64, missing 8-byte payload
-        ];
-
+        let payload = vec![1, 0, b't', 1, 0, 1, 0, b'x', 1, 0, 0, 0, VAL_I64];
         let response = handle_bulk_insert_binary(&runtime, &payload);
-        assert_eq!(
-            decode_error_message(&response),
-            "binary bulk: truncated i64 value"
-        );
+        assert_eq!(decode_error_message(&response), "binary bulk: truncated i64 value");
     }
 
     #[test]
     fn authenticated_binary_bulk_paths_enforce_write_role() {
         let runtime = create_runtime();
-        let payload = build_user_payload(
-            "role_protected",
-            &[(
-                1u64,
-                "alice",
-                "alice@example.com",
-                30i64,
-                "NYC",
-                1.5f64,
-                "2026-05-04T00:00:00Z",
-            )],
-        );
-        let reader = crate::runtime::mvcc::SnapshotBundle {
-            anonymous: false,
-            snapshot: None,
-            auth: Some(("reader".to_string(), crate::auth::Role::Read)),
-            auth_principal: Some(crate::auth::UserId::platform("reader")),
-            tenant: None,
-        };
-
-        crate::runtime::mvcc::with_snapshot_bundle(&reader, || {
+        let payload = build_user_payload("role_protected", &[alice_row()]);
+        crate::runtime::mvcc::with_snapshot_bundle(&reader_bundle(), || {
             let binary = handle_bulk_insert_binary(&runtime, &payload);
-            assert!(
-                decode_error_message(&binary).contains("cannot insert"),
-                "binary bulk must enforce the role floor"
-            );
-
+            assert!(decode_error_message(&binary).contains("cannot insert"), "binary bulk must enforce the role floor");
             let prevalidated = handle_bulk_insert_binary_prevalidated(&runtime, &payload);
-            assert!(
-                decode_error_message(&prevalidated).contains("cannot insert"),
-                "prevalidated bulk must enforce the role floor"
-            );
+            assert!(decode_error_message(&prevalidated).contains("cannot insert"), "prevalidated bulk must enforce the role floor");
         });
-
         match runtime.scan_collection("role_protected", None, 10) {
             Ok(page) => assert!(page.items.is_empty()),
             Err(crate::RedDBError::NotFound(_)) => {}
@@ -1733,94 +1348,47 @@ mod tests {
         let mut session = with_test_session(0, 0);
         let rows = stream_rows_payload(&[(1, "blocked")]);
         assert!(handle_stream_rows(&runtime, &rows, &mut session).is_empty());
-
-        let reader = crate::runtime::mvcc::SnapshotBundle {
-            anonymous: false,
-            snapshot: None,
-            auth: Some(("reader".to_string(), crate::auth::Role::Read)),
-            auth_principal: Some(crate::auth::UserId::platform("reader")),
-            tenant: None,
-        };
-        let response = crate::runtime::mvcc::with_snapshot_bundle(&reader, || {
+        let response = crate::runtime::mvcc::with_snapshot_bundle(&reader_bundle(), || {
             handle_stream_commit(&runtime, &mut session)
         });
-        assert!(
-            decode_error_message(&response).contains("cannot insert"),
-            "streaming bulk must enforce the role floor"
-        );
-        assert!(runtime
-            .execute_query("SELECT id FROM target")
-            .expect("query")
-            .result
-            .records
-            .is_empty());
+        assert!(decode_error_message(&response).contains("cannot insert"), "streaming bulk must enforce the role floor");
+        assert!(runtime.execute_query("SELECT id FROM target").expect("query").result.records.is_empty());
     }
 
-    // ── Regression: issue #77 — RedWire binary insert for small row
-    // counts must succeed and return MSG_BULK_OK with the right count.
-    // The benchmark client maps `insert_one` to `bulk_insert_binary`
-    // with a single-row payload; if any decode bound check is
-    // off-by-one or any storage-side path treats nrows=1 specially the
-    // benchmark fails before it can record throughput. These tests
-    // pin the wire-side contract end-to-end against the in-memory
-    // runtime, with the same 7-column USER_COLUMNS shape the bench
-    // uses so a future regression on either side is caught here.
-
-    /// Build a binary bulk-insert payload with the exact byte layout
-    /// the benchmark client emits (see
-    /// `rdb-benchmark/crates/bench-adapters/src/reddb_wire.rs`):
-    ///   [coll_len u16][coll]
-    ///   [ncols u16]([col_len u16][col_name])*ncols
-    ///   [nrows u32]
-    ///   ([val_tag u8][val_data])*(ncols * nrows)
     fn build_user_payload(
         collection: &str,
         rows: &[(u64, &str, &str, i64, &str, f64, &str)],
     ) -> Vec<u8> {
         const USER_COLS: &[&str] = &["id", "name", "email", "age", "city", "score", "created_at"];
-
         let mut buf = Vec::new();
+        let push_text = |b: &mut Vec<u8>, s: &str| {
+            b.push(VAL_TEXT);
+            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
         buf.extend_from_slice(&(collection.len() as u16).to_le_bytes());
         buf.extend_from_slice(collection.as_bytes());
         buf.extend_from_slice(&(USER_COLS.len() as u16).to_le_bytes());
         for c in USER_COLS {
-            let cb = c.as_bytes();
-            buf.extend_from_slice(&(cb.len() as u16).to_le_bytes());
-            buf.extend_from_slice(cb);
+            buf.extend_from_slice(&(c.len() as u16).to_le_bytes());
+            buf.extend_from_slice(c.as_bytes());
         }
         buf.extend_from_slice(&(rows.len() as u32).to_le_bytes());
         for (id, name, email, age, city, score, created_at) in rows {
-            // id: u64
             buf.push(VAL_U64);
             buf.extend_from_slice(&id.to_le_bytes());
-            // name: text
-            buf.push(VAL_TEXT);
-            buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
-            buf.extend_from_slice(name.as_bytes());
-            // email: text
-            buf.push(VAL_TEXT);
-            buf.extend_from_slice(&(email.len() as u32).to_le_bytes());
-            buf.extend_from_slice(email.as_bytes());
-            // age: i64
+            push_text(&mut buf, name);
+            push_text(&mut buf, email);
             buf.push(VAL_I64);
             buf.extend_from_slice(&age.to_le_bytes());
-            // city: text
-            buf.push(VAL_TEXT);
-            buf.extend_from_slice(&(city.len() as u32).to_le_bytes());
-            buf.extend_from_slice(city.as_bytes());
-            // score: f64
+            push_text(&mut buf, city);
             buf.push(VAL_F64);
             buf.extend_from_slice(&score.to_le_bytes());
-            // created_at: text
-            buf.push(VAL_TEXT);
-            buf.extend_from_slice(&(created_at.len() as u32).to_le_bytes());
-            buf.extend_from_slice(created_at.as_bytes());
+            push_text(&mut buf, created_at);
         }
         buf
     }
 
-    /// Decode `MSG_BULK_OK` count from a length-prefixed handler
-    /// response. Panics if the response is not a BulkOk frame.
     fn decode_bulk_ok_count(response: &[u8]) -> u64 {
         assert_eq!(
             response.get(4),
@@ -1829,103 +1397,34 @@ mod tests {
             response.get(4),
             response
         );
-        let body = &response[5..];
-        decode_bulk_ok_count_payload(body).expect("decode MSG_BULK_OK count")
+        decode_bulk_ok_count_payload(&response[5..]).expect("decode MSG_BULK_OK count")
     }
 
     #[test]
     fn binary_bulk_accepts_one_row_user_payload() {
-        // Issue #77: `insert_one` benchmark maps to `bulk_insert_binary`
-        // with a single row; this is the exact failure mode users hit.
         let runtime = create_runtime();
-        let payload = build_user_payload(
-            "users_one",
-            &[(
-                1u64,
-                "alice",
-                "alice@example.com",
-                30i64,
-                "NYC",
-                1.5f64,
-                "2026-05-04T00:00:00Z",
-            )],
-        );
-
-        let response = handle_bulk_insert_binary(&runtime, &payload);
-        let count = decode_bulk_ok_count(&response);
-        assert_eq!(count, 1);
+        let payload = build_user_payload("users_one", &[alice_row()]);
+        assert_eq!(decode_bulk_ok_count(&handle_bulk_insert_binary(&runtime, &payload)), 1);
     }
 
     #[test]
     fn binary_bulk_enforces_ack_n_commit_policy_fail_closed() {
-        let _env_lock = env_lock().lock().expect("env lock");
-        let _env = EnvGuard::set(&[
-            ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
-            ("RED_REPLICATION_ACK_TIMEOUT_MS", "20"),
-            ("RED_COMMIT_FAIL_ON_TIMEOUT", "false"),
-        ]);
-        let data_path = temp_data_path("wire_binary_bulk_ack_n_timeout");
-        cleanup(&data_path);
-        let runtime = create_primary_runtime(&data_path);
-        let payload = build_user_payload(
-            "wire_bulk_ack",
-            &[(
-                1u64,
-                "alice",
-                "alice@example.com",
-                30i64,
-                "NYC",
-                1.5f64,
-                "2026-05-04T00:00:00Z",
-            )],
-        );
-
-        let response = handle_bulk_insert_binary(&runtime, &payload);
-        let message = decode_error_message(&response);
-        assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
-            "binary bulk write should identify commit timeout, got {message}"
-        );
-        assert!(runtime.cdc_current_lsn() > 0);
-
-        cleanup(&data_path);
+        with_ack_n_primary("wire_binary_bulk_ack_n_timeout", |runtime| {
+            let payload = build_user_payload("wire_bulk_ack", &[alice_row()]);
+            let response = handle_bulk_insert_binary(runtime, &payload);
+            assert_commit_timeout(&response, "binary bulk write");
+            assert!(runtime.cdc_current_lsn() > 0);
+        });
     }
 
     #[test]
     fn prevalidated_binary_bulk_enforces_ack_n_commit_policy_fail_closed() {
-        let _env_lock = env_lock().lock().expect("env lock");
-        let _env = EnvGuard::set(&[
-            ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
-            ("RED_REPLICATION_ACK_TIMEOUT_MS", "20"),
-            ("RED_COMMIT_FAIL_ON_TIMEOUT", "false"),
-        ]);
-        let data_path = temp_data_path("wire_prevalidated_bulk_ack_n_timeout");
-        cleanup(&data_path);
-        let runtime = create_primary_runtime(&data_path);
-        let payload = build_user_payload(
-            "wire_prevalidated_ack",
-            &[(
-                1u64,
-                "alice",
-                "alice@example.com",
-                30i64,
-                "NYC",
-                1.5f64,
-                "2026-05-04T00:00:00Z",
-            )],
-        );
-
-        let response = handle_bulk_insert_binary_prevalidated(&runtime, &payload);
-        let message = decode_error_message(&response);
-        assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
-            "prevalidated bulk write should identify commit timeout, got {message}"
-        );
-        assert!(runtime.cdc_current_lsn() > 0);
-
-        cleanup(&data_path);
+        with_ack_n_primary("wire_prevalidated_bulk_ack_n_timeout", |runtime| {
+            let payload = build_user_payload("wire_prevalidated_ack", &[alice_row()]);
+            let response = handle_bulk_insert_binary_prevalidated(runtime, &payload);
+            assert_commit_timeout(&response, "prevalidated bulk write");
+            assert!(runtime.cdc_current_lsn() > 0);
+        });
     }
 
     #[test]
@@ -1934,37 +1433,15 @@ mod tests {
         let payload = build_user_payload(
             "users_two",
             &[
-                (
-                    1u64,
-                    "alice",
-                    "alice@example.com",
-                    30,
-                    "NYC",
-                    1.5,
-                    "2026-05-04T00:00:00Z",
-                ),
-                (
-                    2u64,
-                    "bob",
-                    "bob@example.com",
-                    25,
-                    "LAX",
-                    2.0,
-                    "2026-05-04T00:00:01Z",
-                ),
+                alice_row(),
+                (2, "bob", "bob@example.com", 25, "LAX", 2.0, "2026-05-04T00:00:01Z"),
             ],
         );
-
-        let response = handle_bulk_insert_binary(&runtime, &payload);
-        let count = decode_bulk_ok_count(&response);
-        assert_eq!(count, 2);
+        assert_eq!(decode_bulk_ok_count(&handle_bulk_insert_binary(&runtime, &payload)), 2);
     }
 
     #[test]
     fn binary_bulk_accepts_n_row_user_payload() {
-        // 100-row batch — the bench's `insert_bulk` shape. Pins the
-        // decode loop against off-by-one regressions where the last
-        // row's bytes get truncated.
         let runtime = create_runtime();
         let owned: Vec<(u64, String, String, i64, String, f64, String)> = (0..100u64)
             .map(|i| {
@@ -1981,14 +1458,9 @@ mod tests {
             .collect();
         let rows: Vec<(u64, &str, &str, i64, &str, f64, &str)> = owned
             .iter()
-            .map(|(id, n, e, a, c, s, t)| {
-                (*id, n.as_str(), e.as_str(), *a, c.as_str(), *s, t.as_str())
-            })
+            .map(|(id, n, e, a, c, s, t)| (*id, n.as_str(), e.as_str(), *a, c.as_str(), *s, t.as_str()))
             .collect();
         let payload = build_user_payload("users_n", &rows);
-
-        let response = handle_bulk_insert_binary(&runtime, &payload);
-        let count = decode_bulk_ok_count(&response);
-        assert_eq!(count, 100);
+        assert_eq!(decode_bulk_ok_count(&handle_bulk_insert_binary(&runtime, &payload)), 100);
     }
 }

@@ -1,11 +1,9 @@
-#[path = "../../support/mod.rs"]
-mod support;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use reddb::RedDBRuntime;
-use support::{temp_db, TestDb};
+use crate::support::{temp_db, TestDb};
 
 fn create_db(path: &Path) {
     let rt = RedDBRuntime::with_options(reddb::RedDBOptions::persistent(path)).expect("open db");

@@ -1,8 +1,4 @@
-#![allow(dead_code)]
-
-#[path = "support/codec_corpus.rs"]
-mod codec_corpus;
-#[path = "support/pager.rs"]
+#[path = "support/memory_file.rs"]
 mod support;
 
 use reddb_engine::{

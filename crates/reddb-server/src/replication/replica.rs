@@ -178,14 +178,10 @@ impl ReplicaBootstrapper {
         }
     }
 
-    /// Scan `log` for unfinished bootstrap intents.
-    ///
-    /// Calls [`AdminIntentLog::scan_and_report`] first — this emits a
-    /// `DanglingAdminIntent` operator event for every unfinished intent.
-    /// Then applies the single-resumer policy: returns a [`ResumePoint`] only
-    /// if exactly one unfinished `ReplicaBootstrap` intent for this `node_id`
-    /// exists with at least one checkpoint record carrying `last_applied_lsn`.
-    pub fn scan_for_resume(&self, log: &AdminIntentLog) -> Option<ResumePoint> {
+    fn find_single_unfinished(
+        &self,
+        log: &AdminIntentLog,
+    ) -> Option<crate::telemetry::admin_intent_log::UnfinishedIntent> {
         log.scan_and_report();
         let mut mine: Vec<_> = log
             .list_unfinished()
@@ -196,13 +192,19 @@ impl ReplicaBootstrapper {
                         == Some(self.node_id.as_str())
             })
             .collect();
+        (mine.len() == 1).then(|| mine.remove(0))
+    }
 
-        if mine.len() != 1 {
-            return None;
-        }
-
-        let item = mine.remove(0);
-        item.last_progress
+    /// Scan `log` for unfinished bootstrap intents.
+    ///
+    /// Calls [`AdminIntentLog::scan_and_report`] first — this emits a
+    /// `DanglingAdminIntent` operator event for every unfinished intent.
+    /// Then applies the single-resumer policy: returns a [`ResumePoint`] only
+    /// if exactly one unfinished `ReplicaBootstrap` intent for this `node_id`
+    /// exists with at least one checkpoint record carrying `last_applied_lsn`.
+    pub fn scan_for_resume(&self, log: &AdminIntentLog) -> Option<ResumePoint> {
+        self.find_single_unfinished(log)?
+            .last_progress
             .as_ref()
             .and_then(resume_point_from_progress)
     }
@@ -213,31 +215,13 @@ impl ReplicaBootstrapper {
         &self,
         log: &'a AdminIntentLog,
     ) -> Option<(ResumePoint, BootstrapHandle<'a>)> {
-        log.scan_and_report();
-
-        let mut mine: Vec<_> = log
-            .list_unfinished()
-            .into_iter()
-            .filter(|u| {
-                u.op == IntentOp::ReplicaBootstrap
-                    && u.args.get("replica_id").and_then(|v| v.as_str())
-                        == Some(self.node_id.as_str())
-            })
-            .collect();
-
-        if mine.len() != 1 {
-            return None;
-        }
-
-        let item = mine.remove(0);
-        let progress = item.last_progress.as_ref()?;
-        let resume = resume_point_from_progress(progress)?;
+        let item = self.find_single_unfinished(log)?;
+        let resume = resume_point_from_progress(item.last_progress.as_ref()?)?;
         let checkpoint_n = match item.last_phase {
             IntentPhase::Checkpoint(n) => n,
             _ => 0,
         };
         let handle = log.resume_unfinished(&item);
-
         Some((
             resume.clone(),
             BootstrapHandle {
@@ -315,22 +299,28 @@ impl<'a> BootstrapHandle<'a> {
         self.last_applied_lsn
     }
 
+    fn record_checkpoint(
+        &mut self,
+        progress: IntentProgress,
+        last_applied_lsn: u64,
+        batches_applied: u64,
+    ) -> Result<(), IntentLogError> {
+        self.checkpoint_n += 1;
+        let progress = progress
+            .insert("last_applied_lsn", JsonValue::Number(last_applied_lsn as f64))
+            .insert("batches_applied", JsonValue::Number(batches_applied as f64));
+        self.handle.checkpoint(self.checkpoint_n, Some(progress))?;
+        self.last_applied_lsn = last_applied_lsn;
+        Ok(())
+    }
+
     /// Write a checkpoint with current progress. Checkpoint number auto-increments.
     pub fn checkpoint(
         &mut self,
         last_applied_lsn: u64,
         batches_applied: u64,
     ) -> Result<(), IntentLogError> {
-        self.checkpoint_n += 1;
-        let progress = IntentProgress::new()
-            .insert(
-                "last_applied_lsn",
-                JsonValue::Number(last_applied_lsn as f64),
-            )
-            .insert("batches_applied", JsonValue::Number(batches_applied as f64));
-        self.handle.checkpoint(self.checkpoint_n, Some(progress))?;
-        self.last_applied_lsn = last_applied_lsn;
-        Ok(())
+        self.record_checkpoint(IntentProgress::new(), last_applied_lsn, batches_applied)
     }
 
     /// Checkpoint an in-flight snapshot transfer so an interrupted bootstrap
@@ -348,18 +338,10 @@ impl<'a> BootstrapHandle<'a> {
         last_applied_lsn: u64,
         batches_applied: u64,
     ) -> Result<(), IntentLogError> {
-        self.checkpoint_n += 1;
         let progress = IntentProgress::new()
             .insert("snapshot_cursor", JsonValue::String(snapshot_token.into()))
-            .insert("snapshot_offset", JsonValue::Number(snapshot_offset as f64))
-            .insert(
-                "last_applied_lsn",
-                JsonValue::Number(last_applied_lsn as f64),
-            )
-            .insert("batches_applied", JsonValue::Number(batches_applied as f64));
-        self.handle.checkpoint(self.checkpoint_n, Some(progress))?;
-        self.last_applied_lsn = last_applied_lsn;
-        Ok(())
+            .insert("snapshot_offset", JsonValue::Number(snapshot_offset as f64));
+        self.record_checkpoint(progress, last_applied_lsn, batches_applied)
     }
 
     /// Mark bootstrap complete. Consumes the handle.
@@ -381,267 +363,154 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    fn tmp_path(label: &str) -> PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!(
-            "reddb-bootstrap-{}-{}.log",
-            label,
-            std::process::id()
-        ));
-        p
+    struct TempLog(PathBuf);
+    impl TempLog {
+        fn new(label: &str) -> Self {
+            Self(std::env::temp_dir().join(format!("reddb-bootstrap-{label}-{}.log", std::process::id())))
+        }
+        fn open(&self) -> AdminIntentLog {
+            AdminIntentLog::open(&self.0).expect("open intent log")
+        }
     }
-
-    fn open_log(path: &PathBuf) -> AdminIntentLog {
-        AdminIntentLog::open(path).expect("open intent log")
+    impl Drop for TempLog {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
     }
 
     #[test]
     fn rebootstrap_ready_marker_write_is_atomic_and_readable() {
-        let mut data_path = std::env::temp_dir();
-        data_path.push(format!(
-            "reddb-rebootstrap-marker-{}.rdb",
-            std::process::id()
-        ));
+        let data_path = std::env::temp_dir().join(format!("reddb-rebootstrap-marker-{}.rdb", std::process::id()));
         let marker_path = reddb_file::layout::rebootstrap_ready_marker_path(&data_path);
         let tmp_path = reddb_file::layout::atomic_temp_path(&marker_path);
         let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);
         let _ = fs::remove_file(&marker_path);
         let _ = fs::remove_file(&tmp_path);
 
-        reddb_file::write_rebootstrap_ready_marker(
-            &data_path,
-            &reddb_file::ReplicaRebootstrapReadyMarker {
-                pending_path: pending_path.clone(),
-                checkpoint_lsn: 7,
-                timeline: reddb_file::TimelineId::initial(),
-            },
-        )
-        .expect("write marker");
-        let ready = reddb_file::read_rebootstrap_ready_marker(&data_path).expect("read marker");
-        assert_eq!(ready.checkpoint_lsn, 7);
-        assert_eq!(ready.pending_path, pending_path);
+        let write_and_read = |checkpoint_lsn, timeline| {
+            reddb_file::write_rebootstrap_ready_marker(
+                &data_path,
+                &reddb_file::ReplicaRebootstrapReadyMarker {
+                    pending_path: pending_path.clone(),
+                    checkpoint_lsn,
+                    timeline,
+                },
+            )
+            .expect("write marker");
+            reddb_file::read_rebootstrap_ready_marker(&data_path).expect("read marker")
+        };
+
+        let ready = write_and_read(7, reddb_file::TimelineId::initial());
+        assert_eq!((ready.checkpoint_lsn, ready.pending_path), (7, pending_path.clone()));
 
         fs::write(&tmp_path, b"stale tmp").expect("write stale tmp");
-        reddb_file::write_rebootstrap_ready_marker(
-            &data_path,
-            &reddb_file::ReplicaRebootstrapReadyMarker {
-                pending_path: reddb_file::layout::rebootstrap_pending_path(&data_path),
-                checkpoint_lsn: 8,
-                timeline: reddb_file::TimelineId(3),
-            },
-        )
-        .expect("replace marker");
-        let ready =
-            reddb_file::read_rebootstrap_ready_marker(&data_path).expect("read replaced marker");
-        assert_eq!(ready.checkpoint_lsn, 8);
-        assert_eq!(ready.timeline, reddb_file::TimelineId(3));
+        let ready = write_and_read(8, reddb_file::TimelineId(3));
+        assert_eq!((ready.checkpoint_lsn, ready.timeline), (8, reddb_file::TimelineId(3)));
 
         let _ = fs::remove_file(&marker_path);
         let _ = fs::remove_file(&tmp_path);
     }
 
-    // -----------------------------------------------------------------------
-    // 1. From-scratch: no unfinished intent → scan_for_resume returns None
-    // -----------------------------------------------------------------------
     #[test]
-    fn bootstrap_from_scratch_when_no_unfinished_intent() {
-        let path = tmp_path("fresh");
-        let log = open_log(&path);
-        let bootstrapper = ReplicaBootstrapper::new("replica-1");
+    fn bootstrap_lifecycle_fresh_complete_abort_and_no_checkpoint_crash() {
+        // 1. Fresh + completed intent leaves no resume point.
+        let tmp = TempLog::new("fresh");
+        let b = ReplicaBootstrapper::new("replica-1");
+        let log = tmp.open();
+        assert!(b.scan_for_resume(&log).is_none());
+        b.begin(&log, 0, 1000).unwrap().complete(500, 100).unwrap();
+        assert!(b.scan_for_resume(&tmp.open()).is_none());
 
-        assert!(bootstrapper.scan_for_resume(&log).is_none());
+        // 2. Multi-checkpoint completion is terminal.
+        let tmp = TempLog::new("success");
+        let b = ReplicaBootstrapper::new("replica-Y");
+        {
+            let log = tmp.open();
+            let mut h = b.begin(&log, 0, 500).unwrap();
+            h.checkpoint(250, 5).unwrap();
+            h.checkpoint(500, 10).unwrap();
+            h.complete(1000, 300).unwrap();
+        }
+        assert!(tmp.open().list_unfinished().is_empty());
 
-        let handle = bootstrapper.begin(&log, 0, 1000).unwrap();
-        handle.complete(500, 100).unwrap();
+        // 3. Drop without complete writes aborted (terminal).
+        let tmp = TempLog::new("abort");
+        let b = ReplicaBootstrapper::new("replica-X");
+        {
+            let log = tmp.open();
+            let mut h = b.begin(&log, 0, 1000).unwrap();
+            h.checkpoint(100, 2).unwrap();
+        }
+        assert!(tmp.open().list_unfinished().is_empty());
 
-        // Completed intent → no resume point on next boot
-        let log2 = open_log(&path);
-        assert!(bootstrapper.scan_for_resume(&log2).is_none());
-
-        let _ = std::fs::remove_file(&path);
+        // 4. Crash before any checkpoint yields no resume point.
+        let tmp = TempLog::new("no-progress");
+        let b = ReplicaBootstrapper::new("replica-Z");
+        std::mem::forget(b.begin(&tmp.open(), 0, 1000).unwrap());
+        assert!(b.scan_for_resume(&tmp.open()).is_none());
     }
 
-    // -----------------------------------------------------------------------
-    // 2. Crash mid-catchup (mem::forget simulates no-Drop) → resume from lsn
-    // -----------------------------------------------------------------------
     #[test]
-    fn resume_from_checkpoint_after_crash() {
-        let path = tmp_path("resume");
-        let bootstrapper = ReplicaBootstrapper::new("replica-A");
-
-        // Phase 1: start, checkpoint at lsn=500, then "crash" (no Drop)
+    fn resume_after_crash_and_multi_replica_isolation() {
+        let tmp = TempLog::new("resume");
+        let b = ReplicaBootstrapper::new("replica-A");
         {
-            let log = open_log(&path);
-            let mut handle = bootstrapper.begin(&log, 0, 1000).unwrap();
-            handle.checkpoint(500, 10).unwrap();
-            std::mem::forget(handle);
+            let log = tmp.open();
+            let mut h = b.begin(&log, 0, 1000).unwrap();
+            h.checkpoint(500, 10).unwrap();
+            std::mem::forget(h);
+        }
+        {
+            let log2 = tmp.open();
+            assert_eq!(b.scan_for_resume(&log2).expect("resume").last_applied_lsn, 500);
+            let mut h = b.begin(&log2, 500, 1000).unwrap();
+            h.checkpoint(1000, 20).unwrap();
+            h.complete(1000, 250).unwrap();
         }
 
-        // Phase 2: restart — resume at lsn=500, then continue to completion
-        {
-            let log2 = open_log(&path);
-            let resume = bootstrapper.scan_for_resume(&log2).expect("should resume");
-            assert_eq!(resume.last_applied_lsn, 500);
-
-            let mut handle = bootstrapper.begin(&log2, 500, 1000).unwrap();
-            handle.checkpoint(1000, 20).unwrap();
-            handle.complete(1000, 250).unwrap();
-        }
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    // -----------------------------------------------------------------------
-    // 3. Multi-replica isolation: each node sees only its own intent
-    // -----------------------------------------------------------------------
-    #[test]
-    fn multi_replica_isolation() {
-        let path = tmp_path("multi");
-        let log = open_log(&path);
-
-        let b1 = ReplicaBootstrapper::new("replica-1");
-        let b2 = ReplicaBootstrapper::new("replica-2");
-        let b3 = ReplicaBootstrapper::new("replica-3");
-
+        // Multi-replica isolation: each node only sees its own intent.
+        let tmp = TempLog::new("multi");
+        let log = tmp.open();
+        let (b1, b2, b3) = (
+            ReplicaBootstrapper::new("replica-1"),
+            ReplicaBootstrapper::new("replica-2"),
+            ReplicaBootstrapper::new("replica-3"),
+        );
         let mut h1 = b1.begin(&log, 0, 1000).unwrap();
         h1.checkpoint(300, 5).unwrap();
         std::mem::forget(h1);
-
         let mut h2 = b2.begin(&log, 0, 2000).unwrap();
         h2.checkpoint(700, 12).unwrap();
         std::mem::forget(h2);
 
-        let log2 = open_log(&path);
-        let r1 = b1.scan_for_resume(&log2).map(|r| r.last_applied_lsn);
-        let r2 = b2.scan_for_resume(&log2).map(|r| r.last_applied_lsn);
-        let r3 = b3.scan_for_resume(&log2);
-
-        assert_eq!(r1, Some(300), "replica-1 resumes at 300");
-        assert_eq!(r2, Some(700), "replica-2 resumes at 700");
-        assert!(r3.is_none(), "replica-3 has no intent");
-
-        let _ = std::fs::remove_file(&path);
+        let log2 = tmp.open();
+        assert_eq!(b1.scan_for_resume(&log2).map(|r| r.last_applied_lsn), Some(300));
+        assert_eq!(b2.scan_for_resume(&log2).map(|r| r.last_applied_lsn), Some(700));
+        assert!(b3.scan_for_resume(&log2).is_none());
     }
 
     #[test]
-    fn resume_from_snapshot_transfer_checkpoint_after_crash() {
-        let path = tmp_path("snapshot-resume");
-        let bootstrapper = ReplicaBootstrapper::new("replica-snapshot");
-
+    fn resume_snapshot_transfer_scans_and_completes_original_intent() {
+        let tmp = TempLog::new("snapshot-resume");
+        let b = ReplicaBootstrapper::new("replica-snapshot");
         {
-            let log = open_log(&path);
-            let mut handle = bootstrapper.begin(&log, 10, 1000).unwrap();
-            handle
-                .checkpoint_snapshot_transfer("snapshot-token-10", 4096, 10, 0)
-                .unwrap();
-            std::mem::forget(handle);
+            let log = tmp.open();
+            let mut h = b.begin(&log, 10, 1000).unwrap();
+            h.checkpoint_snapshot_transfer("snapshot-token-10", 4096, 10, 1).unwrap();
+            std::mem::forget(h);
         }
-
         {
-            let log2 = open_log(&path);
-            let resume = bootstrapper.scan_for_resume(&log2).expect("should resume");
-            assert_eq!(resume.last_applied_lsn, 10);
-            assert_eq!(resume.snapshot_token.as_deref(), Some("snapshot-token-10"));
-            assert_eq!(resume.snapshot_offset, 4096);
-        }
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn resume_snapshot_transfer_completes_original_intent() {
-        let path = tmp_path("snapshot-resume-complete");
-        let bootstrapper = ReplicaBootstrapper::new("replica-snapshot-complete");
-
-        {
-            let log = open_log(&path);
-            let mut handle = bootstrapper.begin(&log, 10, 1000).unwrap();
-            handle
-                .checkpoint_snapshot_transfer("snapshot-token-10", 4096, 10, 1)
-                .unwrap();
-            std::mem::forget(handle);
-        }
-
-        {
-            let log = open_log(&path);
-            let (resume, mut handle) = bootstrapper.resume(&log).expect("resume handle");
-            assert_eq!(resume.last_applied_lsn, 10);
-            assert_eq!(resume.snapshot_token.as_deref(), Some("snapshot-token-10"));
-            assert_eq!(resume.snapshot_offset, 4096);
-
-            handle
-                .checkpoint_snapshot_transfer("snapshot-token-10", 8192, 10, 2)
-                .unwrap();
+            let log = tmp.open();
+            let scan = b.scan_for_resume(&log).expect("scan resume");
+            assert_eq!(
+                (scan.last_applied_lsn, scan.snapshot_token.as_deref(), scan.snapshot_offset),
+                (10, Some("snapshot-token-10"), 4096)
+            );
+            let (resume, mut handle) = b.resume(&log).expect("resume handle");
+            assert_eq!(resume, scan);
+            handle.checkpoint_snapshot_transfer("snapshot-token-10", 8192, 10, 2).unwrap();
             handle.complete(2, 25).unwrap();
         }
-
-        let log = open_log(&path);
-        assert!(
-            log.list_unfinished().is_empty(),
-            "resumed handle must complete the original dangling intent"
-        );
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    // -----------------------------------------------------------------------
-    // 4. Drop without complete → aborted (terminal) → list_unfinished empty
-    // -----------------------------------------------------------------------
-    #[test]
-    fn drop_without_complete_writes_aborted() {
-        let path = tmp_path("abort");
-        let log = open_log(&path);
-        let bootstrapper = ReplicaBootstrapper::new("replica-X");
-
-        {
-            let mut handle = bootstrapper.begin(&log, 0, 1000).unwrap();
-            handle.checkpoint(100, 2).unwrap();
-            // drop → aborted written by IntentHandle::Drop
-        }
-
-        let log2 = open_log(&path);
-        assert_eq!(log2.list_unfinished().len(), 0, "aborted is terminal");
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    // -----------------------------------------------------------------------
-    // 5. Success path: complete writes completed phase → no unfinished intents
-    // -----------------------------------------------------------------------
-    #[test]
-    fn bootstrap_success_completes_intent() {
-        let path = tmp_path("success");
-        let log = open_log(&path);
-        let bootstrapper = ReplicaBootstrapper::new("replica-Y");
-
-        let mut handle = bootstrapper.begin(&log, 0, 500).unwrap();
-        handle.checkpoint(250, 5).unwrap();
-        handle.checkpoint(500, 10).unwrap();
-        handle.complete(1000, 300).unwrap();
-
-        let log2 = open_log(&path);
-        assert_eq!(log2.list_unfinished().len(), 0, "completed is terminal");
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    // -----------------------------------------------------------------------
-    // 6. No resume when intent crashed before any checkpoint
-    // -----------------------------------------------------------------------
-    #[test]
-    fn no_resume_when_no_checkpoint_progress() {
-        let path = tmp_path("no-progress");
-        let log = open_log(&path);
-        let bootstrapper = ReplicaBootstrapper::new("replica-Z");
-
-        // Crash before any checkpoint — no progress in the intent log
-        let handle = bootstrapper.begin(&log, 0, 1000).unwrap();
-        std::mem::forget(handle);
-
-        let log2 = open_log(&path);
-        let resume = bootstrapper.scan_for_resume(&log2);
-        assert!(resume.is_none(), "no checkpoint → no resume point");
-
-        let _ = std::fs::remove_file(&path);
+        assert!(tmp.open().list_unfinished().is_empty());
     }
 }

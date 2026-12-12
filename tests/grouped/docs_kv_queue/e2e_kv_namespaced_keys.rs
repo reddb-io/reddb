@@ -1,42 +1,14 @@
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::{exec, in_memory_runtime as runtime, only_record, text};
+use crate::support;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
 use reddb::server::RedDBServer;
-use reddb::storage::query::UnifiedRecord;
 use reddb_types::Value;
 use serde_json::{json, Value as JsonValue};
-use support::{checkpoint_and_reopen, PersistentDbPath};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn only_record(result: &RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected one row for query `{}`",
-        result.query
-    );
-    &result.result.records[0]
-}
-
-fn text(row: &UnifiedRecord, column: &str) -> String {
-    match row.get(column) {
-        Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text column {column}, got {other:?}"),
-    }
-}
+use crate::support::{checkpoint_and_reopen, PersistentDbPath};
 
 #[test]
 fn sql_and_dsl_preserve_quoted_namespaced_kv_keys() {

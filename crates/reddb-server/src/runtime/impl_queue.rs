@@ -284,27 +284,108 @@ pub(super) struct QueueRuntimeConfig {
     pub(super) dedup_window_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
-struct QueueGroupEntry {
-    entity_id: EntityId,
-    group: String,
+fn compute_park_deadline(
+    deadline: std::time::Instant,
+    next_available_at_ns: Option<u64>,
+) -> std::time::Instant {
+    match next_available_at_ns {
+        Some(at_ns) => {
+            let now = now_ns();
+            let target = if at_ns <= now {
+                std::time::Instant::now()
+            } else {
+                std::time::Instant::now() + std::time::Duration::from_nanos(at_ns - now)
+            };
+            deadline.min(target)
+        }
+        None => deadline,
+    }
+}
+
+fn queue_query_result(
+    raw_query: &str,
+    statement: &'static str,
+    statement_type: &'static str,
+    affected_rows: u64,
+    result: UnifiedResult,
+) -> RuntimeQueryResult {
+    RuntimeQueryResult {
+        query: raw_query.to_string(),
+        mode: QueryMode::Sql,
+        statement,
+        engine: "runtime-queue",
+        result,
+        affected_rows,
+        statement_type,
+        bookmark: None,
+        notice: None,
+    }
+}
+
+fn queue_push_result(
+    raw_query: &str,
+    queue: &str,
+    side: QueueSide,
+    id: EntityId,
+) -> RuntimeQueryResult {
+    let mut result =
+        UnifiedResult::with_columns(vec!["message_id".into(), "side".into(), "queue".into()]);
+    let mut record = UnifiedRecord::new();
+    record.set("message_id", Value::text(message_id_string(id)));
+    record.set(
+        "side",
+        Value::text(match side {
+            QueueSide::Left => "left",
+            QueueSide::Right => "right",
+        }),
+    );
+    record.set("queue", Value::text(queue));
+    result.push(record);
+    queue_query_result(raw_query, "queue_push", "insert", 1, result)
+}
+
+fn resolve_ack_nack_delivery(
+    runtime: &RedDBRuntime,
+    store: &UnifiedStore,
+    queue: &str,
+    group: &str,
+    message_id: &str,
+    delivery_id: Option<&str>,
+) -> RedDBResult<(
+    String,
+    EntityId,
+    QueueLifecycle<PrimaryQueueStore>,
+    PrimaryQueueStore,
+    QueueTxn,
+    String,
+)> {
+    let (group_owned, message_entity) =
+        resolve_ack_nack_handle(store, queue, group, message_id, delivery_id)?;
+    let group_ref = group_owned.as_str();
+    require_queue_group(store, queue, group_ref)?;
+    let (lifecycle, ps, txn) = runtime_lifecycle(runtime, queue);
+    let did = match delivery_id {
+        Some(d) => d.to_string(),
+        None => ps
+            .find_pending_by_key(queue, message_entity.raw(), group_ref)
+            .ok_or_else(|| {
+                RedDBError::NotFound(format!(
+                    "no pending delivery for message '{}' on queue '{}' (group '{}')",
+                    message_entity.raw(),
+                    queue,
+                    group_ref
+                ))
+            })?,
+    };
+    Ok((group_owned, message_entity, lifecycle, ps, txn, did))
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct QueuePendingEntry {
-    pub(super) entity_id: EntityId,
-    group: String,
     pub(super) message_id: EntityId,
     consumer: String,
     pub(super) delivered_at_ns: u64,
     pub(super) delivery_count: u32,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct QueueAckEntry {
-    entity_id: EntityId,
-    group: String,
-    pub(super) message_id: EntityId,
 }
 
 #[derive(Debug, Clone)]
@@ -314,7 +395,6 @@ pub(super) struct QueueMessageView {
     priority: i32,
     pub(super) payload: Value,
     attempts: u32,
-    pub(super) max_attempts: u32,
     enqueued_at_ns: u64,
     /// First-delivery instant for delayed messages (issue #722). `None`
     /// means immediate availability. Sourced from the
@@ -322,19 +402,6 @@ pub(super) struct QueueMessageView {
     pub(super) available_at_ns: Option<u64>,
     /// Optional grouped-delivery ordering key, sourced from message metadata.
     pub(super) ordering_key: Option<String>,
-}
-
-impl QueueMessageView {
-    /// Whether this message is currently deliverable. Messages whose
-    /// `available_at_ns` lies in the future remain durable and
-    /// inspectable but are filtered out of `QUEUE READ` / `QUEUE POP`
-    /// projections.
-    pub(super) fn is_available_now(&self) -> bool {
-        match self.available_at_ns {
-            Some(at) => at <= now_ns(),
-            None => true,
-        }
-    }
 }
 
 impl RedDBRuntime {
@@ -465,21 +532,10 @@ impl RedDBRuntime {
             // queue at-or-just-after the message becomes due. A
             // `Timeout` from the capped park is not the final answer; we
             // loop and re-probe before deciding the user budget is up.
-            let park_deadline = match earliest_future_available_at(&self.inner.db.snapshot().store(), queue) {
-                Some(at_ns) => {
-                    let now_ns = now_ns();
-                    if at_ns <= now_ns {
-                        // Already due; re-probe immediately.
-                        deadline.min(std::time::Instant::now())
-                    } else {
-                        let wait_ns = at_ns - now_ns;
-                        let due_instant =
-                            std::time::Instant::now() + std::time::Duration::from_nanos(wait_ns);
-                        deadline.min(due_instant)
-                    }
-                }
-                None => deadline,
-            };
+            let park_deadline = compute_park_deadline(
+                deadline,
+                earliest_future_available_at(&self.inner.db.snapshot().store(), queue),
+            );
             // Only the park itself is exempt from the execution watchdog
             // deadline; the probes above still count as work, so a wedged
             // read keeps degrading readiness.
@@ -638,20 +694,7 @@ impl RedDBRuntime {
                 observe(crate::runtime::queue_telemetry::WaitOutcomeLabel::Timeout);
                 return Ok(RedwireWaitOutcome::TimedOut);
             }
-            let park_deadline = match next_available_at_ns {
-                Some(at_ns) => {
-                    let now_ns = now_ns();
-                    if at_ns <= now_ns {
-                        deadline.min(std::time::Instant::now())
-                    } else {
-                        let wait_ns = at_ns - now_ns;
-                        let due_instant =
-                            std::time::Instant::now() + std::time::Duration::from_nanos(wait_ns);
-                        deadline.min(due_instant)
-                    }
-                }
-                None => deadline,
-            };
+            let park_deadline = compute_park_deadline(deadline, next_available_at_ns);
             // The async waiter (and its `Arc<Slot>` clone) is a local
             // dropped on every return below, so an expired or cancelled
             // wait releases its registry slot reference and frees the
@@ -941,23 +984,22 @@ impl RedDBRuntime {
             )));
         }
 
-        store
-            .create_collection(&query.name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        super::queue_storage_index::prepare_queue(self, &query.name)?;
-        if let Some(ttl_ms) = query.ttl_ms {
+        let init_queue = |name: &str, priority: bool, ttl_ms: Option<u64>| -> RedDBResult<()> {
+            store
+                .create_collection(name)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            super::queue_storage_index::prepare_queue(self, name)?;
+            if let Some(ttl_ms) = ttl_ms {
+                self.inner.db.snapshot().set_collection_default_ttl_ms(name, ttl_ms);
+            }
             self.inner
-                .db.snapshot()
-                .set_collection_default_ttl_ms(&query.name, ttl_ms);
-        }
-        self.inner
-            .db.snapshot()
-            .save_collection_contract(queue_collection_contract(
-                &query.name,
-                query.priority,
-                query.ttl_ms,
-            ))
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .db
+                .snapshot()
+                .save_collection_contract(queue_collection_contract(name, priority, ttl_ms))
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            Ok(())
+        };
+        init_queue(&query.name, query.priority, query.ttl_ms)?;
         save_queue_config(
             store.as_ref(),
             &query.name,
@@ -977,14 +1019,7 @@ impl RedDBRuntime {
 
         if let Some(dlq) = &query.dlq {
             if store.get_collection(dlq).is_none() {
-                store
-                    .create_collection(dlq)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                super::queue_storage_index::prepare_queue(self, dlq)?;
-                self.inner
-                    .db.snapshot()
-                    .save_collection_contract(queue_collection_contract(dlq, false, None))
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                init_queue(dlq, false, None)?;
             }
         }
 
@@ -1220,6 +1255,7 @@ impl RedDBRuntime {
         cmd: &QueueCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let store = self.inner.db.snapshot().store();
         match cmd {
             QueueCommand::Push {
                 queue,
@@ -1230,7 +1266,6 @@ impl RedDBRuntime {
                 available,
                 dedup_key,
             } => {
-                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 let config = load_queue_config(store.as_ref(), queue);
                 if key.is_some() && config.priority {
@@ -1251,34 +1286,7 @@ impl RedDBRuntime {
                     if let Some(existing_id) =
                         find_queue_dedup(store.as_ref(), queue, dedup_key, now)?
                     {
-                        let mut result = UnifiedResult::with_columns(vec![
-                            "message_id".into(),
-                            "side".into(),
-                            "queue".into(),
-                        ]);
-                        let mut record = UnifiedRecord::new();
-                        record.set("message_id", Value::text(message_id_string(existing_id)));
-                        record.set(
-                            "side",
-                            Value::text(match side {
-                                QueueSide::Left => "left".to_string(),
-                                QueueSide::Right => "right".to_string(),
-                            }),
-                        );
-                        record.set("queue", Value::text(queue.clone()));
-                        result.push(record);
-
-                        return Ok(RuntimeQueryResult {
-                            query: raw_query.to_string(),
-                            mode: QueryMode::Sql,
-                            statement: "queue_push",
-                            engine: "runtime-queue",
-                            result,
-                            affected_rows: 1,
-                            statement_type: "insert",
-                            bookmark: None,
-                            notice: None,
-                        });
+                        return Ok(queue_push_result(raw_query, queue, *side, existing_id));
                     }
                 }
                 if let Some(max_size) = config.max_size {
@@ -1395,134 +1403,58 @@ impl RedDBRuntime {
                 // discards it so rolled-back enqueues do not deliver).
                 self.record_queue_wake(&queue_wait_scope(), queue);
                 self.invalidate_result_cache();
-
-                let mut result = UnifiedResult::with_columns(vec![
-                    "message_id".into(),
-                    "side".into(),
-                    "queue".into(),
-                ]);
-                let mut record = UnifiedRecord::new();
-                record.set("message_id", Value::text(message_id_string(id)));
-                record.set(
-                    "side",
-                    Value::text(match side {
-                        QueueSide::Left => "left".to_string(),
-                        QueueSide::Right => "right".to_string(),
-                    }),
-                );
-                record.set("queue", Value::text(queue.clone()));
-                result.push(record);
-
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "queue_push",
-                    engine: "runtime-queue",
-                    result,
-                    affected_rows: 1,
-                    statement_type: "insert",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(queue_push_result(raw_query, queue, *side, id))
             }
             QueueCommand::Pop { queue, side, count } => {
-                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 let (lifecycle, _ps, txn) = runtime_lifecycle(self, queue);
                 let popped = lifecycle
                     .pop(queue, ast_side_to_lc(*side), *count, &txn)
                     .map_err(map_qse)?;
-
-                let mut result =
-                    UnifiedResult::with_columns(vec!["message_id".into(), "payload".into()]);
-                for (message_id, payload) in &popped {
-                    let mut record = UnifiedRecord::new();
-                    record.set(
-                        "message_id",
-                        Value::text(message_id_string(EntityId::new(*message_id))),
-                    );
-                    record.set("payload", payload.clone());
-                    result.push(record);
-                }
                 let popped_count = popped.len() as u64;
                 if popped_count > 0 {
                     self.invalidate_result_cache();
                 }
-
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "queue_pop",
-                    engine: "runtime-queue",
-                    result,
-                    affected_rows: popped_count,
-                    statement_type: "delete",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(queue_query_result(
+                    raw_query,
+                    "queue_pop",
+                    "delete",
+                    popped_count,
+                    queue_id_payload_result(popped),
+                ))
             }
             QueueCommand::Peek { queue, count } => {
-                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 let (lifecycle, _ps, txn) = runtime_lifecycle(self, queue);
                 let messages = lifecycle.peek(queue, *count, &txn);
-
-                let mut result =
-                    UnifiedResult::with_columns(vec!["message_id".into(), "payload".into()]);
-                for message in messages {
-                    let mut record = UnifiedRecord::new();
-                    record.set(
-                        "message_id",
-                        Value::text(message_id_string(EntityId::new(message.message_id))),
-                    );
-                    record.set("payload", message.payload);
-                    result.push(record);
-                }
-
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "queue_peek",
-                    engine: "runtime-queue",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(queue_query_result(
+                    raw_query,
+                    "queue_peek",
+                    "select",
+                    0,
+                    queue_id_payload_result(messages.into_iter().map(|m| (m.message_id, m.payload))),
+                ))
             }
             QueueCommand::Len { queue } => {
-                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 let count =
                     load_queue_message_views_with_runtime(Some(self), store.as_ref(), queue)?.len()
                         as u64;
-                let mut result = UnifiedResult::with_columns(vec!["len".into()]);
-                let mut record = UnifiedRecord::new();
-                record.set("len", Value::UnsignedInteger(count));
-                result.push(record);
-
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "queue_len",
-                    engine: "runtime-queue",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(queue_query_result(
+                    raw_query,
+                    "queue_len",
+                    "select",
+                    0,
+                    queue_single_row([("len", Value::UnsignedInteger(count))]),
+                ))
             }
             QueueCommand::Purge { queue } => {
-                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 let (lifecycle, _ps, txn) = runtime_lifecycle(self, queue);
                 let count = lifecycle.purge(queue, &txn).map_err(map_qse)?;
                 if count > 0 {
                     self.invalidate_result_cache();
                 }
-
                 Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
                     &format!("{count} messages purged from queue '{queue}'"),
@@ -1530,26 +1462,15 @@ impl RedDBRuntime {
                 ))
             }
             QueueCommand::GroupCreate { queue, group } => {
-                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
-                if queue_group_exists(store.as_ref(), queue, group)? {
-                    return Ok(RuntimeQueryResult::ok_message(
-                        raw_query.to_string(),
-                        &format!(
-                            "consumer group '{}' already exists on queue '{}'",
-                            group, queue
-                        ),
-                        "create",
-                    ));
-                }
-                save_queue_group(store.as_ref(), queue, group)?;
-                self.invalidate_result_cache();
-
-                Ok(RuntimeQueryResult::ok_message(
-                    raw_query.to_string(),
-                    &format!("consumer group '{}' created on queue '{}'", group, queue),
-                    "create",
-                ))
+                let msg = if queue_group_exists(store.as_ref(), queue, group)? {
+                    format!("consumer group '{group}' already exists on queue '{queue}'")
+                } else {
+                    save_queue_group(store.as_ref(), queue, group)?;
+                    self.invalidate_result_cache();
+                    format!("consumer group '{group}' created on queue '{queue}'")
+                };
+                Ok(RuntimeQueryResult::ok_message(raw_query.to_string(), &msg, "create"))
             }
             QueueCommand::GroupRead {
                 queue,
@@ -1558,13 +1479,10 @@ impl RedDBRuntime {
                 count,
                 wait_ms,
             } => {
-                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 // Slice B of PRD #718: reject `WAIT` issued inside an
                 // explicit transaction, and reject `WAIT > cap` before
-                // any waiter is registered. Both checks fire before the
-                // lifecycle is touched so a refused statement leaves
-                // no side effects (no group auto-create, no parking).
+                // any waiter is registered.
                 if let Some(ms) = *wait_ms {
                     if self.current_xid().is_some() {
                         return Err(RedDBError::Query(
@@ -1580,128 +1498,48 @@ impl RedDBRuntime {
                         )));
                     }
                 }
-                // Resolve the consumer group up-front so the lifecycle
-                // sees the same auto-created `_work_default` / fanout
-                // group the legacy `read_messages` would have minted.
                 let config = load_queue_config(store.as_ref(), queue);
                 let group_owned =
                     resolve_read_group(store.as_ref(), queue, group.as_deref(), consumer, &config)?;
                 let group_ref = group_owned.as_str();
                 let delivered = self
                     .group_read_with_optional_wait(queue, group_ref, consumer, *count, *wait_ms)?;
-
-                // Issue #742 — record consumer presence on every read,
-                // including empty returns. Heartbeat-driven aliveness
-                // is the contract; pending deliveries don't define it.
-                {
-                    let lease_count = u32::try_from(delivered.len()).unwrap_or(u32::MAX);
-                    let now_ns = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(0);
-                    self.queue_presence().heartbeat(
-                        queue,
-                        group_ref,
-                        consumer,
-                        lease_count,
-                        now_ns,
-                    );
-                }
-
-                let mut result = UnifiedResult::with_columns(vec![
-                    "message_id".into(),
-                    "delivery_id".into(),
-                    "payload".into(),
-                    "consumer".into(),
-                    "delivery_count".into(),
-                    "attempts".into(),
-                ]);
-
-                for message in delivered {
-                    let mut record = UnifiedRecord::new();
-                    record.set(
-                        "message_id",
-                        Value::text(message_id_string(EntityId::new(message.message_id))),
-                    );
-                    record.set("delivery_id", Value::text(message.delivery_id));
-                    record.set("payload", message.payload);
-                    record.set("consumer", Value::text(message.consumer));
-                    record.set(
-                        "delivery_count",
-                        Value::UnsignedInteger(u64::from(message.delivery_count)),
-                    );
-                    record.set(
-                        "attempts",
-                        Value::UnsignedInteger(u64::from(message.delivery_count)),
-                    );
-                    result.push(record);
-                }
+                // Issue #742 — record consumer presence on every read, including empty returns.
+                let lease_count = u32::try_from(delivered.len()).unwrap_or(u32::MAX);
+                self.queue_presence()
+                    .heartbeat(queue, group_ref, consumer, lease_count, now_ns());
+                let result = delivered_messages_result(delivered, true);
                 if !result.records.is_empty() {
                     self.invalidate_result_cache();
                 }
-
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "queue_group_read",
-                    engine: "runtime-queue",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(queue_query_result(raw_query, "queue_group_read", "select", 0, result))
             }
             QueueCommand::Pending { queue, group } => {
-                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 require_queue_group(store.as_ref(), queue, group)?;
                 let mut pending = load_pending_entries(store.as_ref(), queue, Some(group), None)?;
                 pending.sort_by_key(|entry| entry.delivered_at_ns);
                 let current_time_ns = now_ns();
-
-                let mut result = UnifiedResult::with_columns(vec![
-                    "message_id".into(),
-                    "consumer".into(),
-                    "delivered_at_ns".into(),
-                    "delivery_count".into(),
-                    "idle_ms".into(),
-                ]);
+                let mut result = UnifiedResult::with_columns(
+                    ["message_id", "consumer", "delivered_at_ns", "delivery_count", "idle_ms"]
+                        .map(String::from)
+                        .to_vec(),
+                );
                 for entry in pending {
-                    let mut record = UnifiedRecord::new();
-                    record.set(
-                        "message_id",
-                        Value::text(message_id_string(entry.message_id)),
-                    );
-                    record.set("consumer", Value::text(entry.consumer));
-                    record.set(
-                        "delivered_at_ns",
-                        Value::UnsignedInteger(entry.delivered_at_ns),
-                    );
-                    record.set(
-                        "delivery_count",
-                        Value::UnsignedInteger(u64::from(entry.delivery_count)),
-                    );
-                    record.set(
-                        "idle_ms",
-                        Value::UnsignedInteger(
-                            current_time_ns.saturating_sub(entry.delivered_at_ns) / 1_000_000,
+                    result.push(queue_record([
+                        ("message_id", Value::text(message_id_string(entry.message_id))),
+                        ("consumer", Value::text(entry.consumer)),
+                        ("delivered_at_ns", Value::UnsignedInteger(entry.delivered_at_ns)),
+                        ("delivery_count", Value::UnsignedInteger(u64::from(entry.delivery_count))),
+                        (
+                            "idle_ms",
+                            Value::UnsignedInteger(
+                                current_time_ns.saturating_sub(entry.delivered_at_ns) / 1_000_000,
+                            ),
                         ),
-                    );
-                    result.push(record);
+                    ]));
                 }
-
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "queue_pending",
-                    engine: "runtime-queue",
-                    result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(queue_query_result(raw_query, "queue_pending", "select", 0, result))
             }
             QueueCommand::Claim {
                 queue,
@@ -1709,53 +1547,18 @@ impl RedDBRuntime {
                 consumer,
                 min_idle_ms,
             } => {
-                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 require_queue_group(store.as_ref(), queue, group)?;
                 let (lifecycle, _ps, txn) = runtime_lifecycle(self, queue);
                 let delivered = lifecycle
                     .claim_delivering(queue, consumer, *min_idle_ms, &txn)
                     .map_err(map_qse)?;
-
-                let mut result = UnifiedResult::with_columns(vec![
-                    "message_id".into(),
-                    "delivery_id".into(),
-                    "payload".into(),
-                    "consumer".into(),
-                    "delivery_count".into(),
-                ]);
-
-                for message in delivered {
-                    let mut record = UnifiedRecord::new();
-                    record.set(
-                        "message_id",
-                        Value::text(message_id_string(EntityId::new(message.message_id))),
-                    );
-                    record.set("delivery_id", Value::text(message.delivery_id));
-                    record.set("payload", message.payload);
-                    record.set("consumer", Value::text(message.consumer));
-                    record.set(
-                        "delivery_count",
-                        Value::UnsignedInteger(u64::from(message.delivery_count)),
-                    );
-                    result.push(record);
-                }
+                let result = delivered_messages_result(delivered, false);
                 if !result.records.is_empty() {
                     self.invalidate_result_cache();
                 }
                 let affected_rows = result.records.len() as u64;
-
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "queue_claim",
-                    engine: "runtime-queue",
-                    result,
-                    affected_rows,
-                    statement_type: "update",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(queue_query_result(raw_query, "queue_claim", "update", affected_rows, result))
             }
             QueueCommand::Ack {
                 queue,
@@ -1763,34 +1566,17 @@ impl RedDBRuntime {
                 message_id,
                 delivery_id,
             } => {
-                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
-                let (group_owned, message_entity) = resolve_ack_nack_handle(
+                let (_group, _msg, lifecycle, _ps, txn, did) = resolve_ack_nack_delivery(
+                    self,
                     store.as_ref(),
                     queue,
                     group,
                     message_id,
                     delivery_id.as_deref(),
                 )?;
-                let group_ref = group_owned.as_str();
-                require_queue_group(store.as_ref(), queue, group_ref)?;
-                let (lifecycle, ps, txn) = runtime_lifecycle(self, queue);
-                let did = match delivery_id.as_deref() {
-                    Some(d) => d.to_string(),
-                    None => ps
-                        .find_pending_by_key(queue, message_entity.raw(), group_ref)
-                        .ok_or_else(|| {
-                            RedDBError::NotFound(format!(
-                                "no pending delivery for message '{}' on queue '{}' (group '{}')",
-                                message_entity.raw(),
-                                queue,
-                                group_ref
-                            ))
-                        })?,
-                };
                 lifecycle.ack(&txn, &did).map_err(map_qse)?;
                 self.invalidate_result_cache();
-
                 Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
                     "message acknowledged",
@@ -1807,7 +1593,6 @@ impl RedDBRuntime {
                         "QUEUE ACK BATCH requires 1 to 256 messages".to_string(),
                     ));
                 }
-                let store = self.inner.db.snapshot().store();
                 let _publication = store.vault_publication_lock.lock();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 require_queue_group(store.as_ref(), queue, group)?;
@@ -1838,7 +1623,6 @@ impl RedDBRuntime {
                 ))
             }
             QueueCommand::Extend { queue, delivery_id } => {
-                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 let config = load_queue_config(store.as_ref(), queue);
                 let (lifecycle, pending_store, txn) = runtime_lifecycle(self, queue);
@@ -1855,7 +1639,6 @@ impl RedDBRuntime {
                 lifecycle
                     .extend(&txn, delivery_id, deadline)
                     .map_err(map_qse)?;
-
                 Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
                     "delivery lease extended",
@@ -1869,7 +1652,6 @@ impl RedDBRuntime {
                 delivery_id,
                 delay_ms,
             } => {
-                let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
                 let config = load_queue_config(store.as_ref(), queue);
                 // Issue #723: a per-failure DELAY override is a write
@@ -1886,29 +1668,16 @@ impl RedDBRuntime {
                         }
                     }
                 }
-                let (group_owned, message_entity) = resolve_ack_nack_handle(
-                    store.as_ref(),
-                    queue,
-                    group,
-                    message_id,
-                    delivery_id.as_deref(),
-                )?;
+                let (group_owned, message_entity, lifecycle, ps, txn, did) =
+                    resolve_ack_nack_delivery(
+                        self,
+                        store.as_ref(),
+                        queue,
+                        group,
+                        message_id,
+                        delivery_id.as_deref(),
+                    )?;
                 let group_ref = group_owned.as_str();
-                require_queue_group(store.as_ref(), queue, group_ref)?;
-                let (lifecycle, ps, txn) = runtime_lifecycle(self, queue);
-                let did = match delivery_id.as_deref() {
-                    Some(d) => d.to_string(),
-                    None => ps
-                        .find_pending_by_key(queue, message_entity.raw(), group_ref)
-                        .ok_or_else(|| {
-                            RedDBError::NotFound(format!(
-                                "no pending delivery for message '{}' on queue '{}' (group '{}')",
-                                message_entity.raw(),
-                                queue,
-                                group_ref
-                            ))
-                        })?,
-                };
                 // Resolve the effective retry delay: per-failure
                 // override wins, then queue default, then zero
                 // (immediate requeue — pre-#723 behavior).
@@ -2057,17 +1826,13 @@ impl RedDBRuntime {
             }
         }
 
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: QueryMode::Sql,
-            statement: "queue_select",
-            engine: "runtime-queue",
+        Ok(queue_query_result(
+            raw_query,
+            "queue_select",
+            "select",
+            0,
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     fn execute_queue_move(
@@ -2176,30 +1941,13 @@ impl RedDBRuntime {
                 .build(),
         );
 
-        let mut result = UnifiedResult::with_columns(vec![
-            "source".into(),
-            "destination".into(),
-            "selected".into(),
-            "committed".into(),
+        let result = queue_single_row([
+            ("source", Value::text(source.to_string())),
+            ("destination", Value::text(destination.to_string())),
+            ("selected", Value::UnsignedInteger(selected_count)),
+            ("committed", Value::UnsignedInteger(selected_count)),
         ]);
-        let mut record = UnifiedRecord::new();
-        record.set("source", Value::text(source.to_string()));
-        record.set("destination", Value::text(destination.to_string()));
-        record.set("selected", Value::UnsignedInteger(selected_count));
-        record.set("committed", Value::UnsignedInteger(selected_count));
-        result.push(record);
-
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: QueryMode::Sql,
-            statement: "queue_move",
-            engine: "runtime-queue",
-            result,
-            affected_rows: selected_count,
-            statement_type: "update",
-            bookmark: None,
-            notice: None,
-        })
+        Ok(queue_query_result(raw_query, "queue_move", "update", selected_count, result))
     }
 
     /// Issue #723: routine retries are observable through metrics
@@ -2313,27 +2061,23 @@ impl RedDBRuntime {
 
         let mut result = UnifiedResult::with_columns(vec!["delivery_id".into(), "payload".into()]);
         for message in &delivered {
-            let mut record = UnifiedRecord::new();
-            record.set("delivery_id", Value::text(message.delivery_id.clone()));
-            record.set("payload", message.payload.clone());
-            result.push(record);
+            result.push(queue_record([
+                ("delivery_id", Value::text(message.delivery_id.clone())),
+                ("payload", message.payload.clone()),
+            ]));
         }
         let affected_rows = delivered.len() as u64;
         if affected_rows > 0 {
             self.invalidate_result_cache();
         }
 
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: QueryMode::Sql,
-            statement: "queue_claim",
-            engine: "runtime-queue",
-            result,
+        Ok(queue_query_result(
+            raw_query,
+            "queue_claim",
+            "update",
             affected_rows,
-            statement_type: "update",
-            bookmark: None,
-            notice: None,
-        })
+            result,
+        ))
     }
 }
 
@@ -2365,12 +2109,83 @@ fn validate_queue_claim_shape(query: &UpdateQuery) -> RedDBResult<()> {
     Ok(())
 }
 
+fn queue_record<const N: usize>(fields: [(&str, Value); N]) -> UnifiedRecord {
+    let mut record = UnifiedRecord::new();
+    for (k, v) in fields {
+        record.set(k, v);
+    }
+    record
+}
+
+fn queue_single_row<const N: usize>(fields: [(&str, Value); N]) -> UnifiedResult {
+    let mut result = UnifiedResult::with_columns(fields.iter().map(|(k, _)| (*k).into()).collect());
+    result.push(queue_record(fields));
+    result
+}
+
+fn queue_id_payload_result(rows: impl IntoIterator<Item = (u64, Value)>) -> UnifiedResult {
+    let mut result = UnifiedResult::with_columns(vec!["message_id".into(), "payload".into()]);
+    for (message_id, payload) in rows {
+        result.push(queue_record([
+            ("message_id", Value::text(message_id_string(EntityId::new(message_id)))),
+            ("payload", payload),
+        ]));
+    }
+    result
+}
+
+fn delivered_messages_result(
+    delivered: Vec<crate::runtime::queue_lifecycle::DeliveredMessage>,
+    include_attempts: bool,
+) -> UnifiedResult {
+    let mut cols = vec![
+        "message_id".into(),
+        "delivery_id".into(),
+        "payload".into(),
+        "consumer".into(),
+        "delivery_count".into(),
+    ];
+    if include_attempts {
+        cols.push("attempts".into());
+    }
+    let mut result = UnifiedResult::with_columns(cols);
+    for message in delivered {
+        let count_val = Value::UnsignedInteger(u64::from(message.delivery_count));
+        let mut record = queue_record([
+            ("message_id", Value::text(message_id_string(EntityId::new(message.message_id)))),
+            ("delivery_id", Value::text(message.delivery_id)),
+            ("payload", message.payload),
+            ("consumer", Value::text(message.consumer)),
+            ("delivery_count", count_val.clone()),
+        ]);
+        if include_attempts {
+            record.set("attempts", count_val);
+        }
+        result.push(record);
+    }
+    result
+}
+
 fn ensure_queue_exists(store: &UnifiedStore, queue: &str) -> RedDBResult<()> {
     if store.get_collection(queue).is_some() {
         Ok(())
     } else {
         Err(RedDBError::NotFound(format!("queue '{}' not found", queue)))
     }
+}
+
+fn query_meta_rows(
+    manager: &crate::storage::unified::SegmentManager,
+    pred: impl Fn(&RowData) -> bool + Sync,
+) -> Vec<(EntityId, RowData)> {
+    manager
+        .query_all(|entity| entity.data.as_row().is_some_and(&pred))
+        .into_iter()
+        .filter_map(|entity| match entity.data {
+            EntityData::Row(row) => Some((entity.id, row)),
+            _ => None,
+        })
+        .collect()
 }
 
 pub(super) fn load_queue_config(store: &UnifiedStore, queue: &str) -> QueueRuntimeConfig {
@@ -2398,19 +2213,10 @@ pub(super) fn load_queue_config(store: &UnifiedStore, queue: &str) -> QueueRunti
         None,
     ) {
         Ok(Some(rows)) => rows,
-        Ok(None) | Err(_) => manager
-            .query_all(|entity| {
-                entity.data.as_row().is_some_and(|row| {
-                    row_text(row, "kind").as_deref() == Some("queue_config")
-                        && row_text(row, "queue").as_deref() == Some(queue)
-                })
-            })
-            .into_iter()
-            .filter_map(|entity| match entity.data {
-                EntityData::Row(row) => Some((entity.id, row)),
-                _ => None,
-            })
-            .collect(),
+        Ok(None) | Err(_) => query_meta_rows(&manager, |row| {
+            row_text(row, "kind").as_deref() == Some("queue_config")
+                && row_text(row, "queue").as_deref() == Some(queue)
+        }),
     };
     rows.into_iter()
         .next()
@@ -2459,58 +2265,50 @@ fn save_queue_config(
         }),
     }
 
-    let mut fields = HashMap::new();
-    fields.insert("kind".to_string(), Value::text("queue_config".to_string()));
-    fields.insert("queue".to_string(), Value::text(queue.to_string()));
-    fields.insert(
-        "mode".to_string(),
-        Value::text(config.mode.as_str().to_string()),
-    );
-    fields.insert("priority".to_string(), Value::Boolean(config.priority));
-    fields.insert(
-        "max_size".to_string(),
-        config
-            .max_size
-            .map(|value| Value::UnsignedInteger(value as u64))
-            .unwrap_or(Value::Null),
-    );
-    fields.insert(
-        "ttl_ms".to_string(),
-        config
-            .ttl_ms
-            .map(Value::UnsignedInteger)
-            .unwrap_or(Value::Null),
-    );
-    fields.insert(
-        "dlq".to_string(),
-        config.dlq.clone().map(Value::text).unwrap_or(Value::Null),
-    );
-    fields.insert(
-        "max_attempts".to_string(),
-        Value::UnsignedInteger(u64::from(config.max_attempts)),
-    );
-    fields.insert(
-        "lock_deadline_ms".to_string(),
-        Value::UnsignedInteger(config.lock_deadline_ms),
-    );
-    fields.insert(
-        "in_flight_cap_per_group".to_string(),
-        Value::UnsignedInteger(u64::from(config.in_flight_cap_per_group)),
-    );
-    fields.insert(
-        "retry_delay_ms".to_string(),
-        config
-            .retry_delay_ms
-            .map(Value::UnsignedInteger)
-            .unwrap_or(Value::Null),
-    );
-    fields.insert(
-        "dedup_window_ms".to_string(),
-        config
-            .dedup_window_ms
-            .map(Value::UnsignedInteger)
-            .unwrap_or(Value::Null),
-    );
+    let fields = HashMap::from([
+        ("kind".into(), Value::text("queue_config")),
+        ("queue".into(), Value::text(queue)),
+        ("mode".into(), Value::text(config.mode.as_str())),
+        ("priority".into(), Value::Boolean(config.priority)),
+        (
+            "max_size".into(),
+            config
+                .max_size
+                .map_or(Value::Null, |v| Value::UnsignedInteger(v as u64)),
+        ),
+        (
+            "ttl_ms".into(),
+            config.ttl_ms.map_or(Value::Null, Value::UnsignedInteger),
+        ),
+        (
+            "dlq".into(),
+            config.dlq.clone().map_or(Value::Null, Value::text),
+        ),
+        (
+            "max_attempts".into(),
+            Value::UnsignedInteger(u64::from(config.max_attempts)),
+        ),
+        (
+            "lock_deadline_ms".into(),
+            Value::UnsignedInteger(config.lock_deadline_ms),
+        ),
+        (
+            "in_flight_cap_per_group".into(),
+            Value::UnsignedInteger(u64::from(config.in_flight_cap_per_group)),
+        ),
+        (
+            "retry_delay_ms".into(),
+            config
+                .retry_delay_ms
+                .map_or(Value::Null, Value::UnsignedInteger),
+        ),
+        (
+            "dedup_window_ms".into(),
+            config
+                .dedup_window_ms
+                .map_or(Value::Null, Value::UnsignedInteger),
+        ),
+    ]);
     insert_meta_row(store, fields).map(|_| ())
 }
 
@@ -2522,8 +2320,8 @@ fn remove_queue_metadata(store: &UnifiedStore, queue: &str) {
 
 fn queue_group_exists(store: &UnifiedStore, queue: &str, group: &str) -> RedDBResult<bool> {
     Ok(load_queue_groups(store, queue)?
-        .into_iter()
-        .any(|entry| entry.group == group))
+        .iter()
+        .any(|entry| entry == group))
 }
 
 pub(super) fn require_queue_group(
@@ -2570,7 +2368,7 @@ pub(super) fn resolve_read_group(
     }
 }
 
-fn load_queue_groups(store: &UnifiedStore, queue: &str) -> RedDBResult<Vec<QueueGroupEntry>> {
+fn load_queue_groups(store: &UnifiedStore, queue: &str) -> RedDBResult<Vec<String>> {
     let Some(manager) = store.get_collection(QUEUE_META_COLLECTION) else {
         return Ok(Vec::new());
     };
@@ -2579,12 +2377,7 @@ fn load_queue_groups(store: &UnifiedStore, queue: &str) -> RedDBResult<Vec<Queue
     {
         return Ok(rows
             .into_iter()
-            .filter_map(|(entity_id, row)| {
-                Some(QueueGroupEntry {
-                    entity_id,
-                    group: row_text(&row, "group")?,
-                })
-            })
+            .filter_map(|(_, row)| row_text(&row, "group"))
             .collect());
     }
     let _publication = manager
@@ -2594,19 +2387,14 @@ fn load_queue_groups(store: &UnifiedStore, queue: &str) -> RedDBResult<Vec<Queue
     super::function_budget::try_scan(
         |visit| manager.try_for_each_entity(usize::MAX, visit),
         |entity| {
-            let Some(row) = entity.data.as_row() else {
-                return true;
-            };
-            if row_text(row, "kind").as_deref() == Some("queue_group")
-                && row_text(row, "queue").as_deref() == Some(queue)
-            {
-                let Some(group) = row_text(row, "group") else {
-                    return true;
-                };
-                groups.push(QueueGroupEntry {
-                    entity_id: entity.id,
-                    group,
-                });
+            if let Some(row) = entity.data.as_row() {
+                if row_text(row, "kind").as_deref() == Some("queue_group")
+                    && row_text(row, "queue").as_deref() == Some(queue)
+                {
+                    if let Some(group) = row_text(row, "group") {
+                        groups.push(group);
+                    }
+                }
             }
             true
         },
@@ -2615,15 +2403,16 @@ fn load_queue_groups(store: &UnifiedStore, queue: &str) -> RedDBResult<Vec<Queue
 }
 
 fn save_queue_group(store: &UnifiedStore, queue: &str, group: &str) -> RedDBResult<()> {
-    let mut fields = HashMap::new();
-    fields.insert("kind".to_string(), Value::text("queue_group".to_string()));
-    fields.insert("queue".to_string(), Value::text(queue.to_string()));
-    fields.insert("group".to_string(), Value::text(group.to_string()));
-    fields.insert(
-        "created_at_ns".to_string(),
-        Value::UnsignedInteger(now_ns()),
-    );
-    insert_meta_row(store, fields).map(|_| ())
+    insert_meta_row(
+        store,
+        HashMap::from([
+            ("kind".into(), Value::text("queue_group")),
+            ("queue".into(), Value::text(queue)),
+            ("group".into(), Value::text(group)),
+            ("created_at_ns".into(), Value::UnsignedInteger(now_ns())),
+        ]),
+    )
+    .map(|_| ())
 }
 
 pub(super) fn load_pending_entries(
@@ -2646,19 +2435,10 @@ pub(super) fn load_pending_entries(
         message_id.map(|id| id.raw()),
     )?;
     let attempts = indexed_attempts.unwrap_or_else(|| {
-        manager
-            .query_all(|entity| {
-                entity.data.as_row().is_some_and(|row| {
-                    row_text(row, "kind").as_deref() == Some("queue_attempts_lc")
-                        && row_text(row, "queue").as_deref() == Some(queue)
-                })
-            })
-            .into_iter()
-            .filter_map(|entity| match entity.data {
-                EntityData::Row(row) => Some((entity.id, row)),
-                _ => None,
-            })
-            .collect()
+        query_meta_rows(&manager, |row| {
+            row_text(row, "kind").as_deref() == Some("queue_attempts_lc")
+                && row_text(row, "queue").as_deref() == Some(queue)
+        })
     });
     let attempts_by_key: HashMap<(String, String, u64), u64> = attempts
         .into_iter()
@@ -2683,30 +2463,12 @@ pub(super) fn load_pending_entries(
             message_id.map(|id| id.raw()),
         )? {
             Some(rows) => pending.extend(rows),
-            None => pending.extend(
-                manager
-                    .query_all(|entity| {
-                        entity.data.as_row().is_some_and(|row| {
-                            row_text(row, "kind").as_deref() == Some(kind)
-                                && row_text(row, "queue").as_deref() == Some(queue)
-                                && group
-                                    .map(|group_name| {
-                                        row_text(row, "group").as_deref() == Some(group_name)
-                                    })
-                                    .unwrap_or(true)
-                                && message_id
-                                    .map(|candidate| {
-                                        row_u64(row, "message_id") == Some(candidate.raw())
-                                    })
-                                    .unwrap_or(true)
-                        })
-                    })
-                    .into_iter()
-                    .filter_map(|entity| match entity.data {
-                        EntityData::Row(row) => Some((entity.id, row)),
-                        _ => None,
-                    }),
-            ),
+            None => pending.extend(query_meta_rows(&manager, |row| {
+                row_text(row, "kind").as_deref() == Some(kind)
+                    && row_text(row, "queue").as_deref() == Some(queue)
+                    && group.is_none_or(|g| row_text(row, "group").as_deref() == Some(g))
+                    && message_id.is_none_or(|c| row_u64(row, "message_id") == Some(c.raw()))
+            })),
         }
     }
     pending.sort_unstable_by_key(|(id, _)| id.raw());
@@ -2735,7 +2497,7 @@ pub(super) fn load_pending_entries(
     }
     Ok(pending
         .into_iter()
-        .filter_map(|(entity_id, row)| {
+        .filter_map(|(_, row)| {
             let group = row_text(&row, "group")?;
             let message_id = row_u64(&row, "message_id")?;
             let kind = row_text(&row, "kind")?;
@@ -2748,15 +2510,13 @@ pub(super) fn load_pending_entries(
             };
             let delivery_count = if kind == "queue_pending_lc" {
                 attempts_by_key
-                    .get(&(queue.to_string(), group.clone(), message_id))
+                    .get(&(queue.to_string(), group, message_id))
                     .copied()
                     .unwrap_or(1)
             } else {
                 row_u64(&row, "delivery_count").unwrap_or(1)
             };
             Some(QueuePendingEntry {
-                entity_id,
-                group,
                 message_id: EntityId::new(message_id),
                 consumer: row_text(&row, "consumer").unwrap_or_default(),
                 delivered_at_ns,
@@ -2764,169 +2524,6 @@ pub(super) fn load_pending_entries(
             })
         })
         .collect())
-}
-
-pub(super) fn save_queue_pending(
-    store: &UnifiedStore,
-    queue: &str,
-    group: &str,
-    message_id: EntityId,
-    consumer: &str,
-    delivered_at_ns: u64,
-    delivery_count: u32,
-) -> RedDBResult<()> {
-    match super::queue_storage_index::subject_rows_store(
-        store,
-        "queue_pending",
-        queue,
-        Some(group),
-        Some(message_id.raw()),
-    )? {
-        Some(rows) => {
-            for (id, _) in rows {
-                let _ = super::vcs_queue::delete_metadata(store, id);
-            }
-        }
-        None => remove_meta_rows(store, |row| {
-            row_text(row, "kind").as_deref() == Some("queue_pending")
-                && row_text(row, "queue").as_deref() == Some(queue)
-                && row_text(row, "group").as_deref() == Some(group)
-                && row_u64(row, "message_id") == Some(message_id.raw())
-        }),
-    }
-
-    let mut fields = HashMap::new();
-    fields.insert("kind".to_string(), Value::text("queue_pending".to_string()));
-    fields.insert("queue".to_string(), Value::text(queue.to_string()));
-    fields.insert("group".to_string(), Value::text(group.to_string()));
-    fields.insert(
-        "message_id".to_string(),
-        Value::UnsignedInteger(message_id.raw()),
-    );
-    fields.insert("consumer".to_string(), Value::text(consumer.to_string()));
-    fields.insert(
-        "delivered_at_ns".to_string(),
-        Value::UnsignedInteger(delivered_at_ns),
-    );
-    fields.insert(
-        "delivery_count".to_string(),
-        Value::UnsignedInteger(u64::from(delivery_count)),
-    );
-    insert_meta_row(store, fields).map(|_| ())
-}
-
-pub(super) fn require_pending_entry(
-    store: &UnifiedStore,
-    queue: &str,
-    group: &str,
-    message_id: EntityId,
-) -> RedDBResult<QueuePendingEntry> {
-    load_pending_entries(store, queue, Some(group), Some(message_id))?
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-            RedDBError::NotFound(format!(
-                "message '{}' is not pending in group '{}' on queue '{}'",
-                message_id.raw(),
-                group,
-                queue
-            ))
-        })
-}
-
-pub(super) fn load_ack_entries(
-    store: &UnifiedStore,
-    queue: &str,
-    group: Option<&str>,
-    message_id: Option<EntityId>,
-) -> RedDBResult<Vec<QueueAckEntry>> {
-    let Some(manager) = store.get_collection(QUEUE_META_COLLECTION) else {
-        return Ok(Vec::new());
-    };
-    let rows = match super::queue_storage_index::subject_rows_store(
-        store,
-        "queue_ack",
-        queue,
-        group,
-        message_id.map(|id| id.raw()),
-    )? {
-        Some(rows) => rows,
-        None => manager
-            .query_all(|entity| {
-                entity.data.as_row().is_some_and(|row| {
-                    row_text(row, "kind").as_deref() == Some("queue_ack")
-                        && row_text(row, "queue").as_deref() == Some(queue)
-                        && group
-                            .map(|group_name| row_text(row, "group").as_deref() == Some(group_name))
-                            .unwrap_or(true)
-                        && message_id
-                            .map(|candidate| row_u64(row, "message_id") == Some(candidate.raw()))
-                            .unwrap_or(true)
-                })
-            })
-            .into_iter()
-            .filter_map(|entity| match entity.data {
-                EntityData::Row(row) => Some((entity.id, row)),
-                _ => None,
-            })
-            .collect(),
-    };
-    Ok(rows
-        .into_iter()
-        .filter_map(|(entity_id, row)| {
-            Some(QueueAckEntry {
-                entity_id,
-                group: row_text(&row, "group")?,
-                message_id: EntityId::new(row_u64(&row, "message_id")?),
-            })
-        })
-        .collect())
-}
-
-pub(super) fn save_queue_ack(
-    store: &UnifiedStore,
-    queue: &str,
-    group: &str,
-    message_id: EntityId,
-) -> RedDBResult<()> {
-    let existing = load_ack_entries(store, queue, Some(group), Some(message_id))?;
-    if !existing.is_empty() {
-        return Ok(());
-    }
-
-    let mut fields = HashMap::new();
-    fields.insert("kind".to_string(), Value::text("queue_ack".to_string()));
-    fields.insert("queue".to_string(), Value::text(queue.to_string()));
-    fields.insert("group".to_string(), Value::text(group.to_string()));
-    fields.insert(
-        "message_id".to_string(),
-        Value::UnsignedInteger(message_id.raw()),
-    );
-    fields.insert("acked_at_ns".to_string(), Value::UnsignedInteger(now_ns()));
-    insert_meta_row(store, fields).map(|_| ())
-}
-
-pub(super) fn queue_message_completed_for_all_groups(
-    store: &UnifiedStore,
-    queue: &str,
-    message_id: EntityId,
-) -> RedDBResult<bool> {
-    let groups = load_queue_groups(store, queue)?;
-    let pending = load_pending_entries(store, queue, None, Some(message_id))?;
-    if !pending.is_empty() {
-        return Ok(false);
-    }
-    if groups.is_empty() {
-        return Ok(true);
-    }
-
-    let acked_groups = load_ack_entries(store, queue, None, Some(message_id))?
-        .into_iter()
-        .map(|entry| entry.group)
-        .collect::<HashSet<_>>();
-    Ok(groups
-        .into_iter()
-        .all(|group| acked_groups.contains(&group.group)))
 }
 
 fn load_queue_message_views(
@@ -3061,11 +2658,51 @@ fn queue_message_view_from_entity(entity: UnifiedEntity) -> Option<QueueMessageV
         priority: data.priority.unwrap_or(0),
         payload: data.payload,
         attempts: data.attempts,
-        max_attempts: data.max_attempts,
         enqueued_at_ns: data.enqueued_at_ns,
         available_at_ns: None,
         ordering_key: None,
     })
+}
+
+fn insert_moved_queue_entity(
+    store: &UnifiedStore,
+    queue: &str,
+    config: &QueueRuntimeConfig,
+    payload: &Value,
+    priority: Option<i32>,
+    enqueued_at_ns: u64,
+    ordering_key: Option<&str>,
+) -> RedDBResult<EntityId> {
+    let position = next_queue_position(store, queue, QueueSide::Right)?;
+    let mut entity = UnifiedEntity::new(
+        EntityId::new(0),
+        EntityKind::QueueMessage {
+            queue: queue.to_string(),
+            position,
+        },
+        EntityData::QueueMessage(Box::new(QueueMessageData {
+            payload: payload.clone(),
+            priority,
+            enqueued_at_ns,
+            attempts: 0,
+            max_attempts: config.max_attempts,
+            acked: false,
+        })),
+    );
+    super::vcs_queue::stamp_entity(store, queue, &mut entity)?;
+    let id = store
+        .insert_auto(queue, entity)
+        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    if config.ttl_ms.is_some() || ordering_key.is_some() {
+        store
+            .set_metadata(
+                queue,
+                id,
+                queue_message_metadata(config.ttl_ms, None, ordering_key),
+            )
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    }
+    Ok(id)
 }
 
 /// Insert a moved payload onto `queue` using only the payload value —
@@ -3080,36 +2717,7 @@ pub(super) fn insert_moved_queue_message_payload(
     payload: &Value,
 ) -> RedDBResult<EntityId> {
     let config = load_queue_config(store, queue);
-    let position = next_queue_position(store, queue, QueueSide::Right)?;
-    let enqueued_at_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let mut entity = UnifiedEntity::new(
-        EntityId::new(0),
-        EntityKind::QueueMessage {
-            queue: queue.to_string(),
-            position,
-        },
-        EntityData::QueueMessage(Box::new(QueueMessageData {
-            payload: payload.clone(),
-            priority: None,
-            enqueued_at_ns,
-            attempts: 0,
-            max_attempts: config.max_attempts,
-            acked: false,
-        })),
-    );
-    super::vcs_queue::stamp_entity(store, queue, &mut entity)?;
-    let id = store
-        .insert_auto(queue, entity)
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
-    if let Some(ttl_ms) = config.ttl_ms {
-        store
-            .set_metadata(queue, id, queue_message_ttl_metadata(ttl_ms))
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-    }
-    Ok(id)
+    insert_moved_queue_entity(store, queue, &config, payload, None, now_ns(), None)
 }
 
 fn insert_moved_queue_message(
@@ -3118,40 +2726,15 @@ fn insert_moved_queue_message(
     config: &QueueRuntimeConfig,
     message: &QueueMessageView,
 ) -> RedDBResult<EntityId> {
-    let position = next_queue_position(store, queue, QueueSide::Right)?;
-    let mut entity = UnifiedEntity::new(
-        EntityId::new(0),
-        EntityKind::QueueMessage {
-            queue: queue.to_string(),
-            position,
-        },
-        EntityData::QueueMessage(Box::new(QueueMessageData {
-            payload: message.payload.clone(),
-            priority: if config.priority {
-                Some(message.priority)
-            } else {
-                None
-            },
-            enqueued_at_ns: message.enqueued_at_ns,
-            attempts: 0,
-            max_attempts: config.max_attempts,
-            acked: false,
-        })),
-    );
-    super::vcs_queue::stamp_entity(store, queue, &mut entity)?;
-    let id = store
-        .insert_auto(queue, entity)
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
-    if config.ttl_ms.is_some() || message.ordering_key.is_some() {
-        store
-            .set_metadata(
-                queue,
-                id,
-                queue_message_metadata(config.ttl_ms, None, message.ordering_key.as_deref()),
-            )
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-    }
-    Ok(id)
+    insert_moved_queue_entity(
+        store,
+        queue,
+        config,
+        &message.payload,
+        config.priority.then_some(message.priority),
+        message.enqueued_at_ns,
+        message.ordering_key.as_deref(),
+    )
 }
 
 fn queue_projection_default_columns() -> Vec<String> {
@@ -3294,10 +2877,6 @@ fn queue_filter_field_value(
     field: &FieldRef,
 ) -> Option<Value> {
     match field {
-        FieldRef::TableColumn { table, column } if table.is_empty() => {
-            queue_projection_value(message, dlq, column)
-                .or_else(|| queue_payload_field_value(&message.payload, column))
-        }
         FieldRef::TableColumn { column, .. } => queue_projection_value(message, dlq, column)
             .or_else(|| queue_payload_field_value(&message.payload, column)),
         _ => None,
@@ -3421,22 +3000,16 @@ pub(super) fn sort_queue_messages(
     side: QueueSide,
 ) {
     messages.sort_by(|left, right| {
-        if config.priority {
-            right
-                .priority
-                .cmp(&left.priority)
-                .then_with(|| match side {
-                    QueueSide::Left => left.position.cmp(&right.position),
-                    QueueSide::Right => right.position.cmp(&left.position),
-                })
-                .then_with(|| left.id.raw().cmp(&right.id.raw()))
+        let prio = if config.priority {
+            right.priority.cmp(&left.priority)
         } else {
-            match side {
-                QueueSide::Left => left.position.cmp(&right.position),
-                QueueSide::Right => right.position.cmp(&left.position),
-            }
-            .then_with(|| left.id.raw().cmp(&right.id.raw()))
-        }
+            std::cmp::Ordering::Equal
+        };
+        prio.then_with(|| match side {
+            QueueSide::Left => left.position.cmp(&right.position),
+            QueueSide::Right => right.position.cmp(&left.position),
+        })
+        .then_with(|| left.id.raw().cmp(&right.id.raw()))
     });
 }
 
@@ -3445,21 +3018,20 @@ pub(super) fn next_queue_position(
     queue: &str,
     side: QueueSide,
 ) -> RedDBResult<u64> {
+    let step = |boundary: Option<u64>| {
+        boundary.map_or(QUEUE_POSITION_CENTER, |position| match side {
+            QueueSide::Left => position.saturating_sub(1),
+            QueueSide::Right => position.saturating_add(1),
+        })
+    };
     if let Some(boundary) = super::queue_storage_index::position_boundary(
         store,
         queue,
         matches!(side, QueueSide::Right),
     )? {
-        return Ok(
-            boundary.map_or(QUEUE_POSITION_CENTER, |position| match side {
-                QueueSide::Left => position.saturating_sub(1),
-                QueueSide::Right => position.saturating_add(1),
-            }),
-        );
+        return Ok(step(boundary));
     }
-    let manager = store
-        .get_collection(queue)
-        .ok_or_else(|| RedDBError::NotFound(format!("queue '{queue}' not found")))?;
+    let manager = queue_manager(store, queue)?;
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let mut boundary: Option<u64> = None;
     // Positioning needs one scalar, not copies of every queued payload. The
@@ -3477,87 +3049,7 @@ pub(super) fn next_queue_position(
         }));
         true
     })?;
-    Ok(
-        boundary.map_or(QUEUE_POSITION_CENTER, |position| match side {
-            QueueSide::Left => position.saturating_sub(1),
-            QueueSide::Right => position.saturating_add(1),
-        }),
-    )
-}
-
-pub(super) fn increment_queue_attempts(
-    store: &UnifiedStore,
-    queue: &str,
-    message_id: EntityId,
-) -> RedDBResult<u32> {
-    let manager = queue_manager(store, queue)?;
-    let mut entity = manager
-        .get(message_id)
-        .ok_or_else(|| RedDBError::NotFound(format!("message '{}' not found", message_id.raw())))?;
-    match &mut entity.data {
-        EntityData::QueueMessage(message) => {
-            message.attempts = message.attempts.saturating_add(1);
-            let attempts = message.attempts;
-            manager
-                .update(entity)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            Ok(attempts)
-        }
-        _ => Err(RedDBError::Query(format!(
-            "entity '{}' is not a queue message",
-            message_id.raw()
-        ))),
-    }
-}
-
-pub(super) fn queue_message_attempts(
-    store: &UnifiedStore,
-    queue: &str,
-    message_id: EntityId,
-) -> RedDBResult<u32> {
-    Ok(queue_message_data(store, queue, message_id)?.attempts)
-}
-
-pub(super) fn queue_message_max_attempts(
-    store: &UnifiedStore,
-    queue: &str,
-    message_id: EntityId,
-) -> RedDBResult<u32> {
-    Ok(queue_message_data(store, queue, message_id)?.max_attempts)
-}
-
-pub(super) fn queue_message_payload(
-    store: &UnifiedStore,
-    queue: &str,
-    message_id: EntityId,
-) -> RedDBResult<Value> {
-    Ok(queue_message_data(store, queue, message_id)?.payload)
-}
-
-pub(super) fn queue_message_pending_any(
-    store: &UnifiedStore,
-    queue: &str,
-    message_id: EntityId,
-) -> RedDBResult<bool> {
-    Ok(!load_pending_entries(store, queue, None, Some(message_id))?.is_empty())
-}
-
-pub(super) fn queue_message_pending_for_group(
-    store: &UnifiedStore,
-    queue: &str,
-    group: &str,
-    message_id: EntityId,
-) -> RedDBResult<bool> {
-    Ok(!load_pending_entries(store, queue, Some(group), Some(message_id))?.is_empty())
-}
-
-pub(super) fn queue_message_acked_for_group(
-    store: &UnifiedStore,
-    queue: &str,
-    group: &str,
-    message_id: EntityId,
-) -> RedDBResult<bool> {
-    Ok(!load_ack_entries(store, queue, Some(group), Some(message_id))?.is_empty())
+    Ok(step(boundary))
 }
 
 fn queue_manager(
@@ -3567,24 +3059,6 @@ fn queue_manager(
     store
         .get_collection(queue)
         .ok_or_else(|| RedDBError::NotFound(format!("queue '{}' not found", queue)))
-}
-
-pub(super) fn queue_message_data(
-    store: &UnifiedStore,
-    queue: &str,
-    message_id: EntityId,
-) -> RedDBResult<QueueMessageData> {
-    let manager = queue_manager(store, queue)?;
-    let entity = manager
-        .get(message_id)
-        .ok_or_else(|| RedDBError::NotFound(format!("message '{}' not found", message_id.raw())))?;
-    match entity.data {
-        EntityData::QueueMessage(message) => Ok(*message),
-        _ => Err(RedDBError::Query(format!(
-            "entity '{}' is not a queue message",
-            message_id.raw()
-        ))),
-    }
 }
 
 pub(super) fn insert_meta_row(
@@ -3661,26 +3135,16 @@ pub(super) fn record_queue_dedup(
     message_id: EntityId,
     expires_at_ns: u64,
 ) -> RedDBResult<EntityId> {
-    let mut fields = HashMap::new();
-    fields.insert(
-        "kind".to_string(),
-        Value::text(KIND_QUEUE_PUSH_DEDUP.to_string()),
-    );
-    fields.insert("queue".to_string(), Value::text(queue.to_string()));
-    fields.insert("dedup_key".to_string(), Value::text(dedup_key.to_string()));
-    fields.insert(
-        "message_id".to_string(),
-        Value::UnsignedInteger(message_id.raw()),
-    );
-    fields.insert(
-        "expires_at_ns".to_string(),
-        Value::UnsignedInteger(expires_at_ns),
-    );
-    insert_meta_row(store, fields)
-}
-
-pub(super) fn delete_meta_entity(store: &UnifiedStore, entity_id: EntityId) {
-    let _ = super::vcs_queue::delete_metadata(store, entity_id);
+    insert_meta_row(
+        store,
+        HashMap::from([
+            ("kind".into(), Value::text(KIND_QUEUE_PUSH_DEDUP)),
+            ("queue".into(), Value::text(queue)),
+            ("dedup_key".into(), Value::text(dedup_key)),
+            ("message_id".into(), Value::UnsignedInteger(message_id.raw())),
+            ("expires_at_ns".into(), Value::UnsignedInteger(expires_at_ns)),
+        ]),
+    )
 }
 
 fn queue_message_lock_key(queue: &str, message_id: EntityId) -> String {
@@ -3758,19 +3222,10 @@ fn resolve_delivery_id(
     };
     let rows = match super::queue_storage_index::delivery_rows_store(store, delivery_id)? {
         Some(rows) => rows,
-        None => manager
-            .query_all(|entity| {
-                entity.data.as_row().is_some_and(|row| {
-                    row_text(row, "kind").as_deref() == Some("queue_pending_lc")
-                        && row_text(row, "delivery_id").as_deref() == Some(delivery_id)
-                })
-            })
-            .into_iter()
-            .filter_map(|entity| match entity.data {
-                EntityData::Row(row) => Some((entity.id, row)),
-                _ => None,
-            })
-            .collect(),
+        None => query_meta_rows(&manager, |row| {
+            row_text(row, "kind").as_deref() == Some("queue_pending_lc")
+                && row_text(row, "delivery_id").as_deref() == Some(delivery_id)
+        }),
     };
     for (_, row) in rows {
         if row_text(&row, "kind").as_deref() == Some("queue_pending_lc") {
@@ -3846,23 +3301,13 @@ fn message_id_string(message_id: EntityId) -> String {
 fn delivered_message_json(
     message: crate::runtime::queue_lifecycle::DeliveredMessage,
 ) -> crate::serde_json::Value {
-    use crate::serde_json::{Map, Value as JsonValue};
-    let mut obj = Map::new();
-    obj.insert(
-        "message_id".to_string(),
-        JsonValue::String(message_id_string(EntityId::new(message.message_id))),
-    );
-    obj.insert(
-        "delivery_id".to_string(),
-        JsonValue::String(message.delivery_id),
-    );
-    obj.insert("payload".to_string(), message.payload.to_json());
-    obj.insert("consumer".to_string(), JsonValue::String(message.consumer));
-    obj.insert(
-        "delivery_count".to_string(),
-        JsonValue::Number(message.delivery_count as f64),
-    );
-    JsonValue::Object(obj)
+    crate::presentation::json_obj! {
+        "message_id": message_id_string(EntityId::new(message.message_id)),
+        "delivery_id": message.delivery_id,
+        "payload": message.payload.to_json(),
+        "consumer": message.consumer,
+        "delivery_count": message.delivery_count,
+    }
 }
 
 /// Slice 10 of issue #527 — render-time scan of pending entries
@@ -3931,57 +3376,21 @@ fn queue_collection_contract(
     priority: bool,
     ttl_ms: Option<u64>,
 ) -> crate::physical::CollectionContract {
-    let now = current_unix_ms();
-    let mut context_index_fields = Vec::new();
+    let mut contract = super::impl_ddl::base_collection_contract(
+        name.to_string(),
+        crate::catalog::CollectionModel::Queue,
+        crate::catalog::SchemaMode::Dynamic,
+        crate::physical::ContractOrigin::Explicit,
+    );
+    contract.default_ttl_ms = ttl_ms;
     if priority {
-        context_index_fields.push("priority".to_string());
+        contract.context_index_fields.push("priority".to_string());
     }
-
-    crate::physical::CollectionContract {
-        graph_contract: None,
-        name: name.to_string(),
-        description: None,
-        description_generated: false,
-        declared_model: crate::catalog::CollectionModel::Queue,
-        schema_mode: crate::catalog::SchemaMode::Dynamic,
-        origin: crate::physical::ContractOrigin::Explicit,
-        version: 1,
-        created_at_unix_ms: now,
-        updated_at_unix_ms: now,
-        default_ttl_ms: ttl_ms,
-        vector_dimension: None,
-        vector_metric: None,
-        context_index_fields,
-        declared_columns: Vec::new(),
-        table_def: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
-        // Queues manipulate messages via push/pop/ack — the row DML
-        // paths never apply. Flag it as append_only so inadvertent
-        // `UPDATE/DELETE FROM queue_name` statements fail loudly.
-        append_only: true,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
-
-        ai_policy: None,
-    }
-}
-
-fn current_unix_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
+    // Queues manipulate messages via push/pop/ack — the row DML
+    // paths never apply. Flag it as append_only so inadvertent
+    // `UPDATE/DELETE FROM queue_name` statements fail loudly.
+    contract.append_only = true;
+    contract
 }
 
 pub(super) fn now_ns() -> u64 {
@@ -4178,92 +3587,76 @@ mod presence_integration_tests {
     use crate::storage::queue::presence::{PresenceState, DEFAULT_PRESENCE_TTL_MS};
     use crate::{RedDBOptions, RedDBRuntime};
 
-    /// Issue #742 acceptance: `QUEUE READ` must register and refresh
-    /// consumer presence. The snapshot exposes the same `(queue, group,
-    /// consumer)` triple the read named, with `state = Active`.
+    fn exec_all(rt: &RedDBRuntime, sqls: &[&str]) {
+        for sql in sqls {
+            rt.execute_query(sql).unwrap();
+        }
+    }
+
+    /// Issue #742 acceptance: `QUEUE READ` must register and refresh consumer presence.
     #[test]
     fn queue_read_emits_consumer_presence_heartbeat() {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE QUEUE tasks").unwrap();
-        rt.execute_query("QUEUE GROUP CREATE tasks workers")
-            .unwrap();
-        rt.execute_query("QUEUE PUSH tasks {'job':'a'}").unwrap();
-        rt.execute_query("QUEUE READ tasks GROUP workers CONSUMER w1")
-            .unwrap();
-
+        exec_all(
+            &rt,
+            &[
+                "CREATE QUEUE tasks",
+                "QUEUE GROUP CREATE tasks workers",
+                "QUEUE PUSH tasks {'job':'a'}",
+                "QUEUE READ tasks GROUP workers CONSUMER w1",
+            ],
+        );
         let snap = rt.queue_consumer_presence_snapshot(DEFAULT_PRESENCE_TTL_MS);
         assert_eq!(snap.len(), 1, "exactly one heartbeat recorded");
-        let row = &snap[0];
-        assert_eq!(row.queue, "tasks");
-        assert_eq!(row.group, "workers");
-        assert_eq!(row.consumer, "w1");
-        assert_eq!(row.state, PresenceState::Active);
-
-        let counts = rt.queue_active_consumer_counts(DEFAULT_PRESENCE_TTL_MS);
         assert_eq!(
-            counts[&("tasks".to_string(), "workers".to_string())],
-            1,
-            "active count reflects the live consumer"
+            (&snap[0].queue[..], &snap[0].group[..], &snap[0].consumer[..], snap[0].state),
+            ("tasks", "workers", "w1", PresenceState::Active)
         );
+        let counts = rt.queue_active_consumer_counts(DEFAULT_PRESENCE_TTL_MS);
+        assert_eq!(counts[&("tasks".into(), "workers".into())], 1, "active count reflects live consumer");
     }
 
     #[test]
     fn queue_read_returns_opaque_delivery_id() {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE QUEUE tasks").unwrap();
-        rt.execute_query("QUEUE PUSH tasks 'job'").unwrap();
-
-        let read = rt
-            .execute_query("QUEUE READ tasks CONSUMER w1 COUNT 1 WAIT 1ms")
-            .unwrap();
-        let row = &read.result.records[0];
+        exec_all(&rt, &["CREATE QUEUE tasks", "QUEUE PUSH tasks 'job'"]);
+        let read = rt.execute_query("QUEUE READ tasks CONSUMER w1 COUNT 1 WAIT 1ms").unwrap();
         assert!(matches!(
-            row.get("delivery_id"),
+            read.result.records[0].get("delivery_id"),
             Some(Value::Text(delivery_id)) if !delivery_id.is_empty()
         ));
     }
 
     #[test]
     fn redwire_queue_wait_push_returns_opaque_delivery_id() {
-        let message = crate::runtime::queue_lifecycle::DeliveredMessage {
-            delivery_id: "opaque-delivery".to_string(),
+        let json = delivered_message_json(crate::runtime::queue_lifecycle::DeliveredMessage {
+            delivery_id: "opaque-delivery".into(),
             message_id: 7,
             payload: Value::text("job"),
-            consumer: "w1".to_string(),
+            consumer: "w1".into(),
             delivery_count: 1,
-        };
-        let json = delivered_message_json(message);
+        });
         assert_eq!(
-            json.get("delivery_id")
-                .and_then(crate::serde_json::Value::as_str),
+            json.get("delivery_id").and_then(crate::serde_json::Value::as_str),
             Some("opaque-delivery")
         );
     }
 
-    /// Issue #742 acceptance: a read that returns no messages must
-    /// still heartbeat — aliveness is independent of pending
-    /// deliveries.
+    /// Issue #742 acceptance: an empty read still registers consumer presence.
     #[test]
     fn empty_queue_read_still_heartbeats() {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE QUEUE empty_q").unwrap();
-        rt.execute_query("QUEUE GROUP CREATE empty_q workers")
-            .unwrap();
-        // No PUSH — the queue is empty.
-        rt.execute_query("QUEUE READ empty_q GROUP workers CONSUMER w1")
-            .unwrap();
-
+        exec_all(
+            &rt,
+            &[
+                "CREATE QUEUE empty_q",
+                "QUEUE GROUP CREATE empty_q workers",
+                "QUEUE READ empty_q GROUP workers CONSUMER w1",
+            ],
+        );
         let snap = rt.queue_consumer_presence_snapshot(DEFAULT_PRESENCE_TTL_MS);
-        assert_eq!(
-            snap.len(),
-            1,
-            "empty read still registers consumer presence"
-        );
-        assert_eq!(snap[0].state, PresenceState::Active);
-        assert_eq!(
-            snap[0].lease_count, 0,
-            "no messages delivered → zero leases"
-        );
+        assert_eq!(snap.len(), 1, "empty read still registers consumer presence");
+        assert_eq!((snap[0].state, snap[0].lease_count), (PresenceState::Active, 0));
     }
 }
 

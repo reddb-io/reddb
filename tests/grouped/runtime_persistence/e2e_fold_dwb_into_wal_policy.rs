@@ -8,9 +8,7 @@
 //!  - WAL `FullPageImage` records round-trip through encode/decode and
 //!    are recoverable via `WalReader::collect_full_page_images`.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::storage::wal::reader::WalReader;
 use reddb::storage::wal::record::WalRecord;

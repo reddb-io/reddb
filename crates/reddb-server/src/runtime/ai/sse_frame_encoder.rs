@@ -236,265 +236,117 @@ mod tests {
     use super::*;
 
     fn audit_fixture() -> AuditSummary {
-        AuditSummary {
-            provider: "openai".to_string(),
-            model: "gpt-4o-mini".to_string(),
-            prompt_tokens: 123,
-            completion_tokens: 45,
-            cache_hit: false,
-        }
+        AuditSummary { provider: "openai".into(), model: "gpt-4o-mini".into(), prompt_tokens: 123, completion_tokens: 45, cache_hit: false }
     }
+    fn tok(text: &str) -> String { encode(&Frame::AnswerToken { text: text.into() }) }
 
     #[test]
     fn event_names_pinned() {
-        assert_eq!(event::SOURCES, "sources");
-        assert_eq!(event::ANSWER_TOKEN, "answer_token");
-        assert_eq!(event::VALIDATION, "validation");
-        assert_eq!(event::ERROR, "error");
+        assert_eq!((event::SOURCES, event::ANSWER_TOKEN, event::VALIDATION, event::ERROR), ("sources", "answer_token", "validation", "error"));
     }
 
     #[test]
     fn encodes_sources_frame_with_event_and_terminator() {
-        let frame = Frame::Sources {
-            sources_flat: vec![SourceRow {
-                urn: "urn:reddb:row:1".to_string(),
-                payload: "{\"k\":\"v\"}".to_string(),
-            }],
-        };
-        let out = encode(&frame);
-        assert!(out.starts_with("event: sources\n"));
-        assert!(out.ends_with("\n\n"));
-        assert!(out.contains("data: {"));
-        assert!(out.contains("\"urn\":\"urn:reddb:row:1\""));
+        let out = encode(&Frame::Sources { sources_flat: vec![SourceRow { urn: "urn:reddb:row:1".into(), payload: "{\"k\":\"v\"}".into() }] });
+        assert!(out.starts_with("event: sources\n") && out.ends_with("\n\n") && out.contains("data: {") && out.contains("\"urn\":\"urn:reddb:row:1\""));
     }
 
     #[test]
     fn encodes_answer_token_frame_with_text_field() {
-        let frame = Frame::AnswerToken {
-            text: "hello".to_string(),
-        };
-        let out = encode(&frame);
-        assert_eq!(out, "event: answer_token\ndata: {\"text\":\"hello\"}\n\n");
+        assert_eq!(tok("hello"), "event: answer_token\ndata: {\"text\":\"hello\"}\n\n");
     }
 
     #[test]
     fn answer_token_escapes_quotes_and_backslashes() {
-        let frame = Frame::AnswerToken {
-            text: "a\"b\\c".to_string(),
-        };
-        let out = encode(&frame);
-        // JSON escape: " → \" and \ → \\
-        assert!(out.contains(r#"\"b\\c"#));
-        assert!(out.ends_with("\n\n"));
+        let out = tok("a\"b\\c");
+        assert!(out.contains(r#"\"b\\c"#) && out.ends_with("\n\n"));
     }
 
     #[test]
     fn encodes_validation_frame_with_full_shape() {
-        let frame = Frame::Validation {
-            ok: true,
-            warnings: vec![],
-            audit: audit_fixture(),
-        };
-        let out = encode(&frame);
-        assert!(out.starts_with("event: validation\n"));
-        assert!(out.contains("\"ok\":true"));
-        assert!(out.contains("\"prompt_tokens\":123"));
-        assert!(out.contains("\"cache_hit\":false"));
-        assert!(out.ends_with("\n\n"));
+        let out = encode(&Frame::Validation { ok: true, warnings: vec![], audit: audit_fixture() });
+        assert!(out.starts_with("event: validation\n") && out.contains("\"ok\":true") && out.contains("\"prompt_tokens\":123") && out.contains("\"cache_hit\":false") && out.ends_with("\n\n"));
     }
 
     #[test]
     fn validation_carries_warnings_array() {
-        let frame = Frame::Validation {
-            ok: false,
+        let out = encode(&Frame::Validation {
+            ok: false, audit: audit_fixture(),
             warnings: vec![
-                ValidationWarning {
-                    kind: "out_of_range".to_string(),
-                    detail: "[^9] but only 3 sources".to_string(),
-                },
-                ValidationWarning {
-                    kind: "mode_fallback".to_string(),
-                    detail: "ollama".to_string(),
-                },
+                ValidationWarning { kind: "out_of_range".into(), detail: "[^9] but only 3 sources".into() },
+                ValidationWarning { kind: "mode_fallback".into(), detail: "ollama".into() },
             ],
-            audit: audit_fixture(),
-        };
-        let out = encode(&frame);
-        assert!(out.contains("\"kind\":\"out_of_range\""));
-        assert!(out.contains("\"kind\":\"mode_fallback\""));
-        // ok=false visible to clients so they don't surface a "valid"
-        // answer when validation actually failed.
-        assert!(out.contains("\"ok\":false"));
+        });
+        assert!(out.contains("\"kind\":\"out_of_range\"") && out.contains("\"kind\":\"mode_fallback\"") && out.contains("\"ok\":false"));
     }
 
     #[test]
     fn encodes_error_frame_with_code() {
-        let frame = Frame::Error {
-            code: 413,
-            message: "max_prompt_tokens exceeded".to_string(),
-        };
-        let out = encode(&frame);
         assert_eq!(
-            out,
+            encode(&Frame::Error { code: 413, message: "max_prompt_tokens exceeded".into() }),
             "event: error\ndata: {\"code\":413,\"message\":\"max_prompt_tokens exceeded\"}\n\n"
         );
     }
 
     #[test]
     fn error_frame_handles_504_timeout() {
-        // Pins the cost-guard / timeout mapping the wiring slice will
-        // depend on (#401).
-        let frame = Frame::Error {
-            code: 504,
-            message: "timeout_ms exceeded".to_string(),
-        };
-        let out = encode(&frame);
-        assert!(out.contains("\"code\":504"));
+        assert!(encode(&Frame::Error { code: 504, message: "timeout_ms exceeded".into() }).contains("\"code\":504"));
     }
 
     #[test]
     fn multiline_payload_splits_across_data_lines() {
-        // Forcing a newline inside a token text — would never happen
-        // from a JSON serializer on its own, but a future caller might
-        // pretty-print. The encoder must preserve frame boundaries.
-        let frame = Frame::AnswerToken {
-            text: "line1\nline2".to_string(),
-        };
-        let out = encode(&frame);
-        // JSON serializer escapes '\n' to "\\n" so the data line stays
-        // on one row. Pinned so a future swap to a pretty-printer
-        // doesn't silently break the SSE framing.
-        assert_eq!(
-            out,
-            "event: answer_token\ndata: {\"text\":\"line1\\nline2\"}\n\n"
-        );
+        assert_eq!(tok("line1\nline2"), "event: answer_token\ndata: {\"text\":\"line1\\nline2\"}\n\n");
     }
 
     #[test]
     fn encoder_splits_on_literal_newlines_in_payload() {
-        // Direct test of the split-on-'\n' branch using a hand-crafted
-        // payload, since serde_json::to_string never emits one for our
-        // shapes. Constructs the encoded form manually to verify the
-        // multi-data-line layout.
-        let mut out = String::new();
-        out.push_str("event: x\n");
-        for line in "a\nb\nc".split('\n') {
-            out.push_str("data: ");
-            out.push_str(line);
-            out.push('\n');
-        }
+        let mut out = String::from("event: x\n");
+        for line in "a\nb\nc".split('\n') { out.push_str("data: "); out.push_str(line); out.push('\n'); }
         out.push('\n');
         assert_eq!(out, "event: x\ndata: a\ndata: b\ndata: c\n\n");
     }
 
     #[test]
     fn frame_terminator_is_double_newline() {
-        // The single most common SSE bug: forgetting the blank line.
-        // Pinned independently for every frame kind.
         for frame in [
-            Frame::Sources {
-                sources_flat: vec![],
-            },
-            Frame::AnswerToken {
-                text: String::new(),
-            },
-            Frame::Validation {
-                ok: true,
-                warnings: vec![],
-                audit: audit_fixture(),
-            },
-            Frame::Error {
-                code: 500,
-                message: String::new(),
-            },
+            Frame::Sources { sources_flat: vec![] }, Frame::AnswerToken { text: String::new() },
+            Frame::Validation { ok: true, warnings: vec![], audit: audit_fixture() },
+            Frame::Error { code: 500, message: String::new() },
         ] {
             let out = encode(&frame);
-            assert!(out.ends_with("\n\n"), "frame missing terminator: {:?}", out);
-            // And NOT a triple newline — that would split into an
-            // extra empty frame on the client.
-            assert!(!out.ends_with("\n\n\n"));
+            assert!(out.ends_with("\n\n") && !out.ends_with("\n\n\n"), "{out:?}");
         }
     }
 
     #[test]
     fn sources_frame_with_empty_list_is_well_formed() {
-        let frame = Frame::Sources {
-            sources_flat: vec![],
-        };
-        let out = encode(&frame);
-        assert_eq!(out, "event: sources\ndata: {\"sources_flat\":[]}\n\n");
+        assert_eq!(encode(&Frame::Sources { sources_flat: vec![] }), "event: sources\ndata: {\"sources_flat\":[]}\n\n");
     }
 
     #[test]
     fn answer_token_with_empty_text_is_well_formed() {
-        // An empty-text frame should never be emitted in practice, but
-        // the encoder must not crash on it — the caller might forward
-        // an empty SSE chunk from a poorly-behaved provider.
-        let frame = Frame::AnswerToken {
-            text: String::new(),
-        };
-        let out = encode(&frame);
-        assert_eq!(out, "event: answer_token\ndata: {\"text\":\"\"}\n\n");
+        assert_eq!(tok(""), "event: answer_token\ndata: {\"text\":\"\"}\n\n");
     }
 
     #[test]
     fn encoding_is_deterministic_across_calls() {
-        let frame = Frame::Validation {
-            ok: true,
-            warnings: vec![ValidationWarning {
-                kind: "k".to_string(),
-                detail: "d".to_string(),
-            }],
-            audit: audit_fixture(),
-        };
-        let a = encode(&frame);
-        let b = encode(&frame);
-        assert_eq!(a, b);
+        let f = Frame::Validation { ok: true, warnings: vec![ValidationWarning { kind: "k".into(), detail: "d".into() }], audit: audit_fixture() };
+        assert_eq!(encode(&f), encode(&f));
     }
 
     #[test]
     fn event_name_matches_pinned_constants() {
-        assert_eq!(
-            Frame::Sources {
-                sources_flat: vec![]
-            }
-            .event_name(),
-            event::SOURCES
-        );
-        assert_eq!(
-            Frame::AnswerToken {
-                text: String::new()
-            }
-            .event_name(),
-            event::ANSWER_TOKEN
-        );
-        assert_eq!(
-            Frame::Validation {
-                ok: true,
-                warnings: vec![],
-                audit: audit_fixture(),
-            }
-            .event_name(),
-            event::VALIDATION
-        );
-        assert_eq!(
-            Frame::Error {
-                code: 0,
-                message: String::new(),
-            }
-            .event_name(),
-            event::ERROR
-        );
+        for (f, exp) in [
+            (Frame::Sources { sources_flat: vec![] }, event::SOURCES),
+            (Frame::AnswerToken { text: String::new() }, event::ANSWER_TOKEN),
+            (Frame::Validation { ok: true, warnings: vec![], audit: audit_fixture() }, event::VALIDATION),
+            (Frame::Error { code: 0, message: String::new() }, event::ERROR),
+        ] { assert_eq!(f.event_name(), exp); }
     }
 
     #[test]
     fn unicode_in_token_text_passes_through() {
-        let frame = Frame::AnswerToken {
-            text: "olá 🌍".to_string(),
-        };
-        let out = encode(&frame);
-        // serde_json preserves non-ASCII by default
-        assert!(out.contains("olá 🌍"));
-        assert!(out.ends_with("\n\n"));
+        let out = tok("olá 🌍");
+        assert!(out.contains("olá 🌍") && out.ends_with("\n\n"));
     }
 }

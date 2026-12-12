@@ -319,77 +319,27 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_leader_elects_itself_in_term_one() {
+    fn single_node_control_plane_leader_append_ordering_and_follower_refusal() {
         let id = voter("CN=node-a");
-        let cp = SingleNodeControlPlane::bootstrap_leader(id.clone());
+        let mut cp = SingleNodeControlPlane::bootstrap_leader(id.clone());
+        assert_eq!((cp.current_term(), cp.is_leader(), cp.leader(), cp.commit_index()), (ControlPlaneTerm(1), true, Some(id.clone()), None));
+        assert_eq!(cp.durable_vote(), DurableVoteState { term: ControlPlaneTerm(1), voted_for: Some(id.clone()) });
 
-        assert_eq!(cp.current_term(), ControlPlaneTerm(1));
-        assert!(cp.is_leader());
-        assert_eq!(cp.leader(), Some(id.clone()));
-        // The durable vote is recorded for the elected term, for itself.
-        assert_eq!(
-            cp.durable_vote(),
-            DurableVoteState {
-                term: ControlPlaneTerm(1),
-                voted_for: Some(id),
-            }
-        );
-        // An empty log has no commit index yet.
-        assert_eq!(cp.commit_index(), None);
-    }
+        let idx0 = cp.append(ControlPlaneEntry::OwnershipTransition(OwnershipTransition {
+            range: "users:[0,1000)".to_string(),
+            new_owner: voter("CN=node-b"),
+            ownership_epoch: 7,
+        })).expect("leader may append");
+        assert_eq!((idx0, cp.commit_index(), cp.entries().len()), (ControlPlaneIndex(0), Some(ControlPlaneIndex(0)), 1));
 
-    #[test]
-    fn leader_appends_ownership_transition_and_commit_index_advances() {
-        let mut cp = SingleNodeControlPlane::bootstrap_leader(voter("CN=node-a"));
+        let idx1 = cp.append(ControlPlaneEntry::LeaderConfiguration { term: ControlPlaneTerm(1), leader: id }).unwrap();
+        let idx2 = cp.append(ControlPlaneEntry::MembershipChange(MembershipChange::Admit(voter("CN=node-b")))).unwrap();
+        assert!(idx2 > idx1 && cp.commit_index() == Some(idx2));
 
-        let idx = cp
-            .append(ControlPlaneEntry::OwnershipTransition(
-                OwnershipTransition {
-                    range: "users:[0,1000)".to_string(),
-                    new_owner: voter("CN=node-b"),
-                    ownership_epoch: 7,
-                },
-            ))
-            .expect("leader may append");
-
-        assert_eq!(idx, ControlPlaneIndex(0));
-        assert_eq!(cp.commit_index(), Some(ControlPlaneIndex(0)));
-        assert_eq!(cp.entries().len(), 1);
-    }
-
-    #[test]
-    fn membership_and_leader_config_entries_are_ordered() {
-        let mut cp = SingleNodeControlPlane::bootstrap_leader(voter("CN=node-a"));
-
-        let first = cp
-            .append(ControlPlaneEntry::LeaderConfiguration {
-                term: ControlPlaneTerm(1),
-                leader: voter("CN=node-a"),
-            })
-            .unwrap();
-        let second = cp
-            .append(ControlPlaneEntry::MembershipChange(
-                MembershipChange::Admit(voter("CN=node-b")),
-            ))
-            .unwrap();
-
-        assert!(second > first);
-        assert_eq!(cp.commit_index(), Some(second));
-    }
-
-    #[test]
-    fn a_follower_may_not_append() {
-        // Force the non-leader path: a node that is not the leader must refuse
-        // to write the control-plane log and point at the leader instead.
-        let mut cp = SingleNodeControlPlane::bootstrap_leader(voter("CN=node-a"));
         cp.is_leader = false;
-
-        let err = cp
-            .append(ControlPlaneEntry::MembershipChange(
-                MembershipChange::Remove(voter("CN=node-b")),
-            ))
-            .expect_err("a follower must not append");
-
-        assert_eq!(err, ControlPlaneError::NotLeader { leader: None });
+        assert_eq!(
+            cp.append(ControlPlaneEntry::MembershipChange(MembershipChange::Remove(voter("CN=node-b")))).unwrap_err(),
+            ControlPlaneError::NotLeader { leader: None }
+        );
     }
 }

@@ -2,8 +2,8 @@
 
 use super::error::ParseError;
 use crate::ast::{
-    BinOp, CompareOp, Expr, FieldRef, Filter, OrderByClause, Projection, QueryExpr,
-    QueueSelectQuery, SelectItem, Span, TableQuery, UnaryOp,
+    Expr, FieldRef, OrderByClause, Projection, QueryExpr, QueueSelectQuery, SelectItem, TableQuery,
+    UnaryOp,
 };
 use crate::lexer::Token;
 use crate::sql_lowering::{
@@ -61,60 +61,6 @@ fn lower_json_array_text_projection(query: &mut TableQuery) {
     query.select_items[0] = item;
 }
 
-fn is_scalar_function(name: &str) -> bool {
-    matches!(
-        name,
-        "GEO_DISTANCE"
-            | "GEO_DISTANCE_VINCENTY"
-            | "GEO_BEARING"
-            | "GEO_MIDPOINT"
-            | "HAVERSINE"
-            | "VINCENTY"
-            | "TIME_BUCKET"
-            | "UPPER"
-            | "LOWER"
-            | "LENGTH"
-            | "CHAR_LENGTH"
-            | "CHARACTER_LENGTH"
-            | "OCTET_LENGTH"
-            | "BIT_LENGTH"
-            | "SUBSTRING"
-            | "SUBSTR"
-            | "POSITION"
-            | "TRIM"
-            | "LTRIM"
-            | "RTRIM"
-            | "BTRIM"
-            | "CONCAT"
-            | "CONCAT_WS"
-            | "REVERSE"
-            | "LEFT"
-            | "RIGHT"
-            | "QUOTE_LITERAL"
-            | "ABS"
-            | "ROUND"
-            | "COALESCE"
-            | "STDDEV"
-            | "VARIANCE"
-            | "MEDIAN"
-            | "PERCENTILE"
-            | "GROUP_CONCAT"
-            | "STRING_AGG"
-            | "FIRST"
-            | "LAST"
-            | "ARRAY_AGG"
-            | "COUNT_DISTINCT"
-            | "SUM_DISTINCT"
-            | "MONEY"
-            | "MONEY_ASSET"
-            | "MONEY_MINOR"
-            | "MONEY_SCALE"
-            | "VERIFY_PASSWORD"
-            | "CAST"
-            | "CASE"
-    )
-}
-
 pub(super) fn is_aggregate_function(name: &str) -> bool {
     matches!(
         name,
@@ -137,26 +83,6 @@ pub(super) fn is_aggregate_function(name: &str) -> bool {
     )
 }
 
-fn aggregate_token_name(token: &Token) -> Option<&'static str> {
-    match token {
-        Token::Count => Some("COUNT"),
-        Token::Sum => Some("SUM"),
-        Token::Avg => Some("AVG"),
-        Token::Min => Some("MIN"),
-        Token::Max => Some("MAX"),
-        Token::First => Some("FIRST"),
-        Token::Last => Some("LAST"),
-        _ => None,
-    }
-}
-
-fn scalar_token_name(token: &Token) -> Option<&'static str> {
-    match token {
-        Token::Left => Some("LEFT"),
-        Token::Right => Some("RIGHT"),
-        _ => None,
-    }
-}
 use super::Parser;
 
 impl<'a> Parser<'a> {
@@ -1176,31 +1102,6 @@ fn is_plain_aggregate_expr(expr: &Expr) -> bool {
     }
 }
 
-fn attach_projection_alias(proj: Projection, alias: Option<String>) -> Projection {
-    let Some(alias) = alias else { return proj };
-    match proj {
-        Projection::Field(field, _) => Projection::Field(field, Some(alias)),
-        Projection::Expression(filter, _) => Projection::Expression(filter, Some(alias)),
-        Projection::Function(name, args) => {
-            if name.contains(':') {
-                Projection::Function(name, args)
-            } else {
-                Projection::Function(format!("{name}:{alias}"), args)
-            }
-        }
-        Projection::Column(column) => Projection::Alias(column, alias),
-        Projection::Window {
-            name, args, window, ..
-        } => Projection::Window {
-            name,
-            args,
-            window,
-            alias: Some(alias),
-        },
-        other => other,
-    }
-}
-
 fn queue_projection_columns(columns: &[Projection]) -> Result<Vec<String>, ParseError> {
     let mut out = Vec::new();
     for column in columns {
@@ -1599,74 +1500,6 @@ impl<'a> Parser<'a> {
         }
         Ok(clauses)
     }
-
-    fn parse_function_literal_arg(&mut self) -> Result<String, ParseError> {
-        let negative = self.consume(&Token::Dash)?;
-        let mut literal = match self.advance()? {
-            Token::Integer(n) => {
-                if negative {
-                    format!("-{n}")
-                } else {
-                    n.to_string()
-                }
-            }
-            Token::Float(n) => {
-                let value = if negative { -n } else { n };
-                if value.fract().abs() < f64::EPSILON {
-                    format!("{}", value as i64)
-                } else {
-                    value.to_string()
-                }
-            }
-            other => {
-                return Err(ParseError::new(
-                    // F-05: `other` is a `Token` whose Display arms emit raw
-                    // user bytes for `Ident` / `String` / `JsonLiteral`.
-                    // Render via `{:?}` so CR/LF/NUL/quotes are escaped
-                    // before the message reaches downstream serialization
-                    // sinks.
-                    format!("expected number, got {:?}", other),
-                    self.position(),
-                ));
-            }
-        };
-
-        if let Token::Ident(unit) = self.peek().clone() {
-            if is_duration_unit(&unit) {
-                self.advance()?;
-                literal.push_str(&unit.to_ascii_lowercase());
-            }
-        }
-
-        Ok(literal)
-    }
-}
-
-fn is_duration_unit(unit: &str) -> bool {
-    matches!(
-        unit.to_ascii_lowercase().as_str(),
-        "ms" | "msec"
-            | "millisecond"
-            | "milliseconds"
-            | "s"
-            | "sec"
-            | "secs"
-            | "second"
-            | "seconds"
-            | "m"
-            | "min"
-            | "mins"
-            | "minute"
-            | "minutes"
-            | "h"
-            | "hr"
-            | "hrs"
-            | "hour"
-            | "hours"
-            | "d"
-            | "day"
-            | "days"
-    )
 }
 
 fn render_group_by_expr(expr: &Expr) -> Option<String> {
@@ -1731,7 +1564,7 @@ fn render_group_by_function_arg(arg: &Projection) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{AsOfClause, BinOp, CompareOp, ExpandOptions, TableSource};
+    use crate::ast::{AsOfClause, BinOp, ExpandOptions, Span, TableSource};
 
     fn parse_table(sql: &str) -> TableQuery {
         let parsed = crate::parser::parse(sql).unwrap().query;
@@ -1754,59 +1587,6 @@ mod tests {
     #[test]
     fn helper_function_catalogs_cover_all_names() {
         for name in [
-            "GEO_DISTANCE",
-            "GEO_DISTANCE_VINCENTY",
-            "GEO_BEARING",
-            "GEO_MIDPOINT",
-            "HAVERSINE",
-            "VINCENTY",
-            "TIME_BUCKET",
-            "UPPER",
-            "LOWER",
-            "LENGTH",
-            "CHAR_LENGTH",
-            "CHARACTER_LENGTH",
-            "OCTET_LENGTH",
-            "BIT_LENGTH",
-            "SUBSTRING",
-            "SUBSTR",
-            "POSITION",
-            "TRIM",
-            "LTRIM",
-            "RTRIM",
-            "BTRIM",
-            "CONCAT",
-            "CONCAT_WS",
-            "REVERSE",
-            "LEFT",
-            "RIGHT",
-            "QUOTE_LITERAL",
-            "ABS",
-            "ROUND",
-            "COALESCE",
-            "STDDEV",
-            "VARIANCE",
-            "MEDIAN",
-            "PERCENTILE",
-            "GROUP_CONCAT",
-            "STRING_AGG",
-            "FIRST",
-            "LAST",
-            "ARRAY_AGG",
-            "COUNT_DISTINCT",
-            "MONEY",
-            "MONEY_ASSET",
-            "MONEY_MINOR",
-            "MONEY_SCALE",
-            "VERIFY_PASSWORD",
-            "CAST",
-            "CASE",
-        ] {
-            assert!(is_scalar_function(name), "{name}");
-        }
-        assert!(!is_scalar_function("NOT_A_FUNCTION"));
-
-        for name in [
             "COUNT",
             "AVG",
             "SUM",
@@ -1826,95 +1606,10 @@ mod tests {
             assert!(is_aggregate_function(name), "{name}");
         }
         assert!(!is_aggregate_function("LOWER"));
-
-        assert_eq!(aggregate_token_name(&Token::Count), Some("COUNT"));
-        assert_eq!(aggregate_token_name(&Token::Sum), Some("SUM"));
-        assert_eq!(aggregate_token_name(&Token::Avg), Some("AVG"));
-        assert_eq!(aggregate_token_name(&Token::Min), Some("MIN"));
-        assert_eq!(aggregate_token_name(&Token::Max), Some("MAX"));
-        assert_eq!(aggregate_token_name(&Token::First), Some("FIRST"));
-        assert_eq!(aggregate_token_name(&Token::Last), Some("LAST"));
-        assert_eq!(aggregate_token_name(&Token::Ident("COUNT".into())), None);
-
-        assert_eq!(scalar_token_name(&Token::Left), Some("LEFT"));
-        assert_eq!(scalar_token_name(&Token::Right), Some("RIGHT"));
-        assert_eq!(scalar_token_name(&Token::Ident("LEFT".into())), None);
-
-        for unit in [
-            "ms",
-            "msec",
-            "millisecond",
-            "milliseconds",
-            "s",
-            "sec",
-            "secs",
-            "second",
-            "seconds",
-            "m",
-            "min",
-            "mins",
-            "minute",
-            "minutes",
-            "h",
-            "hr",
-            "hrs",
-            "hour",
-            "hours",
-            "d",
-            "day",
-            "days",
-        ] {
-            assert!(is_duration_unit(unit), "{unit}");
-        }
-        assert!(!is_duration_unit("fortnight"));
     }
 
     #[test]
     fn projection_and_group_render_helpers_cover_aliases_and_exprs() {
-        let field = FieldRef::TableColumn {
-            table: String::new(),
-            column: "name".into(),
-        };
-        let filter = Filter::Compare {
-            field: field.clone(),
-            op: CompareOp::Eq,
-            value: Value::text("alice"),
-        };
-
-        assert_eq!(
-            attach_projection_alias(Projection::Field(field.clone(), None), Some("n".into())),
-            Projection::Field(field.clone(), Some("n".into()))
-        );
-        assert_eq!(
-            attach_projection_alias(
-                Projection::Expression(Box::new(filter.clone()), None),
-                Some("ok".into())
-            ),
-            Projection::Expression(Box::new(filter), Some("ok".into()))
-        );
-        assert_eq!(
-            attach_projection_alias(
-                Projection::Function("LOWER".into(), vec![]),
-                Some("l".into())
-            ),
-            Projection::Function("LOWER:l".into(), vec![])
-        );
-        assert_eq!(
-            attach_projection_alias(
-                Projection::Function("LOWER:l".into(), vec![]),
-                Some("ignored".into())
-            ),
-            Projection::Function("LOWER:l".into(), vec![])
-        );
-        assert_eq!(
-            attach_projection_alias(Projection::Column("name".into()), Some("n".into())),
-            Projection::Alias("name".into(), "n".into())
-        );
-        assert_eq!(
-            attach_projection_alias(Projection::All, Some("ignored".into())),
-            Projection::All
-        );
-
         assert_eq!(render_group_by_expr(&col("dept")).as_deref(), Some("dept"));
         assert_eq!(
             render_group_by_expr(&Expr::Column {
@@ -2227,13 +1922,6 @@ mod tests {
         assert!(order_by[0].nulls_first);
         assert!(order_by[1].ascending);
         assert!(!order_by[1].nulls_first);
-
-        let mut parser = Parser::new("-5 ms").unwrap();
-        assert_eq!(parser.parse_function_literal_arg().unwrap(), "-5ms");
-        let mut parser = Parser::new("2.0 H").unwrap();
-        assert_eq!(parser.parse_function_literal_arg().unwrap(), "2h");
-        let mut parser = Parser::new("bad").unwrap();
-        assert!(parser.parse_function_literal_arg().is_err());
     }
 
     #[test]

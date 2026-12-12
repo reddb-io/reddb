@@ -72,15 +72,9 @@ pub enum MainWalRecordFrame {
     PageOwnership {
         record: crate::page_ownership_journal::PageOwnershipRecord,
     },
-    Begin {
-        tx_id: u64,
-    },
-    Commit {
-        tx_id: u64,
-    },
-    Rollback {
-        tx_id: u64,
-    },
+    Begin { tx_id: u64 },
+    Commit { tx_id: u64 },
+    Rollback { tx_id: u64 },
     PageWrite {
         tx_id: u64,
         page_id: u32,
@@ -107,32 +101,22 @@ pub enum MainWalRecordFrame {
         name: String,
         operands: Vec<Vec<u8>>,
     },
-    Checkpoint {
-        lsn: u64,
-    },
+    Checkpoint { lsn: u64 },
 }
 
 /// Borrowed view of a [`MainWalRecordFrame`].
 ///
 /// The append path encodes straight out of the runtime record, so the payload
 /// of a `PageWrite`, `FullPageImage` or `TxCommitBatch` never has to be cloned
-/// into an owned frame first. The encoder works exclusively on this view — the
-/// owned frame encodes by borrowing itself — so both paths emit the same bytes
-/// by construction, not by convention.
+/// into an owned frame first.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MainWalRecordFrameRef<'a> {
     PageOwnership {
         record: crate::page_ownership_journal::PageOwnershipRecord,
     },
-    Begin {
-        tx_id: u64,
-    },
-    Commit {
-        tx_id: u64,
-    },
-    Rollback {
-        tx_id: u64,
-    },
+    Begin { tx_id: u64 },
+    Commit { tx_id: u64 },
+    Rollback { tx_id: u64 },
     PageWrite {
         tx_id: u64,
         page_id: u32,
@@ -159,71 +143,30 @@ pub enum MainWalRecordFrameRef<'a> {
         name: &'a str,
         operands: &'a [Vec<u8>],
     },
-    Checkpoint {
-        lsn: u64,
-    },
+    Checkpoint { lsn: u64 },
 }
 
 impl<'a> From<&'a MainWalRecordFrame> for MainWalRecordFrameRef<'a> {
     fn from(frame: &'a MainWalRecordFrame) -> Self {
+        use MainWalRecordFrame as F;
+        use MainWalRecordFrameRef as R;
         match frame {
-            MainWalRecordFrame::PageOwnership { record } => {
-                MainWalRecordFrameRef::PageOwnership { record: *record }
+            F::PageOwnership { record } => R::PageOwnership { record: *record },
+            F::Begin { tx_id } => R::Begin { tx_id: *tx_id },
+            F::Commit { tx_id } => R::Commit { tx_id: *tx_id },
+            F::Rollback { tx_id } => R::Rollback { tx_id: *tx_id },
+            F::PageWrite { tx_id, page_id, data } => R::PageWrite { tx_id: *tx_id, page_id: *page_id, data },
+            F::TxCommitBatch { tx_id, actions } => R::TxCommitBatch { tx_id: *tx_id, actions },
+            F::FullPageImage { tx_id, page_id, ckpt_epoch, data } => {
+                R::FullPageImage { tx_id: *tx_id, page_id: *page_id, ckpt_epoch: *ckpt_epoch, data }
             }
-            MainWalRecordFrame::Begin { tx_id } => MainWalRecordFrameRef::Begin { tx_id: *tx_id },
-            MainWalRecordFrame::Commit { tx_id } => MainWalRecordFrameRef::Commit { tx_id: *tx_id },
-            MainWalRecordFrame::Rollback { tx_id } => {
-                MainWalRecordFrameRef::Rollback { tx_id: *tx_id }
+            F::VectorInsert { collection, entity_id, vector } => {
+                R::VectorInsert { collection, entity_id: *entity_id, vector }
             }
-            MainWalRecordFrame::PageWrite {
-                tx_id,
-                page_id,
-                data,
-            } => MainWalRecordFrameRef::PageWrite {
-                tx_id: *tx_id,
-                page_id: *page_id,
-                data,
-            },
-            MainWalRecordFrame::TxCommitBatch { tx_id, actions } => {
-                MainWalRecordFrameRef::TxCommitBatch {
-                    tx_id: *tx_id,
-                    actions,
-                }
+            F::ProbabilisticDelta { kind, operation, name, operands } => {
+                R::ProbabilisticDelta { kind: *kind, operation: *operation, name, operands }
             }
-            MainWalRecordFrame::FullPageImage {
-                tx_id,
-                page_id,
-                ckpt_epoch,
-                data,
-            } => MainWalRecordFrameRef::FullPageImage {
-                tx_id: *tx_id,
-                page_id: *page_id,
-                ckpt_epoch: *ckpt_epoch,
-                data,
-            },
-            MainWalRecordFrame::VectorInsert {
-                collection,
-                entity_id,
-                vector,
-            } => MainWalRecordFrameRef::VectorInsert {
-                collection,
-                entity_id: *entity_id,
-                vector,
-            },
-            MainWalRecordFrame::ProbabilisticDelta {
-                kind,
-                operation,
-                name,
-                operands,
-            } => MainWalRecordFrameRef::ProbabilisticDelta {
-                kind: *kind,
-                operation: *operation,
-                name,
-                operands,
-            },
-            MainWalRecordFrame::Checkpoint { lsn } => {
-                MainWalRecordFrameRef::Checkpoint { lsn: *lsn }
-            }
+            F::Checkpoint { lsn } => R::Checkpoint { lsn: *lsn },
         }
     }
 }
@@ -265,8 +208,7 @@ pub fn encode_main_wal_commit_batch_with_visitor(
 
 /// Visit each action's offset in an ordinary commit frame of `frame_len`
 /// bytes that carries `actions`: the frame ends with one length-prefixed
-/// entry per action and its checksum. A reader that decoded the frame gets
-/// the offsets the encoder reported when it wrote it.
+/// entry per action and its checksum.
 pub fn visit_main_wal_commit_batch_actions(
     frame_len: usize,
     actions: &[Vec<u8>],
@@ -276,16 +218,11 @@ pub fn visit_main_wal_commit_batch_actions(
     let suffix = actions.iter().try_fold(width, |size, action| {
         size.checked_add(width)
             .and_then(|size| size.checked_add(action.len()))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "WAL action offsets overflow")
-            })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAL action offsets overflow"))
     })?;
-    let mut offset = frame_len.checked_sub(suffix).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "WAL action offsets exceed frame",
-        )
-    })?;
+    let mut offset = frame_len
+        .checked_sub(suffix)
+        .ok_or_else(|| invalid_data("WAL action offsets exceed frame"))?;
     for action in actions {
         offset += width;
         visit(offset as u64, action)?;
@@ -304,8 +241,7 @@ pub fn encode_main_wal_record_frame_with_authority(
 }
 
 /// Encode a frame into `out`. Accepts an owned `&MainWalRecordFrame` or a
-/// borrowed [`MainWalRecordFrameRef`] — the append path passes the latter, so
-/// the payload is written straight from the caller's buffers with no copy.
+/// borrowed [`MainWalRecordFrameRef`].
 pub fn encode_main_wal_record_frame_into<'a>(
     frame: impl Into<MainWalRecordFrameRef<'a>>,
     term: u64,
@@ -347,19 +283,11 @@ pub fn encode_main_wal_record_frame_with_authority_into<'a>(
             write_type_and_authority(out, MainWalRecordType::Rollback, authority);
             out.extend_from_slice(&tx_id.to_le_bytes());
         }
-        MainWalRecordFrameRef::PageWrite {
-            tx_id,
-            page_id,
-            data,
-        } => {
+        MainWalRecordFrameRef::PageWrite { tx_id, page_id, data } => {
             if data.len() >= MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD {
                 if let Ok(compressed) = zstd::bulk::compress(data, 3) {
                     if compressed.len() < data.len() {
-                        write_type_and_authority(
-                            out,
-                            MainWalRecordType::PageWriteCompressed,
-                            authority,
-                        );
+                        write_type_and_authority(out, MainWalRecordType::PageWriteCompressed, authority);
                         out.extend_from_slice(&tx_id.to_le_bytes());
                         out.extend_from_slice(&page_id.to_le_bytes());
                         out.push(MainWalCompression::Zstd as u8);
@@ -371,7 +299,6 @@ pub fn encode_main_wal_record_frame_with_authority_into<'a>(
                     }
                 }
             }
-
             write_type_and_authority(out, MainWalRecordType::PageWrite, authority);
             out.extend_from_slice(&tx_id.to_le_bytes());
             out.extend_from_slice(&page_id.to_le_bytes());
@@ -381,18 +308,9 @@ pub fn encode_main_wal_record_frame_with_authority_into<'a>(
         MainWalRecordFrameRef::TxCommitBatch { tx_id, actions } => {
             write_type_and_authority(out, MainWalRecordType::TxCommitBatch, authority);
             out.extend_from_slice(&tx_id.to_le_bytes());
-            write_u32_len(out, actions.len(), "main wal action count")?;
-            for action in actions {
-                write_u32_len(out, action.len(), "main wal action length")?;
-                out.extend_from_slice(action);
-            }
+            write_blob_vec(out, actions, "main wal action count", "main wal action length")?;
         }
-        MainWalRecordFrameRef::FullPageImage {
-            tx_id,
-            page_id,
-            ckpt_epoch,
-            data,
-        } => {
+        MainWalRecordFrameRef::FullPageImage { tx_id, page_id, ckpt_epoch, data } => {
             write_type_and_authority(out, MainWalRecordType::FullPageImage, authority);
             out.extend_from_slice(&tx_id.to_le_bytes());
             out.extend_from_slice(&page_id.to_le_bytes());
@@ -400,11 +318,7 @@ pub fn encode_main_wal_record_frame_with_authority_into<'a>(
             write_u32_len(out, data.len(), "main wal full-page image length")?;
             out.extend_from_slice(data);
         }
-        MainWalRecordFrameRef::VectorInsert {
-            collection,
-            entity_id,
-            vector,
-        } => {
+        MainWalRecordFrameRef::VectorInsert { collection, entity_id, vector } => {
             write_type_and_authority(out, MainWalRecordType::VectorInsert, authority);
             write_u32_len(out, collection.len(), "main wal collection name length")?;
             out.extend_from_slice(collection.as_bytes());
@@ -414,29 +328,24 @@ pub fn encode_main_wal_record_frame_with_authority_into<'a>(
                 out.extend_from_slice(&value.to_le_bytes());
             }
         }
-        MainWalRecordFrameRef::ProbabilisticDelta {
-            kind,
-            operation,
-            name,
-            operands,
-        } => {
+        MainWalRecordFrameRef::ProbabilisticDelta { kind, operation, name, operands } => {
             write_type_and_authority(out, MainWalRecordType::ProbabilisticDelta, authority);
             out.push(kind);
             out.push(operation);
             write_u32_len(out, name.len(), "main wal probabilistic name length")?;
             out.extend_from_slice(name.as_bytes());
-            write_u32_len(out, operands.len(), "main wal probabilistic operand count")?;
-            for operand in operands {
-                write_u32_len(out, operand.len(), "main wal probabilistic operand length")?;
-                out.extend_from_slice(operand);
-            }
+            write_blob_vec(
+                out,
+                operands,
+                "main wal probabilistic operand count",
+                "main wal probabilistic operand length",
+            )?;
         }
         MainWalRecordFrameRef::Checkpoint { lsn } => {
             write_type_and_authority(out, MainWalRecordType::Checkpoint, authority);
             out.extend_from_slice(&lsn.to_le_bytes());
         }
     }
-
     append_crc(out, start);
     Ok(())
 }
@@ -462,8 +371,6 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
     format_version: u8,
     default_authority: MainWalRecordAuthority,
 ) -> io::Result<Option<(MainWalRecordAuthority, MainWalRecordFrame)>> {
-    // Hash the encoded bytes as the parser consumes them. Large records
-    // already own their decoded payloads and do not need a second copy.
     let mut checksum = crc32fast::Hasher::new();
     let mut type_buf = [0u8; 1];
     match reader.read_exact(&mut type_buf) {
@@ -472,14 +379,13 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
         Err(err) => return Err(err),
     }
 
-    // In V4 preallocated WAL files, unused pre-zeroed tail space starts with
-    // `0x00` (which is never a valid MainWalRecordType discriminant).
+    // In V4 preallocated WAL files, unused pre-zeroed tail space starts with `0x00`.
     if format_version == crate::wal_header::WAL_FILE_VERSION_V4 && type_buf[0] == 0 {
         return Ok(None);
     }
 
     let record_type = MainWalRecordType::from_u8(type_buf[0])
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid record type"))?;
+        .ok_or_else(|| invalid_data("Invalid record type"))?;
 
     let authority = match format_version {
         WAL_FILE_VERSION | crate::wal_header::WAL_FILE_VERSION_V4 => {
@@ -487,31 +393,20 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             let ownership_epoch = read_u64_tracked(reader, &mut checksum)?;
             MainWalRecordAuthority {
                 term,
-                ownership_epoch: if ownership_epoch == 0 {
-                    None
-                } else {
-                    Some(ownership_epoch)
-                },
+                ownership_epoch: (ownership_epoch != 0).then_some(ownership_epoch),
             }
         }
         WAL_FILE_VERSION_V2 => default_authority,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Unsupported WAL version: {format_version}"),
-            ));
-        }
+        _ => return Err(invalid_data(format!("Unsupported WAL version: {format_version}"))),
     };
 
     let frame = match record_type {
         MainWalRecordType::PageOwnership => {
-            if format_version != WAL_FILE_VERSION
-                && format_version != crate::wal_header::WAL_FILE_VERSION_V4
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "page ownership record in old WAL",
-                ));
+            if !matches!(
+                format_version,
+                WAL_FILE_VERSION | crate::wal_header::WAL_FILE_VERSION_V4
+            ) {
+                return Err(invalid_data("page ownership record in old WAL"));
             }
             let payload = read_array_tracked::<_, { crate::page_ownership_journal::RECORD_SIZE }>(
                 reader,
@@ -530,16 +425,11 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
         MainWalRecordType::Rollback => MainWalRecordFrame::Rollback {
             tx_id: read_u64_tracked(reader, &mut checksum)?,
         },
-        MainWalRecordType::PageWrite => {
-            let tx_id = read_u64_tracked(reader, &mut checksum)?;
-            let page_id = read_u32_tracked(reader, &mut checksum)?;
-            let data = read_bytes_tracked(reader, &mut checksum)?;
-            MainWalRecordFrame::PageWrite {
-                tx_id,
-                page_id,
-                data,
-            }
-        }
+        MainWalRecordType::PageWrite => MainWalRecordFrame::PageWrite {
+            tx_id: read_u64_tracked(reader, &mut checksum)?,
+            page_id: read_u32_tracked(reader, &mut checksum)?,
+            data: read_bytes_tracked(reader, &mut checksum)?,
+        },
         MainWalRecordType::PageWriteCompressed => {
             let tx_id = read_u64_tracked(reader, &mut checksum)?;
             let page_id = read_u32_tracked(reader, &mut checksum)?;
@@ -550,52 +440,26 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             let data = match compression {
                 MainWalCompression::Zstd => {
                     let mut out = vec![0u8; original_len];
-                    zstd::bulk::decompress_to_buffer(&compressed, &mut out).map_err(|err| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("WAL zstd decompress failed: {err}"),
-                        )
-                    })?;
+                    zstd::bulk::decompress_to_buffer(&compressed, &mut out)
+                        .map_err(|err| invalid_data(format!("WAL zstd decompress failed: {err}")))?;
                     out
                 }
                 MainWalCompression::None => compressed,
             };
-            MainWalRecordFrame::PageWrite {
-                tx_id,
-                page_id,
-                data,
-            }
+            MainWalRecordFrame::PageWrite { tx_id, page_id, data }
         }
-        MainWalRecordType::TxCommitBatch => {
-            let tx_id = read_u64_tracked(reader, &mut checksum)?;
-            let count = read_u32_tracked(reader, &mut checksum)? as usize;
-            validate_count(count, "main WAL action count")?;
-            let mut actions = Vec::with_capacity(count);
-            for _ in 0..count {
-                actions.push(read_bytes_tracked(reader, &mut checksum)?);
-            }
-            MainWalRecordFrame::TxCommitBatch { tx_id, actions }
-        }
-        MainWalRecordType::FullPageImage => {
-            let tx_id = read_u64_tracked(reader, &mut checksum)?;
-            let page_id = read_u32_tracked(reader, &mut checksum)?;
-            let ckpt_epoch = read_u64_tracked(reader, &mut checksum)?;
-            let data = read_bytes_tracked(reader, &mut checksum)?;
-            MainWalRecordFrame::FullPageImage {
-                tx_id,
-                page_id,
-                ckpt_epoch,
-                data,
-            }
-        }
+        MainWalRecordType::TxCommitBatch => MainWalRecordFrame::TxCommitBatch {
+            tx_id: read_u64_tracked(reader, &mut checksum)?,
+            actions: read_blob_vec_tracked(reader, &mut checksum, "main WAL action count")?,
+        },
+        MainWalRecordType::FullPageImage => MainWalRecordFrame::FullPageImage {
+            tx_id: read_u64_tracked(reader, &mut checksum)?,
+            page_id: read_u32_tracked(reader, &mut checksum)?,
+            ckpt_epoch: read_u64_tracked(reader, &mut checksum)?,
+            data: read_bytes_tracked(reader, &mut checksum)?,
+        },
         MainWalRecordType::VectorInsert => {
-            let collection = String::from_utf8(read_bytes_tracked(reader, &mut checksum)?)
-                .map_err(|err| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid collection utf8: {err}"),
-                    )
-                })?;
+            let collection = read_utf8_tracked(reader, &mut checksum, "invalid collection utf8")?;
             let entity_id = read_u64_tracked(reader, &mut checksum)?;
             let count = read_u32_tracked(reader, &mut checksum)? as usize;
             validate_count(count, "main WAL vector length")?;
@@ -606,53 +470,35 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
                 let chunk = &mut buffer[..values * size_of::<f32>()];
                 reader.read_exact(chunk)?;
                 checksum.update(chunk);
-                vector.extend(chunk.chunks_exact(size_of::<f32>()).map(|bytes| {
-                    f32::from_le_bytes(bytes.try_into().expect("chunks match the WAL float width"))
+                vector.extend(chunk.chunks_exact(size_of::<f32>()).map(|b| {
+                    f32::from_le_bytes(b.try_into().expect("chunks match the WAL float width"))
                 }));
             }
-            MainWalRecordFrame::VectorInsert {
-                collection,
-                entity_id,
-                vector,
-            }
+            MainWalRecordFrame::VectorInsert { collection, entity_id, vector }
         }
-        MainWalRecordType::ProbabilisticDelta => {
-            let kind = read_u8_tracked(reader, &mut checksum)?;
-            let operation = read_u8_tracked(reader, &mut checksum)?;
-            let name =
-                String::from_utf8(read_bytes_tracked(reader, &mut checksum)?).map_err(|err| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid probabilistic name utf8: {err}"),
-                    )
-                })?;
-            let count = read_u32_tracked(reader, &mut checksum)? as usize;
-            validate_count(count, "main WAL probabilistic operand count")?;
-            let mut operands = Vec::with_capacity(count);
-            for _ in 0..count {
-                operands.push(read_bytes_tracked(reader, &mut checksum)?);
-            }
-            MainWalRecordFrame::ProbabilisticDelta {
-                kind,
-                operation,
-                name,
-                operands,
-            }
-        }
+        MainWalRecordType::ProbabilisticDelta => MainWalRecordFrame::ProbabilisticDelta {
+            kind: read_u8_tracked(reader, &mut checksum)?,
+            operation: read_u8_tracked(reader, &mut checksum)?,
+            name: read_utf8_tracked(reader, &mut checksum, "invalid probabilistic name utf8")?,
+            operands: read_blob_vec_tracked(
+                reader,
+                &mut checksum,
+                "main WAL probabilistic operand count",
+            )?,
+        },
         MainWalRecordType::Checkpoint => MainWalRecordFrame::Checkpoint {
             lsn: read_u64_tracked(reader, &mut checksum)?,
         },
     };
 
-    let stored_crc = read_u32_untracked(reader)?;
-    if checksum.finalize() != stored_crc {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "WAL record checksum mismatch",
-        ));
+    if checksum.finalize() != read_u32_untracked(reader)? {
+        return Err(invalid_data("WAL record checksum mismatch"));
     }
-
     Ok(Some((authority, frame)))
+}
+
+fn invalid_data(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
 fn write_type_and_authority(
@@ -671,28 +517,31 @@ fn write_u32_len(out: &mut Vec<u8>, len: usize, label: &'static str) -> io::Resu
     Ok(())
 }
 
-fn append_crc(out: &mut Vec<u8>, start: usize) {
-    let checksum = crc32(&out[start..]);
-    out.extend_from_slice(&checksum.to_le_bytes());
+fn write_blob_vec(
+    out: &mut Vec<u8>,
+    items: &[Vec<u8>],
+    count_label: &'static str,
+    item_label: &'static str,
+) -> io::Result<()> {
+    write_u32_len(out, items.len(), count_label)?;
+    for item in items {
+        write_u32_len(out, item.len(), item_label)?;
+        out.extend_from_slice(item);
+    }
+    Ok(())
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(bytes);
-    hasher.finalize()
+fn append_crc(out: &mut Vec<u8>, start: usize) {
+    out.extend_from_slice(&crc32fast::hash(&out[start..]).to_le_bytes());
 }
 
 fn read_compression_tracked<R: Read>(
     reader: &mut R,
     checksum: &mut crc32fast::Hasher,
 ) -> io::Result<MainWalCompression> {
-    let value = read_array_tracked::<_, 1>(reader, checksum)?[0];
-    MainWalCompression::from_u8(value).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Unknown WAL compression algorithm: {value}"),
-        )
-    })
+    let value = read_u8_tracked(reader, checksum)?;
+    MainWalCompression::from_u8(value)
+        .ok_or_else(|| invalid_data(format!("Unknown WAL compression algorithm: {value}")))
 }
 
 fn read_bytes_tracked<R: Read>(
@@ -707,22 +556,39 @@ fn read_bytes_tracked<R: Read>(
     Ok(bytes)
 }
 
+fn read_utf8_tracked<R: Read>(
+    reader: &mut R,
+    checksum: &mut crc32fast::Hasher,
+    label: &'static str,
+) -> io::Result<String> {
+    String::from_utf8(read_bytes_tracked(reader, checksum)?)
+        .map_err(|err| invalid_data(format!("{label}: {err}")))
+}
+
+fn read_blob_vec_tracked<R: Read>(
+    reader: &mut R,
+    checksum: &mut crc32fast::Hasher,
+    label: &'static str,
+) -> io::Result<Vec<Vec<u8>>> {
+    let count = read_u32_tracked(reader, checksum)? as usize;
+    validate_count(count, label)?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(read_bytes_tracked(reader, checksum)?);
+    }
+    Ok(out)
+}
+
 fn validate_len(len: usize, label: &'static str) -> io::Result<()> {
     if len > MAX_MAIN_WAL_PAYLOAD {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("implausible {label}: {len}"),
-        ));
+        return Err(invalid_data(format!("implausible {label}: {len}")));
     }
     Ok(())
 }
 
 fn validate_count(count: usize, label: &'static str) -> io::Result<()> {
     if count > MAX_MAIN_WAL_ITEMS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("implausible {label}: {count}"),
-        ));
+        return Err(invalid_data(format!("implausible {label}: {count}")));
     }
     Ok(())
 }
@@ -760,25 +626,21 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    fn decode_v3(bytes: &[u8]) -> io::Result<Option<(u64, MainWalRecordFrame)>> {
+        decode_main_wal_record_frame(&mut Cursor::new(bytes), WAL_FILE_VERSION, 0)
+    }
+
     #[test]
     fn main_wal_record_types_are_stable() {
-        assert_eq!(
-            MainWalRecordType::from_u8(1),
-            Some(MainWalRecordType::Begin)
-        );
-        assert_eq!(
-            MainWalRecordType::from_u8(9),
-            Some(MainWalRecordType::VectorInsert)
-        );
-        assert_eq!(
-            MainWalRecordType::from_u8(10),
-            Some(MainWalRecordType::ProbabilisticDelta)
-        );
-        assert_eq!(
-            MainWalRecordType::from_u8(11),
-            Some(MainWalRecordType::PageOwnership)
-        );
-        assert_eq!(MainWalRecordType::from_u8(12), None);
+        for (raw, expected) in [
+            (1, Some(MainWalRecordType::Begin)),
+            (9, Some(MainWalRecordType::VectorInsert)),
+            (10, Some(MainWalRecordType::ProbabilisticDelta)),
+            (11, Some(MainWalRecordType::PageOwnership)),
+            (12, None),
+        ] {
+            assert_eq!(MainWalRecordType::from_u8(raw), expected);
+        }
     }
 
     #[test]
@@ -794,11 +656,7 @@ mod tests {
             MainWalRecordFrame::Commit { tx_id: 2 },
             MainWalRecordFrame::Rollback { tx_id: 3 },
             MainWalRecordFrame::Checkpoint { lsn: 4 },
-            MainWalRecordFrame::PageWrite {
-                tx_id: 5,
-                page_id: 6,
-                data: vec![1, 2, 3],
-            },
+            MainWalRecordFrame::PageWrite { tx_id: 5, page_id: 6, data: vec![1, 2, 3] },
             MainWalRecordFrame::TxCommitBatch {
                 tx_id: 7,
                 actions: vec![b"insert".to_vec(), b"update".to_vec()],
@@ -821,22 +679,12 @@ mod tests {
                 operands: vec![b"alice".to_vec()],
             },
         ];
-
         for frame in frames {
             let encoded = encode_main_wal_record_frame(&frame, 42).unwrap();
-            let mut cursor = Cursor::new(encoded);
-            let (term, decoded) = decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 0)
-                .unwrap()
-                .unwrap();
-            assert_eq!(term, 42);
-            assert_eq!(decoded, frame);
+            assert_eq!(decode_v3(&encoded).unwrap().unwrap(), (42, frame));
         }
     }
 
-    /// A file that ends inside an ownership record reads as a WAL tail, like
-    /// any other frame: whether recovery may continue from it is decided by
-    /// the store, which knows that no page is written before its ownership
-    /// record is durable.
     #[test]
     fn incomplete_page_ownership_wal_record_reads_as_a_wal_tail() {
         let frame = MainWalRecordFrame::PageOwnership {
@@ -848,68 +696,42 @@ mod tests {
         let mut bytes = Vec::new();
         encode_main_wal_record_frame_into(&frame, 1, &mut bytes).expect("encode");
         for end in 1..bytes.len() {
-            let error =
-                decode_main_wal_record_frame(&mut Cursor::new(&bytes[..end]), WAL_FILE_VERSION, 0)
-                    .expect_err("a partial ownership record is not a record");
-            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "prefix {end}");
+            let err = decode_v3(&bytes[..end]).expect_err("a partial ownership record is not a record");
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "prefix {end}");
         }
     }
 
     #[test]
     fn main_wal_record_round_trip_current_format_authority_epoch() {
         let frame = MainWalRecordFrame::Begin { tx_id: 42 };
-        let authority = MainWalRecordAuthority {
-            term: 7,
-            ownership_epoch: Some(11),
-        };
+        let authority = MainWalRecordAuthority { term: 7, ownership_epoch: Some(11) };
         let encoded = encode_main_wal_record_frame_with_authority(&frame, authority).unwrap();
-
-        let mut cursor = Cursor::new(encoded);
-        let (decoded_authority, decoded) = decode_main_wal_record_frame_with_authority(
-            &mut cursor,
+        let decoded = decode_main_wal_record_frame_with_authority(
+            &mut Cursor::new(encoded),
             WAL_FILE_VERSION,
-            MainWalRecordAuthority {
-                term: 1,
-                ownership_epoch: None,
-            },
+            MainWalRecordAuthority { term: 1, ownership_epoch: None },
         )
         .unwrap()
         .unwrap();
-
-        assert_eq!(decoded_authority, authority);
-        assert_eq!(decoded, frame);
+        assert_eq!(decoded, (authority, frame));
     }
 
     #[test]
     fn main_wal_record_accepts_legacy_v2_without_term() {
-        let mut encoded = Vec::new();
-        encoded.push(MainWalRecordType::Begin as u8);
+        let mut encoded = vec![MainWalRecordType::Begin as u8];
         encoded.extend_from_slice(&42u64.to_le_bytes());
-        let checksum = crc32(&encoded);
-        encoded.extend_from_slice(&checksum.to_le_bytes());
-
-        let mut cursor = Cursor::new(encoded);
-        let (term, frame) = decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION_V2, 99)
+        append_crc(&mut encoded, 0);
+        let decoded = decode_main_wal_record_frame(&mut Cursor::new(encoded), WAL_FILE_VERSION_V2, 99)
             .unwrap()
             .unwrap();
-        assert_eq!(term, 99);
-        assert_eq!(frame, MainWalRecordFrame::Begin { tx_id: 42 });
+        assert_eq!(decoded, (99, MainWalRecordFrame::Begin { tx_id: 42 }));
     }
 
     #[test]
     fn main_wal_record_detects_checksum_mismatch() {
-        let frame = MainWalRecordFrame::Begin { tx_id: 42 };
-        let mut encoded = encode_main_wal_record_frame(&frame, 1).unwrap();
-        let last = encoded.len() - 1;
-        encoded[last] ^= 0xFF;
-
-        let mut cursor = Cursor::new(encoded);
-        assert_eq!(
-            decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 0)
-                .unwrap_err()
-                .to_string(),
-            "WAL record checksum mismatch"
-        );
+        let mut encoded = encode_main_wal_record_frame(&MainWalRecordFrame::Begin { tx_id: 42 }, 1).unwrap();
+        *encoded.last_mut().unwrap() ^= 0xFF;
+        assert_eq!(decode_v3(&encoded).unwrap_err().to_string(), "WAL record checksum mismatch");
     }
 
     #[test]
@@ -920,23 +742,18 @@ mod tests {
             vector: (0..1025).map(|index| index as f32).collect(),
         };
         let mut encoded = encode_main_wal_record_frame(&frame, 1).expect("encode vector");
-        let decoded = decode_main_wal_record_frame(&mut Cursor::new(&encoded), WAL_FILE_VERSION, 0)
-            .expect("decode vector");
-        assert_eq!(decoded, Some((1, frame)));
+        assert_eq!(decode_v3(&encoded).expect("decode vector"), Some((1, frame)));
 
         let last_value = encoded.len() - size_of::<u32>() - size_of::<f32>();
-        let error = decode_main_wal_record_frame(
-            &mut Cursor::new(&encoded[..last_value + 1]),
-            WAL_FILE_VERSION,
-            0,
-        )
-        .expect_err("reject partial vector value");
-        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-
+        assert_eq!(
+            decode_v3(&encoded[..last_value + 1]).expect_err("reject partial vector value").kind(),
+            io::ErrorKind::UnexpectedEof
+        );
         encoded[last_value] ^= 1;
-        let error = decode_main_wal_record_frame(&mut Cursor::new(encoded), WAL_FILE_VERSION, 0)
-            .expect_err("reject a modified last value");
-        assert_eq!(error.to_string(), "WAL record checksum mismatch");
+        assert_eq!(
+            decode_v3(&encoded).expect_err("reject a modified last value").to_string(),
+            "WAL record checksum mismatch"
+        );
     }
 
     #[test]
@@ -945,18 +762,13 @@ mod tests {
         write_type_and_authority(
             &mut encoded,
             MainWalRecordType::PageWrite,
-            MainWalRecordAuthority {
-                term: 1,
-                ownership_epoch: None,
-            },
+            MainWalRecordAuthority { term: 1, ownership_epoch: None },
         );
         encoded.extend_from_slice(&7u64.to_le_bytes());
         encoded.extend_from_slice(&3u32.to_le_bytes());
         encoded.extend_from_slice(&u32::MAX.to_le_bytes());
-
-        let mut cursor = Cursor::new(encoded);
         assert_eq!(
-            decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 1)
+            decode_main_wal_record_frame(&mut Cursor::new(encoded), WAL_FILE_VERSION, 1)
                 .unwrap_err()
                 .to_string(),
             "implausible main WAL payload length: 4294967295"
@@ -969,17 +781,12 @@ mod tests {
         write_type_and_authority(
             &mut encoded,
             MainWalRecordType::TxCommitBatch,
-            MainWalRecordAuthority {
-                term: 1,
-                ownership_epoch: None,
-            },
+            MainWalRecordAuthority { term: 1, ownership_epoch: None },
         );
         encoded.extend_from_slice(&7u64.to_le_bytes());
         encoded.extend_from_slice(&u32::MAX.to_le_bytes());
-
-        let mut cursor = Cursor::new(encoded);
         assert_eq!(
-            decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 1)
+            decode_main_wal_record_frame(&mut Cursor::new(encoded), WAL_FILE_VERSION, 1)
                 .unwrap_err()
                 .to_string(),
             "implausible main WAL action count: 4294967295"
@@ -988,18 +795,9 @@ mod tests {
 
     #[test]
     fn main_wal_record_compresses_and_decompresses_page_writes() {
-        let frame = MainWalRecordFrame::PageWrite {
-            tx_id: 7,
-            page_id: 3,
-            data: vec![0xAB; 1024],
-        };
+        let frame = MainWalRecordFrame::PageWrite { tx_id: 7, page_id: 3, data: vec![0xAB; 1024] };
         let encoded = encode_main_wal_record_frame(&frame, 1).unwrap();
         assert_eq!(encoded[0], MainWalRecordType::PageWriteCompressed as u8);
-
-        let mut cursor = Cursor::new(encoded);
-        let (_, decoded) = decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 0)
-            .unwrap()
-            .unwrap();
-        assert_eq!(decoded, frame);
+        assert_eq!(decode_v3(&encoded).unwrap().unwrap().1, frame);
     }
 }

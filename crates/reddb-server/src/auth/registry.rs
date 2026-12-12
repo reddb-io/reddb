@@ -176,9 +176,49 @@ pub const ACTION_SUPERSEDE: &str = "red.registry:supersede";
 /// authorization check.
 pub const RESOURCE_KIND: &str = "registry";
 
+fn rw_write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
+
+impl ConfigRegistryEntry {
+    fn from_draft(draft: ConfigRegistryDraft, version: u64, actor: &UserId, now_ms: u128) -> Self {
+        Self {
+            id: draft.id,
+            version,
+            resource_type: draft.resource_type,
+            schema: draft.schema,
+            mutability: draft.mutability,
+            sensitivity: draft.sensitivity,
+            managed: draft.managed,
+            required_action: draft.required_action,
+            required_resource: draft.required_resource,
+            evidence_requirement: draft.evidence_requirement,
+            updated_by: actor.to_string(),
+            updated_at_ms: now_ms,
+        }
+    }
+}
+
 impl ConfigRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn check_authz(
+        auth: &AuthStore,
+        actor: &UserId,
+        ctx: &EvalContext,
+        action: &'static str,
+        id: &str,
+    ) -> Result<(), RegistryError> {
+        let resource = ResourceRef::new(RESOURCE_KIND, id.to_string());
+        if !auth.check_policy_authz(actor, action, &resource, ctx) {
+            return Err(RegistryError::Unauthorized {
+                action: action.to_string(),
+                resource: format!("{RESOURCE_KIND}:{id}"),
+            });
+        }
+        Ok(())
     }
 
     /// Register a new entry. Returns `AlreadyRegistered` if an active
@@ -194,33 +234,13 @@ impl ConfigRegistry {
         draft: ConfigRegistryDraft,
         now_ms: u128,
     ) -> Result<ConfigRegistryEntry, RegistryError> {
-        let resource = ResourceRef::new(RESOURCE_KIND, draft.id.clone());
-        if !auth.check_policy_authz(actor, ACTION_REGISTER, &resource, ctx) {
-            return Err(RegistryError::Unauthorized {
-                action: ACTION_REGISTER.to_string(),
-                resource: format!("{}:{}", RESOURCE_KIND, draft.id),
-            });
-        }
-
-        let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
+        Self::check_authz(auth, actor, ctx, ACTION_REGISTER, &draft.id)?;
+        let mut active = rw_write(&self.active);
         if active.contains_key(&draft.id) {
             return Err(RegistryError::AlreadyRegistered(draft.id));
         }
-        let entry = ConfigRegistryEntry {
-            id: draft.id.clone(),
-            version: 1,
-            resource_type: draft.resource_type,
-            schema: draft.schema,
-            mutability: draft.mutability,
-            sensitivity: draft.sensitivity,
-            managed: draft.managed,
-            required_action: draft.required_action,
-            required_resource: draft.required_resource,
-            evidence_requirement: draft.evidence_requirement,
-            updated_by: actor.to_string(),
-            updated_at_ms: now_ms,
-        };
-        active.insert(draft.id, entry.clone());
+        let entry = ConfigRegistryEntry::from_draft(draft, 1, actor, now_ms);
+        active.insert(entry.id.clone(), entry.clone());
         Ok(entry)
     }
 
@@ -235,30 +255,10 @@ impl ConfigRegistry {
     ) -> Result<ConfigRegistryEntry, RegistryError> {
         let id = draft.id.clone();
         let draft_for_event = draft.clone();
-        match self.register(auth, actor, ctx, draft, now_ms) {
-            Ok(entry) => match emit_registry_event(
-                control,
-                Outcome::Allowed,
-                ACTION_REGISTER,
-                &entry.id,
-                None,
-                registry_fields_for_entry(&entry),
-            ) {
-                Ok(()) => Ok(entry),
-                Err(err) => {
-                    self.rollback_register(&id);
-                    Err(err)
-                }
-            },
-            Err(err @ RegistryError::Unauthorized { .. }) => {
-                emit_registry_denied(control, ACTION_REGISTER, &id, &err, &draft_for_event);
-                Err(err)
-            }
-            Err(err) => {
-                emit_registry_error(control, ACTION_REGISTER, &id, &err, &draft_for_event);
-                Err(err)
-            }
-        }
+        let result = self.register(auth, actor, ctx, draft, now_ms);
+        self.finish_controlled(control, ACTION_REGISTER, &id, &draft_for_event, result, || {
+            self.rollback_register(&id);
+        })
     }
 
     /// Supersede the active entry for `id`. The previous version is
@@ -277,15 +277,8 @@ impl ConfigRegistry {
         change_reason: impl Into<String>,
         now_ms: u128,
     ) -> Result<ConfigRegistryEntry, RegistryError> {
-        let resource = ResourceRef::new(RESOURCE_KIND, draft.id.clone());
-        if !auth.check_policy_authz(actor, ACTION_SUPERSEDE, &resource, ctx) {
-            return Err(RegistryError::Unauthorized {
-                action: ACTION_SUPERSEDE.to_string(),
-                resource: format!("{}:{}", RESOURCE_KIND, draft.id),
-            });
-        }
-
-        let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
+        Self::check_authz(auth, actor, ctx, ACTION_SUPERSEDE, &draft.id)?;
+        let mut active = rw_write(&self.active);
         let prev = active
             .get(&draft.id)
             .cloned()
@@ -294,32 +287,16 @@ impl ConfigRegistry {
             return Err(RegistryError::Immutable(draft.id));
         }
 
-        let next = ConfigRegistryEntry {
-            id: draft.id.clone(),
-            version: prev.version + 1,
-            resource_type: draft.resource_type,
-            schema: draft.schema,
-            mutability: draft.mutability,
-            sensitivity: draft.sensitivity,
-            managed: draft.managed,
-            required_action: draft.required_action,
-            required_resource: draft.required_resource,
-            evidence_requirement: draft.evidence_requirement,
-            updated_by: actor.to_string(),
-            updated_at_ms: now_ms,
-        };
-        active.insert(draft.id.clone(), next.clone());
-
+        let next = ConfigRegistryEntry::from_draft(draft, prev.version + 1, actor, now_ms);
+        active.insert(next.id.clone(), next.clone());
         let record = ConfigRegistryHistoryRecord {
             entry: prev,
             superseded_at_ms: now_ms,
             superseded_by: actor.to_string(),
             change_reason: change_reason.into(),
         };
-        self.history
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(draft.id)
+        rw_write(&self.history)
+            .entry(next.id.clone())
             .or_default()
             .push(record);
         Ok(next)
@@ -339,29 +316,56 @@ impl ConfigRegistry {
         let draft_for_event = draft.clone();
         let previous = self.get_active(&id);
         let history_len = self.history(&id).len();
-        match self.supersede(auth, actor, ctx, draft, change_reason, now_ms) {
-            Ok(entry) => match emit_registry_event(
-                control,
-                Outcome::Allowed,
-                ACTION_SUPERSEDE,
-                &entry.id,
-                None,
-                registry_fields_for_entry(&entry),
-            ) {
-                Ok(()) => Ok(entry),
-                Err(err) => {
-                    if let Some(previous) = previous {
-                        self.rollback_supersede(previous, history_len);
+        let result = self.supersede(auth, actor, ctx, draft, change_reason, now_ms);
+        self.finish_controlled(control, ACTION_SUPERSEDE, &id, &draft_for_event, result, || {
+            if let Some(previous) = previous {
+                self.rollback_supersede(previous, history_len);
+            }
+        })
+    }
+
+    fn finish_controlled(
+        &self,
+        control: &ConfigRegistryControl<'_>,
+        action: &'static str,
+        id: &str,
+        draft: &ConfigRegistryDraft,
+        result: Result<ConfigRegistryEntry, RegistryError>,
+        rollback: impl FnOnce(),
+    ) -> Result<ConfigRegistryEntry, RegistryError> {
+        match result {
+            Ok(entry) => {
+                let fields = registry_fields(
+                    &entry.id,
+                    &entry.resource_type,
+                    entry.managed,
+                    entry.mutability,
+                    entry.schema.as_bytes(),
+                    Some(entry.version),
+                );
+                match emit_registry_event(control, Outcome::Allowed, action, &entry.id, None, fields) {
+                    Ok(()) => Ok(entry),
+                    Err(err) => {
+                        rollback();
+                        Err(err)
                     }
-                    Err(err)
                 }
-            },
-            Err(err @ RegistryError::Unauthorized { .. }) => {
-                emit_registry_denied(control, ACTION_SUPERSEDE, &id, &err, &draft_for_event);
-                Err(err)
             }
             Err(err) => {
-                emit_registry_error(control, ACTION_SUPERSEDE, &id, &err, &draft_for_event);
+                let outcome = if matches!(err, RegistryError::Unauthorized { .. }) {
+                    Outcome::Denied
+                } else {
+                    Outcome::Error
+                };
+                let fields = registry_fields(
+                    &draft.id,
+                    &draft.resource_type,
+                    draft.managed,
+                    draft.mutability,
+                    draft.schema.as_bytes(),
+                    None,
+                );
+                let _ = emit_registry_event(control, outcome, action, id, Some(err.to_string()), fields);
                 Err(err)
             }
         }
@@ -374,9 +378,8 @@ impl ConfigRegistry {
 
     /// All currently-active entries (id-sorted for deterministic output).
     pub fn list_active(&self) -> Vec<ConfigRegistryEntry> {
-        let map = match self.active.read() {
-            Ok(g) => g,
-            Err(_) => return Vec::new(),
+        let Ok(map) = self.active.read() else {
+            return Vec::new();
         };
         let mut out: Vec<ConfigRegistryEntry> = map.values().cloned().collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -401,73 +404,29 @@ impl ConfigRegistry {
         &self,
         entry: ConfigRegistryEntry,
     ) -> Result<(), RegistryError> {
-        let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
+        let mut active = rw_write(&self.active);
         if let Some(existing) = active.get(&entry.id) {
-            if existing == &entry {
-                return Ok(());
-            }
-            return Err(RegistryError::AlreadyRegistered(entry.id));
+            return if existing == &entry {
+                Ok(())
+            } else {
+                Err(RegistryError::AlreadyRegistered(entry.id))
+            };
         }
         active.insert(entry.id.clone(), entry);
         Ok(())
     }
 
     fn rollback_register(&self, id: &str) {
-        self.active
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+        rw_write(&self.active).remove(id);
     }
 
     fn rollback_supersede(&self, previous: ConfigRegistryEntry, history_len: usize) {
         let id = previous.id.clone();
-        self.active
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.clone(), previous);
-        if let Some(records) = self
-            .history
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&id)
-        {
+        rw_write(&self.active).insert(id.clone(), previous);
+        if let Some(records) = rw_write(&self.history).get_mut(&id) {
             records.truncate(history_len);
         }
     }
-}
-
-fn emit_registry_denied(
-    control: &ConfigRegistryControl<'_>,
-    action: &'static str,
-    id: &str,
-    err: &RegistryError,
-    draft: &ConfigRegistryDraft,
-) {
-    let _ = emit_registry_event(
-        control,
-        Outcome::Denied,
-        action,
-        id,
-        Some(err.to_string()),
-        registry_fields_for_draft(draft),
-    );
-}
-
-fn emit_registry_error(
-    control: &ConfigRegistryControl<'_>,
-    action: &'static str,
-    id: &str,
-    err: &RegistryError,
-    draft: &ConfigRegistryDraft,
-) {
-    let _ = emit_registry_event(
-        control,
-        Outcome::Error,
-        action,
-        id,
-        Some(err.to_string()),
-        registry_fields_for_draft(draft),
-    );
 }
 
 fn emit_registry_event(
@@ -496,133 +455,75 @@ fn emit_registry_event(
     }
 }
 
-fn registry_fields_for_entry(entry: &ConfigRegistryEntry) -> HashMap<String, ControlSensitivity> {
-    let mut fields = registry_common_fields(
-        &entry.id,
-        &entry.resource_type,
-        entry.managed,
-        entry.mutability,
-    );
-    fields.insert(
-        "payload".to_string(),
-        registry_payload_sensitivity(&entry.resource_type, entry.schema.as_bytes()),
-    );
-    fields.insert(
-        "version".to_string(),
-        ControlSensitivity::raw(entry.version.to_string()),
-    );
-    fields
-}
-
-fn registry_fields_for_draft(draft: &ConfigRegistryDraft) -> HashMap<String, ControlSensitivity> {
-    let mut fields = registry_common_fields(
-        &draft.id,
-        &draft.resource_type,
-        draft.managed,
-        draft.mutability,
-    );
-    fields.insert(
-        "payload".to_string(),
-        registry_payload_sensitivity(&draft.resource_type, draft.schema.as_bytes()),
-    );
-    fields
-}
-
-fn registry_common_fields(
+fn registry_fields(
     id: &str,
     resource_type: &str,
     managed: bool,
     mutability: Mutability,
+    payload: &[u8],
+    version: Option<u64>,
 ) -> HashMap<String, ControlSensitivity> {
-    let mut fields = HashMap::new();
-    fields.insert("id".to_string(), ControlSensitivity::raw(id));
-    fields.insert(
-        "resource_type".to_string(),
-        ControlSensitivity::raw(resource_type),
-    );
-    fields.insert(
-        "managed".to_string(),
-        ControlSensitivity::raw(managed.to_string()),
-    );
-    fields.insert(
-        "mutability".to_string(),
-        ControlSensitivity::raw(mutability_label(mutability)),
-    );
-    fields
-}
-
-fn registry_payload_sensitivity(resource_type: &str, payload: &[u8]) -> ControlSensitivity {
-    if registry_payload_raw_allowed(resource_type) {
+    let mutability_str = match mutability {
+        Mutability::Immutable => "immutable",
+        Mutability::MutableViaGovernance => "mutable_via_governance",
+    };
+    let payload_val = if matches!(resource_type, "audit_surface") {
         ControlSensitivity::raw(String::from_utf8_lossy(payload).into_owned())
     } else {
         ControlSensitivity::hashed(payload)
+    };
+    let mut fields = HashMap::from([
+        ("id".to_string(), ControlSensitivity::raw(id)),
+        ("resource_type".to_string(), ControlSensitivity::raw(resource_type)),
+        ("managed".to_string(), ControlSensitivity::raw(managed.to_string())),
+        ("mutability".to_string(), ControlSensitivity::raw(mutability_str)),
+        ("payload".to_string(), payload_val),
+    ]);
+    if let Some(v) = version {
+        fields.insert("version".to_string(), ControlSensitivity::raw(v.to_string()));
     }
-}
-
-fn registry_payload_raw_allowed(resource_type: &str) -> bool {
-    matches!(resource_type, "audit_surface")
-}
-
-fn mutability_label(mutability: Mutability) -> &'static str {
-    match mutability {
-        Mutability::Immutable => "immutable",
-        Mutability::MutableViaGovernance => "mutable_via_governance",
-    }
+    fields
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::policies::Policy;
+    use crate::auth::store::PrincipalRef;
     use crate::auth::{AuthConfig, Role};
 
-    fn store_with_admin() -> (std::sync::Arc<AuthStore>, UserId) {
-        let store = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
-        store.create_user("ops", "p", Role::Admin).unwrap();
-        let uid = UserId::platform("ops");
-        (store, uid)
+    struct Fixture {
+        store: std::sync::Arc<AuthStore>,
+        uid: UserId,
+        reg: ConfigRegistry,
+    }
+
+    impl Fixture {
+        fn allowed() -> Self {
+            let store = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
+            store.create_user("ops", "p", Role::Admin).unwrap();
+            let uid = UserId::platform("ops");
+            let f = Self { store, uid, reg: ConfigRegistry::new() };
+            f.attach_registry_policy("p-allow", "allow");
+            f
+        }
+
+        fn attach_registry_policy(&self, id: &str, effect: &str) {
+            let json = format!(
+                r#"{{"id":"{id}","version":1,"statements":[{{"effect":"{effect}","actions":["red.registry:*"],"resources":["registry:*"]}}]}}"#
+            );
+            self.store.put_policy(Policy::from_json_str(&json).unwrap()).unwrap();
+            self.store.attach_policy(PrincipalRef::User(self.uid.clone()), id).unwrap();
+        }
     }
 
     fn ctx() -> EvalContext {
         EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_000,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         }
-    }
-
-    fn allow_all_registry(id: &str) -> Policy {
-        Policy::from_json_str(&format!(
-            r#"{{
-                "id": "{id}",
-                "version": 1,
-                "statements": [{{
-                    "effect": "allow",
-                    "actions": ["red.registry:*"],
-                    "resources": ["registry:*"]
-                }}]
-            }}"#
-        ))
-        .unwrap()
-    }
-
-    fn deny_all_registry(id: &str) -> Policy {
-        Policy::from_json_str(&format!(
-            r#"{{
-                "id": "{id}",
-                "version": 1,
-                "statements": [{{
-                    "effect": "deny",
-                    "actions": ["red.registry:*"],
-                    "resources": ["registry:*"]
-                }}]
-            }}"#
-        ))
-        .unwrap()
     }
 
     fn sample_draft(id: &str) -> ConfigRegistryDraft {
@@ -641,96 +542,49 @@ mod tests {
 
     #[test]
     fn register_then_get_active_returns_v1() {
-        let (store, uid) = store_with_admin();
-        store.put_policy(allow_all_registry("p-allow")).unwrap();
-        store
-            .attach_policy(
-                super::super::store::PrincipalRef::User(uid.clone()),
-                "p-allow",
-            )
-            .unwrap();
-        let reg = ConfigRegistry::new();
-
-        let entry = reg
-            .register(
-                &store,
-                &uid,
-                &ctx(),
-                sample_draft("red.config.audit.enabled"),
-                1_000,
-            )
+        let f = Fixture::allowed();
+        let entry = f
+            .reg
+            .register(&f.store, &f.uid, &ctx(), sample_draft("red.config.audit.enabled"), 1_000)
             .expect("register");
         assert_eq!(entry.version, 1);
-
-        let got = reg.get_active("red.config.audit.enabled").unwrap();
-        assert_eq!(got, entry);
-        assert!(reg.history("red.config.audit.enabled").is_empty());
+        assert_eq!(f.reg.get_active("red.config.audit.enabled").unwrap(), entry);
+        assert!(f.reg.history("red.config.audit.enabled").is_empty());
     }
 
     #[test]
     fn supersede_promotes_v2_and_records_history() {
-        let (store, uid) = store_with_admin();
-        store.put_policy(allow_all_registry("p-allow")).unwrap();
-        store
-            .attach_policy(
-                super::super::store::PrincipalRef::User(uid.clone()),
-                "p-allow",
-            )
-            .unwrap();
-        let reg = ConfigRegistry::new();
-
-        let v1 = reg
-            .register(&store, &uid, &ctx(), sample_draft("k"), 1_000)
-            .unwrap();
+        let f = Fixture::allowed();
+        let v1 = f.reg.register(&f.store, &f.uid, &ctx(), sample_draft("k"), 1_000).unwrap();
         let mut next = sample_draft("k");
         next.schema = "string-v2".into();
-        let v2 = reg
-            .supersede(&store, &uid, &ctx(), next, "tightened schema", 2_000)
+        let v2 = f
+            .reg
+            .supersede(&f.store, &f.uid, &ctx(), next, "tightened schema", 2_000)
             .unwrap();
         assert_eq!(v2.version, 2);
-        assert_eq!(reg.get_active("k").unwrap(), v2);
+        assert_eq!(f.reg.get_active("k").unwrap(), v2);
 
-        let hist = reg.history("k");
+        let hist = f.reg.history("k");
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0].entry, v1);
         assert_eq!(hist[0].superseded_at_ms, 2_000);
-        assert_eq!(hist[0].superseded_by, uid.to_string());
+        assert_eq!(hist[0].superseded_by, f.uid.to_string());
         assert_eq!(hist[0].change_reason, "tightened schema");
     }
 
     #[test]
     fn explicit_deny_blocks_mutation_even_for_admin() {
-        let (store, uid) = store_with_admin();
-        store.put_policy(allow_all_registry("p-allow")).unwrap();
-        store.put_policy(deny_all_registry("p-deny")).unwrap();
-        store
-            .attach_policy(
-                super::super::store::PrincipalRef::User(uid.clone()),
-                "p-allow",
-            )
-            .unwrap();
-        store
-            .attach_policy(
-                super::super::store::PrincipalRef::User(uid.clone()),
-                "p-deny",
-            )
-            .unwrap();
-        let reg = ConfigRegistry::new();
-
-        let err = reg
-            .register(&store, &uid, &ctx(), sample_draft("k"), 1_000)
-            .unwrap_err();
-        assert!(
-            matches!(err, RegistryError::Unauthorized { .. }),
-            "got {err:?}"
-        );
-        assert!(reg.get_active("k").is_none());
+        let f = Fixture::allowed();
+        f.attach_registry_policy("p-deny", "deny");
+        let err = f.reg.register(&f.store, &f.uid, &ctx(), sample_draft("k"), 1_000).unwrap_err();
+        assert!(matches!(err, RegistryError::Unauthorized { .. }), "got {err:?}");
+        assert!(f.reg.get_active("k").is_none());
     }
 
     #[test]
     fn ordinary_user_without_registry_policy_is_denied() {
-        // Non-admin principal, no policy granting `red.registry:*` →
-        // policy-first DefaultDeny rejects the mutation.
+        // Non-admin principal, no policy granting `red.registry:*` → policy-first DefaultDeny rejects the mutation.
         let store = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
         store.create_user("alice", "p", Role::Write).unwrap();
         let uid = UserId::platform("alice");
@@ -743,68 +597,34 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        let mut c = ctx();
-        c.principal_is_admin_role = false;
-        let reg = ConfigRegistry::new();
-        let err = reg
+        let c = EvalContext { principal_is_admin_role: false, ..ctx() };
+        let err = ConfigRegistry::new()
             .register(&store, &uid, &c, sample_draft("k"), 1_000)
             .unwrap_err();
-        assert!(
-            matches!(err, RegistryError::Unauthorized { .. }),
-            "got {err:?}"
-        );
+        assert!(matches!(err, RegistryError::Unauthorized { .. }), "got {err:?}");
     }
 
     #[test]
     fn immutable_entries_reject_supersede() {
-        let (store, uid) = store_with_admin();
-        store.put_policy(allow_all_registry("p-allow")).unwrap();
-        store
-            .attach_policy(
-                super::super::store::PrincipalRef::User(uid.clone()),
-                "p-allow",
-            )
-            .unwrap();
-        let reg = ConfigRegistry::new();
-
+        let f = Fixture::allowed();
         let mut draft = sample_draft("k");
         draft.mutability = Mutability::Immutable;
-        reg.register(&store, &uid, &ctx(), draft, 1_000).unwrap();
+        f.reg.register(&f.store, &f.uid, &ctx(), draft, 1_000).unwrap();
 
-        let err = reg
-            .supersede(
-                &store,
-                &uid,
-                &ctx(),
-                sample_draft("k"),
-                "should fail",
-                2_000,
-            )
+        let err = f
+            .reg
+            .supersede(&f.store, &f.uid, &ctx(), sample_draft("k"), "should fail", 2_000)
             .unwrap_err();
         assert!(matches!(err, RegistryError::Immutable(_)), "got {err:?}");
-        assert_eq!(reg.get_active("k").unwrap().version, 1);
-        assert!(reg.history("k").is_empty());
+        assert_eq!(f.reg.get_active("k").unwrap().version, 1);
+        assert!(f.reg.history("k").is_empty());
     }
 
     #[test]
     fn register_twice_is_already_registered() {
-        let (store, uid) = store_with_admin();
-        store.put_policy(allow_all_registry("p-allow")).unwrap();
-        store
-            .attach_policy(
-                super::super::store::PrincipalRef::User(uid.clone()),
-                "p-allow",
-            )
-            .unwrap();
-        let reg = ConfigRegistry::new();
-        reg.register(&store, &uid, &ctx(), sample_draft("k"), 1_000)
-            .unwrap();
-        let err = reg
-            .register(&store, &uid, &ctx(), sample_draft("k"), 1_500)
-            .unwrap_err();
-        assert!(
-            matches!(err, RegistryError::AlreadyRegistered(_)),
-            "got {err:?}"
-        );
+        let f = Fixture::allowed();
+        f.reg.register(&f.store, &f.uid, &ctx(), sample_draft("k"), 1_000).unwrap();
+        let err = f.reg.register(&f.store, &f.uid, &ctx(), sample_draft("k"), 1_500).unwrap_err();
+        assert!(matches!(err, RegistryError::AlreadyRegistered(_)), "got {err:?}");
     }
 }

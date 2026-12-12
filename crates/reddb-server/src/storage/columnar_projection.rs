@@ -748,28 +748,13 @@ mod tests {
     const KEY: [u8; 32] = [7u8; 32];
 
     fn schema() -> ProjectionSchema {
-        ProjectionSchema::new(vec![
-            ProjectionColumn {
-                column_id: 0,
-                data_type: DataType::Timestamp,
-            },
-            ProjectionColumn {
-                column_id: 1,
-                data_type: DataType::Integer,
-            },
-            ProjectionColumn {
-                column_id: 2,
-                data_type: DataType::Float,
-            },
-            ProjectionColumn {
-                column_id: 3,
-                data_type: DataType::Boolean,
-            },
-            ProjectionColumn {
-                column_id: 4,
-                data_type: DataType::Text,
-            },
-        ])
+        ProjectionSchema::new(
+            [DataType::Timestamp, DataType::Integer, DataType::Float, DataType::Boolean, DataType::Text]
+                .into_iter()
+                .enumerate()
+                .map(|(i, data_type)| ProjectionColumn { column_id: i as u32, data_type })
+                .collect(),
+        )
     }
 
     fn row(i: i64) -> Row {
@@ -783,67 +768,28 @@ mod tests {
     }
 
     fn full_type_schema_and_row(seed: u8) -> (ProjectionSchema, Row) {
-        let types_and_values = vec![
+        let pairs = vec![
             (DataType::Nullable, Value::Null),
             (DataType::Integer, Value::Integer(i64::MIN + seed as i64)),
-            (
-                DataType::UnsignedInteger,
-                Value::UnsignedInteger(u64::MAX - seed as u64),
-            ),
-            (
-                DataType::Float,
-                Value::Float(f64::from_bits(0x4009_21fb_5444_2d18)),
-            ),
+            (DataType::UnsignedInteger, Value::UnsignedInteger(u64::MAX - seed as u64)),
+            (DataType::Float, Value::Float(f64::from_bits(0x4009_21fb_5444_2d18))),
             (DataType::Text, Value::Text(format!("text-{seed}").into())),
             (DataType::Blob, Value::Blob(vec![0, seed, 255])),
             (DataType::Boolean, Value::Boolean(seed % 2 == 0)),
-            (
-                DataType::Timestamp,
-                Value::Timestamp(-1_700_000_000 + seed as i64),
-            ),
+            (DataType::Timestamp, Value::Timestamp(-1_700_000_000 + seed as i64)),
             (DataType::Duration, Value::Duration(-42 + seed as i64)),
-            (
-                DataType::IpAddr,
-                Value::IpAddr(IpAddr::V6(Ipv6Addr::new(
-                    0x2606,
-                    0x4700,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    seed as u16,
-                ))),
-            ),
+            (DataType::IpAddr, Value::IpAddr(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, seed as u16)))),
             (DataType::MacAddr, Value::MacAddr([0, 1, 2, 3, 4, seed])),
-            (
-                DataType::Vector,
-                Value::Vector(vec![1.25, -2.5, seed as f32]),
-            ),
-            (
-                DataType::Json,
-                Value::Json(format!(r#"{{"seed":{seed}}}"#).into_bytes()),
-            ),
+            (DataType::Vector, Value::Vector(vec![1.25, -2.5, seed as f32])),
+            (DataType::Json, Value::Json(format!(r#"{{"seed":{seed}}}"#).into_bytes())),
             (DataType::Uuid, Value::Uuid([seed; 16])),
             (DataType::NodeRef, Value::NodeRef(format!("node-{seed}"))),
             (DataType::EdgeRef, Value::EdgeRef(format!("edge-{seed}"))),
-            (
-                DataType::VectorRef,
-                Value::VectorRef(format!("vectors-{seed}").into(), 99),
-            ),
-            (
-                DataType::RowRef,
-                Value::RowRef(format!("table-{seed}").into(), 100),
-            ),
+            (DataType::VectorRef, Value::VectorRef(format!("vectors-{seed}").into(), 99)),
+            (DataType::RowRef, Value::RowRef(format!("table-{seed}").into(), 100)),
             (DataType::Color, Value::Color([seed, 2, 3])),
-            (
-                DataType::Email,
-                Value::Email(format!("u{seed}@example.com")),
-            ),
-            (
-                DataType::Url,
-                Value::Url(format!("https://example.com/{seed}")),
-            ),
+            (DataType::Email, Value::Email(format!("u{seed}@example.com"))),
+            (DataType::Url, Value::Url(format!("https://example.com/{seed}"))),
             (DataType::Phone, Value::Phone(55_119_000_0000 + seed as u64)),
             (DataType::Semver, Value::Semver(1_002_003 + seed as u32)),
             (DataType::Cidr, Value::Cidr(0x0a00_0000 + seed as u32, 24)),
@@ -851,89 +797,37 @@ mod tests {
             (DataType::Time, Value::Time(86_399_000 - seed as u32)),
             (DataType::Decimal, Value::Decimal(-123_456 + seed as i64)),
             (DataType::Enum, Value::EnumValue(seed)),
-            (
-                DataType::Array,
-                Value::Array(vec![
-                    Value::Integer(seed as i64),
-                    Value::Text("nested".into()),
-                ]),
-            ),
-            (
-                DataType::TimestampMs,
-                Value::TimestampMs(1_700_000_000_000 + seed as i64),
-            ),
-            (
-                DataType::Ipv4,
-                Value::Ipv4(u32::from(Ipv4Addr::new(192, 0, 2, seed))),
-            ),
+            (DataType::Array, Value::Array(vec![Value::Integer(seed as i64), Value::Text("nested".into())])),
+            (DataType::TimestampMs, Value::TimestampMs(1_700_000_000_000 + seed as i64)),
+            (DataType::Ipv4, Value::Ipv4(u32::from(Ipv4Addr::new(192, 0, 2, seed)))),
             (DataType::Ipv6, Value::Ipv6(Ipv6Addr::LOCALHOST.octets())),
-            (
-                DataType::Subnet,
-                Value::Subnet(0xc000_0200 + seed as u32, 0xffff_ff00),
-            ),
+            (DataType::Subnet, Value::Subnet(0xc000_0200 + seed as u32, 0xffff_ff00)),
             (DataType::Port, Value::Port(8000 + seed as u16)),
-            (
-                DataType::Latitude,
-                Value::Latitude(-23_550_000 + seed as i32),
-            ),
-            (
-                DataType::Longitude,
-                Value::Longitude(-46_633_000 + seed as i32),
-            ),
-            (
-                DataType::GeoPoint,
-                Value::GeoPoint(-23_550_000, -46_633_000 + seed as i32),
-            ),
+            (DataType::Latitude, Value::Latitude(-23_550_000 + seed as i32)),
+            (DataType::Longitude, Value::Longitude(-46_633_000 + seed as i32)),
+            (DataType::GeoPoint, Value::GeoPoint(-23_550_000, -46_633_000 + seed as i32)),
             (DataType::Country2, Value::Country2(*b"BR")),
             (DataType::Country3, Value::Country3(*b"BRA")),
             (DataType::Lang2, Value::Lang2(*b"pt")),
             (DataType::Lang5, Value::Lang5(*b"pt-BR")),
             (DataType::Currency, Value::Currency(*b"BRL")),
-            (
-                DataType::AssetCode,
-                Value::AssetCode(format!("ASSET{seed}")),
-            ),
+            (DataType::AssetCode, Value::AssetCode(format!("ASSET{seed}"))),
             (DataType::Money, Value::money("BRL", -1_234_567 + seed as i64, 2)),
             (DataType::ColorAlpha, Value::ColorAlpha([seed, 2, 3, 4])),
             (DataType::BigInt, Value::BigInt(i64::MAX - seed as i64)),
-            (
-                DataType::KeyRef,
-                Value::key_ref(format!("kv-{seed}"), format!("key-{seed}")),
-            ),
-            (
-                DataType::DocRef,
-                Value::DocRef(format!("docs-{seed}").into(), 321),
-            ),
+            (DataType::KeyRef, Value::key_ref(format!("kv-{seed}"), format!("key-{seed}"))),
+            (DataType::DocRef, Value::DocRef(format!("docs-{seed}").into(), 321)),
             (DataType::TableRef, Value::TableRef(format!("table-{seed}"))),
             (DataType::PageRef, Value::PageRef(42 + seed as u32)),
             (DataType::Secret, Value::Secret(vec![seed, 7, 8, 9])),
-            (
-                DataType::Password,
-                Value::Password(format!("argon2id-hash-{seed}")),
-            ),
-            (
-                DataType::TextZstd,
-                Value::Text(format!("toast-text-{seed}").into()),
-            ),
+            (DataType::Password, Value::Password(format!("argon2id-hash-{seed}"))),
+            (DataType::TextZstd, Value::Text(format!("toast-text-{seed}").into())),
             (DataType::BlobZstd, Value::Blob(vec![9, 8, 7, seed])),
         ];
-
-        let columns = types_and_values
-            .iter()
-            .enumerate()
-            .map(|(idx, (data_type, _))| ProjectionColumn {
-                column_id: idx as u32,
-                data_type: *data_type,
-            })
-            .collect();
-        let row = types_and_values
-            .into_iter()
-            .map(|(_, value)| value)
-            .collect();
-        (ProjectionSchema::new(columns), row)
+        let cols = pairs.iter().enumerate().map(|(i, (dt, _))| ProjectionColumn { column_id: i as u32, data_type: *dt }).collect();
+        (ProjectionSchema::new(cols), pairs.into_iter().map(|(_, v)| v).collect())
     }
 
-    /// Fill a collection with rows at lsn = 1..=n.
     fn filled(n: i64) -> AppendOnlyCollection {
         let mut c = AppendOnlyCollection::new(schema());
         for i in 1..=n {
@@ -942,375 +836,128 @@ mod tests {
         c
     }
 
-    #[test]
-    fn write_path_never_dual_writes_columnar() {
-        // AC1: appending rows produces no columnar segments; only an explicit
-        // checkpoint emit does.
-        let collection = filled(10);
-        let projection = ColumnarProjection::new(schema(), KEY);
-        assert_eq!(projection.manifest().segments().len(), 0);
-        assert_eq!(projection.manifest().last_materialized_lsn(), 0);
-        // The collection scan still returns everything via the row path.
-        assert_eq!(collection.row_scan(collection.latest_lsn()).len(), 10);
+    fn emit(n: i64, upto: u64) -> (AppendOnlyCollection, ColumnarProjection, EmitOutcome) {
+        let c = filled(n);
+        let mut p = ColumnarProjection::new(schema(), KEY);
+        let out = p.emit_at_checkpoint(&c, upto, TranscodeBudget::default()).expect("emit");
+        (c, p, out)
     }
 
     #[test]
-    fn equivalence_oracle_scan_matches_row_scan() {
-        // AC2: projection scan == row scan under the same pinned snapshot.
-        let collection = filled(500);
-        let mut projection = ColumnarProjection::new(schema(), KEY);
-        projection
-            .emit_at_checkpoint(&collection, 300, TranscodeBudget::default())
-            .expect("emit");
+    fn write_path_equivalence_freshness_and_as_of() {
+        let c0 = filled(10);
+        let p0 = ColumnarProjection::new(schema(), KEY);
+        assert_eq!((p0.manifest().segments().len(), p0.manifest().last_materialized_lsn()), (0, 0));
+        assert_eq!(c0.row_scan(c0.latest_lsn()).len(), 10);
 
-        let pinned = collection.latest_lsn();
-        let via_projection = projection
-            .analytical_scan(&collection, pinned)
-            .expect("scan");
-        let via_row = collection.row_scan(pinned);
+        let (c1, p1, out) = emit(500, 300);
+        assert!(out.segments_emitted >= 1 && p1.manifest().last_materialized_lsn() == 300);
+        assert_eq!(p1.analytical_scan(&c1, 300).unwrap(), c1.row_scan(300));
+        let pinned = c1.latest_lsn();
+        let scan = p1.analytical_scan(&c1, pinned).unwrap();
+        assert_eq!(scan.len(), 500);
+        assert_eq!(scan, c1.row_scan(pinned));
 
-        assert_eq!(via_projection.len(), 500);
-        assert_eq!(
-            via_projection, via_row,
-            "projection scan must equal row scan"
-        );
-    }
+        let (mut c2, p2, _) = emit(100, 100);
+        c2.append(101, row(101)).unwrap();
+        let fresh = p2.analytical_scan(&c2, 101).unwrap();
+        assert_eq!(fresh.len(), 101);
+        assert_eq!(fresh.last().unwrap(), &row(101));
+        assert_eq!(p2.manifest().last_materialized_lsn(), 100);
 
-    #[test]
-    fn columnar_segments_are_actually_exercised() {
-        // Guard: the equivalence must come from a real columnar decode, not an
-        // empty projection that falls entirely through the row tail.
-        let collection = filled(300);
-        let mut projection = ColumnarProjection::new(schema(), KEY);
-        let outcome = projection
-            .emit_at_checkpoint(&collection, 300, TranscodeBudget::default())
-            .expect("emit");
-        assert!(outcome.segments_emitted >= 1);
-        assert_eq!(projection.manifest().last_materialized_lsn(), 300);
-        // Scanning exactly at the materialized ceiling uses only columnar rows.
-        let scan = projection.analytical_scan(&collection, 300).expect("scan");
-        assert_eq!(scan, collection.row_scan(300));
+        let (c3, p3, _) = emit(200, 200);
+        for pin in [1u64, 57, 150, 200] {
+            let s = p3.analytical_scan(&c3, pin).unwrap();
+            assert_eq!(s.len(), pin as usize);
+            assert_eq!(s, c3.row_scan(pin));
+        }
+
+        let c4 = filled(300);
+        let mut p4 = ColumnarProjection::new(schema(), KEY);
+        p4.emit_at_checkpoint(&c4, 300, TranscodeBudget { max_rows: u64::MAX, segment_rows: 100, size_floor_rows: 1 }).unwrap();
+        p4.segments.remove(0);
+        p4.manifest.segments.remove(0);
+        assert_eq!(p4.analytical_scan(&c4, 250).unwrap(), c4.row_scan(250));
     }
 
     #[test]
     fn full_value_type_set_round_trips_through_columnar_projection() {
         let (schema, first) = full_type_schema_and_row(1);
         let (_, second) = full_type_schema_and_row(2);
-        let mut collection = AppendOnlyCollection::new(schema.clone());
-        collection.append(1, first).expect("append first");
-        collection.append(2, second).expect("append second");
-
-        let mut projection = ColumnarProjection::new(schema, KEY);
-        let outcome = projection
-            .emit_at_checkpoint(&collection, 2, TranscodeBudget::default())
-            .expect("emit");
-        assert_eq!(outcome.rows_materialized, 2);
-        assert_eq!(outcome.rows_deferred, 0);
-
-        let via_projection = projection.analytical_scan(&collection, 2).expect("scan");
-        let via_row = collection.row_scan(2);
-        assert_eq!(
-            via_projection, via_row,
-            "every storable value type must round-trip without coercion or loss"
-        );
+        let mut c = AppendOnlyCollection::new(schema.clone());
+        c.append(1, first).unwrap();
+        c.append(2, second).unwrap();
+        let mut p = ColumnarProjection::new(schema, KEY);
+        let out = p.emit_at_checkpoint(&c, 2, TranscodeBudget::default()).unwrap();
+        assert_eq!((out.rows_materialized, out.rows_deferred), (2, 0));
+        assert_eq!(p.analytical_scan(&c, 2).unwrap(), c.row_scan(2));
     }
 
     #[test]
-    fn freshness_row_after_checkpoint_is_immediately_visible() {
-        // AC3: a row inserted after the last checkpoint is visible to the
-        // analytical scan with no re-materialization — one consistency class.
-        let mut collection = filled(100);
-        let mut projection = ColumnarProjection::new(schema(), KEY);
-        projection
-            .emit_at_checkpoint(&collection, 100, TranscodeBudget::default())
-            .expect("emit");
-        assert_eq!(projection.manifest().last_materialized_lsn(), 100);
-
-        // Commit one more row *after* the checkpoint.
-        collection.append(101, row(101)).expect("append fresh");
-
-        let scan = projection.analytical_scan(&collection, 101).expect("scan");
-        assert_eq!(scan.len(), 101, "fresh row must be visible immediately");
-        assert_eq!(scan.last().cloned().unwrap(), row(101));
-        // And the projection was NOT re-materialized to make it visible.
-        assert_eq!(projection.manifest().last_materialized_lsn(), 100);
-    }
-
-    #[test]
-    fn as_of_composes_by_pinning_a_historical_lsn() {
-        // AC (ADR §4): AS OF is just a historical pin.
-        let collection = filled(200);
-        let mut projection = ColumnarProjection::new(schema(), KEY);
-        projection
-            .emit_at_checkpoint(&collection, 200, TranscodeBudget::default())
-            .expect("emit");
-
-        for pin in [1u64, 57, 150, 200] {
-            let via_projection = projection.analytical_scan(&collection, pin).expect("scan");
-            assert_eq!(
-                via_projection,
-                collection.row_scan(pin),
-                "AS OF {pin} must match row scan"
-            );
-            assert_eq!(via_projection.len(), pin as usize);
-        }
-    }
-
-    #[test]
-    fn historical_pin_before_projection_coverage_falls_back_to_row_path() {
-        // Issue #1770: a projection can retain only newer columnar coverage.
-        // An AS OF pin whose visible history starts before that coverage must
-        // answer from the row/time-travel path rather than returning only the
-        // retained columnar suffix plus tail.
-        let collection = filled(300);
-        let mut projection = ColumnarProjection::new(schema(), KEY);
-        projection
-            .emit_at_checkpoint(
-                &collection,
-                300,
-                TranscodeBudget {
-                    max_rows: u64::MAX,
-                    segment_rows: 100,
-                    size_floor_rows: 1,
-                },
-            )
-            .expect("emit segmented projection");
-
-        projection.segments.remove(0);
-        projection.manifest.segments.remove(0);
-
-        let pinned = 250;
-        let via_projection = projection
-            .analytical_scan(&collection, pinned)
-            .expect("historical scan");
-        let via_row = collection.row_scan(pinned);
-
-        assert_eq!(
-            via_projection, via_row,
-            "historical AS OF must not drop rows older than projection coverage"
-        );
-    }
-
-    #[test]
-    fn manifest_entries_are_derived_and_checksummed_and_enveloped() {
-        // AC4: entries marked derived; chunks carry checksums + crypto envelope.
-        let collection = filled(50);
-        let mut projection = ColumnarProjection::new(schema(), KEY);
-        projection
-            .emit_at_checkpoint(&collection, 50, TranscodeBudget::default())
-            .expect("emit");
-
-        let manifest = projection.manifest();
-        assert!(manifest.all_derived());
-        assert_eq!(
-            manifest.durable_entries().count(),
-            0,
-            "derived → backup skips"
-        );
-        for entry in manifest.segments() {
-            assert!(entry.derived);
-            assert_ne!(entry.sealed_crc32, 0);
-        }
-
-        // The stored bytes are the crypto envelope, not the raw RDCC frame:
-        // a wrong key fails the GCM tag check (envelope is real).
-        let seg = &projection.segments[0];
+    fn manifest_envelope_tamper_and_repair() {
+        let (_c, p, _) = emit(50, 50);
+        let m = p.manifest();
+        assert!(m.all_derived() && m.durable_entries().count() == 0);
+        assert!(m.segments().iter().all(|e| e.derived && e.sealed_crc32 != 0));
         let wrong = ColumnarProjection::new(schema(), [9u8; 32]);
-        let err = wrong
-            .verify_and_decode_segment(seg, &mut Vec::new())
-            .expect_err("wrong key must fail");
-        assert!(matches!(err, ProjectionError::Envelope(_)));
-    }
+        assert!(matches!(wrong.verify_and_decode_segment(&p.segments[0], &mut Vec::new()), Err(ProjectionError::Envelope(_))));
 
-    #[test]
-    fn sealed_segment_tamper_is_rejected_by_checksum() {
-        let collection = filled(20);
-        let mut projection = ColumnarProjection::new(schema(), KEY);
-        projection
-            .emit_at_checkpoint(&collection, 20, TranscodeBudget::default())
-            .expect("emit");
-        // Flip a byte in the sealed segment; the manifest crc must catch it.
-        let mut tampered = projection.segments[0].clone();
+        let mut tampered = p.segments[0].clone();
         tampered.sealed[0] ^= 0xFF;
-        let err = projection
-            .verify_and_decode_segment(&tampered, &mut Vec::new())
-            .expect_err("tamper must be rejected");
-        assert_eq!(
-            err,
-            ProjectionError::CorruptSegment("sealed checksum mismatch")
-        );
+        assert_eq!(p.verify_and_decode_segment(&tampered, &mut Vec::new()).unwrap_err(), ProjectionError::CorruptSegment("sealed checksum mismatch"));
+
+        let (c, mut p, _) = emit(300, 300);
+        let before = p.analytical_scan(&c, 300).unwrap();
+        p.drop_projection();
+        assert!(p.manifest().segments().is_empty());
+        assert_eq!(p.analytical_scan(&c, 300).unwrap(), c.row_scan(300));
+        p.emit_at_checkpoint(&c, 300, TranscodeBudget::default()).unwrap();
+        assert_eq!(p.analytical_scan(&c, 300).unwrap(), before);
+
+        p.segments.clear();
+        assert_eq!(p.repairing_analytical_scan(&c, 300, TranscodeBudget::default()).unwrap(), c.row_scan(300));
+        assert!(!p.manifest().segments().is_empty() && !p.segments.is_empty());
+
+        let (c2, mut p2, _) = emit(20, 20);
+        let orig_id = p2.manifest().segments()[0].segment_id;
+        p2.segments[0].sealed[0] ^= 0xFF;
+        assert_eq!(p2.repairing_analytical_scan(&c2, 20, TranscodeBudget::default()).unwrap(), c2.row_scan(20));
+        assert_ne!(p2.manifest().segments()[0].segment_id, orig_id);
     }
 
     #[test]
-    fn transcoding_budget_completes_and_defers() {
-        // AC5: checkpoint completes even when the budget is exhausted;
-        // deferred rows are picked up by the next checkpoint.
-        let collection = filled(1000);
-        let mut projection = ColumnarProjection::new(schema(), KEY);
-
-        let budget = TranscodeBudget {
-            max_rows: 400,
-            segment_rows: 128,
-            size_floor_rows: 1,
-        };
-        let first = projection
-            .emit_at_checkpoint(&collection, 1000, budget)
-            .expect("first checkpoint");
-        assert!(first.budget_exhausted);
-        assert_eq!(first.rows_materialized, 400);
-        assert_eq!(first.rows_deferred, 600);
-        assert_eq!(projection.manifest().last_materialized_lsn(), 400);
-
-        // Even mid-budget, the scan is still complete and correct: the deferred
-        // tail is served by the row path.
-        let mid = projection.analytical_scan(&collection, 1000).expect("scan");
-        assert_eq!(mid, collection.row_scan(1000));
-        assert_eq!(mid.len(), 1000);
-
-        // Each subsequent checkpoint transcodes another budget's worth; the
-        // deferred tail shrinks monotonically until it is drained. Every round
-        // completes, and the scan stays correct throughout.
+    fn budget_deferral_size_floor_and_input_validation() {
+        let c = filled(1000);
+        let mut p = ColumnarProjection::new(schema(), KEY);
+        let budget = TranscodeBudget { max_rows: 400, segment_rows: 128, size_floor_rows: 1 };
+        let first = p.emit_at_checkpoint(&c, 1000, budget).unwrap();
+        assert!(first.budget_exhausted && first.rows_materialized == 400 && first.rows_deferred == 600);
+        assert_eq!(p.manifest().last_materialized_lsn(), 400);
+        assert_eq!(p.analytical_scan(&c, 1000).unwrap(), c.row_scan(1000));
         let mut rounds = 1;
         loop {
-            let out = projection
-                .emit_at_checkpoint(&collection, 1000, budget)
-                .expect("checkpoint");
+            let out = p.emit_at_checkpoint(&c, 1000, budget).unwrap();
             rounds += 1;
-            assert_eq!(
-                projection.analytical_scan(&collection, 1000).expect("scan"),
-                collection.row_scan(1000)
-            );
+            assert_eq!(p.analytical_scan(&c, 1000).unwrap(), c.row_scan(1000));
             if !out.budget_exhausted {
                 assert_eq!(out.rows_deferred, 0);
                 break;
             }
         }
-        // 1000 rows / 400 per round → 3 checkpoints total.
-        assert_eq!(rounds, 3);
-        assert_eq!(projection.manifest().last_materialized_lsn(), 1000);
+        assert_eq!((rounds, p.manifest().last_materialized_lsn()), (3, 1000));
 
-        let full = projection.analytical_scan(&collection, 1000).expect("scan");
-        assert_eq!(full, collection.row_scan(1000));
-    }
+        let tiny = filled(3);
+        let mut pt = ColumnarProjection::new(schema(), KEY);
+        let out = pt.emit_at_checkpoint(&tiny, 3, TranscodeBudget { max_rows: u64::MAX, segment_rows: 128, size_floor_rows: 10 }).unwrap();
+        assert!(out.floor_skipped && out.segments_emitted == 0 && pt.manifest().last_materialized_lsn() == 0);
+        assert_eq!(pt.analytical_scan(&tiny, 3).unwrap(), tiny.row_scan(3));
 
-    #[test]
-    fn size_floor_skips_tiny_materialization() {
-        // ADR §6: a tail below the floor is skipped, still fully visible.
-        let collection = filled(3);
-        let mut projection = ColumnarProjection::new(schema(), KEY);
-        let budget = TranscodeBudget {
-            max_rows: u64::MAX,
-            segment_rows: 128,
-            size_floor_rows: 10,
-        };
-        let outcome = projection
-            .emit_at_checkpoint(&collection, 3, budget)
-            .expect("emit");
-        assert!(outcome.floor_skipped);
-        assert_eq!(outcome.segments_emitted, 0);
-        assert_eq!(projection.manifest().last_materialized_lsn(), 0);
-        // Still correct: everything served by the row path.
-        assert_eq!(
-            projection.analytical_scan(&collection, 3).expect("scan"),
-            collection.row_scan(3)
-        );
-    }
-
-    #[test]
-    fn drop_and_rebuild_is_repair() {
-        // ADR §1: repair is regenerate, not restore.
-        let collection = filled(300);
-        let mut projection = ColumnarProjection::new(schema(), KEY);
-        projection
-            .emit_at_checkpoint(&collection, 300, TranscodeBudget::default())
-            .expect("emit");
-        let before = projection.analytical_scan(&collection, 300).expect("scan");
-
-        projection.drop_projection();
-        assert_eq!(projection.manifest().segments().len(), 0);
-        // Reads keep working while un-materialized (pure row tail).
-        assert_eq!(
-            projection.analytical_scan(&collection, 300).expect("scan"),
-            collection.row_scan(300)
-        );
-
-        // Rebuild from the row log → identical scan.
-        projection
-            .emit_at_checkpoint(&collection, 300, TranscodeBudget::default())
-            .expect("rebuild");
-        let after = projection.analytical_scan(&collection, 300).expect("scan");
-        assert_eq!(before, after);
-    }
-
-    #[test]
-    fn repairing_scan_rebuilds_after_projection_artifacts_are_deleted() {
-        let collection = filled(300);
-        let mut projection = ColumnarProjection::new(schema(), KEY);
-        projection
-            .emit_at_checkpoint(&collection, 300, TranscodeBudget::default())
-            .expect("emit");
-        assert!(!projection.segments.is_empty());
-
-        // Simulate a backup/restore or operator cleanup that preserves truth
-        // but omits the derived segment files.
-        projection.segments.clear();
-
-        let scan = projection
-            .repairing_analytical_scan(&collection, 300, TranscodeBudget::default())
-            .expect("repairing scan");
-
-        assert_eq!(scan, collection.row_scan(300));
-        assert!(!projection.manifest().segments().is_empty());
-        assert!(!projection.segments.is_empty());
-    }
-
-    #[test]
-    fn repairing_scan_rebuilds_after_projection_checksum_mismatch() {
-        let collection = filled(20);
-        let mut projection = ColumnarProjection::new(schema(), KEY);
-        projection
-            .emit_at_checkpoint(&collection, 20, TranscodeBudget::default())
-            .expect("emit");
-        let original_segment_id = projection.manifest().segments()[0].segment_id;
-
-        projection.segments[0].sealed[0] ^= 0xFF;
-
-        let scan = projection
-            .repairing_analytical_scan(&collection, 20, TranscodeBudget::default())
-            .expect("repairing scan");
-
-        assert_eq!(scan, collection.row_scan(20));
-        assert_ne!(
-            projection.manifest().segments()[0].segment_id,
-            original_segment_id,
-            "corrupt projection bytes must be replaced by a rebuilt segment"
-        );
-    }
-
-    #[test]
-    fn append_rejects_non_monotonic_lsn_and_bad_arity() {
         let mut c = AppendOnlyCollection::new(schema());
-        c.append(5, row(1)).expect("first");
-        assert!(matches!(
-            c.append(5, row(2)),
-            Err(ProjectionError::NonMonotonicLsn { .. })
-        ));
-        assert!(matches!(
-            c.append(6, vec![Value::Integer(1)]),
-            Err(ProjectionError::RowWidth { .. })
-        ));
-    }
+        c.append(5, row(1)).unwrap();
+        assert!(matches!(c.append(5, row(2)), Err(ProjectionError::NonMonotonicLsn { .. })));
+        assert!(matches!(c.append(6, vec![Value::Integer(1)]), Err(ProjectionError::RowWidth { .. })));
 
-    #[test]
-    fn mismatched_types_are_rejected() {
-        let s = ProjectionSchema::new(vec![ProjectionColumn {
-            column_id: 0,
-            data_type: DataType::Integer,
-        }]);
-        let mut c = AppendOnlyCollection::new(s);
-        assert!(matches!(
-            c.append(1, vec![Value::Text("x".into())]),
-            Err(ProjectionError::TypeMismatch { .. })
-        ));
+        let mut typed = AppendOnlyCollection::new(ProjectionSchema::new(vec![ProjectionColumn { column_id: 0, data_type: DataType::Integer }]));
+        assert!(matches!(typed.append(1, vec![Value::Text("x".into())]), Err(ProjectionError::TypeMismatch { .. })));
     }
 }

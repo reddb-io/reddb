@@ -20,39 +20,27 @@ pub(super) fn commits_snapshot(
     runtime: &RedDBRuntime,
     query: &TableQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let schema = Arc::new(
-        COMMIT_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::Commits.columns());
     let hash = hash_filter(query);
-    let range = if let Some(hash) = hash.clone() {
-        crate::application::vcs::LogRange {
-            to: Some(hash),
+    let range = hash.clone().map_or_else(
+        crate::application::vcs::LogRange::default,
+        |to| crate::application::vcs::LogRange {
+            to: Some(to),
             limit: Some(1),
             ..Default::default()
-        }
-    } else {
-        crate::application::vcs::LogRange::default()
-    };
+        },
+    );
+    let connection_id = if hash.is_some() { 0 } else { current_connection_id() };
     Ok(runtime
-        .vcs_log(crate::application::vcs::LogInput {
-            connection_id: if hash.is_some() {
-                0
-            } else {
-                current_connection_id()
-            },
-            range,
-        })?
+        .vcs_log(crate::application::vcs::LogInput { connection_id, range })?
         .into_iter()
         .map(|commit| {
-            UnifiedRecord::with_schema(
-                Arc::clone(&schema),
+            record(
+                &schema,
                 vec![
                     Value::text(commit.hash),
                     Value::UnsignedInteger(commit.root_xid),
-                    Value::Array(commit.parents.into_iter().map(Value::text).collect()),
+                    text_array(commit.parents),
                     Value::UnsignedInteger(commit.height),
                     Value::text(commit.author.name),
                     Value::text(commit.author.email),
@@ -60,7 +48,7 @@ pub(super) fn commits_snapshot(
                     Value::text(commit.committer.email),
                     Value::text(commit.message),
                     Value::TimestampMs(commit.timestamp_ms),
-                    commit.signature.map(Value::text).unwrap_or(Value::Null),
+                    opt_text(commit.signature),
                 ],
             )
         })
@@ -86,18 +74,13 @@ pub(super) fn refs_snapshot(
     runtime: &RedDBRuntime,
     prefix: Option<&str>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let schema = Arc::new(
-        REF_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::Branches.columns());
     Ok(runtime
         .vcs_list_refs(prefix)?
         .into_iter()
         .map(|reference| {
-            UnifiedRecord::with_schema(
-                Arc::clone(&schema),
+            record(
+                &schema,
                 vec![
                     Value::text(reference.name),
                     Value::text(ref_kind_name(reference.kind)),
@@ -110,12 +93,7 @@ pub(super) fn refs_snapshot(
 }
 
 pub(super) fn status_snapshot(runtime: &RedDBRuntime) -> RedDBResult<Vec<UnifiedRecord>> {
-    let schema = Arc::new(
-        STATUS_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::Status.columns());
     let connection_id = current_connection_id();
     let status = runtime.vcs_status(crate::application::vcs::StatusInput { connection_id })?;
     let isolation = runtime
@@ -123,46 +101,30 @@ pub(super) fn status_snapshot(runtime: &RedDBRuntime) -> RedDBResult<Vec<Unified
         .transaction_state
         .context(connection_id)
         .map(|ctx| ctx.isolation);
-    Ok(vec![UnifiedRecord::with_schema(
-        schema,
+    let effective_isolation = isolation.map(|level| match level {
+        crate::storage::transaction::IsolationLevel::ReadCommitted => "read_committed",
+        crate::storage::transaction::IsolationLevel::Serializable => "serializable",
+        _ => "snapshot_isolation",
+    });
+    Ok(vec![record(
+        &schema,
         vec![
             Value::UnsignedInteger(status.connection_id),
-            status.head_ref.map(Value::text).unwrap_or(Value::Null),
-            status.head_commit.map(Value::text).unwrap_or(Value::Null),
+            opt_text(status.head_ref),
+            opt_text(status.head_commit),
             Value::Boolean(status.detached),
             Value::UnsignedInteger(status.staged_changes as u64),
             Value::UnsignedInteger(status.working_changes as u64),
             Value::UnsignedInteger(status.unresolved_conflicts as u64),
-            status
-                .merge_state_id
-                .map(Value::text)
-                .unwrap_or(Value::Null),
-            isolation
-                .map(isolation_level_name)
-                .map(Value::text)
-                .unwrap_or(Value::Null),
-            isolation
-                .map(|level| match level {
-                    crate::storage::transaction::IsolationLevel::ReadCommitted => {
-                        Value::text("read_committed")
-                    }
-                    crate::storage::transaction::IsolationLevel::Serializable => {
-                        Value::text("serializable")
-                    }
-                    _ => Value::text("snapshot_isolation"),
-                })
-                .unwrap_or(Value::Null),
+            opt_text(status.merge_state_id),
+            opt_text(isolation.map(isolation_level_name)),
+            opt_text(effective_isolation),
         ],
     )])
 }
 
 pub(super) fn conflicts_snapshot(runtime: &RedDBRuntime) -> RedDBResult<Vec<UnifiedRecord>> {
-    let schema = Arc::new(
-        CONFLICT_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::Conflicts.columns());
     let status = runtime.vcs_status(crate::application::vcs::StatusInput {
         connection_id: current_connection_id(),
     })?;
@@ -173,8 +135,8 @@ pub(super) fn conflicts_snapshot(runtime: &RedDBRuntime) -> RedDBResult<Vec<Unif
         .vcs_conflicts_list(&merge_state_id)?
         .into_iter()
         .map(|conflict| {
-            UnifiedRecord::with_schema(
-                Arc::clone(&schema),
+            record(
+                &schema,
                 vec![
                     Value::text(conflict.id),
                     Value::text(conflict.collection),
@@ -182,13 +144,7 @@ pub(super) fn conflicts_snapshot(runtime: &RedDBRuntime) -> RedDBResult<Vec<Unif
                     json_value(conflict.base),
                     json_value(conflict.ours),
                     json_value(conflict.theirs),
-                    Value::Array(
-                        conflict
-                            .conflicting_paths
-                            .into_iter()
-                            .map(Value::text)
-                            .collect(),
-                    ),
+                    text_array(conflict.conflicting_paths),
                     Value::text(conflict.merge_state_id),
                 ],
             )
@@ -200,21 +156,11 @@ pub(super) fn versioned_snapshot(
     runtime: &RedDBRuntime,
     visible_collections: Option<&HashSet<String>>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let schema = Arc::new(
-        VERSIONED_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::Versioned.columns());
     Ok(runtime
         .vcs_list_versioned()?
         .into_iter()
         .filter(|collection| collection_is_visible(collection, visible_collections))
-        .map(|collection| {
-            UnifiedRecord::with_schema(
-                Arc::clone(&schema),
-                vec![Value::text(collection), Value::Boolean(true)],
-            )
-        })
+        .map(|collection| record(&schema, vec![Value::text(collection), Value::Boolean(true)]))
         .collect())
 }

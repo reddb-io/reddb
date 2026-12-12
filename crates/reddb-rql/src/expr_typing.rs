@@ -29,7 +29,7 @@
 //! representation.
 
 use crate::ast::{BinOp, Expr, FieldRef, UnaryOp};
-use reddb_types::cast_catalog::{can_implicit_cast, CastContext};
+use reddb_types::cast_catalog::can_implicit_cast;
 use reddb_types::types::{DataType, TypeCategory, Value};
 
 /// Errors reported by the expression typer. All variants are
@@ -599,14 +599,6 @@ fn binop_result_type(op: BinOp, lhs: DataType, rhs: DataType) -> Result<DataType
             }
         }
     }
-}
-
-// `Cast::context_for` lookup helper is unused for now — the typer
-// always uses Explicit context for user-written CAST nodes. Kept as
-// a hook for the future Implicit-on-arith path.
-#[allow(dead_code)]
-fn _ctx_explicit() -> CastContext {
-    CastContext::Explicit
 }
 
 #[cfg(test)]

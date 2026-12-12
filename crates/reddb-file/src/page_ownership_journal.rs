@@ -251,24 +251,16 @@ pub fn pending_epoch(bytes: &[u8]) -> io::Result<Option<PendingOwnershipEpoch>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use PageOwnershipRecord as R;
 
     #[test]
     fn records_round_trip_and_reject_every_truncated_prefix() {
         for record in [
-            PageOwnershipRecord::Begin { epoch: 7 },
-            PageOwnershipRecord::Reserve {
-                epoch: 7,
-                page_id: 67,
-            },
-            PageOwnershipRecord::Retire {
-                epoch: 7,
-                page_id: u32::MAX,
-            },
-            PageOwnershipRecord::DetachFree {
-                epoch: 7,
-                page_id: 68,
-            },
-            PageOwnershipRecord::Finish { epoch: 7 },
+            R::Begin { epoch: 7 },
+            R::Reserve { epoch: 7, page_id: 67 },
+            R::Retire { epoch: 7, page_id: u32::MAX },
+            R::DetachFree { epoch: 7, page_id: 68 },
+            R::Finish { epoch: 7 },
         ] {
             let bytes = encode(record).expect("encode");
             assert_eq!(decode(&bytes).expect("decode"), record);
@@ -285,64 +277,40 @@ mod tests {
 
     #[test]
     fn invalid_epochs_and_reserved_page_zero_are_rejected() {
-        assert!(encode(PageOwnershipRecord::Begin { epoch: 0 }).is_err());
-        assert!(encode(PageOwnershipRecord::Reserve {
-            epoch: 1,
-            page_id: 0
-        })
-        .is_err());
-        assert!(encode(PageOwnershipRecord::Retire {
-            epoch: 1,
-            page_id: 0
-        })
-        .is_err());
-        assert!(encode(PageOwnershipRecord::DetachFree {
-            epoch: 1,
-            page_id: 0
-        })
-        .is_err());
+        for bad in [
+            R::Begin { epoch: 0 },
+            R::Reserve { epoch: 1, page_id: 0 },
+            R::Retire { epoch: 1, page_id: 0 },
+            R::DetachFree { epoch: 1, page_id: 0 },
+        ] {
+            assert!(encode(bad).is_err());
+        }
     }
 
     #[test]
     fn journal_recovers_unfinished_epoch_and_rejects_invalid_sequence() {
-        let bytes = |records: &[PageOwnershipRecord]| {
-            records
-                .iter()
-                .flat_map(|record| encode(*record).expect("encode"))
-                .collect::<Vec<_>>()
-        };
-        let begin = PageOwnershipRecord::Begin { epoch: 7 };
-        let reserve = PageOwnershipRecord::Reserve {
-            epoch: 7,
-            page_id: 67,
-        };
-        let retire = PageOwnershipRecord::Retire {
-            epoch: 7,
-            page_id: 68,
-        };
-        let finish = PageOwnershipRecord::Finish { epoch: 7 };
-        let detach = PageOwnershipRecord::DetachFree {
-            epoch: 7,
-            page_id: 69,
-        };
-        let pending = pending_epoch(&bytes(&[begin, reserve, reserve, retire, detach]))
-            .expect("pending")
-            .expect("active epoch");
+        let bytes = |recs: &[R]| recs.iter().flat_map(|r| encode(*r).expect("encode")).collect::<Vec<_>>();
+        let (begin, reserve, retire, finish, detach) = (
+            R::Begin { epoch: 7 },
+            R::Reserve { epoch: 7, page_id: 67 },
+            R::Retire { epoch: 7, page_id: 68 },
+            R::Finish { epoch: 7 },
+            R::DetachFree { epoch: 7, page_id: 69 },
+        );
+        let pending = pending_epoch(&bytes(&[begin, reserve, reserve, retire, detach])).expect("pending").expect("active");
         assert_eq!(pending.epoch, 7);
         assert_eq!(pending.reserved_pages.into_iter().collect::<Vec<_>>(), [67]);
         assert_eq!(pending.retired_pages.into_iter().collect::<Vec<_>>(), [68]);
-        assert_eq!(
-            pending.detached_free_pages.into_iter().collect::<Vec<_>>(),
-            [69]
-        );
-        assert_eq!(
-            pending_epoch(&bytes(&[begin, reserve, finish])).expect("finished"),
-            None
-        );
-        assert!(pending_epoch(&bytes(&[reserve])).is_err());
-        assert!(pending_epoch(&bytes(&[begin, begin])).is_err());
-        assert!(pending_epoch(&bytes(&[begin, PageOwnershipRecord::Finish { epoch: 8 }])).is_err());
-        assert!(pending_epoch(&bytes(&[begin, finish, begin])).is_err());
+        assert_eq!(pending.detached_free_pages.into_iter().collect::<Vec<_>>(), [69]);
+        assert_eq!(pending_epoch(&bytes(&[begin, reserve, finish])).expect("finished"), None);
+        for bad in [
+            vec![reserve],
+            vec![begin, begin],
+            vec![begin, R::Finish { epoch: 8 }],
+            vec![begin, finish, begin],
+        ] {
+            assert!(pending_epoch(&bytes(&bad)).is_err());
+        }
         let mut partial = bytes(&[begin, reserve]);
         partial.pop();
         assert!(pending_epoch(&partial).is_err());
@@ -359,24 +327,14 @@ mod tests {
         let before = recovery_plan(&pending, 6, 67, 100).expect("unpublished plan");
         assert_eq!(before.release, [70, 71, 72]);
         assert!(before.preserve.is_empty());
-        assert!(
-            recovery_plan(&pending, 7, 67, 100).is_err(),
-            "published page is outside the file"
-        );
+        assert!(recovery_plan(&pending, 7, 67, 100).is_err(), "published page is outside the file");
 
         let mut published = pending.clone();
         published.reserved_pages.remove(&120);
         let after = recovery_plan(&published, 7, 67, 100).expect("published plan");
-        assert_eq!(after.preserve, [70, 71]);
-        assert_eq!(after.release, [72, 80]);
+        assert_eq!((after.preserve, after.release), (vec![70, 71], vec![72, 80]));
         published.retired_pages.insert(70);
-        assert!(
-            recovery_plan(&published, 7, 67, 100).is_err(),
-            "ambiguous live page must not be freed"
-        );
-        assert!(
-            recovery_plan(&pending, 8, 67, 100).is_err(),
-            "catalog must not outrun the journal"
-        );
+        assert!(recovery_plan(&published, 7, 67, 100).is_err(), "ambiguous live page must not be freed");
+        assert!(recovery_plan(&pending, 8, 67, 100).is_err(), "catalog must not outrun the journal");
     }
 }

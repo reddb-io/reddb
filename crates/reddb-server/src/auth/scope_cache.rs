@@ -92,13 +92,7 @@ pub struct AuthCache {
 
 impl AuthCache {
     pub fn new(ttl: Duration) -> Self {
-        Self {
-            entries: RwLock::new(HashMap::new()),
-            ttl,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            invalidations: AtomicU64::new(0),
-        }
+        Self { ttl, ..Self::default() }
     }
 
     /// Look up the cached visible-collections set for `(tenant, principal, role)`.
@@ -203,11 +197,8 @@ mod tests {
         let k = key("acme", "alice", Role::Read);
         assert!(cache.get(&k).is_none(), "first lookup is a miss");
         cache.insert(k.clone(), set(&["orders", "customers"]));
-        let hit = cache.get(&k).expect("post-insert hit");
-        assert_eq!(hit, set(&["orders", "customers"]));
+        assert_eq!(cache.get(&k).expect("post-insert hit"), set(&["orders", "customers"]));
         let stats = cache.stats();
-        // `insert` counts a miss (the rebuild that motivated it), then
-        // `get` returns a hit on the freshly-cached entry.
         assert_eq!(stats.hits, 1);
         assert!(stats.misses >= 1);
     }
@@ -218,10 +209,7 @@ mod tests {
         let k = key("acme", "alice", Role::Read);
         cache.insert(k.clone(), set(&["x"]));
         sleep(Duration::from_millis(40));
-        assert!(
-            cache.get(&k).is_none(),
-            "TTL'd entry must be treated as a miss"
-        );
+        assert!(cache.get(&k).is_none(), "TTL'd entry must be treated as a miss");
     }
 
     #[test]
@@ -239,10 +227,7 @@ mod tests {
     fn same_tenant_and_role_do_not_share_between_principals() {
         let cache = AuthCache::new(DEFAULT_TTL);
         cache.insert(key("acme", "alice", Role::Read), set(&["orders"]));
-        assert!(
-            cache.get(&key("acme", "bob", Role::Read)).is_none(),
-            "direct grants are principal-specific"
-        );
+        assert!(cache.get(&key("acme", "bob", Role::Read)).is_none(), "direct grants are principal-specific");
     }
 
     #[test]
@@ -257,7 +242,6 @@ mod tests {
 
     #[test]
     fn hit_rate_handles_zero_lookups() {
-        let cache = AuthCache::new(DEFAULT_TTL);
-        assert_eq!(cache.stats().hit_rate(), 0.0);
+        assert_eq!(AuthCache::new(DEFAULT_TTL).stats().hit_rate(), 0.0);
     }
 }

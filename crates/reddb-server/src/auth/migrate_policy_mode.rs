@@ -60,16 +60,13 @@ pub fn simulate_migration_delta(
     for user in users {
         let uid = UserId::from_parts(user.tenant_id.as_deref(), &user.username);
         let role = user.role;
-        let principal_is_admin_role = role == Role::Admin;
-        let principal_is_platform_scoped = uid.tenant.is_none();
         let ctx = EvalContext {
             principal_tenant: uid.tenant.clone(),
             current_tenant: uid.tenant.clone(),
-            peer_ip: None,
-            mfa_present: false,
             now_ms,
-            principal_is_admin_role,
-            principal_is_platform_scoped,
+            principal_is_admin_role: role == Role::Admin,
+            principal_is_platform_scoped: uid.tenant.is_none(),
+            ..Default::default()
         };
         let pols = store.effective_policies(&uid);
         let refs: Vec<&iam_policies::Policy> = pols.iter().map(|p| p.as_ref()).collect();
@@ -127,6 +124,13 @@ mod tests {
         (store, UserId::platform("alice"))
     }
 
+    fn attach_policy(store: &AuthStore, uid: &UserId, json: &str) {
+        let policy = Policy::from_json_str(json).unwrap();
+        let id = policy.id.clone();
+        store.put_policy(policy).unwrap();
+        store.attach_policy(PrincipalRef::User(uid.clone()), &id).unwrap();
+    }
+
     fn resources() -> Vec<ResourceRef> {
         vec![ResourceRef::new("table", "orders")]
     }
@@ -135,86 +139,49 @@ mod tests {
     fn write_role_without_policy_loses_writes() {
         let (store, uid) = store_with_user(Role::Write);
         let deltas = simulate_migration_delta(&store, &resources(), 0);
-        // Write role can do read+write actions under legacy_rbac. Each
-        // such action paired with the single probed resource should be
-        // a loss because the principal has no policies attached.
         assert!(!deltas.is_empty(), "expected losses, got none");
-        assert!(
-            deltas.iter().all(|d| d.principal == uid),
-            "only alice should appear: {deltas:#?}"
-        );
-        assert!(
-            deltas.iter().any(|d| d.action == "select"),
-            "select should be among losses: {deltas:#?}"
-        );
+        assert!(deltas.iter().all(|d| d.principal == uid), "only alice should appear: {deltas:#?}");
+        assert!(deltas.iter().any(|d| d.action == "select"), "select should be among losses: {deltas:#?}");
     }
 
     #[test]
     fn admin_role_with_bootstrap_allow_all_has_empty_delta() {
         let (store, uid) = store_with_user(Role::Admin);
-        let policy = Policy::from_json_str(
-            r#"{"id":"p-bootstrap","version":1,
-                "statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
-        )
-        .unwrap();
-        store.put_policy(policy).unwrap();
-        store
-            .attach_policy(PrincipalRef::User(uid.clone()), "p-bootstrap")
-            .unwrap();
-        let deltas = simulate_migration_delta(&store, &resources(), 0);
-        assert!(
-            deltas.is_empty(),
-            "admin with allow-all should have empty delta, got {deltas:#?}"
+        attach_policy(
+            &store,
+            &uid,
+            r#"{"id":"p-bootstrap","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
         );
+        let deltas = simulate_migration_delta(&store, &resources(), 0);
+        assert!(deltas.is_empty(), "admin with allow-all should have empty delta, got {deltas:#?}");
     }
 
     #[test]
     fn admin_role_without_any_policy_shows_up() {
-        // An Admin role principal without the bootstrap allow-all
-        // policy can do anything under legacy_rbac (via the role
-        // fallback) but nothing under policy_only — every probed
-        // (action, resource) is a delta row.
         let (store, _uid) = store_with_user(Role::Admin);
         let deltas = simulate_migration_delta(&store, &resources(), 0);
-        assert!(!deltas.is_empty());
-        assert!(deltas.iter().all(|d| d.role == Role::Admin));
+        assert!(!deltas.is_empty() && deltas.iter().all(|d| d.role == Role::Admin));
     }
 
     #[test]
     fn read_role_with_select_allow_loses_nothing_on_select() {
         let (store, uid) = store_with_user(Role::Read);
-        let policy = Policy::from_json_str(
-            r#"{"id":"p-select-orders","version":1,
-                "statements":[{"effect":"allow","actions":["select"],
-                               "resources":["table:orders"]}]}"#,
-        )
-        .unwrap();
-        store.put_policy(policy).unwrap();
-        store
-            .attach_policy(PrincipalRef::User(uid.clone()), "p-select-orders")
-            .unwrap();
-        let deltas = simulate_migration_delta(&store, &resources(), 0);
-        assert!(
-            deltas.iter().all(|d| d.action != "select"),
-            "select on table:orders is covered: {deltas:#?}"
+        attach_policy(
+            &store,
+            &uid,
+            r#"{"id":"p-select-orders","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:orders"]}]}"#,
         );
+        let deltas = simulate_migration_delta(&store, &resources(), 0);
+        assert!(deltas.iter().all(|d| d.action != "select"), "select on table:orders is covered: {deltas:#?}");
     }
 
     #[test]
     fn read_role_actions_outside_role_floor_never_appear() {
-        // A Read principal cannot perform write/admin actions under
-        // legacy_rbac either — so even though policy_only would also
-        // deny them, no access is "lost" by the migration. Delta rows
-        // for a Read principal must only carry actions whose
-        // legacy_rbac floor is `Read` (e.g. `select`, `ai:*` reads);
-        // write- or admin-floored actions must be absent.
         let (store, _uid) = store_with_user(Role::Read);
-        let deltas = simulate_migration_delta(&store, &resources(), 0);
-        for d in &deltas {
+        for d in simulate_migration_delta(&store, &resources(), 0) {
             assert!(
                 legacy_rbac_decision(Role::Read, &d.action),
-                "Read role would never have access to `{}` under legacy_rbac, \
-                 so it should not appear in the delta: {d:?}",
+                "Read role would never have access to `{}` under legacy_rbac: {d:?}",
                 d.action
             );
             assert!(

@@ -56,11 +56,11 @@
 //!
 //! [`run_transition`]: super::ownership_transition::run_transition
 //! [`admit_public_write`]: super::ownership::ShardOwnershipCatalog::admit_public_write
+//! [`RangeOwnership::transfer_to`]: super::ownership::RangeOwnership::transfer_to
 
 use super::identity::NodeIdentity;
 use super::ownership::{
-    CatalogError, CatalogVersion, CollectionId, OwnershipEpoch, RangeId, RangeOwnership,
-    ShardOwnershipCatalog,
+    CatalogError, CatalogVersion, CollectionId, OwnershipEpoch, RangeId, ShardOwnershipCatalog,
 };
 
 /// A distinct administrative capability authorising forced ownership transitions.
@@ -215,18 +215,12 @@ pub enum ForceDenial {
     MissingReason,
 }
 
-impl ForceDenial {
-    fn label(self) -> &'static str {
-        match self {
-            ForceDenial::MissingCapability => "no administrative force capability presented",
-            ForceDenial::MissingReason => "no explicit operator reason supplied",
-        }
-    }
-}
-
 impl std::fmt::Display for ForceDenial {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.label())
+        f.write_str(match self {
+            Self::MissingCapability => "no administrative force capability presented",
+            Self::MissingReason => "no explicit operator reason supplied",
+        })
     }
 }
 
@@ -397,7 +391,7 @@ impl std::fmt::Display for ForcedTransitionAudit {
 /// [`OperatorReason`] ([`MissingReason`](ForceDenial::MissingReason) otherwise).
 /// Only once both hold is the range looked up; a missing range is a
 /// [`ForceFailure::UnknownRange`]. On success the new owner is installed via
-/// [`RangeOwnership::transfer_to`], bumping the ownership epoch so the old owner is
+/// [`RangeOwnership::transfer_to`](super::ownership::RangeOwnership::transfer_to), bumping the ownership epoch so the old owner is
 /// fenced if it reappears.
 ///
 /// Whatever the outcome, the returned [`ForcedTransitionAudit`] records it — the
@@ -469,7 +463,8 @@ pub fn force_transition(
 mod tests {
     use super::*;
     use crate::cluster::ownership::{
-        OwnershipEpoch, PlacementMetadata, RangeBounds, RangeWriteReject, ShardKeyMode,
+        OwnershipEpoch, PlacementMetadata, RangeBounds, RangeOwnership, RangeWriteReject,
+        ShardKeyMode,
     };
 
     fn collection(name: &str) -> CollectionId {
@@ -480,7 +475,6 @@ mod tests {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
 
-    /// A catalog holding one full-keyspace range owned by `owner` with `replicas`.
     fn catalog_with(owner: &str, replicas: &[&str]) -> (ShardOwnershipCatalog, CollectionId) {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
@@ -491,7 +485,7 @@ mod tests {
                 ShardKeyMode::Hash,
                 RangeBounds::full(),
                 ident(owner),
-                replicas.iter().map(|r| ident(r)).collect::<Vec<_>>(),
+                replicas.iter().map(|r| ident(r)),
                 PlacementMetadata::with_replication_factor(3),
             ))
             .unwrap();
@@ -506,107 +500,61 @@ mod tests {
         OperatorReason::new("primary AZ lost, promoting surviving copy").unwrap()
     }
 
-    /// A fully-authorised forced request: capability + reason attached.
     fn authorised_request(orders: &CollectionId, target: &str) -> ForcedTransitionRequest {
         ForcedTransitionRequest::new(orders.clone(), RangeId::new(1), ident(target))
             .with_capability(capability("CN=operator-root"))
             .with_reason(reason())
     }
 
-    // ---------------------------------------------------------------
-    // OperatorReason: "explicit" must be enforceable.
-    // ---------------------------------------------------------------
-
     #[test]
-    fn operator_reason_rejects_blank_input() {
-        assert_eq!(OperatorReason::new(""), Err(EmptyOperatorReason));
-        assert_eq!(OperatorReason::new("   "), Err(EmptyOperatorReason));
-        assert_eq!(OperatorReason::new("\t\n "), Err(EmptyOperatorReason));
-    }
-
-    #[test]
-    fn operator_reason_trims_surrounding_whitespace() {
-        let r = OperatorReason::new("  recover orders/1  ").unwrap();
-        assert_eq!(r.as_str(), "recover orders/1");
-    }
-
-    // ---------------------------------------------------------------
-    // Authorisation gate: capability and reason are both required.
-    // ---------------------------------------------------------------
-
-    #[test]
-    fn force_denied_without_capability() {
-        let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        // Reason present, but no capability.
-        let req = ForcedTransitionRequest::new(orders.clone(), RangeId::new(1), ident("CN=node-b"))
-            .with_reason(reason());
-
-        let audit = force_transition(&mut catalog, &req, 1_000);
-
-        assert!(!audit.is_allowed());
+    fn operator_reason_validation_and_trimming() {
+        for blank in ["", "   ", "\t\n "] {
+            assert_eq!(OperatorReason::new(blank), Err(EmptyOperatorReason));
+        }
         assert_eq!(
-            audit.disposition(),
-            &ForcedTransitionDisposition::Denied(ForceDenial::MissingCapability)
-        );
-        // The catalog is untouched: node-a is still owner at the initial epoch.
-        let range = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!(range.owner(), &ident("CN=node-a"));
-        assert_eq!(range.epoch(), OwnershipEpoch::initial());
-        // Audit evidence is still emitted for the denied attempt.
-        assert!(audit.to_string().contains("DENIED"));
-        assert_eq!(audit.attempted_at_ms(), 1_000);
-    }
-
-    #[test]
-    fn force_denied_without_reason() {
-        let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        // Capability present, but no operator reason.
-        let req = ForcedTransitionRequest::new(orders.clone(), RangeId::new(1), ident("CN=node-b"))
-            .with_capability(capability("CN=operator-root"));
-
-        let audit = force_transition(&mut catalog, &req, 2_000);
-
-        assert!(!audit.is_allowed());
-        assert_eq!(
-            audit.disposition(),
-            &ForcedTransitionDisposition::Denied(ForceDenial::MissingReason)
-        );
-        // Operator is recorded (capability was presented) but reason is absent.
-        assert_eq!(audit.operator(), Some(&ident("CN=operator-root")));
-        assert_eq!(audit.reason(), None);
-        // Catalog untouched.
-        let range = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!(range.owner(), &ident("CN=node-a"));
-    }
-
-    #[test]
-    fn missing_capability_is_reported_before_missing_reason() {
-        // Fail-closed ordering: with neither present, the capability denial wins.
-        let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        let req = ForcedTransitionRequest::new(orders, RangeId::new(1), ident("CN=node-b"));
-        let audit = force_transition(&mut catalog, &req, 0);
-        assert_eq!(
-            audit.disposition(),
-            &ForcedTransitionDisposition::Denied(ForceDenial::MissingCapability)
+            OperatorReason::new("  recover orders/1  ").unwrap().as_str(),
+            "recover orders/1"
         );
     }
 
-    // ---------------------------------------------------------------
-    // Successful forced transition: epoch bump + audit evidence.
-    // ---------------------------------------------------------------
+    #[test]
+    fn force_authorisation_gate_enforces_capability_and_reason() {
+        // (has_cap, has_reason, now_ms, expected_denial, check_operator)
+        let cases = [
+            (false, true, 1_000, ForceDenial::MissingCapability, false),
+            (true, false, 2_000, ForceDenial::MissingReason, true),
+            (false, false, 0, ForceDenial::MissingCapability, false),
+        ];
+        for (has_cap, has_reason, now_ms, expected, has_op) in cases {
+            let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
+            let mut req = ForcedTransitionRequest::new(orders.clone(), RangeId::new(1), ident("CN=node-b"));
+            if has_cap {
+                req = req.with_capability(capability("CN=operator-root"));
+            }
+            if has_reason {
+                req = req.with_reason(reason());
+            }
+            let audit = force_transition(&mut catalog, &req, now_ms);
+            assert!(!audit.is_allowed());
+            assert_eq!(audit.disposition(), &ForcedTransitionDisposition::Denied(expected));
+            assert_eq!(audit.attempted_at_ms(), now_ms);
+            assert!(audit.to_string().contains("DENIED"));
+            assert_eq!(audit.operator(), has_op.then(|| ident("CN=operator-root")).as_ref());
+            if !has_reason {
+                assert_eq!(audit.reason(), None);
+            }
+            let range = catalog.range(&orders, RangeId::new(1)).unwrap();
+            assert_eq!(range.owner(), &ident("CN=node-a"));
+            assert_eq!(range.epoch(), OwnershipEpoch::initial());
+        }
+    }
 
     #[test]
-    fn authorised_force_bumps_epoch_and_moves_owner() {
+    fn authorised_force_bumps_epoch_moves_owner_and_records_audit() {
+        // Installing a non-replica target (node-z) succeeds and bumps epoch + version.
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        // node-b is not even a replica — force can still install it.
-        let req = ForcedTransitionRequest::new(orders.clone(), RangeId::new(1), ident("CN=node-z"))
-            .with_capability(capability("CN=operator-root"))
-            .with_reason(reason());
-
-        let audit = force_transition(&mut catalog, &req, 5_000);
-
-        assert!(audit.is_allowed());
-        assert!(audit.fenced_old_owner());
+        let audit = force_transition(&mut catalog, &authorised_request(&orders, "CN=node-z"), 5_000);
+        assert!(audit.is_allowed() && audit.fenced_old_owner());
         match audit.disposition() {
             ForcedTransitionDisposition::Allowed {
                 previous_owner,
@@ -625,72 +573,38 @@ mod tests {
             }
             other => panic!("expected Allowed, got {other:?}"),
         }
-
-        // The catalog now makes node-z authoritative at the bumped epoch.
         let range = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(range.owner(), &ident("CN=node-z"));
         assert_eq!(range.epoch().value(), 2);
+
+        // Audit Display records operator, reason, timestamp, and before/after boundary.
+        let (mut catalog2, orders2) = catalog_with("CN=node-a", &["CN=node-b"]);
+        let audit2 = force_transition(&mut catalog2, &authorised_request(&orders2, "CN=node-b"), 7_777);
+        assert_eq!(audit2.operator(), Some(&ident("CN=operator-root")));
+        assert_eq!(audit2.reason(), Some("primary AZ lost, promoting surviving copy"));
+        assert_eq!(audit2.attempted_at_ms(), 7_777);
+        assert_eq!(audit2.target(), &ident("CN=node-b"));
+        let line = audit2.to_string();
+        for needle in ["ALLOWED", "CN=operator-root", "primary AZ lost", "CN=node-a", "CN=node-b"] {
+            assert!(line.contains(needle), "missing {needle} in {line}");
+        }
     }
-
-    #[test]
-    fn audit_evidence_records_operator_reason_and_boundary() {
-        let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        let req = authorised_request(&orders, "CN=node-b");
-
-        let audit = force_transition(&mut catalog, &req, 7_777);
-
-        assert_eq!(audit.operator(), Some(&ident("CN=operator-root")));
-        assert_eq!(
-            audit.reason(),
-            Some("primary AZ lost, promoting surviving copy")
-        );
-        assert_eq!(audit.attempted_at_ms(), 7_777);
-        assert_eq!(audit.target(), &ident("CN=node-b"));
-        let line = audit.to_string();
-        assert!(line.contains("ALLOWED"));
-        assert!(line.contains("CN=operator-root"));
-        assert!(line.contains("primary AZ lost"));
-        assert!(line.contains("CN=node-a"));
-        assert!(line.contains("CN=node-b"));
-    }
-
-    // ---------------------------------------------------------------
-    // Old owner is fenced once it reappears after a force.
-    // ---------------------------------------------------------------
 
     #[test]
     fn reappearing_old_owner_is_fenced_after_force() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        // Before the force node-a (the owner) is admitted at the initial epoch.
         assert!(catalog
-            .admit_public_write(
-                &ident("CN=node-a"),
-                &orders,
-                b"k",
-                OwnershipEpoch::initial()
-            )
+            .admit_public_write(&ident("CN=node-a"), &orders, b"k", OwnershipEpoch::initial())
             .is_ok());
 
-        // Force ownership to node-b, demoting node-a to a replica so role alone
-        // would not fence it — only the epoch bump does.
         let req = authorised_request(&orders, "CN=node-b").with_replicas([ident("CN=node-a")]);
-        let audit = force_transition(&mut catalog, &req, 1_000);
-        assert!(audit.is_allowed());
+        assert!(force_transition(&mut catalog, &req, 1_000).is_allowed());
 
-        // node-a reappears (partition healed) still believing epoch 1. Its write is
-        // fenced: as a replica it is no longer the owner...
         let err = catalog
-            .admit_public_write(
-                &ident("CN=node-a"),
-                &orders,
-                b"k",
-                OwnershipEpoch::initial(),
-            )
+            .admit_public_write(&ident("CN=node-a"), &orders, b"k", OwnershipEpoch::initial())
             .unwrap_err();
         assert!(matches!(err, RangeWriteReject::NotOwner { .. }));
 
-        // ...and even an old owner that still believed itself owner would carry the
-        // stale epoch; node-b at the bumped epoch is the one now admitted.
         let current_epoch = catalog.range(&orders, RangeId::new(1)).unwrap().epoch();
         assert!(catalog
             .admit_public_write(&ident("CN=node-b"), &orders, b"k", current_epoch)
@@ -701,17 +615,12 @@ mod tests {
     fn force_against_unknown_range_fails_and_is_audited() {
         let mut catalog = ShardOwnershipCatalog::new();
         let orders = collection("orders");
-        // Authorised, but the range does not exist.
-        let req = authorised_request(&orders, "CN=node-b");
-
-        let audit = force_transition(&mut catalog, &req, 3_000);
-
+        let audit = force_transition(&mut catalog, &authorised_request(&orders, "CN=node-b"), 3_000);
         assert!(!audit.is_allowed());
         assert_eq!(
             audit.disposition(),
             &ForcedTransitionDisposition::Failed(ForceFailure::UnknownRange)
         );
-        // Failed attempts still carry full operator/reason evidence.
         assert_eq!(audit.operator(), Some(&ident("CN=operator-root")));
         assert!(audit.reason().is_some());
         assert!(audit.to_string().contains("FAILED"));
@@ -719,24 +628,16 @@ mod tests {
 
     #[test]
     fn ordinary_safety_checks_are_untouched_by_the_force_path() {
-        // The force path neither weakens nor invokes the ordinary transition gate:
-        // an ordinary transition with a stale CAS still loses. This guards the
-        // acceptance criterion that non-force operations keep their safety checks.
         use crate::cluster::ownership_transition::{
-            run_transition, CommitWatermark, TransitionError, TransitionKind, TransitionRejection,
-            TransitionRequest,
+            run_transition, CatchUpEvidence, CommitWatermark, TransitionError, TransitionKind,
+            TransitionRejection, TransitionRequest,
         };
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
+        assert!(force_transition(&mut catalog, &authorised_request(&orders, "CN=node-b"), 10).is_allowed());
 
-        // First, a legitimate force moves authority to node-b (epoch -> 2).
-        let forced = force_transition(&mut catalog, &authorised_request(&orders, "CN=node-b"), 10);
-        assert!(forced.is_allowed());
-
-        // An ordinary transition planner still holding the pre-force CAS (node-a at
-        // epoch 1) is rejected by the ordinary gate — force did not disable it.
         let stale = TransitionRequest::new(
             TransitionKind::Promote,
-            orders.clone(),
+            orders,
             RangeId::new(1),
             ident("CN=node-a"),
             OwnershipEpoch::initial(),
@@ -744,14 +645,9 @@ mod tests {
             ident("CN=node-b"),
             CommitWatermark::new(1, 10),
         )
-        .with_evidence(crate::cluster::ownership_transition::CatchUpEvidence::new(
-            ident("CN=node-b"),
-            1,
-            10,
-        ));
-        let err = run_transition(&mut catalog, &stale).unwrap_err();
+        .with_evidence(CatchUpEvidence::new(ident("CN=node-b"), 1, 10));
         assert!(matches!(
-            err,
+            run_transition(&mut catalog, &stale).unwrap_err(),
             TransitionError::Rejected(TransitionRejection::OwnerMismatch { .. })
         ));
     }

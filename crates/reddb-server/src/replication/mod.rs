@@ -210,67 +210,38 @@ impl FailoverProfile {
 mod tests {
     use super::*;
 
-    #[test]
-    fn shipped_failover_profiles_satisfy_lease_safety_validation() {
-        for profile in FailoverProfile::shipped() {
-            profile.validate().expect(profile.name_str());
-            assert!(
-                profile.lease_safety_margin_ms() >= profile.max_clock_drift_ms,
-                "{} profile violates lease clock-discipline margin",
-                profile.name_str()
-            );
+    fn invalid_profile() -> FailoverProfile {
+        FailoverProfile {
+            name: FailoverProfileName::Custom,
+            lease_window_ms: 1_000,
+            member_health_score_threshold: 80,
+            promotion_grace_ms: 900,
+            max_clock_drift_ms: 200,
         }
     }
 
     #[test]
-    fn failover_profile_rejects_margin_below_configured_clock_drift() {
-        let invalid = FailoverProfile {
-            name: FailoverProfileName::Custom,
-            lease_window_ms: 1_000,
-            member_health_score_threshold: 80,
-            promotion_grace_ms: 900,
-            max_clock_drift_ms: 200,
-        };
+    fn failover_profiles_validate_reject_bad_margin_and_switch() {
+        for profile in FailoverProfile::shipped() {
+            profile.validate().expect(profile.name_str());
+            assert!(profile.lease_safety_margin_ms() >= profile.max_clock_drift_ms);
+        }
 
-        let err = invalid.validate().expect_err("profile must be rejected");
+        let err = invalid_profile().validate().expect_err("profile must be rejected");
+        assert!(err.contains("lease safety margin") && err.contains("max clock drift"), "{err}");
 
-        assert!(err.contains("lease safety margin"), "{err}");
-        assert!(err.contains("max clock drift"), "{err}");
-    }
-
-    #[test]
-    fn runtime_open_rejects_invalid_failover_profile() {
-        let invalid = FailoverProfile {
-            name: FailoverProfileName::Custom,
-            lease_window_ms: 1_000,
-            member_health_score_threshold: 80,
-            promotion_grace_ms: 900,
-            max_clock_drift_ms: 200,
-        };
         let options = crate::RedDBOptions::in_memory()
-            .with_replication(ReplicationConfig::primary().with_failover_profile(invalid));
-
+            .with_replication(ReplicationConfig::primary().with_failover_profile(invalid_profile()));
         let err = match crate::RedDBRuntime::with_options(options) {
             Ok(_) => panic!("boot must reject config"),
             Err(err) => err,
         };
+        let msg = err.to_string();
+        assert!(msg.contains("invalid config") && msg.contains("lease safety margin"), "{msg}");
 
-        assert!(err.to_string().contains("invalid config"), "{err}");
-        assert!(err.to_string().contains("lease safety margin"), "{err}");
-    }
-
-    #[test]
-    fn changing_failover_profile_updates_active_profile() {
         let mut config = ReplicationConfig::primary();
-
-        config
-            .change_failover_profile(FailoverProfile::AGGRESSIVE, "test")
-            .expect("valid profile applies");
-
-        assert_eq!(
-            config.failover_profile.name,
-            FailoverProfileName::Aggressive
-        );
+        config.change_failover_profile(FailoverProfile::AGGRESSIVE, "test").expect("valid");
+        assert_eq!(config.failover_profile.name, FailoverProfileName::Aggressive);
     }
 }
 
@@ -348,16 +319,7 @@ impl ReplicationConfig {
     pub fn primary() -> Self {
         Self {
             role: ReplicationRole::Primary,
-            term: DEFAULT_REPLICATION_TERM,
-            poll_interval_ms: 100,
-            max_batch_size: 1000,
-            region: "local".to_string(),
-            quorum: QuorumConfig::async_commit(),
-            slot_retention_max_lag_lsn: DEFAULT_SLOT_RETENTION_MAX_LAG_LSN,
-            slot_idle_timeout_ms: DEFAULT_SLOT_IDLE_TIMEOUT_MS,
-            replica_class: ReplicaClass::Voting,
-            cascade_from: None,
-            failover_profile: FailoverProfile::BALANCED,
+            ..Self::standalone()
         }
     }
 
@@ -366,16 +328,7 @@ impl ReplicationConfig {
             role: ReplicationRole::Replica {
                 primary_addr: primary_addr.into(),
             },
-            term: DEFAULT_REPLICATION_TERM,
-            poll_interval_ms: 100,
-            max_batch_size: 1000,
-            region: "local".to_string(),
-            quorum: QuorumConfig::async_commit(),
-            slot_retention_max_lag_lsn: DEFAULT_SLOT_RETENTION_MAX_LAG_LSN,
-            slot_idle_timeout_ms: DEFAULT_SLOT_IDLE_TIMEOUT_MS,
-            replica_class: ReplicaClass::Voting,
-            cascade_from: None,
-            failover_profile: FailoverProfile::BALANCED,
+            ..Self::standalone()
         }
     }
 

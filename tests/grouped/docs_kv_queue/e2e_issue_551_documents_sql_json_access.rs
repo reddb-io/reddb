@@ -1,3 +1,4 @@
+use crate::support::{in_memory_runtime as runtime, text_ref as text_field};
 // Regression coverage for issue #551 — Documents: SQL JSON access.
 //
 // Each test maps to one bullet in the issue's `## Acceptance` list:
@@ -11,20 +12,8 @@
 // `json_extract(body, '$.level')` form, and the array-membership
 // `CONTAINS(body.tags, 'checkout')` form on a document collection.
 
-use reddb::storage::query::UnifiedRecord;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn text_field<'a>(row: &'a UnifiedRecord, field: &str) -> &'a str {
-    match row.get(field) {
-        Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected text {field}, got {other:?} in {row:?}"),
-    }
-}
 
 // Seed three documents with a known shape:
 //   { "level": "info" | "warn", "tags": [...], "seq": <int> }

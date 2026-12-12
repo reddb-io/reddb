@@ -12,7 +12,6 @@ use crate::catalog::{
     CatalogIndexStatus, CatalogModelSnapshot, CollectionDescriptor,
 };
 use crate::health::{HealthProvider, HealthReport};
-use crate::index::IndexCatalog;
 use crate::physical::{
     ExportDescriptor, ManifestEvent, PhysicalAnalyticsJob, PhysicalGraphProjection, PhysicalLayout,
     SnapshotDescriptor,
@@ -40,24 +39,21 @@ use crate::storage::unified::store::{
     NativeCatalogSummary, NativeManifestSummary, NativePhysicalState, NativeRecoverySummary,
     NativeRegistrySummary,
 };
-use crate::storage::unified::{
-    Metadata, MetadataValue as UnifiedMetadataValue, RefTarget, UnifiedMetadataFilter,
-};
+use crate::storage::unified::{Metadata, MetadataValue as UnifiedMetadataValue, RefTarget};
 use crate::storage::{
-    EntityData, EntityId, EntityKind, RedDB, RefType, SimilarResult, StoreStats, UnifiedEntity,
+    EntityData, EntityId, EntityKind, RedDB, SimilarResult, StoreStats, UnifiedEntity,
     UnifiedStore,
 };
 use reddb_rql::ast::{
     AlterOperation, AlterQueueQuery, AlterTableQuery, CompareOp, CreateCollectionQuery,
-    CreateIndexQuery, CreateQueueQuery, CreateTableQuery, CreateTimeSeriesQuery, CreateTreeQuery,
-    CreateVectorQuery, DeleteQuery, DropCollectionQuery, DropDocumentQuery, DropForkQuery,
-    DropGraphQuery, DropIndexQuery, DropKvQuery, DropQueueQuery, DropTableQuery,
-    DropTimeSeriesQuery, DropTreeQuery, DropVectorQuery, EventsBackfillQuery, ExplainAlterQuery,
-    ExplainFormat, FieldRef, Filter, ForkStoreQuery, FusionStrategy, GraphCommand, HybridQuery,
-    IndexMethod, InsertEntityType, InsertQuery, JoinQuery, JoinType, OrderByClause,
-    ProbabilisticCommand, Projection, PromoteForkQuery, QueryExpr, QueueCommand, QueueSelectQuery,
-    QueueSide, SearchCommand, TableQuery, TreeCommand, TruncateQuery, UpdateQuery, VectorQuery,
-    VectorSource,
+    CreateIndexQuery, CreateQueueQuery, CreateTableQuery, CreateTimeSeriesQuery, CreateVectorQuery,
+    DeleteQuery, DropCollectionQuery, DropDocumentQuery, DropGraphQuery, DropIndexQuery,
+    DropKvQuery, DropQueueQuery, DropTableQuery, DropTimeSeriesQuery, DropVectorQuery,
+    EventsBackfillQuery, ExplainAlterQuery, ExplainFormat, FieldRef, Filter, FusionStrategy,
+    GraphCommand, HybridQuery, IndexMethod, InsertEntityType, InsertQuery, JoinQuery, JoinType,
+    OrderByClause, ProbabilisticCommand, Projection, PromoteForkQuery, QueryExpr, QueueCommand,
+    QueueSelectQuery, QueueSide, SearchCommand, TableQuery, TreeCommand, TruncateQuery,
+    UpdateQuery, VectorQuery, VectorSource,
 };
 use reddb_rql::modes::{detect_mode, parse_multi, QueryMode};
 use reddb_types::Value;
@@ -131,8 +127,8 @@ impl SystemInfo {
             cpu_cores: std::thread::available_parallelism()
                 .map(|p| p.get())
                 .unwrap_or(1),
-            total_memory_bytes: Self::read_total_memory(),
-            available_memory_bytes: Self::read_available_memory(),
+            total_memory_bytes: Self::read_meminfo_bytes("MemTotal:"),
+            available_memory_bytes: Self::read_meminfo_bytes("MemAvailable:"),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             hostname: std::env::var("HOSTNAME")
@@ -142,46 +138,20 @@ impl SystemInfo {
     }
 
     #[cfg(target_os = "linux")]
-    fn read_total_memory() -> u64 {
+    fn read_meminfo_bytes(prefix: &str) -> u64 {
         std::fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|s| {
                 s.lines()
-                    .find(|l| l.starts_with("MemTotal:"))
-                    .and_then(|l| {
-                        l.split_whitespace()
-                            .nth(1)
-                            .and_then(|v| v.parse::<u64>().ok())
-                    })
-                    .map(|kb| kb * 1024)
-            })
-            .unwrap_or(0)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn read_available_memory() -> u64 {
-        std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|s| {
-                s.lines()
-                    .find(|l| l.starts_with("MemAvailable:"))
-                    .and_then(|l| {
-                        l.split_whitespace()
-                            .nth(1)
-                            .and_then(|v| v.parse::<u64>().ok())
-                    })
+                    .find(|l| l.starts_with(prefix))
+                    .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
                     .map(|kb| kb * 1024)
             })
             .unwrap_or(0)
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn read_total_memory() -> u64 {
-        0
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn read_available_memory() -> u64 {
+    fn read_meminfo_bytes(_prefix: &str) -> u64 {
         0
     }
 }
@@ -338,6 +308,23 @@ impl KvTagIndex {
         self.key_to_tags.write().clear();
     }
 
+    fn unlink_old_tags(
+        tag_to_entries: &mut HashMap<(String, String), HashMap<String, EntityId>>,
+        collection: &str,
+        key: &str,
+        old_tags: BTreeSet<String>,
+    ) {
+        for tag in old_tags {
+            let scoped = (collection.to_string(), tag);
+            if tag_to_entries.get_mut(&scoped).is_some_and(|entries| {
+                entries.remove(key);
+                entries.is_empty()
+            }) {
+                tag_to_entries.remove(&scoped);
+            }
+        }
+    }
+
     pub(crate) fn replace(&self, collection: &str, key: &str, id: EntityId, tags: &[String]) {
         let entry_key = (collection.to_string(), key.to_string());
         let new_tags: BTreeSet<String> = tags
@@ -358,18 +345,7 @@ impl KvTagIndex {
 
         let mut tag_to_entries = self.tag_to_entries.write();
         if let Some(old_tags) = old_tags {
-            for tag in old_tags {
-                let scoped = (collection.to_string(), tag);
-                let remove_scoped = if let Some(entries) = tag_to_entries.get_mut(&scoped) {
-                    entries.remove(key);
-                    entries.is_empty()
-                } else {
-                    false
-                };
-                if remove_scoped {
-                    tag_to_entries.remove(&scoped);
-                }
-            }
+            Self::unlink_old_tags(&mut tag_to_entries, collection, key, old_tags);
         }
 
         for tag in new_tags {
@@ -382,24 +358,10 @@ impl KvTagIndex {
 
     pub(crate) fn remove(&self, collection: &str, key: &str) {
         let entry_key = (collection.to_string(), key.to_string());
-        let old_tags = self.key_to_tags.write().remove(&entry_key);
-        let Some(old_tags) = old_tags else {
+        let Some(old_tags) = self.key_to_tags.write().remove(&entry_key) else {
             return;
         };
-
-        let mut tag_to_entries = self.tag_to_entries.write();
-        for tag in old_tags {
-            let scoped = (collection.to_string(), tag);
-            let remove_scoped = if let Some(entries) = tag_to_entries.get_mut(&scoped) {
-                entries.remove(key);
-                entries.is_empty()
-            } else {
-                false
-            };
-            if remove_scoped {
-                tag_to_entries.remove(&scoped);
-            }
-        }
+        Self::unlink_old_tags(&mut self.tag_to_entries.write(), collection, key, old_tags);
     }
 
     pub(crate) fn entries_for_tags(
@@ -1240,7 +1202,6 @@ struct RuntimeInner {
     last_accounting_fingerprint: AtomicU64,
     accounting_has_pending_reservations: std::sync::atomic::AtomicBool,
     mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
-    indices: IndexCatalog,
     pool_config: ConnectionPoolConfig,
     pool: Mutex<PoolState>,
     /// One execution budget for every network transport attached to this

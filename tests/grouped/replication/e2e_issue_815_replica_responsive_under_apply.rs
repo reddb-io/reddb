@@ -28,9 +28,8 @@
 //! a timeout. A store-lock wedge would blow the per-call budget; the
 //! decoupled scans keep it fast.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::exec_ok as exec;
+use crate::support;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -42,14 +41,6 @@ use reddb::{RedDBOptions, RedDBRuntime};
 
 fn temp_path(prefix: &str) -> support::TempDbFile {
     support::temp_db_file(prefix)
-}
-
-fn exec(query: &RedDBRuntime, sql: &str) {
-    query
-        .execute(ExecuteQueryInput {
-            query: sql.to_string(),
-        })
-        .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"));
 }
 
 #[test]

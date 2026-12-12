@@ -11,6 +11,20 @@ use std::path::{Path, PathBuf};
 
 pub const BACKUP_MANIFEST_FORMAT_VERSION: u32 = 2;
 
+macro_rules! json_map {
+    ($($k:literal => $v:expr),* $(,)?) => {{
+        let mut object = Map::new();
+        $(object.insert($k.into(), JsonValue::from($v));)*
+        object
+    }};
+}
+
+fn insert_opt<T: Into<JsonValue>>(map: &mut Map<String, JsonValue>, key: &str, value: Option<T>) {
+    if let Some(v) = value {
+        map.insert(key.into(), v.into());
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalSegmentMeta {
     pub key: String,
@@ -157,19 +171,11 @@ pub fn is_backup_manifest_sidecar_key(key: &str) -> bool {
 }
 
 pub fn unified_manifest_key(prefix: &str) -> String {
-    let trimmed = prefix.trim_end_matches('/');
-    if trimmed.is_empty() {
-        "MANIFEST.json".to_string()
-    } else {
-        format!("{trimmed}/MANIFEST.json")
-    }
+    join_prefix(prefix, "MANIFEST.json")
 }
 
 pub fn backup_head_key(root_prefix: &str) -> String {
-    format!(
-        "{}manifests/head.json",
-        normalize_backup_root_prefix(root_prefix)
-    )
+    format!("{}manifests/head.json", normalize_backup_root_prefix(root_prefix))
 }
 
 pub fn unified_manifest_artifact(
@@ -230,18 +236,13 @@ pub fn backup_wal_dir_prefix(root: impl AsRef<Path>) -> String {
 }
 
 pub fn remote_database_key(root_prefix: &str) -> String {
-    let trimmed = root_prefix.trim_end_matches('/');
-    if trimmed.is_empty() {
-        "data.rdb".to_string()
-    } else {
-        format!("{trimmed}/data.rdb")
-    }
+    join_prefix(root_prefix, "data.rdb")
 }
 
 pub fn backup_root_from_snapshot_prefix(snapshot_prefix: &str) -> String {
     let trimmed = snapshot_prefix.trim_end_matches('/');
     if let Some(idx) = trimmed.rfind("/snapshots") {
-        let (head, _) = trimmed.split_at(idx);
+        let head = &trimmed[..idx];
         if head.is_empty() {
             String::new()
         } else {
@@ -259,10 +260,7 @@ pub fn archived_snapshot_key(prefix: &str, snapshot_id: u64, timestamp_ms: u64) 
 }
 
 pub fn parse_archived_snapshot_key(key: &str) -> Option<(u64, u64)> {
-    let path = PathBuf::from(key);
-    let file_name = path.file_name()?.to_str()?;
-    let (snapshot_id, snapshot_time) = file_name.strip_suffix(".snapshot")?.split_once('-')?;
-    Some((snapshot_id.parse().ok()?, snapshot_time.parse().ok()?))
+    parse_key_u64_pair(key, ".snapshot")
 }
 
 pub fn is_archived_snapshot_key(key: &str) -> bool {
@@ -274,14 +272,26 @@ pub fn archived_wal_segment_key(prefix: &str, lsn_start: u64, lsn_end: u64) -> S
 }
 
 pub fn parse_archived_wal_segment_key(key: &str) -> Option<(u64, u64)> {
-    let path = PathBuf::from(key);
-    let file_name = path.file_name()?.to_str()?;
-    let (start, end) = file_name.strip_suffix(".wal")?.split_once('-')?;
-    Some((start.parse().ok()?, end.parse().ok()?))
+    parse_key_u64_pair(key, ".wal")
 }
 
 pub fn is_archived_wal_segment_key(key: &str) -> bool {
     parse_archived_wal_segment_key(key).is_some()
+}
+
+fn join_prefix(prefix: &str, file: &str) -> String {
+    let trimmed = prefix.trim_end_matches('/');
+    if trimmed.is_empty() {
+        file.to_string()
+    } else {
+        format!("{trimmed}/{file}")
+    }
+}
+
+fn parse_key_u64_pair(key: &str, suffix: &str) -> Option<(u64, u64)> {
+    let file_name = Path::new(key).file_name()?.to_str()?;
+    let (a, b) = file_name.strip_suffix(suffix)?.split_once('-')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
 }
 
 fn normalize_backup_root_prefix(prefix: &str) -> String {
@@ -306,8 +316,7 @@ pub fn encode_backup_head_json(head: &BackupHead) -> io::Result<Vec<u8>> {
 }
 
 pub fn decode_backup_head_json(bytes: &[u8]) -> io::Result<BackupHead> {
-    let value = decode_value(bytes)?;
-    backup_head_from_json(&value)
+    backup_head_from_json(&decode_value(bytes)?)
 }
 
 pub fn encode_snapshot_manifest_json(manifest: &SnapshotManifest) -> io::Result<Vec<u8>> {
@@ -315,8 +324,7 @@ pub fn encode_snapshot_manifest_json(manifest: &SnapshotManifest) -> io::Result<
 }
 
 pub fn decode_snapshot_manifest_json(bytes: &[u8]) -> io::Result<SnapshotManifest> {
-    let value = decode_value(bytes)?;
-    snapshot_manifest_from_json(&value)
+    snapshot_manifest_from_json(&decode_value(bytes)?)
 }
 
 pub fn encode_wal_segment_manifest_json(manifest: &WalSegmentManifest) -> io::Result<Vec<u8>> {
@@ -324,18 +332,17 @@ pub fn encode_wal_segment_manifest_json(manifest: &WalSegmentManifest) -> io::Re
 }
 
 pub fn decode_wal_segment_manifest_json(bytes: &[u8]) -> io::Result<WalSegmentManifest> {
-    let value = decode_value(bytes)?;
-    wal_segment_manifest_from_json(&value)
+    wal_segment_manifest_from_json(&decode_value(bytes)?)
 }
 
 pub fn encode_archived_logical_wal_records(records: &[(u64, Vec<u8>)]) -> io::Result<Vec<u8>> {
     let values = records
         .iter()
         .map(|(lsn, data)| {
-            let mut object = Map::new();
-            object.insert("lsn".into(), u64_json(*lsn));
-            object.insert("data".into(), JsonValue::String(to_hex(data)));
-            JsonValue::Object(object)
+            JsonValue::Object(json_map!(
+                "lsn" => *lsn,
+                "data" => hex::encode(data),
+            ))
         })
         .collect();
     encode_value(&JsonValue::Array(values))
@@ -345,18 +352,17 @@ pub fn decode_archived_logical_wal_records(
     bytes: &[u8],
 ) -> io::Result<Vec<ArchivedLogicalWalRecord>> {
     let value = decode_value(bytes)?;
-    let Some(entries) = value.as_array() else {
-        return Err(invalid_data("archived logical wal must be a JSON array"));
-    };
-
+    let entries = value
+        .as_array()
+        .ok_or_else(|| invalid_data("archived logical wal must be a JSON array"))?;
     let mut out = Vec::new();
     for entry in entries {
         let Some(data_hex) = entry.get("data").and_then(JsonValue::as_str) else {
             continue;
         };
         out.push(ArchivedLogicalWalRecord {
-            lsn: entry.get("lsn").and_then(JsonValue::as_u64).unwrap_or(0),
-            data: from_hex(data_hex).map_err(|err| invalid_data(format!("decode hex: {err}")))?,
+            lsn: u64_field(entry, "lsn").unwrap_or(0),
+            data: hex::decode(data_hex).map_err(|err| invalid_data(format!("decode hex: {err}")))?,
         });
     }
     Ok(out)
@@ -367,17 +373,14 @@ pub fn encode_unified_manifest_json(manifest: &UnifiedManifest) -> io::Result<Ve
 }
 
 pub fn decode_unified_manifest_json(bytes: &[u8]) -> io::Result<UnifiedManifest> {
-    let value = decode_value(bytes)?;
-    unified_manifest_from_json(&value)
+    unified_manifest_from_json(&decode_value(bytes)?)
 }
 
 pub fn sha256_file_hex(path: &Path) -> io::Result<String> {
-    use std::fs::File;
     use std::io::Read;
-
     let mut hasher = Sha256::new();
-    let mut file = File::open(path)?;
-    let mut buf = vec![0u8; 8 * 1024];
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0u8; 8 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -385,34 +388,23 @@ pub fn sha256_file_hex(path: &Path) -> io::Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(to_hex(&hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    to_hex(&hasher.finalize())
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn backup_head_to_json(head: &BackupHead) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "timeline_id".into(),
-        JsonValue::String(head.timeline_id.clone()),
-    );
-    object.insert(
-        "snapshot_key".into(),
-        JsonValue::String(head.snapshot_key.clone()),
-    );
-    object.insert("snapshot_id".into(), u64_json(head.snapshot_id));
-    object.insert("snapshot_time".into(), u64_json(head.snapshot_time));
-    object.insert("current_lsn".into(), u64_json(head.current_lsn));
-    object.insert("last_archived_lsn".into(), u64_json(head.last_archived_lsn));
-    object.insert(
-        "wal_prefix".into(),
-        JsonValue::String(head.wal_prefix.clone()),
-    );
-    JsonValue::Object(object)
+    JsonValue::Object(json_map!(
+        "timeline_id" => head.timeline_id.clone(),
+        "snapshot_key" => head.snapshot_key.clone(),
+        "snapshot_id" => head.snapshot_id,
+        "snapshot_time" => head.snapshot_time,
+        "current_lsn" => head.current_lsn,
+        "last_archived_lsn" => head.last_archived_lsn,
+        "wal_prefix" => head.wal_prefix.clone(),
+    ))
 }
 
 fn backup_head_from_json(value: &JsonValue) -> io::Result<BackupHead> {
@@ -428,50 +420,25 @@ fn backup_head_from_json(value: &JsonValue) -> io::Result<BackupHead> {
 }
 
 fn snapshot_manifest_to_json(manifest: &SnapshotManifest) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "timeline_id".into(),
-        JsonValue::String(manifest.timeline_id.clone()),
+    let mut object = json_map!(
+        "timeline_id" => manifest.timeline_id.clone(),
+        "snapshot_key" => manifest.snapshot_key.clone(),
+        "snapshot_id" => manifest.snapshot_id,
+        "snapshot_time" => manifest.snapshot_time,
+        "base_lsn" => manifest.base_lsn,
+        "schema_version" => manifest.schema_version,
+        "format_version" => manifest.format_version,
     );
-    object.insert(
-        "snapshot_key".into(),
-        JsonValue::String(manifest.snapshot_key.clone()),
-    );
-    object.insert("snapshot_id".into(), u64_json(manifest.snapshot_id));
-    object.insert("snapshot_time".into(), u64_json(manifest.snapshot_time));
-    object.insert("base_lsn".into(), u64_json(manifest.base_lsn));
-    object.insert(
-        "schema_version".into(),
-        u64_json(manifest.schema_version as u64),
-    );
-    object.insert(
-        "format_version".into(),
-        u64_json(manifest.format_version as u64),
-    );
-    if let Some(sha) = &manifest.snapshot_sha256 {
-        object.insert("snapshot_sha256".into(), JsonValue::String(sha.clone()));
-    }
+    insert_opt(&mut object, "snapshot_sha256", manifest.snapshot_sha256.clone());
     JsonValue::Object(object)
 }
 
 fn snapshot_manifest_from_json(value: &JsonValue) -> io::Result<SnapshotManifest> {
     Ok(SnapshotManifest {
         timeline_id: string_field(value, "timeline_id").unwrap_or_else(|| "main".to_string()),
-        snapshot_key: required_string(
-            value,
-            "snapshot_key",
-            "snapshot manifest missing snapshot_key",
-        )?,
-        snapshot_id: required_u64(
-            value,
-            "snapshot_id",
-            "snapshot manifest missing snapshot_id",
-        )?,
-        snapshot_time: required_u64(
-            value,
-            "snapshot_time",
-            "snapshot manifest missing snapshot_time",
-        )?,
+        snapshot_key: required_string(value, "snapshot_key", "snapshot manifest missing snapshot_key")?,
+        snapshot_id: required_u64(value, "snapshot_id", "snapshot manifest missing snapshot_id")?,
+        snapshot_time: required_u64(value, "snapshot_time", "snapshot manifest missing snapshot_time")?,
         base_lsn: u64_field(value, "base_lsn").unwrap_or(0),
         schema_version: u64_field(value, "schema_version")
             .unwrap_or(BACKUP_MANIFEST_FORMAT_VERSION as u64) as u32,
@@ -482,18 +449,15 @@ fn snapshot_manifest_from_json(value: &JsonValue) -> io::Result<SnapshotManifest
 }
 
 fn wal_segment_manifest_to_json(manifest: &WalSegmentManifest) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("key".into(), JsonValue::String(manifest.key.clone()));
-    object.insert("lsn_start".into(), u64_json(manifest.lsn_start));
-    object.insert("lsn_end".into(), u64_json(manifest.lsn_end));
-    object.insert("size_bytes".into(), u64_json(manifest.size_bytes));
-    object.insert("created_at".into(), u64_json(manifest.created_at));
-    if let Some(sha) = &manifest.sha256 {
-        object.insert("sha256".into(), JsonValue::String(sha.clone()));
-    }
-    if let Some(prev) = &manifest.prev_hash {
-        object.insert("prev_hash".into(), JsonValue::String(prev.clone()));
-    }
+    let mut object = json_map!(
+        "key" => manifest.key.clone(),
+        "lsn_start" => manifest.lsn_start,
+        "lsn_end" => manifest.lsn_end,
+        "size_bytes" => manifest.size_bytes,
+        "created_at" => manifest.created_at,
+    );
+    insert_opt(&mut object, "sha256", manifest.sha256.clone());
+    insert_opt(&mut object, "prev_hash", manifest.prev_hash.clone());
     JsonValue::Object(object)
 }
 
@@ -510,62 +474,38 @@ fn wal_segment_manifest_from_json(value: &JsonValue) -> io::Result<WalSegmentMan
 }
 
 fn unified_manifest_to_json(manifest: &UnifiedManifest) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "version".into(),
-        JsonValue::String(manifest.version.clone()),
-    );
-    object.insert(
-        "engine_version".into(),
-        JsonValue::String(manifest.engine_version.clone()),
-    );
-    object.insert("latest_lsn".into(), u64_json(manifest.latest_lsn));
-    object.insert(
-        "snapshots".into(),
-        JsonValue::Array(
-            manifest
-                .snapshots
-                .iter()
-                .map(unified_snapshot_to_json)
-                .collect(),
-        ),
-    );
-    object.insert(
-        "wal_segments".into(),
-        JsonValue::Array(
-            manifest
-                .wal_segments
-                .iter()
-                .map(unified_wal_to_json)
-                .collect(),
-        ),
-    );
-    JsonValue::Object(object)
+    let snapshots: Vec<JsonValue> = manifest
+        .snapshots
+        .iter()
+        .map(unified_snapshot_to_json)
+        .collect();
+    let wal_segments: Vec<JsonValue> = manifest
+        .wal_segments
+        .iter()
+        .map(unified_wal_to_json)
+        .collect();
+    JsonValue::Object(json_map!(
+        "version" => manifest.version.clone(),
+        "engine_version" => manifest.engine_version.clone(),
+        "latest_lsn" => manifest.latest_lsn,
+        "snapshots" => snapshots,
+        "wal_segments" => wal_segments,
+    ))
 }
 
 fn unified_manifest_from_json(value: &JsonValue) -> io::Result<UnifiedManifest> {
-    let Some(object) = value.as_object() else {
-        return Err(invalid_data("unified manifest must be a JSON object"));
-    };
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_data("unified manifest must be a JSON object"))?;
     let snapshots = object
         .get("snapshots")
         .and_then(JsonValue::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| unified_snapshot_from_json(entry).ok())
-                .collect()
-        })
+        .map(|entries| entries.iter().filter_map(|e| unified_snapshot_from_json(e).ok()).collect())
         .unwrap_or_default();
     let wal_segments = object
         .get("wal_segments")
         .and_then(JsonValue::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| unified_wal_from_json(entry).ok())
-                .collect()
-        })
+        .map(|entries| entries.iter().filter_map(|e| unified_wal_from_json(e).ok()).collect())
         .unwrap_or_default();
     Ok(UnifiedManifest {
         version: string_field(value, "version").unwrap_or_else(|| "1.0".to_string()),
@@ -578,90 +518,66 @@ fn unified_manifest_from_json(value: &JsonValue) -> io::Result<UnifiedManifest> 
 }
 
 fn unified_snapshot_to_json(entry: &UnifiedSnapshotEntry) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("id".into(), u64_json(entry.id));
-    object.insert("lsn".into(), u64_json(entry.lsn));
-    object.insert("ts".into(), u64_json(entry.ts));
-    object.insert("bytes".into(), u64_json(entry.bytes));
-    object.insert("key".into(), JsonValue::String(entry.key.clone()));
-    if let Some(checksum) = &entry.checksum {
-        object.insert(
-            "checksum".into(),
-            JsonValue::String(format!("sha256:{checksum}")),
-        );
-    }
+    let mut object = json_map!(
+        "id" => entry.id,
+        "lsn" => entry.lsn,
+        "ts" => entry.ts,
+        "bytes" => entry.bytes,
+        "key" => entry.key.clone(),
+    );
+    insert_opt(
+        &mut object,
+        "checksum",
+        entry.checksum.as_ref().map(|c| format!("sha256:{c}")),
+    );
     JsonValue::Object(object)
 }
 
 fn unified_snapshot_from_json(value: &JsonValue) -> io::Result<UnifiedSnapshotEntry> {
-    let Some(object) = value.as_object() else {
+    if !value.is_object() {
         return Err(invalid_data("snapshot entry must be a JSON object"));
-    };
+    }
     Ok(UnifiedSnapshotEntry {
-        id: object.get("id").and_then(JsonValue::as_u64).unwrap_or(0),
-        lsn: object.get("lsn").and_then(JsonValue::as_u64).unwrap_or(0),
-        ts: object.get("ts").and_then(JsonValue::as_u64).unwrap_or(0),
-        bytes: object.get("bytes").and_then(JsonValue::as_u64).unwrap_or(0),
-        key: object
-            .get("key")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| invalid_data("snapshot entry missing key"))?
-            .to_string(),
-        checksum: object
-            .get("checksum")
-            .and_then(JsonValue::as_str)
-            .map(strip_sha256_prefix),
+        id: u64_field(value, "id").unwrap_or(0),
+        lsn: u64_field(value, "lsn").unwrap_or(0),
+        ts: u64_field(value, "ts").unwrap_or(0),
+        bytes: u64_field(value, "bytes").unwrap_or(0),
+        key: required_string(value, "key", "snapshot entry missing key")?,
+        checksum: string_field(value, "checksum").map(|s| strip_sha256_prefix(&s)),
     })
 }
 
 fn unified_wal_to_json(entry: &UnifiedWalEntry) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("lsn_start".into(), u64_json(entry.lsn_start));
-    object.insert("lsn_end".into(), u64_json(entry.lsn_end));
-    object.insert("key".into(), JsonValue::String(entry.key.clone()));
-    object.insert("bytes".into(), u64_json(entry.bytes));
-    if let Some(checksum) = &entry.checksum {
-        object.insert(
-            "checksum".into(),
-            JsonValue::String(format!("sha256:{checksum}")),
-        );
-    }
-    if let Some(prev_hash) = &entry.prev_hash {
-        object.insert(
-            "prev_hash".into(),
-            JsonValue::String(format!("sha256:{prev_hash}")),
-        );
-    }
+    let mut object = json_map!(
+        "lsn_start" => entry.lsn_start,
+        "lsn_end" => entry.lsn_end,
+        "key" => entry.key.clone(),
+        "bytes" => entry.bytes,
+    );
+    insert_opt(
+        &mut object,
+        "checksum",
+        entry.checksum.as_ref().map(|c| format!("sha256:{c}")),
+    );
+    insert_opt(
+        &mut object,
+        "prev_hash",
+        entry.prev_hash.as_ref().map(|h| format!("sha256:{h}")),
+    );
     JsonValue::Object(object)
 }
 
 fn unified_wal_from_json(value: &JsonValue) -> io::Result<UnifiedWalEntry> {
-    let Some(object) = value.as_object() else {
+    if !value.is_object() {
         return Err(invalid_data("wal segment entry must be a JSON object"));
-    };
+    }
     Ok(UnifiedWalEntry {
-        lsn_start: object
-            .get("lsn_start")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0),
-        lsn_end: object
-            .get("lsn_end")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0),
-        key: object
-            .get("key")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| invalid_data("wal segment entry missing key"))?
-            .to_string(),
-        bytes: object.get("bytes").and_then(JsonValue::as_u64).unwrap_or(0),
-        checksum: object
-            .get("checksum")
-            .and_then(JsonValue::as_str)
-            .map(strip_sha256_prefix),
-        prev_hash: object
-            .get("prev_hash")
-            .and_then(JsonValue::as_str)
-            .map(strip_sha256_prefix),
+        lsn_start: u64_field(value, "lsn_start").unwrap_or(0),
+        lsn_end: u64_field(value, "lsn_end").unwrap_or(0),
+        key: required_string(value, "key", "wal segment entry missing key")?,
+        bytes: u64_field(value, "bytes").unwrap_or(0),
+        checksum: string_field(value, "checksum").map(|s| strip_sha256_prefix(&s)),
+        prev_hash: string_field(value, "prev_hash").map(|s| strip_sha256_prefix(&s)),
     })
 }
 
@@ -683,56 +599,15 @@ fn required_u64(value: &JsonValue, field: &str, message: &'static str) -> io::Re
 }
 
 fn string_field(value: &JsonValue, field: &str) -> Option<String> {
-    value
-        .get(field)
-        .and_then(JsonValue::as_str)
-        .map(ToOwned::to_owned)
+    value.get(field).and_then(JsonValue::as_str).map(ToOwned::to_owned)
 }
 
 fn u64_field(value: &JsonValue, field: &str) -> Option<u64> {
     value.get(field).and_then(JsonValue::as_u64)
 }
 
-fn u64_json(value: u64) -> JsonValue {
-    JsonValue::Number(value.into())
-}
-
 fn strip_sha256_prefix(value: &str) -> String {
     value.strip_prefix("sha256:").unwrap_or(value).to_string()
-}
-
-fn to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn from_hex(value: &str) -> Result<Vec<u8>, &'static str> {
-    if !value.len().is_multiple_of(2) {
-        return Err("odd-length hex string");
-    }
-
-    let mut out = Vec::with_capacity(value.len() / 2);
-    let bytes = value.as_bytes();
-    for idx in (0..bytes.len()).step_by(2) {
-        let high = hex_nibble(bytes[idx]).ok_or("invalid hex digit")?;
-        let low = hex_nibble(bytes[idx + 1]).ok_or("invalid hex digit")?;
-        out.push((high << 4) | low);
-    }
-    Ok(out)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn invalid_data(message: impl Into<String>) -> io::Error {
@@ -743,9 +618,8 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 mod tests {
     use super::*;
 
-    #[test]
-    fn backup_manifest_json_round_trips() {
-        let head = BackupHead {
+    fn sample_head() -> BackupHead {
+        BackupHead {
             timeline_id: "main".into(),
             snapshot_key: "snapshots/1.snapshot".into(),
             snapshot_id: 1,
@@ -753,13 +627,11 @@ mod tests {
             current_lsn: 3,
             last_archived_lsn: 4,
             wal_prefix: "wal/".into(),
-        };
-        assert_eq!(
-            decode_backup_head_json(&encode_backup_head_json(&head).unwrap()).unwrap(),
-            head
-        );
+        }
+    }
 
-        let snapshot = SnapshotManifest {
+    fn sample_snapshot() -> SnapshotManifest {
+        SnapshotManifest {
             timeline_id: "main".into(),
             snapshot_key: "snapshots/1.snapshot".into(),
             snapshot_id: 1,
@@ -768,101 +640,63 @@ mod tests {
             schema_version: BACKUP_MANIFEST_FORMAT_VERSION,
             format_version: BACKUP_MANIFEST_FORMAT_VERSION,
             snapshot_sha256: Some("abc".into()),
-        };
+        }
+    }
+
+    fn sample_wal() -> WalSegmentManifest {
+        WalSegmentManifest {
+            key: "wal/000000000010-000000000020.wal".into(),
+            lsn_start: 10,
+            lsn_end: 20,
+            size_bytes: 128,
+            created_at: 30,
+            sha256: Some("abc".into()),
+            prev_hash: Some("def".into()),
+        }
+    }
+
+    #[test]
+    fn backup_manifest_json_round_trips() {
+        let head = sample_head();
+        assert_eq!(decode_backup_head_json(&encode_backup_head_json(&head).unwrap()).unwrap(), head);
+        let snapshot = sample_snapshot();
         assert_eq!(
-            decode_snapshot_manifest_json(&encode_snapshot_manifest_json(&snapshot).unwrap())
-                .unwrap(),
+            decode_snapshot_manifest_json(&encode_snapshot_manifest_json(&snapshot).unwrap()).unwrap(),
             snapshot
         );
     }
 
     #[test]
     fn wal_segment_manifest_json_round_trips() {
-        let manifest = WalSegmentManifest {
-            key: "wal/000000000010-000000000020.wal".into(),
-            lsn_start: 10,
-            lsn_end: 20,
-            size_bytes: 128,
-            created_at: 30,
-            sha256: Some("abc".into()),
-            prev_hash: Some("def".into()),
-        };
+        let manifest = sample_wal();
         assert_eq!(
             decode_wal_segment_manifest_json(&encode_wal_segment_manifest_json(&manifest).unwrap())
                 .unwrap(),
             manifest
         );
-        assert_eq!(
-            wal_segment_manifest_key(&manifest.key),
-            "wal/000000000010-000000000020.wal.manifest.json"
-        );
-        assert_eq!(
-            archived_wal_segment_key("wal/", 10, 20),
-            "wal/000000000010-000000000020.wal"
-        );
-        assert_eq!(
-            parse_archived_wal_segment_key("wal/000000000010-000000000020.wal"),
-            Some((10, 20))
-        );
-        assert!(is_archived_wal_segment_key(
-            "wal/000000000010-000000000020.wal"
-        ));
-        assert!(is_backup_manifest_sidecar_key(
-            "wal/000000000010-000000000020.wal.manifest.json"
-        ));
-        assert_eq!(
-            parse_archived_wal_segment_key("wal/not-a-segment.wal"),
-            None
-        );
+        let key = "wal/000000000010-000000000020.wal";
+        let sidecar = "wal/000000000010-000000000020.wal.manifest.json";
+        assert_eq!(wal_segment_manifest_key(&manifest.key), sidecar);
+        assert_eq!(archived_wal_segment_key("wal/", 10, 20), key);
+        assert_eq!(parse_archived_wal_segment_key(key), Some((10, 20)));
+        assert!(is_archived_wal_segment_key(key));
+        assert!(is_backup_manifest_sidecar_key(sidecar));
+        assert_eq!(parse_archived_wal_segment_key("wal/not-a-segment.wal"), None);
     }
 
     #[test]
     fn backup_json_artifacts_pair_keys_with_encoded_bodies() {
-        let snapshot = SnapshotManifest {
-            timeline_id: "main".into(),
-            snapshot_key: "snapshots/1.snapshot".into(),
-            snapshot_id: 1,
-            snapshot_time: 2,
-            base_lsn: 3,
-            schema_version: BACKUP_MANIFEST_FORMAT_VERSION,
-            format_version: BACKUP_MANIFEST_FORMAT_VERSION,
-            snapshot_sha256: Some("abc".into()),
-        };
+        let snapshot = sample_snapshot();
         let artifact = snapshot_manifest_artifact(&snapshot).unwrap();
         assert_eq!(artifact.key, "snapshots/1.snapshot.manifest.json");
-        assert_eq!(
-            decode_snapshot_manifest_json(&artifact.body).unwrap(),
-            snapshot
-        );
+        assert_eq!(decode_snapshot_manifest_json(&artifact.body).unwrap(), snapshot);
 
-        let wal = WalSegmentManifest {
-            key: "wal/000000000010-000000000020.wal".into(),
-            lsn_start: 10,
-            lsn_end: 20,
-            size_bytes: 128,
-            created_at: 30,
-            sha256: Some("abc".into()),
-            prev_hash: Some("def".into()),
-        };
+        let wal = sample_wal();
         let artifact = wal_segment_manifest_artifact(&wal).unwrap();
-        assert_eq!(
-            artifact.key,
-            "wal/000000000010-000000000020.wal.manifest.json"
-        );
-        assert_eq!(
-            decode_wal_segment_manifest_json(&artifact.body).unwrap(),
-            wal
-        );
+        assert_eq!(artifact.key, "wal/000000000010-000000000020.wal.manifest.json");
+        assert_eq!(decode_wal_segment_manifest_json(&artifact.body).unwrap(), wal);
 
-        let head = BackupHead {
-            timeline_id: "main".into(),
-            snapshot_key: "snapshots/1.snapshot".into(),
-            snapshot_id: 1,
-            snapshot_time: 2,
-            current_lsn: 3,
-            last_archived_lsn: 4,
-            wal_prefix: "wal/".into(),
-        };
+        let head = sample_head();
         let artifact = backup_head_artifact("manifests/head.json", &head).unwrap();
         assert_eq!(artifact.key, "manifests/head.json");
         assert_eq!(decode_backup_head_json(&artifact.body).unwrap(), head);
@@ -887,84 +721,46 @@ mod tests {
         );
         let artifact = unified_manifest_artifact("tenant/db/", &unified).unwrap();
         assert_eq!(artifact.key, "tenant/db/MANIFEST.json");
-        assert_eq!(
-            decode_unified_manifest_json(&artifact.body).unwrap(),
-            unified
-        );
+        assert_eq!(decode_unified_manifest_json(&artifact.body).unwrap(), unified);
     }
 
     #[test]
     fn backup_artifact_keys_and_prefixes_are_canonical() {
-        assert_eq!(
-            backup_head_key("tenant/db/"),
-            "tenant/db/manifests/head.json"
-        );
-        assert_eq!(
-            backup_head_key("/tenant/db/"),
-            "tenant/db/manifests/head.json"
-        );
-        assert_eq!(backup_head_key(""), "manifests/head.json");
+        for (input, expected) in [
+            ("tenant/db/", "tenant/db/manifests/head.json"),
+            ("/tenant/db/", "tenant/db/manifests/head.json"),
+            ("", "manifests/head.json"),
+        ] {
+            assert_eq!(backup_head_key(input), expected);
+        }
         assert_eq!(backup_snapshot_prefix("tenant/db"), "tenant/db/snapshots/");
         assert_eq!(backup_wal_prefix("tenant/db"), "tenant/db/wal/");
-        assert_eq!(
-            backup_snapshot_dir(Path::new("/tmp/reddb")).as_path(),
-            Path::new("/tmp/reddb/snapshots")
-        );
-        assert_eq!(
-            backup_wal_dir(Path::new("/tmp/reddb")).as_path(),
-            Path::new("/tmp/reddb/wal")
-        );
-        // These are *local filesystem* prefixes (the remote-key builders
-        // above are the string-joined ones), so the expectation has to be
-        // built with the same platform separator `Path::join` uses — hard
-        // coding `/` for the join while using MAIN_SEPARATOR for the trailing
-        // byte only matched on POSIX.
-        assert_eq!(
-            backup_snapshot_dir_prefix(Path::new("/tmp/reddb")),
-            format!(
-                "{}{}",
-                Path::new("/tmp/reddb").join("snapshots").display(),
-                std::path::MAIN_SEPARATOR
-            )
-        );
-        assert_eq!(
-            backup_wal_dir_prefix(Path::new("/tmp/reddb")),
-            format!(
-                "{}{}",
-                Path::new("/tmp/reddb").join("wal").display(),
-                std::path::MAIN_SEPARATOR
-            )
-        );
-        assert_eq!(remote_database_key("tenant/db/"), "tenant/db/data.rdb");
-        assert_eq!(
-            remote_database_key("/var/lib/reddb"),
-            "/var/lib/reddb/data.rdb"
-        );
-        assert_eq!(remote_database_key(""), "data.rdb");
-        assert_eq!(
-            archived_snapshot_key("tenant/db/snapshots/", 7, 1730000000000),
-            "tenant/db/snapshots/000000000007-1730000000000.snapshot"
-        );
-        assert_eq!(
-            parse_archived_snapshot_key("tenant/db/snapshots/000000000007-1730000000000.snapshot"),
-            Some((7, 1730000000000))
-        );
-        assert!(is_archived_snapshot_key(
-            "tenant/db/snapshots/000000000007-1730000000000.snapshot"
-        ));
-        assert!(!is_archived_snapshot_key(
-            "tenant/db/snapshots/000000000007-1730000000000.snapshot.manifest.json"
-        ));
-        assert_eq!(
-            backup_root_from_snapshot_prefix("tenant/db/snapshots/"),
-            "tenant/db/"
-        );
-        assert_eq!(
-            backup_root_from_snapshot_prefix("tenant/db/snapshots/hourly/"),
-            "tenant/db/"
-        );
-        assert_eq!(backup_root_from_snapshot_prefix("snapshots/"), "");
-        assert_eq!(backup_root_from_snapshot_prefix("tenant/db"), "tenant/db/");
+        let base = Path::new("/tmp/reddb");
+        assert_eq!(backup_snapshot_dir(base), Path::new("/tmp/reddb/snapshots"));
+        assert_eq!(backup_wal_dir(base), Path::new("/tmp/reddb/wal"));
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(backup_snapshot_dir_prefix(base), format!("{}{sep}", base.join("snapshots").display()));
+        assert_eq!(backup_wal_dir_prefix(base), format!("{}{sep}", base.join("wal").display()));
+        for (input, expected) in [
+            ("tenant/db/", "tenant/db/data.rdb"),
+            ("/var/lib/reddb", "/var/lib/reddb/data.rdb"),
+            ("", "data.rdb"),
+        ] {
+            assert_eq!(remote_database_key(input), expected);
+        }
+        let snap_key = "tenant/db/snapshots/000000000007-1730000000000.snapshot";
+        assert_eq!(archived_snapshot_key("tenant/db/snapshots/", 7, 1730000000000), snap_key);
+        assert_eq!(parse_archived_snapshot_key(snap_key), Some((7, 1730000000000)));
+        assert!(is_archived_snapshot_key(snap_key));
+        assert!(!is_archived_snapshot_key(&format!("{snap_key}.manifest.json")));
+        for (input, expected) in [
+            ("tenant/db/snapshots/", "tenant/db/"),
+            ("tenant/db/snapshots/hourly/", "tenant/db/"),
+            ("snapshots/", ""),
+            ("tenant/db", "tenant/db/"),
+        ] {
+            assert_eq!(backup_root_from_snapshot_prefix(input), expected);
+        }
     }
 
     #[test]
@@ -974,33 +770,20 @@ mod tests {
         let text = String::from_utf8(body.clone()).unwrap();
         assert!(text.contains("\"lsn\":7"));
         assert!(text.contains("\"data\":\"000102faff\""));
-
-        let decoded = decode_archived_logical_wal_records(&body).unwrap();
         assert_eq!(
-            decoded,
+            decode_archived_logical_wal_records(&body).unwrap(),
             vec![
-                ArchivedLogicalWalRecord {
-                    lsn: 7,
-                    data: vec![0, 1, 2, 250, 255],
-                },
-                ArchivedLogicalWalRecord {
-                    lsn: 9,
-                    data: b"wal".to_vec(),
-                },
+                ArchivedLogicalWalRecord { lsn: 7, data: vec![0, 1, 2, 250, 255] },
+                ArchivedLogicalWalRecord { lsn: 9, data: b"wal".to_vec() },
             ]
         );
     }
 
     #[test]
     fn archived_logical_wal_records_decode_skips_entries_without_data() {
-        let body = br#"[{"lsn":1},{"lsn":2,"data":"0a"}]"#;
-        let decoded = decode_archived_logical_wal_records(body).unwrap();
         assert_eq!(
-            decoded,
-            vec![ArchivedLogicalWalRecord {
-                lsn: 2,
-                data: vec![10],
-            }]
+            decode_archived_logical_wal_records(br#"[{"lsn":1},{"lsn":2,"data":"0a"}]"#).unwrap(),
+            vec![ArchivedLogicalWalRecord { lsn: 2, data: vec![10] }]
         );
     }
 
@@ -1025,13 +808,9 @@ mod tests {
                 prev_hash: Some("9f8b".into()),
             }],
         );
-
         let body = String::from_utf8(encode_unified_manifest_json(&manifest).unwrap()).unwrap();
         assert!(body.contains("\"checksum\":\"sha256:9f8b\""));
         assert!(body.contains("\"prev_hash\":\"sha256:9f8b\""));
-        assert_eq!(
-            decode_unified_manifest_json(body.as_bytes()).unwrap(),
-            manifest
-        );
+        assert_eq!(decode_unified_manifest_json(body.as_bytes()).unwrap(), manifest);
     }
 }

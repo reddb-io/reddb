@@ -23,6 +23,7 @@
 //!    (`artifact_state = 'unavailable'`, `search_capable = false`)
 //!    rather than NULL — per the #746 thread-discussion decision.
 
+use crate::support::{exec_ok as exec, text, uint};
 use std::collections::HashSet;
 
 use reddb::runtime::RedDBRuntime;
@@ -60,11 +61,6 @@ fn open_runtime() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
 }
 
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
-
 fn select(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
     rt.execute_query(sql)
         .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
@@ -75,21 +71,6 @@ fn find_row<'a>(records: &'a [UnifiedRecord], name: &str) -> Option<&'a UnifiedR
         Some(Value::Text(value)) => value.as_ref() == name,
         _ => false,
     })
-}
-
-fn text(row: &UnifiedRecord, column: &str) -> String {
-    match row.get(column) {
-        Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text column `{column}`, got {other:?}"),
-    }
-}
-
-fn uint(row: &UnifiedRecord, column: &str) -> u64 {
-    match row.get(column) {
-        Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned column `{column}`, got {other:?}"),
-    }
 }
 
 fn boolean(row: &UnifiedRecord, column: &str) -> bool {

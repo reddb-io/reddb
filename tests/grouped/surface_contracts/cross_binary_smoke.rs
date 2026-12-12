@@ -7,9 +7,8 @@
 //! Both binaries are reached through Cargo's `CARGO_BIN_EXE_*`
 //! env vars so the test never duplicates path knowledge.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::pick_port;
+use crate::support;
 
 use std::io::{ErrorKind, Read};
 use std::net::TcpStream;
@@ -52,13 +51,6 @@ fn red_client_binary() -> PathBuf {
         path.set_extension("exe");
     }
     path
-}
-
-fn pick_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let p = l.local_addr().unwrap().port();
-    drop(l);
-    p
 }
 
 /// Block until `host:port` accepts a TCP connection or the deadline

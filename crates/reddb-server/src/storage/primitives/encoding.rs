@@ -231,309 +231,95 @@ pub fn read_f32(bytes: &[u8], pos: &mut usize) -> Result<f32, DecodeError> {
 mod tests {
     use super::*;
 
-    // ==================== VarInt Tests ====================
-
-    #[test]
-    fn test_varu32_single_byte() {
+    fn roundtrip<T: PartialEq + std::fmt::Debug>(
+        val: T,
+        write: impl Fn(&mut Vec<u8>, &T),
+        read: impl Fn(&[u8], &mut usize) -> Result<T, DecodeError>,
+    ) {
         let mut buf = Vec::new();
-        write_varu32(&mut buf, 0);
-        assert_eq!(buf, vec![0]);
-
-        buf.clear();
-        write_varu32(&mut buf, 1);
-        assert_eq!(buf, vec![1]);
-
-        buf.clear();
-        write_varu32(&mut buf, 127);
-        assert_eq!(buf, vec![127]);
-    }
-
-    #[test]
-    fn test_varu32_multi_byte() {
-        let mut buf = Vec::new();
-        write_varu32(&mut buf, 128);
-        assert_eq!(buf, vec![0x80, 0x01]);
-
-        buf.clear();
-        write_varu32(&mut buf, 300);
+        write(&mut buf, &val);
         let mut pos = 0;
-        assert_eq!(read_varu32(&buf, &mut pos).unwrap(), 300);
-
-        buf.clear();
-        write_varu32(&mut buf, 16384);
-        pos = 0;
-        assert_eq!(read_varu32(&buf, &mut pos).unwrap(), 16384);
+        assert_eq!(read(&buf, &mut pos).unwrap(), val);
+        assert_eq!(pos, buf.len());
     }
 
     #[test]
-    fn test_varu32_max() {
-        let mut buf = Vec::new();
-        write_varu32(&mut buf, u32::MAX);
-        let mut pos = 0;
-        assert_eq!(read_varu32(&buf, &mut pos).unwrap(), u32::MAX);
-    }
-
-    #[test]
-    fn test_varu32_roundtrip() {
-        let values = [
-            0,
-            1,
-            127,
-            128,
-            255,
-            256,
-            16383,
-            16384,
-            2097151,
-            2097152,
-            u32::MAX,
-        ];
-        for &val in &values {
+    fn varint_roundtrip_and_errors() {
+        for (val, expected) in [(0u32, &[0][..]), (1, &[1]), (127, &[127]), (128, &[0x80, 0x01])] {
             let mut buf = Vec::new();
             write_varu32(&mut buf, val);
-            let mut pos = 0;
-            assert_eq!(
-                read_varu32(&buf, &mut pos).unwrap(),
-                val,
-                "Failed for {}",
-                val
-            );
+            assert_eq!(buf, expected);
         }
-    }
-
-    #[test]
-    fn test_varu64_roundtrip() {
-        let values = [0u64, 1, 127, 128, 255, 16384, u32::MAX as u64, u64::MAX];
-        for &val in &values {
-            let mut buf = Vec::new();
-            write_varu64(&mut buf, val);
-            let mut pos = 0;
-            assert_eq!(
-                read_varu64(&buf, &mut pos).unwrap(),
-                val,
-                "Failed for {}",
-                val
-            );
+        for val in [0u32, 1, 127, 128, 255, 256, 300, 16383, 16384, 2097151, 2097152, u32::MAX] {
+            roundtrip(val, |b, v| write_varu32(b, *v), read_varu32);
         }
-    }
-
-    #[test]
-    fn test_vari32_roundtrip() {
-        let values = [0i32, 1, -1, 127, -128, i32::MAX, i32::MIN];
-        for &val in &values {
-            let mut buf = Vec::new();
-            write_vari32(&mut buf, val);
-            let mut pos = 0;
-            assert_eq!(
-                read_vari32(&buf, &mut pos).unwrap(),
-                val,
-                "Failed for {}",
-                val
-            );
+        for val in [0u64, 1, 127, 128, 255, 16384, u32::MAX as u64, u64::MAX] {
+            roundtrip(val, |b, v| write_varu64(b, *v), read_varu64);
         }
-    }
-
-    #[test]
-    fn test_vari64_roundtrip() {
-        let values = [0i64, 1, -1, 127, -128, i64::MAX, i64::MIN];
-        for &val in &values {
-            let mut buf = Vec::new();
-            write_vari64(&mut buf, val);
-            let mut pos = 0;
-            assert_eq!(
-                read_vari64(&buf, &mut pos).unwrap(),
-                val,
-                "Failed for {}",
-                val
-            );
+        for val in [0i32, 1, -1, 127, -128, i32::MAX, i32::MIN] {
+            roundtrip(val, |b, v| write_vari32(b, *v), read_vari32);
         }
+        for val in [0i64, 1, -1, 127, -128, i64::MAX, i64::MIN] {
+            roundtrip(val, |b, v| write_vari64(b, *v), read_vari64);
+        }
+        assert!(read_varu32(&[0x80], &mut 0).is_err());
+        assert!(read_varu32(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x01], &mut 0).is_err());
     }
 
     #[test]
-    fn test_varu32_eof() {
-        let buf = vec![0x80]; // Continuation bit set but no next byte
-        let mut pos = 0;
-        assert!(read_varu32(&buf, &mut pos).is_err());
-    }
+    fn ip_bytes_string_and_sequential_encoding() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
+        let k4 = IpKey::from(&v4);
+        assert_eq!((k4.len, &k4.bytes[..4], k4.to_ip()), (4, &[192, 168, 1, 1][..], v4));
 
-    #[test]
-    fn test_varu32_overflow() {
-        // More than 5 bytes with continuation bits
-        let buf = vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
-        let mut pos = 0;
-        assert!(read_varu32(&buf, &mut pos).is_err());
-    }
+        let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        let k6 = IpKey::from(&v6);
+        assert_eq!((k6.len, k6.to_ip()), (16, v6));
 
-    // ==================== IP Address Tests ====================
-
-    #[test]
-    fn test_ip_key_ipv4() {
-        let addr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
-        let key = IpKey::from(&addr);
-        assert_eq!(key.len, 4);
-        assert_eq!(key.bytes[..4], [192, 168, 1, 1]);
-        assert_eq!(key.to_ip(), addr);
-    }
-
-    #[test]
-    fn test_ip_key_ipv6() {
-        let addr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
-        let key = IpKey::from(&addr);
-        assert_eq!(key.len, 16);
-        assert_eq!(key.to_ip(), addr);
-    }
-
-    #[test]
-    fn test_ip_key_ordering() {
         let ip1 = IpKey::from(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         let ip2 = IpKey::from(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
-        let ip3 = IpKey::from(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(ip1 < ip2 && ip2 < k4);
 
-        assert!(ip1 < ip2);
-        assert!(ip2 < ip3);
-    }
+        for (addr, len, tag) in [
+            (IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 5, 0u8),
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), 17, 1),
+        ] {
+            let mut buf = Vec::new();
+            write_ip(&mut buf, &addr);
+            assert_eq!((buf.len(), buf[0]), (len, tag));
+            assert_eq!(read_ip(&buf, &mut 0).unwrap(), addr);
+        }
+        for bad in [&[2u8, 0, 0, 0, 0][..], &[0, 192, 168], &[1, 0, 0, 0, 0, 0, 0, 0, 0]] {
+            assert!(read_ip(bad, &mut 0).is_err());
+        }
 
-    #[test]
-    fn test_write_read_ip_v4() {
-        let addr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
-        let mut buf = Vec::new();
-        write_ip(&mut buf, &addr);
+        let large: Vec<u8> = (0..1000).map(|i| (i % 256) as u8).collect();
+        for data in [&[][..], b"hello", large.as_slice()] {
+            roundtrip(data.to_vec(), |b, v| write_bytes(b, v), |b, p| read_bytes(b, p).map(|s| s.to_vec()));
+        }
+        roundtrip("Hello, World! 🌍".to_string(), |b, v| write_string(b, v), |b, p| read_string(b, p).map(str::to_owned));
 
-        assert_eq!(buf.len(), 5); // 1 tag + 4 octets
-        assert_eq!(buf[0], 0); // IPv4 tag
+        let mut bad_utf8 = Vec::new();
+        write_varu32(&mut bad_utf8, 3);
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE, 0xFD]);
+        assert!(read_string(&bad_utf8, &mut 0).is_err());
 
+        let mut trunc = Vec::new();
+        write_varu32(&mut trunc, 100);
+        trunc.extend_from_slice(&[1, 2, 3]);
+        assert!(read_bytes(&trunc, &mut 0).is_err());
+
+        let mut seq = Vec::new();
+        write_varu32(&mut seq, 42);
+        write_ip(&mut seq, &IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        write_string(&mut seq, "test");
+        write_vari32(&mut seq, -100);
         let mut pos = 0;
-        let decoded = read_ip(&buf, &mut pos).unwrap();
-        assert_eq!(decoded, addr);
-    }
-
-    #[test]
-    fn test_write_read_ip_v6() {
-        let addr = IpAddr::V6(Ipv6Addr::LOCALHOST);
-        let mut buf = Vec::new();
-        write_ip(&mut buf, &addr);
-
-        assert_eq!(buf.len(), 17); // 1 tag + 16 octets
-        assert_eq!(buf[0], 1); // IPv6 tag
-
-        let mut pos = 0;
-        let decoded = read_ip(&buf, &mut pos).unwrap();
-        assert_eq!(decoded, addr);
-    }
-
-    #[test]
-    fn test_read_ip_invalid_tag() {
-        let buf = vec![2, 0, 0, 0, 0]; // Invalid tag
-        let mut pos = 0;
-        assert!(read_ip(&buf, &mut pos).is_err());
-    }
-
-    #[test]
-    fn test_read_ip_truncated_v4() {
-        let buf = vec![0, 192, 168]; // Only 2 octets
-        let mut pos = 0;
-        assert!(read_ip(&buf, &mut pos).is_err());
-    }
-
-    #[test]
-    fn test_read_ip_truncated_v6() {
-        let buf = vec![1, 0, 0, 0, 0, 0, 0, 0, 0]; // Only 8 octets
-        let mut pos = 0;
-        assert!(read_ip(&buf, &mut pos).is_err());
-    }
-
-    // ==================== Bytes/String Tests ====================
-
-    #[test]
-    fn test_write_read_bytes_empty() {
-        let mut buf = Vec::new();
-        write_bytes(&mut buf, &[]);
-
-        let mut pos = 0;
-        let decoded = read_bytes(&buf, &mut pos).unwrap();
-        assert!(decoded.is_empty());
-    }
-
-    #[test]
-    fn test_write_read_bytes_small() {
-        let data = b"hello";
-        let mut buf = Vec::new();
-        write_bytes(&mut buf, data);
-
-        let mut pos = 0;
-        let decoded = read_bytes(&buf, &mut pos).unwrap();
-        assert_eq!(decoded, data);
-    }
-
-    #[test]
-    fn test_write_read_bytes_large() {
-        let data: Vec<u8> = (0..1000).map(|i| (i % 256) as u8).collect();
-        let mut buf = Vec::new();
-        write_bytes(&mut buf, &data);
-
-        let mut pos = 0;
-        let decoded = read_bytes(&buf, &mut pos).unwrap();
-        assert_eq!(decoded, &data[..]);
-    }
-
-    #[test]
-    fn test_write_read_string() {
-        let s = "Hello, World! 🌍";
-        let mut buf = Vec::new();
-        write_string(&mut buf, s);
-
-        let mut pos = 0;
-        let decoded = read_string(&buf, &mut pos).unwrap();
-        assert_eq!(decoded, s);
-    }
-
-    #[test]
-    fn test_read_string_invalid_utf8() {
-        let mut buf = Vec::new();
-        write_varu32(&mut buf, 3);
-        buf.extend_from_slice(&[0xFF, 0xFE, 0xFD]); // Invalid UTF-8
-
-        let mut pos = 0;
-        assert!(read_string(&buf, &mut pos).is_err());
-    }
-
-    #[test]
-    fn test_read_bytes_truncated() {
-        let mut buf = Vec::new();
-        write_varu32(&mut buf, 100); // Says 100 bytes follow
-        buf.extend_from_slice(&[1, 2, 3]); // Only 3 bytes
-
-        let mut pos = 0;
-        assert!(read_bytes(&buf, &mut pos).is_err());
-    }
-
-    // ==================== Multiple Values Tests ====================
-
-    #[test]
-    fn test_multiple_values_sequential() {
-        let mut buf = Vec::new();
-
-        // Write multiple values
-        write_varu32(&mut buf, 42);
-        write_ip(&mut buf, &IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
-        write_string(&mut buf, "test");
-        write_vari32(&mut buf, -100);
-
-        // Read them back
-        let mut pos = 0;
-        assert_eq!(read_varu32(&buf, &mut pos).unwrap(), 42);
-        assert_eq!(
-            read_ip(&buf, &mut pos).unwrap(),
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
-        );
-        assert_eq!(read_string(&buf, &mut pos).unwrap(), "test");
-        assert_eq!(read_vari32(&buf, &mut pos).unwrap(), -100);
-        assert_eq!(pos, buf.len()); // Should have consumed everything
-    }
-
-    #[test]
-    fn test_decode_error_display() {
-        let err = DecodeError("test error");
-        assert_eq!(err.0, "test error");
+        assert_eq!(read_varu32(&seq, &mut pos).unwrap(), 42);
+        assert_eq!(read_ip(&seq, &mut pos).unwrap(), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        assert_eq!(read_string(&seq, &mut pos).unwrap(), "test");
+        assert_eq!(read_vari32(&seq, &mut pos).unwrap(), -100);
+        assert_eq!(pos, seq.len());
+        assert_eq!(DecodeError("test error").0, "test error");
     }
 }

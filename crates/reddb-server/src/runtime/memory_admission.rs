@@ -1,7 +1,7 @@
 //! Admission enforcement over the shared memory accounting pool.
 
 use crate::api::{RedDBError, RedDBResult};
-use crate::storage::memory_pools::{MemoryPool, MEMORY_POOLS};
+use crate::storage::memory_pools::MemoryPool;
 use crate::storage::unified::entity::UnifiedEntity;
 use reddb_types::Value;
 
@@ -632,10 +632,10 @@ fn format_mib(bytes: u64) -> String {
     format!("{}.{} MiB", mib_tenths / 10, mib_tenths % 10)
 }
 
-#[allow(dead_code)]
-fn _assert_all_pools_named() {
-    for pool in MEMORY_POOLS {
-        let _ = didactic_pool_name(pool);
+#[test]
+fn all_memory_pools_have_names() {
+    for pool in crate::storage::memory_pools::MEMORY_POOLS {
+        assert!(!didactic_pool_name(pool).is_empty());
     }
 }
 

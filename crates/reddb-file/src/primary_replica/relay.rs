@@ -28,9 +28,9 @@ impl ReplicaRelayLogSegment {
         timeline: TimelineId,
         records: Vec<ReplicaRelayLogRecord>,
     ) -> RdbFileResult<Self> {
-        let first = records.first().ok_or_else(|| {
-            RdbFileError::InvalidOperation("relay segment cannot be empty".into())
-        })?;
+        let first = records
+            .first()
+            .ok_or_else(|| invalid("relay segment cannot be empty"))?;
         let end_lsn = records
             .iter()
             .map(|record| record.lsn)
@@ -59,7 +59,7 @@ impl ReplicaRelayLogSegment {
         let bytes = self.encode()?;
         write_bytes_atomically(path, &bytes)?;
         if fs::read(path)? != bytes {
-            return Err(RdbFileError::InvalidOperation(format!(
+            return Err(invalid(format!(
                 "relay segment read-back mismatch at {}",
                 path.display()
             )));
@@ -73,43 +73,24 @@ impl ReplicaRelayLogSegment {
 
     pub fn encode(&self) -> RdbFileResult<Vec<u8>> {
         self.validate()?;
-        let mut out = Vec::new();
-        out.extend_from_slice(RELAY_LOG_SEGMENT_MAGIC);
-        put_u16(&mut out, PRIMARY_REPLICA_ARTIFACT_VERSION);
+        let mut out = begin_frame(RELAY_LOG_SEGMENT_MAGIC, PRIMARY_REPLICA_ARTIFACT_VERSION);
         put_u64(&mut out, self.timeline.0);
         put_u64(&mut out, self.start_lsn);
         put_u64(&mut out, self.end_lsn);
         put_u64(&mut out, self.records.len() as u64);
         for record in &self.records {
             put_u64(&mut out, record.lsn);
-            let payload_len = u32::try_from(record.payload.len()).map_err(|_| {
-                RdbFileError::InvalidOperation("relay record payload too large".into())
-            })?;
+            let payload_len = u32::try_from(record.payload.len())
+                .map_err(|_| invalid("relay record payload too large"))?;
             put_u32(&mut out, payload_len);
             out.extend_from_slice(&record.payload);
         }
-        let checksum = crc32(&out);
-        put_u32(&mut out, checksum);
-        Ok(out)
+        Ok(finish_frame(out))
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        verify_checksum(bytes, "replica relay log segment")?;
-        let payload_end = bytes.len() - CHECKSUM_LEN;
-        let mut cursor = 0usize;
-        expect_magic(
-            bytes,
-            &mut cursor,
-            payload_end,
-            RELAY_LOG_SEGMENT_MAGIC,
-            "replica relay log segment",
-        )?;
-        let version = take_u16(bytes, &mut cursor, payload_end)?;
-        if version != PRIMARY_REPLICA_ARTIFACT_VERSION {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "unsupported relay log segment version {version}"
-            )));
-        }
+        let (mut cursor, payload_end) =
+            open_frame_v1(bytes, RELAY_LOG_SEGMENT_MAGIC, "replica relay log segment")?;
         let timeline = TimelineId(take_u64(bytes, &mut cursor, payload_end)?);
         let start_lsn = take_u64(bytes, &mut cursor, payload_end)?;
         let end_lsn = take_u64(bytes, &mut cursor, payload_end)?;
@@ -134,27 +115,21 @@ impl ReplicaRelayLogSegment {
 
     fn validate(&self) -> RdbFileResult<()> {
         if self.records.is_empty() {
-            return Err(RdbFileError::InvalidOperation(
-                "relay segment cannot be empty".into(),
-            ));
+            return Err(invalid("relay segment cannot be empty"));
         }
         if self.end_lsn < self.start_lsn {
-            return Err(RdbFileError::InvalidOperation(
-                "relay segment end lsn is before start lsn".into(),
-            ));
+            return Err(invalid("relay segment end lsn is before start lsn"));
         }
         let mut previous = None;
         for record in &self.records {
             if record.lsn < self.start_lsn || record.lsn > self.end_lsn {
-                return Err(RdbFileError::InvalidOperation(format!(
+                return Err(invalid(format!(
                     "relay record lsn {} is outside segment range {}..={}",
                     record.lsn, self.start_lsn, self.end_lsn
                 )));
             }
-            if previous.map(|lsn| record.lsn <= lsn).unwrap_or(false) {
-                return Err(RdbFileError::InvalidOperation(
-                    "relay segment records are not strictly ordered".into(),
-                ));
+            if previous.is_some_and(|lsn| record.lsn <= lsn) {
+                return Err(invalid("relay segment records are not strictly ordered"));
             }
             previous = Some(record.lsn);
         }
@@ -178,11 +153,9 @@ impl RelayLogSegmentRef {
         checksum: u32,
     ) -> RdbFileResult<Self> {
         let relative_path = relative_path.into();
-        validate_relay_relative_path(&relative_path)?;
+        validate_relative_path(&relative_path, "relay segment")?;
         if end_lsn < start_lsn {
-            return Err(RdbFileError::InvalidOperation(
-                "relay segment end lsn is before start lsn".into(),
-            ));
+            return Err(invalid("relay segment end lsn is before start lsn"));
         }
         Ok(Self {
             relative_path,
@@ -216,12 +189,8 @@ impl ReplicaRelayLogManifest {
     }
 
     pub fn push_segment(&mut self, segment: RelayLogSegmentRef) -> RdbFileResult<()> {
-        if let Some(previous) = self.segments.last() {
-            if segment.start_lsn < previous.end_lsn {
-                return Err(RdbFileError::InvalidOperation(
-                    "relay segment overlaps previous segment".into(),
-                ));
-            }
+        if self.segments.last().is_some_and(|prev| segment.start_lsn < prev.end_lsn) {
+            return Err(invalid("relay segment overlaps previous segment"));
         }
         self.received_lsn = self.received_lsn.max(segment.end_lsn);
         self.flushed_lsn = self.flushed_lsn.max(segment.end_lsn);
@@ -231,7 +200,7 @@ impl ReplicaRelayLogManifest {
 
     pub fn mark_applied(&mut self, applied_lsn: u64) -> RdbFileResult<()> {
         if applied_lsn > self.flushed_lsn {
-            return Err(RdbFileError::InvalidOperation(format!(
+            return Err(invalid(format!(
                 "relay applied lsn {applied_lsn} is beyond flushed lsn {}",
                 self.flushed_lsn
             )));
@@ -262,25 +231,25 @@ impl ReplicaRelayLogManifest {
     pub fn validate_segments(&self, relay_dir: impl AsRef<Path>) -> RdbFileResult<()> {
         let relay_dir = relay_dir.as_ref();
         for segment_ref in &self.segments {
-            validate_relay_relative_path(&segment_ref.relative_path)?;
+            validate_relative_path(&segment_ref.relative_path, "relay segment")?;
             let segment =
                 ReplicaRelayLogSegment::read_from_path(relay_dir.join(&segment_ref.relative_path))?;
             if segment.timeline != self.timeline {
-                return Err(RdbFileError::InvalidOperation(format!(
+                return Err(invalid(format!(
                     "relay segment timeline {} does not match manifest timeline {}",
                     segment.timeline.0, self.timeline.0
                 )));
             }
             if segment.start_lsn != segment_ref.start_lsn || segment.end_lsn != segment_ref.end_lsn
             {
-                return Err(RdbFileError::InvalidOperation(format!(
+                return Err(invalid(format!(
                     "relay segment range {}..{} does not match manifest range {}..{}",
                     segment.start_lsn, segment.end_lsn, segment_ref.start_lsn, segment_ref.end_lsn
                 )));
             }
             let checksum = segment.checksum()?;
             if checksum != segment_ref.checksum {
-                return Err(RdbFileError::InvalidOperation(format!(
+                return Err(invalid(format!(
                     "relay segment checksum mismatch: stored {:#010x}, computed {:#010x}",
                     segment_ref.checksum, checksum
                 )));
@@ -289,15 +258,16 @@ impl ReplicaRelayLogManifest {
         Ok(())
     }
 
-    pub fn encode(&self) -> RdbFileResult<Vec<u8>> {
+    fn check_position_order(&self) -> RdbFileResult<()> {
         if self.applied_lsn > self.flushed_lsn || self.flushed_lsn > self.received_lsn {
-            return Err(RdbFileError::InvalidOperation(
-                "relay manifest positions are not ordered".into(),
-            ));
+            return Err(invalid("relay manifest positions are not ordered"));
         }
-        let mut out = Vec::new();
-        out.extend_from_slice(RELAY_LOG_MANIFEST_MAGIC);
-        put_u16(&mut out, PRIMARY_REPLICA_ARTIFACT_VERSION);
+        Ok(())
+    }
+
+    pub fn encode(&self) -> RdbFileResult<Vec<u8>> {
+        self.check_position_order()?;
+        let mut out = begin_frame(RELAY_LOG_MANIFEST_MAGIC, PRIMARY_REPLICA_ARTIFACT_VERSION);
         put_string(&mut out, &self.replica_id);
         put_u64(&mut out, self.timeline.0);
         put_u64(&mut out, self.received_lsn);
@@ -310,28 +280,12 @@ impl ReplicaRelayLogManifest {
             put_u64(&mut out, segment.end_lsn);
             put_u32(&mut out, segment.checksum);
         }
-        let checksum = crc32(&out);
-        put_u32(&mut out, checksum);
-        Ok(out)
+        Ok(finish_frame(out))
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        verify_checksum(bytes, "replica relay log manifest")?;
-        let payload_end = bytes.len() - CHECKSUM_LEN;
-        let mut cursor = 0usize;
-        expect_magic(
-            bytes,
-            &mut cursor,
-            payload_end,
-            RELAY_LOG_MANIFEST_MAGIC,
-            "replica relay log manifest",
-        )?;
-        let version = take_u16(bytes, &mut cursor, payload_end)?;
-        if version != PRIMARY_REPLICA_ARTIFACT_VERSION {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "unsupported relay log manifest version {version}"
-            )));
-        }
+        let (mut cursor, payload_end) =
+            open_frame_v1(bytes, RELAY_LOG_MANIFEST_MAGIC, "replica relay log manifest")?;
         let replica_id = take_string(bytes, &mut cursor, payload_end)?;
         let timeline = TimelineId(take_u64(bytes, &mut cursor, payload_end)?);
         let received_lsn = take_u64(bytes, &mut cursor, payload_end)?;
@@ -359,30 +313,7 @@ impl ReplicaRelayLogManifest {
             )?);
         }
         reject_trailing_bytes(bytes, cursor, payload_end, "replica relay log manifest")?;
-        if manifest.applied_lsn > manifest.flushed_lsn
-            || manifest.flushed_lsn > manifest.received_lsn
-        {
-            return Err(RdbFileError::InvalidOperation(
-                "relay manifest positions are not ordered".into(),
-            ));
-        }
+        manifest.check_position_order()?;
         Ok(manifest)
     }
-}
-
-fn validate_relay_relative_path(path: &Path) -> RdbFileResult<()> {
-    if path.is_absolute() {
-        return Err(RdbFileError::InvalidOperation(
-            "relay segment path must be relative".into(),
-        ));
-    }
-    if path
-        .components()
-        .any(|component| matches!(component, std::path::Component::ParentDir))
-    {
-        return Err(RdbFileError::InvalidOperation(
-            "relay segment path must not escape relay directory".into(),
-        ));
-    }
-    Ok(())
 }

@@ -180,43 +180,71 @@ impl LeaseStore {
         self.read_lease(database_key)
     }
 
-    fn read_lease(&self, database_key: &str) -> Result<Option<WriterLease>, LeaseError> {
-        let key = self.key_for(database_key);
+    fn download_lease_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, LeaseError> {
         let temp = reddb_file::ServerlessWriterLeaseTempFile::new("read");
-        let downloaded = self.backend.download(&key, temp.path())?;
-        if !downloaded {
+        if !self.backend.download(key, temp.path())? {
             return Ok(None);
         }
-        let bytes = temp
-            .read_bytes()
-            .map_err(|err| LeaseError::Backend(BackendError::Transport(err.to_string())))?;
-        decode_writer_lease(&bytes).map(Some)
+        temp.read_bytes()
+            .map(Some)
+            .map_err(|err| LeaseError::Backend(BackendError::Transport(err.to_string())))
+    }
+
+    fn read_lease(&self, database_key: &str) -> Result<Option<WriterLease>, LeaseError> {
+        let key = self.key_for(database_key);
+        self.download_lease_bytes(&key)?
+            .map(|bytes| decode_writer_lease(&bytes))
+            .transpose()
     }
 
     fn current_versioned(&self, database_key: &str) -> Result<Option<VersionedLease>, LeaseError> {
         let key = self.key_for(database_key);
-        let before = match self.backend.object_version(&key)? {
-            Some(version) => version,
-            None => return Ok(None),
-        };
-        let temp = reddb_file::ServerlessWriterLeaseTempFile::new("read");
-        let downloaded = self.backend.download(&key, temp.path())?;
-        if !downloaded {
+        let Some(before) = self.backend.object_version(&key)? else {
             return Ok(None);
-        }
-        let after = self.backend.object_version(&key)?;
-        if after.as_ref() != Some(&before) {
+        };
+        let Some(bytes) = self.download_lease_bytes(&key)? else {
+            return Ok(None);
+        };
+        if self.backend.object_version(&key)?.as_ref() != Some(&before) {
             return Err(LeaseError::Backend(BackendError::PreconditionFailed(
                 "lease object changed while being read".to_string(),
             )));
         }
-        let bytes = temp
-            .read_bytes()
-            .map_err(|err| LeaseError::Backend(BackendError::Transport(err.to_string())))?;
         Ok(Some(VersionedLease {
             lease: decode_writer_lease(&bytes)?,
             version: before,
         }))
+    }
+
+    fn missing_observed(database_key: &str) -> WriterLease {
+        WriterLease {
+            database_key: database_key.to_string(),
+            holder_id: "<missing>".to_string(),
+            term: 0,
+            generation: 0,
+            acquired_at_ms: 0,
+            expires_at_ms: 0,
+        }
+    }
+
+    fn stale_error(lease: &WriterLease, observed: Option<WriterLease>) -> LeaseError {
+        LeaseError::Stale {
+            attempted_holder: lease.holder_id.clone(),
+            attempted_generation: lease.generation,
+            observed,
+        }
+    }
+
+    fn require_held_version(&self, lease: &WriterLease) -> Result<BackendObjectVersion, LeaseError> {
+        match self.current_versioned(&lease.database_key)? {
+            Some(o)
+                if o.lease.holder_id == lease.holder_id
+                    && o.lease.generation == lease.generation =>
+            {
+                Ok(o.version)
+            }
+            other => Err(Self::stale_error(lease, other.map(|v| v.lease))),
+        }
     }
 
     /// Try to acquire the lease for `database_key` on behalf of
@@ -319,20 +347,9 @@ impl LeaseStore {
             {
                 Ok(new_lease)
             }
-            Some(observed) => Err(LeaseError::LostRace {
+            observed => Err(LeaseError::LostRace {
                 attempted_holder: holder_id.to_string(),
-                observed,
-            }),
-            None => Err(LeaseError::LostRace {
-                attempted_holder: holder_id.to_string(),
-                observed: WriterLease {
-                    database_key: database_key.to_string(),
-                    holder_id: "<missing>".to_string(),
-                    term: 0,
-                    generation: 0,
-                    acquired_at_ms: 0,
-                    expires_at_ms: 0,
-                },
+                observed: observed.unwrap_or_else(|| Self::missing_observed(database_key)),
             }),
         }
     }
@@ -350,20 +367,9 @@ impl LeaseStore {
                     now_ms,
                 })
             }
-            Some(observed) => Err(LeaseError::LostRace {
+            observed => Err(LeaseError::LostRace {
                 attempted_holder: holder_id.to_string(),
-                observed,
-            }),
-            None => Err(LeaseError::LostRace {
-                attempted_holder: holder_id.to_string(),
-                observed: WriterLease {
-                    database_key: database_key.to_string(),
-                    holder_id: "<missing>".to_string(),
-                    term: 0,
-                    generation: 0,
-                    acquired_at_ms: 0,
-                    expires_at_ms: 0,
-                },
+                observed: observed.unwrap_or_else(|| Self::missing_observed(database_key)),
             }),
         }
     }
@@ -374,36 +380,15 @@ impl LeaseStore {
     /// in-effect record.
     pub fn refresh(&self, lease: &WriterLease, ttl_ms: u64) -> Result<WriterLease, LeaseError> {
         let now_ms = crate::utils::now_unix_millis();
-        let observed = self.current_versioned(&lease.database_key)?;
-        match observed {
-            Some(o)
-                if o.lease.holder_id == lease.holder_id
-                    && o.lease.generation == lease.generation =>
-            {
-                let mut next = lease.clone();
-                next.expires_at_ms = now_ms.saturating_add(ttl_ms);
-                if let Err(err) =
-                    self.publish_conditional(&next, ConditionalPut::IfVersion(o.version))
-                {
-                    if matches!(
-                        err,
-                        LeaseError::Backend(BackendError::PreconditionFailed(_))
-                    ) {
-                        return Err(LeaseError::Stale {
-                            attempted_holder: lease.holder_id.clone(),
-                            attempted_generation: lease.generation,
-                            observed: self.current(&lease.database_key)?,
-                        });
-                    }
-                    return Err(err);
-                }
-                Ok(next)
+        let version = self.require_held_version(lease)?;
+        let mut next = lease.clone();
+        next.expires_at_ms = now_ms.saturating_add(ttl_ms);
+        match self.publish_conditional(&next, ConditionalPut::IfVersion(version)) {
+            Ok(_) => Ok(next),
+            Err(LeaseError::Backend(BackendError::PreconditionFailed(_))) => {
+                Err(Self::stale_error(lease, self.current(&lease.database_key)?))
             }
-            other => Err(LeaseError::Stale {
-                attempted_holder: lease.holder_id.clone(),
-                attempted_generation: lease.generation,
-                observed: other.map(|v| v.lease),
-            }),
+            Err(err) => Err(err),
         }
     }
 
@@ -436,33 +421,17 @@ impl LeaseStore {
     /// matches `lease.holder_id + lease.generation`. A stolen or
     /// already-replaced lease returns `Stale`.
     pub fn release(&self, lease: &WriterLease) -> Result<(), LeaseError> {
-        let observed = self.current_versioned(&lease.database_key)?;
-        match observed {
-            Some(o)
-                if o.lease.holder_id == lease.holder_id
-                    && o.lease.generation == lease.generation =>
-            {
-                let key = self.key_for(&lease.database_key);
-                if let Err(err) = self
-                    .backend
-                    .delete_conditional(&key, ConditionalDelete::IfVersion(o.version))
-                {
-                    if matches!(err, BackendError::PreconditionFailed(_)) {
-                        return Err(LeaseError::Stale {
-                            attempted_holder: lease.holder_id.clone(),
-                            attempted_generation: lease.generation,
-                            observed: self.current(&lease.database_key)?,
-                        });
-                    }
-                    return Err(err.into());
-                }
-                Ok(())
+        let version = self.require_held_version(lease)?;
+        let key = self.key_for(&lease.database_key);
+        match self
+            .backend
+            .delete_conditional(&key, ConditionalDelete::IfVersion(version))
+        {
+            Ok(()) => Ok(()),
+            Err(BackendError::PreconditionFailed(_)) => {
+                Err(Self::stale_error(lease, self.current(&lease.database_key)?))
             }
-            other => Err(LeaseError::Stale {
-                attempted_holder: lease.holder_id.clone(),
-                attempted_generation: lease.generation,
-                observed: other.map(|v| v.lease),
-            }),
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -492,178 +461,97 @@ fn decode_writer_lease(bytes: &[u8]) -> Result<WriterLease, LeaseError> {
 mod tests {
     use super::*;
     use crate::storage::backend::LocalBackend;
-    use std::path::Path;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn store() -> LeaseStore {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         LeaseStore::new(Arc::new(LocalBackend)).with_prefix(format!(
-            "{}/leases-test-{}",
-            std::env::temp_dir().to_string_lossy(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "{}/leases-test-{nanos}",
+            std::env::temp_dir().to_string_lossy()
         ))
     }
 
     #[test]
-    fn first_acquire_assigns_generation_one() {
+    fn acquire_contention_poach_and_release_lifecycle() {
         let s = store();
         let lease = s.try_acquire("db", "writer-a", 60_000).unwrap();
-        assert_eq!(lease.generation, 1);
-        assert_eq!(lease.holder_id, "writer-a");
-    }
+        assert_eq!((lease.generation, lease.holder_id.as_str()), (1, "writer-a"));
+        assert_eq!(lease.term, crate::replication::DEFAULT_REPLICATION_TERM);
+        assert!(!lease.fenced_by_term(crate::replication::DEFAULT_REPLICATION_TERM));
 
-    #[test]
-    fn second_holder_rejected_while_first_alive() {
-        let s = store();
-        let _ = s.try_acquire("db", "writer-a", 60_000).unwrap();
-        let err = s.try_acquire("db", "writer-b", 60_000).unwrap_err();
-        match err {
+        match s.try_acquire("db", "writer-b", 60_000).unwrap_err() {
             LeaseError::Held { current, .. } => {
-                assert_eq!(current.holder_id, "writer-a");
-                assert_eq!(current.generation, 1);
+                assert_eq!((current.holder_id.as_str(), current.generation), ("writer-a", 1));
             }
             other => panic!("expected Held, got {other:?}"),
         }
-    }
 
-    #[test]
-    fn expired_lease_is_poachable() {
-        let s = store();
-        let _ = s.try_acquire("db", "writer-a", 1).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let lease = s.try_acquire("db", "writer-b", 60_000).unwrap();
-        assert_eq!(lease.holder_id, "writer-b");
-        assert_eq!(
-            lease.generation, 2,
-            "generation must increment when poaching"
-        );
-    }
-
-    #[test]
-    fn release_clears_so_anyone_can_take_again() {
-        let s = store();
-        let lease = s.try_acquire("db", "writer-a", 60_000).unwrap();
+        // Release resets slot so next acquirer starts at generation 1.
         s.release(&lease).unwrap();
-        // After release the slot is empty — generation resets to 1
-        // because the previous record is gone.
         let next = s.try_acquire("db", "writer-b", 60_000).unwrap();
-        assert_eq!(next.holder_id, "writer-b");
-        assert_eq!(next.generation, 1);
+        assert_eq!((next.holder_id.as_str(), next.generation), ("writer-b", 1));
+
+        // Expired lease is poachable with incremented generation.
+        let s2 = store();
+        let _ = s2.try_acquire("db", "writer-a", 1).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let poached = s2.try_acquire("db", "writer-b", 60_000).unwrap();
+        assert_eq!(poached.holder_id, "writer-b");
+        assert_eq!(poached.generation, 2, "generation must increment when poaching");
     }
 
     #[test]
-    fn refresh_extends_expiration_for_same_holder() {
+    fn refresh_extends_own_lease_and_rejects_stolen_lease() {
         let s = store();
         let lease = s.try_acquire("db", "writer-a", 1_000).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(20));
         let refreshed = s.refresh(&lease, 60_000).unwrap();
         assert_eq!(refreshed.generation, lease.generation);
         assert!(refreshed.expires_at_ms > lease.expires_at_ms);
+
+        let s2 = store();
+        let old = s2.try_acquire("db", "writer-a", 1).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = s2.try_acquire("db", "writer-b", 60_000).unwrap();
+        assert!(matches!(s2.refresh(&old, 60_000).unwrap_err(), LeaseError::Stale { .. }));
     }
 
     #[test]
-    fn refresh_fails_when_someone_else_owns() {
+    fn term_fencing_blocks_stale_acquire_and_refresh_but_allows_current_or_higher() {
         let s = store();
-        let lease = s.try_acquire("db", "writer-a", 1).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let _ = s.try_acquire("db", "writer-b", 60_000).unwrap();
-        let err = s.refresh(&lease, 60_000).unwrap_err();
-        assert!(matches!(err, LeaseError::Stale { .. }));
-    }
+        let stamped = s.try_acquire_for_term("db", "writer-a", 60_000, 7).unwrap();
+        assert_eq!((stamped.term, stamped.fencing_token()), (7, (7, 1)));
 
-    #[test]
-    fn acquire_stamps_term_onto_lease() {
-        let s = store();
-        let lease = s.try_acquire_for_term("db", "writer-a", 60_000, 7).unwrap();
-        assert_eq!(lease.term, 7);
-        assert_eq!(lease.fencing_token(), (7, 1));
-    }
-
-    #[test]
-    fn legacy_lease_defaults_to_base_term() {
-        // A lease acquired through the term-agnostic API carries the base
-        // replication term, so it is never fenced until a termed primary
-        // re-stamps it.
-        let s = store();
-        let lease = s.try_acquire("db", "writer-a", 60_000).unwrap();
-        assert_eq!(lease.term, crate::replication::DEFAULT_REPLICATION_TERM);
-        assert!(!lease.fenced_by_term(crate::replication::DEFAULT_REPLICATION_TERM));
-    }
-
-    #[test]
-    fn stale_term_contender_is_fenced_even_when_lease_expired() {
-        // New primary holds the lease at term 5. The lease then expires,
-        // but a returning ex-primary on the old term 4 still cannot poach
-        // it — the term fence refuses before expiry is even consulted.
-        let s = store();
-        let _new_primary = s.try_acquire_for_term("db", "new-primary", 1, 5).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let err = s
-            .try_acquire_for_term("db", "ex-primary", 60_000, 4)
-            .unwrap_err();
-        match err {
-            LeaseError::Fenced {
-                attempted_term,
-                current_term,
-                ..
-            } => {
-                assert_eq!(attempted_term, 4);
-                assert_eq!(current_term, 5);
+        // Stale-term contender is fenced even when the published lease expired.
+        let s2 = store();
+        let _ = s2.try_acquire_for_term("db", "new-primary", 1, 5).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        match s2.try_acquire_for_term("db", "ex-primary", 60_000, 4).unwrap_err() {
+            LeaseError::Fenced { attempted_term, current_term, .. } => {
+                assert_eq!((attempted_term, current_term), (4, 5));
             }
             other => panic!("expected Fenced, got {other:?}"),
         }
-    }
 
-    #[test]
-    fn same_or_higher_term_contender_may_poach_expired_lease() {
-        // The fence only bites a *behind* term. A contender at the same or
-        // a higher term takes an expired lease normally, and the generation
-        // advances with the handover.
-        let s = store();
-        let _ = s.try_acquire_for_term("db", "old", 1, 5).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let lease = s.try_acquire_for_term("db", "new", 60_000, 6).unwrap();
-        assert_eq!(lease.holder_id, "new");
-        assert_eq!(lease.term, 6);
-        assert_eq!(lease.generation, 2, "poaching advances the generation");
-    }
+        // Same or higher term may poach an expired lease and advances generation.
+        let lease = s2.try_acquire_for_term("db", "new", 60_000, 6).unwrap();
+        assert_eq!((lease.holder_id.as_str(), lease.term, lease.generation), ("new", 6, 2));
 
-    #[test]
-    fn refresh_for_term_fails_closed_once_term_advances() {
-        // A primary holds a live lease at term 4, then the cluster moves to
-        // term 5 underneath it. Its keep-alive refresh is fenced before it
-        // touches the backend — the deposed holder stops mutating.
-        let s = store();
-        let lease = s.try_acquire_for_term("db", "deposed", 60_000, 4).unwrap();
-        let err = s.refresh_for_term(&lease, 60_000, 5).unwrap_err();
-        match err {
-            LeaseError::Fenced {
-                attempted_holder,
-                attempted_term,
-                current_term,
-            } => {
-                assert_eq!(attempted_holder, "deposed");
-                assert_eq!(attempted_term, 4);
-                assert_eq!(current_term, 5);
+        // Refresh fails closed once cluster term advances, succeeds while term holds.
+        let s3 = store();
+        let deposed = s3.try_acquire_for_term("db", "deposed", 60_000, 4).unwrap();
+        match s3.refresh_for_term(&deposed, 60_000, 5).unwrap_err() {
+            LeaseError::Fenced { attempted_holder, attempted_term, current_term } => {
+                assert_eq!((attempted_holder.as_str(), attempted_term, current_term), ("deposed", 4, 5));
             }
             other => panic!("expected Fenced, got {other:?}"),
         }
-    }
 
-    #[test]
-    fn refresh_for_term_succeeds_while_term_holds() {
-        let s = store();
-        let lease = s.try_acquire_for_term("db", "primary", 1_000, 5).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let refreshed = s.refresh_for_term(&lease, 60_000, 5).unwrap();
+        let s4 = store();
+        let primary = s4.try_acquire_for_term("db", "primary", 1_000, 5).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let refreshed = s4.refresh_for_term(&primary, 60_000, 5).unwrap();
         assert_eq!(refreshed.term, 5);
-        assert!(refreshed.expires_at_ms > lease.expires_at_ms);
+        assert!(refreshed.expires_at_ms > primary.expires_at_ms);
     }
-
-    // The legacy `acquire_fails_closed_without_backend_conditional_writes`
-    // test was deleted with the trait split: `LeaseStore::new` now requires
-    // `Arc<dyn AtomicRemoteBackend>`, so a non-CAS backend cannot even be
-    // wired into the constructor — the test is enforced at compile time
-    // (see tests/lease_atomic_http_opt_in.rs for the runtime-config branch).
 }

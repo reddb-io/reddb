@@ -7,9 +7,7 @@
 //!   re-executing,
 //! * oversize batches reject with 413 before any storage write.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

@@ -9,7 +9,7 @@
 //! All types support efficient binary serialization for storage.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
 /// Structured SQL type name used by the parser/analyzer boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
