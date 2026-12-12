@@ -40,6 +40,7 @@ The implementation lives under `crates/reddb-server/src/cluster/`, especially:
 | 2D Space×Time Hypertable sharding (`PARTITION BY HASH` + local time chunks) | **Shipped** (`live_coordinator.rs`) |
 | Bounded scatter-gather reads & two-phase partial-state metrics aggregations | **Shipped** (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `ORDER BY`, `OFFSET`, `LIMIT`) |
 | Cold-tier Reed-Solomon `k+m` `ArchiveReplica` & physical range backup/restore | **Shipped** (`erasure.rs`, `archive_recovery.rs`, `/cluster/range/backup`, `/cluster/range/restore`) |
+| Automated cold-tier archival, retention rotation & hot-range auto-split policy | **Shipped** (`WireTieringPolicy`, `/cluster/tiering/policy`, `reconcile_cluster_health`) |
 | Cross-range write transaction guardrail (`WriteTransactionReject::CrossRange`) | **Shipped** |
 | Dedicated `SHARD BY` SQL alias (alongside `PARTITION BY HASH (...)`) | Planned ergonomic syntax sugar |
 | Automatic cluster-wide result cache invalidation | Roadmap |

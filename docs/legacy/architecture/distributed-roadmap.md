@@ -69,10 +69,11 @@ roadmap.
 | Distributed scatter-gather reads & two-phase partial-state metrics aggregations | **Shipped** (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `ORDER BY`, `OFFSET`, `LIMIT`) |
 | Online `join` + `auto_rebalance`, range split, unowned-row eviction & self-healing | **Shipped** (`BackfillRange`, `reconcile_cluster_health`) |
 | Cold-tier Reed-Solomon `k+m` erasure archives & isolated range backup/restore | **Shipped** (`erasure.rs`, `archive_recovery.rs`, `/cluster/range/backup`, `/cluster/range/restore`) |
+| Policy-driven automated cold-tier archival, retention GC & hot-range auto-split | **Shipped** (`WireTieringPolicy`, `/cluster/tiering/policy`, `reconcile_cluster_health`) |
 | Cross-range write transaction guardrail (`WriteTransactionReject::CrossRange`) | **Shipped** (explicitly rejected; no hidden 2PC) |
 | Dedicated `SHARD BY` SQL alias (alongside `PARTITION BY HASH (...)`) | Planned ergonomic syntax sugar |
 | Per-range mutable hot-tier `.rdb` files (ADR 0045 hot-tier split) | Roadmap (today hot-tier shares one `.rdb` per node; cold shards are per-range directories) |
-| Automated age/size-triggered cold-tier erasure sealing & object-storage offload | Roadmap (manual/API trigger shipped today) |
+| External object-storage cold-archive offload backend | Roadmap (distributed cluster-node RS shard tiering shipped today) |
 | Automatic cluster-wide result cache invalidation | Roadmap |
 | Cross-region async cluster replication tooling | Roadmap |
 

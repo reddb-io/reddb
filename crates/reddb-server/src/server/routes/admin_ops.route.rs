@@ -211,6 +211,13 @@ const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
         admin_cluster_range_restore,
     ),
     RouteEntry::with_aliases(
+        "admin.cluster.tiering.policy",
+        RouteMethod::Post,
+        "/cluster/tiering/policy",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/tiering/policy"),
+        admin_cluster_tiering_policy,
+    ),
+    RouteEntry::with_aliases(
         "admin.blob_cache.flush_namespace",
         RouteMethod::Post,
         "/admin/blob_cache/flush_namespace",
@@ -999,6 +1006,35 @@ fn admin_cluster_range_restore(
             let payload = serde_json::json!({
                 "ok": true,
                 "restore": restored,
+            });
+            Some(json_response(
+                200,
+                crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+            ))
+        }
+        Err(err) => Some(json_error(400, &err.to_string())),
+    }
+}
+
+fn admin_cluster_tiering_policy(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let policy: crate::cluster::WireTieringPolicy = match serde_json::from_slice(req.body) {
+        Ok(p) => p,
+        Err(err) => return Some(json_error(400, &format!("invalid tiering policy JSON: {err}"))),
+    };
+    match coord.set_tiering_policy_blocking(policy) {
+        Ok(saved) => {
+            let payload = serde_json::json!({
+                "ok": true,
+                "policy": saved,
             });
             Some(json_response(
                 200,
