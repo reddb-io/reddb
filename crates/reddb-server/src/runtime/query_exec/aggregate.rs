@@ -2792,7 +2792,10 @@ fn try_execute_parallel_single_col_numeric_aggs(
     let max_groups = crate::runtime::materialization_limit::max_materialized_rows(db)?;
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
-    let use_radix = numeric_slots <= INLINE_NUMERIC_SLOTS && manager.count() >= RADIX_AGG_MIN_ROWS;
+    // Both radix finish paths spawn threads. Keep WASM on the serial path.
+    let use_radix = !cfg!(target_family = "wasm")
+        && numeric_slots <= INLINE_NUMERIC_SLOTS
+        && manager.count() >= RADIX_AGG_MIN_ROWS;
 
     // Pre-build shared columnar output schema ONCE so Stage-2 workers can
     // materialize `UnifiedRecord::with_schema` directly in parallel when

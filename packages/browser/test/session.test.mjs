@@ -453,6 +453,29 @@ for (const name of selected) test(`${name}: native embedded RPC commits survive 
   } finally { await browser.close() }
 })
 
+for (const name of selected) test(`${name}: embedded GROUP BY at the native radix threshold`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const [plain, ordered] = await page.evaluate(async prefix => {
+      const { openEmbedded } = await import(prefix + 'index.js')
+      const db = await openEmbedded({ memoryBudgetBytes: 512 * 1024 * 1024 })
+      try {
+        await db.query('CREATE TABLE events (bucket INTEGER, amount INTEGER)')
+        // At 65,536 rows the native ordered and unordered plans both spawn workers.
+        const values = Array(512).fill('(1,3),(2,5)').join(',')
+        for (let i = 0; i < 64; i++) await db.query('INSERT INTO events (bucket, amount) VALUES ' + values)
+        const sql = 'SELECT bucket, COUNT(*) AS n, SUM(amount) AS total FROM events GROUP BY bucket'
+        return [(await db.query(sql)).rows, (await db.query(sql + ' ORDER BY bucket')).rows]
+      } finally { await db.close() }
+    }, prefix)
+    const expected = [[1, 32768, 98304], [2, 32768, 163840]]
+    assert.deepEqual(plain.sort((a, b) => a[0] - b[0]), expected)
+    assert.deepEqual(ordered, expected)
+  } finally { await browser.close() }
+})
+
 for (const name of selected) test(`${name}: embedded backups retain committed data and leave the owner and transaction live`, async () => {
   const browser = await browsers[name].launch()
   try {
