@@ -35,7 +35,6 @@ pub mod graph_store;
 pub mod graph_table_index;
 pub mod hnsw;
 pub mod hot_update;
-pub mod hybrid;
 pub mod ivf;
 pub mod overflow;
 pub mod pager;
@@ -45,22 +44,15 @@ pub mod projection;
 pub mod simd_distance;
 
 pub mod turboquant;
-pub mod unified_index;
 pub mod vector_btree;
 pub mod vector_metadata;
-pub mod vector_store;
 
 // Keep native paths and type identities while sharing the implementations.
 pub use reddb_engine::storage::{crc32, freelist, page, page_cache};
 
-#[path = "encrypted-pager.rs"]
-pub mod encrypted_pager;
-
 pub use btree::{BTree, BTreeCursor, BTreeError};
 pub use crc32::crc32;
 pub use database::{Database, DatabaseConfig, DatabaseError};
-#[allow(deprecated)]
-pub use encrypted_pager::{EncryptedPager, EncryptedPagerConfig, EncryptedPagerError};
 pub use freelist::FreeList;
 pub use graph_store::{GraphStore, LabelId, LabelRegistry, StoredEdge, StoredNode, TableRef};
 pub use graph_table_index::{GraphTableIndex, GraphTableIndexStats, RowKey};
@@ -119,28 +111,12 @@ pub use distance::{
     normalize, normalized, Distance, DistanceMetric, DistanceResult,
 };
 pub use hnsw::{Bitset, HnswConfig, HnswIndex, HnswStats, NodeId};
-pub use vector_metadata::{MetadataEntry, MetadataFilter, MetadataStore, MetadataValue};
-pub use vector_store::{
-    SearchResult, SegmentConfig, SegmentId, SegmentState, VectorCollection, VectorId,
-    VectorSegment, VectorStore, VectorStoreError,
-};
-
-// Unified cross-storage index
-pub use unified_index::{
-    CrossRef, RowKey as TableRowKey, StorageRef, UnifiedIndex, UnifiedIndexStats, VectorKey,
-};
+pub use vector_metadata::{MetadataEntry, MetadataFilter, MetadataValue};
 
 // Graph projections
 pub use projection::{
     AggregationStrategy, EdgeFilter, GraphProjection, NodeFilter, ProjectedNode, ProjectionBuilder,
     ProjectionStats, PropertyProjection,
-};
-
-// Hybrid search (dense + sparse)
-pub use hybrid::{
-    dbsf_fusion, linear_fusion, reciprocal_rank_fusion, BM25Config, ExactMatchReranker,
-    FusionMethod, HybridQueryBuilder, HybridResult, HybridSearch, Reranker, RerankerPipeline,
-    SparseIndex, SparseResult,
 };
 
 // IVF (Inverted File Index) for approximate search

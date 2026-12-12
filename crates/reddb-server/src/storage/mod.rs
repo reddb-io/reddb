@@ -167,8 +167,6 @@ pub use unified::{
     FilterValue,
     // Graph adjacency index
     GraphAdjacencyIndex,
-    GraphQueryBuilder,
-    HybridQueryBuilder,
     IndexEvent,
     IndexEventKind,
 
@@ -202,11 +200,9 @@ pub use unified::{
     NativeHeaderRepairPolicy,
     NodeData,
     QueryResultItem,
-    RefQueryBuilder,
     RefType,
 
     RowData,
-    ScanQueryBuilder,
     ScoredMatch,
     SegmentConfig as UnifiedSegmentConfig,
     SegmentError,
@@ -217,17 +213,14 @@ pub use unified::{
     SegmentState,
     SegmentStats,
     SimilarResult,
-    SortOrder,
     SparseVector,
     StoreError,
 
     StoreStats,
-    TableQueryBuilder,
     TextSearchBuilder,
     TextSearchResult,
     TimeSeriesData,
     TimeSeriesPointKind,
-    TraversalDirection,
     UnifiedEntity,
     UnifiedEntity as Entity,
     UnifiedMetadataFilter,
@@ -238,13 +231,8 @@ pub use unified::{
     UnifiedStore as Store,
     UnifiedStoreConfig,
     VectorData,
-    // Query builders (for advanced use)
-    VectorQueryBuilder,
     VectorSearchResult,
-    WhereClause,
     FIRST_USER_ENTITY_ID,
-    // Query DSL - Entry point for all queries
-    Q as Query,
 };
 
 /// Offline native file rewrite.
