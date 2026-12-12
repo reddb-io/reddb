@@ -23,6 +23,7 @@
  *   - Cargo.lock                      (workspace package versions)
  *   - crates/reddb-* Cargo.toml       (publishable workspace crates)
  *   - drivers/js/package.json         (@reddb-io/sdk npm)
+ *   - packages/browser/package.json   (@reddb-io/browser npm)
  *   - drivers/js-client/package.json  (@reddb-io/client npm — optional, Lane T #136)
  *   - drivers/bun/package.json        (@reddb-io/client-bun npm)
  *   - packages/internal-*.package.json (private npm workspace support packages)
@@ -128,6 +129,11 @@ const targets = [
     label: 'crates/reddb-client-connector/Cargo.toml',
     file: path.join(root, 'crates', 'reddb-client-connector', 'Cargo.toml'),
     type: 'cargo-toml',
+  },
+  {
+    label: 'packages/browser/package.json',
+    file: path.join(root, 'packages', 'browser', 'package.json'),
+    type: 'package-json',
   },
   {
     label: 'drivers/js/package.json',
@@ -299,6 +305,7 @@ const stageList = [
   'crates/reddb-client/Cargo.toml',
   'crates/reddb-client-connector/Cargo.toml',
   'drivers/js/package.json',
+  'packages/browser/package.json',
   'packages/internal-asset-fetcher/package.json',
   'packages/internal-bin-resolver/package.json',
   'packages/mcp/package.json',
