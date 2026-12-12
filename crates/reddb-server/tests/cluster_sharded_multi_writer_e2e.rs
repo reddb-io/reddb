@@ -560,30 +560,40 @@ async fn multiple_collections_share_owners_before_and_after_a_node_loss() {
             .await
             .expect("place four ranges per collection");
     }
-    let owners = |node: &LiveClusterNode| {
-        let catalog = node.coordinator.catalog_snapshot();
-        let mut counts = [0; 3];
-        for range in catalog.entries() {
-            match range.owner().as_str() {
-                "CN=node-1" => counts[0] += 1,
-                "CN=node-2" => counts[1] += 1,
-                "CN=node-3" => counts[2] += 1,
-                other => panic!("unexpected owner {other}"),
+    // A committed placement can still be in flight to the third member.
+    // Require identical ranges, owners and epochs on every live node.
+    async fn wait_for_owners(nodes: &[LiveClusterNode], expected: [usize; 3]) {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let catalog = nodes[0].coordinator.catalog_snapshot();
+            let mut counts = [0; 3];
+            for range in catalog.entries() {
+                match range.owner().as_str() {
+                    "CN=node-1" => counts[0] += 1,
+                    "CN=node-2" => counts[1] += 1,
+                    "CN=node-3" => counts[2] += 1,
+                    other => panic!("unexpected owner {other}"),
+                }
             }
+            let agree = nodes[1..]
+                .iter()
+                .all(|n| catalog.entries().eq(n.coordinator.catalog_snapshot().entries()));
+            if counts == expected && agree {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {expected:?}, got {counts:?}, catalogs agree = {agree}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        counts
-    };
-    let before = owners(&nodes[0]);
-    nodes.remove(1).kill();
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline && nodes.iter().any(|n| owners(n)[1] > 0) {
-        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let after = [owners(&nodes[0]), owners(&nodes[1])];
+    wait_for_owners(&nodes, [4, 4, 4]).await;
+    nodes.remove(1).kill();
+    wait_for_owners(&nodes, [6, 0, 6]).await;
     for node in nodes {
         node.kill();
     }
-    assert_eq!((before, after), ([4, 4, 4], [[6, 0, 6]; 2]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
