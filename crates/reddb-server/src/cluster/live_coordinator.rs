@@ -96,6 +96,9 @@ use crate::runtime::{RedDBRuntime, RuntimeQueryResult};
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::storage::{EntityId, UnifiedStore};
 
+mod mirror_rebalance;
+use mirror_rebalance::RangeWriteState;
+
 const CLUSTER_RPC_TIMEOUT_MS: u64 = 5_000;
 const CATALOG_SYNC_WAIT_MS: u64 = 3_000;
 
@@ -858,7 +861,9 @@ pub struct LiveClusterCoordinator {
     /// Per-range local write serialization lock (`(collection, range_id)`) so
     /// CDC delta capture and monotonic per-range LSN assignment never race on
     /// the same range while different ranges run 100% concurrently.
-    range_write_locks: Mutex<HashMap<(String, u64), Arc<Mutex<()>>>>,
+    range_write_locks: Mutex<HashMap<(String, u64), Arc<Mutex<RangeWriteState>>>>,
+    /// Serialize replacement snapshots on an owner without blocking writers.
+    mirror_rebalance: tokio::sync::Mutex<()>,
     /// Monotonic per-range LSN generator for ranges owned by this node.
     range_lsn_counters: Mutex<HashMap<(String, u64), u64>>,
     /// Per-range hot-mirror applier + reorder buffer for inbound `ReplicateRangeBatch`.
@@ -940,6 +945,7 @@ impl LiveClusterCoordinator {
             forward_coordinator,
             applied_cp_index: AtomicU64::new(0),
             range_write_locks: Mutex::new(HashMap::new()),
+            mirror_rebalance: tokio::sync::Mutex::new(()),
             range_lsn_counters: Mutex::new(HashMap::new()),
             range_mirrors: Mutex::new(HashMap::new()),
             mirror_shippers: Mutex::new(HashMap::new()),
@@ -1203,8 +1209,7 @@ impl LiveClusterCoordinator {
                     let now_holder = entry.role_of(&self.local_identity) != RangeRole::NoCopy;
                     let coll_name = entry.collection().as_str().to_string();
                     let rid = entry.range_id().value();
-                    let _ = catalog.apply_update(entry);
-                    if was_holder && !now_holder {
+                    if catalog.apply_update(entry).is_ok() && was_holder && !now_holder {
                         left_ranges.push((coll_name, rid, range.slot_start, range.slot_end));
                     }
                 }
@@ -2120,7 +2125,18 @@ impl LiveClusterCoordinator {
                 self.config.node_id
             )));
         }
+        self.stream_snapshot(&range, target_node_id, target_grpc_addr)
+            .await
+    }
 
+    async fn stream_snapshot(
+        &self,
+        range: &RangeOwnership,
+        target_node_id: &str,
+        target_grpc_addr: &str,
+    ) -> RedDBResult<(u64, u64)> {
+        let collection = range.collection().as_str();
+        let range_id = range.range_id().value();
         // Ensure collection/hypertable DDL is installed on target first.
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
         let ddl_opt = self.known_ddl_sqls.read().get(collection).cloned();
@@ -2137,7 +2153,7 @@ impl LiveClusterCoordinator {
                 .await;
         }
 
-        let wire_cur = WireRangeOwnership::from_range(&range);
+        let wire_cur = WireRangeOwnership::from_range(range);
         let owner_id = wire_cur.owner_id.clone();
         let shard_col = self.shard_column_for(collection);
         let time_bucket = self.time_bucket_ns_for(collection);
@@ -2151,6 +2167,16 @@ impl LiveClusterCoordinator {
         let range_lock = self.range_write_lock(collection, range_id);
         let (snapshot_lsn, snapshot_records): (u64, Vec<ChangeRecord>) = {
             let _lock = range_lock.lock();
+            if self
+                .catalog
+                .read()
+                .range(range.collection(), range.range_id())
+                != Some(range)
+            {
+                return Err(RedDBError::InvalidOperation(format!(
+                    "placement changed before backfill of {collection}/{range_id}"
+                )));
+            }
             let snap_lsn = self.local_range_applied_lsn(collection, range_id);
             let db = runtime.db();
             let store = db.store();
@@ -2224,10 +2250,10 @@ impl LiveClusterCoordinator {
                         "backfill empty snapshot {collection}/{range_id} to {target_node_id}: {err}"
                     ))
                 })?;
-            if !reply.accepted {
+            if !reply.accepted || reply.range_applied_lsn < snapshot_lsn {
                 return Err(RedDBError::Internal(format!(
-                    "backfill {collection}/{range_id} rejected by {target_node_id}: {}",
-                    reply.error
+                    "empty backfill {collection}/{range_id} on {target_node_id}: expected LSN {snapshot_lsn}, got {} ({})",
+                    reply.range_applied_lsn, reply.error
                 )));
             }
             return Ok((0, snapshot_lsn));
@@ -2259,10 +2285,12 @@ impl LiveClusterCoordinator {
                         "backfill {collection}/{range_id} chunk {idx} to {target_node_id}: {err}"
                     ))
                 })?;
-            if !reply.accepted {
+            if !reply.accepted
+                || (idx + 1 == total_chunks && reply.range_applied_lsn < snapshot_lsn)
+            {
                 return Err(RedDBError::Internal(format!(
-                    "backfill {collection}/{range_id} rejected by {target_node_id}: {}",
-                    reply.error
+                    "backfill {collection}/{range_id} on {target_node_id}: expected LSN {snapshot_lsn}, got {} ({})",
+                    reply.range_applied_lsn, reply.error
                 )));
             }
         }
@@ -2275,26 +2303,29 @@ impl LiveClusterCoordinator {
         self: &Arc<Self>,
         req: ClusterBackfillRangeRequest,
     ) -> ClusterBackfillRangeReply {
-        match self
-            .stream_range_snapshot_to_peer(
+        let replace = !req.replace_mirror_id.is_empty();
+        let result = if replace {
+            self.replace_hot_mirror(&req).await
+        } else {
+            self.stream_range_snapshot_to_peer(
                 &req.collection,
                 req.range_id,
                 &req.target_node_id,
                 &req.target_grpc_addr,
             )
             .await
-        {
+        };
+        match result {
             Ok((records_sent, snapshot_lsn)) => ClusterBackfillRangeReply {
                 ok: true,
                 records_sent,
                 snapshot_lsn,
                 error: String::new(),
+                mirror_replaced: replace,
             },
             Err(err) => ClusterBackfillRangeReply {
-                ok: false,
-                records_sent: 0,
-                snapshot_lsn: 0,
                 error: err.to_string(),
+                ..Default::default()
             },
         }
     }
@@ -2333,6 +2364,7 @@ impl LiveClusterCoordinator {
                     range_id,
                     target_node_id: target_node_id.to_string(),
                     target_grpc_addr: target_peer.grpc_addr,
+                    ..Default::default()
                 },
                 Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2),
             )
@@ -4622,6 +4654,8 @@ impl LiveClusterCoordinator {
             }
         }
 
+        self.rebalance_hot_mirrors(filter_collection, &data_peers, &mut moved_ranges)
+            .await;
         Ok(moved_ranges)
     }
 
@@ -5133,9 +5167,13 @@ impl LiveClusterCoordinator {
             };
         }
 
+        // Select mirrors and enqueue under the same lock as a mirror cutover.
+        let range_lock = self.range_write_lock(coll_id.as_str(), range_id.value());
+        let mut write_state = range_lock.lock();
+        let effective_policy = requested_commit_policy.unwrap_or(self.config.default_commit_policy);
         // Fencing below routing (ADR 0037 / issue #990 / #997):
         // 1. Verify catalog owner + epoch via `admit_public_write`.
-        let (replicas, range_slot_start, range_slot_end): (Vec<NodeIdentity>, u16, u16) = {
+        let (replica_addrs, needed_remote_acks, range_slot_start, range_slot_end) = {
             let catalog = self.catalog.read();
             let range = catalog
                 .admit_public_write(&self.local_identity, coll_id, shard_key, epoch)
@@ -5178,7 +5216,8 @@ impl LiveClusterCoordinator {
                 }
                 _ => PRODUCTION_HASH_SLOT_COUNT,
             };
-            (range.hot_mirror_replicas().to_vec(), slot_start, slot_end)
+            let (addrs, needed) = write_state.targets(self, range, effective_policy);
+            (addrs, needed, slot_start, slot_end)
         };
 
         // 2. Verify live cluster lease (owner self-fence when partitioned from quorum).
@@ -5189,32 +5228,16 @@ impl LiveClusterCoordinator {
             )));
         }
 
-        let effective_policy = requested_commit_policy.unwrap_or(self.config.default_commit_policy);
         let coll_name = coll_id.as_str().to_string();
         let shard_col = self.shard_column_for(&coll_name);
         let time_bucket_ns = self.time_bucket_ns_for(&coll_name);
-
-        let replica_addrs: Vec<String> = replicas
-            .iter()
-            .filter_map(|id| self.peer_info(&node_id_from_identity(id)))
-            .map(|p| p.grpc_addr)
-            .filter(|a| !a.is_empty())
-            .collect();
-        let needed_remote_acks = match effective_policy {
-            CommitPolicy::Local => 0,
-            CommitPolicy::AckN(n) => (n as usize).min(replica_addrs.len()),
-            CommitPolicy::Quorum => ((1 + replica_addrs.len()) / 2).max(1).min(replica_addrs.len()),
-            CommitPolicy::RemoteWal => replica_addrs.len(),
-        };
 
         // Serialize per-(collection, range_id) during local write + CDC capture
         // + monotonic range-LSN assignment + ordered coalescing shipper enqueue;
         // different ranges run in full parallel, and ALL consistency levels
         // (`QUORUM`, `AckN`, `RemoteWal`, `Local`) enter each peer's shipper in
         // strict monotonic LSN order with zero out-of-order Condvar stalls!
-        let range_lock = self.range_write_lock(&coll_name, range_id.value());
         let (result, ack_waiters, highest_range_lsn, inserted_entity_ids) = {
-            let _lock = range_lock.lock();
             // Capture `term` INSIDE `range_write_lock` so concurrent writers
             // during a supervisor election emit strictly monotonic `(term, lsn)`.
             let term = self.supervisor.current_term().max(1);
@@ -5318,6 +5341,7 @@ impl LiveClusterCoordinator {
             }
             (result, waiters, highest_lsn, inserted_ids)
         };
+        drop(write_state);
 
         if needed_remote_acks > 0 && !ack_waiters.is_empty() {
             // Wait for `needed_remote_acks` ordered shippers to confirm durable
@@ -6788,13 +6812,21 @@ impl LiveClusterCoordinator {
             needed_remote_acks: usize,
         }
 
+        // Lock in ascending range order before selecting any mirror destinations.
+        let lock_arcs: Vec<_> = local_groups
+            .keys()
+            .map(|(id, _)| self.range_write_lock(&coll_name, id.value()))
+            .collect();
+        let mut guards: Vec<_> = lock_arcs.iter().map(|m| m.lock()).collect();
         // 1. Admit EVERY touched range under catalog fencing BEFORE mutating storage.
         let mut admitted: Vec<AdmittedRange> = Vec::with_capacity(local_groups.len());
         let mut combined_rows: Vec<Vec<Value>> =
             Vec::with_capacity(local_groups.values().map(|(_, r)| r.len()).sum());
         {
             let catalog = self.catalog.read();
-            for ((range_id, epoch), (sample_key, batch_rows)) in local_groups {
+            for (((range_id, epoch), (sample_key, batch_rows)), state) in
+                local_groups.into_iter().zip(&mut guards)
+            {
                 let range = catalog
                     .admit_public_write(&self.local_identity, coll_id, &sample_key, epoch)
                     .map_err(|reject| match reject {
@@ -6837,21 +6869,8 @@ impl LiveClusterCoordinator {
                     }
                     _ => PRODUCTION_HASH_SLOT_COUNT,
                 };
-                let replica_addrs: Vec<String> = range
-                    .hot_mirror_replicas()
-                    .iter()
-                    .filter_map(|id| self.peer_info(&node_id_from_identity(id)))
-                    .map(|p| p.grpc_addr)
-                    .filter(|a| !a.is_empty())
-                    .collect();
-                let needed_remote_acks = match effective_policy {
-                    CommitPolicy::Local => 0,
-                    CommitPolicy::AckN(n) => (n as usize).min(replica_addrs.len()),
-                    CommitPolicy::Quorum => ((1 + replica_addrs.len()) / 2)
-                        .max(1)
-                        .min(replica_addrs.len()),
-                    CommitPolicy::RemoteWal => replica_addrs.len(),
-                };
+                let (replica_addrs, needed_remote_acks) =
+                    state.targets(self, range, effective_policy);
                 admitted.push(AdmittedRange {
                     range_id,
                     epoch,
@@ -6870,13 +6889,7 @@ impl LiveClusterCoordinator {
             )));
         }
 
-        // 2. Acquire all touched per-range locks in strictly ascending `range_id`
-        //    order (`BTreeMap` iteration order -> deadlock-free) so ONE single
-        //    local WAL commit covers all touched ranges on this node!
-        let lock_arcs: Vec<Arc<Mutex<()>>> = admitted
-            .iter()
-            .map(|r| self.range_write_lock(&coll_name, r.range_id.value()))
-            .collect();
+        // 2. One local WAL commit covers all touched ranges on this node.
         let mut pending_quorum: Vec<(
             RangeId,
             usize,
@@ -6884,7 +6897,6 @@ impl LiveClusterCoordinator {
             Vec<tokio::sync::oneshot::Receiver<MirrorShipOutcome>>,
         )> = Vec::new();
         let inserted: u64 = {
-            let _guards: Vec<_> = lock_arcs.iter().map(|m| m.lock()).collect();
             let term = self.supervisor.current_term().max(1);
             let before_cdc_lsn = runtime.cdc_current_lsn();
             let inserted = {
@@ -7015,6 +7027,7 @@ impl LiveClusterCoordinator {
             }
             inserted as u64
         };
+        drop(guards);
 
         // 3. Await `QUORUM` acks across ALL touched ranges concurrently in parallel!
         if !pending_quorum.is_empty() {
@@ -7649,12 +7662,9 @@ impl LiveClusterCoordinator {
         moved
     }
 
-    fn range_write_lock(&self, collection: &str, range_id: u64) -> Arc<Mutex<()>> {
+    fn range_write_lock(&self, collection: &str, range_id: u64) -> Arc<Mutex<RangeWriteState>> {
         let mut map = self.range_write_locks.lock();
-        Arc::clone(
-            map.entry((collection.to_string(), range_id))
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
+        Arc::clone(map.entry((collection.to_string(), range_id)).or_default())
     }
 
     fn next_range_lsn(&self, collection: &str, range_id: u64) -> u64 {

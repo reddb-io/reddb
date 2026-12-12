@@ -2386,10 +2386,30 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
         topo.ranges.iter().any(|r| r.owner_id == "node-4"),
         "node-4 must automatically own live ranges immediately after join"
     );
+    // Six RF=3 ranges give 18 physical copies. Moving just a primary
+    // leaves the fourth node with only one of them.
+    let mut copies = Vec::new();
+    for node in &nodes {
+        let count = topo
+            .ranges
+            .iter()
+            .filter(|r| r.owner_id == node.node_id || r.hot_mirror_replicas.contains(&node.node_id))
+            .count();
+        copies.push(count);
+    }
+    copies.sort_unstable();
+    assert_eq!(copies, [4, 4, 5, 5]);
+    assert!(nodes[0]
+        .coordinator
+        .rebalance_cluster_online(None)
+        .await
+        .expect("repeat rebalance")
+        .is_empty());
 
     // Wait for heartbeats to propagate UpdateRange to all 4 nodes (triggering eviction!).
     let evict_deadline = Instant::now() + Duration::from_secs(4);
     let mut total_evicted = 0u64;
+    let mut physical_rows = 0;
     while Instant::now() < evict_deadline {
         for n in &nodes {
             n.coordinator.sync_from_supervisor_log();
@@ -2398,11 +2418,21 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
             .iter()
             .map(|n| n.coordinator.evicted_range_rows_total())
             .sum();
-        if total_evicted > 0 {
+        physical_rows = 0;
+        for node in &nodes {
+            let db = node.runtime.db();
+            let table = db.store().get_collection("telemetry").expect("telemetry");
+            table.scan_for_each(None, |_| {
+                physical_rows += 1;
+                true
+            });
+        }
+        if total_evicted > 0 && physical_rows == 96 * 3 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+    assert_eq!(physical_rows, 96 * 3, "physical row count after eviction");
     assert!(
         total_evicted > 0,
         "nodes leaving a range's replica set after 3->4 rebalance must automatically evict unowned rows"
