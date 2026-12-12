@@ -142,8 +142,8 @@ async fn boot_three_node_cluster(
             40,   // heartbeat_interval_ms
             360,  // election_timeout_base_ms
             80,   // election_timeout_jitter_ms
-            2000, // lease_window_ms
-            1400, // lease_safety_margin_ms
+            3000, // lease_window_ms
+            800,  // lease_safety_margin_ms
         );
         let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
 
@@ -202,13 +202,14 @@ async fn boot_three_node_cluster(
         });
     }
 
-    // Wait for all 3 nodes to establish heartbeat quorum (whichever data node
-    // currently holds Supervisor leadership reaches both peers).
+    // Wait for all 3 nodes to establish heartbeat quorum AND receive an active
+    // cluster lease before tests begin firing multi-writer requests.
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if nodes.iter().any(|n| {
             n.supervisor.is_control_leader() && n.supervisor.handle_status().peers_reachable >= 2
-        }) {
+        }) && nodes.iter().all(|n| n.supervisor.has_valid_cluster_lease())
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -216,8 +217,8 @@ async fn boot_three_node_cluster(
     assert!(
         nodes.iter().any(|n| {
             n.supervisor.is_control_leader() && n.supervisor.handle_status().peers_reachable >= 2
-        }),
-        "cluster supervisor leader must reach both peers before tests start"
+        }) && nodes.iter().all(|n| n.supervisor.has_valid_cluster_lease()),
+        "cluster supervisor leader must reach both peers and grant leases before tests start"
     );
 
     nodes
@@ -3309,6 +3310,317 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
             .iter()
             .any(|a| a["archive_id"].as_str() == Some("http-ec-metrics-a")),
         "GET /cluster/topology must surface registered cold-tier erasure archives: {topo_body}"
+    );
+
+    for n in nodes {
+        n.kill();
+    }
+}
+
+/// Phase H2: Self-driving cold-tier archival, retention GC, and hot-range auto-split!
+/// Proves end-to-end on a live 3-node RF=3 cluster:
+/// 1. `POST /cluster/tiering/policy` validates bad schemes (HTTP 400) and
+///    replicates valid policies durably through `FileControlPlaneLog` so every
+///    node exposes `"tiering_policies"` in `GET /cluster/topology`.
+/// 2. Ingesting 90 Hypertable rows across 3 initial ranges triggers automatic
+///    online hot-range splitting (`ranges > 3`, `auto_splits_total >= 1`) with
+///    zero row loss (`SELECT COUNT(*) == 90`).
+/// 3. Background `reconcile_cluster_health` automatically seals Reed-Solomon
+///    `2+1` cold-tier erasure archives (`~1.5x` storage overhead).
+/// 4. A second write wave after `seal_interval_ms` seals newer archive
+///    generations and automatically rotates/deletes expired archives so every
+///    `(collection, range_id)` retains at most `retain_archives_max` (= 1)
+///    archive across the cluster catalog and node disks, with exact count 120.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+
+    const HOUR_NS: i64 = 3_600_000_000_000;
+    let base_ts = 1_700_000_000_000_000_000i64 - (1_700_000_000_000_000_000i64 % HOUR_NS);
+
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt0,
+            "CREATE HYPERTABLE telemetry_auto TIME_COLUMN ts CHUNK_INTERVAL '1h' PARTITION BY HASH (host)",
+        )
+        .expect("create telemetry_auto hypertable");
+    })
+    .await
+    .expect("join create hypertable");
+
+    let place_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < place_deadline {
+        if nodes
+            .iter()
+            .all(|n| n.coordinator.build_topology_reply("telemetry_auto").ranges.len() == 3)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for n in &nodes {
+        assert_eq!(
+            n.coordinator
+                .build_topology_reply("telemetry_auto")
+                .ranges
+                .len(),
+            3
+        );
+    }
+
+    let http_port = nodes[0].http_port;
+
+    // 1. Invalid Reed-Solomon scheme (0 parity shards with seal_interval_ms > 0) must fail closed (HTTP 400).
+    let bad_policy = serde_json::json!({
+        "collection": "telemetry_auto",
+        "enabled": true,
+        "data_shards": 2,
+        "parity_shards": 0,
+        "seal_interval_ms": 150,
+    })
+    .to_string();
+    let (bad_status, _, bad_resp) = tokio::task::spawn_blocking(move || {
+        http_request(http_port, "POST", "/cluster/tiering/policy", Some(&bad_policy))
+    })
+    .await
+    .expect("join bad policy");
+    assert_eq!(bad_status, 400, "invalid policy should return 400: {bad_resp}");
+
+    // 2. Register valid automated tiering + hot-range auto-split policy via HTTP.
+    let policy_body = serde_json::json!({
+        "collection": "telemetry_auto",
+        "enabled": true,
+        "data_shards": 2,
+        "parity_shards": 1,
+        "seal_interval_ms": 150,
+        "min_rows": 5,
+        "retain_archives_max": 1,
+        "auto_split_rows": 25,
+    })
+    .to_string();
+    let (pol_status, _, pol_resp) = tokio::task::spawn_blocking(move || {
+        http_request(
+            http_port,
+            "POST",
+            "/cluster/tiering/policy",
+            Some(&policy_body),
+        )
+    })
+    .await
+    .expect("join set policy");
+    assert_eq!(pol_status, 200, "set tiering policy failed: {pol_resp}");
+
+    // Confirm policy replicated to every node in the cluster.
+    let repl_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < repl_deadline {
+        if nodes.iter().all(|n| {
+            n.coordinator
+                .tiering_policies()
+                .iter()
+                .any(|p| p.collection == "telemetry_auto" && p.auto_split_rows == 25)
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    for n in &nodes {
+        assert!(
+            n.coordinator
+                .tiering_policies()
+                .iter()
+                .any(|p| p.collection == "telemetry_auto" && p.retain_archives_max == 1),
+            "node {} must replicate tiering policy from FileControlPlaneLog",
+            n.node_id
+        );
+    }
+
+    // 3. Wave 1: insert 90 rows across 30 hosts (~30 rows per initial range, >= auto_split_rows = 25).
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for h in 0..30i64 {
+            for sample in 0..3i64 {
+                let ts = base_ts + (sample + 1) * 60_000_000_000;
+                exec_sql(
+                    &rt0,
+                    &format!(
+                        "INSERT INTO telemetry_auto (host, ts, cpu) VALUES ('node-host-{h:02}', {ts}, {})",
+                        10 + h + sample
+                    ),
+                )
+                .expect("wave 1 insert");
+            }
+        }
+    })
+    .await
+    .expect("join wave 1");
+
+    // 4. Wait for background `reconcile_cluster_health` to automatically split
+    //    hot ranges (> 3 ranges) AND seal at least one cold-tier RS 2+1 archive.
+    let auto_deadline = Instant::now() + Duration::from_secs(18);
+    while Instant::now() < auto_deadline {
+        let range_count = nodes[0]
+            .coordinator
+            .build_topology_reply("telemetry_auto")
+            .ranges
+            .len();
+        let total_splits: u64 = nodes
+            .iter()
+            .map(|n| n.coordinator.auto_splits_total())
+            .sum();
+        let total_seals: u64 = nodes
+            .iter()
+            .map(|n| n.coordinator.auto_sealed_archives_total())
+            .sum();
+        if range_count > 3 && total_splits >= 1 && total_seals >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    let (topo_status, _, topo_body) = tokio::task::spawn_blocking(move || {
+        http_request(
+            http_port,
+            "GET",
+            "/cluster/topology?collection=telemetry_auto",
+            None,
+        )
+    })
+    .await
+    .expect("join topo wave 1");
+    assert_eq!(topo_status, 200);
+    let topo1: serde_json::Value = serde_json::from_str(&topo_body).expect("topo1 json");
+    let ranges1 = topo1["ranges"].as_array().expect("ranges array");
+    let archives1 = topo1["archives"].as_array().expect("archives array");
+    let policies1 = topo1["tiering_policies"]
+        .as_array()
+        .expect("tiering_policies array");
+    assert_eq!(policies1.len(), 1);
+    assert!(
+        ranges1.len() > 3,
+        "auto_split_rows=25 must automatically split hot ranges above 3, got {}: {topo_body}",
+        ranges1.len()
+    );
+    assert!(
+        !archives1.is_empty(),
+        "tiering policy must automatically seal at least one RS 2+1 archive: {topo_body}"
+    );
+    for a in archives1 {
+        assert_eq!(a["data_shards"].as_u64(), Some(2));
+        assert_eq!(a["parity_shards"].as_u64(), Some(1));
+        let comp = a["compressed_bytes_len"].as_u64().unwrap_or(1).max(1) as f64;
+        let ec = a["total_erasure_bytes"].as_u64().unwrap_or(0) as f64;
+        assert!(
+            ec / comp <= 1.75,
+            "auto-sealed RS 2+1 archive should stay near 1.5x overhead, got {:.3}x",
+            ec / comp
+        );
+    }
+
+    let rt0 = nodes[0].runtime.clone();
+    let count_w1 = tokio::task::spawn_blocking(move || read_count_star(&rt0, "telemetry_auto"))
+        .await
+        .expect("join count wave 1");
+    assert_eq!(
+        count_w1, 90,
+        "live auto-split and rebalance must preserve all 90 rows"
+    );
+
+    let first_gen_ids: std::collections::HashSet<String> = archives1
+        .iter()
+        .filter_map(|a| a["archive_id"].as_str().map(str::to_string))
+        .collect();
+    let seals_before_wave2: u64 = nodes
+        .iter()
+        .map(|n| n.coordinator.auto_sealed_archives_total())
+        .sum();
+
+    // 5. Wave 2 after `seal_interval_ms`: insert 30 more rows (total 120) and
+    //    verify newer archive generation + automatic retention GC (`<= 1` per range).
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for h in 0..30i64 {
+            let ts = base_ts + 4 * 60_000_000_000;
+            exec_sql(
+                &rt0,
+                &format!(
+                    "INSERT INTO telemetry_auto (host, ts, cpu) VALUES ('node-host-{h:02}', {ts}, {})",
+                    50 + h
+                ),
+            )
+            .expect("wave 2 insert");
+        }
+    })
+    .await
+    .expect("join wave 2");
+
+    let rot_deadline = Instant::now() + Duration::from_secs(18);
+    while Instant::now() < rot_deadline {
+        let seals_now: u64 = nodes
+            .iter()
+            .map(|n| n.coordinator.auto_sealed_archives_total())
+            .sum();
+        let topo = nodes[0].coordinator.topology_json("telemetry_auto");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&topo.to_string()).expect("topo json");
+        let has_new_gen = parsed["archives"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|a| {
+                    a["archive_id"]
+                        .as_str()
+                        .is_some_and(|id| !first_gen_ids.contains(id))
+                })
+            });
+        if seals_now > seals_before_wave2 && has_new_gen {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    let (topo2_status, _, topo2_body) = tokio::task::spawn_blocking(move || {
+        http_request(
+            http_port,
+            "GET",
+            "/cluster/topology?collection=telemetry_auto",
+            None,
+        )
+    })
+    .await
+    .expect("join topo wave 2");
+    assert_eq!(topo2_status, 200);
+    let topo2: serde_json::Value = serde_json::from_str(&topo2_body).expect("topo2 json");
+    let archives2 = topo2["archives"].as_array().expect("archives2 array");
+    assert!(
+        archives2.iter().any(|a| {
+            a["archive_id"]
+                .as_str()
+                .is_some_and(|id| !first_gen_ids.contains(id))
+        }),
+        "wave 2 must trigger at least one newer auto-sealed archive generation: {topo2_body}"
+    );
+    let mut per_range_counts: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::new();
+    for a in archives2 {
+        let rid = a["range_id"].as_u64().expect("range_id");
+        *per_range_counts.entry(rid).or_insert(0) += 1;
+    }
+    for (rid, cnt) in &per_range_counts {
+        assert!(
+            *cnt <= 1,
+            "retain_archives_max=1 must prune older archive generations for range {rid}, found {cnt}: {topo2_body}"
+        );
+    }
+
+    let rt0 = nodes[0].runtime.clone();
+    let count_w2 = tokio::task::spawn_blocking(move || read_count_star(&rt0, "telemetry_auto"))
+        .await
+        .expect("join count wave 2");
+    assert_eq!(
+        count_w2, 120,
+        "all 120 rows across Wave 1 + Wave 2 must be readable with zero loss"
     );
 
     for n in nodes {

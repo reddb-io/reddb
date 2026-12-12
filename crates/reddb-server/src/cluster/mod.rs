@@ -71,7 +71,7 @@ pub use join::{ControlPlaneSnapshot, JoinGrant, JoinRejection, JoinRequest, Seed
 pub use live_coordinator::{
     parse_cluster_peers, ClusterCatalogEvent, ClusterConfig, ClusterPeerInfo,
     LiveClusterCoordinator, RangeFileBackupOutcome, RangeRestoreOutcome, WireRangeArchiveManifest,
-    WireRangeOwnership,
+    WireRangeOwnership, WireTieringPolicy,
 };
 pub use membership::{
     AdmissionOutcome, BaselineAssessment, ClusterId, ClusterIdError, ClusterMember, MemberKind,

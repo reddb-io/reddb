@@ -2933,6 +2933,16 @@ impl IndexStore {
             .collect()
     }
 
+    /// Fast O(1)-when-unindexed check for whether `collection` has any
+    /// secondary index (paged or in-memory) requiring row-field extraction.
+    pub fn has_any_index_for_collection(&self, collection: &str) -> bool {
+        if self.has_paged_btrees.load(Ordering::Acquire) || self.hash.has_paged_providers() {
+            return true;
+        }
+        let registry = read_unpoisoned(&self.registry);
+        registry.values().any(|idx| idx.collection == collection)
+    }
+
     /// List every operational index without consulting collection payloads.
     pub(crate) fn list_all_indices(&self) -> Vec<RegisteredIndex> {
         read_unpoisoned(&self.registry).values().cloned().collect()
