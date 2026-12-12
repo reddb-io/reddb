@@ -1,3 +1,4 @@
+use crate::presentation::{native_json, native_state_json, ops_json};
 use crate::server::route_catalog::{
     ListenerSurface, RouteAlias, RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults,
     RouteMethod, RouteRegistry, RouteRequest, RouteStability,
@@ -132,74 +133,30 @@ fn physical_native_header(server: &RedDBServer, _req: &RouteRequest<'_>) -> Opti
     })
 }
 
-fn physical_native_collection_roots(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().native_collection_roots() {
-        Ok(roots) => json_response(
-            200,
-            crate::presentation::native_json::collection_roots_json(&roots),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
+macro_rules! native_handlers {
+    ($($name:ident => $method:ident, $status:literal, $render:path;)*) => {
+        route_handlers! {
+            $($name(server, _req) => match server.native_use_cases().$method() {
+                Ok(value) => json_response(200, $render(&value)),
+                Err(err) => json_error($status, err.to_string()),
+            };)*
+        }
+    };
 }
 
-fn physical_native_manifest(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().native_manifest_summary() {
-        Ok(summary) => json_response(
-            200,
-            crate::presentation::native_json::native_manifest_summary_json(&summary),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_native_registry(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().native_registry_summary() {
-        Ok(summary) => json_response(
-            200,
-            crate::presentation::ops_json::native_registry_summary_json(&summary),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_native_recovery(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().native_recovery_summary() {
-        Ok(summary) => json_response(
-            200,
-            crate::presentation::native_state_json::native_recovery_summary_json(&summary),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_native_catalog(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().native_catalog_summary() {
-        Ok(summary) => json_response(
-            200,
-            crate::presentation::native_state_json::native_catalog_summary_json(&summary),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_native_metadata_state(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(
-        match server.native_use_cases().native_metadata_state_summary() {
-            Ok(summary) => json_response(
-                200,
-                crate::presentation::native_state_json::native_metadata_state_summary_json(
-                    &summary,
-                ),
-            ),
-            Err(err) => json_error(404, err.to_string()),
-        },
-    )
+native_handlers! {
+    physical_native_collection_roots => native_collection_roots, 404,
+        native_json::collection_roots_json;
+    physical_native_manifest => native_manifest_summary, 404,
+        native_json::native_manifest_summary_json;
+    physical_native_registry => native_registry_summary, 404,
+        ops_json::native_registry_summary_json;
+    physical_native_recovery => native_recovery_summary, 404,
+        native_state_json::native_recovery_summary_json;
+    physical_native_catalog => native_catalog_summary, 404,
+        native_state_json::native_catalog_summary_json;
+    physical_native_metadata_state => native_metadata_state_summary, 404,
+        native_state_json::native_metadata_state_summary_json;
 }
 
 fn physical_authority(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -227,49 +184,13 @@ fn physical_native_state(server: &RedDBServer, _req: &RouteRequest<'_>) -> Optio
     })
 }
 
-fn physical_native_vector_artifacts(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(
-        match server.native_use_cases().native_vector_artifact_pages() {
-            Ok(summaries) => json_response(
-                200,
-                crate::presentation::native_state_json::native_vector_artifact_pages_json(
-                    &summaries,
-                ),
-            ),
-            Err(err) => json_error(404, err.to_string()),
-        },
-    )
-}
-
-fn physical_native_vector_artifacts_inspect(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().inspect_vector_artifacts() {
-        Ok(batch) => json_response(
-            200,
-            crate::presentation::native_state_json::native_vector_artifact_batch_json(&batch),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_native_header_repair_policy(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(
-        match server.native_use_cases().native_header_repair_policy() {
-            Ok(policy) => json_response(
-                200,
-                crate::presentation::native_json::repair_policy_json(&policy),
-            ),
-            Err(err) => json_error(404, err.to_string()),
-        },
-    )
+native_handlers! {
+    physical_native_vector_artifacts => native_vector_artifact_pages, 404,
+        native_state_json::native_vector_artifact_pages_json;
+    physical_native_vector_artifacts_inspect => inspect_vector_artifacts, 404,
+        native_state_json::native_vector_artifact_batch_json;
+    physical_native_header_repair_policy => native_header_repair_policy, 404,
+        native_json::repair_policy_json;
 }
 
 fn physical_manifest(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -290,34 +211,13 @@ fn physical_manifest(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Htt
     )
 }
 
-fn physical_roots(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().collection_roots() {
-        Ok(roots) => json_response(
-            200,
-            crate::presentation::native_json::collection_roots_json(&roots),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_snapshots(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().snapshots() {
-        Ok(snapshots) => json_response(
-            200,
-            crate::presentation::native_json::snapshots_json(&snapshots),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_exports(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().exports() {
-        Ok(exports) => json_response(
-            200,
-            crate::presentation::native_json::exports_json(&exports),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
+native_handlers! {
+    physical_roots => collection_roots, 404,
+        native_json::collection_roots_json;
+    physical_snapshots => snapshots, 404,
+        native_json::snapshots_json;
+    physical_exports => exports, 404,
+        native_json::exports_json;
 }
 
 fn physical_indexes(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -398,22 +298,14 @@ fn physical_checkpoint(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
     )
 }
 
-fn physical_snapshot_create(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().create_snapshot() {
-        Ok(snapshot) => json_response(
-            200,
-            crate::presentation::native_json::snapshot_descriptor_json(&snapshot),
-        ),
-        Err(err) => json_error(500, err.to_string()),
-    })
+native_handlers! {
+    physical_snapshot_create => create_snapshot, 500,
+        native_json::snapshot_descriptor_json;
 }
 
-fn physical_export_create(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_export(req.body.to_vec()))
-}
-
-fn physical_indexes_rebuild(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_rebuild_indexes(req.body.to_vec(), None))
+route_handlers! {
+    physical_export_create(server, req) => server.handle_export(req.body.to_vec());
+    physical_indexes_rebuild(server, req) => server.handle_rebuild_indexes(req.body.to_vec(), None);
 }
 
 fn physical_retention_apply(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -483,17 +375,9 @@ fn physical_native_state_repair(
     )
 }
 
-fn physical_native_vector_artifacts_warmup(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().warmup_vector_artifacts() {
-        Ok(batch) => json_response(
-            200,
-            crate::presentation::native_state_json::native_vector_artifact_batch_json(&batch),
-        ),
-        Err(err) => json_error(500, err.to_string()),
-    })
+native_handlers! {
+    physical_native_vector_artifacts_warmup => warmup_vector_artifacts, 500,
+        native_state_json::native_vector_artifact_batch_json;
 }
 
 fn physical_collections_vector_artifacts_inspect(

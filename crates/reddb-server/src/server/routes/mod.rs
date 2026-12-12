@@ -3,6 +3,18 @@ use std::sync::OnceLock;
 
 pub(crate) mod common;
 
+// Simple endpoints always return a response. Keep fallthrough and permission
+// checks in explicit handlers.
+macro_rules! route_handlers {
+    ($($name:ident($server:ident, $req:ident) => $response:expr;)*) => {
+        $(
+            fn $name($server: &RedDBServer, $req: &RouteRequest<'_>) -> Option<HttpResponse> {
+                Some($response)
+            }
+        )*
+    };
+}
+
 // Keep the method shared by the legacy path and its canonical v1 alias.
 // An explicit alias handles paths moved to a different family or spelling.
 macro_rules! route_table {

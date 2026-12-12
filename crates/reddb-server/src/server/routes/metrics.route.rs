@@ -116,32 +116,16 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
 // Handlers. Each route above binds one of these by fn pointer, so a
 // declared route always has a live handler behind it.
 
-fn metrics_scrape(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_metrics())
-}
-
-fn prometheus_query_get(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_prometheus_query(req.headers, req.query, None))
-}
-
-fn prometheus_query_post(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_prometheus_query(req.headers, req.query, Some(req.body.to_vec())))
-}
-
-fn prometheus_query_range_get(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_prometheus_query_range(req.headers, req.query, None))
-}
-
-fn prometheus_query_range_post(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_prometheus_query_range(req.headers, req.query, Some(req.body.to_vec())))
-}
-
-fn prometheus_remote_write(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_prometheus_remote_write(req.query, req.headers, req.body.to_vec()))
+route_handlers! {
+    metrics_scrape(server, _req) => server.handle_metrics();
+    prometheus_query_get(server, req) =>
+        server.handle_prometheus_query(req.headers, req.query, None);
+    prometheus_query_post(server, req) =>
+        server.handle_prometheus_query(req.headers, req.query, Some(req.body.to_vec()));
+    prometheus_query_range_get(server, req) =>
+        server.handle_prometheus_query_range(req.headers, req.query, None);
+    prometheus_query_range_post(server, req) =>
+        server.handle_prometheus_query_range(req.headers, req.query, Some(req.body.to_vec()));
+    prometheus_remote_write(server, req) =>
+        server.handle_prometheus_remote_write(req.query, req.headers, req.body.to_vec());
 }

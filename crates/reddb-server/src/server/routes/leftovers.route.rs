@@ -89,12 +89,9 @@ fn root_index(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpRespo
     })
 }
 
-fn config_export(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_config_export())
-}
-
-fn config_import(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_config_import(req.body.to_vec()))
+route_handlers! {
+    config_export(server, _req) => server.handle_config_export();
+    config_import(server, req) => server.handle_config_import(req.body.to_vec());
 }
 
 fn config_key(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -128,23 +125,12 @@ fn indexes_action(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpRe
     server.handle_index_action_route(req.method, name, action)
 }
 
-fn vectors_cluster(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(handlers_vector::handle_vector_cluster(
-        &server.runtime,
-        req.body.to_vec(),
-    ))
-}
-
-fn serverless_attach(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_serverless_attach(req.body.to_vec()))
-}
-
-fn serverless_warmup(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_serverless_warmup(req.body.to_vec()))
-}
-
-fn serverless_reclaim(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_serverless_reclaim(req.body.to_vec()))
+route_handlers! {
+    vectors_cluster(server, req) =>
+        handlers_vector::handle_vector_cluster( &server.runtime, req.body.to_vec(), );
+    serverless_attach(server, req) => server.handle_serverless_attach(req.body.to_vec());
+    serverless_warmup(server, req) => server.handle_serverless_warmup(req.body.to_vec());
+    serverless_reclaim(server, req) => server.handle_serverless_reclaim(req.body.to_vec());
 }
 
 fn physical_native_vector_artifacts_by_collection(

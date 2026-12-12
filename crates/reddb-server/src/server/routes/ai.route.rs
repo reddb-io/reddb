@@ -37,16 +37,10 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
 // Handlers. Each route above binds one of these by fn pointer, so a
 // declared route always has a live handler behind it.
 
-fn ai_ask(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_ai_ask(req.body.to_vec()))
-}
-
-fn ai_embeddings(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_ai_embeddings(req.body.to_vec()))
-}
-
-fn ai_prompt(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_ai_prompt(req.body.to_vec()))
+route_handlers! {
+    ai_ask(server, req) => server.handle_ai_ask(req.body.to_vec());
+    ai_embeddings(server, req) => server.handle_ai_embeddings(req.body.to_vec());
+    ai_prompt(server, req) => server.handle_ai_prompt(req.body.to_vec());
 }
 
 /// Mutations of provider credentials and the local model cache touch the

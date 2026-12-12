@@ -35,22 +35,10 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
 // Handlers. Each route above binds one of these by fn pointer, so a
 // declared route always has a live handler behind it.
 
-fn geo_distance(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(handlers_geo::handle_geo_distance(req.body.to_vec()))
-}
-
-fn geo_bearing(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(handlers_geo::handle_geo_bearing(req.body.to_vec()))
-}
-
-fn geo_midpoint(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(handlers_geo::handle_geo_midpoint(req.body.to_vec()))
-}
-
-fn geo_destination(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(handlers_geo::handle_geo_destination(req.body.to_vec()))
-}
-
-fn geo_bounding_box(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(handlers_geo::handle_geo_bounding_box(req.body.to_vec()))
+route_handlers! {
+    geo_distance(_server, req) => handlers_geo::handle_geo_distance(req.body.to_vec());
+    geo_bearing(_server, req) => handlers_geo::handle_geo_bearing(req.body.to_vec());
+    geo_midpoint(_server, req) => handlers_geo::handle_geo_midpoint(req.body.to_vec());
+    geo_destination(_server, req) => handlers_geo::handle_geo_destination(req.body.to_vec());
+    geo_bounding_box(_server, req) => handlers_geo::handle_geo_bounding_box(req.body.to_vec());
 }

@@ -1,3 +1,4 @@
+use crate::presentation::{admin_json, catalog_json};
 use crate::server::route_catalog::{
     ListenerSurface, RouteAlias, RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults,
     RouteMethod, RouteRegistry, RouteRequest, RouteStability,
@@ -153,71 +154,28 @@ fn catalog_collections_readiness(
     ))
 }
 
-fn catalog_collections_readiness_attention(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(deprecated_catalog_response(
-        "/catalog/collections/readiness/attention",
-        json_response(
-            200,
-            crate::presentation::catalog_json::catalog_collection_attention_json(
-                &server.runtime.collection_attention(),
-            ),
-        ),
-    ))
+macro_rules! deprecated_handlers {
+    ($($name:ident => $path:literal, $method:ident, $render:path;)*) => {
+        route_handlers! {
+            $($name(server, _req) => deprecated_catalog_response(
+                $path,
+                json_response(200, $render(&server.runtime.$method())),
+            );)*
+        }
+    };
 }
 
-fn catalog_indexes_declared(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(deprecated_catalog_response(
-        "/catalog/indexes/declared",
-        json_response(
-            200,
-            crate::presentation::admin_json::indexes_json(
-                &server.runtime.declared_indexes(),
-            ),
-        ),
-    ))
-}
-
-fn catalog_indexes_operational(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(deprecated_catalog_response(
-        "/catalog/indexes/operational",
-        json_response(
-            200,
-            crate::presentation::admin_json::indexes_json(&server.runtime.indexes()),
-        ),
-    ))
-}
-
-fn catalog_indexes_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(deprecated_catalog_response(
-        "/catalog/indexes/status",
-        json_response(
-            200,
-            crate::presentation::catalog_json::catalog_index_statuses_json(
-                &server.runtime.index_statuses(),
-            ),
-        ),
-    ))
-}
-
-fn catalog_indexes_attention(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(deprecated_catalog_response(
-        "/catalog/indexes/attention",
-        json_response(
-            200,
-            crate::presentation::catalog_json::catalog_index_attention_json(
-                &server.runtime.index_attention(),
-            ),
-        ),
-    ))
+deprecated_handlers! {
+    catalog_collections_readiness_attention => "/catalog/collections/readiness/attention",
+        collection_attention, catalog_json::catalog_collection_attention_json;
+    catalog_indexes_declared => "/catalog/indexes/declared",
+        declared_indexes, admin_json::indexes_json;
+    catalog_indexes_operational => "/catalog/indexes/operational",
+        indexes, admin_json::indexes_json;
+    catalog_indexes_status => "/catalog/indexes/status",
+        index_statuses, catalog_json::catalog_index_statuses_json;
+    catalog_indexes_attention => "/catalog/indexes/attention",
+        index_attention, catalog_json::catalog_index_attention_json;
 }
 
 fn catalog_graph_projections_declared(
@@ -236,49 +194,13 @@ fn catalog_graph_projections_declared(
     ))
 }
 
-fn catalog_graph_projections_operational(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(deprecated_catalog_response(
-        "/catalog/graph/projections/operational",
-        json_response(
-            200,
-            crate::presentation::admin_json::graph_projections_json(
-                &server.runtime.operational_graph_projections(),
-            ),
-        ),
-    ))
-}
-
-fn catalog_graph_projections_status(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(deprecated_catalog_response(
-        "/catalog/graph/projections/status",
-        json_response(
-            200,
-            crate::presentation::catalog_json::catalog_graph_projection_statuses_json(
-                &server.runtime.graph_projection_statuses(),
-            ),
-        ),
-    ))
-}
-
-fn catalog_graph_projections_attention(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(deprecated_catalog_response(
-        "/catalog/graph/projections/attention",
-        json_response(
-            200,
-            crate::presentation::catalog_json::catalog_graph_projection_attention_json(
-                &server.runtime.graph_projection_attention(),
-            ),
-        ),
-    ))
+deprecated_handlers! {
+    catalog_graph_projections_operational => "/catalog/graph/projections/operational",
+        operational_graph_projections, admin_json::graph_projections_json;
+    catalog_graph_projections_status => "/catalog/graph/projections/status",
+        graph_projection_statuses, catalog_json::catalog_graph_projection_statuses_json;
+    catalog_graph_projections_attention => "/catalog/graph/projections/attention",
+        graph_projection_attention, catalog_json::catalog_graph_projection_attention_json;
 }
 
 fn catalog_analytics_jobs_declared(
@@ -297,47 +219,11 @@ fn catalog_analytics_jobs_declared(
     ))
 }
 
-fn catalog_analytics_jobs_operational(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(deprecated_catalog_response(
-        "/catalog/analytics-jobs/operational",
-        json_response(
-            200,
-            crate::presentation::admin_json::analytics_jobs_json(
-                &server.runtime.operational_analytics_jobs(),
-            ),
-        ),
-    ))
-}
-
-fn catalog_analytics_jobs_status(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(deprecated_catalog_response(
-        "/catalog/analytics-jobs/status",
-        json_response(
-            200,
-            crate::presentation::catalog_json::catalog_analytics_job_statuses_json(
-                &server.runtime.analytics_job_statuses(),
-            ),
-        ),
-    ))
-}
-
-fn catalog_analytics_jobs_attention(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(deprecated_catalog_response(
-        "/catalog/analytics-jobs/attention",
-        json_response(
-            200,
-            crate::presentation::catalog_json::catalog_analytics_job_attention_json(
-                &server.runtime.analytics_job_attention(),
-            ),
-        ),
-    ))
+deprecated_handlers! {
+    catalog_analytics_jobs_operational => "/catalog/analytics-jobs/operational",
+        operational_analytics_jobs, admin_json::analytics_jobs_json;
+    catalog_analytics_jobs_status => "/catalog/analytics-jobs/status",
+        analytics_job_statuses, catalog_json::catalog_analytics_job_statuses_json;
+    catalog_analytics_jobs_attention => "/catalog/analytics-jobs/attention",
+        analytics_job_attention, catalog_json::catalog_analytics_job_attention_json;
 }

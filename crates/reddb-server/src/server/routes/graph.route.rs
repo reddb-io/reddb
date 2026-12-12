@@ -110,70 +110,21 @@ fn graph_contract_put(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
 // Handlers. Each route above binds one of these by fn pointer, so a
 // declared route always has a live handler behind it.
 
-fn graph_neighborhood(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_graph_neighborhood(req.body.to_vec()))
-}
-
-fn graph_traverse(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_graph_traverse(req.body.to_vec()))
-}
-
-fn graph_shortest_path(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_graph_shortest_path(req.body.to_vec()))
-}
-
-fn graph_analytics_components(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_graph_components(req.body.to_vec()))
-}
-
-fn graph_analytics_centrality(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_graph_centrality(req.body.to_vec()))
-}
-
-fn graph_analytics_community(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_graph_community(req.body.to_vec()))
-}
-
-fn graph_analytics_clustering(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_graph_clustering(req.body.to_vec()))
-}
-
-fn graph_analytics_pagerank_personalized(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_graph_personalized_pagerank(req.body.to_vec()))
-}
-
-fn graph_analytics_hits(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_graph_hits(req.body.to_vec()))
-}
-
-fn graph_analytics_cycles(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_graph_cycles(req.body.to_vec()))
-}
-
-fn graph_analytics_topological_sort(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_graph_topological_sort(req.body.to_vec()))
-}
-
-fn graph_analytics_properties(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_graph_properties(req.body.to_vec()))
+route_handlers! {
+    graph_neighborhood(server, req) => server.handle_graph_neighborhood(req.body.to_vec());
+    graph_traverse(server, req) => server.handle_graph_traverse(req.body.to_vec());
+    graph_shortest_path(server, req) => server.handle_graph_shortest_path(req.body.to_vec());
+    graph_analytics_components(server, req) => server.handle_graph_components(req.body.to_vec());
+    graph_analytics_centrality(server, req) => server.handle_graph_centrality(req.body.to_vec());
+    graph_analytics_community(server, req) => server.handle_graph_community(req.body.to_vec());
+    graph_analytics_clustering(server, req) => server.handle_graph_clustering(req.body.to_vec());
+    graph_analytics_pagerank_personalized(server, req) =>
+        server.handle_graph_personalized_pagerank(req.body.to_vec());
+    graph_analytics_hits(server, req) => server.handle_graph_hits(req.body.to_vec());
+    graph_analytics_cycles(server, req) => server.handle_graph_cycles(req.body.to_vec());
+    graph_analytics_topological_sort(server, req) =>
+        server.handle_graph_topological_sort(req.body.to_vec());
+    graph_analytics_properties(server, req) => server.handle_graph_properties(req.body.to_vec());
 }
 
 fn graph_projections_list(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -242,26 +193,11 @@ fn graph_jobs_list(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<Http
     })
 }
 
-fn graph_jobs_upsert(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_analytics_job_upsert(req.body.to_vec()))
-}
-
-fn graph_jobs_queue(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_analytics_job_queue(req.body.to_vec()))
-}
-
-fn graph_jobs_start(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_analytics_job_start(req.body.to_vec()))
-}
-
-fn graph_jobs_complete(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_analytics_job_complete(req.body.to_vec()))
-}
-
-fn graph_jobs_stale(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_analytics_job_stale(req.body.to_vec()))
-}
-
-fn graph_jobs_fail(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_analytics_job_fail(req.body.to_vec()))
+route_handlers! {
+    graph_jobs_upsert(server, req) => server.handle_analytics_job_upsert(req.body.to_vec());
+    graph_jobs_queue(server, req) => server.handle_analytics_job_queue(req.body.to_vec());
+    graph_jobs_start(server, req) => server.handle_analytics_job_start(req.body.to_vec());
+    graph_jobs_complete(server, req) => server.handle_analytics_job_complete(req.body.to_vec());
+    graph_jobs_stale(server, req) => server.handle_analytics_job_stale(req.body.to_vec());
+    graph_jobs_fail(server, req) => server.handle_analytics_job_fail(req.body.to_vec());
 }

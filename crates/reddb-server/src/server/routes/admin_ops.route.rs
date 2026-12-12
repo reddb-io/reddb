@@ -677,61 +677,23 @@ fn admin_cluster_tiering_policy(
     }
 }
 
-fn admin_restore(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_restore(req.body.to_vec()))
-}
-
-fn admin_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_backup(req.query))
-}
-
-fn admin_login_guard(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_login_guard())
-}
-
-fn admin_login_guard_release(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_login_guard_release(req.headers, req.body.to_vec()))
-}
-
-fn admin_readonly(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_readonly(req.body.to_vec()))
-}
-
-fn admin_blob_cache_sweep(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_blob_cache_sweep(req.body.to_vec()))
-}
-
-fn admin_blob_cache_flush_namespace(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_admin_blob_cache_flush_namespace(req.body.to_vec()))
-}
-
-fn admin_cache_compare_and_set(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_admin_blob_cache_compare_and_set(req.body.to_vec()))
-}
-
-fn admin_failover_promote(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_failover_promote(req.body.to_vec()))
-}
-
-fn admin_replication_confirm_rewind(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_admin_replication_confirm_rewind(req.body.to_vec()))
-}
-
-fn admin_audit(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_audit_query(req.query))
-}
-
-fn admin_policies_list(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_iam_policy_list())
+route_handlers! {
+    admin_restore(server, req) => server.handle_admin_restore(req.body.to_vec());
+    admin_backup(server, req) => server.handle_admin_backup(req.query);
+    admin_login_guard(server, _req) => server.handle_admin_login_guard();
+    admin_login_guard_release(server, req) =>
+        server.handle_admin_login_guard_release(req.headers, req.body.to_vec());
+    admin_readonly(server, req) => server.handle_admin_readonly(req.body.to_vec());
+    admin_blob_cache_sweep(server, req) => server.handle_admin_blob_cache_sweep(req.body.to_vec());
+    admin_blob_cache_flush_namespace(server, req) =>
+        server.handle_admin_blob_cache_flush_namespace(req.body.to_vec());
+    admin_cache_compare_and_set(server, req) =>
+        server.handle_admin_blob_cache_compare_and_set(req.body.to_vec());
+    admin_failover_promote(server, req) => server.handle_admin_failover_promote(req.body.to_vec());
+    admin_replication_confirm_rewind(server, req) =>
+        server.handle_admin_replication_confirm_rewind(req.body.to_vec());
+    admin_audit(server, req) => server.handle_admin_audit_query(req.query);
+    admin_policies_list(server, _req) => server.handle_iam_policy_list();
 }
 
 fn admin_policies_put(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -749,23 +711,12 @@ fn admin_policies_delete(server: &RedDBServer, req: &RouteRequest<'_>) -> Option
     Some(server.handle_iam_policy_delete(req.headers, id))
 }
 
-fn admin_policies_simulate(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_iam_simulate(req.body.to_vec()))
-}
-
-fn admin_policies_lint(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_iam_policy_lint(req.body.to_vec()))
-}
-
-fn admin_policies_migrate_mode(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_iam_policy_migrate_mode(req.body.to_vec()))
-}
-
-fn admin_policies_actions(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_iam_policy_actions())
+route_handlers! {
+    admin_policies_simulate(server, req) => server.handle_iam_simulate(req.body.to_vec());
+    admin_policies_lint(server, req) => server.handle_iam_policy_lint(req.body.to_vec());
+    admin_policies_migrate_mode(server, req) =>
+        server.handle_iam_policy_migrate_mode(req.body.to_vec());
+    admin_policies_actions(server, _req) => server.handle_iam_policy_actions();
 }
 
 fn admin_users_effective_permissions(
@@ -824,16 +775,10 @@ fn admin_groups_policies_detach(
     Some(server.handle_iam_detach_group(req.headers, group, policy))
 }
 
-fn admin_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_status())
-}
-
-fn admin_blob_cache_stats(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_blob_cache_stats(req.query))
-}
-
-fn ops_ec_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(handlers_ec::handle_ec_global_status(&server.runtime))
+route_handlers! {
+    admin_status(server, _req) => server.handle_admin_status();
+    admin_blob_cache_stats(server, req) => server.handle_admin_blob_cache_stats(req.query);
+    ops_ec_status(server, _req) => handlers_ec::handle_ec_global_status(&server.runtime);
 }
 
 fn ops_ec_add(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -874,35 +819,14 @@ fn ops_ec_field_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
     ))
 }
 
-fn ops_backup_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_backup_status())
-}
-
-fn ops_backup_trigger(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_backup_trigger())
-}
-
-fn ops_recovery_restore_points(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_restore_points())
-}
-
-fn ops_replication_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_replication_status())
-}
-
-fn ops_replication_snapshot(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_replication_snapshot())
-}
-
-fn ops_topology_graph(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_topology_graph())
-}
-
-fn ops_cluster_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_cluster_status())
+route_handlers! {
+    ops_backup_status(server, _req) => server.handle_backup_status();
+    ops_backup_trigger(server, _req) => server.handle_backup_trigger();
+    ops_recovery_restore_points(server, _req) => server.handle_restore_points();
+    ops_replication_status(server, _req) => server.handle_replication_status();
+    ops_replication_snapshot(server, _req) => server.handle_replication_snapshot();
+    ops_topology_graph(server, _req) => server.handle_topology_graph();
+    ops_cluster_status(server, _req) => server.handle_cluster_status();
 }
 
 fn ops_deployment_profiles(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -938,12 +862,9 @@ fn ops_deployment_profiles(_server: &RedDBServer, req: &RouteRequest<'_>) -> Opt
     ))
 }
 
-fn ops_grpc_discovery(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_grpc_discovery())
-}
-
-fn ops_cdc_changes(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_cdc_poll(req.query))
+route_handlers! {
+    ops_grpc_discovery(server, _req) => server.handle_grpc_discovery();
+    ops_cdc_changes(server, req) => server.handle_cdc_poll(req.query);
 }
 
 fn ops_health_aggregate(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {

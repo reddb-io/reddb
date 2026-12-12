@@ -128,24 +128,13 @@ fn auth_browser_login(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
     Some(server.handle_browser_login(req.body.to_vec(), source))
 }
 
-fn auth_browser_refresh(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_browser_refresh(req.headers))
-}
-
-fn auth_browser_logout(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_browser_logout(req.headers))
-}
-
-fn auth_capabilities(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_auth_capabilities(req.headers))
-}
-
-fn auth_users_list(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_auth_list_users(req.headers, req.query))
-}
-
-fn auth_users_create(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_auth_create_user(req.headers, req.body.to_vec(), None))
+route_handlers! {
+    auth_browser_refresh(server, req) => server.handle_browser_refresh(req.headers);
+    auth_browser_logout(server, req) => server.handle_browser_logout(req.headers);
+    auth_capabilities(server, req) => server.handle_auth_capabilities(req.headers);
+    auth_users_list(server, req) => server.handle_auth_list_users(req.headers, req.query);
+    auth_users_create(server, req) =>
+        server.handle_auth_create_user(req.headers, req.body.to_vec(), None);
 }
 
 fn auth_users_delete(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -175,16 +164,11 @@ fn auth_tenant_users_delete(server: &RedDBServer, req: &RouteRequest<'_>) -> Opt
     Some(server.handle_auth_delete_user(req.headers, req.query, Some(tenant), username))
 }
 
-fn auth_policies_list(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_auth_list_policies(req.headers))
-}
-
-fn auth_can(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_auth_can(req.headers, req.body.to_vec()))
-}
-
-fn auth_api_keys_create(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_auth_create_api_key(req.headers, req.body.to_vec()))
+route_handlers! {
+    auth_policies_list(server, req) => server.handle_auth_list_policies(req.headers);
+    auth_can(server, req) => server.handle_auth_can(req.headers, req.body.to_vec());
+    auth_api_keys_create(server, req) =>
+        server.handle_auth_create_api_key(req.headers, req.body.to_vec());
 }
 
 fn auth_api_keys_delete(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -214,10 +198,7 @@ fn auth_logout(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpRespo
     })
 }
 
-fn auth_whoami(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_auth_whoami(req.headers))
-}
-
-fn auth_admin_users_create(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_create_user(req.body.to_vec()))
+route_handlers! {
+    auth_whoami(server, req) => server.handle_auth_whoami(req.headers);
+    auth_admin_users_create(server, req) => server.handle_admin_create_user(req.body.to_vec());
 }
