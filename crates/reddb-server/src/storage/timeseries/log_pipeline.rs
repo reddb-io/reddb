@@ -202,10 +202,7 @@ impl LogPipeline {
     pub fn ingest_one(&self, line: LogLine) -> Option<ChunkId> {
         let chunk = self.hypertables.route(&self.name, line.ts_ns)?;
         self.record_recent(&line);
-        let mut stats = match self.stats.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         stats.lines_ingested += 1;
         Some(chunk)
     }
@@ -226,10 +223,7 @@ impl LogPipeline {
                 self.record_recent(line);
             }
         }
-        let mut stats = match self.stats.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         stats.lines_ingested += lines.len() as u64;
         stats.batches_flushed += 1;
         stats.chunks_touched = stats
@@ -243,10 +237,7 @@ impl LogPipeline {
     }
 
     fn record_recent(&self, line: &LogLine) {
-        let mut guard = match self.recent.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         guard.push(line.clone());
         let overflow = guard.len().saturating_sub(self.recent_capacity);
         if overflow > 0 {
@@ -258,10 +249,7 @@ impl LogPipeline {
     /// `ts_ns > watermark`. Streaming UIs call this from a polling
     /// loop or a `WATCH` subscription.
     pub fn tail_since(&self, watermark_ns: u64) -> Vec<LogLine> {
-        let guard = match self.recent.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
             .filter(|l| l.ts_ns > watermark_ns)
@@ -299,10 +287,7 @@ impl LogPipeline {
     }
 
     pub fn stats(&self) -> LogIngestStats {
-        let guard = match self.stats.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         guard.clone()
     }
 
@@ -312,10 +297,7 @@ impl LogPipeline {
     /// full historical view go through `time_bucket` over the
     /// hypertable.
     pub fn recent_count_at_or_above(&self, severity: LogSeverity) -> u64 {
-        let guard = match self.recent.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         guard.iter().filter(|l| l.severity >= severity).count() as u64
     }
 

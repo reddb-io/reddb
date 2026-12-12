@@ -158,10 +158,7 @@ impl SemanticCache {
         let rows = backend.list(&self.backend_namespace())?;
         let mut loaded = 0usize;
         let now = now_ms();
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.entries.clear();
         for (_, raw) in rows {
             let Some(entry) = decode_entry(&raw) else {
@@ -188,10 +185,7 @@ impl SemanticCache {
             return None;
         }
         let now = now_ms();
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Drop expired entries in-place so the scan cost stays low.
         let before = guard.entries.len();
         guard.entries.retain(|e| !e.is_expired_at(now));
@@ -258,10 +252,7 @@ impl SemanticCache {
         let stored_key: String;
         let persist_entry: SemanticCacheEntry;
         {
-            let mut guard = match self.inner.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             // Enforce capacity first. Oldest `inserted_at` loses —
             // simple and deterministic; swap for LRU-on-read later
             // if needed.
@@ -302,10 +293,7 @@ impl SemanticCache {
         let evicted_keys: Vec<String>;
         let count;
         {
-            let mut guard = match self.inner.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut keep = Vec::with_capacity(guard.entries.len());
             let mut dropped = Vec::new();
             for entry in guard.entries.drain(..) {
@@ -329,10 +317,7 @@ impl SemanticCache {
 
     /// Snapshot of counters.
     pub fn stats(&self) -> SemanticCacheStats {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         SemanticCacheStats {
             entries: guard.entries.len(),
             ..guard.stats.clone()

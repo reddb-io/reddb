@@ -261,10 +261,7 @@ struct RegistryInner {
 
 impl std::fmt::Debug for HypertableRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         f.debug_struct("HypertableRegistry")
             .field("hypertables", &guard.specs.len())
             .field("chunks", &guard.chunks.len())
@@ -282,26 +279,17 @@ impl HypertableRegistry {
     /// the operator is assumed to know what they're doing when they
     /// redefine (e.g. widening `chunk_interval_ns`).
     pub fn register(&self, spec: HypertableSpec) {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.specs.insert(spec.name.clone(), spec);
     }
 
     pub fn get(&self, name: &str) -> Option<HypertableSpec> {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.specs.get(name).cloned()
     }
 
     pub fn list(&self) -> Vec<HypertableSpec> {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.specs.values().cloned().collect()
     }
 
@@ -310,10 +298,7 @@ impl HypertableRegistry {
     /// backing collection separately — this is registry housekeeping
     /// only.
     pub fn unregister(&self, name: &str) -> Option<HypertableSpec> {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.specs.remove(name)
     }
 
@@ -321,10 +306,7 @@ impl HypertableRegistry {
     /// allocating the chunk on first write. `None` when the
     /// hypertable is unknown.
     pub fn route(&self, hypertable: &str, timestamp_ns: u64) -> Option<ChunkId> {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let spec = guard.specs.get(hypertable)?.clone();
         let start = spec.chunk_start(timestamp_ns);
         let end = spec.chunk_end_exclusive(timestamp_ns);
@@ -343,10 +325,7 @@ impl HypertableRegistry {
 
     /// Return every chunk for `hypertable`, oldest-first.
     pub fn show_chunks(&self, hypertable: &str) -> Vec<ChunkMeta> {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .chunks
             .iter()
@@ -360,10 +339,7 @@ impl HypertableRegistry {
     /// storage release is the caller's responsibility (this module
     /// only owns the metadata).
     pub fn drop_chunks_before(&self, hypertable: &str, cutoff_ns: u64) -> Vec<ChunkMeta> {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut dropped = Vec::new();
         let keys: Vec<(String, u64)> = guard
             .chunks
@@ -391,10 +367,7 @@ impl HypertableRegistry {
     /// chunk, instead of scanning rows individually like an
     /// entity-level TTL would. Empty hypertables stay empty.
     pub fn sweep_expired(&self, hypertable: &str, now_ns: u64) -> Vec<ChunkMeta> {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(spec) = guard.specs.get(hypertable).cloned() else {
             return Vec::new();
         };
@@ -420,10 +393,7 @@ impl HypertableRegistry {
     /// `(hypertable_name, chunk_dropped)` pairs.
     pub fn sweep_all_expired(&self, now_ns: u64) -> Vec<(String, ChunkMeta)> {
         let names: Vec<String> = {
-            let guard = match self.inner.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.specs.keys().cloned().collect()
         };
         let mut out = Vec::new();
@@ -439,10 +409,7 @@ impl HypertableRegistry {
     /// disables automatic expiry — chunks live until explicit
     /// `drop_chunks` / per-chunk override fires.
     pub fn set_default_ttl_ns(&self, hypertable: &str, ttl_ns: Option<u64>) -> bool {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.specs.get_mut(hypertable) {
             Some(spec) => {
                 spec.default_ttl_ns = match ttl_ns {
@@ -461,10 +428,7 @@ impl HypertableRegistry {
     /// from a backfill we're about to redo". `None` removes the
     /// override and falls back to the hypertable default.
     pub fn set_chunk_ttl_ns(&self, id: &ChunkId, ttl_ns: Option<u64>) -> bool {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(meta) = guard.chunks.get_mut(&(id.hypertable.clone(), id.start_ns)) {
             meta.ttl_override_ns = ttl_ns;
             true
@@ -482,10 +446,7 @@ impl HypertableRegistry {
         now_ns: u64,
         horizon_ns: u64,
     ) -> Vec<ChunkMeta> {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(spec) = guard.specs.get(hypertable).cloned() else {
             return Vec::new();
         };
@@ -510,10 +471,7 @@ impl HypertableRegistry {
     /// the maintenance layer that the chunk can now be compressed /
     /// uploaded / migrated. Returns `true` if the chunk existed.
     pub fn seal_chunk(&self, id: &ChunkId) -> bool {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(meta) = guard.chunks.get_mut(&(id.hypertable.clone(), id.start_ns)) {
             meta.sealed = true;
             true
@@ -529,10 +487,7 @@ impl HypertableRegistry {
     /// — the production caller (`seal_chunk_with_config`'s columnar arm)
     /// hands the sealed bytes here. Returns `true` if the chunk existed.
     pub fn seal_chunk_columnar(&self, id: &ChunkId, page: PageLocation, bytes: Vec<u8>) -> bool {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let key = (id.hypertable.clone(), id.start_ns);
         if let Some(meta) = guard.chunks.get_mut(&key) {
             meta.sealed = true;
@@ -547,10 +502,7 @@ impl HypertableRegistry {
     /// Rehydrate a previously persisted RDCC block after boot has restored
     /// the chunk metadata and read the recorded `ColumnBlock` page.
     pub fn restore_columnar_block(&self, id: &ChunkId, bytes: Vec<u8>) -> bool {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let key = (id.hypertable.clone(), id.start_ns);
         if guard
             .chunks
@@ -569,10 +521,7 @@ impl HypertableRegistry {
     /// for row-sealed chunks or chunks whose durable page could not be
     /// rehydrated.
     pub fn columnar_block(&self, id: &ChunkId) -> Option<Vec<u8>> {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .columnar_blocks
             .get(&(id.hypertable.clone(), id.start_ns))
@@ -582,10 +531,7 @@ impl HypertableRegistry {
     /// Total row count across every chunk of `hypertable`. Used by
     /// catalog views + benchmark harnesses.
     pub fn total_rows(&self, hypertable: &str) -> u64 {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .chunks
             .iter()
@@ -596,10 +542,7 @@ impl HypertableRegistry {
 
     /// List the hypertables the retention daemon should sweep.
     pub fn names(&self) -> Vec<String> {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.specs.keys().cloned().collect()
     }
 
@@ -607,10 +550,7 @@ impl HypertableRegistry {
     /// Lets the durability layer skip the persist step entirely for
     /// workloads that never declared a hypertable (zero overhead).
     pub fn is_empty(&self) -> bool {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.specs.is_empty() && guard.chunks.is_empty()
     }
 
@@ -619,10 +559,7 @@ impl HypertableRegistry {
     /// Pairs with [`restore_chunk`] on boot. Specs are snapshotted via
     /// [`list`].
     pub fn snapshot_chunks(&self) -> Vec<ChunkMeta> {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.chunks.values().cloned().collect()
     }
 
@@ -639,10 +576,7 @@ impl HypertableRegistry {
     /// pre-restart invariant that chunks outlive a missing spec only
     /// transiently.
     pub fn restore_chunk(&self, meta: ChunkMeta) {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let key = (meta.id.hypertable.clone(), meta.id.start_ns);
         guard.chunks.insert(key, meta);
     }
@@ -650,10 +584,7 @@ impl HypertableRegistry {
     /// Drop the whole hypertable (spec + every chunk). Returns the
     /// number of chunks removed.
     pub fn drop_hypertable(&self, name: &str) -> usize {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.specs.remove(name);
         let keys: Vec<(String, u64)> = guard
             .chunks
@@ -680,10 +611,7 @@ impl HypertableRegistry {
         max_rows_per_group: u64,
         min_chunks: usize,
     ) -> Vec<Vec<ChunkId>> {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Collect sealed columnar chunks oldest-first.
         let candidates: Vec<&ChunkMeta> = guard
             .chunks
@@ -753,10 +681,7 @@ impl HypertableRegistry {
             return Err(CompactionError::InsufficientSources);
         }
 
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         // --- Validate and collect source data (still holding the lock) ---
 
