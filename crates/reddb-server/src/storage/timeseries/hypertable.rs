@@ -946,353 +946,18 @@ mod tests {
     const DAY_NS: u64 = 86_400_000_000_000;
     const HOUR_NS: u64 = 3_600_000_000_000;
 
-    #[test]
-    fn chunk_start_aligns_to_interval_floor() {
-        let spec = HypertableSpec::new("m", "ts", DAY_NS);
-        assert_eq!(spec.chunk_start(0), 0);
-        assert_eq!(spec.chunk_start(DAY_NS - 1), 0);
-        assert_eq!(spec.chunk_start(DAY_NS), DAY_NS);
-        assert_eq!(spec.chunk_start(3 * DAY_NS + 123), 3 * DAY_NS);
-    }
-
-    #[test]
-    fn interval_string_accepts_duration_units() {
-        let s = HypertableSpec::from_interval_string("m", "ts", "1d").unwrap();
-        assert_eq!(s.chunk_interval_ns, DAY_NS);
-        let s = HypertableSpec::from_interval_string("m", "ts", "1h").unwrap();
-        assert_eq!(s.chunk_interval_ns, HOUR_NS);
-        assert!(HypertableSpec::from_interval_string("m", "ts", "raw").is_none());
-        assert!(HypertableSpec::from_interval_string("m", "ts", "garbage").is_none());
-    }
-
-    #[test]
-    fn route_allocates_chunk_on_first_write() {
+    fn reg_day(name: &str, ttl: Option<u64>) -> HypertableRegistry {
         let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("metrics", "ts", DAY_NS));
-        let id = reg.route("metrics", DAY_NS + 100).unwrap();
-        assert_eq!(id.hypertable, "metrics");
-        assert_eq!(id.start_ns, DAY_NS);
-        let chunks = reg.show_chunks("metrics");
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].row_count, 1);
-        assert_eq!(chunks[0].min_ts_ns, DAY_NS + 100);
-        assert_eq!(chunks[0].max_ts_ns, DAY_NS + 100);
-        assert_eq!(chunks[0].end_ns_exclusive, 2 * DAY_NS);
-    }
-
-    #[test]
-    fn route_groups_writes_within_same_chunk() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-        for offset in [10u64, 100, 1_000, DAY_NS - 1] {
-            let id = reg.route("m", offset).unwrap();
-            assert_eq!(id.start_ns, 0);
+        let mut spec = HypertableSpec::new(name, "ts", DAY_NS);
+        if let Some(t) = ttl {
+            spec = spec.with_ttl_ns(t);
         }
-        let chunks = reg.show_chunks("m");
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].row_count, 4);
+        reg.register(spec);
+        reg
     }
 
-    #[test]
-    fn route_splits_writes_across_adjacent_chunks() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-        reg.route("m", DAY_NS - 1).unwrap();
-        reg.route("m", DAY_NS).unwrap();
-        reg.route("m", 2 * DAY_NS).unwrap();
-        let chunks = reg.show_chunks("m");
-        assert_eq!(chunks.len(), 3);
-        assert!(chunks[0].id.start_ns <= chunks[1].id.start_ns);
-        assert!(chunks[1].id.start_ns <= chunks[2].id.start_ns);
-    }
-
-    #[test]
-    fn route_returns_none_for_unknown_hypertable() {
-        let reg = HypertableRegistry::new();
-        assert!(reg.route("nope", 0).is_none());
-    }
-
-    #[test]
-    fn drop_chunks_before_removes_matching_chunks() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-        reg.route("m", 0).unwrap(); // chunk start 0, max=0
-        reg.route("m", DAY_NS).unwrap(); // chunk start DAY_NS, max=DAY_NS
-        reg.route("m", 2 * DAY_NS + 5).unwrap(); // chunk start 2*DAY_NS
-
-        let dropped = reg.drop_chunks_before("m", DAY_NS);
-        // max_ts_ns of first chunk is 0, of second chunk is DAY_NS.
-        // cutoff = DAY_NS, so both are "<= cutoff" → both dropped.
-        assert_eq!(dropped.len(), 2);
-        let remaining = reg.show_chunks("m");
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].id.start_ns, 2 * DAY_NS);
-    }
-
-    #[test]
-    fn show_chunks_is_ordered_by_start() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-        for ts in [5 * DAY_NS, 2 * DAY_NS, 7 * DAY_NS, 1 * DAY_NS] {
-            reg.route("m", ts).unwrap();
-        }
-        let starts: Vec<u64> = reg.show_chunks("m").iter().map(|c| c.id.start_ns).collect();
-        assert_eq!(starts, vec![DAY_NS, 2 * DAY_NS, 5 * DAY_NS, 7 * DAY_NS]);
-    }
-
-    #[test]
-    fn seal_chunk_flips_flag() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-        let id = reg.route("m", 0).unwrap();
-        assert!(reg.seal_chunk(&id));
-        assert!(reg.show_chunks("m")[0].sealed);
-    }
-
-    #[test]
-    fn drop_hypertable_removes_everything() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-        reg.route("m", 0).unwrap();
-        reg.route("m", DAY_NS).unwrap();
-        assert_eq!(reg.drop_hypertable("m"), 2);
-        assert!(reg.get("m").is_none());
-        assert!(reg.show_chunks("m").is_empty());
-    }
-
-    #[test]
-    fn total_rows_sums_every_chunk() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-        for ts in 0..1000 {
-            reg.route("m", ts).unwrap();
-        }
-        for ts in DAY_NS..DAY_NS + 500 {
-            reg.route("m", ts).unwrap();
-        }
-        assert_eq!(reg.total_rows("m"), 1500);
-    }
-
-    #[test]
-    fn names_lists_registered_hypertables() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("a", "ts", DAY_NS));
-        reg.register(HypertableSpec::new("b", "ts", HOUR_NS));
-        let mut names = reg.names();
-        names.sort();
-        assert_eq!(names, vec!["a", "b"]);
-    }
-
-    // -----------------------------------------------------------------
-    // Partition-level TTL
-    // -----------------------------------------------------------------
-
-    #[test]
-    fn with_ttl_parses_duration_and_sets_default() {
-        let s = HypertableSpec::new("m", "ts", DAY_NS)
-            .with_ttl("7d")
-            .unwrap();
-        assert_eq!(s.default_ttl_ns, Some(7 * DAY_NS));
-        assert!(HypertableSpec::new("m", "ts", DAY_NS)
-            .with_ttl("raw")
-            .is_none());
-        assert!(HypertableSpec::new("m", "ts", DAY_NS)
-            .with_ttl("garbage")
-            .is_none());
-    }
-
-    #[test]
-    fn chunk_with_no_rows_never_expires() {
-        let meta = ChunkMeta::new(
-            ChunkId {
-                hypertable: "m".into(),
-                start_ns: 0,
-            },
-            DAY_NS,
-        );
-        assert!(!meta.is_expired_at(u64::MAX, Some(1)));
-    }
-
-    #[test]
-    fn chunk_expires_when_now_crosses_max_ts_plus_ttl() {
-        let mut meta = ChunkMeta::new(
-            ChunkId {
-                hypertable: "m".into(),
-                start_ns: 0,
-            },
-            DAY_NS,
-        );
-        meta.observe(500);
-        // TTL = 1000, max_ts = 500 → expires at 1500.
-        assert!(!meta.is_expired_at(1000, Some(1000)));
-        assert!(!meta.is_expired_at(1499, Some(1000)));
-        assert!(meta.is_expired_at(1500, Some(1000)));
-    }
-
-    #[test]
-    fn per_chunk_override_wins_over_hypertable_default() {
-        let mut meta = ChunkMeta::new(
-            ChunkId {
-                hypertable: "m".into(),
-                start_ns: 0,
-            },
-            DAY_NS,
-        );
-        meta.observe(500);
-        // Default would say "expire at 500+1000 = 1500"; override
-        // narrows to 500+100 = 600.
-        meta.ttl_override_ns = Some(100);
-        assert!(meta.is_expired_at(600, Some(1000)));
-        assert!(!meta.is_expired_at(599, Some(1000)));
-    }
-
-    #[test]
-    fn sweep_expired_drops_chunks_past_ttl_and_returns_them() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS).with_ttl_ns(2 * DAY_NS));
-        // 3 chunks — at 0, DAY, 2*DAY.
-        for t in [0, DAY_NS, 2 * DAY_NS] {
-            reg.route("m", t).unwrap();
-        }
-        // now = 3 * DAY + 1 → chunks with max_ts in {0, DAY_NS} both
-        // expired (max + 2d ≤ now), chunk at 2*DAY_NS still alive.
-        let dropped = reg.sweep_expired("m", 3 * DAY_NS + 1);
-        let mut starts: Vec<u64> = dropped.iter().map(|m| m.id.start_ns).collect();
-        starts.sort();
-        assert_eq!(starts, vec![0, DAY_NS]);
-        let remaining = reg.show_chunks("m");
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].id.start_ns, 2 * DAY_NS);
-    }
-
-    #[test]
-    fn sweep_without_ttl_keeps_every_chunk() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS)); // no TTL
-        for t in [0, DAY_NS, 2 * DAY_NS] {
-            reg.route("m", t).unwrap();
-        }
-        let dropped = reg.sweep_expired("m", 10_000 * DAY_NS);
-        assert!(dropped.is_empty());
-        assert_eq!(reg.show_chunks("m").len(), 3);
-    }
-
-    #[test]
-    fn sweep_all_expired_iterates_every_hypertable() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("fast", "ts", HOUR_NS).with_ttl_ns(HOUR_NS));
-        reg.register(HypertableSpec::new("slow", "ts", DAY_NS).with_ttl_ns(7 * DAY_NS));
-        // fast: chunk at 0 expires fast; slow: chunk at 0 still
-        // within its 7-day TTL.
-        reg.route("fast", 0).unwrap();
-        reg.route("slow", 0).unwrap();
-        let dropped = reg.sweep_all_expired(2 * HOUR_NS);
-        assert_eq!(dropped.len(), 1);
-        assert_eq!(dropped[0].0, "fast");
-        assert_eq!(reg.show_chunks("slow").len(), 1);
-    }
-
-    #[test]
-    fn set_chunk_ttl_ns_lets_caller_pin_or_shorten() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS).with_ttl_ns(DAY_NS));
-        let id = reg.route("m", 0).unwrap();
-        // Raise TTL to 100 days — chunk should survive the sweep.
-        assert!(reg.set_chunk_ttl_ns(&id, Some(100 * DAY_NS)));
-        let dropped = reg.sweep_expired("m", 10 * DAY_NS);
-        assert!(dropped.is_empty());
-        // Now shorten to 1 hour and sweep.
-        reg.set_chunk_ttl_ns(&id, Some(HOUR_NS));
-        let dropped = reg.sweep_expired("m", 10 * HOUR_NS);
-        assert_eq!(dropped.len(), 1);
-    }
-
-    #[test]
-    fn snapshot_then_restore_reproduces_registry_identically() {
-        // Pre-restart registry: two hypertables, several chunks, with a
-        // sealed chunk and a per-chunk TTL override — the bits that are
-        // NOT derivable from row data and so must round-trip verbatim.
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("metrics", "ts", DAY_NS).with_ttl_ns(7 * DAY_NS));
-        reg.register(HypertableSpec::new("events", "ts", HOUR_NS));
-        for t in [0, DAY_NS + 5, DAY_NS + 9, 2 * DAY_NS] {
-            reg.route("metrics", t).unwrap();
-        }
-        let id = reg.route("events", 0).unwrap();
-        reg.seal_chunk(&id);
-        reg.set_chunk_ttl_ns(&id, Some(3 * HOUR_NS));
-
-        let specs = reg.list();
-        let chunks = reg.snapshot_chunks();
-        assert!(!reg.is_empty());
-
-        // Simulated restart: rebuild a fresh registry from the snapshot.
-        let restored = HypertableRegistry::new();
-        assert!(restored.is_empty());
-        for spec in specs {
-            restored.register(spec);
-        }
-        for chunk in chunks {
-            restored.restore_chunk(chunk);
-        }
-
-        // Specs identical.
-        let before = reg.get("metrics").unwrap();
-        let after = restored.get("metrics").unwrap();
-        assert_eq!(after.chunk_interval_ns, before.chunk_interval_ns);
-        assert_eq!(after.time_column, before.time_column);
-        assert_eq!(after.default_ttl_ns, before.default_ttl_ns);
-
-        // Chunk metadata identical (bounds, counts, sealed, TTL override).
-        let m_before = reg.show_chunks("metrics");
-        let m_after = restored.show_chunks("metrics");
-        assert_eq!(m_after.len(), m_before.len());
-        for (a, b) in m_after.iter().zip(m_before.iter()) {
-            assert_eq!(a.id.start_ns, b.id.start_ns);
-            assert_eq!(a.end_ns_exclusive, b.end_ns_exclusive);
-            assert_eq!(a.row_count, b.row_count);
-            assert_eq!(a.min_ts_ns, b.min_ts_ns);
-            assert_eq!(a.max_ts_ns, b.max_ts_ns);
-        }
-        let e_after = restored.show_chunks("events");
-        assert_eq!(e_after.len(), 1);
-        assert!(e_after[0].sealed, "sealed flag must survive restore");
-        assert_eq!(e_after[0].ttl_override_ns, Some(3 * HOUR_NS));
-
-        // A post-restart write routes to the EXISTING chunk — no
-        // duplicate allocation.
-        let routed = restored.route("metrics", DAY_NS + 1).unwrap();
-        assert_eq!(routed.start_ns, DAY_NS);
-        assert_eq!(
-            restored.show_chunks("metrics").len(),
-            m_before.len(),
-            "write after restore must not allocate a new chunk"
-        );
-    }
-
-    // -----------------------------------------------------------------
-    // Columnar chunk eviction via the EXISTING TTL/drop path (issue #859)
-    //
-    // A sealed *columnar* chunk is one whose `ChunkMeta.columnar_page` is
-    // `Some(..)` — the RDCC `ColumnBlock` discriminant (PRD #850 Phase 1).
-    // These guards prove the retention path is storage-form agnostic: the
-    // SAME `sweep_expired` / `drop_chunks_before` metadata sweep that drops
-    // row chunks drops columnar chunks too, in O(1) metadata work (no
-    // per-row delete), and hands the `columnar_page` back on the dropped
-    // meta so the physical-storage callback can release the RDCC block.
-    // No separate columnar TTL/partition subsystem exists or is needed.
-    // -----------------------------------------------------------------
-
-    /// Build a sealed columnar chunk meta directly — mirrors what the
-    /// boot/seal path restores: a chunk carrying its RDCC `columnar_page`.
     fn columnar_chunk(hypertable: &str, start_ns: u64, max_ts_ns: u64) -> ChunkMeta {
-        let mut meta = ChunkMeta::new(
-            ChunkId {
-                hypertable: hypertable.into(),
-                start_ns,
-            },
-            start_ns + DAY_NS,
-        );
+        let mut meta = ChunkMeta::new(ChunkId { hypertable: hypertable.into(), start_ns }, start_ns + DAY_NS);
         meta.row_count = 1;
         meta.min_ts_ns = max_ts_ns;
         meta.max_ts_ns = max_ts_ns;
@@ -1301,165 +966,18 @@ mod tests {
         meta
     }
 
-    #[test]
-    fn columnar_chunk_evicts_via_sweep_expired_carrying_its_page() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("metrics", "ts", DAY_NS).with_ttl_ns(DAY_NS));
-        // Inject a sealed columnar chunk (max_ts=0 → expiry at 1d).
-        reg.restore_chunk(columnar_chunk("metrics", 0, 0));
-        assert!(reg.show_chunks("metrics")[0].columnar_page.is_some());
-
-        // now = 3d → past the 1d TTL. The existing partition sweep drops it.
-        let dropped = reg.sweep_expired("metrics", 3 * DAY_NS);
-        assert_eq!(dropped.len(), 1, "columnar chunk must evict via TTL sweep");
-        assert_eq!(
-            dropped[0].columnar_page,
-            Some(PageLocation::new(7, 0, 1234)),
-            "dropped meta must carry columnar_page so physical release frees the RDCC block"
-        );
-        assert!(reg.show_chunks("metrics").is_empty());
-    }
-
-    #[test]
-    fn columnar_chunk_evicts_via_drop_chunks_before() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("metrics", "ts", DAY_NS));
-        reg.restore_chunk(columnar_chunk("metrics", 0, 0));
-
-        let dropped = reg.drop_chunks_before("metrics", DAY_NS);
-        assert_eq!(dropped.len(), 1);
-        assert!(
-            dropped[0].columnar_page.is_some(),
-            "drop_chunks_before is metadata-only and carries columnar_page through"
-        );
-        assert!(reg.show_chunks("metrics").is_empty());
-    }
-
-    #[test]
-    fn columnar_and_row_chunks_share_one_eviction_path() {
-        // Regression guard (acceptance #3): a row chunk and a columnar
-        // chunk with identical bounds + TTL must produce identical sweep
-        // outcomes. If a separate columnar TTL subsystem were ever
-        // introduced, the two would diverge here.
-        let mk = |columnar: bool| {
-            let reg = HypertableRegistry::new();
-            reg.register(HypertableSpec::new("m", "ts", DAY_NS).with_ttl_ns(DAY_NS));
-            if columnar {
-                reg.restore_chunk(columnar_chunk("m", 0, 0));
-            } else {
-                reg.route("m", 0).unwrap(); // row chunk, max_ts=0
-            }
-            reg.sweep_expired("m", 3 * DAY_NS).len()
-        };
-        assert_eq!(mk(false), 1, "row chunk evicts");
-        assert_eq!(mk(true), 1, "columnar chunk evicts the same way");
-    }
-
-    #[test]
-    fn columnar_chunk_prunes_by_time_bounds_like_row_chunk() {
-        // Acceptance #2: the partition pruner selects chunks by their
-        // [start_ns, end_ns_exclusive) bounds (surfaced via show_chunks) —
-        // it never inspects columnar_page, so a columnar chunk outside the
-        // query window is eliminated identically to a row chunk. We assert
-        // the bounds the pruner consumes survive verbatim for a columnar
-        // chunk.
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-        reg.restore_chunk(columnar_chunk("m", 0, 0));
-        reg.restore_chunk(columnar_chunk("m", 2 * DAY_NS, 2 * DAY_NS));
-        let chunks = reg.show_chunks("m");
-        // A window of [2d, 3d) overlaps only the second chunk — same
-        // arithmetic the RangeChild pruner runs against these bounds.
-        let lo = 2 * DAY_NS;
-        let hi = 3 * DAY_NS;
-        let overlapping: Vec<u64> = chunks
-            .iter()
-            .filter(|c| c.id.start_ns < hi && c.end_ns_exclusive > lo)
-            .map(|c| c.id.start_ns)
-            .collect();
-        assert_eq!(
-            overlapping,
-            vec![2 * DAY_NS],
-            "only in-window columnar chunk kept"
-        );
-        assert!(chunks.iter().all(|c| c.columnar_page.is_some()));
-    }
-
-    /// Read-bridge dispatch key (#861): `ChunkMeta::format()` classifies a
-    /// chunk purely from the `columnar_page` migration discriminant, so a
-    /// pre-existing row chunk and a newly columnar-sealed chunk in the same
-    /// registry are disambiguated by format version — the gate the read
-    /// path dispatches on.
-    #[test]
-    fn chunk_format_dispatches_on_columnar_page_discriminant() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-        // A row chunk (allocated by a write) and a columnar chunk coexist.
-        reg.route("m", 0).unwrap();
-        reg.restore_chunk(columnar_chunk("m", DAY_NS, DAY_NS));
-
-        let chunks = reg.show_chunks("m");
-        let row = chunks.iter().find(|c| c.id.start_ns == 0).unwrap();
-        let col = chunks.iter().find(|c| c.id.start_ns == DAY_NS).unwrap();
-
-        assert_eq!(row.format(), ChunkFormat::Row);
-        assert!(!row.is_columnar());
-        assert_eq!(col.format(), ChunkFormat::ColumnarV1);
-        assert!(col.is_columnar());
-    }
-
-    #[test]
-    fn chunks_expiring_within_previews_without_dropping() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS).with_ttl_ns(DAY_NS));
-        // Chunks with max_ts at 0, 1d, 2d → expiries at 1d, 2d, 3d.
-        for t in [0, DAY_NS, 2 * DAY_NS] {
-            reg.route("m", t).unwrap();
-        }
-        // now=0, horizon=1.5d → only the first chunk (expiry 1d)
-        // fits. Tight horizon proves the cutoff math.
-        let preview = reg.chunks_expiring_within("m", 0, DAY_NS + DAY_NS / 2);
-        assert_eq!(preview.len(), 1);
-        assert_eq!(preview[0].id.start_ns, 0);
-        // Wider horizon pulls in the second chunk too.
-        let preview2 = reg.chunks_expiring_within("m", 0, 2 * DAY_NS);
-        assert_eq!(preview2.len(), 2);
-        // Registry still has every chunk — preview never drops.
-        assert_eq!(reg.show_chunks("m").len(), 3);
-    }
-
-    // -----------------------------------------------------------------
-    // Chunk compaction (#857)
-    // -----------------------------------------------------------------
-
-    /// Seal a columnar chunk into the registry with real RDCC block bytes.
-    fn seal_columnar_chunk_into(
-        reg: &HypertableRegistry,
-        hypertable: &str,
-        start_ns: u64,
-        end_ns_exclusive: u64,
-        points: &[(u64, f64)],
-        schema_ref: u64,
-    ) -> ChunkId {
+    fn seal_columnar_chunk_into(reg: &HypertableRegistry, hypertable: &str, start_ns: u64, end_ns_exclusive: u64, points: &[(u64, f64)], schema_ref: u64) -> ChunkId {
         use super::super::chunk::TimeSeriesChunk;
         use std::collections::HashMap;
-
-        let id = ChunkId {
-            hypertable: hypertable.to_string(),
-            start_ns,
-        };
+        let id = ChunkId { hypertable: hypertable.to_string(), start_ns };
         let mut chunk = TimeSeriesChunk::new("m", HashMap::new());
         for &(ts, v) in points {
             chunk.append(ts, v);
         }
-        let block = chunk
-            .seal_columnar(start_ns, schema_ref)
-            .expect("seal_columnar");
-        let page = PageLocation::new(0, 0, block.len() as u32);
-
+        let block = chunk.seal_columnar(start_ns, schema_ref).expect("seal_columnar");
         let mut meta = ChunkMeta::new(id.clone(), end_ns_exclusive);
         meta.sealed = true;
-        meta.columnar_page = Some(page);
+        meta.columnar_page = Some(PageLocation::new(0, 0, block.len() as u32));
         meta.row_count = points.len() as u64;
         if let Some(&(min_ts, _)) = points.iter().min_by_key(|(ts, _)| ts) {
             meta.min_ts_ns = min_ts;
@@ -1467,258 +985,271 @@ mod tests {
         if let Some(&(max_ts, _)) = points.iter().max_by_key(|(ts, _)| ts) {
             meta.max_ts_ns = max_ts;
         }
-
-        {
-            let mut guard = reg.inner.lock().unwrap();
-            guard
-                .chunks
-                .insert((hypertable.to_string(), start_ns), meta);
-            guard
-                .columnar_blocks
-                .insert((hypertable.to_string(), start_ns), block);
-        }
+        let mut guard = reg.inner.lock().unwrap();
+        guard.chunks.insert((hypertable.to_string(), start_ns), meta);
+        guard.columnar_blocks.insert((hypertable.to_string(), start_ns), block);
         id
     }
 
-    /// Acceptance criterion 1: N sealed chunks merge into one with logically
-    /// identical contents (same rows and values, in timestamp order).
     #[test]
-    fn compact_merges_chunks_to_identical_rows() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS));
+    fn spec_alignment_interval_and_ttl_parsing() {
+        let spec = HypertableSpec::new("m", "ts", DAY_NS);
+        for (ts, expected) in [(0, 0), (DAY_NS - 1, 0), (DAY_NS, DAY_NS), (3 * DAY_NS + 123, 3 * DAY_NS)] {
+            assert_eq!(spec.chunk_start(ts), expected);
+        }
+        assert_eq!(HypertableSpec::from_interval_string("m", "ts", "1d").unwrap().chunk_interval_ns, DAY_NS);
+        assert_eq!(HypertableSpec::from_interval_string("m", "ts", "1h").unwrap().chunk_interval_ns, HOUR_NS);
+        for bad in ["raw", "garbage"] {
+            assert!(HypertableSpec::from_interval_string("m", "ts", bad).is_none());
+            assert!(HypertableSpec::new("m", "ts", DAY_NS).with_ttl(bad).is_none());
+        }
+        assert_eq!(HypertableSpec::new("m", "ts", DAY_NS).with_ttl("7d").unwrap().default_ttl_ns, Some(7 * DAY_NS));
+    }
 
-        // Three small chunks with non-overlapping time ranges.
-        let pts_a: Vec<(u64, f64)> = (0..10).map(|i| (i * 1_000, i as f64)).collect();
-        let pts_b: Vec<(u64, f64)> = (10..20).map(|i| (i * 1_000, i as f64)).collect();
-        let pts_c: Vec<(u64, f64)> = (20..30).map(|i| (i * 1_000, i as f64)).collect();
+    #[test]
+    fn routing_ordering_sealing_and_drop() {
+        let reg = reg_day("metrics", None);
+        assert!(reg.route("nope", 0).is_none());
+        let id = reg.route("metrics", DAY_NS + 100).unwrap();
+        assert_eq!((id.hypertable.as_str(), id.start_ns), ("metrics", DAY_NS));
+        let c = &reg.show_chunks("metrics")[0];
+        assert_eq!((c.row_count, c.min_ts_ns, c.max_ts_ns, c.end_ns_exclusive), (1, DAY_NS + 100, DAY_NS + 100, 2 * DAY_NS));
 
-        let id_a = seal_columnar_chunk_into(&reg, "m", 0, DAY_NS, &pts_a, 1);
-        let id_b = seal_columnar_chunk_into(&reg, "m", DAY_NS, 2 * DAY_NS, &pts_b, 1);
-        let id_c = seal_columnar_chunk_into(&reg, "m", 2 * DAY_NS, 3 * DAY_NS, &pts_c, 1);
+        let reg = reg_day("m", None);
+        for offset in [10u64, 100, 1_000, DAY_NS - 1] {
+            assert_eq!(reg.route("m", offset).unwrap().start_ns, 0);
+        }
+        assert_eq!(reg.show_chunks("m")[0].row_count, 4);
+        reg.route("m", DAY_NS).unwrap();
+        reg.route("m", 2 * DAY_NS + 5).unwrap();
+        assert_eq!(reg.show_chunks("m").len(), 3);
+        let dropped = reg.drop_chunks_before("m", DAY_NS);
+        assert_eq!(dropped.len(), 2);
+        assert_eq!(reg.show_chunks("m")[0].id.start_ns, 2 * DAY_NS);
 
-        let merged_id = reg
-            .compact_columnar_chunks("m", &[id_a, id_b, id_c], 0, 1, DEFAULT_GRANULE_SIZE)
-            .expect("compaction failed");
+        let reg = reg_day("m", None);
+        for ts in [5 * DAY_NS, 2 * DAY_NS, 7 * DAY_NS, DAY_NS] {
+            reg.route("m", ts).unwrap();
+        }
+        assert_eq!(reg.show_chunks("m").iter().map(|c| c.id.start_ns).collect::<Vec<_>>(), vec![DAY_NS, 2 * DAY_NS, 5 * DAY_NS, 7 * DAY_NS]);
+        let first = reg.route("m", 0).unwrap();
+        assert!(reg.seal_chunk(&first) && reg.show_chunks("m")[0].sealed);
+        assert_eq!(reg.drop_hypertable("m"), 5);
+        assert!(reg.get("m").is_none() && reg.show_chunks("m").is_empty());
 
-        // Merged chunk exists and carries the right row count.
+        let reg = reg_day("a", None);
+        reg.register(HypertableSpec::new("b", "ts", HOUR_NS));
+        for ts in (0..1000).chain(DAY_NS..DAY_NS + 500) {
+            reg.route("a", ts).unwrap();
+        }
+        assert_eq!(reg.total_rows("a"), 1500);
+        let mut names = reg.names();
+        names.sort();
+        assert_eq!(names, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn partition_ttl_expiry_override_and_sweeps() {
+        let mut meta = ChunkMeta::new(ChunkId { hypertable: "m".into(), start_ns: 0 }, DAY_NS);
+        assert!(!meta.is_expired_at(u64::MAX, Some(1)));
+        meta.observe(500);
+        assert!(!meta.is_expired_at(1000, Some(1000)));
+        assert!(!meta.is_expired_at(1499, Some(1000)));
+        assert!(meta.is_expired_at(1500, Some(1000)));
+        meta.ttl_override_ns = Some(100);
+        assert!(meta.is_expired_at(600, Some(1000)) && !meta.is_expired_at(599, Some(1000)));
+
+        let reg = reg_day("m", Some(2 * DAY_NS));
+        for t in [0, DAY_NS, 2 * DAY_NS] {
+            reg.route("m", t).unwrap();
+        }
+        let mut starts: Vec<u64> = reg.sweep_expired("m", 3 * DAY_NS + 1).iter().map(|m| m.id.start_ns).collect();
+        starts.sort();
+        assert_eq!(starts, vec![0, DAY_NS]);
+        assert_eq!(reg.show_chunks("m")[0].id.start_ns, 2 * DAY_NS);
+
+        let no_ttl = reg_day("m", None);
+        for t in [0, DAY_NS, 2 * DAY_NS] {
+            no_ttl.route("m", t).unwrap();
+        }
+        assert!(no_ttl.sweep_expired("m", 10_000 * DAY_NS).is_empty() && no_ttl.show_chunks("m").len() == 3);
+
+        let multi = HypertableRegistry::new();
+        multi.register(HypertableSpec::new("fast", "ts", HOUR_NS).with_ttl_ns(HOUR_NS));
+        multi.register(HypertableSpec::new("slow", "ts", DAY_NS).with_ttl_ns(7 * DAY_NS));
+        multi.route("fast", 0).unwrap();
+        multi.route("slow", 0).unwrap();
+        let dropped = multi.sweep_all_expired(2 * HOUR_NS);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].0, "fast");
+        assert_eq!(multi.show_chunks("slow").len(), 1);
+
+        let pin = reg_day("m", Some(DAY_NS));
+        let id = pin.route("m", 0).unwrap();
+        assert!(pin.set_chunk_ttl_ns(&id, Some(100 * DAY_NS)));
+        assert!(pin.sweep_expired("m", 10 * DAY_NS).is_empty());
+        pin.set_chunk_ttl_ns(&id, Some(HOUR_NS));
+        assert_eq!(pin.sweep_expired("m", 10 * HOUR_NS).len(), 1);
+
+        let prev = reg_day("m", Some(DAY_NS));
+        for t in [0, DAY_NS, 2 * DAY_NS] {
+            prev.route("m", t).unwrap();
+        }
+        assert_eq!(prev.chunks_expiring_within("m", 0, DAY_NS + DAY_NS / 2).len(), 1);
+        assert_eq!(prev.chunks_expiring_within("m", 0, 2 * DAY_NS).len(), 2);
+        assert_eq!(prev.show_chunks("m").len(), 3);
+    }
+
+    #[test]
+    fn snapshot_then_restore_reproduces_registry_identically() {
+        let reg = reg_day("metrics", Some(7 * DAY_NS));
+        reg.register(HypertableSpec::new("events", "ts", HOUR_NS));
+        for t in [0, DAY_NS + 5, DAY_NS + 9, 2 * DAY_NS] {
+            reg.route("metrics", t).unwrap();
+        }
+        let id = reg.route("events", 0).unwrap();
+        reg.seal_chunk(&id);
+        reg.set_chunk_ttl_ns(&id, Some(3 * HOUR_NS));
+
+        assert!(!reg.is_empty());
+        let restored = HypertableRegistry::new();
+        assert!(restored.is_empty());
+        for spec in reg.list() {
+            restored.register(spec);
+        }
+        for chunk in reg.snapshot_chunks() {
+            restored.restore_chunk(chunk);
+        }
+        let (before, after) = (reg.get("metrics").unwrap(), restored.get("metrics").unwrap());
+        assert_eq!((after.chunk_interval_ns, &after.time_column, after.default_ttl_ns), (before.chunk_interval_ns, &before.time_column, before.default_ttl_ns));
+        let (m_before, m_after) = (reg.show_chunks("metrics"), restored.show_chunks("metrics"));
+        assert_eq!(m_after.len(), m_before.len());
+        for (a, b) in m_after.iter().zip(&m_before) {
+            assert_eq!((a.id.start_ns, a.end_ns_exclusive, a.row_count, a.min_ts_ns, a.max_ts_ns), (b.id.start_ns, b.end_ns_exclusive, b.row_count, b.min_ts_ns, b.max_ts_ns));
+        }
+        let e = &restored.show_chunks("events")[0];
+        assert!(e.sealed && e.ttl_override_ns == Some(3 * HOUR_NS));
+        assert_eq!(restored.route("metrics", DAY_NS + 1).unwrap().start_ns, DAY_NS);
+        assert_eq!(restored.show_chunks("metrics").len(), m_before.len());
+    }
+
+    #[test]
+    fn columnar_chunk_eviction_pruning_and_format_dispatch() {
+        let reg = reg_day("metrics", Some(DAY_NS));
+        reg.restore_chunk(columnar_chunk("metrics", 0, 0));
+        assert!(reg.show_chunks("metrics")[0].columnar_page.is_some());
+        let dropped = reg.sweep_expired("metrics", 3 * DAY_NS);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].columnar_page, Some(PageLocation::new(7, 0, 1234)));
+        assert!(reg.show_chunks("metrics").is_empty());
+
+        let reg2 = reg_day("metrics", None);
+        reg2.restore_chunk(columnar_chunk("metrics", 0, 0));
+        let dropped2 = reg2.drop_chunks_before("metrics", DAY_NS);
+        assert_eq!(dropped2.len(), 1);
+        assert!(dropped2[0].columnar_page.is_some() && reg2.show_chunks("metrics").is_empty());
+
+        for columnar in [false, true] {
+            let r = reg_day("m", Some(DAY_NS));
+            if columnar {
+                r.restore_chunk(columnar_chunk("m", 0, 0));
+            } else {
+                r.route("m", 0).unwrap();
+            }
+            assert_eq!(r.sweep_expired("m", 3 * DAY_NS).len(), 1);
+        }
+
+        let reg3 = reg_day("m", None);
+        reg3.restore_chunk(columnar_chunk("m", 0, 0));
+        reg3.restore_chunk(columnar_chunk("m", 2 * DAY_NS, 2 * DAY_NS));
+        let chunks = reg3.show_chunks("m");
+        let overlapping: Vec<u64> = chunks.iter().filter(|c| c.id.start_ns < 3 * DAY_NS && c.end_ns_exclusive > 2 * DAY_NS).map(|c| c.id.start_ns).collect();
+        assert_eq!(overlapping, vec![2 * DAY_NS]);
+        assert!(chunks.iter().all(|c| c.columnar_page.is_some()));
+
+        let reg4 = reg_day("m", None);
+        reg4.route("m", 0).unwrap();
+        reg4.restore_chunk(columnar_chunk("m", DAY_NS, DAY_NS));
+        let chunks = reg4.show_chunks("m");
+        let row = chunks.iter().find(|c| c.id.start_ns == 0).unwrap();
+        let col = chunks.iter().find(|c| c.id.start_ns == DAY_NS).unwrap();
+        assert_eq!((row.format(), row.is_columnar()), (ChunkFormat::Row, false));
+        assert_eq!((col.format(), col.is_columnar()), (ChunkFormat::ColumnarV1, true));
+    }
+
+    #[test]
+    fn compact_merges_recompresses_and_handles_torn_merge() {
+        let reg = reg_day("m", None);
+        let pts: Vec<Vec<(u64, f64)>> = [0..10u64, 10..20, 20..30].into_iter().map(|r| r.map(|i| (i * 1_000, i as f64)).collect()).collect();
+        let ids: Vec<_> = pts.iter().enumerate().map(|(i, p)| seal_columnar_chunk_into(&reg, "m", i as u64 * DAY_NS, (i as u64 + 1) * DAY_NS, p, 1)).collect();
+        let merged_id = reg.compact_columnar_chunks("m", &ids, 0, 1, DEFAULT_GRANULE_SIZE).expect("compaction");
         let chunks = reg.show_chunks("m");
-        assert_eq!(chunks.len(), 1, "three source chunks must collapse to one");
-        let merged_meta = &chunks[0];
-        assert_eq!(merged_meta.id.start_ns, merged_id.start_ns);
-        assert_eq!(merged_meta.row_count, 30);
-        assert!(merged_meta.sealed);
-        assert!(merged_meta.is_columnar());
-
-        // Decode the merged block and verify every point is present.
-        let block = reg
-            .columnar_block(&merged_id)
-            .expect("merged block must be RAM-resident");
-        let got = points_from_column_block(&block).expect("decode merged block");
-
-        let mut expected: Vec<(u64, f64)> =
-            pts_a.iter().chain(&pts_b).chain(&pts_c).copied().collect();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!((chunks[0].id.start_ns, chunks[0].row_count, chunks[0].sealed, chunks[0].is_columnar()), (merged_id.start_ns, 30, true, true));
+        let got = points_from_column_block(&reg.columnar_block(&merged_id).unwrap()).unwrap();
+        let mut expected: Vec<_> = pts.iter().flatten().copied().collect();
         expected.sort_by_key(|(ts, _)| *ts);
-
         assert_eq!(got.len(), expected.len());
-        for (point, (exp_ts, exp_val)) in got.iter().zip(&expected) {
-            assert_eq!(point.timestamp_ns, *exp_ts);
-            assert!(
-                (point.value - exp_val).abs() < 1e-9,
-                "value mismatch at ts {}: got {}, expected {}",
-                exp_ts,
-                point.value,
-                exp_val
-            );
-        }
-    }
-
-    /// Acceptance criterion 2: small-chunk count drops after compaction;
-    /// merged block is recompressed (byte length is within reason).
-    #[test]
-    fn compact_reduces_chunk_count_and_recompresses() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-
-        // Five small chunks; each contributes 50 points.
-        let mut ids = Vec::new();
-        for i in 0..5u64 {
-            let pts: Vec<(u64, f64)> = (0..50u64)
-                .map(|j| (i * DAY_NS + j * 1_000, 1.0 + j as f64 * 0.01))
-                .collect();
-            let id = seal_columnar_chunk_into(&reg, "m", i * DAY_NS, (i + 1) * DAY_NS, &pts, 1);
-            ids.push(id);
+        for (p, (ets, ev)) in got.iter().zip(&expected) {
+            assert_eq!(p.timestamp_ns, *ets);
+            assert!((p.value - ev).abs() < 1e-9);
         }
 
-        assert_eq!(reg.show_chunks("m").len(), 5);
+        let reg2 = reg_day("m", None);
+        let ids2: Vec<_> = (0..5u64)
+            .map(|i| {
+                let p: Vec<_> = (0..50u64).map(|j| (i * DAY_NS + j * 1_000, 1.0 + j as f64 * 0.01)).collect();
+                seal_columnar_chunk_into(&reg2, "m", i * DAY_NS, (i + 1) * DAY_NS, &p, 1)
+            })
+            .collect();
+        assert_eq!(reg2.show_chunks("m").len(), 5);
+        let merged2 = reg2.compact_columnar_chunks("m", &ids2, 0, 1, DEFAULT_GRANULE_SIZE).unwrap();
+        assert_eq!((reg2.show_chunks("m").len(), reg2.show_chunks("m")[0].row_count), (1, 250));
+        let block2 = reg2.columnar_block(&merged2).unwrap();
+        assert_eq!(points_from_column_block(&block2).unwrap().len(), 250);
+        assert!(block2.len() < 250 * 16);
 
-        let merged_id = reg
-            .compact_columnar_chunks("m", &ids, 0, 1, DEFAULT_GRANULE_SIZE)
-            .expect("compaction failed");
-
-        // Count dropped from 5 to 1.
-        let chunks = reg.show_chunks("m");
-        assert_eq!(chunks.len(), 1, "five chunks must compact to one");
-        assert_eq!(chunks[0].row_count, 250);
-
-        // Merged block is present and decodable.
-        let block = reg.columnar_block(&merged_id).unwrap();
-        let pts = points_from_column_block(&block).unwrap();
-        assert_eq!(pts.len(), 250, "all 250 points must survive compaction");
-
-        // Compression sanity: the merged block must be smaller than 250 * 16
-        // uncompressed bytes (timestamp 8 + value 8).
-        let raw_uncompressed = 250 * 16;
-        assert!(
-            block.len() < raw_uncompressed,
-            "merged block ({} bytes) should be compressed (raw = {})",
-            block.len(),
-            raw_uncompressed
-        );
-    }
-
-    /// Acceptance criterion 3: a "torn merge" (crash before commit) leaves
-    /// the source chunks intact and loses no committed data.
-    ///
-    /// We simulate a torn merge by:
-    /// 1. Reading the source blocks (the expensive "compute" phase).
-    /// 2. Verifying sources still exist before the atomic commit fires.
-    /// 3. Running the actual compaction and verifying sources are removed
-    ///    only after the merged chunk is fully committed.
-    #[test]
-    fn torn_merge_leaves_inputs_intact() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-
-        let pts_a: Vec<(u64, f64)> = (0..20).map(|i| (i * 1_000, i as f64)).collect();
-        let pts_b: Vec<(u64, f64)> = (100..120).map(|i| (i * 1_000, i as f64)).collect();
-
-        let id_a = seal_columnar_chunk_into(&reg, "m", 0, DAY_NS, &pts_a, 1);
-        let id_b = seal_columnar_chunk_into(&reg, "m", DAY_NS, 2 * DAY_NS, &pts_b, 1);
-
-        // Simulate the "compute" phase: read source blocks without committing.
-        // This mirrors what would happen if the process died between decode and
-        // the atomic registry update — the registry never sees any write.
+        let reg3 = reg_day("m", None);
+        let pa: Vec<_> = (0..20).map(|i| (i * 1_000, i as f64)).collect();
+        let pb: Vec<_> = (100..120).map(|i| (i * 1_000, i as f64)).collect();
+        let id_a = seal_columnar_chunk_into(&reg3, "m", 0, DAY_NS, &pa, 1);
+        let id_b = seal_columnar_chunk_into(&reg3, "m", DAY_NS, 2 * DAY_NS, &pb, 1);
         {
-            let guard = reg.inner.lock().unwrap();
-            let block_a = guard
-                .columnar_blocks
-                .get(&("m".to_string(), 0))
-                .expect("block_a must be present before any merge");
-            let block_b = guard
-                .columnar_blocks
-                .get(&("m".to_string(), DAY_NS))
-                .expect("block_b must be present before any merge");
-            let pts_decoded_a = points_from_column_block(block_a).unwrap();
-            let pts_decoded_b = points_from_column_block(block_b).unwrap();
-            // "Compute" completed; simulate crash by simply not committing.
-            assert_eq!(pts_decoded_a.len(), 20, "source A readable before merge");
-            assert_eq!(pts_decoded_b.len(), 20, "source B readable before merge");
-
-            // Both source chunks are still in the registry — no partial state.
-            assert!(
-                guard.chunks.contains_key(&("m".to_string(), 0)),
-                "source A must remain intact after torn merge"
-            );
-            assert!(
-                guard.chunks.contains_key(&("m".to_string(), DAY_NS)),
-                "source B must remain intact after torn merge"
-            );
+            let guard = reg3.inner.lock().unwrap();
+            assert_eq!(points_from_column_block(guard.columnar_blocks.get(&("m".to_string(), 0)).unwrap()).unwrap().len(), 20);
+            assert_eq!(points_from_column_block(guard.columnar_blocks.get(&("m".to_string(), DAY_NS)).unwrap()).unwrap().len(), 20);
+            assert!(guard.chunks.contains_key(&("m".to_string(), 0)) && guard.chunks.contains_key(&("m".to_string(), DAY_NS)));
         }
-
-        // Now actually run compaction — verify it commits atomically.
-        let merged_id = reg
-            .compact_columnar_chunks("m", &[id_a, id_b], 0, 1, DEFAULT_GRANULE_SIZE)
-            .expect("compaction after torn-merge simulation must succeed");
-
-        // After commit: merged chunk present, sources gone.
-        let chunks = reg.show_chunks("m");
-        assert_eq!(chunks.len(), 1, "only the merged chunk must remain");
-        assert_eq!(chunks[0].id.start_ns, merged_id.start_ns);
-
-        // All data survives — no rows lost.
-        let block = reg.columnar_block(&merged_id).unwrap();
-        let pts = points_from_column_block(&block).unwrap();
-        assert_eq!(pts.len(), 40, "all 40 points (20+20) must survive");
+        let merged3 = reg3.compact_columnar_chunks("m", &[id_a, id_b], 0, 1, DEFAULT_GRANULE_SIZE).unwrap();
+        assert_eq!(reg3.show_chunks("m").len(), 1);
+        assert_eq!(points_from_column_block(&reg3.columnar_block(&merged3).unwrap()).unwrap().len(), 40);
     }
 
-    /// Guard: `compact_columnar_chunks` returns `InsufficientSources` when
-    /// called with fewer than 2 source chunks (a 1-to-1 "merge" is a no-op).
     #[test]
-    fn compact_rejects_single_source() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS));
+    fn compact_guards_and_candidate_selection() {
+        let reg = reg_day("m", None);
         let id = seal_columnar_chunk_into(&reg, "m", 0, DAY_NS, &[(1_000, 1.0)], 1);
-        let err = reg
-            .compact_columnar_chunks("m", &[id], 0, 1, DEFAULT_GRANULE_SIZE)
-            .unwrap_err();
-        assert_eq!(err, CompactionError::InsufficientSources);
-    }
+        assert_eq!(reg.compact_columnar_chunks("m", &[id], 0, 1, DEFAULT_GRANULE_SIZE).unwrap_err(), CompactionError::InsufficientSources);
 
-    /// Guard: `compact_columnar_chunks` rejects unsealed source chunks.
-    #[test]
-    fn compact_rejects_unsealed_chunk() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS));
+        let reg2 = reg_day("m", None);
+        let open_id = ChunkId { hypertable: "m".to_string(), start_ns: 0 };
+        reg2.restore_chunk(ChunkMeta::new(open_id.clone(), DAY_NS));
+        let sealed_id = seal_columnar_chunk_into(&reg2, "m", DAY_NS, 2 * DAY_NS, &[(DAY_NS + 1, 1.0)], 1);
+        assert!(matches!(reg2.compact_columnar_chunks("m", &[open_id, sealed_id], 0, 1, DEFAULT_GRANULE_SIZE).unwrap_err(), CompactionError::ChunkNotSealed(_)));
 
-        // Manually insert an unsealed (open) chunk meta.
-        let open_id = ChunkId {
-            hypertable: "m".to_string(),
-            start_ns: 0,
-        };
-        reg.restore_chunk(ChunkMeta::new(open_id.clone(), DAY_NS));
-
-        let sealed_id =
-            seal_columnar_chunk_into(&reg, "m", DAY_NS, 2 * DAY_NS, &[(DAY_NS + 1, 1.0)], 1);
-
-        let err = reg
-            .compact_columnar_chunks("m", &[open_id, sealed_id], 0, 1, DEFAULT_GRANULE_SIZE)
-            .unwrap_err();
-        assert!(matches!(err, CompactionError::ChunkNotSealed(_)));
-    }
-
-    /// Guard: `select_compaction_candidates` returns groups respecting the
-    /// row budget and minimum-chunks threshold.
-    #[test]
-    fn select_candidates_respects_budget_and_threshold() {
-        let reg = HypertableRegistry::new();
-        reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-
-        // Five chunks of 100 rows each.
+        let reg3 = reg_day("m", None);
         for i in 0..5u64 {
-            let pts: Vec<(u64, f64)> = (0..100u64).map(|j| (i * DAY_NS + j, j as f64)).collect();
-            seal_columnar_chunk_into(&reg, "m", i * DAY_NS, (i + 1) * DAY_NS, &pts, 1);
+            let pts: Vec<_> = (0..100u64).map(|j| (i * DAY_NS + j, j as f64)).collect();
+            seal_columnar_chunk_into(&reg3, "m", i * DAY_NS, (i + 1) * DAY_NS, &pts, 1);
         }
-
-        // Budget 250 rows per group, min 2 chunks → 2 groups of 2-3 chunks.
-        let groups = reg.select_compaction_candidates("m", 250, 2);
-        assert!(
-            !groups.is_empty(),
-            "must find at least one compaction group"
-        );
+        let groups = reg3.select_compaction_candidates("m", 250, 2);
+        assert!(!groups.is_empty());
+        let all = reg3.show_chunks("m");
         for group in &groups {
-            assert!(group.len() >= 2, "each group must have at least 2 chunks");
-            // Each group's total rows must be within budget.
-            let total: u64 = group
-                .iter()
-                .map(|id| {
-                    reg.show_chunks("m")
-                        .iter()
-                        .find(|c| c.id.start_ns == id.start_ns)
-                        .map(|c| c.row_count)
-                        .unwrap_or(0)
-                })
-                .sum();
-            assert!(
-                total <= 250,
-                "group total rows {total} must not exceed budget 250"
-            );
+            assert!(group.len() >= 2);
+            let total: u64 = group.iter().map(|id| all.iter().find(|c| c.id.start_ns == id.start_ns).map(|c| c.row_count).unwrap_or(0)).sum();
+            assert!(total <= 250);
         }
-
-        // Threshold of 10 chunks → no group qualifies.
-        let groups_high = reg.select_compaction_candidates("m", 250, 10);
-        assert!(
-            groups_high.is_empty(),
-            "threshold of 10 must yield no groups when max is 5 chunks"
-        );
+        assert!(reg3.select_compaction_candidates("m", 250, 10).is_empty());
     }
 }

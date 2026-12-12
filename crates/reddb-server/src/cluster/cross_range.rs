@@ -211,6 +211,25 @@ pub enum WriteTransactionReject {
     CrossRange { writers: Vec<WriterParticipation> },
 }
 
+fn write_writer_list(
+    f: &mut std::fmt::Formatter<'_>,
+    writers: &[WriterParticipation],
+) -> std::fmt::Result {
+    for (i, w) in writers.iter().enumerate() {
+        if i > 0 {
+            write!(f, ", ")?;
+        }
+        write!(f, "{} owns ", w.writer())?;
+        for (j, r) in w.ranges().iter().enumerate() {
+            if j > 0 {
+                write!(f, "+")?;
+            }
+            write!(f, "{}/{}", r.collection(), r.range_id())?;
+        }
+    }
+    Ok(())
+}
+
 impl std::fmt::Display for WriteTransactionReject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -226,19 +245,7 @@ impl std::fmt::Display for WriteTransactionReject {
                     "cross-range write transaction spans {} writers and is unsupported: ",
                     writers.len()
                 )?;
-                for (i, w) in writers.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{} owns ", w.writer())?;
-                    for (j, r) in w.ranges().iter().enumerate() {
-                        if j > 0 {
-                            write!(f, "+")?;
-                        }
-                        write!(f, "{}/{}", r.collection(), r.range_id())?;
-                    }
-                }
-                Ok(())
+                write_writer_list(f, writers)
             }
         }
     }
@@ -277,19 +284,7 @@ impl std::fmt::Display for ExactClaimReject {
                     "cross-owner exact claim spans {} writers and is unsupported in the first cluster contract: ",
                     writers.len()
                 )?;
-                for (i, w) in writers.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{} owns ", w.writer())?;
-                    for (j, r) in w.ranges().iter().enumerate() {
-                        if j > 0 {
-                            write!(f, "+")?;
-                        }
-                        write!(f, "{}/{}", r.collection(), r.range_id())?;
-                    }
-                }
-                Ok(())
+                write_writer_list(f, writers)
             }
         }
     }
@@ -695,81 +690,62 @@ impl ShardOwnershipCatalog {
         Ok(resolved)
     }
 
+    fn plan_single_writer(
+        &self,
+        targets: &[KeyTarget],
+    ) -> Result<WriterParticipation, SingleWriterReject> {
+        if targets.is_empty() {
+            return Err(SingleWriterReject::Empty);
+        }
+        let resolved = self
+            .resolve_targets(targets)
+            .map_err(|(collection, key)| SingleWriterReject::Unroutable { collection, key })?;
+        let mut writers: Vec<WriterParticipation> = group_by_owner(&resolved)
+            .into_iter()
+            .map(|(writer, ranges)| WriterParticipation { writer, ranges })
+            .collect();
+        if writers.len() == 1 {
+            Ok(writers.pop().expect("exactly one writer"))
+        } else {
+            Err(SingleWriterReject::MultipleWriters(writers))
+        }
+    }
+
     /// Plan a write transaction over `targets` in the first multi-writer cut
     /// (issue #1002).
-    ///
-    /// Resolves every targeted key to its owning range and groups by writer:
-    ///
-    /// * all targets owned by one writer → [`WriteTransactionPlan`] (the
-    ///   transaction commits atomically on that owner, even across several of its
-    ///   own ranges);
-    /// * targets span ranges of different writers →
-    ///   [`WriteTransactionReject::CrossRange`] naming every writer — this cut has
-    ///   no atomic cross-writer commit;
-    /// * a target routes nowhere → [`WriteTransactionReject::Unroutable`].
-    ///
-    /// Pure: it reads the catalog and returns intent. Each admitted write still
-    /// passes [`admit_public_write`](Self::admit_public_write) at the owner's
-    /// current epoch, so a stale plan cannot smuggle a write past fencing.
     pub fn plan_write_transaction(
         &self,
         targets: &[KeyTarget],
     ) -> Result<WriteTransactionPlan, WriteTransactionReject> {
-        if targets.is_empty() {
-            return Err(WriteTransactionReject::Empty);
-        }
-        let resolved = self
-            .resolve_targets(targets)
-            .map_err(|(collection, key)| WriteTransactionReject::Unroutable { collection, key })?;
-
-        let writers = group_by_owner(&resolved);
-        if writers.len() == 1 {
-            let (writer, ranges) = writers.into_iter().next().expect("exactly one writer");
-            Ok(WriteTransactionPlan {
-                participation: WriterParticipation { writer, ranges },
+        self.plan_single_writer(targets)
+            .map(|participation| WriteTransactionPlan { participation })
+            .map_err(|err| match err {
+                SingleWriterReject::Empty => WriteTransactionReject::Empty,
+                SingleWriterReject::Unroutable { collection, key } => {
+                    WriteTransactionReject::Unroutable { collection, key }
+                }
+                SingleWriterReject::MultipleWriters(writers) => {
+                    WriteTransactionReject::CrossRange { writers }
+                }
             })
-        } else {
-            Err(WriteTransactionReject::CrossRange {
-                writers: writers
-                    .into_iter()
-                    .map(|(writer, ranges)| WriterParticipation { writer, ranges })
-                    .collect(),
-            })
-        }
     }
 
     /// Plan an exact claim over `targets` in the first cluster contract.
-    ///
-    /// A claim winner is a non-deterministic write decision, so only one write
-    /// authority may inspect the candidate set and choose winners. Claims whose
-    /// candidates all route to one owner are admitted for that owner. Claims
-    /// whose candidates require multiple owners are rejected explicitly; later
-    /// cluster contracts can add coordinated claims without weakening this one.
     pub fn plan_exact_claim(
         &self,
         targets: &[KeyTarget],
     ) -> Result<ExactClaimPlan, ExactClaimReject> {
-        if targets.is_empty() {
-            return Err(ExactClaimReject::Empty);
-        }
-        let resolved = self
-            .resolve_targets(targets)
-            .map_err(|(collection, key)| ExactClaimReject::Unroutable { collection, key })?;
-
-        let writers = group_by_owner(&resolved);
-        if writers.len() == 1 {
-            let (writer, ranges) = writers.into_iter().next().expect("exactly one writer");
-            Ok(ExactClaimPlan {
-                participation: WriterParticipation { writer, ranges },
+        self.plan_single_writer(targets)
+            .map(|participation| ExactClaimPlan { participation })
+            .map_err(|err| match err {
+                SingleWriterReject::Empty => ExactClaimReject::Empty,
+                SingleWriterReject::Unroutable { collection, key } => {
+                    ExactClaimReject::Unroutable { collection, key }
+                }
+                SingleWriterReject::MultipleWriters(writers) => {
+                    ExactClaimReject::CrossOwner { writers }
+                }
             })
-        } else {
-            Err(ExactClaimReject::CrossOwner {
-                writers: writers
-                    .into_iter()
-                    .map(|(writer, ranges)| WriterParticipation { writer, ranges })
-                    .collect(),
-            })
-        }
     }
 
     /// Plan a simple, best-effort read over `targets` (issue #1002, ADR 0055).
@@ -800,14 +776,13 @@ impl ShardOwnershipCatalog {
             .resolve_targets(targets)
             .map_err(|(collection, key)| ReadFanoutReject::Unroutable { collection, key })?;
 
-        let owner_count = distinct_owner_count(&resolved);
+        let owners = distinct_owners(&resolved);
+        let owner_count = owners.len();
         let range_count = distinct_range_count(&resolved);
         let partial_allowed = match policy {
             ReadFanoutPolicy::SingleOwnerOnly => {
                 if owner_count > 1 {
-                    return Err(ReadFanoutReject::FanoutNotExplicit {
-                        owners: distinct_owners(&resolved),
-                    });
+                    return Err(ReadFanoutReject::FanoutNotExplicit { owners });
                 }
                 false
             }
@@ -832,7 +807,10 @@ impl ShardOwnershipCatalog {
         };
 
         Ok(ReadFanout {
-            legs: group_targets_by_owner(resolved),
+            legs: group_items_by_owner(resolved, |t| t.owner().clone())
+                .into_iter()
+                .map(|(owner, targets)| ReadLeg { owner, targets })
+                .collect(),
             trace: ReadFanoutTrace {
                 target_count: targets.len(),
                 owner_count,
@@ -844,19 +822,6 @@ impl ShardOwnershipCatalog {
 
     /// Plan a globally consistent cross-range read over `targets`, pinned to
     /// `snapshot` (issue #1002).
-    ///
-    /// A consistent read must pin every range it touches to a single safe point:
-    ///
-    /// * `snapshot` is `None` → [`ConsistentReadReject::NoSafeSnapshot`]; the
-    ///   caller must obtain a global watermark first;
-    /// * a targeted range is absent from `snapshot` →
-    ///   [`ConsistentReadReject::WatermarkGap`];
-    /// * a target routes nowhere → [`ConsistentReadReject::Unroutable`];
-    /// * otherwise → a [`ConsistentReadPlan`] with each leg pinned to its range's
-    ///   watermark.
-    ///
-    /// This is the explicit safe-snapshot path: without it a cross-range read may
-    /// only be served as a best-effort [`ReadFanout`], never as a consistent one.
     pub fn plan_consistent_read(
         &self,
         targets: &[KeyTarget],
@@ -871,8 +836,6 @@ impl ShardOwnershipCatalog {
 
         let snapshot = snapshot.ok_or(ConsistentReadReject::NoSafeSnapshot)?;
 
-        // Every targeted range must be covered by the snapshot before any leg is
-        // built — a partial pin is not a consistent read.
         let mut pinned = Vec::with_capacity(resolved.len());
         for target in resolved {
             let watermark = snapshot
@@ -885,9 +848,18 @@ impl ShardOwnershipCatalog {
         }
 
         Ok(ConsistentReadPlan {
-            legs: group_pinned_by_owner(pinned),
+            legs: group_items_by_owner(pinned, |p| p.target().owner().clone())
+                .into_iter()
+                .map(|(owner, targets)| ConsistentReadLeg { owner, targets })
+                .collect(),
         })
     }
+}
+
+enum SingleWriterReject {
+    Empty,
+    Unroutable { collection: CollectionId, key: Vec<u8> },
+    MultipleWriters(Vec<WriterParticipation>),
 }
 
 /// Group resolved targets by owner into `(writer, distinct ranges)` pairs, in
@@ -911,16 +883,15 @@ fn group_by_owner(resolved: &[ResolvedTarget]) -> Vec<(NodeIdentity, Vec<RangePa
         .collect()
 }
 
-/// Group resolved targets into one [`ReadLeg`] per owner, in identity order.
-fn group_targets_by_owner(resolved: Vec<ResolvedTarget>) -> Vec<ReadLeg> {
-    let mut by_owner: BTreeMap<NodeIdentity, Vec<ResolvedTarget>> = BTreeMap::new();
-    for t in resolved {
-        by_owner.entry(t.owner().clone()).or_default().push(t);
+fn group_items_by_owner<T>(
+    items: Vec<T>,
+    owner_of: impl Fn(&T) -> NodeIdentity,
+) -> BTreeMap<NodeIdentity, Vec<T>> {
+    let mut by_owner: BTreeMap<NodeIdentity, Vec<T>> = BTreeMap::new();
+    for item in items {
+        by_owner.entry(owner_of(&item)).or_default().push(item);
     }
     by_owner
-        .into_iter()
-        .map(|(owner, targets)| ReadLeg { owner, targets })
-        .collect()
 }
 
 fn distinct_owners(resolved: &[ResolvedTarget]) -> Vec<NodeIdentity> {
@@ -932,32 +903,12 @@ fn distinct_owners(resolved: &[ResolvedTarget]) -> Vec<NodeIdentity> {
         .collect()
 }
 
-fn distinct_owner_count(resolved: &[ResolvedTarget]) -> usize {
-    distinct_owners(resolved).len()
-}
-
 fn distinct_range_count(resolved: &[ResolvedTarget]) -> usize {
     resolved
         .iter()
         .map(|target| (target.collection().clone(), target.range_id()))
         .collect::<std::collections::BTreeSet<_>>()
         .len()
-}
-
-/// Group pinned targets into one [`ConsistentReadLeg`] per owner, in identity
-/// order.
-fn group_pinned_by_owner(pinned: Vec<PinnedTarget>) -> Vec<ConsistentReadLeg> {
-    let mut by_owner: BTreeMap<NodeIdentity, Vec<PinnedTarget>> = BTreeMap::new();
-    for p in pinned {
-        by_owner
-            .entry(p.target().owner().clone())
-            .or_default()
-            .push(p);
-    }
-    by_owner
-        .into_iter()
-        .map(|(owner, targets)| ConsistentReadLeg { owner, targets })
-        .collect()
 }
 
 #[cfg(test)]
@@ -977,40 +928,25 @@ mod tests {
         RangeBounds::new(RangeBound::key(lower), RangeBound::key(upper)).unwrap()
     }
 
-    /// A range over `[lower, upper)` of `coll` owned by `owner`.
-    fn range(
-        coll: &CollectionId,
-        id: u64,
-        bnds: RangeBounds,
-        owner: &str,
-    ) -> super::super::ownership::RangeOwnership {
-        super::super::ownership::RangeOwnership::establish(
-            coll.clone(),
-            RangeId::new(id),
-            ShardKeyMode::Ordered,
-            bnds,
-            ident(owner),
-            [ident("CN=replica-1")],
-            PlacementMetadata::with_replication_factor(3),
-        )
-    }
-
-    /// Catalog with `orders` split into two ranges: [a,m) owned by node-a,
-    /// [m,Max) owned by node-b.
-    fn two_range_catalog() -> (ShardOwnershipCatalog, CollectionId) {
+    fn catalog_with_owners(first_owner: &str, second_owner: &str) -> (ShardOwnershipCatalog, CollectionId) {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
-        catalog
-            .apply_update(range(&orders, 1, bounds(b"a", b"m"), "CN=node-a"))
-            .unwrap();
-        catalog
-            .apply_update(range(
-                &orders,
-                2,
-                RangeBounds::new(RangeBound::key(b"m"), RangeBound::Max).unwrap(),
-                "CN=node-b",
-            ))
-            .unwrap();
+        for (id, bnds, owner) in [
+            (1, bounds(b"a", b"m"), first_owner),
+            (2, RangeBounds::new(RangeBound::key(b"m"), RangeBound::Max).unwrap(), second_owner),
+        ] {
+            catalog
+                .apply_update(super::super::ownership::RangeOwnership::establish(
+                    orders.clone(),
+                    RangeId::new(id),
+                    ShardKeyMode::Ordered,
+                    bnds,
+                    ident(owner),
+                    [ident("CN=replica-1")],
+                    PlacementMetadata::with_replication_factor(3),
+                ))
+                .unwrap();
+        }
         (catalog, orders)
     }
 
@@ -1018,355 +954,138 @@ mod tests {
         KeyTarget::new(coll.clone(), key.to_vec())
     }
 
-    // AC #5: a write transaction whose keys all land in one writer's ranges is
-    // admitted — even when it spans several of that writer's ranges.
     #[test]
-    fn single_writer_transaction_succeeds() {
-        let orders = collection("orders");
-        let mut catalog = ShardOwnershipCatalog::new();
-        // Two ranges both owned by node-a.
-        catalog
-            .apply_update(range(&orders, 1, bounds(b"a", b"m"), "CN=node-a"))
-            .unwrap();
-        catalog
-            .apply_update(range(
-                &orders,
-                2,
-                RangeBounds::new(RangeBound::key(b"m"), RangeBound::Max).unwrap(),
-                "CN=node-a",
-            ))
-            .unwrap();
-
-        let plan = catalog
+    fn write_transactions_and_exact_claims_enforce_single_writer_boundary() {
+        let (same_cat, orders) = catalog_with_owners("CN=node-a", "CN=node-a");
+        let multi_range = same_cat
             .plan_write_transaction(&[target(&orders, b"alice"), target(&orders, b"zeb")])
-            .expect("single-writer transaction is admitted");
-        assert_eq!(plan.writer(), &ident("CN=node-a"));
-        // Both of node-a's ranges participate, deduplicated and id-ordered.
-        let ids: Vec<u64> = plan.ranges().iter().map(|r| r.range_id().value()).collect();
-        assert_eq!(ids, vec![1, 2]);
-        assert_eq!(plan.ranges()[0].epoch(), OwnershipEpoch::initial());
-    }
+            .unwrap();
+        assert_eq!(multi_range.writer(), &ident("CN=node-a"));
+        assert_eq!(multi_range.ranges().iter().map(|r| r.range_id().value()).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(multi_range.ranges()[0].epoch(), OwnershipEpoch::initial());
 
-    // AC #5: keys that all land in a single range are trivially single-writer.
-    #[test]
-    fn single_range_transaction_succeeds() {
-        let (catalog, orders) = two_range_catalog();
-        let plan = catalog
+        let (split_cat, orders) = catalog_with_owners("CN=node-a", "CN=node-b");
+        let single_tx = split_cat
             .plan_write_transaction(&[target(&orders, b"alice"), target(&orders, b"bob")])
-            .expect("single-range transaction is admitted");
-        assert_eq!(plan.writer(), &ident("CN=node-a"));
-        assert_eq!(plan.ranges().len(), 1);
-        assert_eq!(plan.ranges()[0].range_id(), RangeId::new(1));
-    }
+            .unwrap();
+        assert_eq!((single_tx.writer(), single_tx.ranges().len(), single_tx.ranges()[0].range_id()), (&ident("CN=node-a"), 1, RangeId::new(1)));
 
-    // AC #1 + #2: a transaction straddling ranges owned by different writers is
-    // detected and rejected, naming both writers.
-    #[test]
-    fn cross_range_write_transaction_is_rejected() {
-        let (catalog, orders) = two_range_catalog();
-        let err = catalog
+        let single_claim = split_cat
+            .plan_exact_claim(&[target(&orders, b"alice"), target(&orders, b"bob")])
+            .unwrap();
+        assert_eq!((single_claim.writer(), single_claim.ranges().len(), single_claim.ranges()[0].range_id()), (&ident("CN=node-a"), 1, RangeId::new(1)));
+
+        // Cross-writer write tx & exact claim rejected with readable writer-naming messages.
+        let tx_err = split_cat
             .plan_write_transaction(&[target(&orders, b"alice"), target(&orders, b"zeb")])
-            .expect_err("cross-writer transaction is rejected");
-        match err {
+            .unwrap_err();
+        match &tx_err {
             WriteTransactionReject::CrossRange { writers } => {
                 assert_eq!(writers.len(), 2);
-                assert_eq!(writers[0].writer(), &ident("CN=node-a"));
-                assert_eq!(writers[1].writer(), &ident("CN=node-b"));
-                assert_eq!(writers[0].ranges()[0].range_id(), RangeId::new(1));
-                assert_eq!(writers[1].ranges()[0].range_id(), RangeId::new(2));
+                assert_eq!((writers[0].writer(), writers[0].ranges()[0].range_id()), (&ident("CN=node-a"), RangeId::new(1)));
+                assert_eq!((writers[1].writer(), writers[1].ranges()[0].range_id()), (&ident("CN=node-b"), RangeId::new(2)));
             }
             other => panic!("expected CrossRange, got {other:?}"),
         }
-    }
+        let msg = tx_err.to_string();
+        assert!(msg.contains("cross-range write transaction") && msg.contains("CN=node-a") && msg.contains("CN=node-b"));
 
-    #[test]
-    fn empty_write_transaction_is_rejected() {
-        let catalog = ShardOwnershipCatalog::new();
-        assert_eq!(
-            catalog.plan_write_transaction(&[]),
-            Err(WriteTransactionReject::Empty)
-        );
-    }
-
-    #[test]
-    fn unroutable_write_transaction_is_rejected() {
-        let catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        match catalog.plan_write_transaction(&[target(&orders, b"x")]) {
-            Err(WriteTransactionReject::Unroutable { collection, key }) => {
-                assert_eq!(collection, orders);
-                assert_eq!(key, b"x");
-            }
-            other => panic!("expected Unroutable, got {other:?}"),
-        }
-    }
-
-    // AC #3: a simple read fanout collects one leg per owner across ranges.
-    #[test]
-    fn explicit_read_fanout_collects_per_owner_legs() {
-        let (catalog, orders) = two_range_catalog();
-        let fanout = catalog
-            .plan_read_fanout(
-                &[
-                    target(&orders, b"alice"),
-                    target(&orders, b"zeb"),
-                    target(&orders, b"bob"),
-                ],
-                ReadFanoutPolicy::explicit(ReadFanoutBudget::default()).allowing_partial(),
-            )
-            .expect("fanout planned");
-        assert!(fanout.is_cross_range());
-        assert_eq!(fanout.legs().len(), 2);
-        assert_eq!(fanout.trace().target_count(), 3);
-        assert_eq!(fanout.trace().owner_count(), 2);
-        assert_eq!(fanout.trace().range_count(), 2);
-        assert!(fanout.trace().partial_allowed());
-        // node-a leg gets alice + bob (range 1); node-b leg gets zeb (range 2).
-        let a = &fanout.legs()[0];
-        assert_eq!(a.owner(), &ident("CN=node-a"));
-        assert_eq!(a.targets().len(), 2);
-        let b = &fanout.legs()[1];
-        assert_eq!(b.owner(), &ident("CN=node-b"));
-        assert_eq!(b.targets().len(), 1);
-        assert_eq!(b.targets()[0].key(), b"zeb");
-    }
-
-    #[test]
-    fn cross_owner_read_requires_explicit_fanout() {
-        let (catalog, orders) = two_range_catalog();
-        match catalog.plan_read_fanout(
-            &[target(&orders, b"alice"), target(&orders, b"zeb")],
-            ReadFanoutPolicy::single_owner_only(),
-        ) {
-            Err(ReadFanoutReject::FanoutNotExplicit { owners }) => {
-                assert_eq!(owners, vec![ident("CN=node-a"), ident("CN=node-b")]);
-            }
-            other => panic!("expected FanoutNotExplicit, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn explicit_read_fanout_enforces_owner_budget() {
-        let (catalog, orders) = two_range_catalog();
-        match catalog.plan_read_fanout(
-            &[target(&orders, b"alice"), target(&orders, b"zeb")],
-            ReadFanoutPolicy::explicit(ReadFanoutBudget::new(1, 2, 8)),
-        ) {
-            Err(ReadFanoutReject::OwnerBudgetExceeded { requested, max }) => {
-                assert_eq!(requested, 2);
-                assert_eq!(max, 1);
-            }
-            other => panic!("expected OwnerBudgetExceeded, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn explicit_read_fanout_enforces_range_budget() {
-        let (catalog, orders) = two_range_catalog();
-        match catalog.plan_read_fanout(
-            &[target(&orders, b"alice"), target(&orders, b"zeb")],
-            ReadFanoutPolicy::explicit(ReadFanoutBudget::new(2, 1, 8)),
-        ) {
-            Err(ReadFanoutReject::RangeBudgetExceeded { requested, max }) => {
-                assert_eq!(requested, 2);
-                assert_eq!(max, 1);
-            }
-            other => panic!("expected RangeBudgetExceeded, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn explicit_read_fanout_enforces_target_budget_before_routing() {
-        let (catalog, orders) = two_range_catalog();
-        match catalog.plan_read_fanout(
-            &[target(&orders, b"alice"), target(&orders, b"bob")],
-            ReadFanoutPolicy::explicit(ReadFanoutBudget::new(2, 2, 1)),
-        ) {
-            Err(ReadFanoutReject::TargetBudgetExceeded { requested, max }) => {
-                assert_eq!(requested, 2);
-                assert_eq!(max, 1);
-            }
-            other => panic!("expected TargetBudgetExceeded, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn single_owner_read_is_not_cross_range() {
-        let (catalog, orders) = two_range_catalog();
-        let fanout = catalog
-            .plan_read_fanout(
-                &[target(&orders, b"alice"), target(&orders, b"bob")],
-                ReadFanoutPolicy::single_owner_only(),
-            )
-            .expect("fanout planned");
-        assert!(!fanout.is_cross_range());
-        assert_eq!(fanout.legs().len(), 1);
-        assert_eq!(fanout.trace().owner_count(), 1);
-        assert_eq!(fanout.trace().range_count(), 1);
-        assert!(!fanout.trace().partial_allowed());
-    }
-
-    #[test]
-    fn single_owner_multi_range_read_is_cross_range_but_not_cross_owner() {
-        let orders = collection("orders");
-        let mut catalog = ShardOwnershipCatalog::new();
-        catalog
-            .apply_update(range(&orders, 1, bounds(b"a", b"m"), "CN=node-a"))
-            .unwrap();
-        catalog
-            .apply_update(range(
-                &orders,
-                2,
-                RangeBounds::new(RangeBound::key(b"m"), RangeBound::Max).unwrap(),
-                "CN=node-a",
-            ))
-            .unwrap();
-
-        let fanout = catalog
-            .plan_read_fanout(
-                &[target(&orders, b"alice"), target(&orders, b"zeb")],
-                ReadFanoutPolicy::single_owner_only(),
-            )
-            .expect("same-owner multi-range read is admitted");
-        assert!(fanout.is_cross_range());
-        assert_eq!(fanout.trace().owner_count(), 1);
-        assert_eq!(fanout.trace().range_count(), 2);
-    }
-
-    #[test]
-    fn unroutable_read_fanout_is_rejected() {
-        let catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        match catalog.plan_read_fanout(
-            &[target(&orders, b"x")],
-            ReadFanoutPolicy::single_owner_only(),
-        ) {
-            Err(ReadFanoutReject::Unroutable { collection, .. }) => {
-                assert_eq!(collection, orders)
-            }
-            other => panic!("expected Unroutable, got {other:?}"),
-        }
-    }
-
-    // AC #4: a consistent cross-range read with no snapshot fails clearly.
-    #[test]
-    fn consistent_read_without_snapshot_is_rejected() {
-        let (catalog, orders) = two_range_catalog();
-        assert_eq!(
-            catalog
-                .plan_consistent_read(&[target(&orders, b"alice"), target(&orders, b"zeb")], None),
-            Err(ConsistentReadReject::NoSafeSnapshot)
-        );
-    }
-
-    // AC #4: a snapshot missing a targeted range fails with a watermark gap.
-    #[test]
-    fn consistent_read_with_incomplete_snapshot_is_rejected() {
-        let (catalog, orders) = two_range_catalog();
-        // Snapshot covers range 1 but not range 2.
-        let snapshot = GlobalReadWatermark::new().with(
-            orders.clone(),
-            RangeId::new(1),
-            CommitWatermark::new(1, 100),
-        );
-        match catalog.plan_consistent_read(
-            &[target(&orders, b"alice"), target(&orders, b"zeb")],
-            Some(&snapshot),
-        ) {
-            Err(ConsistentReadReject::WatermarkGap {
-                collection,
-                range_id,
-            }) => {
-                assert_eq!(collection, orders);
-                assert_eq!(range_id, RangeId::new(2));
-            }
-            other => panic!("expected WatermarkGap, got {other:?}"),
-        }
-    }
-
-    // AC #4: with a snapshot covering every targeted range, the consistent read
-    // is planned and each leg is pinned to its range's watermark.
-    #[test]
-    fn consistent_read_with_full_snapshot_succeeds() {
-        let (catalog, orders) = two_range_catalog();
-        let snapshot = GlobalReadWatermark::new()
-            .with(
-                orders.clone(),
-                RangeId::new(1),
-                CommitWatermark::new(1, 100),
-            )
-            .with(
-                orders.clone(),
-                RangeId::new(2),
-                CommitWatermark::new(1, 250),
-            );
-        let plan = catalog
-            .plan_consistent_read(
-                &[target(&orders, b"alice"), target(&orders, b"zeb")],
-                Some(&snapshot),
-            )
-            .expect("consistent read planned");
-        assert_eq!(plan.legs().len(), 2);
-        let a = &plan.legs()[0];
-        assert_eq!(a.owner(), &ident("CN=node-a"));
-        assert_eq!(a.targets()[0].watermark(), CommitWatermark::new(1, 100));
-        let b = &plan.legs()[1];
-        assert_eq!(b.owner(), &ident("CN=node-b"));
-        assert_eq!(b.targets()[0].watermark(), CommitWatermark::new(1, 250));
-    }
-
-    #[test]
-    fn empty_consistent_read_is_rejected() {
-        let catalog = ShardOwnershipCatalog::new();
-        assert_eq!(
-            catalog.plan_consistent_read(&[], None),
-            Err(ConsistentReadReject::Empty)
-        );
-    }
-
-    // The rejection contract renders a readable, writer-naming message.
-    #[test]
-    fn cross_range_rejection_message_names_writers() {
-        let (catalog, orders) = two_range_catalog();
-        let err = catalog
-            .plan_write_transaction(&[target(&orders, b"alice"), target(&orders, b"zeb")])
-            .unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("cross-range write transaction"));
-        assert!(msg.contains("CN=node-a"));
-        assert!(msg.contains("CN=node-b"));
-    }
-
-    #[test]
-    fn exact_claim_confined_to_one_owner_is_admitted() {
-        let (catalog, orders) = two_range_catalog();
-
-        let plan = catalog
-            .plan_exact_claim(&[target(&orders, b"alice"), target(&orders, b"bob")])
-            .expect("owner-local exact claim is admitted");
-
-        assert_eq!(plan.writer(), &ident("CN=node-a"));
-        assert_eq!(plan.ranges().len(), 1);
-        assert_eq!(plan.ranges()[0].range_id(), RangeId::new(1));
-    }
-
-    #[test]
-    fn cross_owner_exact_claim_is_rejected_explicitly() {
-        let (catalog, orders) = two_range_catalog();
-
-        let err = catalog
+        let claim_err = split_cat
             .plan_exact_claim(&[target(&orders, b"alice"), target(&orders, b"zeb")])
-            .expect_err("cross-owner exact claim is outside the first cluster contract");
-
-        match &err {
+            .unwrap_err();
+        match &claim_err {
             ExactClaimReject::CrossOwner { writers } => {
                 assert_eq!(writers.len(), 2);
-                assert_eq!(writers[0].writer(), &ident("CN=node-a"));
-                assert_eq!(writers[1].writer(), &ident("CN=node-b"));
+                assert_eq!((writers[0].writer(), writers[1].writer()), (&ident("CN=node-a"), &ident("CN=node-b")));
             }
             other => panic!("expected CrossOwner, got {other:?}"),
         }
-        assert!(err.to_string().contains("cross-owner exact claim"));
-        assert!(err.to_string().contains("first cluster contract"));
+        let cmsg = claim_err.to_string();
+        assert!(cmsg.contains("cross-owner exact claim") && cmsg.contains("first cluster contract"));
+
+        // Empty & unroutable rejections.
+        let empty = ShardOwnershipCatalog::new();
+        assert_eq!(empty.plan_write_transaction(&[]), Err(WriteTransactionReject::Empty));
+        assert_eq!(
+            empty.plan_write_transaction(&[target(&orders, b"x")]),
+            Err(WriteTransactionReject::Unroutable { collection: orders, key: b"x".to_vec() })
+        );
+    }
+
+    #[test]
+    fn read_fanout_policy_legs_trace_and_budget_enforcement() {
+        let (catalog, orders) = catalog_with_owners("CN=node-a", "CN=node-b");
+
+        // Explicit fanout collects per-owner legs + trace.
+        let fanout = catalog
+            .plan_read_fanout(
+                &[target(&orders, b"alice"), target(&orders, b"zeb"), target(&orders, b"bob")],
+                ReadFanoutPolicy::explicit(ReadFanoutBudget::default()).allowing_partial(),
+            )
+            .unwrap();
+        assert!(fanout.is_cross_range() && fanout.trace().partial_allowed());
+        assert_eq!(
+            (fanout.legs().len(), fanout.trace().target_count(), fanout.trace().owner_count(), fanout.trace().range_count()),
+            (2, 3, 2, 2)
+        );
+        assert_eq!((fanout.legs()[0].owner(), fanout.legs()[0].targets().len()), (&ident("CN=node-a"), 2));
+        assert_eq!((fanout.legs()[1].owner(), fanout.legs()[1].targets().len(), fanout.legs()[1].targets()[0].key()), (&ident("CN=node-b"), 1, &b"zeb"[..]));
+
+        // Single-owner single-range & single-owner multi-range reads admitted under SingleOwnerOnly.
+        let local = catalog
+            .plan_read_fanout(&[target(&orders, b"alice"), target(&orders, b"bob")], ReadFanoutPolicy::single_owner_only())
+            .unwrap();
+        assert!(!local.is_cross_range() && !local.trace().partial_allowed());
+        assert_eq!((local.legs().len(), local.trace().owner_count(), local.trace().range_count()), (1, 1, 1));
+
+        let (same_cat, _) = catalog_with_owners("CN=node-a", "CN=node-a");
+        let same_multi = same_cat
+            .plan_read_fanout(&[target(&orders, b"alice"), target(&orders, b"zeb")], ReadFanoutPolicy::single_owner_only())
+            .unwrap();
+        assert!(same_multi.is_cross_range());
+        assert_eq!((same_multi.trace().owner_count(), same_multi.trace().range_count()), (1, 2));
+
+        // Implicit cross-owner fanout, budget caps, and unroutable rejections.
+        assert_eq!(
+            catalog.plan_read_fanout(&[target(&orders, b"alice"), target(&orders, b"zeb")], ReadFanoutPolicy::single_owner_only()),
+            Err(ReadFanoutReject::FanoutNotExplicit { owners: vec![ident("CN=node-a"), ident("CN=node-b")] })
+        );
+        assert_eq!(
+            catalog.plan_read_fanout(&[target(&orders, b"alice"), target(&orders, b"zeb")], ReadFanoutPolicy::explicit(ReadFanoutBudget::new(1, 2, 8))),
+            Err(ReadFanoutReject::OwnerBudgetExceeded { requested: 2, max: 1 })
+        );
+        assert_eq!(
+            catalog.plan_read_fanout(&[target(&orders, b"alice"), target(&orders, b"zeb")], ReadFanoutPolicy::explicit(ReadFanoutBudget::new(2, 1, 8))),
+            Err(ReadFanoutReject::RangeBudgetExceeded { requested: 2, max: 1 })
+        );
+        assert_eq!(
+            catalog.plan_read_fanout(&[target(&orders, b"alice"), target(&orders, b"bob")], ReadFanoutPolicy::explicit(ReadFanoutBudget::new(2, 2, 1))),
+            Err(ReadFanoutReject::TargetBudgetExceeded { requested: 2, max: 1 })
+        );
+        assert!(matches!(
+            ShardOwnershipCatalog::new().plan_read_fanout(&[target(&orders, b"x")], ReadFanoutPolicy::single_owner_only()),
+            Err(ReadFanoutReject::Unroutable { collection, .. }) if collection == orders
+        ));
+    }
+
+    #[test]
+    fn consistent_read_requires_complete_global_snapshot_and_pins_watermarks() {
+        let (catalog, orders) = catalog_with_owners("CN=node-a", "CN=node-b");
+        let pair = [target(&orders, b"alice"), target(&orders, b"zeb")];
+
+        assert_eq!(ShardOwnershipCatalog::new().plan_consistent_read(&[], None), Err(ConsistentReadReject::Empty));
+        assert_eq!(catalog.plan_consistent_read(&pair, None), Err(ConsistentReadReject::NoSafeSnapshot));
+
+        let partial = GlobalReadWatermark::new().with(orders.clone(), RangeId::new(1), CommitWatermark::new(1, 100));
+        assert_eq!(
+            catalog.plan_consistent_read(&pair, Some(&partial)),
+            Err(ConsistentReadReject::WatermarkGap { collection: orders.clone(), range_id: RangeId::new(2) })
+        );
+
+        let full = partial.with(orders, RangeId::new(2), CommitWatermark::new(1, 250));
+        let plan = catalog.plan_consistent_read(&pair, Some(&full)).unwrap();
+        assert_eq!(plan.legs().len(), 2);
+        assert_eq!((plan.legs()[0].owner(), plan.legs()[0].targets()[0].watermark()), (&ident("CN=node-a"), CommitWatermark::new(1, 100)));
+        assert_eq!((plan.legs()[1].owner(), plan.legs()[1].targets()[0].watermark()), (&ident("CN=node-b"), CommitWatermark::new(1, 250)));
     }
 }

@@ -3,10 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{
-    load_archived_change_records, load_backup_head, load_snapshot_manifest,
-    load_wal_segment_manifest,
-};
+use super::{load_backup_head, load_snapshot_manifest, load_wal_segment_manifest};
 use crate::replication::logical::{ApplyMode, ApplyOutcome, LogicalChangeApplier};
 use crate::storage::backend::{BackendError, RemoteBackend};
 use crate::storage::RedDB;
@@ -508,7 +505,7 @@ mod tests {
         tag: &str,
         mutate: impl FnOnce(&LocalBackend, &[reddb_file::WalSegmentMeta]),
     ) -> Result<RecoveryResult, BackendError> {
-        use crate::replication::cdc::{change_record_from_entity, ChangeRecord};
+        use crate::replication::cdc::change_record_from_entity;
         use crate::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
         use reddb_types::Value;
         let temp_dir = std::env::temp_dir().join(format!(

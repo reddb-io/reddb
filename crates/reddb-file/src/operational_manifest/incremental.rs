@@ -91,11 +91,7 @@ impl<V: Vfs> IncrementalManifest<V> {
                 return Err(invalid_data("manifest changed during incremental read"));
             }
             self.head = super::journal::Head::decode(&self.bytes)?;
-            let cache = self
-                .owner
-                .cache
-                .lock()
-                .map_err(|_| io::Error::other("manifest cache poisoned"))?;
+            let cache = self.owner.lock_cache()?;
             if let Some(cached) = cache.as_ref().filter(|cached| cached.head == self.bytes) {
                 self.manifest = Some(cached.manifest.clone());
             } else if let Some(head) = &self.head {
@@ -120,15 +116,10 @@ impl<V: Vfs> IncrementalManifest<V> {
             }
         }
         if let Some(manifest) = &self.manifest {
-            *self
-                .owner
-                .cache
-                .lock()
-                .map_err(|_| io::Error::other("manifest cache poisoned"))? =
-                Some(super::journal::CachedManifest {
-                    head: self.bytes.clone(),
-                    manifest: manifest.clone(),
-                });
+            *self.owner.lock_cache()? = Some(super::journal::CachedManifest {
+                head: self.bytes.clone(),
+                manifest: manifest.clone(),
+            });
         }
         Ok(ManifestReadStep {
             bytes_read: read_total,
@@ -168,11 +159,7 @@ impl<V: Vfs> IncrementalManifest<V> {
         columns: &BTreeMap<String, (i64, String)>,
         after: Option<(&str, u64)>,
     ) -> io::Result<Option<AppendOnlySegmentManifestEntry>> {
-        Ok(next_unverified_from_manifest(
-            self.snapshot()?,
-            columns,
-            after,
-        ))
+        Ok(next_unverified_from_manifest(self.snapshot()?, columns, after))
     }
 
     pub fn contains_append_only_segment(
@@ -186,16 +173,21 @@ impl<V: Vfs> IncrementalManifest<V> {
             .any(|entry| entry == expected))
     }
 
+    fn ensure_current(&mut self) -> io::Result<()> {
+        if !self.is_current()? {
+            self.invalidated = true;
+            return Err(invalid_data("manifest snapshot is stale"));
+        }
+        Ok(())
+    }
+
     pub fn publish_revalidated_append_only_bounds(
         &mut self,
         expected: &AppendOnlySegmentManifestEntry,
         column: &str,
         bounds: (i64, i64),
     ) -> io::Result<bool> {
-        if !self.is_current()? {
-            self.invalidated = true;
-            return Err(invalid_data("manifest snapshot is stale"));
-        }
+        self.ensure_current()?;
         let manifest = self
             .manifest
             .as_mut()
@@ -214,10 +206,7 @@ impl<V: Vfs> IncrementalManifest<V> {
         cutoffs: &BTreeMap<String, (i64, String)>,
         limit: usize,
     ) -> io::Result<Vec<(String, u64)>> {
-        if !self.is_current()? {
-            self.invalidated = true;
-            return Err(invalid_data("manifest snapshot is stale"));
-        }
+        self.ensure_current()?;
         let manifest = self
             .manifest
             .as_mut()

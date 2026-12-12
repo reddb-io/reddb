@@ -16,10 +16,7 @@ impl ServerlessGenerationPointer {
         Self {
             namespace: plan.namespace.clone(),
             generation: manifest.generation,
-            manifest_relative_path: PathBuf::from(format!(
-                "g{:020}/manifest.redpack",
-                manifest.generation
-            )),
+            manifest_relative_path: PathBuf::from(format!("g{:020}/manifest.redpack", manifest.generation)),
             manifest_bytes: manifest_bytes.len() as u64,
             manifest_checksum: crc32(&manifest_bytes),
             manifest_content_hash: ServerlessContentHash::from_bytes(&manifest_bytes),
@@ -35,30 +32,22 @@ impl ServerlessGenerationPointer {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(SERVERLESS_GENERATION_POINTER_MAGIC);
-        put_u16(&mut out, SERVERLESS_ARTIFACT_VERSION);
+        let mut out = begin_frame(SERVERLESS_GENERATION_POINTER_MAGIC);
         put_string(&mut out, &self.namespace);
         put_u64(&mut out, self.generation);
         put_string(&mut out, &self.manifest_relative_path.to_string_lossy());
         put_u64(&mut out, self.manifest_bytes);
         put_u32(&mut out, self.manifest_checksum);
         put_content_hash(&mut out, self.manifest_content_hash);
-        let checksum = crc32(&out);
-        put_u32(&mut out, checksum);
-        out
+        finish_frame(out)
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        verify_checksum(bytes)?;
-        let mut cursor = 0usize;
-        expect_magic(bytes, &mut cursor, SERVERLESS_GENERATION_POINTER_MAGIC)?;
-        let version = take_u16(bytes, &mut cursor)?;
-        if version != SERVERLESS_ARTIFACT_VERSION {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "unsupported serverless generation pointer version {version}"
-            )));
-        }
+        let mut cursor = decode_frame_header(
+            bytes,
+            SERVERLESS_GENERATION_POINTER_MAGIC,
+            "serverless generation pointer",
+        )?;
         let namespace = take_string(bytes, &mut cursor)?;
         let generation = take_u64(bytes, &mut cursor)?;
         let manifest_relative_path = PathBuf::from(take_string(bytes, &mut cursor)?);

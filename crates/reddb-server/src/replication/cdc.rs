@@ -3,10 +3,17 @@
 //! Exposes entity mutations (insert, update, delete) as a pollable event stream.
 //! Consumers poll with a cursor (LSN) to receive new events since their last position.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 use crate::json::{Map, Value as JsonValue};
 
@@ -75,30 +82,18 @@ pub struct KvWatchEvent {
 
 impl KvWatchEvent {
     pub fn to_json_value(&self) -> JsonValue {
-        let mut object = Map::new();
-        object.insert("key".to_string(), JsonValue::String(self.key.clone()));
-        object.insert(
-            "op".to_string(),
-            JsonValue::String(self.op.as_str().to_string()),
-        );
-        object.insert(
-            "before".to_string(),
-            self.before.clone().unwrap_or(JsonValue::Null),
-        );
-        object.insert(
-            "after".to_string(),
-            self.after.clone().unwrap_or(JsonValue::Null),
-        );
-        object.insert("lsn".to_string(), JsonValue::Number(self.lsn as f64));
-        object.insert(
-            "committed_at".to_string(),
-            JsonValue::Number(self.committed_at as f64),
-        );
-        object.insert(
-            "dropped_event_count".to_string(),
-            JsonValue::Number(self.dropped_event_count as f64),
-        );
-        JsonValue::Object(object)
+        JsonValue::Object(Map::from([
+            ("key".to_string(), JsonValue::String(self.key.clone())),
+            ("op".to_string(), JsonValue::String(self.op.as_str().to_string())),
+            ("before".to_string(), self.before.clone().unwrap_or(JsonValue::Null)),
+            ("after".to_string(), self.after.clone().unwrap_or(JsonValue::Null)),
+            ("lsn".to_string(), JsonValue::Number(self.lsn as f64)),
+            ("committed_at".to_string(), JsonValue::Number(self.committed_at as f64)),
+            (
+                "dropped_event_count".to_string(),
+                JsonValue::Number(self.dropped_event_count as f64),
+            ),
+        ]))
     }
 }
 
@@ -252,18 +247,25 @@ impl CdcRingState {
         }
     }
 
-    fn intern_id(&mut self, value: &str) -> Result<u16, Arc<str>> {
+    fn intern_slot(&mut self, value: &str) -> (u16, Option<Arc<str>>) {
         if let Some(&id) = self.intern_map.get(value) {
-            return Ok(id);
+            return (id, None);
         }
         let shared: Arc<str> = Arc::from(value);
         if self.intern_vec.len() < MAX_INTERNED_CDC_STRINGS {
             let id = self.intern_vec.len() as u16;
             self.intern_vec.push(Arc::clone(&shared));
             self.intern_map.insert(shared, id);
-            return Ok(id);
+            return (id, None);
         }
-        Err(shared)
+        (CDC_STR_OVERFLOW, Some(shared))
+    }
+
+    fn push_bounded(&mut self, max_size: usize, event: StoredChangeEvent) {
+        if self.events.len() >= max_size {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
     }
 
     fn resolve_str(&self, id: u16, overflow: Option<&Arc<str>>) -> String {
@@ -327,10 +329,7 @@ impl CdcBuffer {
             return self.next_lsn.fetch_add(1, Ordering::AcqRel) + 1;
         }
 
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+        let timestamp = now_unix_ms();
         let changed_columns = changed_columns.map(Vec::into_boxed_slice);
 
         // Allocate the LSN under the ring mutex so `state.events` is strictly
@@ -338,39 +337,31 @@ impl CdcBuffer {
         // binary-search `poll()` instead of scanning the entire ring buffer.
         let mut state = self.state.lock();
         let event_lsn = self.next_lsn.fetch_add(1, Ordering::AcqRel) + 1;
-        let (collection_id, overflow_collection) = match state.intern_id(collection) {
-            Ok(id) => (id, None),
-            Err(s) => (CDC_STR_OVERFLOW, Some(s)),
-        };
-        let (entity_kind_id, overflow_entity_kind) = match state.intern_id(entity_kind) {
-            Ok(id) => (id, None),
-            Err(s) => (CDC_STR_OVERFLOW, Some(s)),
-        };
-        let aux = if changed_columns.is_some()
+        let (collection_id, overflow_collection) = state.intern_slot(collection);
+        let (entity_kind_id, overflow_entity_kind) = state.intern_slot(entity_kind);
+        let aux = (changed_columns.is_some()
             || overflow_collection.is_some()
-            || overflow_entity_kind.is_some()
-        {
-            Some(Box::new(StoredChangeEventAux {
+            || overflow_entity_kind.is_some())
+        .then(|| {
+            Box::new(StoredChangeEventAux {
                 changed_columns,
                 kv: None,
                 overflow_collection,
                 overflow_entity_kind,
-            }))
-        } else {
-            None
-        };
-        if state.events.len() >= self.max_size {
-            state.events.pop_front();
-        }
-        state.events.push_back(StoredChangeEvent {
-            lsn: event_lsn,
-            timestamp,
-            entity_id,
-            aux,
-            collection_id,
-            entity_kind_id,
-            operation,
+            })
         });
+        state.push_bounded(
+            self.max_size,
+            StoredChangeEvent {
+                lsn: event_lsn,
+                timestamp,
+                entity_id,
+                aux,
+                collection_id,
+                entity_kind_id,
+                operation,
+            },
+        );
 
         event_lsn
     }
@@ -400,11 +391,7 @@ impl CdcBuffer {
             return (0..count).map(|idx| first_lsn + idx as u64).collect();
         }
 
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-
+        let timestamp = now_unix_ms();
         let skip = count.saturating_sub(self.max_size);
         let kept = count - skip;
         let mut state = self.state.lock();
@@ -412,14 +399,8 @@ impl CdcBuffer {
         let lsns = (0..count)
             .map(|idx| first_lsn + idx as u64)
             .collect::<Vec<_>>();
-        let (collection_id, overflow_collection) = match state.intern_id(collection) {
-            Ok(id) => (id, None),
-            Err(s) => (CDC_STR_OVERFLOW, Some(s)),
-        };
-        let (entity_kind_id, overflow_entity_kind) = match state.intern_id(entity_kind) {
-            Ok(id) => (id, None),
-            Err(s) => (CDC_STR_OVERFLOW, Some(s)),
-        };
+        let (collection_id, overflow_collection) = state.intern_slot(collection);
+        let (entity_kind_id, overflow_entity_kind) = state.intern_slot(entity_kind);
         let has_overflow = overflow_collection.is_some() || overflow_entity_kind.is_some();
         let overflow = state
             .events
@@ -431,16 +412,14 @@ impl CdcBuffer {
         }
 
         for (idx, entity_id) in iter.enumerate().skip(skip) {
-            let aux = if has_overflow {
-                Some(Box::new(StoredChangeEventAux {
+            let aux = has_overflow.then(|| {
+                Box::new(StoredChangeEventAux {
                     changed_columns: None,
                     kv: None,
                     overflow_collection: overflow_collection.clone(),
                     overflow_entity_kind: overflow_entity_kind.clone(),
-                }))
-            } else {
-                None
-            };
+                })
+            });
             state.events.push_back(StoredChangeEvent {
                 lsn: first_lsn + idx as u64,
                 timestamp,
@@ -468,10 +447,7 @@ impl CdcBuffer {
         if self.max_size == 0 {
             return self.next_lsn.fetch_add(1, Ordering::AcqRel) + 1;
         }
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+        let timestamp = now_unix_ms();
         let mut kv = KvWatchEvent {
             collection: collection.to_string(),
             key: key.to_string(),
@@ -486,31 +462,25 @@ impl CdcBuffer {
         let mut state = self.state.lock();
         let event_lsn = self.next_lsn.fetch_add(1, Ordering::AcqRel) + 1;
         kv.lsn = event_lsn;
-        let (collection_id, overflow_collection) = match state.intern_id(collection) {
-            Ok(id) => (id, None),
-            Err(s) => (CDC_STR_OVERFLOW, Some(s)),
-        };
-        let (entity_kind_id, overflow_entity_kind) = match state.intern_id("kv") {
-            Ok(id) => (id, None),
-            Err(s) => (CDC_STR_OVERFLOW, Some(s)),
-        };
-        if state.events.len() >= self.max_size {
-            state.events.pop_front();
-        }
-        state.events.push_back(StoredChangeEvent {
-            lsn: event_lsn,
-            timestamp,
-            entity_id,
-            aux: Some(Box::new(StoredChangeEventAux {
-                changed_columns: Some(vec!["value".to_string()].into_boxed_slice()),
-                kv: Some(Box::new(kv)),
-                overflow_collection,
-                overflow_entity_kind,
-            })),
-            collection_id,
-            entity_kind_id,
-            operation,
-        });
+        let (collection_id, overflow_collection) = state.intern_slot(collection);
+        let (entity_kind_id, overflow_entity_kind) = state.intern_slot("kv");
+        state.push_bounded(
+            self.max_size,
+            StoredChangeEvent {
+                lsn: event_lsn,
+                timestamp,
+                entity_id,
+                aux: Some(Box::new(StoredChangeEventAux {
+                    changed_columns: Some(vec!["value".to_string()].into_boxed_slice()),
+                    kv: Some(Box::new(kv)),
+                    overflow_collection,
+                    overflow_entity_kind,
+                })),
+                collection_id,
+                entity_kind_id,
+                operation,
+            },
+        );
         event_lsn
     }
 
@@ -593,24 +563,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_emit_and_poll() {
+    fn test_emit_poll_damage_cursor_eviction_and_stats() {
+        // Basic emit + poll + default changed_columns = None.
         let buf = CdcBuffer::new(100);
-        buf.emit(ChangeOperation::Insert, "users", 1, "table");
-        buf.emit(ChangeOperation::Update, "users", 1, "table");
-        buf.emit(ChangeOperation::Delete, "users", 1, "table");
-
+        for op in [ChangeOperation::Insert, ChangeOperation::Update, ChangeOperation::Delete] {
+            buf.emit(op, "users", 1, "table");
+        }
         let events = buf.poll(0, 10);
         assert_eq!(events.len(), 3);
-        assert_eq!(events[0].operation, ChangeOperation::Insert);
-        assert_eq!(events[1].operation, ChangeOperation::Update);
-        assert_eq!(events[2].operation, ChangeOperation::Delete);
-        // Backwards-compat emit should leave changed_columns None.
-        assert!(events[0].changed_columns.is_none());
-        assert!(events[1].changed_columns.is_none());
-    }
+        assert_eq!(
+            events.iter().map(|e| e.operation).collect::<Vec<_>>(),
+            vec![ChangeOperation::Insert, ChangeOperation::Update, ChangeOperation::Delete]
+        );
+        assert!(events[0].changed_columns.is_none() && events[1].changed_columns.is_none());
 
-    #[test]
-    fn test_emit_with_columns_propagates_damage_vector() {
+        // emit_with_columns propagates damage vector.
         let buf = CdcBuffer::new(100);
         buf.emit_with_columns(
             ChangeOperation::Update,
@@ -620,92 +587,57 @@ mod tests {
             Some(vec!["email".to_string(), "age".to_string()]),
         );
         buf.emit(ChangeOperation::Update, "users", 8, "table");
-
         let events = buf.poll(0, 10);
         assert_eq!(events.len(), 2);
         assert_eq!(
             events[0].changed_columns.as_deref(),
-            Some(vec!["email".to_string(), "age".to_string()].as_slice())
+            Some(&["email".to_string(), "age".to_string()][..])
         );
         assert!(events[1].changed_columns.is_none());
-    }
 
-    #[test]
-    fn test_poll_with_cursor() {
+        // Cursor polling & stats.
         let buf = CdcBuffer::new(100);
-        buf.emit(ChangeOperation::Insert, "a", 1, "table");
-        buf.emit(ChangeOperation::Insert, "b", 2, "table");
-        buf.emit(ChangeOperation::Insert, "c", 3, "table");
+        for (c, id) in [("a", 1), ("b", 2), ("c", 3)] {
+            buf.emit(ChangeOperation::Insert, c, id, "table");
+        }
+        let polled = buf.poll(1, 10);
+        assert_eq!(polled.iter().map(|e| e.collection.as_str()).collect::<Vec<_>>(), vec!["b", "c"]);
 
-        // Poll from lsn=1, should get events 2 and 3
-        let events = buf.poll(1, 10);
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].collection, "b");
-        assert_eq!(events[1].collection, "c");
-    }
-
-    #[test]
-    fn test_emit_batch_same_collection_assigns_contiguous_lsns() {
-        let buf = CdcBuffer::new(100);
-        buf.emit(ChangeOperation::Insert, "users", 10, "table");
-        buf.emit_batch_same_collection(ChangeOperation::Insert, "users", "table", [11, 12, 13]);
-
-        let events = buf.poll(0, 10);
-        assert_eq!(events.len(), 4);
-        assert_eq!(events[1].lsn, 2);
-        assert_eq!(events[2].lsn, 3);
-        assert_eq!(events[3].lsn, 4);
-        assert_eq!(events[3].entity_id, 13);
-        assert_eq!(buf.current_lsn(), 4);
-    }
-
-    #[test]
-    fn test_emit_batch_same_collection_respects_ring_size() {
-        let buf = CdcBuffer::new(3);
-        buf.emit_batch_same_collection(ChangeOperation::Insert, "users", "table", [1, 2, 3, 4, 5]);
-
-        let events = buf.poll(0, 10);
-        assert_eq!(events.len(), 3);
-        assert_eq!(
-            events
-                .iter()
-                .map(|event| event.entity_id)
-                .collect::<Vec<_>>(),
-            vec![3, 4, 5]
-        );
-        assert_eq!(events[0].lsn, 3);
-        assert_eq!(events[2].lsn, 5);
-        assert_eq!(buf.current_lsn(), 5);
-    }
-
-    #[test]
-    fn test_circular_eviction() {
-        let buf = CdcBuffer::new(3);
-        buf.emit(ChangeOperation::Insert, "a", 1, "table");
-        buf.emit(ChangeOperation::Insert, "b", 2, "table");
-        buf.emit(ChangeOperation::Insert, "c", 3, "table");
-        buf.emit(ChangeOperation::Insert, "d", 4, "table"); // evicts "a"
-
-        let events = buf.poll(0, 10);
-        assert_eq!(events.len(), 3);
-        assert_eq!(events[0].collection, "b"); // "a" was evicted
-    }
-
-    #[test]
-    fn test_stats() {
         let buf = CdcBuffer::new(100);
         buf.emit(ChangeOperation::Insert, "x", 1, "table");
         buf.emit(ChangeOperation::Insert, "y", 2, "table");
-
         let stats = buf.stats();
-        assert_eq!(stats.buffered_events, 2);
-        assert_eq!(stats.current_lsn, 2);
-        assert_eq!(stats.oldest_lsn, Some(1));
-        assert_eq!(stats.newest_lsn, Some(2));
+        assert_eq!((stats.buffered_events, stats.current_lsn, stats.oldest_lsn, stats.newest_lsn), (2, 2, Some(1), Some(2)));
+
+        // Circular eviction.
+        let buf = CdcBuffer::new(3);
+        for (c, id) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
+            buf.emit(ChangeOperation::Insert, c, id, "table");
+        }
+        let evicted = buf.poll(0, 10);
+        assert_eq!(evicted.len(), 3);
+        assert_eq!(evicted[0].collection, "b");
     }
 
     #[test]
-    fn test_change_record_roundtrip() {
+    fn test_emit_batch_same_collection_lsns_and_ring_bound() {
+        let buf = CdcBuffer::new(100);
+        buf.emit(ChangeOperation::Insert, "users", 10, "table");
+        buf.emit_batch_same_collection(ChangeOperation::Insert, "users", "table", [11, 12, 13]);
+        let events = buf.poll(0, 10);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[1..].iter().map(|e| e.lsn).collect::<Vec<_>>(), vec![2, 3, 4]);
+        assert_eq!((events[3].entity_id, buf.current_lsn()), (13, 4));
+
+        let small = CdcBuffer::new(3);
+        small.emit_batch_same_collection(ChangeOperation::Insert, "users", "table", [1, 2, 3, 4, 5]);
+        let events = small.poll(0, 10);
+        assert_eq!(events.iter().map(|e| e.entity_id).collect::<Vec<_>>(), vec![3, 4, 5]);
+        assert_eq!((events[0].lsn, events[2].lsn, small.current_lsn()), (3, 5, 5));
+    }
+
+    #[test]
+    fn test_change_record_roundtrips_and_legacy_term_default() {
         let record = ChangeRecord {
             term: 3,
             lsn: 7,
@@ -722,81 +654,56 @@ mod tests {
             range_id: None,
             ownership_epoch: None,
         };
-
         let decoded = ChangeRecord::decode(&record.encode()).expect("decode");
-        assert_eq!(decoded.term, record.term);
-        assert_eq!(decoded.lsn, record.lsn);
-        assert_eq!(decoded.collection, record.collection);
-        assert_eq!(decoded.entity_id, record.entity_id);
-        assert_eq!(decoded.entity_bytes, record.entity_bytes);
-    }
+        assert_eq!(
+            (decoded.term, decoded.lsn, decoded.collection, decoded.entity_id, decoded.entity_bytes),
+            (record.term, record.lsn, record.collection, record.entity_id, record.entity_bytes)
+        );
 
-    /// Issue #596 slice 9d — refresh records survive a JSON round-trip
-    /// through the logical-WAL wire format the primary writes and the
-    /// replica reads. Bit-for-bit equality on every payload byte is the
-    /// contract — the replica calls `bulk_insert` with whatever bytes
-    /// land in `refresh_records`, so a decode that silently drops or
-    /// re-orders them would silently diverge replica state.
-    #[test]
-    fn test_change_record_refresh_roundtrip() {
         let records = vec![vec![0x10, 0x20, 0x30], vec![0xAA, 0xBB], Vec::new()];
-        let record =
+        let refresh =
             ChangeRecord::for_refresh(11, 99, "mv_orders_summary", records.clone()).with_term(4);
-
-        let decoded = ChangeRecord::decode(&record.encode()).expect("decode");
-        assert_eq!(decoded.term, 4);
-        assert_eq!(decoded.operation, ChangeOperation::Refresh);
-        assert_eq!(decoded.collection, "mv_orders_summary");
+        let decoded = ChangeRecord::decode(&refresh.encode()).expect("decode");
+        assert_eq!(
+            (decoded.term, decoded.operation, decoded.collection.as_str()),
+            (4, ChangeOperation::Refresh, "mv_orders_summary")
+        );
         assert_eq!(decoded.refresh_records.as_deref(), Some(&records[..]));
-    }
 
-    #[test]
-    fn test_change_record_legacy_payload_defaults_term() {
         let legacy = br#"{"lsn":9,"timestamp":1,"operation":"delete","collection":"users","rid":5,"kind":"row"}"#;
         let decoded = ChangeRecord::decode(legacy).expect("decode legacy record");
-        assert_eq!(decoded.term, crate::replication::DEFAULT_REPLICATION_TERM);
-        assert_eq!(decoded.lsn, 9);
+        assert_eq!((decoded.term, decoded.lsn), (crate::replication::DEFAULT_REPLICATION_TERM, 9));
     }
 
     #[test]
     fn test_cdc_poll_binary_search_wrapped_ring_and_concurrent_monotonicity() {
-        use std::sync::Arc;
-        use std::thread;
-
-        // Exercise ring wrap-around (`front` + `back` slices non-empty) across 25,000 events.
         let buf = Arc::new(CdcBuffer::new(4096));
         for batch in 0..500u64 {
             let ids = (0usize..50).map(|j| batch * 50 + j as u64);
             buf.emit_batch_same_collection(ChangeOperation::Insert, "metrics", "table", ids);
         }
         assert_eq!(buf.current_lsn(), 25_000);
-        // Caught-up O(1) fast path
         assert!(buf.poll(25_000, 100).is_empty());
-        // Tail slice lookup
-        let tail = buf.poll(24_995, 100);
         assert_eq!(
-            tail.iter().map(|e| e.lsn).collect::<Vec<_>>(),
+            buf.poll(24_995, 100).iter().map(|e| e.lsn).collect::<Vec<_>>(),
             vec![24_996, 24_997, 24_998, 24_999, 25_000]
         );
-        // Full retained window from older cursor (crossing ring wrap boundary)
         let oldest = buf.oldest_lsn().expect("oldest");
         assert_eq!(oldest, 25_000 - 4096 + 1);
         let head = buf.poll(oldest - 1, 10);
-        assert_eq!(head.len(), 10);
-        assert_eq!(head[0].lsn, oldest);
-        assert_eq!(head[9].lsn, oldest + 9);
+        assert_eq!((head.len(), head[0].lsn, head[9].lsn), (10, oldest, oldest + 9));
 
-        // Concurrent multi-thread writers must preserve strict ascending LSN order in ring.
         let conc = Arc::new(CdcBuffer::new(10_000));
-        let mut handles = Vec::new();
-        for t in 0..8u64 {
-            let b = Arc::clone(&conc);
-            handles.push(thread::spawn(move || {
-                for i in 0..200u64 {
-                    b.emit(ChangeOperation::Insert, "t", t * 1000 + i, "table");
-                }
-            }));
-        }
+        let handles: Vec<_> = (0..8u64)
+            .map(|t| {
+                let b = Arc::clone(&conc);
+                std::thread::spawn(move || {
+                    for i in 0..200u64 {
+                        b.emit(ChangeOperation::Insert, "t", t * 1000 + i, "table");
+                    }
+                })
+            })
+            .collect();
         for h in handles {
             h.join().expect("join emitter");
         }

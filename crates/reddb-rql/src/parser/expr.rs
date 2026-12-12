@@ -1923,11 +1923,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-// Avoid `unused` lints in partial-migration builds where the analyzer
-// still does not consume every expression shape directly.
-#[allow(dead_code)]
-fn _expr_module_used(_: Expr) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

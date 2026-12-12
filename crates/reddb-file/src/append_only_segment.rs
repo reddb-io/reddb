@@ -128,8 +128,8 @@ pub fn encode_append_only_segment(
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&header_len.to_le_bytes());
     out.extend_from_slice(&body_len.to_le_bytes());
-    out.extend_from_slice(&crc32(&header_bytes).to_le_bytes());
-    out.extend_from_slice(&crc32(&body).to_le_bytes());
+    out.extend_from_slice(&crc32fast::hash(&header_bytes).to_le_bytes());
+    out.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
     out.extend_from_slice(&header_bytes);
     out.extend_from_slice(&body);
     Ok(out)
@@ -145,104 +145,67 @@ pub fn decode_append_only_segment_with_limit(
     max_uncompressed_bytes: usize,
 ) -> RdbFileResult<AppendOnlySegment> {
     if bytes.len() < FIXED_HEADER_LEN {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment frame too short".into(),
-        ));
+        return Err(invalid_operation("append-only segment frame too short"));
     }
     if &bytes[..8] != MAGIC {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid append-only segment magic".into(),
-        ));
+        return Err(invalid_operation("invalid append-only segment magic"));
     }
-    let header_len = read_u32(bytes, 8)? as usize;
-    let body_len = read_u64(bytes, 12)? as usize;
-    let header_crc = read_u32(bytes, 20)?;
-    let body_crc = read_u32(bytes, 24)?;
-    let header_start = FIXED_HEADER_LEN;
-    let body_start = header_start.checked_add(header_len).ok_or_else(|| {
-        RdbFileError::InvalidOperation("append-only segment size overflow".into())
-    })?;
-    let end = body_start.checked_add(body_len).ok_or_else(|| {
-        RdbFileError::InvalidOperation("append-only segment size overflow".into())
-    })?;
+    let (header_len, body_len) = (read_u32(bytes, 8)? as usize, read_u64(bytes, 12)? as usize);
+    let (header_crc, body_crc) = (read_u32(bytes, 20)?, read_u32(bytes, 24)?);
+    let body_start = FIXED_HEADER_LEN.checked_add(header_len).ok_or_else(|| invalid_operation("append-only segment size overflow"))?;
+    let end = body_start.checked_add(body_len).ok_or_else(|| invalid_operation("append-only segment size overflow"))?;
     if bytes.len() != end {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment frame length mismatch".into(),
-        ));
+        return Err(invalid_operation("append-only segment frame length mismatch"));
     }
-    let header_bytes = &bytes[header_start..body_start];
-    let body = &bytes[body_start..end];
-    if crc32(header_bytes) != header_crc {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment header checksum mismatch".into(),
-        ));
+    let (header_bytes, body) = (&bytes[FIXED_HEADER_LEN..body_start], &bytes[body_start..end]);
+    if crc32fast::hash(header_bytes) != header_crc {
+        return Err(invalid_operation("append-only segment header checksum mismatch"));
     }
-    if crc32(body) != body_crc {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment body checksum mismatch".into(),
-        ));
+    if crc32fast::hash(body) != body_crc {
+        return Err(invalid_operation("append-only segment body checksum mismatch"));
     }
     let header: SegmentHeader = serde_json::from_slice(header_bytes).map_err(invalid_operation)?;
     if header.uncompressed_len > max_uncompressed_bytes as u64 {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment exceeds uncompressed read limit".into(),
-        ));
+        return Err(invalid_operation("append-only segment exceeds uncompressed read limit"));
     }
     if header.version != APPEND_ONLY_SEGMENT_VERSION {
-        return Err(RdbFileError::InvalidOperation(format!(
-            "unsupported append-only segment version: {}",
-            header.version
-        )));
+        return Err(invalid_operation(format!("unsupported append-only segment version: {}", header.version)));
     }
     if header.chunk_size != APPEND_ONLY_SEGMENT_CHUNK_BYTES {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment chunk size mismatch".into(),
-        ));
+        return Err(invalid_operation("append-only segment chunk size mismatch"));
     }
     if header.chunk_checksums != chunk_checksums(body) {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment chunk checksum mismatch".into(),
-        ));
+        return Err(invalid_operation("append-only segment chunk checksum mismatch"));
     }
-
     let plain = match header.codec {
         AppendOnlySegmentCodec::Zstd => {
-            let max_len = usize::try_from(header.uncompressed_len).map_err(|_| {
-                RdbFileError::InvalidOperation("append-only segment plain length too large".into())
-            })?;
+            let max_len = usize::try_from(header.uncompressed_len)
+                .map_err(|_| invalid_operation("append-only segment plain length too large"))?;
             zstd::bulk::decompress(body, max_len).map_err(invalid_operation)?
         }
         AppendOnlySegmentCodec::None => body.to_vec(),
     };
     if plain.len() as u64 != header.uncompressed_len {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment plain length mismatch".into(),
-        ));
+        return Err(invalid_operation("append-only segment plain length mismatch"));
     }
     let row_json: Vec<RowJson> = serde_json::from_slice(&plain).map_err(invalid_operation)?;
     if row_json.len() as u64 != header.row_count {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment row count mismatch".into(),
-        ));
+        return Err(invalid_operation("append-only segment row count mismatch"));
     }
     let rows = row_json
         .into_iter()
-        .map(|row| {
-            Ok(AppendOnlySegmentRow {
-                primary_key: hex::decode(row.primary_key_hex).map_err(invalid_operation)?,
-                payload: hex::decode(row.payload_hex).map_err(invalid_operation)?,
-            })
-        })
+        .map(|row| Ok(AppendOnlySegmentRow {
+            primary_key: hex::decode(row.primary_key_hex).map_err(invalid_operation)?,
+            payload: hex::decode(row.payload_hex).map_err(invalid_operation)?,
+        }))
         .collect::<RdbFileResult<Vec<_>>>()?;
-    let primary_min = decode_optional_hex(header.primary_min_hex)?;
-    let primary_max = decode_optional_hex(header.primary_max_hex)?;
     Ok(AppendOnlySegment {
         version: header.version,
         codec: header.codec,
         chunk_size: header.chunk_size,
         rows,
-        primary_min,
-        primary_max,
+        primary_min: decode_optional_hex(header.primary_min_hex)?,
+        primary_max: decode_optional_hex(header.primary_max_hex)?,
         primary_bloom: header.primary_bloom,
         chunk_checksums: header.chunk_checksums,
     })
@@ -328,7 +291,7 @@ fn chunk_checksums(bytes: &[u8]) -> Vec<AppendOnlySegmentChunkChecksum> {
         .map(|(idx, chunk)| AppendOnlySegmentChunkChecksum {
             offset: (idx as u64) * u64::from(APPEND_ONLY_SEGMENT_CHUNK_BYTES),
             len: chunk.len() as u32,
-            checksum: format!("crc32:{:08x}", crc32(chunk)),
+            checksum: format!("crc32:{:08x}", crc32fast::hash(chunk)),
         })
         .collect()
 }
@@ -352,12 +315,6 @@ fn decode_optional_hex(value: Option<String>) -> RdbFileResult<Option<Vec<u8>>> 
         .map(hex::decode)
         .transpose()
         .map_err(invalid_operation)
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(data);
-    hasher.finalize()
 }
 
 fn invalid_operation(err: impl ToString) -> RdbFileError {

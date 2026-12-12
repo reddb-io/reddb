@@ -198,69 +198,51 @@ fn catalog_from_persisted(
 
 pub(super) use reddb_engine::catalog::codec::*;
 
-pub(super) fn superblock_to_json(superblock: &SuperblockHeader) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_physical_superblock_json(superblock)
-            .expect("reddb-file must encode physical superblock JSON"),
-    )
+macro_rules! file_json_codec {
+    ($to_fn:ident, $from_fn:ident, $ty:ty, $encode:path, $decode:path, $label:literal) => {
+        pub(super) fn $to_fn(value: &$ty) -> JsonValue {
+            file_json_to_server_json(
+                $encode(value).expect(concat!("reddb-file must encode ", $label, " JSON")),
+            )
+        }
+
+        pub(super) fn $from_fn(value: &JsonValue) -> io::Result<$ty> {
+            $decode(&value.to_string_compact())
+                .map_err(|err| invalid_data(format!(concat!("decode ", $label, ": {}"), err)))
+        }
+    };
 }
 
-pub(super) fn superblock_from_json(value: &JsonValue) -> io::Result<SuperblockHeader> {
-    reddb_file::decode_physical_superblock_json(&value.to_string_compact())
-        .map_err(|err| invalid_data(format!("decode physical superblock: {err}")))
-}
+file_json_codec!(
+    superblock_to_json,
+    superblock_from_json,
+    SuperblockHeader,
+    reddb_file::encode_physical_superblock_json,
+    reddb_file::decode_physical_superblock_json,
+    "physical superblock"
+);
 
-pub(super) fn manifest_event_to_json(event: &ManifestEvent) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_physical_manifest_event_json(event)
-            .expect("reddb-file must encode physical manifest event JSON"),
-    )
-}
-
-pub(super) fn manifest_event_from_json(value: &JsonValue) -> io::Result<ManifestEvent> {
-    reddb_file::decode_physical_manifest_event_json(&value.to_string_compact())
-        .map_err(|err| invalid_data(format!("decode physical manifest event: {err}")))
-}
-
-pub(super) fn manifest_pointers_to_json(pointers: &ManifestPointers) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_physical_manifest_pointers_json(pointers)
-            .expect("reddb-file must encode physical manifest pointers JSON"),
-    )
-}
-
-pub(super) fn manifest_pointers_from_json(value: &JsonValue) -> io::Result<ManifestPointers> {
-    reddb_file::decode_physical_manifest_pointers_json(&value.to_string_compact())
-        .map_err(|err| invalid_data(format!("decode physical manifest pointers: {err}")))
-}
-
-pub(super) fn block_reference_to_json(reference: BlockReference) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_physical_block_reference_json(reference)
-            .expect("reddb-file must encode physical block reference JSON"),
-    )
-}
-
-pub(super) fn block_reference_from_json(value: &JsonValue) -> io::Result<BlockReference> {
-    reddb_file::decode_physical_block_reference_json(&value.to_string_compact())
-        .map_err(|err| invalid_data(format!("decode physical block reference: {err}")))
-}
+file_json_codec!(
+    manifest_event_to_json,
+    manifest_event_from_json,
+    ManifestEvent,
+    reddb_file::encode_physical_manifest_event_json,
+    reddb_file::decode_physical_manifest_event_json,
+    "physical manifest event"
+);
 
 fn file_json_to_server_json(json: String) -> JsonValue {
     crate::serde_json::from_str(&json).expect("reddb-file emitted JSON the server can parse")
 }
 
-pub(super) fn snapshot_descriptor_to_json(snapshot: &SnapshotDescriptor) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_physical_snapshot_descriptor_json(snapshot)
-            .expect("reddb-file must encode physical snapshot descriptor JSON"),
-    )
-}
-
-pub(super) fn snapshot_descriptor_from_json(value: &JsonValue) -> io::Result<SnapshotDescriptor> {
-    reddb_file::decode_physical_snapshot_descriptor_json(&value.to_string_compact())
-        .map_err(|err| invalid_data(format!("decode physical snapshot descriptor: {err}")))
-}
+file_json_codec!(
+    snapshot_descriptor_to_json,
+    snapshot_descriptor_from_json,
+    SnapshotDescriptor,
+    reddb_file::encode_physical_snapshot_descriptor_json,
+    reddb_file::decode_physical_snapshot_descriptor_json,
+    "physical snapshot descriptor"
+);
 
 pub(super) fn index_state_to_json(index: &PhysicalIndexState) -> JsonValue {
     file_json_to_server_json(
@@ -306,57 +288,32 @@ fn index_state_to_persisted(index: &PhysicalIndexState) -> reddb_file::Persisted
     }
 }
 
-pub(super) fn graph_projection_to_json(projection: &PhysicalGraphProjection) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_physical_graph_projection_json(projection)
-            .expect("reddb-file must encode physical graph projection JSON"),
-    )
-}
+file_json_codec!(
+    graph_projection_to_json,
+    graph_projection_from_json,
+    PhysicalGraphProjection,
+    reddb_file::encode_physical_graph_projection_json,
+    reddb_file::decode_physical_graph_projection_json,
+    "physical graph projection"
+);
 
-pub(super) fn graph_projection_from_json(value: &JsonValue) -> io::Result<PhysicalGraphProjection> {
-    reddb_file::decode_physical_graph_projection_json(&value.to_string_compact())
-        .map_err(|err| invalid_data(format!("decode physical graph projection: {err}")))
-}
+file_json_codec!(
+    analytics_job_to_json,
+    analytics_job_from_json,
+    PhysicalAnalyticsJob,
+    reddb_file::encode_physical_analytics_job_json,
+    reddb_file::decode_physical_analytics_job_json,
+    "physical analytics job"
+);
 
-pub(super) fn analytics_job_to_json(job: &PhysicalAnalyticsJob) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_physical_analytics_job_json(job)
-            .expect("reddb-file must encode physical analytics job JSON"),
-    )
-}
-
-pub(super) fn analytics_job_from_json(value: &JsonValue) -> io::Result<PhysicalAnalyticsJob> {
-    reddb_file::decode_physical_analytics_job_json(&value.to_string_compact())
-        .map_err(|err| invalid_data(format!("decode physical analytics job: {err}")))
-}
-
-pub(super) fn tree_definition_to_json(definition: &PhysicalTreeDefinition) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_physical_tree_definition_json(definition)
-            .expect("reddb-file must encode physical tree definition JSON"),
-    )
-}
-
-pub(super) fn tree_definition_from_json(value: &JsonValue) -> io::Result<PhysicalTreeDefinition> {
-    reddb_file::decode_physical_tree_definition_json(&value.to_string_compact())
-        .map_err(|err| invalid_data(format!("decode physical tree definition: {err}")))
-}
-
-pub(super) fn hypertable_chunk_to_json(chunk: &PhysicalHypertableChunk) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_persisted_physical_hypertable_chunk_json(
-            &hypertable_chunk_to_persisted(chunk),
-        )
-        .expect("reddb-file must encode physical hypertable chunk JSON"),
-    )
-}
-
-pub(super) fn hypertable_chunk_from_json(value: &JsonValue) -> io::Result<PhysicalHypertableChunk> {
-    let persisted =
-        reddb_file::decode_persisted_physical_hypertable_chunk_json(&value.to_string_compact())
-            .map_err(|err| invalid_data(format!("decode physical hypertable chunk: {err}")))?;
-    Ok(hypertable_chunk_from_persisted(persisted))
-}
+file_json_codec!(
+    tree_definition_to_json,
+    tree_definition_from_json,
+    PhysicalTreeDefinition,
+    reddb_file::encode_physical_tree_definition_json,
+    reddb_file::decode_physical_tree_definition_json,
+    "physical tree definition"
+);
 
 pub(super) fn hypertable_to_json(hypertable: &PhysicalHypertable) -> JsonValue {
     file_json_to_server_json(
@@ -463,52 +420,54 @@ pub(super) fn index_kind_from_str(value: &str) -> io::Result<IndexKind> {
     }
 }
 
-pub(super) fn export_descriptor_to_json(export: &ExportDescriptor) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_physical_export_descriptor_json(export)
-            .expect("reddb-file must encode physical export descriptor JSON"),
-    )
-}
-
-pub(super) fn export_descriptor_from_json(value: &JsonValue) -> io::Result<ExportDescriptor> {
-    reddb_file::decode_physical_export_descriptor_json(&value.to_string_compact())
-        .map_err(|err| invalid_data(format!("decode physical export descriptor: {err}")))
-}
+file_json_codec!(
+    export_descriptor_to_json,
+    export_descriptor_from_json,
+    ExportDescriptor,
+    reddb_file::encode_physical_export_descriptor_json,
+    reddb_file::decode_physical_export_descriptor_json,
+    "physical export descriptor"
+);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn hypertable_chunk_to_json(chunk: &PhysicalHypertableChunk) -> JsonValue {
+        file_json_to_server_json(
+            reddb_file::encode_persisted_physical_hypertable_chunk_json(
+                &hypertable_chunk_to_persisted(chunk),
+            )
+            .expect("reddb-file must encode physical hypertable chunk JSON"),
+        )
+    }
+
+    fn hypertable_chunk_from_json(value: &JsonValue) -> io::Result<PhysicalHypertableChunk> {
+        let persisted =
+            reddb_file::decode_persisted_physical_hypertable_chunk_json(&value.to_string_compact())
+                .map_err(|err| invalid_data(format!("decode physical hypertable chunk: {err}")))?;
+        Ok(hypertable_chunk_from_persisted(persisted))
+    }
+
     fn minimal_contract_object(with_ctx_enabled: Option<bool>) -> JsonValue {
-        let mut obj = Map::new();
-        obj.insert("name".to_string(), JsonValue::String("docs".to_string()));
-        obj.insert(
-            "declared_model".to_string(),
-            JsonValue::String("table".to_string()),
-        );
-        obj.insert(
-            "schema_mode".to_string(),
-            JsonValue::String("dynamic".to_string()),
-        );
-        obj.insert(
-            "origin".to_string(),
-            JsonValue::String("explicit".to_string()),
-        );
-        obj.insert("version".to_string(), JsonValue::Number(1.0));
-        obj.insert("created_at_unix_ms".to_string(), JsonValue::Number(0.0));
-        obj.insert("updated_at_unix_ms".to_string(), JsonValue::Number(0.0));
-        obj.insert("default_ttl_ms".to_string(), JsonValue::Null);
-        obj.insert("table_def".to_string(), JsonValue::Null);
-        obj.insert(
-            "context_index_fields".to_string(),
-            JsonValue::Array(Vec::new()),
-        );
-        obj.insert("declared_columns".to_string(), JsonValue::Array(Vec::new()));
-        obj.insert("timestamps_enabled".to_string(), JsonValue::Bool(false));
+        let mut obj = crate::json!({
+            "name": "docs",
+            "declared_model": "table",
+            "schema_mode": "dynamic",
+            "origin": "explicit",
+            "version": 1.0,
+            "created_at_unix_ms": 0.0,
+            "updated_at_unix_ms": 0.0,
+            "default_ttl_ms": JsonValue::Null,
+            "table_def": JsonValue::Null,
+            "context_index_fields": JsonValue::Array(Vec::new()),
+            "declared_columns": JsonValue::Array(Vec::new()),
+            "timestamps_enabled": false,
+        });
         if let Some(v) = with_ctx_enabled {
-            obj.insert("context_index_enabled".to_string(), JsonValue::Bool(v));
+            obj["context_index_enabled"] = JsonValue::Bool(v);
         }
-        JsonValue::Object(obj)
+        obj
     }
 
     #[test]
@@ -564,13 +523,14 @@ mod tests {
     fn legacy_chunk_without_columnar_page_decodes_none() {
         // A sidecar written before the feature lacks the key — a
         // row-stored chunk must never be mis-read as columnar.
-        let mut obj = Map::new();
-        obj.insert("start_ns".to_string(), JsonValue::Number(0.0));
-        obj.insert("end_ns_exclusive".to_string(), JsonValue::Number(1.0));
-        obj.insert("row_count".to_string(), JsonValue::Number(0.0));
-        obj.insert("min_ts_ns".to_string(), JsonValue::Number(0.0));
-        obj.insert("max_ts_ns".to_string(), JsonValue::Number(0.0));
-        let decoded = hypertable_chunk_from_json(&JsonValue::Object(obj)).expect("decode");
+        let obj = crate::json!({
+            "start_ns": 0.0,
+            "end_ns_exclusive": 1.0,
+            "row_count": 0.0,
+            "min_ts_ns": 0.0,
+            "max_ts_ns": 0.0,
+        });
+        let decoded = hypertable_chunk_from_json(&obj).expect("decode");
         assert_eq!(decoded.columnar_page, None);
         assert!(!decoded.columnar_derived);
     }
@@ -582,18 +542,13 @@ mod tests {
         assert!(contract.analytical_storage.is_none());
 
         // Present + columnar → preserved verbatim.
-        let JsonValue::Object(mut obj) = minimal_contract_object(None) else {
-            unreachable!()
-        };
-        let mut cfg = Map::new();
-        cfg.insert("columnar".to_string(), JsonValue::Bool(true));
-        cfg.insert("time_key".to_string(), JsonValue::String("ts".to_string()));
-        cfg.insert(
-            "order_by_key".to_string(),
-            JsonValue::String("host".to_string()),
-        );
-        obj.insert("analytical_storage".to_string(), JsonValue::Object(cfg));
-        let contract = collection_contract_from_json(&JsonValue::Object(obj)).expect("dec");
+        let mut obj = minimal_contract_object(None);
+        obj["analytical_storage"] = crate::json!({
+            "columnar": true,
+            "time_key": "ts",
+            "order_by_key": "host",
+        });
+        let contract = collection_contract_from_json(&obj).expect("dec");
         let cfg = contract.analytical_storage.expect("present");
         assert!(cfg.columnar);
         assert_eq!(cfg.time_key, "ts");

@@ -78,9 +78,10 @@ use crate::storage::primitives::split_block_bloom::{hash_bytes_u32, SplitBlockBl
 
 pub use reddb_file::{COLUMN_BLOCK_MAGIC, COLUMN_BLOCK_VERSION_V1};
 
+#[cfg(test)]
 const HEADER_LEN: usize = reddb_file::COLUMN_BLOCK_HEADER_LEN;
+#[cfg(test)]
 const DIR_ENTRY_LEN: usize = reddb_file::COLUMN_BLOCK_DIR_ENTRY_LEN;
-const FOOTER_LEN: usize = reddb_file::COLUMN_BLOCK_FOOTER_LEN;
 
 /// A logical column handed to [`write_column_block`]. `data` is the
 /// column's raw, uncompressed, little-endian value bytes; the writer runs
@@ -582,6 +583,7 @@ pub fn read_column_block(bytes: &[u8]) -> Result<DecodedColumnBlock, ColumnBlock
 /// [`DecodedColumnBlock::columns`] holds exactly the wanted columns, in
 /// directory order. The whole-block CRC is still verified (integrity is not
 /// negotiable), but per-column decode work is elided for unwanted columns.
+#[cfg(test)]
 pub fn read_column_block_projected(
     bytes: &[u8],
     want: &[u32],
@@ -714,139 +716,9 @@ mod tests {
     fn u64_stream(values: &[u64]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
-
     fn f64_stream(values: &[f64]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
-
-    #[test]
-    fn round_trips_two_columns_value_for_value() {
-        let ts: Vec<u64> = (0..500)
-            .map(|i| 1_700_000_000_000 + i * 1_000_000)
-            .collect();
-        let vals: Vec<f64> = (0..500).map(|i| 95.0 + (i % 7) as f64 * 0.25).collect();
-        let ts_raw = u64_stream(&ts);
-        let val_raw = f64_stream(&vals);
-
-        let block = write_column_block(
-            42,
-            7,
-            ts.len() as u64,
-            *ts.first().unwrap(),
-            *ts.last().unwrap(),
-            128,
-            &[
-                ColumnInput {
-                    column_id: 0,
-                    logical_type: 2,
-                    semantics: ColumnSemantics::Timestamp,
-                    data: &ts_raw,
-                },
-                ColumnInput {
-                    column_id: 1,
-                    logical_type: 3,
-                    semantics: ColumnSemantics::Gauge,
-                    data: &val_raw,
-                },
-            ],
-        )
-        .unwrap();
-
-        let decoded = read_column_block(&block).unwrap();
-        assert_eq!(decoded.chunk_id, 42);
-        assert_eq!(decoded.schema_ref, 7);
-        assert_eq!(decoded.row_count, 500);
-        assert_eq!(decoded.min_ts_ns, *ts.first().unwrap());
-        assert_eq!(decoded.max_ts_ns, *ts.last().unwrap());
-        assert_eq!(decoded.columns.len(), 2);
-        assert_eq!(decoded.columns[0].column_id, 0);
-        assert_eq!(decoded.columns[0].logical_type, 2);
-        // Per-column selection: the directory records the *leading*
-        // semantic codec — DoubleDelta for the timestamp column, XOR for
-        // the float gauge — not a single uniform ZSTD tag.
-        assert_eq!(decoded.columns[0].codec_tag, ColumnCodec::DoubleDelta.tag());
-        assert_eq!(decoded.columns[1].codec_tag, ColumnCodec::Xor.tag());
-        // …yet both still decode byte-for-byte (criterion 1 + 2).
-        assert_eq!(decoded.columns[0].data, ts_raw);
-        assert_eq!(decoded.columns[1].data, val_raw);
-
-        // Both numeric columns carry a sparse granule index (#854): 500
-        // rows / 128 per granule → 4 marks (last short).
-        for col in &decoded.columns {
-            let gi = col
-                .granule_index
-                .as_ref()
-                .expect("numeric column must carry a granule index");
-            assert_eq!(gi.granule_size, 128);
-            assert_eq!(gi.value_width, 8);
-            assert_eq!(gi.granule_count(), 4);
-        }
-        // Timestamp granule mins are the per-granule first timestamps
-        // (the column is monotonic), so granule 0's min is the global min.
-        let ts_gi = decoded.columns[0].granule_index.as_ref().unwrap();
-        assert_eq!(
-            u64::from_le_bytes(ts_gi.granules[0].min.clone().try_into().unwrap()),
-            *ts.first().unwrap()
-        );
-        assert_eq!(
-            u64::from_le_bytes(ts_gi.granules[3].max.clone().try_into().unwrap()),
-            *ts.last().unwrap()
-        );
-    }
-
-    #[test]
-    fn projected_read_decodes_only_wanted_columns() {
-        let ts: Vec<u64> = (0..500)
-            .map(|i| 1_700_000_000_000 + i * 1_000_000)
-            .collect();
-        let vals: Vec<f64> = (0..500).map(|i| 95.0 + (i % 7) as f64 * 0.25).collect();
-        let ts_raw = u64_stream(&ts);
-        let val_raw = f64_stream(&vals);
-
-        let block = write_column_block(
-            42,
-            7,
-            ts.len() as u64,
-            *ts.first().unwrap(),
-            *ts.last().unwrap(),
-            128,
-            &[
-                ColumnInput {
-                    column_id: 0,
-                    logical_type: 2,
-                    semantics: ColumnSemantics::Timestamp,
-                    data: &ts_raw,
-                },
-                ColumnInput {
-                    column_id: 1,
-                    logical_type: 3,
-                    semantics: ColumnSemantics::Gauge,
-                    data: &val_raw,
-                },
-            ],
-        )
-        .unwrap();
-
-        // Want only the value column (id 1): the block returns exactly that
-        // one column, byte-for-byte, and the timestamp column is absent —
-        // its stream was never run through decode_bytes (#856 pushdown).
-        let projected = read_column_block_projected(&block, &[1]).unwrap();
-        assert_eq!(projected.columns.len(), 1);
-        assert_eq!(projected.columns[0].column_id, 1);
-        assert_eq!(projected.columns[0].data, val_raw);
-        // Header metadata is unaffected by projection.
-        assert_eq!(projected.row_count, 500);
-
-        // Projecting both ids is identical to the eager full read.
-        let full = read_column_block(&block).unwrap();
-        let both = read_column_block_projected(&block, &[0, 1]).unwrap();
-        assert_eq!(both, full);
-
-        // An unknown id yields no columns (but still verifies the CRC).
-        let none = read_column_block_projected(&block, &[99]).unwrap();
-        assert!(none.columns.is_empty());
-    }
-
     fn str_stream(items: &[&str]) -> Vec<u8> {
         let mut out = (items.len() as u32).to_le_bytes().to_vec();
         for s in items {
@@ -855,369 +727,133 @@ mod tests {
         }
         out
     }
-
-    #[test]
-    fn records_counter_and_low_cardinality_codecs_and_round_trips() {
-        let counter = u64_stream(&(0..300).map(|i| (i * 5) as u64).collect::<Vec<_>>());
-        let labels: Vec<&str> = (0..300).map(|i| ["a", "b", "c"][i % 3]).collect();
-        let labels_raw = str_stream(&labels);
-
+    fn col(column_id: u32, logical_type: u8, semantics: ColumnSemantics, data: &[u8]) -> ColumnInput<'_> {
+        ColumnInput { column_id, logical_type, semantics, data }
+    }
+    fn sample_ts_val_block() -> (Vec<u64>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let ts: Vec<u64> = (0..500).map(|i| 1_700_000_000_000 + i * 1_000_000).collect();
+        let vals: Vec<f64> = (0..500).map(|i| 95.0 + (i % 7) as f64 * 0.25).collect();
+        let (ts_raw, val_raw) = (u64_stream(&ts), f64_stream(&vals));
         let block = write_column_block(
-            9,
-            1,
-            300,
-            0,
-            0,
-            64,
-            &[
-                ColumnInput {
-                    column_id: 10,
-                    logical_type: 2,
-                    semantics: ColumnSemantics::Counter,
-                    data: &counter,
-                },
-                ColumnInput {
-                    column_id: 11,
-                    logical_type: 4,
-                    semantics: ColumnSemantics::LowCardinality,
-                    data: &labels_raw,
-                },
-            ],
+            42, 7, ts.len() as u64, *ts.first().unwrap(), *ts.last().unwrap(), 128,
+            &[col(0, 2, ColumnSemantics::Timestamp, &ts_raw), col(1, 3, ColumnSemantics::Gauge, &val_raw)],
         )
         .unwrap();
-
-        let decoded = read_column_block(&block).unwrap();
-        assert_eq!(decoded.columns[0].codec_tag, ColumnCodec::Delta.tag());
-        assert_eq!(decoded.columns[1].codec_tag, ColumnCodec::Dict.tag());
-        assert_eq!(decoded.columns[0].data, counter);
-        assert_eq!(decoded.columns[1].data, labels_raw);
-        // The numeric counter column is indexed; the variable-width
-        // low-cardinality string column is not (zero-length slice → None).
-        assert!(decoded.columns[0].granule_index.is_some());
-        assert!(decoded.columns[1].granule_index.is_none());
+        (ts, ts_raw, val_raw, block)
     }
 
     #[test]
-    fn header_carries_magic_and_version() {
-        let block = write_column_block(1, 0, 0, 0, 0, 0, &[]).unwrap();
-        assert_eq!(&block[0..4], &COLUMN_BLOCK_MAGIC);
-        assert_eq!(
-            u16::from_le_bytes([block[4], block[5]]),
-            COLUMN_BLOCK_VERSION_V1
-        );
-        assert_eq!(&block[block.len() - 4..], &COLUMN_BLOCK_MAGIC);
-        // Empty (zero-column) block still decodes.
+    fn round_trip_projection_codecs_and_header_validation() {
+        let (ts, ts_raw, val_raw, block) = sample_ts_val_block();
         let decoded = read_column_block(&block).unwrap();
-        assert!(decoded.columns.is_empty());
-    }
+        assert_eq!((decoded.chunk_id, decoded.schema_ref, decoded.row_count, decoded.min_ts_ns, decoded.max_ts_ns), (42, 7, 500, *ts.first().unwrap(), *ts.last().unwrap()));
+        assert_eq!(decoded.columns.len(), 2);
+        assert_eq!((decoded.columns[0].column_id, decoded.columns[0].logical_type, decoded.columns[0].codec_tag), (0, 2, ColumnCodec::DoubleDelta.tag()));
+        assert_eq!(decoded.columns[1].codec_tag, ColumnCodec::Xor.tag());
+        assert_eq!((&decoded.columns[0].data, &decoded.columns[1].data), (&ts_raw, &val_raw));
+        for c in &decoded.columns {
+            let gi = c.granule_index.as_ref().expect("numeric granule index");
+            assert_eq!((gi.granule_size, gi.value_width, gi.granule_count()), (128, 8, 4));
+        }
+        let ts_gi = decoded.columns[0].granule_index.as_ref().unwrap();
+        assert_eq!(u64::from_le_bytes(ts_gi.granules[0].min.clone().try_into().unwrap()), *ts.first().unwrap());
+        assert_eq!(u64::from_le_bytes(ts_gi.granules[3].max.clone().try_into().unwrap()), *ts.last().unwrap());
 
-    #[test]
-    fn peek_version_classifies_rdcc_and_rejects_non_rdcc() {
-        // A real block peeks as v1 without a full decode.
-        let block = write_column_block(1, 0, 0, 0, 0, 0, &[]).unwrap();
-        assert_eq!(
-            peek_column_block_version(&block),
-            Some(COLUMN_BLOCK_VERSION_V1)
-        );
-        // The peek reads the raw version word — even a future version the
-        // full reader rejects is reported here, so the read-bridge can gate.
-        let mut future = block.clone();
-        future[4..6].copy_from_slice(&(COLUMN_BLOCK_VERSION_V1 + 7).to_le_bytes());
-        assert_eq!(
-            peek_column_block_version(&future),
-            Some(COLUMN_BLOCK_VERSION_V1 + 7)
-        );
-        // Non-RDCC bytes (wrong magic) → not the columnar form.
-        let mut wrong_magic = block.clone();
-        wrong_magic[0] = b'X';
-        assert_eq!(peek_column_block_version(&wrong_magic), None);
-        // Row-form / arbitrary short bytes → not a column block.
+        let projected = read_column_block_projected(&block, &[1]).unwrap();
+        assert_eq!((projected.columns.len(), projected.columns[0].column_id, projected.row_count), (1, 1, 500));
+        assert_eq!(projected.columns[0].data, val_raw);
+        assert_eq!(read_column_block_projected(&block, &[0, 1]).unwrap(), decoded);
+        assert!(read_column_block_projected(&block, &[99]).unwrap().columns.is_empty());
+
+        let counter = u64_stream(&(0..300u64).map(|i| i * 5).collect::<Vec<_>>());
+        let labels_raw = str_stream(&(0..300).map(|i| ["a", "b", "c"][i % 3]).collect::<Vec<_>>());
+        let cb = write_column_block(9, 1, 300, 0, 0, 64, &[col(10, 2, ColumnSemantics::Counter, &counter), col(11, 4, ColumnSemantics::LowCardinality, &labels_raw)]).unwrap();
+        let cd = read_column_block(&cb).unwrap();
+        assert_eq!((cd.columns[0].codec_tag, cd.columns[1].codec_tag), (ColumnCodec::Delta.tag(), ColumnCodec::Dict.tag()));
+        assert_eq!((&cd.columns[0].data, &cd.columns[1].data), (&counter, &labels_raw));
+        assert!(cd.columns[0].granule_index.is_some() && cd.columns[1].granule_index.is_none() && cd.columns[1].granule_bloom.is_none());
+
+        let empty = write_column_block(1, 0, 0, 0, 0, 0, &[]).unwrap();
+        assert_eq!((&empty[0..4], &empty[empty.len() - 4..]), (&COLUMN_BLOCK_MAGIC[..], &COLUMN_BLOCK_MAGIC[..]));
+        assert_eq!(u16::from_le_bytes([empty[4], empty[5]]), COLUMN_BLOCK_VERSION_V1);
+        assert!(read_column_block(&empty).unwrap().columns.is_empty());
+        assert_eq!(peek_column_block_version(&empty), Some(COLUMN_BLOCK_VERSION_V1));
         assert_eq!(peek_column_block_version(b"row-stored bytes"), None);
         assert_eq!(peek_column_block_version(&[]), None);
+
+        let mut bad_magic = empty.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(peek_column_block_version(&bad_magic), None);
+        assert!(matches!(read_column_block(&bad_magic), Err(ColumnBlockError::BadMagic(_))));
+
+        let mut future = block.clone();
+        future[4..6].copy_from_slice(&(COLUMN_BLOCK_VERSION_V1 + 7).to_le_bytes());
+        assert_eq!(peek_column_block_version(&future), Some(COLUMN_BLOCK_VERSION_V1 + 7));
+        assert!(matches!(read_column_block(&future), Err(ColumnBlockError::UnsupportedVersion(_))));
+
+        let mut corrupt = block;
+        corrupt[HEADER_LEN + DIR_ENTRY_LEN] ^= 0xFF;
+        assert!(matches!(read_column_block(&corrupt), Err(ColumnBlockError::ChecksumMismatch { .. })));
+        assert!(matches!(read_column_block(&[0u8; 8]), Err(ColumnBlockError::Truncated)));
     }
 
     #[test]
-    fn rejects_bad_leading_magic() {
-        let mut block = write_column_block(1, 0, 0, 0, 0, 0, &[]).unwrap();
-        block[0] = b'X';
-        assert!(matches!(
-            read_column_block(&block),
-            Err(ColumnBlockError::BadMagic(_))
-        ));
-    }
-
-    #[test]
-    fn rejects_future_version() {
-        let raw = u64_stream(&[1, 2, 3]);
-        let mut block = write_column_block(
-            1,
-            0,
-            3,
-            1,
-            3,
-            0,
-            &[ColumnInput {
-                column_id: 0,
-                logical_type: 2,
-                semantics: ColumnSemantics::Generic,
-                data: &raw,
-            }],
-        )
-        .unwrap();
-        block[4..6].copy_from_slice(&(COLUMN_BLOCK_VERSION_V1 + 1).to_le_bytes());
-        assert!(matches!(
-            read_column_block(&block),
-            Err(ColumnBlockError::UnsupportedVersion(_))
-        ));
-    }
-
-    #[test]
-    fn detects_payload_corruption_via_crc() {
-        let raw = f64_stream(&[1.5, 2.5, 3.5, 4.5]);
-        let mut block = write_column_block(
-            1,
-            0,
-            4,
-            0,
-            0,
-            0,
-            &[ColumnInput {
-                column_id: 0,
-                logical_type: 3,
-                semantics: ColumnSemantics::Gauge,
-                data: &raw,
-            }],
-        )
-        .unwrap();
-        // Flip a byte inside the stream region (after the header).
-        block[HEADER_LEN + DIR_ENTRY_LEN] ^= 0xFF;
-        assert!(matches!(
-            read_column_block(&block),
-            Err(ColumnBlockError::ChecksumMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn granule_index_round_trips_and_prunes_on_u64() {
-        // 250 u64 timestamps, 100 rows per granule → 3 marks (100/100/50).
-        let ts: Vec<u64> = (0..250).map(|i| 1_000 + i * 10).collect();
-        let raw = u64_stream(&ts);
-        let block = write_column_block(
-            1,
-            0,
-            ts.len() as u64,
-            *ts.first().unwrap(),
-            *ts.last().unwrap(),
-            100,
-            &[ColumnInput {
-                column_id: 0,
-                logical_type: 2,
-                semantics: ColumnSemantics::Timestamp,
-                data: &raw,
-            }],
-        )
-        .unwrap();
-
-        let decoded = read_column_block(&block).unwrap();
-        let gi = decoded.columns[0].granule_index.as_ref().unwrap();
-        assert_eq!(gi.granule_count(), 3);
-        // Per-granule min/max for a monotonic column: [1000,1990],[2000,2990],[3000,3490].
+    fn granule_index_and_bloom_pruning_and_sizing() {
         let as_u64 = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
-        assert_eq!(as_u64(&gi.granules[0].min), 1_000);
-        assert_eq!(as_u64(&gi.granules[0].max), 1_990);
-        assert_eq!(as_u64(&gi.granules[2].min), 3_000);
-        assert_eq!(as_u64(&gi.granules[2].max), 3_490);
-
-        // A range hitting only the middle granule prunes the other two.
-        let survivors = gi.surviving_granules(|min, max| {
-            let (lo, hi) = (2_100u64, 2_200u64);
-            as_u64(min) <= hi && as_u64(max) >= lo
-        });
-        assert_eq!(survivors, vec![1]);
+        let ts: Vec<u64> = (0..250).map(|i| 1_000 + i * 10).collect();
+        let raw_ts = u64_stream(&ts);
+        let b_ts = write_column_block(1, 0, 250, ts[0], ts[249], 100, &[col(0, 2, ColumnSemantics::Timestamp, &raw_ts)]).unwrap();
+        let gi = read_column_block(&b_ts).unwrap().columns[0].granule_index.clone().unwrap();
+        assert_eq!(gi.granule_count(), 3);
+        assert_eq!((as_u64(&gi.granules[0].min), as_u64(&gi.granules[0].max)), (1_000, 1_990));
+        assert_eq!((as_u64(&gi.granules[2].min), as_u64(&gi.granules[2].max)), (3_000, 3_490));
+        assert_eq!(gi.surviving_granules(|min, max| as_u64(min) <= 2_200 && as_u64(max) >= 2_100), vec![1]);
         assert_eq!(gi.row_range(1, ts.len()), (100, 200));
-    }
 
-    #[test]
-    fn granule_bloom_round_trips_and_prunes_on_equality() {
-        // 250 u64 keys, 100 rows per granule → 3 granules (100/100/50). The
-        // values are deliberately scattered so a target lands in exactly one.
-        let keys: Vec<u64> = (0..250).map(|i| (i as u64) * 7 + 3).collect();
-        let raw = u64_stream(&keys);
-        let block = write_column_block(
-            1,
-            0,
-            keys.len() as u64,
-            *keys.first().unwrap(),
-            *keys.last().unwrap(),
-            100,
-            &[ColumnInput {
-                column_id: 0,
-                logical_type: 2,
-                semantics: ColumnSemantics::Timestamp,
-                data: &raw,
-            }],
-        )
-        .unwrap();
-
-        let decoded = read_column_block(&block).unwrap();
-        let gb = decoded.columns[0]
-            .granule_bloom
-            .as_ref()
-            .expect("numeric column must carry a granule bloom");
-        assert_eq!(gb.granule_count(), 3);
-        assert_eq!(gb.granule_size, 100);
-
-        // A value that lives in granule 1 (row 150 → key 150*7+3 = 1053) must
-        // keep granule 1 (no false negative). Other granules may survive as
-        // false positives, but the owning granule is never pruned.
-        let target = keys[150];
-        let survivors = gb.surviving_granules(&target.to_le_bytes());
-        assert!(
-            survivors.contains(&1),
-            "granule holding the value was pruned: {survivors:?}"
-        );
-        assert_eq!(gb.row_range(1, keys.len()), (100, 200));
-
-        // Every actually-present key probes true in its own granule — the
-        // core no-false-negative guarantee across the serialized boundary.
+        let keys: Vec<u64> = (0..250).map(|i| i * 7 + 3).collect();
+        let raw_keys = u64_stream(&keys);
+        let b_k = write_column_block(1, 0, 250, keys[0], keys[249], 100, &[col(0, 2, ColumnSemantics::Timestamp, &raw_keys)]).unwrap();
+        let gb = read_column_block(&b_k).unwrap().columns[0].granule_bloom.clone().unwrap();
+        assert_eq!((gb.granule_count(), gb.granule_size, gb.row_range(1, keys.len())), (3, 100, (100, 200)));
+        assert!(gb.surviving_granules(&keys[150].to_le_bytes()).contains(&1));
         for (row, &k) in keys.iter().enumerate() {
-            let g = row / 100;
-            let survivors = gb.surviving_granules(&k.to_le_bytes());
-            assert!(
-                survivors.contains(&g),
-                "key {k} at row {row} pruned from its granule {g}: {survivors:?}"
-            );
+            assert!(gb.surviving_granules(&k.to_le_bytes()).contains(&(row / 100)));
         }
-    }
 
-    #[test]
-    fn low_cardinality_granule_uses_compact_bloom_without_false_negatives() {
-        let values: Vec<u64> = (0..8192).map(|i| i % 4).collect();
-        let raw = u64_stream(&values);
-        let block = write_column_block(
-            1,
-            0,
-            values.len() as u64,
-            0,
-            0,
-            8192,
-            &[ColumnInput {
-                column_id: 0,
-                logical_type: 2,
-                semantics: ColumnSemantics::Generic,
-                data: &raw,
-            }],
-        )
-        .expect("write column block");
-        let frame = reddb_file::decode_column_block_frame(&block).expect("read frame");
-        let bloom_bytes = frame.columns[0].granule_bloom.expect("bloom exists").len();
-        println!("block_bytes={}, bloom_bytes={bloom_bytes}", block.len());
-        assert!(
-            bloom_bytes <= 44,
-            "repeated values should use one bloom block"
-        );
-
-        let decoded = read_column_block(&block).expect("decode column block");
-        let bloom = decoded.columns[0].granule_bloom.as_ref().expect("bloom");
-        for value in 0u64..4 {
-            assert_eq!(bloom.surviving_granules(&value.to_le_bytes()), vec![0]);
+        let low_raw = u64_stream(&(0..8192u64).map(|i| i % 4).collect::<Vec<_>>());
+        let b_low = write_column_block(1, 0, 8192, 0, 0, 8192, &[col(0, 2, ColumnSemantics::Generic, &low_raw)]).unwrap();
+        let frame = reddb_file::decode_column_block_frame(&b_low).unwrap();
+        assert!(frame.columns[0].granule_bloom.unwrap().len() <= 44);
+        let bloom_low = read_column_block(&b_low).unwrap().columns[0].granule_bloom.clone().unwrap();
+        for v in 0u64..4 {
+            assert_eq!(bloom_low.surviving_granules(&v.to_le_bytes()), vec![0]);
         }
-    }
 
-    #[test]
-    fn bloom_sizing_preserves_high_cardinality_and_each_granule() {
-        let values: Vec<u64> = (0..16_384)
-            .map(|i| if i < 8192 { i % 4 } else { i })
-            .collect();
-        let raw = u64_stream(&values);
-        let block = write_column_block(
-            1,
-            0,
-            values.len() as u64,
-            0,
-            0,
-            8192,
-            &[ColumnInput {
-                column_id: 0,
-                logical_type: 2,
-                semantics: ColumnSemantics::Generic,
-                data: &raw,
-            }],
-        )
-        .expect("write column block");
-        let decoded = read_column_block(&block).expect("decode column block");
-        let index = decoded.columns[0].granule_bloom.as_ref().expect("bloom");
-        assert_eq!(index.blooms.len(), 2);
-        assert_eq!(index.blooms[0].byte_size(), 32);
-        assert_eq!(
-            index.blooms[1].byte_size(),
-            SplitBlockBloom::with_capacity(8192).byte_size()
-        );
-        for (row, value) in values.iter().enumerate() {
-            assert!(index
-                .surviving_granules(&value.to_le_bytes())
-                .contains(&(row / 8192)));
+        let mixed: Vec<u64> = (0..16_384).map(|i| if i < 8192 { i % 4 } else { i }).collect();
+        let mixed_raw = u64_stream(&mixed);
+        let b_mix = write_column_block(1, 0, 16_384, 0, 0, 8192, &[col(0, 2, ColumnSemantics::Generic, &mixed_raw)]).unwrap();
+        let mix_bloom = read_column_block(&b_mix).unwrap().columns[0].granule_bloom.clone().unwrap();
+        assert_eq!((mix_bloom.blooms.len(), mix_bloom.blooms[0].byte_size()), (2, 32));
+        assert_eq!(mix_bloom.blooms[1].byte_size(), SplitBlockBloom::with_capacity(8192).byte_size());
+        for (row, v) in mixed.iter().enumerate() {
+            assert!(mix_bloom.surviving_granules(&v.to_le_bytes()).contains(&(row / 8192)));
         }
-    }
 
-    #[test]
-    fn late_new_values_keep_compaction_and_no_false_negatives() {
-        let mut values: Vec<u64> = (0..8192).map(|value| value % 255).collect();
-        values[8191] = 255;
-        let raw = u64_stream(&values);
-        let index = build_granule_bloom(2, 8192, &raw).expect("bloom index");
-        assert!(index.blooms[0].byte_size() < SplitBlockBloom::with_capacity(8192).byte_size());
-        for value in values {
-            assert!(index.blooms[0].probe(hash_bytes_u32(&value.to_le_bytes())));
+        let mut late: Vec<u64> = (0..8192).map(|v| v % 255).collect();
+        late[8191] = 255;
+        let late_idx = build_granule_bloom(2, 8192, &u64_stream(&late)).unwrap();
+        assert!(late_idx.blooms[0].byte_size() < SplitBlockBloom::with_capacity(8192).byte_size());
+        for v in late {
+            assert!(late_idx.blooms[0].probe(hash_bytes_u32(&v.to_le_bytes())));
         }
-    }
 
-    #[test]
-    fn compact_bloom_keeps_absent_value_false_positives_bounded() {
-        let values: Vec<u64> = (0..8192).map(|i| i % 200).collect();
-        let raw = u64_stream(&values);
-        let index = build_granule_bloom(2, 8192, &raw).expect("bloom index");
-        assert!(index.blooms[0].byte_size() <= 1024);
-        let false_positives = (10_000u64..20_000)
-            .filter(|value| !index.surviving_granules(&value.to_le_bytes()).is_empty())
-            .count();
-        assert!(
-            false_positives < 500,
-            "{false_positives} false positives in 10,000 absent values"
-        );
-    }
-
-    #[test]
-    fn variable_width_column_gets_no_granule_bloom() {
-        let labels: Vec<&str> = (0..120).map(|i| ["a", "b", "c"][i % 3]).collect();
-        let labels_raw = str_stream(&labels);
-        let block = write_column_block(
-            9,
-            1,
-            120,
-            0,
-            0,
-            64,
-            &[ColumnInput {
-                column_id: 11,
-                logical_type: 4,
-                semantics: ColumnSemantics::LowCardinality,
-                data: &labels_raw,
-            }],
-        )
-        .unwrap();
-        let decoded = read_column_block(&block).unwrap();
-        // Variable-width string column: no min/max index and no bloom.
-        assert!(decoded.columns[0].granule_index.is_none());
-        assert!(decoded.columns[0].granule_bloom.is_none());
+        let compact_idx = build_granule_bloom(2, 8192, &u64_stream(&(0..8192u64).map(|i| i % 200).collect::<Vec<_>>())).unwrap();
+        assert!(compact_idx.blooms[0].byte_size() <= 1024);
+        let fps = (10_000u64..20_000).filter(|v| !compact_idx.surviving_granules(&v.to_le_bytes()).is_empty()).count();
+        assert!(fps < 500, "{fps} false positives in 10,000 absent values");
     }
 
     proptest! {
-        /// Soundness (criterion 2): a granule bloom may over-include but
-        /// NEVER under-includes. For any column of u64 values and any probe
-        /// key, every granule that actually *contains* that key survives the
-        /// equality prune. Tested through the full write→read serialization
-        /// path so the persisted bloom — not just an in-RAM one — is proven.
         #[test]
         fn bloom_never_prunes_a_granule_holding_the_key(
             values in proptest::collection::vec(0u64..5_000, 1..400usize),
@@ -1225,37 +861,15 @@ mod tests {
             probe in 0u64..5_000,
         ) {
             let raw = u64_stream(&values);
-            let block = write_column_block(
-                1, 0, values.len() as u64, 0, 0, granule_size,
-                &[ColumnInput {
-                    column_id: 0,
-                    logical_type: 2,
-                    semantics: ColumnSemantics::Generic,
-                    data: &raw,
-                }],
-            ).unwrap();
-            let decoded = read_column_block(&block).unwrap();
-            let gb = decoded.columns[0].granule_bloom.as_ref().unwrap();
+            let block = write_column_block(1, 0, values.len() as u64, 0, 0, granule_size, &[col(0, 2, ColumnSemantics::Generic, &raw)]).unwrap();
+            let gb = read_column_block(&block).unwrap().columns[0].granule_bloom.clone().unwrap();
             let survivors = gb.surviving_granules(&probe.to_le_bytes());
-            let g = granule_size as usize;
-            // Every granule that holds `probe` among its rows must survive.
             for (row, &v) in values.iter().enumerate() {
                 if v == probe {
-                    let gi = row / g;
-                    prop_assert!(
-                        survivors.contains(&gi),
-                        "granule {gi} holds {probe} at row {row} but was pruned"
-                    );
+                    let gi = row / granule_size as usize;
+                    prop_assert!(survivors.contains(&gi), "granule {gi} holds {probe} at row {row}");
                 }
             }
         }
-    }
-
-    #[test]
-    fn rejects_truncated_buffer() {
-        assert!(matches!(
-            read_column_block(&[0u8; 8]),
-            Err(ColumnBlockError::Truncated)
-        ));
     }
 }

@@ -57,19 +57,12 @@ impl CommitPolicy {
 
     pub fn parse_strict(raw: &str) -> Option<Self> {
         let lower = raw.trim().to_ascii_lowercase();
-        if lower == "local" {
-            return Some(Self::Local);
+        match lower.as_str() {
+            "local" => Some(Self::Local),
+            "remote_wal" => Some(Self::RemoteWal),
+            "quorum" => Some(Self::Quorum),
+            _ => lower.strip_prefix("ack_n=")?.parse::<u32>().ok().map(Self::AckN),
         }
-        if lower == "remote_wal" {
-            return Some(Self::RemoteWal);
-        }
-        if lower == "quorum" {
-            return Some(Self::Quorum);
-        }
-        if let Some(n_str) = lower.strip_prefix("ack_n=") {
-            return n_str.parse::<u32>().ok().map(Self::AckN);
-        }
-        None
     }
 
     /// Parse from `RED_PRIMARY_COMMIT_POLICY` env var. Accepts:
@@ -83,27 +76,17 @@ impl CommitPolicy {
     }
 
     pub fn parse(raw: &str) -> Self {
-        let lower = raw.to_ascii_lowercase();
-        if lower == "local" || lower.is_empty() {
+        if raw.is_empty() {
             return Self::Local;
         }
-        if lower == "remote_wal" {
-            return Self::RemoteWal;
-        }
-        if lower == "quorum" {
-            return Self::Quorum;
-        }
-        if let Some(n_str) = lower.strip_prefix("ack_n=") {
-            if let Ok(n) = n_str.parse::<u32>() {
-                return Self::AckN(n);
-            }
-        }
-        tracing::warn!(
-            target: "reddb::replication::commit_policy",
-            value = %raw,
-            "unknown RED_PRIMARY_COMMIT_POLICY; falling back to local"
-        );
-        Self::Local
+        Self::parse_strict(raw).unwrap_or_else(|| {
+            tracing::warn!(
+                target: "reddb::replication::commit_policy",
+                value = %raw,
+                "unknown RED_PRIMARY_COMMIT_POLICY; falling back to local"
+            );
+            Self::Local
+        })
     }
 }
 
@@ -112,42 +95,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_is_local() {
+    fn commit_policy_parse_strict_and_labels() {
         assert_eq!(CommitPolicy::default(), CommitPolicy::Local);
-    }
-
-    #[test]
-    fn parse_known_values() {
-        assert_eq!(CommitPolicy::parse("local"), CommitPolicy::Local);
-        assert_eq!(CommitPolicy::parse("LOCAL"), CommitPolicy::Local);
-        assert_eq!(CommitPolicy::parse("remote_wal"), CommitPolicy::RemoteWal);
-        assert_eq!(CommitPolicy::parse("quorum"), CommitPolicy::Quorum);
-        assert_eq!(CommitPolicy::parse("ack_n=3"), CommitPolicy::AckN(3));
-        assert_eq!(CommitPolicy::parse("ack_n=0"), CommitPolicy::AckN(0));
-    }
-
-    #[test]
-    fn parse_unknown_falls_back_to_local() {
-        assert_eq!(CommitPolicy::parse("nonsense"), CommitPolicy::Local);
-        assert_eq!(CommitPolicy::parse("ack_n=abc"), CommitPolicy::Local);
-        assert_eq!(CommitPolicy::parse(""), CommitPolicy::Local);
-    }
-
-    #[test]
-    fn label_round_trips_known_values() {
-        assert_eq!(CommitPolicy::Local.label(), "local");
-        assert_eq!(CommitPolicy::RemoteWal.label(), "remote_wal");
+        for (raw, expected, label) in [
+            ("local", CommitPolicy::Local, "local"),
+            ("LOCAL", CommitPolicy::Local, "local"),
+            ("remote_wal", CommitPolicy::RemoteWal, "remote_wal"),
+            ("quorum", CommitPolicy::Quorum, "quorum"),
+            ("ack_n=3", CommitPolicy::AckN(3), "ack_n"),
+            ("ack_n=0", CommitPolicy::AckN(0), "ack_n"),
+        ] {
+            let parsed = CommitPolicy::parse(raw);
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.label(), label);
+        }
         assert_eq!(CommitPolicy::AckN(5).label(), "ack_n");
-        assert_eq!(CommitPolicy::Quorum.label(), "quorum");
-    }
-
-    #[test]
-    fn strict_parse_rejects_unknown_values() {
-        assert_eq!(
-            CommitPolicy::parse_strict("ack_n=2"),
-            Some(CommitPolicy::AckN(2))
-        );
-        assert_eq!(CommitPolicy::parse_strict("nonsense"), None);
-        assert_eq!(CommitPolicy::parse_strict(""), None);
+        assert_eq!(CommitPolicy::parse_strict("ack_n=2"), Some(CommitPolicy::AckN(2)));
+        for bad in ["nonsense", "ack_n=abc", ""] {
+            assert_eq!(CommitPolicy::parse(bad), CommitPolicy::Local);
+            assert_eq!(CommitPolicy::parse_strict(bad), None);
+        }
     }
 }

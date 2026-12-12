@@ -13,12 +13,12 @@ use crate::ast::{
     GraphCommand, GraphQuery, HybridQuery, InsertQuery, IsolationLevel, JoinQuery, KvCommand,
     MaintenanceCommand, PathQuery, PolicyAction, ProbabilisticCommand, PromoteForkQuery, QueryExpr,
     QueueCommand, QueueSelectQuery, RankOfQuery, RankRangeQuery, RefreshMaterializedViewQuery,
-    RevokeStmt, RollbackMigrationQuery, SearchCommand, Span, TableQuery, TreeCommand,
-    TruncateQuery, TxnControl, UpdateQuery, VcsCommand, VcsConflictResolution, VcsRefKind,
-    VcsResetMode, VectorQuery,
+    RevokeStmt, RollbackMigrationQuery, SearchCommand, TableQuery, TreeCommand, TruncateQuery,
+    TxnControl, UpdateQuery, VcsCommand, VcsConflictResolution, VcsRefKind, VcsResetMode,
+    VectorQuery,
 };
 use crate::lexer::Token;
-use crate::parser::{ParseError, Parser, SafeTokenDisplay};
+use crate::parser::{ParseError, Parser};
 use crate::sql_lowering::filter_to_expr;
 use reddb_types::catalog::CollectionModel;
 use reddb_types::types::Value;
@@ -219,1203 +219,6 @@ fn collection_model_filter(model: &str) -> Filter {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use reddb_types::catalog::CollectionModel;
-
-    fn frontend(input: &str) -> FrontendStatement {
-        parse_frontend(input)
-            .unwrap_or_else(|err| panic!("failed to parse frontend {input:?}: {err:?}"))
-    }
-
-    fn expr(input: &str) -> QueryExpr {
-        frontend(input).into_query_expr()
-    }
-
-    fn sql_command(input: &str) -> SqlCommand {
-        sql_command_result(input)
-            .unwrap_or_else(|err| panic!("failed to parse SQL command {input:?}: {err:?}"))
-    }
-
-    fn sql_command_result(input: &str) -> Result<SqlCommand, ParseError> {
-        let mut parser = Parser::new(input)?;
-        parser.parse_sql_command()
-    }
-
-    fn assert_text(value: &Value, expected: &str) {
-        match value {
-            Value::Text(text) => assert_eq!(text.as_ref(), expected),
-            other => panic!("expected text {expected:?}, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_frontend_routes_core_sql_statements() {
-        let FrontendStatement::Sql(SqlStatement::Query(SqlQuery::Select(query))) =
-            frontend("SELECT * FROM users")
-        else {
-            panic!("SELECT should route to SqlStatement::Query::Select");
-        };
-        assert_eq!(query.table, "users");
-
-        let QueryExpr::Insert(query) = expr("INSERT INTO users (id, name) VALUES (1, 'ada')")
-        else {
-            panic!("INSERT should lower through the SQL frontend");
-        };
-        assert_eq!(query.table, "users");
-        assert_eq!(query.columns, vec!["id", "name"]);
-        assert_eq!(query.values.len(), 1);
-
-        let QueryExpr::Update(query) = expr("UPDATE users SET name = 'ada' WHERE id = 1") else {
-            panic!("UPDATE should lower through the SQL frontend");
-        };
-        assert_eq!(query.table, "users");
-        assert_eq!(query.assignments[0].0, "name");
-
-        let QueryExpr::Delete(query) = expr("DELETE FROM users WHERE id = 1") else {
-            panic!("DELETE should lower through the SQL frontend");
-        };
-        assert_eq!(query.table, "users");
-        assert!(query.filter.is_some());
-
-        let QueryExpr::CreateTable(query) = expr("CREATE TABLE users (id INT, name TEXT)") else {
-            panic!("CREATE TABLE should lower through the SQL frontend");
-        };
-        assert_eq!(query.collection_model, CollectionModel::Table);
-        assert_eq!(query.name, "users");
-        assert_eq!(query.columns[0].name, "id");
-
-        let QueryExpr::DropTable(query) = expr("DROP TABLE IF EXISTS users") else {
-            panic!("DROP TABLE should lower through the SQL frontend");
-        };
-        assert_eq!(query.name, "users");
-        assert!(query.if_exists);
-    }
-
-    #[test]
-    fn parse_frontend_routes_admin_and_catalog_sql() {
-        let QueryExpr::Table(query) = expr("SHOW COLLECTIONS") else {
-            panic!("SHOW COLLECTIONS should become a red.collections table query");
-        };
-        assert_eq!(query.table, "red.collections");
-        assert!(query.filter.is_some());
-
-        let QueryExpr::Table(query) = expr("SHOW TABLES LIMIT 5") else {
-            panic!("SHOW TABLES should become a filtered red.collections table query");
-        };
-        assert_eq!(query.table, "red.collections");
-        assert_eq!(query.limit, Some(5));
-        assert!(query.filter.is_some());
-
-        assert!(matches!(
-            expr("SHOW CONFIG durability.mode"),
-            QueryExpr::ShowConfig { prefix: Some(prefix), as_json: false } if prefix == "durability.mode"
-        ));
-        assert!(matches!(
-            expr("SHOW CONFIG"),
-            QueryExpr::ShowConfig {
-                prefix: None,
-                as_json: false
-            }
-        ));
-        assert!(matches!(
-            expr("SHOW CONFIG runtime.result_cache AS JSON"),
-            QueryExpr::ShowConfig { prefix: Some(prefix), as_json: true } if prefix == "runtime.result_cache"
-        ));
-        assert!(matches!(
-            expr("SHOW CONFIG FORMAT JSON"),
-            QueryExpr::ShowConfig {
-                prefix: None,
-                as_json: true
-            }
-        ));
-
-        let QueryExpr::SetConfig { key, value } = expr("SET CONFIG durability.mode = 'sync'")
-        else {
-            panic!("SET CONFIG should stay on the SQL admin surface");
-        };
-        assert_eq!(key, "durability.mode");
-        assert_text(&value, "sync");
-
-        let QueryExpr::SetSecret { key, value } = expr("SET SECRET provider.api_key = 'sk_test'")
-        else {
-            panic!("SET SECRET should stay on the SQL admin surface");
-        };
-        assert_eq!(key, "provider.api_key");
-        assert_text(&value, "sk_test");
-        assert!(matches!(
-            expr("SET SECRET red.secrets.provider.api_key = 'sk_test'"),
-            QueryExpr::SetSecret { key, .. } if key == "red.secret.provider.api_key"
-        ));
-
-        assert!(matches!(
-            expr("DELETE SECRET provider.api_key"),
-            QueryExpr::DeleteSecret { key } if key == "provider.api_key"
-        ));
-        assert!(matches!(
-            expr("DELETE SECRET red.secrets.provider.api_key"),
-            QueryExpr::DeleteSecret { key } if key == "red.secret.provider.api_key"
-        ));
-        assert!(matches!(
-            expr("SHOW SECRETS provider"),
-            QueryExpr::ShowSecrets { prefix: Some(prefix) } if prefix == "provider"
-        ));
-        assert!(matches!(
-            expr("SHOW SECRETS red.secrets.provider"),
-            QueryExpr::ShowSecrets { prefix: Some(prefix) } if prefix == "red.secret.provider"
-        ));
-        assert!(matches!(
-            expr("SET TENANT 'acme'"),
-            QueryExpr::SetTenant(Some(tenant)) if tenant == "acme"
-        ));
-        assert!(matches!(expr("RESET TENANT"), QueryExpr::SetTenant(None)));
-        assert!(matches!(expr("SHOW TENANT"), QueryExpr::ShowTenant));
-        assert!(matches!(
-            expr("BEGIN ISOLATION LEVEL SNAPSHOT"),
-            QueryExpr::TransactionControl(TxnControl::Begin(Some(
-                IsolationLevel::SnapshotIsolation
-            )))
-        ));
-        assert!(matches!(
-            expr("ROLLBACK TO SAVEPOINT sp1"),
-            QueryExpr::TransactionControl(TxnControl::RollbackToSavepoint(name)) if name == "sp1"
-        ));
-        assert!(matches!(
-            expr("VACUUM FULL users"),
-            QueryExpr::MaintenanceCommand(MaintenanceCommand::Vacuum {
-                target: Some(target),
-                full: true,
-            }) if target == "users"
-        ));
-    }
-
-    #[test]
-    fn config_paths_accept_reserved_words_as_the_first_segment() {
-        for (query, expected) in [
-            ("SET CONFIG queue.max_wait_ms = 1", "queue.max_wait_ms"),
-            (
-                "SET CONFIG kv.watch.idle_timeout_ms = 1",
-                "kv.watch.idle_timeout_ms",
-            ),
-            (
-                "SET CONFIG server.max_body_size = 1",
-                "server.max_body_size",
-            ),
-            (
-                "SET CONFIG timeseries.default_chunk_size = 1",
-                "timeseries.default_chunk_size",
-            ),
-        ] {
-            assert!(
-                matches!(expr(query), QueryExpr::SetConfig { key, .. } if key == expected),
-                "failed to preserve reserved first segment in {query:?}"
-            );
-        }
-
-        assert!(matches!(
-            expr("SHOW CONFIG queue.max_wait_ms"),
-            QueryExpr::ShowConfig { prefix: Some(prefix), as_json: false }
-                if prefix == "queue.max_wait_ms"
-        ));
-    }
-
-    #[test]
-    fn parse_frontend_routes_extended_schema_sql() {
-        assert!(matches!(
-            expr("CREATE SCHEMA IF NOT EXISTS app"),
-            QueryExpr::CreateSchema(CreateSchemaQuery {
-                name,
-                if_not_exists: true,
-            }) if name == "app"
-        ));
-        assert!(matches!(
-            expr("DROP SCHEMA IF EXISTS app CASCADE"),
-            QueryExpr::DropSchema(DropSchemaQuery {
-                name,
-                if_exists: true,
-                cascade: true,
-            }) if name == "app"
-        ));
-        assert!(matches!(
-            expr("CREATE SEQUENCE IF NOT EXISTS seq START WITH 10 INCREMENT BY 2"),
-            QueryExpr::CreateSequence(CreateSequenceQuery {
-                name,
-                if_not_exists: true,
-                start: 10,
-                increment: 2,
-            }) if name == "seq"
-        ));
-        assert!(matches!(
-            expr("DROP SEQUENCE IF EXISTS seq"),
-            QueryExpr::DropSequence(DropSequenceQuery {
-                name,
-                if_exists: true,
-            }) if name == "seq"
-        ));
-
-        let QueryExpr::CopyFrom(copy) = expr(
-            "COPY users FROM '/tmp/u.csv' WITH (FORMAT = csv, HEADER = true, DELIMITER = ';')",
-        ) else {
-            panic!("COPY should lower through SQL frontend");
-        };
-        assert_eq!(copy.table, "users");
-        assert_eq!(copy.path, "/tmp/u.csv");
-        assert_eq!(copy.format, CopyFormat::Csv);
-        assert_eq!(copy.delimiter, Some(';'));
-        assert!(copy.has_header);
-
-        let QueryExpr::CreateView(view) = expr(
-            "CREATE MATERIALIZED VIEW IF NOT EXISTS mv WITH RETENTION 1 h \
-             AS SELECT id FROM users REFRESH EVERY 5 s",
-        ) else {
-            panic!("CREATE MATERIALIZED VIEW should lower through SQL frontend");
-        };
-        assert_eq!(view.name, "mv");
-        assert!(view.materialized);
-        assert!(view.if_not_exists);
-        assert_eq!(view.retention_duration_ms, Some(3_600_000));
-        assert_eq!(view.refresh_every_ms, Some(5_000));
-        assert!(matches!(*view.query, QueryExpr::Table(_)));
-
-        assert!(matches!(
-            expr("DROP MATERIALIZED VIEW IF EXISTS mv"),
-            QueryExpr::DropView(DropViewQuery {
-                name,
-                materialized: true,
-                if_exists: true,
-            }) if name == "mv"
-        ));
-        assert!(matches!(
-            expr("REFRESH MATERIALIZED VIEW mv"),
-            QueryExpr::RefreshMaterializedView(RefreshMaterializedViewQuery { name }) if name == "mv"
-        ));
-    }
-
-    #[test]
-    fn parse_frontend_routes_fdw_policy_auth_and_migrations() {
-        let QueryExpr::CreateServer(server) = expr(
-            "CREATE SERVER IF NOT EXISTS csvsrv FOREIGN DATA WRAPPER csv OPTIONS (path '/data')",
-        ) else {
-            panic!("CREATE SERVER should lower through SQL frontend");
-        };
-        assert_eq!(server.name, "csvsrv");
-        assert_eq!(server.wrapper, "csv");
-        assert!(server.if_not_exists);
-        assert_eq!(
-            server.options,
-            vec![("path".to_string(), "/data".to_string())]
-        );
-
-        let QueryExpr::CreateForeignTable(table) = expr(
-            "CREATE FOREIGN TABLE IF NOT EXISTS ext_users \
-             (id INT, name TEXT) SERVER csvsrv OPTIONS (file 'users.csv')",
-        ) else {
-            panic!("CREATE FOREIGN TABLE should lower through SQL frontend");
-        };
-        assert_eq!(table.name, "ext_users");
-        assert_eq!(table.server, "csvsrv");
-        assert!(table.if_not_exists);
-        assert_eq!(table.columns.len(), 2);
-        assert!(!table.columns[0].not_null);
-
-        assert!(matches!(
-            expr("DROP SERVER IF EXISTS csvsrv CASCADE"),
-            QueryExpr::DropServer(DropServerQuery {
-                name,
-                if_exists: true,
-                cascade: true,
-            }) if name == "csvsrv"
-        ));
-        assert!(matches!(
-            expr("DROP FOREIGN TABLE IF EXISTS ext_users"),
-            QueryExpr::DropForeignTable(DropForeignTableQuery {
-                name,
-                if_exists: true,
-            }) if name == "ext_users"
-        ));
-
-        let QueryExpr::CreatePolicy(policy) = expr(
-            "CREATE POLICY readonly ON NODES OF mygraph FOR SELECT TO analytics USING (public = 1)",
-        ) else {
-            panic!("CREATE POLICY should lower through SQL frontend");
-        };
-        assert_eq!(policy.name, "readonly");
-        assert_eq!(policy.table, "mygraph");
-        assert_eq!(policy.action, Some(PolicyAction::Select));
-        assert_eq!(policy.role.as_deref(), Some("analytics"));
-        assert_eq!(policy.target_kind.as_ident(), "nodes");
-
-        assert!(matches!(
-            expr("DROP POLICY IF EXISTS readonly ON mygraph"),
-            QueryExpr::DropPolicy(DropPolicyQuery {
-                name,
-                table,
-                if_exists: true,
-            }) if name == "readonly" && table == "mygraph"
-        ));
-
-        assert!(matches!(
-            expr("GRANT SELECT ON TABLE public.users TO tenant1.alice"),
-            QueryExpr::Grant(grant)
-                if grant.actions == vec!["SELECT"]
-                    && grant.objects[0].schema.as_deref() == Some("public")
-        ));
-        assert!(matches!(
-            expr("REVOKE GRANT OPTION FOR USAGE ON SCHEMA analytics FROM GROUP analysts"),
-            QueryExpr::Revoke(revoke) if revoke.grant_option_for && revoke.all == false
-        ));
-        assert!(matches!(
-            expr("ALTER USER bob ENABLE SET search_path TO 'public'"),
-            QueryExpr::AlterUser(user)
-                if user.username == "bob" && user.attributes.len() == 2
-        ));
-        assert!(matches!(
-            expr("CREATE USER tenant1.alice WITH PASSWORD 'pw' ROLE write"),
-            QueryExpr::CreateUser(user)
-                if user.tenant.as_deref() == Some("tenant1")
-                    && user.username == "alice"
-                    && user.password == "pw"
-                    && user.role == "write"
-        ));
-
-        assert!(matches!(
-            expr("CREATE POLICY 'readonly' AS '{\"Statement\":[]}'"),
-            QueryExpr::CreateIamPolicy { id, json }
-                if id == "readonly" && json == "{\"Statement\":[]}"
-        ));
-        assert!(matches!(
-            expr("DROP POLICY 'readonly'"),
-            QueryExpr::DropIamPolicy { id } if id == "readonly"
-        ));
-
-        assert!(matches!(
-            expr("CREATE MIGRATION m2 DEPENDS ON m0 BATCH 10 ROWS AS CREATE TABLE accounts (id INT)"),
-            QueryExpr::CreateMigration(migration)
-                if migration.name == "m2"
-                    && migration.depends_on == vec!["m0".to_string()]
-                    && migration.batch_size == Some(10)
-        ));
-        assert!(matches!(
-            expr("APPLY MIGRATION * FOR TENANT tenant1"),
-            QueryExpr::ApplyMigration(apply)
-                if apply.for_tenant.as_deref() == Some("tenant1")
-        ));
-        assert!(matches!(
-            expr("ROLLBACK MIGRATION m2"),
-            QueryExpr::RollbackMigration(RollbackMigrationQuery { name }) if name == "m2"
-        ));
-        assert!(matches!(
-            expr("EXPLAIN MIGRATION m2"),
-            QueryExpr::ExplainMigration(ExplainMigrationQuery { name }) if name == "m2"
-        ));
-    }
-
-    #[test]
-    fn parse_sql_statement_covers_statement_category_wrapping() {
-        enum Expected {
-            Select,
-            Insert,
-            CreateSchema,
-            SetTenant,
-        }
-
-        let cases = [
-            ("SELECT * FROM users", Expected::Select),
-            ("INSERT INTO users (id) VALUES (1)", Expected::Insert),
-            ("CREATE SCHEMA app", Expected::CreateSchema),
-            ("SET TENANT 'acme'", Expected::SetTenant),
-        ];
-
-        for (input, expected) in cases {
-            let mut parser = Parser::new(input).expect("lexer");
-            let statement = parser
-                .parse_sql_statement()
-                .unwrap_or_else(|err| panic!("failed to parse {input:?}: {err:?}"));
-            let matched = match expected {
-                Expected::Select => matches!(statement, SqlStatement::Query(SqlQuery::Select(_))),
-                Expected::Insert => {
-                    matches!(statement, SqlStatement::Mutation(SqlMutation::Insert(_)))
-                }
-                Expected::CreateSchema => matches!(
-                    statement,
-                    SqlStatement::Schema(SqlSchemaCommand::CreateSchema(_))
-                ),
-                Expected::SetTenant => {
-                    matches!(
-                        statement,
-                        SqlStatement::Admin(SqlAdminCommand::SetTenant(_))
-                    )
-                }
-            };
-            assert!(matched, "{input}");
-        }
-    }
-
-    #[test]
-    fn parse_frontend_routes_non_sql_frontends() {
-        let QueryExpr::KvCommand(KvCommand::Get {
-            model,
-            collection,
-            key,
-        }) = expr("KV GET settings.feature")
-        else {
-            panic!("KV GET should route to FrontendStatement::KvCommand");
-        };
-        assert_eq!(model, CollectionModel::Kv);
-        assert_eq!(collection, "settings");
-        assert_eq!(key, "feature");
-
-        let QueryExpr::ConfigCommand(ConfigCommand::Watch {
-            collection,
-            key,
-            prefix,
-            from_lsn,
-        }) = expr("WATCH CONFIG app PREFIX feature FROM LSN 7")
-        else {
-            panic!("WATCH CONFIG should route to FrontendStatement::ConfigCommand");
-        };
-        assert_eq!(collection, "app");
-        assert_eq!(key, "feature");
-        assert!(prefix);
-        assert_eq!(from_lsn, Some(7));
-
-        let QueryExpr::ConfigCommand(ConfigCommand::List {
-            collection,
-            prefix,
-            limit,
-            offset,
-        }) = expr("LIST CONFIG app PREFIX feature LIMIT 3 OFFSET 1")
-        else {
-            panic!("LIST CONFIG should route to FrontendStatement::ConfigCommand");
-        };
-        assert_eq!(collection, "app");
-        assert_eq!(prefix.as_deref(), Some("feature"));
-        assert_eq!(limit, Some(3));
-        assert_eq!(offset, 1);
-
-        let QueryExpr::KvCommand(KvCommand::List {
-            model,
-            collection,
-            prefix,
-            limit,
-            offset,
-            as_json,
-        }) = expr("KV LIST settings PREFIX 'feature.' LIMIT 10 OFFSET 2")
-        else {
-            panic!("KV LIST should route to FrontendStatement::KvCommand");
-        };
-        assert_eq!(model, CollectionModel::Kv);
-        assert_eq!(collection, "settings");
-        assert_eq!(prefix.as_deref(), Some("feature."));
-        assert_eq!(limit, Some(10));
-        assert_eq!(offset, 2);
-        assert!(!as_json);
-
-        let QueryExpr::KvCommand(KvCommand::List {
-            model,
-            collection,
-            prefix,
-            limit,
-            offset,
-            as_json,
-        }) = expr("LIST KV settings PREFIX feature LIMIT 10 OFFSET 2")
-        else {
-            panic!("LIST KV should route to FrontendStatement::KvCommand");
-        };
-        assert_eq!(model, CollectionModel::Kv);
-        assert_eq!(collection, "settings");
-        assert_eq!(prefix.as_deref(), Some("feature"));
-        assert_eq!(limit, Some(10));
-        assert_eq!(offset, 2);
-        assert!(!as_json);
-
-        let QueryExpr::KvCommand(KvCommand::List {
-            model,
-            collection,
-            prefix,
-            as_json,
-            ..
-        }) = expr("KV LIST settings PREFIX feature AS JSON")
-        else {
-            panic!("KV LIST AS JSON should route to FrontendStatement::KvCommand");
-        };
-        assert_eq!(model, CollectionModel::Kv);
-        assert_eq!(collection, "settings");
-        assert_eq!(prefix.as_deref(), Some("feature"));
-        assert!(as_json);
-
-        let QueryExpr::KvCommand(KvCommand::Watch {
-            model,
-            collection,
-            key,
-            prefix,
-            from_lsn,
-        }) = expr("WATCH sessions.user.* FROM LSN 3")
-        else {
-            panic!("bare WATCH should route to FrontendStatement::KvCommand");
-        };
-        assert_eq!(model, CollectionModel::Kv);
-        assert_eq!(collection, "sessions");
-        assert_eq!(key, "user");
-        assert!(prefix);
-        assert_eq!(from_lsn, Some(3));
-
-        let QueryExpr::KvCommand(KvCommand::Watch {
-            model,
-            collection,
-            key,
-            prefix,
-            from_lsn,
-        }) = expr("WATCH VAULT secrets PREFIX api FROM LSN 7")
-        else {
-            panic!("WATCH VAULT should route to FrontendStatement::KvCommand");
-        };
-        assert_eq!(model, CollectionModel::Vault);
-        assert_eq!(collection, "secrets");
-        assert_eq!(key, "api");
-        assert!(prefix);
-        assert_eq!(from_lsn, Some(7));
-
-        let QueryExpr::KvCommand(KvCommand::List {
-            model,
-            collection,
-            prefix,
-            limit,
-            offset,
-            as_json,
-        }) = expr("LIST VAULT secrets PREFIX api LIMIT 10 OFFSET 2")
-        else {
-            panic!("LIST VAULT should route to FrontendStatement::KvCommand");
-        };
-        assert_eq!(model, CollectionModel::Vault);
-        assert_eq!(collection, "secrets");
-        assert_eq!(prefix.as_deref(), Some("api"));
-        assert_eq!(limit, Some(10));
-        assert_eq!(offset, 2);
-        assert!(!as_json);
-
-        assert!(matches!(
-            expr("INVALIDATE CONFIG app feature_flag"),
-            QueryExpr::ConfigCommand(ConfigCommand::InvalidVolatileOperation {
-                operation,
-                collection,
-                key: Some(key),
-            }) if operation == "INVALIDATE" && collection == "app" && key == "feature_flag"
-        ));
-        assert!(matches!(
-            expr("INVALIDATE TAGS [user:42, org:7] FROM sessions"),
-            QueryExpr::KvCommand(KvCommand::InvalidateTags { collection, tags })
-                if collection == "sessions" && tags == vec!["user:42".to_string(), "org:7".to_string()]
-        ));
-
-        let QueryExpr::EventsBackfill(query) =
-            expr("EVENTS BACKFILL users WHERE status = 'active' TO audit LIMIT 10")
-        else {
-            panic!("EVENTS BACKFILL should route to FrontendStatement::EventsBackfill");
-        };
-        assert_eq!(query.collection, "users");
-        assert_eq!(query.where_filter.as_deref(), Some("status = 'active'"));
-        assert_eq!(query.target_queue, "audit");
-        assert_eq!(query.limit, Some(10));
-
-        let QueryExpr::Table(query) = expr("EVENTS STATUS users LIMIT 2") else {
-            panic!("EVENTS STATUS should route through the SQL select surface");
-        };
-        assert_eq!(query.table, "red.subscriptions");
-        assert_eq!(query.limit, Some(2));
-        assert!(query.filter.is_some());
-
-        assert!(matches!(
-            expr("EVENTS BACKFILL STATUS users"),
-            QueryExpr::EventsBackfillStatus { collection } if collection == "users"
-        ));
-        assert!(parse_frontend("LIST UNKNOWN").is_err());
-        assert!(parse_frontend("EVENTS UNKNOWN").is_err());
-    }
-
-    #[test]
-    fn parse_frontend_routes_ranking_reads() {
-        assert!(matches!(
-            expr("RANK OF 42 IN page_rank"),
-            QueryExpr::RankOf(RankOfQuery { ranking, entity_id })
-                if ranking == "page_rank" && entity_id == 42
-        ));
-        assert!(matches!(
-            expr("APPROX RANK OF 7 IN page_rank"),
-            QueryExpr::ApproxRankOf(RankOfQuery { ranking, entity_id })
-                if ranking == "page_rank" && entity_id == 7
-        ));
-        assert!(matches!(
-            expr("RANK RANGE 1 TO 3 IN page_rank"),
-            QueryExpr::RankRange(RankRangeQuery { ranking, lo, hi })
-                if ranking == "page_rank" && lo == 1 && hi == 3
-        ));
-        assert!(matches!(
-            expr("ZRANK page_rank 0"),
-            QueryExpr::RankOf(RankOfQuery { ranking, entity_id })
-                if ranking == "page_rank" && entity_id == 0
-        ));
-        assert!(matches!(
-            expr("ZRANGE page_rank 0 3 WITHSCORES"),
-            QueryExpr::RankRange(RankRangeQuery { ranking, lo, hi })
-                if ranking == "page_rank" && lo == 1 && hi == 4
-        ));
-        assert!(
-            parse_frontend("RANK RANGE 3 TO 1 IN page_rank").is_err(),
-            "rank range must reject reversed bounds"
-        );
-    }
-
-    #[test]
-    fn parse_frontend_covers_multimodel_command_routing() {
-        assert!(matches!(
-            expr("GRAPH CENTRALITY ALGORITHM pagerank LIMIT 5"),
-            QueryExpr::GraphCommand(GraphCommand::Centrality {
-                algorithm,
-                limit: Some(5),
-                ..
-            }) if algorithm == "pagerank"
-        ));
-        assert!(matches!(
-            expr("SEARCH TEXT 'login failure' COLLECTION incidents LIMIT 20 FUZZY"),
-            QueryExpr::SearchCommand(SearchCommand::Text {
-                query,
-                collection: Some(collection),
-                limit: 20,
-                fuzzy: true,
-                ..
-            }) if query == "login failure" && collection == "incidents"
-        ));
-        assert!(matches!(
-            expr("ASK 'why did login fail?' USING openai LIMIT 3"),
-            QueryExpr::Ask(query)
-                if query.question == "why did login fail?"
-                    && query.provider.as_deref() == Some("openai")
-                    && query.limit == Some(3)
-        ));
-        assert!(matches!(
-            expr("QUEUE LEN tasks"),
-            QueryExpr::QueueCommand(QueueCommand::Len { queue }) if queue == "tasks"
-        ));
-        assert!(matches!(
-            expr("TREE REBALANCE forest.org DRY RUN"),
-            QueryExpr::TreeCommand(TreeCommand::Rebalance {
-                collection,
-                tree_name,
-                dry_run: true,
-            }) if collection == "forest" && tree_name == "org"
-        ));
-        assert!(matches!(
-            expr("HLL COUNT visitors"),
-            QueryExpr::ProbabilisticCommand(ProbabilisticCommand::HllCount { names })
-                if names == vec!["visitors".to_string()]
-        ));
-    }
-
-    #[test]
-    fn sql_command_round_trips_multimodel_schema_variants() {
-        macro_rules! assert_command_round_trip {
-            ($input:expr, $pattern:pat) => {{
-                let command = sql_command($input);
-                assert!(matches!(command, $pattern), "unexpected command for {}", $input);
-
-                let statement = sql_command($input).into_statement();
-                let command = statement.into_command();
-                assert!(
-                    matches!(command, $pattern),
-                    "statement round trip changed command for {}",
-                    $input
-                );
-
-                let expr = sql_command($input).into_query_expr();
-                assert!(
-                    !matches!(expr, QueryExpr::Table(TableQuery { table, .. }) if table.is_empty()),
-                    "lowering produced an empty table placeholder for {}",
-                    $input
-                );
-            }};
-        }
-
-        assert_command_round_trip!(
-            "EXPLAIN ALTER FOR CREATE TABLE users (id INT) FORMAT JSON",
-            SqlCommand::ExplainAlter(_)
-        );
-        assert_command_round_trip!("CREATE TABLE users (id INT)", SqlCommand::CreateTable(_));
-        assert_command_round_trip!("DROP TABLE IF EXISTS users", SqlCommand::DropTable(_));
-        assert_command_round_trip!(
-            "ALTER TABLE users ADD COLUMN status TEXT",
-            SqlCommand::AlterTable(_)
-        );
-        assert_command_round_trip!(
-            "CREATE INDEX idx_email ON users (email) USING HASH",
-            SqlCommand::CreateIndex(_)
-        );
-        assert_command_round_trip!(
-            "DROP INDEX IF EXISTS idx_email ON users",
-            SqlCommand::DropIndex(_)
-        );
-        assert_command_round_trip!("CREATE GRAPH identity", SqlCommand::CreateTable(_));
-        assert_command_round_trip!("CREATE DOCUMENT docs", SqlCommand::CreateTable(_));
-        assert_command_round_trip!(
-            "CREATE VECTOR embeddings DIM 4",
-            SqlCommand::CreateVector(_)
-        );
-        assert_command_round_trip!(
-            "CREATE COLLECTION turbo KIND vector.turbo DIM 3",
-            SqlCommand::CreateCollection(_)
-        );
-        assert_command_round_trip!("CREATE KV settings", SqlCommand::CreateTable(_));
-        assert_command_round_trip!("CREATE CONFIG app", SqlCommand::CreateTable(_));
-        assert_command_round_trip!(
-            "CREATE VAULT secrets WITH OWN MASTER KEY",
-            SqlCommand::CreateTable(_)
-        );
-        assert_command_round_trip!(
-            "CREATE TIMESERIES metrics RETENTION 90 d",
-            SqlCommand::CreateTimeSeries(_)
-        );
-        assert_command_round_trip!(
-            "CREATE METRIC svc.latency TYPE gauge ROLE sli",
-            SqlCommand::CreateMetric(_)
-        );
-        assert_command_round_trip!(
-            "ALTER METRIC svc.latency SET ROLE internal",
-            SqlCommand::AlterMetric(_)
-        );
-        assert_command_round_trip!(
-            "CREATE SLO svc.availability ON svc.latency TARGET 99.9 WINDOW 5 m",
-            SqlCommand::CreateSlo(_)
-        );
-        assert_command_round_trip!(
-            "CREATE QUEUE tasks MAX_SIZE 100",
-            SqlCommand::CreateQueue(_)
-        );
-        assert_command_round_trip!(
-            "ALTER QUEUE tasks SET MODE FANOUT",
-            SqlCommand::AlterQueue(_)
-        );
-        assert_command_round_trip!(
-            "CREATE TREE org IN forest ROOT LABEL root MAX_CHILDREN 4",
-            SqlCommand::CreateTree(_)
-        );
-        assert_command_round_trip!(
-            "CREATE HLL visitors PRECISION 14",
-            SqlCommand::Probabilistic(_)
-        );
-        assert_command_round_trip!(
-            "CREATE SKETCH freqs WIDTH 512 DEPTH 3",
-            SqlCommand::Probabilistic(_)
-        );
-        assert_command_round_trip!(
-            "CREATE FILTER seen CAPACITY 1024",
-            SqlCommand::Probabilistic(_)
-        );
-        assert_command_round_trip!("COPY users FROM '/tmp/u.csv'", SqlCommand::CopyFrom(_));
-        assert_command_round_trip!(
-            "CREATE VIEW active_users AS SELECT * FROM users",
-            SqlCommand::CreateView(_)
-        );
-        assert_command_round_trip!("DROP VIEW active_users", SqlCommand::DropView(_));
-        assert_command_round_trip!(
-            "REFRESH MATERIALIZED VIEW active_users",
-            SqlCommand::RefreshMaterializedView(_)
-        );
-        assert_command_round_trip!(
-            "CREATE SERVER mycsv FOREIGN DATA WRAPPER csv OPTIONS (base_path '/data')",
-            SqlCommand::CreateServer(_)
-        );
-        assert_command_round_trip!(
-            "DROP SERVER IF EXISTS mycsv CASCADE",
-            SqlCommand::DropServer(_)
-        );
-        assert_command_round_trip!(
-            "CREATE FOREIGN TABLE ext_users (id INT, name TEXT) SERVER mycsv OPTIONS (path 'users.csv')",
-            SqlCommand::CreateForeignTable(_)
-        );
-        assert_command_round_trip!(
-            "DROP FOREIGN TABLE IF EXISTS ext_users",
-            SqlCommand::DropForeignTable(_)
-        );
-    }
-
-    #[test]
-    fn sql_command_round_trips_drop_truncate_and_maintenance_variants() {
-        macro_rules! assert_command_round_trip {
-            ($input:expr, $pattern:pat) => {{
-                let command = sql_command($input);
-                assert!(
-                    matches!(command, $pattern),
-                    "unexpected command for {}",
-                    $input
-                );
-                let statement = sql_command($input).into_statement();
-                assert!(
-                    matches!(statement.into_command(), $pattern),
-                    "statement round trip changed command for {}",
-                    $input
-                );
-            }};
-        }
-
-        assert_command_round_trip!("DROP GRAPH IF EXISTS identity", SqlCommand::DropGraph(_));
-        assert_command_round_trip!(
-            "DROP VECTOR IF EXISTS embeddings",
-            SqlCommand::DropVector(_)
-        );
-        assert_command_round_trip!("DROP DOCUMENT IF EXISTS docs", SqlCommand::DropDocument(_));
-        assert_command_round_trip!("DROP KV IF EXISTS settings", SqlCommand::DropKv(_));
-        assert_command_round_trip!("DROP CONFIG IF EXISTS app", SqlCommand::DropKv(_));
-        assert_command_round_trip!("DROP VAULT IF EXISTS secrets", SqlCommand::DropKv(_));
-        assert_command_round_trip!(
-            "DROP COLLECTION IF EXISTS docs",
-            SqlCommand::DropCollection(_)
-        );
-        assert_command_round_trip!(
-            "DROP TIMESERIES IF EXISTS metrics",
-            SqlCommand::DropTimeSeries(_)
-        );
-        assert_command_round_trip!(
-            "DROP HYPERTABLE IF EXISTS metrics",
-            SqlCommand::DropTimeSeries(_)
-        );
-        assert_command_round_trip!("DROP QUEUE IF EXISTS tasks", SqlCommand::DropQueue(_));
-        assert_command_round_trip!("DROP TREE IF EXISTS org IN forest", SqlCommand::DropTree(_));
-        assert_command_round_trip!("DROP HLL IF EXISTS visitors", SqlCommand::Probabilistic(_));
-        assert_command_round_trip!("DROP SKETCH IF EXISTS freqs", SqlCommand::Probabilistic(_));
-        assert_command_round_trip!("DROP FILTER IF EXISTS seen", SqlCommand::Probabilistic(_));
-        assert_command_round_trip!(
-            "TRUNCATE VECTOR IF EXISTS embeddings",
-            SqlCommand::Truncate(_)
-        );
-        assert_command_round_trip!(
-            "COMMIT WORK",
-            SqlCommand::TransactionControl(TxnControl::Commit)
-        );
-        assert_command_round_trip!(
-            "ROLLBACK",
-            SqlCommand::TransactionControl(TxnControl::Rollback)
-        );
-        assert_command_round_trip!(
-            "SAVEPOINT before_batch",
-            SqlCommand::TransactionControl(TxnControl::Savepoint(_))
-        );
-        assert_command_round_trip!(
-            "RELEASE SAVEPOINT before_batch",
-            SqlCommand::TransactionControl(TxnControl::ReleaseSavepoint(_))
-        );
-        assert_command_round_trip!(
-            "ANALYZE users",
-            SqlCommand::Maintenance(MaintenanceCommand::Analyze { .. })
-        );
-        assert_command_round_trip!(
-            "VACUUM",
-            SqlCommand::Maintenance(MaintenanceCommand::Vacuum { .. })
-        );
-    }
-
-    #[test]
-    fn parse_sql_command_covers_show_and_error_branches() {
-        assert!(matches!(
-            sql_command("SHOW CREATE TABLE public.users"),
-            SqlCommand::Select(TableQuery { table, .. }) if table == "red.show_create"
-        ));
-        assert!(matches!(
-            sql_command("SHOW COLLECTIONS INCLUDING INTERNAL LIMIT 2"),
-            SqlCommand::Select(TableQuery { table, limit: Some(2), .. }) if table == "red.collections"
-        ));
-        assert!(matches!(
-            sql_command("SHOW QUEUES INCLUDING INTERNAL"),
-            SqlCommand::Select(TableQuery { table, filter: None, .. }) if table == "red.queues"
-        ));
-        assert!(matches!(
-            sql_command("SHOW INDICES ON users"),
-            SqlCommand::Select(TableQuery { table, filter: Some(_), .. }) if table == "red.show_indexes"
-        ));
-        assert!(matches!(
-            sql_command("SHOW POLICIES ON users WHERE action = 'SELECT'"),
-            SqlCommand::Select(TableQuery { table, filter: Some(_), .. }) if table == "red.policies"
-        ));
-        assert!(matches!(
-            sql_command("SHOW STATS 'users' WHERE rows > 0"),
-            SqlCommand::Select(TableQuery { table, filter: Some(_), .. }) if table == "red.stats"
-        ));
-        assert!(matches!(
-            sql_command("SHOW SAMPLE users"),
-            SqlCommand::Select(TableQuery { table, limit: Some(10), .. }) if table == "users"
-        ));
-        assert!(matches!(
-            sql_command("DESC public.users"),
-            SqlCommand::Select(TableQuery { table, filter: Some(_), .. }) if table == "red.describe"
-        ));
-        assert!(
-            sql_command_result("CREATE VIEW v WITH RETENTION 1 h AS SELECT * FROM users").is_err()
-        );
-        assert!(sql_command_result("CREATE TABLE bad WITH ANALYTICS (centrality)").is_err());
-        assert!(matches!(
-            sql_command("BEGIN ISOLATION LEVEL SERIALIZABLE"),
-            SqlCommand::TransactionControl(TxnControl::Begin(Some(IsolationLevel::Serializable)))
-        ));
-        assert!(sql_command_result("EVENTS BACKFILL STATUS users").is_err());
-    }
-
-    #[test]
-    fn parse_sql_command_covers_remaining_catalog_and_copy_shapes() {
-        for input in [
-            "SHOW VECTORS",
-            "SHOW DOCUMENTS",
-            "SHOW TIMESERIES",
-            "SHOW GRAPHS",
-            "SHOW CONFIGS",
-            "SHOW VAULTS",
-            "SHOW KV",
-            "SHOW SCHEMA public.users",
-        ] {
-            assert!(
-                matches!(sql_command(input), SqlCommand::Select(_)),
-                "{input}"
-            );
-        }
-
-        for input in [
-            "TRUNCATE TABLE users",
-            "TRUNCATE GRAPH identity",
-            "TRUNCATE DOCUMENT docs",
-            "TRUNCATE TIMESERIES metrics",
-            "TRUNCATE METRICS metrics",
-            "TRUNCATE KV settings",
-            "TRUNCATE QUEUE tasks",
-            "TRUNCATE COLLECTION docs",
-        ] {
-            assert!(
-                matches!(sql_command(input), SqlCommand::Truncate(_)),
-                "{input}"
-            );
-        }
-        assert!(sql_command_result("TRUNCATE UNKNOWN users").is_err());
-
-        let SqlCommand::CopyFrom(copy) = sql_command("COPY users FROM '/tmp/u.csv' WITH (HEADER)")
-        else {
-            panic!("expected COPY");
-        };
-        assert!(copy.has_header);
-        assert_eq!(copy.delimiter, None);
-
-        let SqlCommand::CopyFrom(copy) =
-            sql_command("COPY users FROM '/tmp/u.csv' WITH (HEADER = false)")
-        else {
-            panic!("expected COPY");
-        };
-        assert!(!copy.has_header);
-
-        let SqlCommand::CopyFrom(copy) =
-            sql_command("COPY users FROM '/tmp/u.csv' DELIMITER '|' HEADER")
-        else {
-            panic!("expected COPY");
-        };
-        assert_eq!(copy.delimiter, Some('|'));
-        assert!(copy.has_header);
-    }
-
-    #[test]
-    fn parse_sql_command_covers_remaining_ranking_and_event_errors() {
-        assert!(matches!(
-            expr("APPROXIMATE RANK OF 9 IN page_rank"),
-            QueryExpr::ApproxRankOf(RankOfQuery { ranking, entity_id })
-                if ranking == "page_rank" && entity_id == 9
-        ));
-        assert!(parse_frontend("APPROX OF 7 IN page_rank").is_err());
-        assert!(parse_frontend("RANK 1 IN page_rank").is_err());
-        assert!(parse_frontend("RANK RANGE 0 TO 3 IN page_rank").is_err());
-        assert!(parse_frontend("ZRANK page_rank -1").is_err());
-        assert!(parse_frontend("ZRANGE page_rank 3 1").is_err());
-
-        let QueryExpr::Table(query) = expr("EVENTS STATUS 'users' WHERE active = true") else {
-            panic!("EVENTS STATUS should accept a quoted collection");
-        };
-        assert_eq!(query.table, "red.subscriptions");
-        assert!(query.filter.is_some());
-        assert!(query.where_expr.is_some());
-
-        let QueryExpr::EventsBackfill(query) = expr("EVENTS BACKFILL users TO audit") else {
-            panic!("EVENTS BACKFILL should allow omitted filter and limit");
-        };
-        assert_eq!(query.collection, "users");
-        assert_eq!(query.where_filter, None);
-        assert_eq!(query.limit, None);
-
-        assert!(parse_frontend("EVENTS BACKFILL users WHERE TO audit").is_err());
-    }
-
-    #[test]
-    fn parse_sql_command_covers_analytics_non_goal_rejections() {
-        for head in ["ANALYTICS", "EVENT", "COHORT", "FUNNEL", "SLA", "ADAPTER"] {
-            let err = sql_command_result(&format!("CREATE {head} demo"))
-                .expect_err("analytics v0 non-goal should be rejected");
-            assert!(err.to_string().contains(&format!("CREATE {head}")), "{err}");
-        }
-    }
-
-    #[test]
-    fn parse_sql_command_covers_transaction_isolation_edges() {
-        for (input, expected) in [
-            (
-                "BEGIN ISOLATION LEVEL READ UNCOMMITTED",
-                IsolationLevel::ReadUncommitted,
-            ),
-            (
-                "BEGIN ISOLATION LEVEL READ COMMITTED",
-                IsolationLevel::ReadCommitted,
-            ),
-            (
-                "BEGIN ISOLATION LEVEL REPEATABLE READ",
-                IsolationLevel::SnapshotIsolation,
-            ),
-            (
-                "START TRANSACTION ISOLATION LEVEL SNAPSHOT",
-                IsolationLevel::SnapshotIsolation,
-            ),
-            (
-                "BEGIN ISOLATION LEVEL SERIALIZABLE",
-                IsolationLevel::Serializable,
-            ),
-        ] {
-            assert!(
-                matches!(
-                    sql_command(input),
-                    SqlCommand::TransactionControl(TxnControl::Begin(Some(level)))
-                        if level == expected
-                ),
-                "{input}"
-            );
-        }
-
-        assert!(sql_command_result("BEGIN ISOLATION LEVEL READ").is_err());
-        assert!(sql_command_result("BEGIN ISOLATION LEVEL REPEATABLE").is_err());
-        assert!(sql_command_result("BEGIN ISOLATION LEVEL CHAOS").is_err());
-        for input in [
-            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-            "START TRANSACTION READ ONLY, ISOLATION LEVEL REPEATABLE READ",
-        ] {
-            assert!(matches!(
-                sql_command(input),
-                SqlCommand::TransactionControl(TxnControl::BeginReadOnly(Some(
-                    IsolationLevel::SnapshotIsolation
-                )))
-            ));
-        }
-        assert!(matches!(
-            sql_command("BEGIN READ ONLY READ WRITE"),
-            SqlCommand::TransactionControl(TxnControl::Begin(None))
-        ));
-        assert!(sql_command_result("BEGIN READ ONLY,").is_err());
-    }
-
-    #[test]
-    fn parse_sql_command_covers_vcs_working_set_verbs() {
-        assert!(matches!(
-            sql_command("CHECKPOINT 'initial import' AUTHOR 'Ada <ada@reddb.io>'"),
-            SqlCommand::Vcs(VcsCommand::Checkpoint { .. })
-        ));
-        assert!(matches!(
-            sql_command("CHECKOUT main"),
-            SqlCommand::Vcs(VcsCommand::Checkout { .. })
-        ));
-        assert!(matches!(
-            sql_command("RESET HARD TO abc123"),
-            SqlCommand::Vcs(VcsCommand::Reset {
-                mode: VcsResetMode::Hard,
-                ..
-            })
-        ));
-        assert!(matches!(
-            sql_command("MERGE 'feature'"),
-            SqlCommand::Vcs(VcsCommand::Merge { .. })
-        ));
-        assert!(matches!(
-            sql_command("CHERRY PICK 'abc123'"),
-            SqlCommand::Vcs(VcsCommand::CherryPick { .. })
-        ));
-        assert!(matches!(
-            sql_command("REVERT 'abc123'"),
-            SqlCommand::Vcs(VcsCommand::Revert { .. })
-        ));
-        assert!(matches!(
-            sql_command("RESOLVE CONFLICT 'orders/1' USING THEIRS"),
-            SqlCommand::Vcs(VcsCommand::ResolveConflict {
-                resolution: VcsConflictResolution::Theirs,
-                ..
-            })
-        ));
-        assert!(matches!(
-            sql_command("RESET TENANT"),
-            SqlCommand::SetTenant(None)
-        ));
-    }
-
-    #[test]
-    fn parse_sql_command_covers_store_fork_promotion() {
-        let SqlCommand::PromoteFork(query) = sql_command("PROMOTE FORK exp") else {
-            panic!("PROMOTE FORK should parse as a store fork promotion");
-        };
-        assert_eq!(query.name, "exp");
-    }
-
-    #[test]
-    fn parse_sql_command_covers_iam_and_hypertable_dispatch_edges() {
-        assert!(matches!(
-            expr("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'"),
-            QueryExpr::CreateTimeSeries(query)
-                if query.name == "metrics" && query.hypertable.is_some()
-        ));
-        assert!(sql_command_result("CREATE OR TABLE bad (id INT)").is_err());
-        assert!(sql_command_result("DROP MATERIALIZED TABLE bad").is_err());
-
-        assert!(matches!(
-            expr("ATTACH POLICY 'readonly' TO USER tenant1.alice"),
-            QueryExpr::AttachPolicy { policy_id, .. } if policy_id == "readonly"
-        ));
-        assert!(matches!(
-            expr("DETACH POLICY 'readonly' FROM GROUP analysts"),
-            QueryExpr::DetachPolicy { policy_id, .. } if policy_id == "readonly"
-        ));
-        assert!(matches!(
-            expr("SHOW POLICIES FOR USER alice"),
-            QueryExpr::ShowPolicies { filter: Some(_) }
-        ));
-        assert!(matches!(
-            expr("SHOW EFFECTIVE PERMISSIONS FOR alice"),
-            QueryExpr::ShowEffectivePermissions { resource: None, .. }
-        ));
-        assert!(matches!(
-            expr("SIMULATE alice ACTION 'iam:PassRole' ON TABLE:public.orders"),
-            QueryExpr::SimulatePolicy { action, .. } if action == "iam:PassRole"
-        ));
-        assert!(matches!(
-            expr("LINT POLICY JSON '{\"Statement\":[]}'"),
-            QueryExpr::LintPolicy { .. }
-        ));
-        assert!(matches!(
-            expr("MIGRATE POLICY MODE TO 'policy_only' DRY RUN"),
-            QueryExpr::MigratePolicyMode {
-                target,
-                dry_run: true,
-            } if target == "policy_only"
-        ));
-        assert!(parse_frontend("MIGRATE OTHER").is_err());
-    }
-
-    #[test]
-    fn parse_frontend_rejects_trailing_tokens() {
-        let err = parse_frontend("SET TENANT 'acme' junk")
-            .expect_err("parse_frontend should reject trailing tokens");
-        assert!(
-            err.to_string().contains("Unexpected token after query"),
-            "{err}"
-        );
-    }
-}
-
 fn add_table_filter(query: &mut TableQuery, filter: Filter) {
     let combined = match query.filter.take() {
         Some(existing) => existing.and(filter),
@@ -1423,6 +226,28 @@ fn add_table_filter(query: &mut TableQuery, filter: Filter) {
     };
     query.where_expr = Some(filter_to_expr(&combined));
     query.filter = Some(combined);
+}
+
+fn append_table_filter_and_expr(query: &mut TableQuery, filter: Filter) {
+    let expr = filter_to_expr(&filter);
+    query.where_expr = Some(match query.where_expr.take() {
+        Some(existing) => Expr::binop(BinOp::And, existing, expr),
+        None => expr,
+    });
+    query.filter = Some(match query.filter.take() {
+        Some(existing) => existing.and(filter),
+        None => filter,
+    });
+}
+
+fn filtered_catalog_table(table: &str, column: &str, value: String) -> TableQuery {
+    let mut query = TableQuery::new(table);
+    query.filter = Some(Filter::compare(
+        FieldRef::column("", column),
+        CompareOp::Eq,
+        Value::text(value),
+    ));
+    query
 }
 
 fn parse_show_collections_by_model(
@@ -1545,165 +370,125 @@ pub enum SqlAdminCommand {
     DropFork(DropForkQuery),
 }
 
-impl SqlStatement {
-    pub fn into_command(self) -> SqlCommand {
-        match self {
-            SqlStatement::Query(SqlQuery::Select(query)) => SqlCommand::Select(query),
-            SqlStatement::Query(SqlQuery::Join(query)) => SqlCommand::Join(query),
-            SqlStatement::Mutation(SqlMutation::Insert(query)) => SqlCommand::Insert(query),
-            SqlStatement::Mutation(SqlMutation::Update(query)) => SqlCommand::Update(query),
-            SqlStatement::Mutation(SqlMutation::Delete(query)) => SqlCommand::Delete(query),
-            SqlStatement::Schema(SqlSchemaCommand::ExplainAlter(query)) => {
-                SqlCommand::ExplainAlter(query)
+macro_rules! impl_sql_command_conversions {
+    (
+        tuple {
+            $( $outer:ident :: $inner:ident :: $var:ident => $qvar:ident ),* $(,)?
+        }
+        struct_admin {
+            $( $svar:ident { $( $field:ident ),* } ),* $(,)?
+        }
+    ) => {
+        impl SqlStatement {
+            pub fn into_command(self) -> SqlCommand {
+                match self {
+                    $( SqlStatement::$outer($inner::$var(v)) => SqlCommand::$var(v), )*
+                    $( SqlStatement::Admin(SqlAdminCommand::$svar { $( $field ),* }) => SqlCommand::$svar { $( $field ),* }, )*
+                    SqlStatement::Admin(SqlAdminCommand::ShowTenant) => SqlCommand::ShowTenant,
+                    SqlStatement::Admin(SqlAdminCommand::IamPolicy(e)) => SqlCommand::IamPolicy(e),
+                }
             }
-            SqlStatement::Schema(SqlSchemaCommand::CreateTable(query)) => {
-                SqlCommand::CreateTable(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::CreateCollection(query)) => {
-                SqlCommand::CreateCollection(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::CreateVector(query)) => {
-                SqlCommand::CreateVector(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::DropTable(query)) => {
-                SqlCommand::DropTable(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::DropGraph(query)) => {
-                SqlCommand::DropGraph(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::DropVector(query)) => {
-                SqlCommand::DropVector(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::DropDocument(query)) => {
-                SqlCommand::DropDocument(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::DropKv(query)) => SqlCommand::DropKv(query),
-            SqlStatement::Schema(SqlSchemaCommand::DropCollection(query)) => {
-                SqlCommand::DropCollection(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::Truncate(query)) => SqlCommand::Truncate(query),
-            SqlStatement::Schema(SqlSchemaCommand::AlterTable(query)) => {
-                SqlCommand::AlterTable(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::CreateVcsRef(query)) => {
-                SqlCommand::CreateVcsRef(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::DropVcsRef(query)) => {
-                SqlCommand::DropVcsRef(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::CreateIndex(query)) => {
-                SqlCommand::CreateIndex(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::DropIndex(query)) => {
-                SqlCommand::DropIndex(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::CreateTimeSeries(query)) => {
-                SqlCommand::CreateTimeSeries(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::CreateMetric(query)) => {
-                SqlCommand::CreateMetric(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::AlterMetric(query)) => {
-                SqlCommand::AlterMetric(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::CreateSlo(query)) => {
-                SqlCommand::CreateSlo(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::DropTimeSeries(query)) => {
-                SqlCommand::DropTimeSeries(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::CreateQueue(query)) => {
-                SqlCommand::CreateQueue(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::AlterQueue(query)) => {
-                SqlCommand::AlterQueue(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::DropQueue(query)) => {
-                SqlCommand::DropQueue(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::CreateTree(query)) => {
-                SqlCommand::CreateTree(query)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::DropTree(query)) => SqlCommand::DropTree(query),
-            SqlStatement::Schema(SqlSchemaCommand::Probabilistic(command)) => {
-                SqlCommand::Probabilistic(command)
-            }
-            SqlStatement::Admin(SqlAdminCommand::SetConfig { key, value }) => {
-                SqlCommand::SetConfig { key, value }
-            }
-            SqlStatement::Admin(SqlAdminCommand::ShowConfig { prefix, as_json }) => {
-                SqlCommand::ShowConfig { prefix, as_json }
-            }
-            SqlStatement::Admin(SqlAdminCommand::Scrub { background, budget }) => {
-                SqlCommand::Scrub { background, budget }
-            }
-            SqlStatement::Admin(SqlAdminCommand::SetSecret { key, value }) => {
-                SqlCommand::SetSecret { key, value }
-            }
-            SqlStatement::Admin(SqlAdminCommand::DeleteSecret { key }) => {
-                SqlCommand::DeleteSecret { key }
-            }
-            SqlStatement::Admin(SqlAdminCommand::ShowSecrets { prefix }) => {
-                SqlCommand::ShowSecrets { prefix }
-            }
-            SqlStatement::Admin(SqlAdminCommand::SetKv { key, value }) => {
-                SqlCommand::SetKv { key, value }
-            }
-            SqlStatement::Admin(SqlAdminCommand::DeleteKv { key }) => SqlCommand::DeleteKv { key },
-            SqlStatement::Admin(SqlAdminCommand::SetTenant(value)) => SqlCommand::SetTenant(value),
-            SqlStatement::Admin(SqlAdminCommand::ShowTenant) => SqlCommand::ShowTenant,
-            SqlStatement::Admin(SqlAdminCommand::TransactionControl(ctl)) => {
-                SqlCommand::TransactionControl(ctl)
-            }
-            SqlStatement::Admin(SqlAdminCommand::Maintenance(cmd)) => SqlCommand::Maintenance(cmd),
-            SqlStatement::Admin(SqlAdminCommand::Vcs(cmd)) => SqlCommand::Vcs(cmd),
-            SqlStatement::Admin(SqlAdminCommand::ForkStore(q)) => SqlCommand::ForkStore(q),
-            SqlStatement::Admin(SqlAdminCommand::PromoteFork(q)) => SqlCommand::PromoteFork(q),
-            SqlStatement::Admin(SqlAdminCommand::DropFork(q)) => SqlCommand::DropFork(q),
-            SqlStatement::Schema(SqlSchemaCommand::CreateSchema(q)) => SqlCommand::CreateSchema(q),
-            SqlStatement::Schema(SqlSchemaCommand::DropSchema(q)) => SqlCommand::DropSchema(q),
-            SqlStatement::Schema(SqlSchemaCommand::CreateSequence(q)) => {
-                SqlCommand::CreateSequence(q)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::DropSequence(q)) => SqlCommand::DropSequence(q),
-            SqlStatement::Schema(SqlSchemaCommand::CopyFrom(q)) => SqlCommand::CopyFrom(q),
-            SqlStatement::Schema(SqlSchemaCommand::CreateView(q)) => SqlCommand::CreateView(q),
-            SqlStatement::Schema(SqlSchemaCommand::DropView(q)) => SqlCommand::DropView(q),
-            SqlStatement::Schema(SqlSchemaCommand::RefreshMaterializedView(q)) => {
-                SqlCommand::RefreshMaterializedView(q)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::CreatePolicy(q)) => SqlCommand::CreatePolicy(q),
-            SqlStatement::Schema(SqlSchemaCommand::DropPolicy(q)) => SqlCommand::DropPolicy(q),
-            SqlStatement::Schema(SqlSchemaCommand::CreateServer(q)) => SqlCommand::CreateServer(q),
-            SqlStatement::Schema(SqlSchemaCommand::DropServer(q)) => SqlCommand::DropServer(q),
-            SqlStatement::Schema(SqlSchemaCommand::CreateForeignTable(q)) => {
-                SqlCommand::CreateForeignTable(q)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::DropForeignTable(q)) => {
-                SqlCommand::DropForeignTable(q)
-            }
-            SqlStatement::Admin(SqlAdminCommand::Grant(s)) => SqlCommand::Grant(s),
-            SqlStatement::Admin(SqlAdminCommand::Revoke(s)) => SqlCommand::Revoke(s),
-            SqlStatement::Admin(SqlAdminCommand::AlterUser(s)) => SqlCommand::AlterUser(s),
-            SqlStatement::Admin(SqlAdminCommand::CreateUser(s)) => SqlCommand::CreateUser(s),
-            SqlStatement::Admin(SqlAdminCommand::IamPolicy(e)) => SqlCommand::IamPolicy(e),
-            SqlStatement::Schema(SqlSchemaCommand::CreateMigration(q)) => {
-                SqlCommand::CreateMigration(q)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::ApplyMigration(q)) => {
-                SqlCommand::ApplyMigration(q)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::RollbackMigration(q)) => {
-                SqlCommand::RollbackMigration(q)
-            }
-            SqlStatement::Schema(SqlSchemaCommand::ExplainMigration(q)) => {
-                SqlCommand::ExplainMigration(q)
+
+            pub fn into_query_expr(self) -> QueryExpr {
+                self.into_command().into_query_expr()
             }
         }
-    }
 
-    pub fn into_query_expr(self) -> QueryExpr {
-        self.into_command().into_query_expr()
+        impl SqlCommand {
+            pub fn into_query_expr(self) -> QueryExpr {
+                match self {
+                    $( SqlCommand::$var(v) => QueryExpr::$qvar(v), )*
+                    $( SqlCommand::$svar { $( $field ),* } => QueryExpr::$svar { $( $field ),* }, )*
+                    SqlCommand::ShowTenant => QueryExpr::ShowTenant,
+                    SqlCommand::IamPolicy(e) => e,
+                }
+            }
+
+            pub fn into_statement(self) -> SqlStatement {
+                match self {
+                    $( SqlCommand::$var(v) => SqlStatement::$outer($inner::$var(v)), )*
+                    $( SqlCommand::$svar { $( $field ),* } => SqlStatement::Admin(SqlAdminCommand::$svar { $( $field ),* }), )*
+                    SqlCommand::ShowTenant => SqlStatement::Admin(SqlAdminCommand::ShowTenant),
+                    SqlCommand::IamPolicy(e) => SqlStatement::Admin(SqlAdminCommand::IamPolicy(e)),
+                }
+            }
+        }
+    };
+}
+
+impl_sql_command_conversions! {
+    tuple {
+        Query::SqlQuery::Select => Table,
+        Query::SqlQuery::Join => Join,
+        Mutation::SqlMutation::Insert => Insert,
+        Mutation::SqlMutation::Update => Update,
+        Mutation::SqlMutation::Delete => Delete,
+        Schema::SqlSchemaCommand::ExplainAlter => ExplainAlter,
+        Schema::SqlSchemaCommand::CreateTable => CreateTable,
+        Schema::SqlSchemaCommand::CreateCollection => CreateCollection,
+        Schema::SqlSchemaCommand::CreateVector => CreateVector,
+        Schema::SqlSchemaCommand::DropTable => DropTable,
+        Schema::SqlSchemaCommand::DropGraph => DropGraph,
+        Schema::SqlSchemaCommand::DropVector => DropVector,
+        Schema::SqlSchemaCommand::DropDocument => DropDocument,
+        Schema::SqlSchemaCommand::DropKv => DropKv,
+        Schema::SqlSchemaCommand::DropCollection => DropCollection,
+        Schema::SqlSchemaCommand::Truncate => Truncate,
+        Schema::SqlSchemaCommand::AlterTable => AlterTable,
+        Schema::SqlSchemaCommand::CreateVcsRef => CreateVcsRef,
+        Schema::SqlSchemaCommand::DropVcsRef => DropVcsRef,
+        Schema::SqlSchemaCommand::CreateIndex => CreateIndex,
+        Schema::SqlSchemaCommand::DropIndex => DropIndex,
+        Schema::SqlSchemaCommand::CreateTimeSeries => CreateTimeSeries,
+        Schema::SqlSchemaCommand::CreateMetric => CreateMetric,
+        Schema::SqlSchemaCommand::AlterMetric => AlterMetric,
+        Schema::SqlSchemaCommand::CreateSlo => CreateSlo,
+        Schema::SqlSchemaCommand::DropTimeSeries => DropTimeSeries,
+        Schema::SqlSchemaCommand::CreateQueue => CreateQueue,
+        Schema::SqlSchemaCommand::AlterQueue => AlterQueue,
+        Schema::SqlSchemaCommand::DropQueue => DropQueue,
+        Schema::SqlSchemaCommand::CreateTree => CreateTree,
+        Schema::SqlSchemaCommand::DropTree => DropTree,
+        Schema::SqlSchemaCommand::Probabilistic => ProbabilisticCommand,
+        Schema::SqlSchemaCommand::CreateSchema => CreateSchema,
+        Schema::SqlSchemaCommand::DropSchema => DropSchema,
+        Schema::SqlSchemaCommand::CreateSequence => CreateSequence,
+        Schema::SqlSchemaCommand::DropSequence => DropSequence,
+        Schema::SqlSchemaCommand::CopyFrom => CopyFrom,
+        Schema::SqlSchemaCommand::CreateView => CreateView,
+        Schema::SqlSchemaCommand::DropView => DropView,
+        Schema::SqlSchemaCommand::RefreshMaterializedView => RefreshMaterializedView,
+        Schema::SqlSchemaCommand::CreatePolicy => CreatePolicy,
+        Schema::SqlSchemaCommand::DropPolicy => DropPolicy,
+        Schema::SqlSchemaCommand::CreateServer => CreateServer,
+        Schema::SqlSchemaCommand::DropServer => DropServer,
+        Schema::SqlSchemaCommand::CreateForeignTable => CreateForeignTable,
+        Schema::SqlSchemaCommand::DropForeignTable => DropForeignTable,
+        Schema::SqlSchemaCommand::CreateMigration => CreateMigration,
+        Schema::SqlSchemaCommand::ApplyMigration => ApplyMigration,
+        Schema::SqlSchemaCommand::RollbackMigration => RollbackMigration,
+        Schema::SqlSchemaCommand::ExplainMigration => ExplainMigration,
+        Admin::SqlAdminCommand::SetTenant => SetTenant,
+        Admin::SqlAdminCommand::TransactionControl => TransactionControl,
+        Admin::SqlAdminCommand::Maintenance => MaintenanceCommand,
+        Admin::SqlAdminCommand::Vcs => VcsCommand,
+        Admin::SqlAdminCommand::ForkStore => ForkStore,
+        Admin::SqlAdminCommand::PromoteFork => PromoteFork,
+        Admin::SqlAdminCommand::DropFork => DropFork,
+        Admin::SqlAdminCommand::Grant => Grant,
+        Admin::SqlAdminCommand::Revoke => Revoke,
+        Admin::SqlAdminCommand::AlterUser => AlterUser,
+        Admin::SqlAdminCommand::CreateUser => CreateUser,
+    }
+    struct_admin {
+        SetConfig { key, value },
+        ShowConfig { prefix, as_json },
+        Scrub { background, budget },
+        SetSecret { key, value },
+        DeleteSecret { key },
+        ShowSecrets { prefix },
+        SetKv { key, value },
+        DeleteKv { key },
     }
 }
 
@@ -1764,241 +549,103 @@ fn is_vcs_command_head(name: &str) -> bool {
     // dispatched by a dedicated arm that peeks for the CONFLICT keyword.
 }
 
-impl SqlCommand {
-    pub fn into_query_expr(self) -> QueryExpr {
-        match self {
-            SqlCommand::Select(query) => QueryExpr::Table(query),
-            SqlCommand::Join(query) => QueryExpr::Join(query),
-            SqlCommand::Insert(query) => QueryExpr::Insert(query),
-            SqlCommand::Update(query) => QueryExpr::Update(query),
-            SqlCommand::Delete(query) => QueryExpr::Delete(query),
-            SqlCommand::ExplainAlter(query) => QueryExpr::ExplainAlter(query),
-            SqlCommand::CreateTable(query) => QueryExpr::CreateTable(query),
-            SqlCommand::CreateCollection(query) => QueryExpr::CreateCollection(query),
-            SqlCommand::CreateVector(query) => QueryExpr::CreateVector(query),
-            SqlCommand::DropTable(query) => QueryExpr::DropTable(query),
-            SqlCommand::DropGraph(query) => QueryExpr::DropGraph(query),
-            SqlCommand::DropVector(query) => QueryExpr::DropVector(query),
-            SqlCommand::DropDocument(query) => QueryExpr::DropDocument(query),
-            SqlCommand::DropKv(query) => QueryExpr::DropKv(query),
-            SqlCommand::DropCollection(query) => QueryExpr::DropCollection(query),
-            SqlCommand::Truncate(query) => QueryExpr::Truncate(query),
-            SqlCommand::AlterTable(query) => QueryExpr::AlterTable(query),
-            SqlCommand::CreateVcsRef(query) => QueryExpr::CreateVcsRef(query),
-            SqlCommand::DropVcsRef(query) => QueryExpr::DropVcsRef(query),
-            SqlCommand::CreateIndex(query) => QueryExpr::CreateIndex(query),
-            SqlCommand::DropIndex(query) => QueryExpr::DropIndex(query),
-            SqlCommand::CreateTimeSeries(query) => QueryExpr::CreateTimeSeries(query),
-            SqlCommand::CreateMetric(query) => QueryExpr::CreateMetric(query),
-            SqlCommand::AlterMetric(query) => QueryExpr::AlterMetric(query),
-            SqlCommand::CreateSlo(query) => QueryExpr::CreateSlo(query),
-            SqlCommand::DropTimeSeries(query) => QueryExpr::DropTimeSeries(query),
-            SqlCommand::CreateQueue(query) => QueryExpr::CreateQueue(query),
-            SqlCommand::AlterQueue(query) => QueryExpr::AlterQueue(query),
-            SqlCommand::DropQueue(query) => QueryExpr::DropQueue(query),
-            SqlCommand::CreateTree(query) => QueryExpr::CreateTree(query),
-            SqlCommand::DropTree(query) => QueryExpr::DropTree(query),
-            SqlCommand::Probabilistic(command) => QueryExpr::ProbabilisticCommand(command),
-            SqlCommand::SetConfig { key, value } => QueryExpr::SetConfig { key, value },
-            SqlCommand::ShowConfig { prefix, as_json } => QueryExpr::ShowConfig { prefix, as_json },
-            SqlCommand::Scrub { background, budget } => QueryExpr::Scrub { background, budget },
-            SqlCommand::SetSecret { key, value } => QueryExpr::SetSecret { key, value },
-            SqlCommand::DeleteSecret { key } => QueryExpr::DeleteSecret { key },
-            SqlCommand::ShowSecrets { prefix } => QueryExpr::ShowSecrets { prefix },
-            SqlCommand::SetKv { key, value } => QueryExpr::SetKv { key, value },
-            SqlCommand::DeleteKv { key } => QueryExpr::DeleteKv { key },
-            SqlCommand::SetTenant(value) => QueryExpr::SetTenant(value),
-            SqlCommand::ShowTenant => QueryExpr::ShowTenant,
-            SqlCommand::TransactionControl(ctl) => QueryExpr::TransactionControl(ctl),
-            SqlCommand::Maintenance(cmd) => QueryExpr::MaintenanceCommand(cmd),
-            SqlCommand::Vcs(cmd) => QueryExpr::VcsCommand(cmd),
-            SqlCommand::ForkStore(q) => QueryExpr::ForkStore(q),
-            SqlCommand::PromoteFork(q) => QueryExpr::PromoteFork(q),
-            SqlCommand::DropFork(q) => QueryExpr::DropFork(q),
-            SqlCommand::CreateSchema(q) => QueryExpr::CreateSchema(q),
-            SqlCommand::DropSchema(q) => QueryExpr::DropSchema(q),
-            SqlCommand::CreateSequence(q) => QueryExpr::CreateSequence(q),
-            SqlCommand::DropSequence(q) => QueryExpr::DropSequence(q),
-            SqlCommand::CopyFrom(q) => QueryExpr::CopyFrom(q),
-            SqlCommand::CreateView(q) => QueryExpr::CreateView(q),
-            SqlCommand::DropView(q) => QueryExpr::DropView(q),
-            SqlCommand::RefreshMaterializedView(q) => QueryExpr::RefreshMaterializedView(q),
-            SqlCommand::CreatePolicy(q) => QueryExpr::CreatePolicy(q),
-            SqlCommand::DropPolicy(q) => QueryExpr::DropPolicy(q),
-            SqlCommand::CreateServer(q) => QueryExpr::CreateServer(q),
-            SqlCommand::DropServer(q) => QueryExpr::DropServer(q),
-            SqlCommand::CreateForeignTable(q) => QueryExpr::CreateForeignTable(q),
-            SqlCommand::DropForeignTable(q) => QueryExpr::DropForeignTable(q),
-            SqlCommand::Grant(s) => QueryExpr::Grant(s),
-            SqlCommand::Revoke(s) => QueryExpr::Revoke(s),
-            SqlCommand::AlterUser(s) => QueryExpr::AlterUser(s),
-            SqlCommand::CreateUser(s) => QueryExpr::CreateUser(s),
-            SqlCommand::IamPolicy(e) => e,
-            SqlCommand::CreateMigration(q) => QueryExpr::CreateMigration(q),
-            SqlCommand::ApplyMigration(q) => QueryExpr::ApplyMigration(q),
-            SqlCommand::RollbackMigration(q) => QueryExpr::RollbackMigration(q),
-            SqlCommand::ExplainMigration(q) => QueryExpr::ExplainMigration(q),
-        }
-    }
+fn is_sql_frontend_ident(name: &str) -> bool {
+    is_vcs_command_head(name)
+        || [
+            "SHOW", "SCRUB", "RESET", "FORK", "PROMOTE", "DESCRIBE", "DESC", "GRANT", "REVOKE",
+            "SIMULATE", "LINT", "MIGRATE", "APPLY",
+        ]
+        .iter()
+        .any(|kw| name.eq_ignore_ascii_case(kw))
+}
 
-    pub fn into_statement(self) -> SqlStatement {
-        match self {
-            SqlCommand::Select(query) => SqlStatement::Query(SqlQuery::Select(query)),
-            SqlCommand::Join(query) => SqlStatement::Query(SqlQuery::Join(query)),
-            SqlCommand::Insert(query) => SqlStatement::Mutation(SqlMutation::Insert(query)),
-            SqlCommand::Update(query) => SqlStatement::Mutation(SqlMutation::Update(query)),
-            SqlCommand::Delete(query) => SqlStatement::Mutation(SqlMutation::Delete(query)),
-            SqlCommand::ExplainAlter(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::ExplainAlter(query))
-            }
-            SqlCommand::CreateTable(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::CreateTable(query))
-            }
-            SqlCommand::CreateCollection(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::CreateCollection(query))
-            }
-            SqlCommand::CreateVector(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::CreateVector(query))
-            }
-            SqlCommand::DropTable(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::DropTable(query))
-            }
-            SqlCommand::DropGraph(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::DropGraph(query))
-            }
-            SqlCommand::DropVector(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::DropVector(query))
-            }
-            SqlCommand::DropDocument(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::DropDocument(query))
-            }
-            SqlCommand::DropKv(query) => SqlStatement::Schema(SqlSchemaCommand::DropKv(query)),
-            SqlCommand::DropCollection(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::DropCollection(query))
-            }
-            SqlCommand::Truncate(query) => SqlStatement::Schema(SqlSchemaCommand::Truncate(query)),
-            SqlCommand::AlterTable(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::AlterTable(query))
-            }
-            SqlCommand::CreateVcsRef(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::CreateVcsRef(query))
-            }
-            SqlCommand::DropVcsRef(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::DropVcsRef(query))
-            }
-            SqlCommand::CreateIndex(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::CreateIndex(query))
-            }
-            SqlCommand::DropIndex(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::DropIndex(query))
-            }
-            SqlCommand::CreateTimeSeries(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::CreateTimeSeries(query))
-            }
-            SqlCommand::CreateMetric(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::CreateMetric(query))
-            }
-            SqlCommand::AlterMetric(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::AlterMetric(query))
-            }
-            SqlCommand::CreateSlo(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::CreateSlo(query))
-            }
-            SqlCommand::DropTimeSeries(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::DropTimeSeries(query))
-            }
-            SqlCommand::CreateQueue(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::CreateQueue(query))
-            }
-            SqlCommand::AlterQueue(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::AlterQueue(query))
-            }
-            SqlCommand::DropQueue(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::DropQueue(query))
-            }
-            SqlCommand::CreateTree(query) => {
-                SqlStatement::Schema(SqlSchemaCommand::CreateTree(query))
-            }
-            SqlCommand::DropTree(query) => SqlStatement::Schema(SqlSchemaCommand::DropTree(query)),
-            SqlCommand::Probabilistic(command) => {
-                SqlStatement::Schema(SqlSchemaCommand::Probabilistic(command))
-            }
-            SqlCommand::SetConfig { key, value } => {
-                SqlStatement::Admin(SqlAdminCommand::SetConfig { key, value })
-            }
-            SqlCommand::ShowConfig { prefix, as_json } => {
-                SqlStatement::Admin(SqlAdminCommand::ShowConfig { prefix, as_json })
-            }
-            SqlCommand::Scrub { background, budget } => {
-                SqlStatement::Admin(SqlAdminCommand::Scrub { background, budget })
-            }
-            SqlCommand::SetSecret { key, value } => {
-                SqlStatement::Admin(SqlAdminCommand::SetSecret { key, value })
-            }
-            SqlCommand::DeleteSecret { key } => {
-                SqlStatement::Admin(SqlAdminCommand::DeleteSecret { key })
-            }
-            SqlCommand::ShowSecrets { prefix } => {
-                SqlStatement::Admin(SqlAdminCommand::ShowSecrets { prefix })
-            }
-            SqlCommand::SetKv { key, value } => {
-                SqlStatement::Admin(SqlAdminCommand::SetKv { key, value })
-            }
-            SqlCommand::DeleteKv { key } => SqlStatement::Admin(SqlAdminCommand::DeleteKv { key }),
-            SqlCommand::SetTenant(value) => SqlStatement::Admin(SqlAdminCommand::SetTenant(value)),
-            SqlCommand::ShowTenant => SqlStatement::Admin(SqlAdminCommand::ShowTenant),
-            SqlCommand::TransactionControl(ctl) => {
-                SqlStatement::Admin(SqlAdminCommand::TransactionControl(ctl))
-            }
-            SqlCommand::Maintenance(cmd) => SqlStatement::Admin(SqlAdminCommand::Maintenance(cmd)),
-            SqlCommand::Vcs(cmd) => SqlStatement::Admin(SqlAdminCommand::Vcs(cmd)),
-            SqlCommand::ForkStore(q) => SqlStatement::Admin(SqlAdminCommand::ForkStore(q)),
-            SqlCommand::PromoteFork(q) => SqlStatement::Admin(SqlAdminCommand::PromoteFork(q)),
-            SqlCommand::DropFork(q) => SqlStatement::Admin(SqlAdminCommand::DropFork(q)),
-            SqlCommand::CreateSchema(q) => SqlStatement::Schema(SqlSchemaCommand::CreateSchema(q)),
-            SqlCommand::DropSchema(q) => SqlStatement::Schema(SqlSchemaCommand::DropSchema(q)),
-            SqlCommand::CreateSequence(q) => {
-                SqlStatement::Schema(SqlSchemaCommand::CreateSequence(q))
-            }
-            SqlCommand::DropSequence(q) => SqlStatement::Schema(SqlSchemaCommand::DropSequence(q)),
-            SqlCommand::CopyFrom(q) => SqlStatement::Schema(SqlSchemaCommand::CopyFrom(q)),
-            SqlCommand::CreateView(q) => SqlStatement::Schema(SqlSchemaCommand::CreateView(q)),
-            SqlCommand::DropView(q) => SqlStatement::Schema(SqlSchemaCommand::DropView(q)),
-            SqlCommand::RefreshMaterializedView(q) => {
-                SqlStatement::Schema(SqlSchemaCommand::RefreshMaterializedView(q))
-            }
-            SqlCommand::CreatePolicy(q) => SqlStatement::Schema(SqlSchemaCommand::CreatePolicy(q)),
-            SqlCommand::DropPolicy(q) => SqlStatement::Schema(SqlSchemaCommand::DropPolicy(q)),
-            SqlCommand::CreateServer(q) => SqlStatement::Schema(SqlSchemaCommand::CreateServer(q)),
-            SqlCommand::DropServer(q) => SqlStatement::Schema(SqlSchemaCommand::DropServer(q)),
-            SqlCommand::CreateForeignTable(q) => {
-                SqlStatement::Schema(SqlSchemaCommand::CreateForeignTable(q))
-            }
-            SqlCommand::DropForeignTable(q) => {
-                SqlStatement::Schema(SqlSchemaCommand::DropForeignTable(q))
-            }
-            SqlCommand::Grant(s) => SqlStatement::Admin(SqlAdminCommand::Grant(s)),
-            SqlCommand::Revoke(s) => SqlStatement::Admin(SqlAdminCommand::Revoke(s)),
-            SqlCommand::AlterUser(s) => SqlStatement::Admin(SqlAdminCommand::AlterUser(s)),
-            SqlCommand::CreateUser(s) => SqlStatement::Admin(SqlAdminCommand::CreateUser(s)),
-            SqlCommand::IamPolicy(e) => SqlStatement::Admin(SqlAdminCommand::IamPolicy(e)),
-            SqlCommand::CreateMigration(q) => {
-                SqlStatement::Schema(SqlSchemaCommand::CreateMigration(q))
-            }
-            SqlCommand::ApplyMigration(q) => {
-                SqlStatement::Schema(SqlSchemaCommand::ApplyMigration(q))
-            }
-            SqlCommand::RollbackMigration(q) => {
-                SqlStatement::Schema(SqlSchemaCommand::RollbackMigration(q))
-            }
-            SqlCommand::ExplainMigration(q) => {
-                SqlStatement::Schema(SqlSchemaCommand::ExplainMigration(q))
-            }
+macro_rules! expect_query {
+    ($self:expr, $call:expr, $label:expr, $( $pat:pat => $out:expr ),+ $(,)?) => {
+        match $call? {
+            $( $pat => Ok($out), )+
+            other => Err($self.unexpected_kind($label, &other)),
         }
-    }
+    };
 }
 
 impl<'a> Parser<'a> {
+    #[cold]
+    #[inline(never)]
+    fn unexpected_kind(&self, label: &str, other: &QueryExpr) -> ParseError {
+        ParseError::new(format!("internal: {label} {other:?}"), self.position())
+    }
+
+    fn expect_kw_ci(&mut self, kw: &'static str) -> Result<(), ParseError> {
+        if self.consume_ident_ci(kw)? {
+            Ok(())
+        } else {
+            Err(ParseError::expected(vec![kw], self.peek(), self.position()))
+        }
+    }
+
+    fn optional_ident_or_string(&mut self) -> Result<Option<String>, ParseError> {
+        match self.peek().clone() {
+            Token::Ident(name) | Token::String(name) => {
+                self.advance()?;
+                Ok(Some(name))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn parse_including_internal(&mut self) -> Result<bool, ParseError> {
+        if self.consume_ident_ci("INCLUDING")? {
+            self.expect_kw_ci("INTERNAL")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn parse_events_status_table(&mut self) -> Result<TableQuery, ParseError> {
+        let mut query = TableQuery::new("red.subscriptions");
+        let collection = self.optional_ident_or_string()?;
+        self.parse_table_clauses(&mut query)?;
+        if let Some(collection) = collection {
+            append_table_filter_and_expr(
+                &mut query,
+                Filter::compare(
+                    FieldRef::column("red.subscriptions", "collection"),
+                    CompareOp::Eq,
+                    Value::text(collection),
+                ),
+            );
+        }
+        Ok(query)
+    }
+
+    fn parse_list_frontend_command(&mut self) -> Result<FrontendStatement, ParseError> {
+        self.advance()?;
+        if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("CONFIG")) {
+            expect_query!(self, self.parse_config_list_after_list(), "LIST CONFIG produced unexpected query kind", QueryExpr::ConfigCommand(c) => FrontendStatement::ConfigCommand(c))
+        } else if matches!(self.peek(), Token::Kv) {
+            expect_query!(self, self.parse_kv_list_after_list(), "LIST KV produced unexpected query kind", QueryExpr::KvCommand(c) => FrontendStatement::KvCommand(c))
+        } else if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("VAULT")) {
+            expect_query!(self, self.parse_vault_list_after_list(), "LIST VAULT produced unexpected query kind", QueryExpr::KvCommand(c) => FrontendStatement::KvCommand(c))
+        } else {
+            Err(ParseError::expected(
+                vec!["CONFIG", "KV", "VAULT"],
+                self.peek(),
+                self.position(),
+            ))
+        }
+    }
+
+    fn parse_describe_command(&mut self) -> Result<SqlCommand, ParseError> {
+        self.advance()?;
+        let collection = self.parse_dotted_admin_path(false)?;
+        Ok(SqlCommand::Select(filtered_catalog_table(
+            "red.describe",
+            "collection",
+            collection,
+        )))
+    }
+
     fn parse_begin_isolation_level(&mut self) -> Result<IsolationLevel, ParseError> {
         if self.consume_ident_ci("READ")? {
             if self.consume_ident_ci("UNCOMMITTED")? {
@@ -2014,13 +661,7 @@ impl<'a> Parser<'a> {
             ));
         }
         if self.consume_ident_ci("REPEATABLE")? {
-            if !self.consume_ident_ci("READ")? {
-                return Err(ParseError::expected(
-                    vec!["READ"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            self.expect_kw_ci("READ")?;
             return Ok(IsolationLevel::SnapshotIsolation);
         }
         if self.consume_ident_ci("SNAPSHOT")? {
@@ -2039,36 +680,7 @@ impl<'a> Parser<'a> {
     fn parse_events_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect_ident()?; // EVENTS
         if self.consume_ident_ci("STATUS")? {
-            let mut query = TableQuery::new("red.subscriptions");
-            let collection = match self.peek().clone() {
-                Token::Ident(name) => {
-                    self.advance()?;
-                    Some(name)
-                }
-                Token::String(name) => {
-                    self.advance()?;
-                    Some(name)
-                }
-                _ => None,
-            };
-            self.parse_table_clauses(&mut query)?;
-            if let Some(collection) = collection {
-                let filter = Filter::compare(
-                    FieldRef::column("red.subscriptions", "collection"),
-                    CompareOp::Eq,
-                    Value::text(collection),
-                );
-                let expr = filter_to_expr(&filter);
-                query.where_expr = Some(match query.where_expr.take() {
-                    Some(existing) => Expr::binop(BinOp::And, existing, expr),
-                    None => expr,
-                });
-                query.filter = Some(match query.filter.take() {
-                    Some(existing) => existing.and(filter),
-                    None => filter,
-                });
-            }
-            return Ok(QueryExpr::Table(query));
+            return self.parse_events_status_table().map(QueryExpr::Table);
         }
 
         if !self.consume_ident_ci("BACKFILL")? {
@@ -2167,19 +779,14 @@ impl<'a> Parser<'a> {
                 .map(FrontendStatement::Function);
         }
         match self.peek() {
-            Token::Select => match self.parse_select_query()? {
-                QueryExpr::Table(query) => Ok(FrontendStatement::Sql(SqlStatement::Query(
-                    SqlQuery::Select(query),
-                ))),
-                QueryExpr::Join(query) => Ok(FrontendStatement::Sql(SqlStatement::Query(
-                    SqlQuery::Join(query),
-                ))),
-                QueryExpr::QueueSelect(query) => Ok(FrontendStatement::QueueSelect(query)),
-                other => Err(ParseError::new(
-                    format!("internal: SELECT produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
+            Token::Select => expect_query!(
+                self,
+                self.parse_select_query(),
+                "SELECT produced unexpected query kind",
+                QueryExpr::Table(q) => FrontendStatement::Sql(SqlStatement::Query(SqlQuery::Select(q))),
+                QueryExpr::Join(q) => FrontendStatement::Sql(SqlStatement::Query(SqlQuery::Join(q))),
+                QueryExpr::QueueSelect(q) => FrontendStatement::QueueSelect(q),
+            ),
             Token::From
             | Token::Insert
             | Token::Update
@@ -2197,26 +804,17 @@ impl<'a> Parser<'a> {
             | Token::Vacuum
             | Token::Analyze
             | Token::Copy
-            | Token::Refresh => self.parse_sql_statement().map(FrontendStatement::Sql),
+            | Token::Refresh
+            | Token::Desc
+            | Token::Attach
+            | Token::Detach => self.parse_sql_statement().map(FrontendStatement::Sql),
             Token::Explain => {
-                if matches!(
-                    self.peek_next()?,
-                    Token::Ident(name) if name.eq_ignore_ascii_case("ASK")
-                ) {
-                    match self.parse_explain_ask_query()? {
-                        QueryExpr::Ask(query) => Ok(FrontendStatement::Ask(query)),
-                        other => Err(ParseError::new(
-                            format!(
-                                "internal: EXPLAIN ASK produced unexpected query kind {other:?}"
-                            ),
-                            self.position(),
-                        )),
-                    }
-                } else if match self.peek_next()? {
-                    Token::Alter => true,
-                    Token::Ident(name) if name.eq_ignore_ascii_case("MIGRATION") => true,
-                    _ => false,
-                } {
+                if matches!(self.peek_next()?, Token::Ident(name) if name.eq_ignore_ascii_case("ASK"))
+                {
+                    expect_query!(self, self.parse_explain_ask_query(), "EXPLAIN ASK produced unexpected query kind", QueryExpr::Ask(q) => FrontendStatement::Ask(q))
+                } else if matches!(self.peek_next()?, Token::Alter)
+                    || matches!(self.peek_next()?, Token::Ident(name) if name.eq_ignore_ascii_case("MIGRATION"))
+                {
                     self.parse_sql_statement().map(FrontendStatement::Sql)
                 } else {
                     self.advance()?; // EXPLAIN
@@ -2226,18 +824,7 @@ impl<'a> Parser<'a> {
                     }))
                 }
             }
-            Token::Ident(name) if name.eq_ignore_ascii_case("SHOW") => {
-                self.parse_sql_statement().map(FrontendStatement::Sql)
-            }
-            Token::Ident(name) if name.eq_ignore_ascii_case("SCRUB") => {
-                self.parse_sql_statement().map(FrontendStatement::Sql)
-            }
-            Token::Ident(name) if name.eq_ignore_ascii_case("RESET") => {
-                self.parse_sql_statement().map(FrontendStatement::Sql)
-            }
-            Token::Ident(name)
-                if name.eq_ignore_ascii_case("FORK") || name.eq_ignore_ascii_case("PROMOTE") =>
-            {
+            Token::Ident(name) if is_sql_frontend_ident(name) => {
                 self.parse_sql_statement().map(FrontendStatement::Sql)
             }
             Token::Ident(name)
@@ -2249,318 +836,68 @@ impl<'a> Parser<'a> {
             {
                 self.parse_ranking_read().map(FrontendStatement::Ranking)
             }
-            Token::Desc => self.parse_sql_statement().map(FrontendStatement::Sql),
-            Token::Ident(name)
-                if name.eq_ignore_ascii_case("DESCRIBE") || name.eq_ignore_ascii_case("DESC") =>
-            {
-                self.parse_sql_statement().map(FrontendStatement::Sql)
-            }
-            Token::Ident(name)
-                if name.eq_ignore_ascii_case("GRANT")
-                    || name.eq_ignore_ascii_case("REVOKE")
-                    || name.eq_ignore_ascii_case("SIMULATE")
-                    || name.eq_ignore_ascii_case("LINT")
-                    || name.eq_ignore_ascii_case("MIGRATE")
-                    || name.eq_ignore_ascii_case("APPLY") =>
-            {
-                self.parse_sql_statement().map(FrontendStatement::Sql)
-            }
             Token::Ident(name) if name.eq_ignore_ascii_case("WATCH") => {
                 self.advance()?;
-                if matches!(
-                    self.peek(),
-                    Token::Ident(name) if name.eq_ignore_ascii_case("CONFIG")
-                ) {
-                    match self.parse_config_watch_after_watch()? {
-                        QueryExpr::ConfigCommand(command) => {
-                            Ok(FrontendStatement::ConfigCommand(command))
-                        }
-                        other => Err(ParseError::new(
-                            format!(
-                                "internal: WATCH CONFIG produced unexpected query kind {other:?}"
-                            ),
-                            self.position(),
-                        )),
-                    }
-                } else if matches!(
-                    self.peek(),
-                    Token::Ident(name) if name.eq_ignore_ascii_case("VAULT")
-                ) {
-                    match self.parse_vault_watch_after_watch()? {
-                        QueryExpr::KvCommand(command) => Ok(FrontendStatement::KvCommand(command)),
-                        other => Err(ParseError::new(
-                            format!(
-                                "internal: WATCH VAULT produced unexpected query kind {other:?}"
-                            ),
-                            self.position(),
-                        )),
-                    }
+                if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("CONFIG"))
+                {
+                    expect_query!(self, self.parse_config_watch_after_watch(), "WATCH CONFIG produced unexpected query kind", QueryExpr::ConfigCommand(c) => FrontendStatement::ConfigCommand(c))
+                } else if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("VAULT"))
+                {
+                    expect_query!(self, self.parse_vault_watch_after_watch(), "WATCH VAULT produced unexpected query kind", QueryExpr::KvCommand(c) => FrontendStatement::KvCommand(c))
                 } else {
-                    match self.parse_kv_watch(reddb_types::catalog::CollectionModel::Kv)? {
-                        QueryExpr::KvCommand(command) => Ok(FrontendStatement::KvCommand(command)),
-                        other => Err(ParseError::new(
-                            format!("internal: WATCH produced unexpected query kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_kv_watch(CollectionModel::Kv), "WATCH produced unexpected query kind", QueryExpr::KvCommand(c) => FrontendStatement::KvCommand(c))
                 }
             }
-            Token::List => {
-                self.advance()?;
-                if matches!(
-                    self.peek(),
-                    Token::Ident(name) if name.eq_ignore_ascii_case("CONFIG")
-                ) {
-                    match self.parse_config_list_after_list()? {
-                        QueryExpr::ConfigCommand(command) => {
-                            Ok(FrontendStatement::ConfigCommand(command))
-                        }
-                        other => Err(ParseError::new(
-                            format!(
-                                "internal: LIST CONFIG produced unexpected query kind {other:?}"
-                            ),
-                            self.position(),
-                        )),
-                    }
-                } else if matches!(self.peek(), Token::Kv) {
-                    match self.parse_kv_list_after_list()? {
-                        QueryExpr::KvCommand(command) => Ok(FrontendStatement::KvCommand(command)),
-                        other => Err(ParseError::new(
-                            format!("internal: LIST KV produced unexpected query kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
-                } else if matches!(
-                    self.peek(),
-                    Token::Ident(name) if name.eq_ignore_ascii_case("VAULT")
-                ) {
-                    match self.parse_vault_list_after_list()? {
-                        QueryExpr::KvCommand(command) => Ok(FrontendStatement::KvCommand(command)),
-                        other => Err(ParseError::new(
-                            format!(
-                                "internal: LIST VAULT produced unexpected query kind {other:?}"
-                            ),
-                            self.position(),
-                        )),
-                    }
-                } else {
-                    Err(ParseError::expected(
-                        vec!["CONFIG", "KV", "VAULT"],
-                        self.peek(),
-                        self.position(),
-                    ))
-                }
-            }
+            Token::List => self.parse_list_frontend_command(),
             Token::Ident(name) if name.eq_ignore_ascii_case("LIST") => {
-                self.advance()?;
-                if matches!(
-                    self.peek(),
-                    Token::Ident(name) if name.eq_ignore_ascii_case("CONFIG")
-                ) {
-                    match self.parse_config_list_after_list()? {
-                        QueryExpr::ConfigCommand(command) => {
-                            Ok(FrontendStatement::ConfigCommand(command))
-                        }
-                        other => Err(ParseError::new(
-                            format!(
-                                "internal: LIST CONFIG produced unexpected query kind {other:?}"
-                            ),
-                            self.position(),
-                        )),
-                    }
-                } else if matches!(self.peek(), Token::Kv) {
-                    match self.parse_kv_list_after_list()? {
-                        QueryExpr::KvCommand(command) => Ok(FrontendStatement::KvCommand(command)),
-                        other => Err(ParseError::new(
-                            format!("internal: LIST KV produced unexpected query kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
-                } else if matches!(
-                    self.peek(),
-                    Token::Ident(name) if name.eq_ignore_ascii_case("VAULT")
-                ) {
-                    match self.parse_vault_list_after_list()? {
-                        QueryExpr::KvCommand(command) => Ok(FrontendStatement::KvCommand(command)),
-                        other => Err(ParseError::new(
-                            format!(
-                                "internal: LIST VAULT produced unexpected query kind {other:?}"
-                            ),
-                            self.position(),
-                        )),
-                    }
-                } else {
-                    Err(ParseError::expected(
-                        vec!["CONFIG", "KV", "VAULT"],
-                        self.peek(),
-                        self.position(),
-                    ))
-                }
+                self.parse_list_frontend_command()
             }
             Token::Ident(name) if name.eq_ignore_ascii_case("INVALIDATE") => {
-                if matches!(
-                    self.peek_next()?,
-                    Token::Ident(next) if next.eq_ignore_ascii_case("CONFIG")
-                ) {
-                    match self.parse_config_command()? {
-                        QueryExpr::ConfigCommand(command) => {
-                            Ok(FrontendStatement::ConfigCommand(command))
-                        }
-                        other => Err(ParseError::new(
-                            format!("internal: CONFIG produced unexpected query kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                if matches!(self.peek_next()?, Token::Ident(next) if next.eq_ignore_ascii_case("CONFIG"))
+                {
+                    expect_query!(self, self.parse_config_command(), "CONFIG produced unexpected query kind", QueryExpr::ConfigCommand(c) => FrontendStatement::ConfigCommand(c))
                 } else {
                     self.advance()?;
-                    match self.parse_kv_invalidate_tags_after_invalidate()? {
-                        QueryExpr::KvCommand(command) => Ok(FrontendStatement::KvCommand(command)),
-                        other => Err(ParseError::new(
-                            format!(
-                                "internal: INVALIDATE produced unexpected query kind {other:?}"
-                            ),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_kv_invalidate_tags_after_invalidate(), "INVALIDATE produced unexpected query kind", QueryExpr::KvCommand(c) => FrontendStatement::KvCommand(c))
                 }
             }
-            Token::Attach | Token::Detach => self.parse_sql_statement().map(FrontendStatement::Sql),
-            Token::Match => match self.parse_match_query()? {
-                QueryExpr::Graph(query) => Ok(FrontendStatement::Graph(query)),
-                other => Err(ParseError::new(
-                    format!("internal: MATCH produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
-            Token::Path => match self.parse_path_query()? {
-                QueryExpr::Path(query) => Ok(FrontendStatement::Path(query)),
-                other => Err(ParseError::new(
-                    format!("internal: PATH produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
-            Token::Vector => match self.parse_vector_query()? {
-                QueryExpr::Vector(query) => Ok(FrontendStatement::Vector(query)),
-                other => Err(ParseError::new(
-                    format!("internal: VECTOR produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
-            Token::Hybrid => match self.parse_hybrid_query()? {
-                QueryExpr::Hybrid(query) => Ok(FrontendStatement::Hybrid(query)),
-                other => Err(ParseError::new(
-                    format!("internal: HYBRID produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
-            Token::Graph => match self.parse_graph_command()? {
-                QueryExpr::GraphCommand(command) => Ok(FrontendStatement::GraphCommand(command)),
-                other => Err(ParseError::new(
-                    format!("internal: GRAPH produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
-            Token::Search => match self.parse_search_command()? {
-                QueryExpr::SearchCommand(command) => Ok(FrontendStatement::Search(command)),
-                other => Err(ParseError::new(
-                    format!("internal: SEARCH produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
+            Token::Match => expect_query!(self, self.parse_match_query(), "MATCH produced unexpected query kind", QueryExpr::Graph(q) => FrontendStatement::Graph(q)),
+            Token::Path => expect_query!(self, self.parse_path_query(), "PATH produced unexpected query kind", QueryExpr::Path(q) => FrontendStatement::Path(q)),
+            Token::Vector => expect_query!(self, self.parse_vector_query(), "VECTOR produced unexpected query kind", QueryExpr::Vector(q) => FrontendStatement::Vector(q)),
+            Token::Hybrid => expect_query!(self, self.parse_hybrid_query(), "HYBRID produced unexpected query kind", QueryExpr::Hybrid(q) => FrontendStatement::Hybrid(q)),
+            Token::Graph => expect_query!(self, self.parse_graph_command(), "GRAPH produced unexpected query kind", QueryExpr::GraphCommand(c) => FrontendStatement::GraphCommand(c)),
+            Token::Search => expect_query!(self, self.parse_search_command(), "SEARCH produced unexpected query kind", QueryExpr::SearchCommand(c) => FrontendStatement::Search(c)),
             Token::Ident(name) if name.eq_ignore_ascii_case("ASK") => {
-                match self.parse_ask_query()? {
-                    QueryExpr::Ask(query) => Ok(FrontendStatement::Ask(query)),
-                    other => Err(ParseError::new(
-                        format!("internal: ASK produced unexpected query kind {other:?}"),
-                        self.position(),
-                    )),
-                }
+                expect_query!(self, self.parse_ask_query(), "ASK produced unexpected query kind", QueryExpr::Ask(q) => FrontendStatement::Ask(q))
             }
             Token::Ident(name)
                 if name.eq_ignore_ascii_case("REVEAL") || name.eq_ignore_ascii_case("UNSEAL") =>
             {
-                match self.parse_unseal_vault_command()? {
-                    QueryExpr::KvCommand(command) => Ok(FrontendStatement::KvCommand(command)),
-                    other => Err(ParseError::new(
-                        format!("internal: UNSEAL VAULT produced unexpected query kind {other:?}"),
-                        self.position(),
-                    )),
-                }
+                expect_query!(self, self.parse_unseal_vault_command(), "UNSEAL VAULT produced unexpected query kind", QueryExpr::KvCommand(c) => FrontendStatement::KvCommand(c))
             }
-            Token::Queue => match self.parse_queue_command()? {
-                QueryExpr::QueueCommand(command) => Ok(FrontendStatement::QueueCommand(command)),
-                other => Err(ParseError::new(
-                    format!("internal: QUEUE produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
-            Token::Ident(name) if name.eq_ignore_ascii_case("EVENTS") => {
-                match self.parse_events_command()? {
-                    QueryExpr::Table(query) => Ok(FrontendStatement::Sql(SqlStatement::Query(
-                        SqlQuery::Select(query),
-                    ))),
-                    QueryExpr::EventsBackfill(query) => {
-                        Ok(FrontendStatement::EventsBackfill(query))
-                    }
-                    QueryExpr::EventsBackfillStatus { collection } => {
-                        Ok(FrontendStatement::EventsBackfillStatus { collection })
-                    }
-                    other => Err(ParseError::new(
-                        format!("internal: EVENTS produced unexpected query kind {other:?}"),
-                        self.position(),
-                    )),
-                }
-            }
-            Token::Kv => match self.parse_kv_command()? {
-                QueryExpr::KvCommand(command) => Ok(FrontendStatement::KvCommand(command)),
-                other => Err(ParseError::new(
-                    format!("internal: KV produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
+            Token::Queue => expect_query!(self, self.parse_queue_command(), "QUEUE produced unexpected query kind", QueryExpr::QueueCommand(c) => FrontendStatement::QueueCommand(c)),
+            Token::Ident(name) if name.eq_ignore_ascii_case("EVENTS") => expect_query!(
+                self,
+                self.parse_events_command(),
+                "EVENTS produced unexpected query kind",
+                QueryExpr::Table(q) => FrontendStatement::Sql(SqlStatement::Query(SqlQuery::Select(q))),
+                QueryExpr::EventsBackfill(q) => FrontendStatement::EventsBackfill(q),
+                QueryExpr::EventsBackfillStatus { collection } => FrontendStatement::EventsBackfillStatus { collection },
+            ),
+            Token::Kv => expect_query!(self, self.parse_kv_command(), "KV produced unexpected query kind", QueryExpr::KvCommand(c) => FrontendStatement::KvCommand(c)),
             Token::Delete => {
-                if matches!(
-                    self.peek_next()?,
-                    Token::Ident(name) if name.eq_ignore_ascii_case("CONFIG")
-                ) {
-                    match self.parse_config_command()? {
-                        QueryExpr::ConfigCommand(command) => {
-                            Ok(FrontendStatement::ConfigCommand(command))
-                        }
-                        other => Err(ParseError::new(
-                            format!("internal: CONFIG produced unexpected query kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
-                } else if matches!(
-                    self.peek_next()?,
-                    Token::Ident(name) if name.eq_ignore_ascii_case("VAULT")
-                ) {
-                    match self.parse_vault_lifecycle_command()? {
-                        QueryExpr::KvCommand(command) => Ok(FrontendStatement::KvCommand(command)),
-                        other => Err(ParseError::new(
-                            format!("internal: VAULT produced unexpected query kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                if matches!(self.peek_next()?, Token::Ident(name) if name.eq_ignore_ascii_case("CONFIG"))
+                {
+                    expect_query!(self, self.parse_config_command(), "CONFIG produced unexpected query kind", QueryExpr::ConfigCommand(c) => FrontendStatement::ConfigCommand(c))
+                } else if matches!(self.peek_next()?, Token::Ident(name) if name.eq_ignore_ascii_case("VAULT"))
+                {
+                    expect_query!(self, self.parse_vault_lifecycle_command(), "VAULT produced unexpected query kind", QueryExpr::KvCommand(c) => FrontendStatement::KvCommand(c))
                 } else {
                     self.parse_sql_statement().map(FrontendStatement::Sql)
                 }
             }
-            Token::Add => match self.parse_config_command()? {
-                QueryExpr::ConfigCommand(command) => Ok(FrontendStatement::ConfigCommand(command)),
-                other => Err(ParseError::new(
-                    format!("internal: CONFIG produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
-            Token::Purge => match self.parse_vault_lifecycle_command()? {
-                QueryExpr::KvCommand(command) => Ok(FrontendStatement::KvCommand(command)),
-                other => Err(ParseError::new(
-                    format!("internal: VAULT produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
+            Token::Add => expect_query!(self, self.parse_config_command(), "CONFIG produced unexpected query kind", QueryExpr::ConfigCommand(c) => FrontendStatement::ConfigCommand(c)),
+            Token::Purge => expect_query!(self, self.parse_vault_lifecycle_command(), "VAULT produced unexpected query kind", QueryExpr::KvCommand(c) => FrontendStatement::KvCommand(c)),
             Token::Ident(name)
                 if name.eq_ignore_ascii_case("PUT")
                     || name.eq_ignore_ascii_case("GET")
@@ -2569,101 +906,33 @@ impl<'a> Parser<'a> {
                     || name.eq_ignore_ascii_case("HISTORY")
                     || name.eq_ignore_ascii_case("PURGE")
                     || name.eq_ignore_ascii_case("INCR")
-                    || name.eq_ignore_ascii_case("DECR")
-                    || name.eq_ignore_ascii_case("INVALIDATE") =>
+                    || name.eq_ignore_ascii_case("DECR") =>
             {
                 // `RESOLVE CONFLICT …` is the VCS working-set verb, not config
                 // resolution — route it to the SQL/VCS command surface.
                 if name.eq_ignore_ascii_case("RESOLVE")
                     && matches!(self.peek_next()?, Token::Ident(next) if next.eq_ignore_ascii_case("CONFLICT"))
                 {
-                    self.parse_sql_command()
-                        .map(SqlCommand::into_statement)
-                        .map(FrontendStatement::Sql)
-                } else if matches!(
-                    self.peek_next()?,
-                    Token::Ident(next) if next.eq_ignore_ascii_case("VAULT")
-                ) {
-                    match self.parse_vault_lifecycle_command()? {
-                        QueryExpr::KvCommand(command) => Ok(FrontendStatement::KvCommand(command)),
-                        other => Err(ParseError::new(
-                            format!("internal: VAULT produced unexpected query kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    self.parse_sql_statement().map(FrontendStatement::Sql)
+                } else if matches!(self.peek_next()?, Token::Ident(next) if next.eq_ignore_ascii_case("VAULT"))
+                {
+                    expect_query!(self, self.parse_vault_lifecycle_command(), "VAULT produced unexpected query kind", QueryExpr::KvCommand(c) => FrontendStatement::KvCommand(c))
                 } else {
-                    match self.parse_config_command()? {
-                        QueryExpr::ConfigCommand(command) => {
-                            Ok(FrontendStatement::ConfigCommand(command))
-                        }
-                        other => Err(ParseError::new(
-                            format!("internal: CONFIG produced unexpected query kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_config_command(), "CONFIG produced unexpected query kind", QueryExpr::ConfigCommand(c) => FrontendStatement::ConfigCommand(c))
                 }
             }
             Token::Ident(name) if name.eq_ignore_ascii_case("VAULT") => {
-                match self.parse_vault_command()? {
-                    QueryExpr::KvCommand(command) => Ok(FrontendStatement::KvCommand(command)),
-                    other => Err(ParseError::new(
-                        format!("internal: VAULT produced unexpected query kind {other:?}"),
-                        self.position(),
-                    )),
-                }
+                expect_query!(self, self.parse_vault_command(), "VAULT produced unexpected query kind", QueryExpr::KvCommand(c) => FrontendStatement::KvCommand(c))
             }
-            Token::Tree => match self.parse_tree_command()? {
-                QueryExpr::TreeCommand(command) => Ok(FrontendStatement::TreeCommand(command)),
-                other => Err(ParseError::new(
-                    format!("internal: TREE produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
+            Token::Tree => expect_query!(self, self.parse_tree_command(), "TREE produced unexpected query kind", QueryExpr::TreeCommand(c) => FrontendStatement::TreeCommand(c)),
             Token::Ident(name) if name.eq_ignore_ascii_case("HLL") => {
-                match self.parse_hll_command()? {
-                    QueryExpr::ProbabilisticCommand(command) => {
-                        Ok(FrontendStatement::ProbabilisticCommand(command))
-                    }
-                    other => Err(ParseError::new(
-                        format!("internal: HLL produced unexpected query kind {other:?}"),
-                        self.position(),
-                    )),
-                }
+                expect_query!(self, self.parse_hll_command(), "HLL produced unexpected query kind", QueryExpr::ProbabilisticCommand(c) => FrontendStatement::ProbabilisticCommand(c))
             }
             Token::Ident(name) if name.eq_ignore_ascii_case("SKETCH") => {
-                match self.parse_sketch_command()? {
-                    QueryExpr::ProbabilisticCommand(command) => {
-                        Ok(FrontendStatement::ProbabilisticCommand(command))
-                    }
-                    other => Err(ParseError::new(
-                        format!("internal: SKETCH produced unexpected query kind {other:?}"),
-                        self.position(),
-                    )),
-                }
+                expect_query!(self, self.parse_sketch_command(), "SKETCH produced unexpected query kind", QueryExpr::ProbabilisticCommand(c) => FrontendStatement::ProbabilisticCommand(c))
             }
             Token::Ident(name) if name.eq_ignore_ascii_case("FILTER") => {
-                match self.parse_filter_command()? {
-                    QueryExpr::ProbabilisticCommand(command) => {
-                        Ok(FrontendStatement::ProbabilisticCommand(command))
-                    }
-                    other => Err(ParseError::new(
-                        format!("internal: FILTER produced unexpected query kind {other:?}"),
-                        self.position(),
-                    )),
-                }
-            }
-            Token::Ident(name) if name.eq_ignore_ascii_case("EVENTS") => self
-                .parse_sql_command()
-                .map(SqlCommand::into_statement)
-                .map(FrontendStatement::Sql),
-            Token::Ident(name)
-                if is_vcs_command_head(name)
-                    || name.eq_ignore_ascii_case("RESET")
-                    || name.eq_ignore_ascii_case("SCRUB") =>
-            {
-                self.parse_sql_command()
-                    .map(SqlCommand::into_statement)
-                    .map(FrontendStatement::Sql)
+                expect_query!(self, self.parse_filter_command(), "FILTER produced unexpected query kind", QueryExpr::ProbabilisticCommand(c) => FrontendStatement::ProbabilisticCommand(c))
             }
             other => Err(ParseError::expected(
                 vec![
@@ -2718,13 +987,7 @@ impl<'a> Parser<'a> {
             return self.parse_rank_after_rank(false);
         }
         if head.eq_ignore_ascii_case("APPROX") || head.eq_ignore_ascii_case("APPROXIMATE") {
-            if !self.consume_ident_ci("RANK")? {
-                return Err(ParseError::expected(
-                    vec!["RANK"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            self.expect_kw_ci("RANK")?;
             return self.parse_rank_after_rank(true);
         }
         if head.eq_ignore_ascii_case("ZRANK") {
@@ -2885,13 +1148,7 @@ impl<'a> Parser<'a> {
             });
         }
         if head.eq_ignore_ascii_case("CHERRY") {
-            if !self.consume_ident_ci("PICK")? {
-                return Err(ParseError::expected(
-                    vec!["PICK"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            self.expect_kw_ci("PICK")?;
             return Ok(VcsCommand::CherryPick {
                 commit: self.parse_vcs_atom("commit")?,
             });
@@ -2902,13 +1159,7 @@ impl<'a> Parser<'a> {
             });
         }
         if head.eq_ignore_ascii_case("RESOLVE") {
-            if !self.consume_ident_ci("CONFLICT")? {
-                return Err(ParseError::expected(
-                    vec!["CONFLICT"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            self.expect_kw_ci("CONFLICT")?;
             let key = self.parse_string()?;
             if !self.consume(&Token::Using)? {
                 return Err(ParseError::expected(
@@ -2952,23 +1203,11 @@ impl<'a> Parser<'a> {
 
     fn parse_fork_store_command(&mut self) -> Result<SqlCommand, ParseError> {
         self.advance()?; // FORK
-        if !self.consume_ident_ci("STORE")? {
-            return Err(ParseError::expected(
-                vec!["STORE"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        self.expect_kw_ci("STORE")?;
         self.expect(Token::As)?;
         let name = self.expect_ident()?;
         let at_lsn = if self.consume_ident_ci("AT")? {
-            if !self.consume_ident_ci("LSN")? {
-                return Err(ParseError::expected(
-                    vec!["LSN"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            self.expect_kw_ci("LSN")?;
             Some(self.parse_u64_slot("fork LSN")?)
         } else {
             None
@@ -2978,13 +1217,7 @@ impl<'a> Parser<'a> {
 
     fn parse_promote_fork_command(&mut self) -> Result<SqlCommand, ParseError> {
         self.advance()?; // PROMOTE
-        if !self.consume_ident_ci("FORK")? {
-            return Err(ParseError::expected(
-                vec!["FORK"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        self.expect_kw_ci("FORK")?;
         let name = self.expect_ident()?;
         Ok(SqlCommand::PromoteFork(PromoteForkQuery { name }))
     }
@@ -3134,156 +1367,54 @@ impl<'a> Parser<'a> {
         } else if self.consume_ident_ci("TAG")? {
             self.parse_create_vcs_ref(VcsRefKind::Tag)
         } else if self.check(&Token::Index) || self.check(&Token::Unique) {
-            match self.parse_create_index_query()? {
-                QueryExpr::CreateIndex(query) => Ok(SqlCommand::CreateIndex(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE INDEX produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_index_query(), "CREATE INDEX produced unexpected kind", QueryExpr::CreateIndex(q) => SqlCommand::CreateIndex(q))
         } else if self.check(&Token::Table) {
             self.expect(Token::Table)?;
-            match self.parse_create_table_body()? {
-                QueryExpr::CreateTable(query) => Ok(SqlCommand::CreateTable(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE TABLE produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_table_body(), "CREATE TABLE produced unexpected kind", QueryExpr::CreateTable(q) => SqlCommand::CreateTable(q))
         } else if self.check(&Token::Graph) {
             self.advance()?;
-            match self.parse_create_collection_model_body(CollectionModel::Graph)? {
-                QueryExpr::CreateTable(query) => Ok(SqlCommand::CreateTable(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE GRAPH produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_collection_model_body(CollectionModel::Graph), "CREATE GRAPH produced unexpected kind", QueryExpr::CreateTable(q) => SqlCommand::CreateTable(q))
         } else if self.check(&Token::Document) {
             self.advance()?;
-            match self.parse_create_collection_model_body(CollectionModel::Document)? {
-                QueryExpr::CreateTable(query) => Ok(SqlCommand::CreateTable(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE DOCUMENT produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_collection_model_body(CollectionModel::Document), "CREATE DOCUMENT produced unexpected kind", QueryExpr::CreateTable(q) => SqlCommand::CreateTable(q))
         } else if self.check(&Token::Vector) {
             self.advance()?;
-            match self.parse_create_vector_body()? {
-                QueryExpr::CreateVector(query) => Ok(SqlCommand::CreateVector(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE VECTOR produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_vector_body(), "CREATE VECTOR produced unexpected kind", QueryExpr::CreateVector(q) => SqlCommand::CreateVector(q))
         } else if self.check(&Token::Collection) {
             self.advance()?;
-            match self.parse_create_collection_body()? {
-                QueryExpr::CreateCollection(query) => Ok(SqlCommand::CreateCollection(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE COLLECTION produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_collection_body(), "CREATE COLLECTION produced unexpected kind", QueryExpr::CreateCollection(q) => SqlCommand::CreateCollection(q))
         } else if self.check(&Token::Kv) {
             self.advance()?;
-            match self.parse_create_keyed_body(CollectionModel::Kv)? {
-                QueryExpr::CreateTable(query) => Ok(SqlCommand::CreateTable(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE KV produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_keyed_body(CollectionModel::Kv), "CREATE KV produced unexpected kind", QueryExpr::CreateTable(q) => SqlCommand::CreateTable(q))
         } else if self.consume_ident_ci("CONFIG")? {
-            match self.parse_create_keyed_body(CollectionModel::Config)? {
-                QueryExpr::CreateTable(query) => Ok(SqlCommand::CreateTable(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE CONFIG produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_keyed_body(CollectionModel::Config), "CREATE CONFIG produced unexpected kind", QueryExpr::CreateTable(q) => SqlCommand::CreateTable(q))
         } else if self.consume_ident_ci("VAULT")? {
-            match self.parse_create_keyed_body(CollectionModel::Vault)? {
-                QueryExpr::CreateTable(query) => Ok(SqlCommand::CreateTable(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE VAULT produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_keyed_body(CollectionModel::Vault), "CREATE VAULT produced unexpected kind", QueryExpr::CreateTable(q) => SqlCommand::CreateTable(q))
         } else if self.check(&Token::Timeseries) {
             self.advance()?;
-            match self.parse_create_timeseries_body()? {
-                QueryExpr::CreateTimeSeries(query) => Ok(SqlCommand::CreateTimeSeries(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE TIMESERIES produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_timeseries_body(), "CREATE TIMESERIES produced unexpected kind", QueryExpr::CreateTimeSeries(q) => SqlCommand::CreateTimeSeries(q))
         } else if self.check(&Token::Metric) {
             self.advance()?;
-            match self.parse_create_metric_body()? {
-                QueryExpr::CreateMetric(query) => Ok(SqlCommand::CreateMetric(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE METRIC produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_metric_body(), "CREATE METRIC produced unexpected kind", QueryExpr::CreateMetric(q) => SqlCommand::CreateMetric(q))
         } else if self.consume_ident_ci("METRICS")? {
-            match self.parse_create_metrics_body()? {
-                QueryExpr::CreateTable(query) => Ok(SqlCommand::CreateTable(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE METRICS produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_metrics_body(), "CREATE METRICS produced unexpected kind", QueryExpr::CreateTable(q) => SqlCommand::CreateTable(q))
         } else if self.consume_ident_ci("SLO")? {
-            match self.parse_create_slo_body()? {
-                QueryExpr::CreateSlo(query) => Ok(SqlCommand::CreateSlo(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE SLO produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_slo_body(), "CREATE SLO produced unexpected kind", QueryExpr::CreateSlo(q) => SqlCommand::CreateSlo(q))
         } else if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("HYPERTABLE")) {
             self.advance()?;
-            match self.parse_create_hypertable_body()? {
-                QueryExpr::CreateTimeSeries(query) => Ok(SqlCommand::CreateTimeSeries(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE HYPERTABLE produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_hypertable_body(), "CREATE HYPERTABLE produced unexpected kind", QueryExpr::CreateTimeSeries(q) => SqlCommand::CreateTimeSeries(q))
         } else if self.check(&Token::Queue) {
             self.advance()?;
-            match self.parse_create_queue_body()? {
-                QueryExpr::CreateQueue(query) => Ok(SqlCommand::CreateQueue(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE QUEUE produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_queue_body(), "CREATE QUEUE produced unexpected kind", QueryExpr::CreateQueue(q) => SqlCommand::CreateQueue(q))
         } else if self.check(&Token::Tree) {
             self.advance()?;
-            match self.parse_create_tree_body()? {
-                QueryExpr::CreateTree(query) => Ok(SqlCommand::CreateTree(query)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE TREE produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_tree_body(), "CREATE TREE produced unexpected kind", QueryExpr::CreateTree(q) => SqlCommand::CreateTree(q))
         } else if matches!(self.peek(), Token::Ident(n) if
                     n.eq_ignore_ascii_case("HLL") ||
                     n.eq_ignore_ascii_case("SKETCH") ||
                     n.eq_ignore_ascii_case("FILTER"))
         {
-            match self.parse_create_probabilistic()? {
-                QueryExpr::ProbabilisticCommand(command) => Ok(SqlCommand::Probabilistic(command)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE probabilistic produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_probabilistic(), "CREATE probabilistic produced unexpected kind", QueryExpr::ProbabilisticCommand(c) => SqlCommand::Probabilistic(c))
         } else if self.check(&Token::Schema) {
             // CREATE SCHEMA [IF NOT EXISTS] name
             self.advance()?;
@@ -3480,13 +1611,7 @@ impl<'a> Parser<'a> {
             }))
         } else if matches!(self.peek(), Token::Ident(n) if n.eq_ignore_ascii_case("MIGRATION")) {
             self.advance()?; // consume MIGRATION
-            match self.parse_create_migration_body()? {
-                QueryExpr::CreateMigration(q) => Ok(SqlCommand::CreateMigration(q)),
-                other => Err(ParseError::new(
-                    format!("internal: CREATE MIGRATION produced unexpected kind {other:?}"),
-                    self.position(),
-                )),
-            }
+            expect_query!(self, self.parse_create_migration_body(), "CREATE MIGRATION produced unexpected kind", QueryExpr::CreateMigration(q) => SqlCommand::CreateMigration(q))
         } else if let Some(reason) = analytics_v0_non_goal_create(self.peek()) {
             // Issue #789 — enforce Analytics v0 non-goals at the parser
             // surface. The parent PRD (#782) explicitly excludes generic
@@ -3605,36 +1730,22 @@ impl<'a> Parser<'a> {
             Token::Ident(name) if name.eq_ignore_ascii_case("PROMOTE") => {
                 self.parse_promote_fork_command()
             }
-            Token::Select => match self.parse_select_query()? {
-                QueryExpr::Table(query) => Ok(SqlCommand::Select(query)),
-                QueryExpr::Join(query) => Ok(SqlCommand::Join(query)),
-                other => Err(ParseError::new(
-                    format!("internal: SELECT produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
-            Token::From => match self.parse_from_query()? {
-                QueryExpr::Table(query) => Ok(SqlCommand::Select(query)),
-                QueryExpr::Join(query) => Ok(SqlCommand::Join(query)),
-                other => Err(ParseError::new(
-                    format!("internal: FROM produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
-            Token::Insert => match self.parse_insert_query()? {
-                QueryExpr::Insert(query) => Ok(SqlCommand::Insert(query)),
-                other => Err(ParseError::new(
-                    format!("internal: INSERT produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
-            Token::Update => match self.parse_update_query()? {
-                QueryExpr::Update(query) => Ok(SqlCommand::Update(query)),
-                other => Err(ParseError::new(
-                    format!("internal: UPDATE produced unexpected query kind {other:?}"),
-                    self.position(),
-                )),
-            },
+            Token::Select => expect_query!(
+                self,
+                self.parse_select_query(),
+                "SELECT produced unexpected query kind",
+                QueryExpr::Table(q) => SqlCommand::Select(q),
+                QueryExpr::Join(q) => SqlCommand::Join(q),
+            ),
+            Token::From => expect_query!(
+                self,
+                self.parse_from_query(),
+                "FROM produced unexpected query kind",
+                QueryExpr::Table(q) => SqlCommand::Select(q),
+                QueryExpr::Join(q) => SqlCommand::Join(q),
+            ),
+            Token::Insert => expect_query!(self, self.parse_insert_query(), "INSERT produced unexpected query kind", QueryExpr::Insert(q) => SqlCommand::Insert(q)),
+            Token::Update => expect_query!(self, self.parse_update_query(), "UPDATE produced unexpected query kind", QueryExpr::Update(q) => SqlCommand::Update(q)),
             Token::Delete => {
                 if matches!(self.peek_next()?, Token::Ident(n) if n.eq_ignore_ascii_case("SECRET"))
                 {
@@ -3649,13 +1760,7 @@ impl<'a> Parser<'a> {
                     let key = self.parse_dotted_admin_path(true)?;
                     Ok(SqlCommand::DeleteKv { key })
                 } else {
-                    match self.parse_delete_query()? {
-                        QueryExpr::Delete(query) => Ok(SqlCommand::Delete(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: DELETE produced unexpected query kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_delete_query(), "DELETE produced unexpected query kind", QueryExpr::Delete(q) => SqlCommand::Delete(q))
                 }
             }
             Token::Truncate => {
@@ -3695,13 +1800,7 @@ impl<'a> Parser<'a> {
                         self.position(),
                     ));
                 };
-                match self.parse_truncate_body(model)? {
-                    QueryExpr::Truncate(query) => Ok(SqlCommand::Truncate(query)),
-                    other => Err(ParseError::new(
-                        format!("internal: TRUNCATE produced unexpected kind {other:?}"),
-                        self.position(),
-                    )),
-                }
+                expect_query!(self, self.parse_truncate_body(model), "TRUNCATE produced unexpected kind", QueryExpr::Truncate(q) => SqlCommand::Truncate(q))
             }
             Token::Explain => {
                 // Peek ahead: EXPLAIN MIGRATION name → ExplainMigration
@@ -3709,23 +1808,9 @@ impl<'a> Parser<'a> {
                 if matches!(self.peek_next()?, Token::Ident(n) if n.eq_ignore_ascii_case("MIGRATION"))
                 {
                     self.advance()?; // consume EXPLAIN
-                    match self.parse_explain_migration_after_keyword()? {
-                        QueryExpr::ExplainMigration(q) => Ok(SqlCommand::ExplainMigration(q)),
-                        other => Err(ParseError::new(
-                            format!(
-                                "internal: EXPLAIN MIGRATION produced unexpected kind {other:?}"
-                            ),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_explain_migration_after_keyword(), "EXPLAIN MIGRATION produced unexpected kind", QueryExpr::ExplainMigration(q) => SqlCommand::ExplainMigration(q))
                 } else {
-                    match self.parse_explain_alter_query()? {
-                        QueryExpr::ExplainAlter(query) => Ok(SqlCommand::ExplainAlter(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: EXPLAIN produced unexpected query kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_explain_alter_query(), "EXPLAIN produced unexpected query kind", QueryExpr::ExplainAlter(q) => SqlCommand::ExplainAlter(q))
                 }
             }
             Token::Create => self.parse_create_command(),
@@ -3762,147 +1847,51 @@ impl<'a> Parser<'a> {
                 } else if self.consume_ident_ci("TAG")? {
                     self.parse_drop_vcs_ref(VcsRefKind::Tag)
                 } else if self.check(&Token::Index) {
-                    match self.parse_drop_index_query()? {
-                        QueryExpr::DropIndex(query) => Ok(SqlCommand::DropIndex(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: DROP INDEX produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_drop_index_query(), "DROP INDEX produced unexpected kind", QueryExpr::DropIndex(q) => SqlCommand::DropIndex(q))
                 } else if self.check(&Token::Table) {
                     self.expect(Token::Table)?;
-                    match self.parse_drop_table_body()? {
-                        QueryExpr::DropTable(query) => Ok(SqlCommand::DropTable(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: DROP TABLE produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_drop_table_body(), "DROP TABLE produced unexpected kind", QueryExpr::DropTable(q) => SqlCommand::DropTable(q))
                 } else if self.check(&Token::Graph) {
                     self.advance()?;
-                    match self.parse_drop_graph_body()? {
-                        QueryExpr::DropGraph(query) => Ok(SqlCommand::DropGraph(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: DROP GRAPH produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_drop_graph_body(), "DROP GRAPH produced unexpected kind", QueryExpr::DropGraph(q) => SqlCommand::DropGraph(q))
                 } else if self.check(&Token::Vector) {
                     self.advance()?;
-                    match self.parse_drop_vector_body()? {
-                        QueryExpr::DropVector(query) => Ok(SqlCommand::DropVector(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: DROP VECTOR produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_drop_vector_body(), "DROP VECTOR produced unexpected kind", QueryExpr::DropVector(q) => SqlCommand::DropVector(q))
                 } else if self.check(&Token::Document) {
                     self.advance()?;
-                    match self.parse_drop_document_body()? {
-                        QueryExpr::DropDocument(query) => Ok(SqlCommand::DropDocument(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: DROP DOCUMENT produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_drop_document_body(), "DROP DOCUMENT produced unexpected kind", QueryExpr::DropDocument(q) => SqlCommand::DropDocument(q))
                 } else if self.check(&Token::Kv) {
                     self.advance()?;
-                    match self.parse_drop_kv_body()? {
-                        QueryExpr::DropKv(query) => Ok(SqlCommand::DropKv(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: DROP KV produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_drop_kv_body(), "DROP KV produced unexpected kind", QueryExpr::DropKv(q) => SqlCommand::DropKv(q))
                 } else if self.consume_ident_ci("CONFIG")? {
-                    match self.parse_drop_keyed_body(CollectionModel::Config)? {
-                        QueryExpr::DropKv(query) => Ok(SqlCommand::DropKv(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: DROP CONFIG produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_drop_keyed_body(CollectionModel::Config), "DROP CONFIG produced unexpected kind", QueryExpr::DropKv(q) => SqlCommand::DropKv(q))
                 } else if self.consume_ident_ci("VAULT")? {
-                    match self.parse_drop_keyed_body(CollectionModel::Vault)? {
-                        QueryExpr::DropKv(query) => Ok(SqlCommand::DropKv(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: DROP VAULT produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_drop_keyed_body(CollectionModel::Vault), "DROP VAULT produced unexpected kind", QueryExpr::DropKv(q) => SqlCommand::DropKv(q))
                 } else if self.check(&Token::Collection) {
                     self.advance()?;
-                    match self.parse_drop_collection_body()? {
-                        QueryExpr::DropCollection(query) => Ok(SqlCommand::DropCollection(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: DROP COLLECTION produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_drop_collection_body(), "DROP COLLECTION produced unexpected kind", QueryExpr::DropCollection(q) => SqlCommand::DropCollection(q))
                 } else if self.check(&Token::Timeseries) {
                     self.advance()?;
-                    match self.parse_drop_timeseries_body()? {
-                        QueryExpr::DropTimeSeries(query) => Ok(SqlCommand::DropTimeSeries(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: DROP TIMESERIES produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_drop_timeseries_body(), "DROP TIMESERIES produced unexpected kind", QueryExpr::DropTimeSeries(q) => SqlCommand::DropTimeSeries(q))
                 } else if self.consume_ident_ci("METRICS")? {
-                    match self.parse_drop_collection_model_body(Some(CollectionModel::Metrics))? {
-                        QueryExpr::DropCollection(query) => Ok(SqlCommand::DropCollection(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: DROP METRICS produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_drop_collection_model_body(Some(CollectionModel::Metrics)), "DROP METRICS produced unexpected kind", QueryExpr::DropCollection(q) => SqlCommand::DropCollection(q))
                 } else if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("HYPERTABLE"))
                 {
-                    // DROP HYPERTABLE name reuses the same AST as
-                    // DROP TIMESERIES — runtime clears the registry
-                    // entry *and* drops the backing collection.
+                    // DROP HYPERTABLE name reuses the same AST as DROP TIMESERIES.
                     self.advance()?;
-                    match self.parse_drop_timeseries_body()? {
-                        QueryExpr::DropTimeSeries(query) => Ok(SqlCommand::DropTimeSeries(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: DROP HYPERTABLE produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_drop_timeseries_body(), "DROP HYPERTABLE produced unexpected kind", QueryExpr::DropTimeSeries(q) => SqlCommand::DropTimeSeries(q))
                 } else if self.check(&Token::Queue) {
                     self.advance()?;
-                    match self.parse_drop_queue_body()? {
-                        QueryExpr::DropQueue(query) => Ok(SqlCommand::DropQueue(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: DROP QUEUE produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_drop_queue_body(), "DROP QUEUE produced unexpected kind", QueryExpr::DropQueue(q) => SqlCommand::DropQueue(q))
                 } else if self.check(&Token::Tree) {
                     self.advance()?;
-                    match self.parse_drop_tree_body()? {
-                        QueryExpr::DropTree(query) => Ok(SqlCommand::DropTree(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: DROP TREE produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_drop_tree_body(), "DROP TREE produced unexpected kind", QueryExpr::DropTree(q) => SqlCommand::DropTree(q))
                 } else if matches!(self.peek(), Token::Ident(n) if
                     n.eq_ignore_ascii_case("HLL") ||
                     n.eq_ignore_ascii_case("SKETCH") ||
                     n.eq_ignore_ascii_case("FILTER"))
                 {
-                    match self.parse_drop_probabilistic()? {
-                        QueryExpr::ProbabilisticCommand(command) => {
-                            Ok(SqlCommand::Probabilistic(command))
-                        }
-                        other => Err(ParseError::new(
-                            format!(
-                                "internal: DROP probabilistic produced unexpected kind {other:?}"
-                            ),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_drop_probabilistic(), "DROP probabilistic produced unexpected kind", QueryExpr::ProbabilisticCommand(c) => SqlCommand::Probabilistic(c))
                 } else if self.check(&Token::Schema) {
                     // DROP SCHEMA [IF EXISTS] name [CASCADE]
                     self.advance()?;
@@ -4000,75 +1989,32 @@ impl<'a> Parser<'a> {
                 } else if matches!(next, Token::Queue) {
                     self.advance()?; // consume ALTER
                     self.advance()?; // consume QUEUE
-                    match self.parse_alter_queue_body()? {
-                        QueryExpr::AlterQueue(query) => Ok(SqlCommand::AlterQueue(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: ALTER QUEUE produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_alter_queue_body(), "ALTER QUEUE produced unexpected kind", QueryExpr::AlterQueue(q) => SqlCommand::AlterQueue(q))
                 } else if matches!(next, Token::Metric) {
                     self.advance()?; // consume ALTER
                     self.advance()?; // consume METRIC
-                    match self.parse_alter_metric_body()? {
-                        QueryExpr::AlterMetric(query) => Ok(SqlCommand::AlterMetric(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: ALTER METRIC produced unexpected kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_alter_metric_body(), "ALTER METRIC produced unexpected kind", QueryExpr::AlterMetric(q) => SqlCommand::AlterMetric(q))
                 } else if matches!(next, Token::Graph) {
                     // Issue #801 — `ALTER GRAPH name ADD|DROP ANALYTICS ...`
-                    // shares the AlterTable AST so analytics-config lifecycle
-                    // mutations dispatch through the existing executor path.
-                    match self.parse_alter_graph_query()? {
-                        QueryExpr::AlterTable(query) => Ok(SqlCommand::AlterTable(query)),
-                        other => Err(ParseError::new(
-                            format!(
-                                "internal: ALTER GRAPH produced unexpected query kind {other:?}"
-                            ),
-                            self.position(),
-                        )),
-                    }
-                } else if matches!(next, Token::Table)
-                    || matches!(next, Token::Collection)
+                    expect_query!(self, self.parse_alter_graph_query(), "ALTER GRAPH produced unexpected query kind", QueryExpr::AlterTable(q) => SqlCommand::AlterTable(q))
+                } else if matches!(next, Token::Table | Token::Collection)
                     || matches!(next, Token::Ident(ref s) if s.eq_ignore_ascii_case("COLLECTION"))
                 {
-                    // Issue #522 — `ALTER COLLECTION` shares the AlterTable
-                    // AST so signer-registry mutations dispatch through the
-                    // existing executor. The DDL parser body accepts either
-                    // keyword interchangeably for the open-vocabulary alters
-                    // we own (currently `ADD|REVOKE SIGNER`).
-                    match self.parse_alter_table_query()? {
-                        QueryExpr::AlterTable(query) => Ok(SqlCommand::AlterTable(query)),
-                        other => Err(ParseError::new(
-                            format!(
-                                "internal: ALTER TABLE produced unexpected query kind {other:?}"
-                            ),
-                            self.position(),
-                        )),
-                    }
+                    // Issue #522 — `ALTER COLLECTION` shares the AlterTable AST.
+                    expect_query!(self, self.parse_alter_table_query(), "ALTER TABLE produced unexpected query kind", QueryExpr::AlterTable(q) => SqlCommand::AlterTable(q))
                 } else if let Some(err) =
                     ParseError::unsupported_recognized_token(&next, self.position())
                 {
                     Err(err)
                 } else {
-                    match self.parse_alter_table_query()? {
-                        QueryExpr::AlterTable(query) => Ok(SqlCommand::AlterTable(query)),
-                        other => Err(ParseError::new(
-                            format!("internal: ALTER produced unexpected query kind {other:?}"),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_alter_table_query(), "ALTER produced unexpected query kind", QueryExpr::AlterTable(q) => SqlCommand::AlterTable(q))
                 }
             }
             Token::Ident(name) if name.eq_ignore_ascii_case("GRANT") => {
-                let stmt = self.parse_grant_statement()?;
-                Ok(SqlCommand::Grant(stmt))
+                self.parse_grant_statement().map(SqlCommand::Grant)
             }
             Token::Ident(name) if name.eq_ignore_ascii_case("REVOKE") => {
-                let stmt = self.parse_revoke_statement()?;
-                Ok(SqlCommand::Revoke(stmt))
+                self.parse_revoke_statement().map(SqlCommand::Revoke)
             }
             Token::Ident(name) if name.eq_ignore_ascii_case("EVENTS") => {
                 self.advance()?;
@@ -4079,44 +2025,8 @@ impl<'a> Parser<'a> {
                         self.position(),
                     ));
                 }
-                if !self.consume_ident_ci("STATUS")? {
-                    return Err(ParseError::expected(
-                        vec!["STATUS"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
-
-                let mut query = TableQuery::new("red.subscriptions");
-                let collection = match self.peek().clone() {
-                    Token::Ident(name) => {
-                        self.advance()?;
-                        Some(name)
-                    }
-                    Token::String(name) => {
-                        self.advance()?;
-                        Some(name)
-                    }
-                    _ => None,
-                };
-                self.parse_table_clauses(&mut query)?;
-                if let Some(collection) = collection {
-                    let filter = Filter::compare(
-                        FieldRef::column("red.subscriptions", "collection"),
-                        CompareOp::Eq,
-                        Value::text(collection),
-                    );
-                    let expr = filter_to_expr(&filter);
-                    query.where_expr = Some(match query.where_expr.take() {
-                        Some(existing) => Expr::binop(BinOp::And, existing, expr),
-                        None => expr,
-                    });
-                    query.filter = Some(match query.filter.take() {
-                        Some(existing) => existing.and(filter),
-                        None => filter,
-                    });
-                }
-                Ok(SqlCommand::Select(query))
+                self.expect_kw_ci("STATUS")?;
+                self.parse_events_status_table().map(SqlCommand::Select)
             }
             Token::Attach => {
                 let expr = self.parse_attach_policy()?;
@@ -4209,13 +2119,7 @@ impl<'a> Parser<'a> {
             }
             Token::Ident(name) if name.eq_ignore_ascii_case("APPLY") => {
                 self.advance()?;
-                match self.parse_apply_migration()? {
-                    QueryExpr::ApplyMigration(q) => Ok(SqlCommand::ApplyMigration(q)),
-                    other => Err(ParseError::new(
-                        format!("internal: APPLY MIGRATION produced unexpected kind {other:?}"),
-                        self.position(),
-                    )),
-                }
+                expect_query!(self, self.parse_apply_migration(), "APPLY MIGRATION produced unexpected kind", QueryExpr::ApplyMigration(q) => SqlCommand::ApplyMigration(q))
             }
             Token::Ident(name) if name.eq_ignore_ascii_case("RESET") => {
                 // RESET TENANT clears session-local tenant state; every
@@ -4233,27 +2137,9 @@ impl<'a> Parser<'a> {
             Token::Ident(name)
                 if name.eq_ignore_ascii_case("DESCRIBE") || name.eq_ignore_ascii_case("DESC") =>
             {
-                self.advance()?;
-                let collection = self.parse_dotted_admin_path(false)?;
-                let mut query = TableQuery::new("red.describe");
-                query.filter = Some(Filter::compare(
-                    FieldRef::column("", "collection"),
-                    CompareOp::Eq,
-                    Value::text(collection),
-                ));
-                Ok(SqlCommand::Select(query))
+                self.parse_describe_command()
             }
-            Token::Desc => {
-                self.advance()?;
-                let collection = self.parse_dotted_admin_path(false)?;
-                let mut query = TableQuery::new("red.describe");
-                query.filter = Some(Filter::compare(
-                    FieldRef::column("", "collection"),
-                    CompareOp::Eq,
-                    Value::text(collection),
-                ));
-                Ok(SqlCommand::Select(query))
-            }
+            Token::Desc => self.parse_describe_command(),
             Token::Ident(name) if name.eq_ignore_ascii_case("SCRUB") => {
                 self.advance()?;
                 let background = self.consume_ident_ci("BACKGROUND")?;
@@ -4275,13 +2161,11 @@ impl<'a> Parser<'a> {
                         ));
                     }
                     let collection = self.parse_dotted_admin_path(false)?;
-                    let mut query = TableQuery::new("red.show_create");
-                    query.filter = Some(Filter::compare(
-                        FieldRef::column("", "collection"),
-                        CompareOp::Eq,
-                        Value::text(collection),
-                    ));
-                    Ok(SqlCommand::Select(query))
+                    Ok(SqlCommand::Select(filtered_catalog_table(
+                        "red.show_create",
+                        "collection",
+                        collection,
+                    )))
                 } else if self.consume_ident_ci("CONFIG")? {
                     // Accept dotted prefixes the same way SET CONFIG does
                     // (`SHOW CONFIG durability.mode`), and empty prefix
@@ -4309,27 +2193,15 @@ impl<'a> Parser<'a> {
                     Ok(SqlCommand::ShowConfig { prefix, as_json })
                 } else if self.consume_ident_ci("COLLECTIONS")? {
                     let mut query = TableQuery::new("red.collections");
-                    let include_internal = if self.consume_ident_ci("INCLUDING")? {
-                        if !self.consume_ident_ci("INTERNAL")? {
-                            return Err(ParseError::expected(
-                                vec!["INTERNAL"],
-                                self.peek(),
-                                self.position(),
-                            ));
-                        }
-                        true
-                    } else {
-                        false
-                    };
+                    let include_internal = self.parse_including_internal()?;
                     self.parse_table_clauses(&mut query)?;
                     if !include_internal {
-                        let user_filter = query.filter.take();
-                        let hide_internal = crate::ast::Filter::Compare {
-                            field: FieldRef::column("", "internal"),
-                            op: CompareOp::Eq,
-                            value: Value::Boolean(false),
-                        };
-                        query.filter = Some(match user_filter {
+                        let hide_internal = Filter::compare(
+                            FieldRef::column("", "internal"),
+                            CompareOp::Eq,
+                            Value::Boolean(false),
+                        );
+                        query.filter = Some(match query.filter.take() {
                             Some(filter) => filter.and(hide_internal),
                             None => hide_internal,
                         });
@@ -4340,34 +2212,21 @@ impl<'a> Parser<'a> {
                         self, "table",
                     )?))
                 } else if self.consume_ident_ci("QUEUES")? {
-                    // Issue #535 — `SHOW QUEUES` desugars to the
-                    // `red.queues` virtual table (queue-shaped
-                    // columns), not the filtered `red.collections`
-                    // view. `INCLUDING INTERNAL` mirrors the
-                    // `SHOW COLLECTIONS` opt-in: without it, DLQ
-                    // targets and other auto-created queues are
-                    // hidden via the `internal = false` filter.
+                    // Issue #535 — `SHOW QUEUES` desugars to the `red.queues`
+                    // virtual table; without `INCLUDING INTERNAL`, DLQ targets
+                    // and auto-created queues are hidden via `internal = false`.
                     let mut query = TableQuery::new("red.queues");
-                    let include_internal = if self.consume_ident_ci("INCLUDING")? {
-                        if !self.consume_ident_ci("INTERNAL")? {
-                            return Err(ParseError::expected(
-                                vec!["INTERNAL"],
-                                self.peek(),
-                                self.position(),
-                            ));
-                        }
-                        true
-                    } else {
-                        false
-                    };
+                    let include_internal = self.parse_including_internal()?;
                     self.parse_table_clauses(&mut query)?;
                     if !include_internal {
-                        let hide_internal = Filter::Compare {
-                            field: FieldRef::column("", "internal"),
-                            op: CompareOp::Eq,
-                            value: Value::Boolean(false),
-                        };
-                        add_table_filter(&mut query, hide_internal);
+                        add_table_filter(
+                            &mut query,
+                            Filter::compare(
+                                FieldRef::column("", "internal"),
+                                CompareOp::Eq,
+                                Value::Boolean(false),
+                            ),
+                        );
                     }
                     Ok(SqlCommand::Select(query))
                 } else if self.consume_ident_ci("BRANCHES")? {
@@ -4410,13 +2269,11 @@ impl<'a> Parser<'a> {
                     )?))
                 } else if self.consume(&Token::Schema)? || self.consume_ident_ci("SCHEMA")? {
                     let collection = self.parse_dotted_admin_path(false)?;
-                    let mut query = TableQuery::new("red.columns");
-                    query.filter = Some(Filter::compare(
-                        FieldRef::column("", "collection"),
-                        CompareOp::Eq,
-                        Value::text(collection),
-                    ));
-                    Ok(SqlCommand::Select(query))
+                    Ok(SqlCommand::Select(filtered_catalog_table(
+                        "red.columns",
+                        "collection",
+                        collection,
+                    )))
                 } else if self.consume_ident_ci("INDICES")? || self.consume_ident_ci("INDEXES")? {
                     let mut query = TableQuery::new("red.show_indexes");
                     if self.consume(&Token::On)? {
@@ -4471,33 +2328,17 @@ impl<'a> Parser<'a> {
                     // Optional `FOR` keyword: `SHOW STATS FOR <collection>`
                     // desugars identically to `SHOW STATS <collection>`.
                     let _ = self.consume(&Token::For)?;
-                    let collection = match self.peek().clone() {
-                        Token::Ident(name) => {
-                            self.advance()?;
-                            Some(name)
-                        }
-                        Token::String(name) => {
-                            self.advance()?;
-                            Some(name)
-                        }
-                        _ => None,
-                    };
+                    let collection = self.optional_ident_or_string()?;
                     self.parse_table_clauses(&mut query)?;
                     if let Some(collection) = collection {
-                        let filter = Filter::compare(
-                            FieldRef::column("red.stats", "collection"),
-                            CompareOp::Eq,
-                            Value::text(collection),
+                        append_table_filter_and_expr(
+                            &mut query,
+                            Filter::compare(
+                                FieldRef::column("red.stats", "collection"),
+                                CompareOp::Eq,
+                                Value::text(collection),
+                            ),
                         );
-                        let expr = filter_to_expr(&filter);
-                        query.where_expr = Some(match query.where_expr.take() {
-                            Some(existing) => Expr::binop(BinOp::And, existing, expr),
-                            None => expr,
-                        });
-                        query.filter = Some(match query.filter.take() {
-                            Some(existing) => existing.and(filter),
-                            None => filter,
-                        });
                     }
                     Ok(SqlCommand::Select(query))
                 } else if self.consume_ident_ci("SAMPLE")? {
@@ -4600,15 +2441,7 @@ impl<'a> Parser<'a> {
             Token::Rollback => {
                 self.advance()?;
                 if matches!(self.peek(), Token::Ident(n) if n.eq_ignore_ascii_case("MIGRATION")) {
-                    match self.parse_rollback_migration_after_keyword()? {
-                        QueryExpr::RollbackMigration(q) => Ok(SqlCommand::RollbackMigration(q)),
-                        other => Err(ParseError::new(
-                            format!(
-                                "internal: ROLLBACK MIGRATION produced unexpected kind {other:?}"
-                            ),
-                            self.position(),
-                        )),
-                    }
+                    expect_query!(self, self.parse_rollback_migration_after_keyword(), "ROLLBACK MIGRATION produced unexpected kind", QueryExpr::RollbackMigration(q) => SqlCommand::RollbackMigration(q))
                 } else {
                     let _ = self.consume(&Token::Work)? || self.consume(&Token::Transaction)?;
                     if self.consume(&Token::To)? {
@@ -4785,5 +2618,574 @@ impl<'a> Parser<'a> {
                 self.position(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frontend(input: &str) -> FrontendStatement {
+        parse_frontend(input)
+            .unwrap_or_else(|err| panic!("failed to parse frontend {input:?}: {err:?}"))
+    }
+
+    fn expr(input: &str) -> QueryExpr {
+        frontend(input).into_query_expr()
+    }
+
+    fn sql_command(input: &str) -> SqlCommand {
+        sql_command_result(input)
+            .unwrap_or_else(|err| panic!("failed to parse SQL command {input:?}: {err:?}"))
+    }
+
+    fn sql_command_result(input: &str) -> Result<SqlCommand, ParseError> {
+        let mut parser = Parser::new(input)?;
+        parser.parse_sql_command()
+    }
+
+    fn assert_text(value: &Value, expected: &str) {
+        match value {
+            Value::Text(text) => assert_eq!(text.as_ref(), expected),
+            other => panic!("expected text {expected:?}, got {other:?}"),
+        }
+    }
+
+    fn assert_frontend_errs(inputs: &[&str]) {
+        for input in inputs {
+            assert!(parse_frontend(input).is_err(), "expected err for {input:?}");
+        }
+    }
+
+    fn assert_cmd_errs(inputs: &[&str]) {
+        for input in inputs {
+            assert!(
+                sql_command_result(input).is_err(),
+                "expected err for {input:?}"
+            );
+        }
+    }
+
+    macro_rules! assert_expr {
+        ($sql:expr, $($pat:tt)+) => {
+            assert!(matches!(expr($sql), $($pat)+), "unexpected expr for {:?}", $sql);
+        };
+    }
+
+    macro_rules! assert_cmd {
+        ($sql:expr, $($pat:tt)+) => {
+            assert!(matches!(sql_command($sql), $($pat)+), "unexpected cmd for {:?}", $sql);
+        };
+    }
+
+    macro_rules! extract_expr {
+        ($sql:expr, $pat:pat => $val:expr) => {
+            match expr($sql) {
+                $pat => $val,
+                other => panic!("unexpected expr for {:?}: {other:?}", $sql),
+            }
+        };
+    }
+
+    macro_rules! extract_cmd {
+        ($sql:expr, $pat:pat => $val:expr) => {
+            match sql_command($sql) {
+                $pat => $val,
+                other => panic!("unexpected cmd for {:?}: {other:?}", $sql),
+            }
+        };
+    }
+
+    macro_rules! assert_round_trips {
+        (full; $( ($sql:expr, $pat:pat) ),+ $(,)?) => {
+            $(
+                assert!(matches!(sql_command($sql), $pat), "unexpected command for {}", $sql);
+                assert!(
+                    matches!(sql_command($sql).into_statement().into_command(), $pat),
+                    "statement round trip changed command for {}",
+                    $sql
+                );
+                assert!(
+                    !matches!(
+                        sql_command($sql).into_query_expr(),
+                        QueryExpr::Table(TableQuery { table, .. }) if table.is_empty()
+                    ),
+                    "lowering produced an empty table placeholder for {}",
+                    $sql
+                );
+            )+
+        };
+        (stmt; $( ($sql:expr, $pat:pat) ),+ $(,)?) => {
+            $(
+                assert!(matches!(sql_command($sql), $pat), "unexpected command for {}", $sql);
+                assert!(
+                    matches!(sql_command($sql).into_statement().into_command(), $pat),
+                    "statement round trip changed command for {}",
+                    $sql
+                );
+            )+
+        };
+    }
+
+    #[test]
+    fn parse_frontend_routes_core_sql_statements() {
+        let FrontendStatement::Sql(SqlStatement::Query(SqlQuery::Select(q))) =
+            frontend("SELECT * FROM users")
+        else {
+            panic!("SELECT should route to SqlStatement::Query::Select");
+        };
+        assert_eq!(q.table, "users");
+
+        let q = extract_expr!("INSERT INTO users (id, name) VALUES (1, 'ada')", QueryExpr::Insert(q) => q);
+        assert_eq!((q.table.as_str(), q.values.len()), ("users", 1));
+        assert_eq!(q.columns, vec!["id", "name"]);
+
+        let q = extract_expr!("UPDATE users SET name = 'ada' WHERE id = 1", QueryExpr::Update(q) => q);
+        assert_eq!((q.table.as_str(), q.assignments[0].0.as_str()), ("users", "name"));
+
+        let q = extract_expr!("DELETE FROM users WHERE id = 1", QueryExpr::Delete(q) => q);
+        assert_eq!(q.table, "users");
+        assert!(q.filter.is_some());
+
+        let q = extract_expr!("CREATE TABLE users (id INT, name TEXT)", QueryExpr::CreateTable(q) => q);
+        assert_eq!((q.collection_model, q.name.as_str(), q.columns[0].name.as_str()), (CollectionModel::Table, "users", "id"));
+
+        let q = extract_expr!("DROP TABLE IF EXISTS users", QueryExpr::DropTable(q) => q);
+        assert_eq!((q.name.as_str(), q.if_exists), ("users", true));
+    }
+
+    #[test]
+    fn parse_frontend_routes_admin_and_catalog_sql() {
+        let q = extract_expr!("SHOW COLLECTIONS", QueryExpr::Table(q) => q);
+        assert_eq!(q.table, "red.collections");
+        assert!(q.filter.is_some());
+
+        let q = extract_expr!("SHOW TABLES LIMIT 5", QueryExpr::Table(q) => q);
+        assert_eq!((q.table.as_str(), q.limit, q.filter.is_some()), ("red.collections", Some(5), true));
+
+        assert_expr!("SHOW CONFIG durability.mode", QueryExpr::ShowConfig { prefix: Some(p), as_json: false } if p == "durability.mode");
+        assert_expr!("SHOW CONFIG", QueryExpr::ShowConfig { prefix: None, as_json: false });
+        assert_expr!("SHOW CONFIG runtime.result_cache AS JSON", QueryExpr::ShowConfig { prefix: Some(p), as_json: true } if p == "runtime.result_cache");
+        assert_expr!("SHOW CONFIG FORMAT JSON", QueryExpr::ShowConfig { prefix: None, as_json: true });
+
+        let (key, value) = extract_expr!("SET CONFIG durability.mode = 'sync'", QueryExpr::SetConfig { key, value } => (key, value));
+        assert_eq!(key, "durability.mode");
+        assert_text(&value, "sync");
+
+        let (key, value) = extract_expr!("SET SECRET provider.api_key = 'sk_test'", QueryExpr::SetSecret { key, value } => (key, value));
+        assert_eq!(key, "provider.api_key");
+        assert_text(&value, "sk_test");
+
+        assert_expr!("SET SECRET red.secrets.provider.api_key = 'sk_test'", QueryExpr::SetSecret { key, .. } if key == "red.secret.provider.api_key");
+        assert_expr!("DELETE SECRET provider.api_key", QueryExpr::DeleteSecret { key } if key == "provider.api_key");
+        assert_expr!("DELETE SECRET red.secrets.provider.api_key", QueryExpr::DeleteSecret { key } if key == "red.secret.provider.api_key");
+        assert_expr!("SHOW SECRETS provider", QueryExpr::ShowSecrets { prefix: Some(p) } if p == "provider");
+        assert_expr!("SHOW SECRETS red.secrets.provider", QueryExpr::ShowSecrets { prefix: Some(p) } if p == "red.secret.provider");
+        assert_expr!("SET TENANT 'acme'", QueryExpr::SetTenant(Some(t)) if t == "acme");
+        assert_expr!("RESET TENANT", QueryExpr::SetTenant(None));
+        assert_expr!("SHOW TENANT", QueryExpr::ShowTenant);
+        assert_expr!("BEGIN ISOLATION LEVEL SNAPSHOT", QueryExpr::TransactionControl(TxnControl::Begin(Some(IsolationLevel::SnapshotIsolation))));
+        assert_expr!("ROLLBACK TO SAVEPOINT sp1", QueryExpr::TransactionControl(TxnControl::RollbackToSavepoint(n)) if n == "sp1");
+        assert_expr!("VACUUM FULL users", QueryExpr::MaintenanceCommand(MaintenanceCommand::Vacuum { target: Some(t), full: true }) if t == "users");
+    }
+
+    #[test]
+    fn config_paths_accept_reserved_words_as_the_first_segment() {
+        for (query, expected) in [
+            ("SET CONFIG queue.max_wait_ms = 1", "queue.max_wait_ms"),
+            ("SET CONFIG kv.watch.idle_timeout_ms = 1", "kv.watch.idle_timeout_ms"),
+            ("SET CONFIG server.max_body_size = 1", "server.max_body_size"),
+            ("SET CONFIG timeseries.default_chunk_size = 1", "timeseries.default_chunk_size"),
+        ] {
+            assert_expr!(query, QueryExpr::SetConfig { key, .. } if key == expected);
+        }
+        assert_expr!("SHOW CONFIG queue.max_wait_ms", QueryExpr::ShowConfig { prefix: Some(p), as_json: false } if p == "queue.max_wait_ms");
+    }
+
+    #[test]
+    fn parse_frontend_routes_extended_schema_sql() {
+        assert_expr!("CREATE SCHEMA IF NOT EXISTS app", QueryExpr::CreateSchema(CreateSchemaQuery { name, if_not_exists: true }) if name == "app");
+        assert_expr!("DROP SCHEMA IF EXISTS app CASCADE", QueryExpr::DropSchema(DropSchemaQuery { name, if_exists: true, cascade: true }) if name == "app");
+        assert_expr!("CREATE SEQUENCE IF NOT EXISTS seq START WITH 10 INCREMENT BY 2", QueryExpr::CreateSequence(CreateSequenceQuery { name, if_not_exists: true, start: 10, increment: 2 }) if name == "seq");
+        assert_expr!("DROP SEQUENCE IF EXISTS seq", QueryExpr::DropSequence(DropSequenceQuery { name, if_exists: true }) if name == "seq");
+
+        let copy = extract_expr!("COPY users FROM '/tmp/u.csv' WITH (FORMAT = csv, HEADER = true, DELIMITER = ';')", QueryExpr::CopyFrom(c) => c);
+        assert_eq!((copy.table.as_str(), copy.path.as_str(), copy.format, copy.delimiter, copy.has_header), ("users", "/tmp/u.csv", CopyFormat::Csv, Some(';'), true));
+
+        let view = extract_expr!(
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS mv WITH RETENTION 1 h AS SELECT id FROM users REFRESH EVERY 5 s",
+            QueryExpr::CreateView(v) => v
+        );
+        assert_eq!(
+            (view.name.as_str(), view.materialized, view.if_not_exists, view.retention_duration_ms, view.refresh_every_ms),
+            ("mv", true, true, Some(3_600_000), Some(5_000))
+        );
+        assert!(matches!(*view.query, QueryExpr::Table(_)));
+
+        assert_expr!("DROP MATERIALIZED VIEW IF EXISTS mv", QueryExpr::DropView(DropViewQuery { name, materialized: true, if_exists: true }) if name == "mv");
+        assert_expr!("REFRESH MATERIALIZED VIEW mv", QueryExpr::RefreshMaterializedView(RefreshMaterializedViewQuery { name }) if name == "mv");
+    }
+
+    #[test]
+    fn parse_frontend_routes_fdw_policy_auth_and_migrations() {
+        let server = extract_expr!(
+            "CREATE SERVER IF NOT EXISTS csvsrv FOREIGN DATA WRAPPER csv OPTIONS (path '/data')",
+            QueryExpr::CreateServer(s) => s
+        );
+        assert_eq!((server.name.as_str(), server.wrapper.as_str(), server.if_not_exists), ("csvsrv", "csv", true));
+        assert_eq!(server.options, vec![("path".to_string(), "/data".to_string())]);
+
+        let table = extract_expr!(
+            "CREATE FOREIGN TABLE IF NOT EXISTS ext_users (id INT, name TEXT) SERVER csvsrv OPTIONS (file 'users.csv')",
+            QueryExpr::CreateForeignTable(t) => t
+        );
+        assert_eq!((table.name.as_str(), table.server.as_str(), table.if_not_exists, table.columns.len(), table.columns[0].not_null), ("ext_users", "csvsrv", true, 2, false));
+
+        assert_expr!("DROP SERVER IF EXISTS csvsrv CASCADE", QueryExpr::DropServer(DropServerQuery { name, if_exists: true, cascade: true }) if name == "csvsrv");
+        assert_expr!("DROP FOREIGN TABLE IF EXISTS ext_users", QueryExpr::DropForeignTable(DropForeignTableQuery { name, if_exists: true }) if name == "ext_users");
+
+        let policy = extract_expr!(
+            "CREATE POLICY readonly ON NODES OF mygraph FOR SELECT TO analytics USING (public = 1)",
+            QueryExpr::CreatePolicy(p) => p
+        );
+        assert_eq!(
+            (policy.name.as_str(), policy.table.as_str(), policy.action, policy.role.as_deref(), policy.target_kind.as_ident()),
+            ("readonly", "mygraph", Some(PolicyAction::Select), Some("analytics"), "nodes")
+        );
+
+        assert_expr!("DROP POLICY IF EXISTS readonly ON mygraph", QueryExpr::DropPolicy(DropPolicyQuery { name, table, if_exists: true }) if name == "readonly" && table == "mygraph");
+        assert_expr!("GRANT SELECT ON TABLE public.users TO tenant1.alice", QueryExpr::Grant(g) if g.actions == vec!["SELECT"] && g.objects[0].schema.as_deref() == Some("public"));
+        assert_expr!("REVOKE GRANT OPTION FOR USAGE ON SCHEMA analytics FROM GROUP analysts", QueryExpr::Revoke(r) if r.grant_option_for && !r.all);
+        assert_expr!("ALTER USER bob ENABLE SET search_path TO 'public'", QueryExpr::AlterUser(u) if u.username == "bob" && u.attributes.len() == 2);
+        assert_expr!("CREATE USER tenant1.alice WITH PASSWORD 'pw' ROLE write", QueryExpr::CreateUser(u) if u.tenant.as_deref() == Some("tenant1") && u.username == "alice" && u.password == "pw" && u.role == "write");
+        assert_expr!("CREATE POLICY 'readonly' AS '{\"Statement\":[]}'", QueryExpr::CreateIamPolicy { id, json } if id == "readonly" && json == "{\"Statement\":[]}");
+        assert_expr!("DROP POLICY 'readonly'", QueryExpr::DropIamPolicy { id } if id == "readonly");
+        assert_expr!("CREATE MIGRATION m2 DEPENDS ON m0 BATCH 10 ROWS AS CREATE TABLE accounts (id INT)", QueryExpr::CreateMigration(m) if m.name == "m2" && m.depends_on == vec!["m0".to_string()] && m.batch_size == Some(10));
+        assert_expr!("APPLY MIGRATION * FOR TENANT tenant1", QueryExpr::ApplyMigration(a) if a.for_tenant.as_deref() == Some("tenant1"));
+        assert_expr!("ROLLBACK MIGRATION m2", QueryExpr::RollbackMigration(RollbackMigrationQuery { name }) if name == "m2");
+        assert_expr!("EXPLAIN MIGRATION m2", QueryExpr::ExplainMigration(ExplainMigrationQuery { name }) if name == "m2");
+    }
+
+    #[test]
+    fn parse_sql_statement_covers_statement_category_wrapping() {
+        macro_rules! assert_stmt {
+            ($( ($sql:expr, $pat:pat) ),+ $(,)?) => {
+                $(
+                    let stmt = Parser::new($sql)
+                        .expect("lexer")
+                        .parse_sql_statement()
+                        .unwrap_or_else(|err| panic!("failed to parse {:?}: {err:?}", $sql));
+                    assert!(matches!(stmt, $pat), "{}", $sql);
+                )+
+            };
+        }
+        assert_stmt!(
+            ("SELECT * FROM users", SqlStatement::Query(SqlQuery::Select(_))),
+            ("INSERT INTO users (id) VALUES (1)", SqlStatement::Mutation(SqlMutation::Insert(_))),
+            ("CREATE SCHEMA app", SqlStatement::Schema(SqlSchemaCommand::CreateSchema(_))),
+            ("SET TENANT 'acme'", SqlStatement::Admin(SqlAdminCommand::SetTenant(_))),
+        );
+    }
+
+    #[test]
+    fn parse_frontend_routes_non_sql_frontends() {
+        assert_expr!(
+            "KV GET settings.feature",
+            QueryExpr::KvCommand(KvCommand::Get { model: CollectionModel::Kv, collection, key })
+                if collection == "settings" && key == "feature"
+        );
+        assert_expr!(
+            "WATCH CONFIG app PREFIX feature FROM LSN 7",
+            QueryExpr::ConfigCommand(ConfigCommand::Watch { collection, key, prefix: true, from_lsn: Some(7) })
+                if collection == "app" && key == "feature"
+        );
+        assert_expr!(
+            "LIST CONFIG app PREFIX feature LIMIT 3 OFFSET 1",
+            QueryExpr::ConfigCommand(ConfigCommand::List { collection, prefix: Some(p), limit: Some(3), offset: 1 })
+                if collection == "app" && p == "feature"
+        );
+
+        for (sql, exp_model, exp_col, exp_prefix, exp_limit, exp_offset, exp_json) in [
+            ("KV LIST settings PREFIX 'feature.' LIMIT 10 OFFSET 2", CollectionModel::Kv, "settings", Some("feature."), Some(10), 2, false),
+            ("LIST KV settings PREFIX feature LIMIT 10 OFFSET 2", CollectionModel::Kv, "settings", Some("feature"), Some(10), 2, false),
+            ("LIST VAULT secrets PREFIX api LIMIT 10 OFFSET 2", CollectionModel::Vault, "secrets", Some("api"), Some(10), 2, false),
+        ] {
+            let (model, collection, prefix, limit, offset, as_json) = extract_expr!(
+                sql,
+                QueryExpr::KvCommand(KvCommand::List { model, collection, prefix, limit, offset, as_json }) => (model, collection, prefix, limit, offset, as_json)
+            );
+            assert_eq!((model, collection.as_str(), prefix.as_deref(), limit, offset, as_json), (exp_model, exp_col, exp_prefix, exp_limit, exp_offset, exp_json), "{sql}");
+        }
+        assert_expr!(
+            "KV LIST settings PREFIX feature AS JSON",
+            QueryExpr::KvCommand(KvCommand::List { model: CollectionModel::Kv, collection, prefix: Some(p), as_json: true, .. })
+                if collection == "settings" && p == "feature"
+        );
+        for (sql, exp_model, exp_col, exp_key, exp_lsn) in [
+            ("WATCH sessions.user.* FROM LSN 3", CollectionModel::Kv, "sessions", "user", Some(3)),
+            ("WATCH VAULT secrets PREFIX api FROM LSN 7", CollectionModel::Vault, "secrets", "api", Some(7)),
+        ] {
+            let (model, collection, key, prefix, from_lsn) = extract_expr!(
+                sql,
+                QueryExpr::KvCommand(KvCommand::Watch { model, collection, key, prefix, from_lsn }) => (model, collection, key, prefix, from_lsn)
+            );
+            assert_eq!((model, collection.as_str(), key.as_str(), prefix, from_lsn), (exp_model, exp_col, exp_key, true, exp_lsn), "{sql}");
+        }
+
+        assert_expr!(
+            "INVALIDATE CONFIG app feature_flag",
+            QueryExpr::ConfigCommand(ConfigCommand::InvalidVolatileOperation { operation, collection, key: Some(key) })
+                if operation == "INVALIDATE" && collection == "app" && key == "feature_flag"
+        );
+        assert_expr!(
+            "INVALIDATE TAGS [user:42, org:7] FROM sessions",
+            QueryExpr::KvCommand(KvCommand::InvalidateTags { collection, tags })
+                if collection == "sessions" && tags == vec!["user:42".to_string(), "org:7".to_string()]
+        );
+
+        let q = extract_expr!("EVENTS BACKFILL users WHERE status = 'active' TO audit LIMIT 10", QueryExpr::EventsBackfill(q) => q);
+        assert_eq!((q.collection.as_str(), q.where_filter.as_deref(), q.target_queue.as_str(), q.limit), ("users", Some("status = 'active'"), "audit", Some(10)));
+
+        let q = extract_expr!("EVENTS STATUS users LIMIT 2", QueryExpr::Table(q) => q);
+        assert_eq!((q.table.as_str(), q.limit, q.filter.is_some()), ("red.subscriptions", Some(2), true));
+
+        assert_expr!("EVENTS BACKFILL STATUS users", QueryExpr::EventsBackfillStatus { collection } if collection == "users");
+        assert_frontend_errs(&["LIST UNKNOWN", "EVENTS UNKNOWN"]);
+    }
+
+    #[test]
+    fn parse_frontend_routes_ranking_reads() {
+        assert_expr!("RANK OF 42 IN page_rank", QueryExpr::RankOf(RankOfQuery { ranking, entity_id: 42 }) if ranking == "page_rank");
+        assert_expr!("APPROX RANK OF 7 IN page_rank", QueryExpr::ApproxRankOf(RankOfQuery { ranking, entity_id: 7 }) if ranking == "page_rank");
+        assert_expr!("RANK RANGE 1 TO 3 IN page_rank", QueryExpr::RankRange(RankRangeQuery { ranking, lo: 1, hi: 3 }) if ranking == "page_rank");
+        assert_expr!("ZRANK page_rank 0", QueryExpr::RankOf(RankOfQuery { ranking, entity_id: 0 }) if ranking == "page_rank");
+        assert_expr!("ZRANGE page_rank 0 3 WITHSCORES", QueryExpr::RankRange(RankRangeQuery { ranking, lo: 1, hi: 4 }) if ranking == "page_rank");
+        assert_frontend_errs(&["RANK RANGE 3 TO 1 IN page_rank"]);
+    }
+
+    #[test]
+    fn parse_frontend_covers_multimodel_command_routing() {
+        assert_expr!("GRAPH CENTRALITY ALGORITHM pagerank LIMIT 5", QueryExpr::GraphCommand(GraphCommand::Centrality { algorithm, limit: Some(5), .. }) if algorithm == "pagerank");
+        assert_expr!("SEARCH TEXT 'login failure' COLLECTION incidents LIMIT 20 FUZZY", QueryExpr::SearchCommand(SearchCommand::Text { query, collection: Some(c), limit: 20, fuzzy: true, .. }) if query == "login failure" && c == "incidents");
+        assert_expr!("ASK 'why did login fail?' USING openai LIMIT 3", QueryExpr::Ask(q) if q.question == "why did login fail?" && q.provider.as_deref() == Some("openai") && q.limit == Some(3));
+        assert_expr!("QUEUE LEN tasks", QueryExpr::QueueCommand(QueueCommand::Len { queue }) if queue == "tasks");
+        assert_expr!("TREE REBALANCE forest.org DRY RUN", QueryExpr::TreeCommand(TreeCommand::Rebalance { collection, tree_name, dry_run: true }) if collection == "forest" && tree_name == "org");
+        assert_expr!("HLL COUNT visitors", QueryExpr::ProbabilisticCommand(ProbabilisticCommand::HllCount { names }) if names == vec!["visitors".to_string()]);
+    }
+
+    #[test]
+    fn sql_command_round_trips_multimodel_schema_variants() {
+        assert_round_trips!(full;
+            ("EXPLAIN ALTER FOR CREATE TABLE users (id INT) FORMAT JSON", SqlCommand::ExplainAlter(_)),
+            ("CREATE TABLE users (id INT)", SqlCommand::CreateTable(_)),
+            ("DROP TABLE IF EXISTS users", SqlCommand::DropTable(_)),
+            ("ALTER TABLE users ADD COLUMN status TEXT", SqlCommand::AlterTable(_)),
+            ("CREATE INDEX idx_email ON users (email) USING HASH", SqlCommand::CreateIndex(_)),
+            ("DROP INDEX IF EXISTS idx_email ON users", SqlCommand::DropIndex(_)),
+            ("CREATE GRAPH identity", SqlCommand::CreateTable(_)),
+            ("CREATE DOCUMENT docs", SqlCommand::CreateTable(_)),
+            ("CREATE VECTOR embeddings DIM 4", SqlCommand::CreateVector(_)),
+            ("CREATE COLLECTION turbo KIND vector.turbo DIM 3", SqlCommand::CreateCollection(_)),
+            ("CREATE KV settings", SqlCommand::CreateTable(_)),
+            ("CREATE CONFIG app", SqlCommand::CreateTable(_)),
+            ("CREATE VAULT secrets WITH OWN MASTER KEY", SqlCommand::CreateTable(_)),
+            ("CREATE TIMESERIES metrics RETENTION 90 d", SqlCommand::CreateTimeSeries(_)),
+            ("CREATE METRIC svc.latency TYPE gauge ROLE sli", SqlCommand::CreateMetric(_)),
+            ("ALTER METRIC svc.latency SET ROLE internal", SqlCommand::AlterMetric(_)),
+            ("CREATE SLO svc.availability ON svc.latency TARGET 99.9 WINDOW 5 m", SqlCommand::CreateSlo(_)),
+            ("CREATE QUEUE tasks MAX_SIZE 100", SqlCommand::CreateQueue(_)),
+            ("ALTER QUEUE tasks SET MODE FANOUT", SqlCommand::AlterQueue(_)),
+            ("CREATE TREE org IN forest ROOT LABEL root MAX_CHILDREN 4", SqlCommand::CreateTree(_)),
+            ("CREATE HLL visitors PRECISION 14", SqlCommand::Probabilistic(_)),
+            ("CREATE SKETCH freqs WIDTH 512 DEPTH 3", SqlCommand::Probabilistic(_)),
+            ("CREATE FILTER seen CAPACITY 1024", SqlCommand::Probabilistic(_)),
+            ("COPY users FROM '/tmp/u.csv'", SqlCommand::CopyFrom(_)),
+            ("CREATE VIEW active_users AS SELECT * FROM users", SqlCommand::CreateView(_)),
+            ("DROP VIEW active_users", SqlCommand::DropView(_)),
+            ("REFRESH MATERIALIZED VIEW active_users", SqlCommand::RefreshMaterializedView(_)),
+            ("CREATE SERVER mycsv FOREIGN DATA WRAPPER csv OPTIONS (base_path '/data')", SqlCommand::CreateServer(_)),
+            ("DROP SERVER IF EXISTS mycsv CASCADE", SqlCommand::DropServer(_)),
+            ("CREATE FOREIGN TABLE ext_users (id INT, name TEXT) SERVER mycsv OPTIONS (path 'users.csv')", SqlCommand::CreateForeignTable(_)),
+            ("DROP FOREIGN TABLE IF EXISTS ext_users", SqlCommand::DropForeignTable(_)),
+        );
+    }
+
+    #[test]
+    fn sql_command_round_trips_drop_truncate_and_maintenance_variants() {
+        assert_round_trips!(stmt;
+            ("DROP GRAPH IF EXISTS identity", SqlCommand::DropGraph(_)),
+            ("DROP VECTOR IF EXISTS embeddings", SqlCommand::DropVector(_)),
+            ("DROP DOCUMENT IF EXISTS docs", SqlCommand::DropDocument(_)),
+            ("DROP KV IF EXISTS settings", SqlCommand::DropKv(_)),
+            ("DROP CONFIG IF EXISTS app", SqlCommand::DropKv(_)),
+            ("DROP VAULT IF EXISTS secrets", SqlCommand::DropKv(_)),
+            ("DROP COLLECTION IF EXISTS docs", SqlCommand::DropCollection(_)),
+            ("DROP TIMESERIES IF EXISTS metrics", SqlCommand::DropTimeSeries(_)),
+            ("DROP HYPERTABLE IF EXISTS metrics", SqlCommand::DropTimeSeries(_)),
+            ("DROP QUEUE IF EXISTS tasks", SqlCommand::DropQueue(_)),
+            ("DROP TREE IF EXISTS org IN forest", SqlCommand::DropTree(_)),
+            ("DROP HLL IF EXISTS visitors", SqlCommand::Probabilistic(_)),
+            ("DROP SKETCH IF EXISTS freqs", SqlCommand::Probabilistic(_)),
+            ("DROP FILTER IF EXISTS seen", SqlCommand::Probabilistic(_)),
+            ("TRUNCATE VECTOR IF EXISTS embeddings", SqlCommand::Truncate(_)),
+            ("COMMIT WORK", SqlCommand::TransactionControl(TxnControl::Commit)),
+            ("ROLLBACK", SqlCommand::TransactionControl(TxnControl::Rollback)),
+            ("SAVEPOINT before_batch", SqlCommand::TransactionControl(TxnControl::Savepoint(_))),
+            ("RELEASE SAVEPOINT before_batch", SqlCommand::TransactionControl(TxnControl::ReleaseSavepoint(_))),
+            ("ANALYZE users", SqlCommand::Maintenance(MaintenanceCommand::Analyze { .. })),
+            ("VACUUM", SqlCommand::Maintenance(MaintenanceCommand::Vacuum { .. })),
+        );
+    }
+
+    #[test]
+    fn parse_sql_command_covers_show_and_error_branches() {
+        assert_cmd!("SHOW CREATE TABLE public.users", SqlCommand::Select(TableQuery { table, .. }) if table == "red.show_create");
+        assert_cmd!("SHOW COLLECTIONS INCLUDING INTERNAL LIMIT 2", SqlCommand::Select(TableQuery { table, limit: Some(2), .. }) if table == "red.collections");
+        assert_cmd!("SHOW QUEUES INCLUDING INTERNAL", SqlCommand::Select(TableQuery { table, filter: None, .. }) if table == "red.queues");
+        assert_cmd!("SHOW INDICES ON users", SqlCommand::Select(TableQuery { table, filter: Some(_), .. }) if table == "red.show_indexes");
+        assert_cmd!("SHOW POLICIES ON users WHERE action = 'SELECT'", SqlCommand::Select(TableQuery { table, filter: Some(_), .. }) if table == "red.policies");
+        assert_cmd!("SHOW STATS 'users' WHERE rows > 0", SqlCommand::Select(TableQuery { table, filter: Some(_), .. }) if table == "red.stats");
+        assert_cmd!("SHOW SAMPLE users", SqlCommand::Select(TableQuery { table, limit: Some(10), .. }) if table == "users");
+        assert_cmd!("DESC public.users", SqlCommand::Select(TableQuery { table, filter: Some(_), .. }) if table == "red.describe");
+        assert_cmd!("BEGIN ISOLATION LEVEL SERIALIZABLE", SqlCommand::TransactionControl(TxnControl::Begin(Some(IsolationLevel::Serializable))));
+        assert_cmd_errs(&[
+            "CREATE VIEW v WITH RETENTION 1 h AS SELECT * FROM users",
+            "CREATE TABLE bad WITH ANALYTICS (centrality)",
+            "EVENTS BACKFILL STATUS users",
+        ]);
+    }
+
+    #[test]
+    fn parse_sql_command_covers_remaining_catalog_and_copy_shapes() {
+        for input in [
+            "SHOW VECTORS",
+            "SHOW DOCUMENTS",
+            "SHOW TIMESERIES",
+            "SHOW GRAPHS",
+            "SHOW CONFIGS",
+            "SHOW VAULTS",
+            "SHOW KV",
+            "SHOW SCHEMA public.users",
+        ] {
+            assert_cmd!(input, SqlCommand::Select(_));
+        }
+
+        for input in [
+            "TRUNCATE TABLE users",
+            "TRUNCATE GRAPH identity",
+            "TRUNCATE DOCUMENT docs",
+            "TRUNCATE TIMESERIES metrics",
+            "TRUNCATE METRICS metrics",
+            "TRUNCATE KV settings",
+            "TRUNCATE QUEUE tasks",
+            "TRUNCATE COLLECTION docs",
+        ] {
+            assert_cmd!(input, SqlCommand::Truncate(_));
+        }
+        assert_cmd_errs(&["TRUNCATE UNKNOWN users"]);
+
+        for (sql, has_header, delimiter) in [
+            ("COPY users FROM '/tmp/u.csv' WITH (HEADER)", true, None),
+            ("COPY users FROM '/tmp/u.csv' WITH (HEADER = false)", false, None),
+            ("COPY users FROM '/tmp/u.csv' DELIMITER '|' HEADER", true, Some('|')),
+        ] {
+            let copy = extract_cmd!(sql, SqlCommand::CopyFrom(c) => c);
+            assert_eq!((copy.has_header, copy.delimiter), (has_header, delimiter), "{sql}");
+        }
+    }
+
+    #[test]
+    fn parse_sql_command_covers_remaining_ranking_and_event_errors() {
+        assert_expr!("APPROXIMATE RANK OF 9 IN page_rank", QueryExpr::ApproxRankOf(RankOfQuery { ranking, entity_id: 9 }) if ranking == "page_rank");
+        assert_frontend_errs(&[
+            "APPROX OF 7 IN page_rank",
+            "RANK 1 IN page_rank",
+            "RANK RANGE 0 TO 3 IN page_rank",
+            "ZRANK page_rank -1",
+            "ZRANGE page_rank 3 1",
+            "EVENTS BACKFILL users WHERE TO audit",
+        ]);
+
+        let q = extract_expr!("EVENTS STATUS 'users' WHERE active = true", QueryExpr::Table(q) => q);
+        assert_eq!((q.table.as_str(), q.filter.is_some(), q.where_expr.is_some()), ("red.subscriptions", true, true));
+
+        let q = extract_expr!("EVENTS BACKFILL users TO audit", QueryExpr::EventsBackfill(q) => q);
+        assert_eq!((q.collection.as_str(), q.where_filter, q.limit), ("users", None, None));
+    }
+
+    #[test]
+    fn parse_sql_command_covers_analytics_non_goal_rejections() {
+        for head in ["ANALYTICS", "EVENT", "COHORT", "FUNNEL", "SLA", "ADAPTER"] {
+            let err = sql_command_result(&format!("CREATE {head} demo"))
+                .expect_err("analytics v0 non-goal should be rejected");
+            assert!(err.to_string().contains(&format!("CREATE {head}")), "{err}");
+        }
+    }
+
+    #[test]
+    fn parse_sql_command_covers_transaction_isolation_edges() {
+        for (input, expected) in [
+            ("BEGIN ISOLATION LEVEL READ UNCOMMITTED", IsolationLevel::ReadUncommitted),
+            ("BEGIN ISOLATION LEVEL READ COMMITTED", IsolationLevel::ReadCommitted),
+            ("BEGIN ISOLATION LEVEL REPEATABLE READ", IsolationLevel::SnapshotIsolation),
+            ("START TRANSACTION ISOLATION LEVEL SNAPSHOT", IsolationLevel::SnapshotIsolation),
+            ("BEGIN ISOLATION LEVEL SERIALIZABLE", IsolationLevel::Serializable),
+        ] {
+            assert_cmd!(input, SqlCommand::TransactionControl(TxnControl::Begin(Some(level))) if level == expected);
+        }
+
+        assert_cmd_errs(&[
+            "BEGIN ISOLATION LEVEL READ",
+            "BEGIN ISOLATION LEVEL REPEATABLE",
+            "BEGIN ISOLATION LEVEL CHAOS",
+            "BEGIN READ ONLY,",
+        ]);
+        for input in [
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            "START TRANSACTION READ ONLY, ISOLATION LEVEL REPEATABLE READ",
+        ] {
+            assert_cmd!(input, SqlCommand::TransactionControl(TxnControl::BeginReadOnly(Some(IsolationLevel::SnapshotIsolation))));
+        }
+        assert_cmd!("BEGIN READ ONLY READ WRITE", SqlCommand::TransactionControl(TxnControl::Begin(None)));
+    }
+
+    #[test]
+    fn parse_sql_command_covers_vcs_working_set_verbs() {
+        assert_cmd!("CHECKPOINT 'initial import' AUTHOR 'Ada <ada@reddb.io>'", SqlCommand::Vcs(VcsCommand::Checkpoint { .. }));
+        assert_cmd!("CHECKOUT main", SqlCommand::Vcs(VcsCommand::Checkout { .. }));
+        assert_cmd!("RESET HARD TO abc123", SqlCommand::Vcs(VcsCommand::Reset { mode: VcsResetMode::Hard, .. }));
+        assert_cmd!("MERGE 'feature'", SqlCommand::Vcs(VcsCommand::Merge { .. }));
+        assert_cmd!("CHERRY PICK 'abc123'", SqlCommand::Vcs(VcsCommand::CherryPick { .. }));
+        assert_cmd!("REVERT 'abc123'", SqlCommand::Vcs(VcsCommand::Revert { .. }));
+        assert_cmd!("RESOLVE CONFLICT 'orders/1' USING THEIRS", SqlCommand::Vcs(VcsCommand::ResolveConflict { resolution: VcsConflictResolution::Theirs, .. }));
+        assert_cmd!("RESET TENANT", SqlCommand::SetTenant(None));
+    }
+
+    #[test]
+    fn parse_sql_command_covers_store_fork_promotion() {
+        let query = extract_cmd!("PROMOTE FORK exp", SqlCommand::PromoteFork(q) => q);
+        assert_eq!(query.name, "exp");
+    }
+
+    #[test]
+    fn parse_sql_command_covers_iam_and_hypertable_dispatch_edges() {
+        assert_expr!("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'", QueryExpr::CreateTimeSeries(q) if q.name == "metrics" && q.hypertable.is_some());
+        assert_cmd_errs(&["CREATE OR TABLE bad (id INT)", "DROP MATERIALIZED TABLE bad"]);
+
+        assert_expr!("ATTACH POLICY 'readonly' TO USER tenant1.alice", QueryExpr::AttachPolicy { policy_id, .. } if policy_id == "readonly");
+        assert_expr!("DETACH POLICY 'readonly' FROM GROUP analysts", QueryExpr::DetachPolicy { policy_id, .. } if policy_id == "readonly");
+        assert_expr!("SHOW POLICIES FOR USER alice", QueryExpr::ShowPolicies { filter: Some(_) });
+        assert_expr!("SHOW EFFECTIVE PERMISSIONS FOR alice", QueryExpr::ShowEffectivePermissions { resource: None, .. });
+        assert_expr!("SIMULATE alice ACTION 'iam:PassRole' ON TABLE:public.orders", QueryExpr::SimulatePolicy { action, .. } if action == "iam:PassRole");
+        assert_expr!("LINT POLICY JSON '{\"Statement\":[]}'", QueryExpr::LintPolicy { .. });
+        assert_expr!("MIGRATE POLICY MODE TO 'policy_only' DRY RUN", QueryExpr::MigratePolicyMode { target, dry_run: true } if target == "policy_only");
+        assert_frontend_errs(&["MIGRATE OTHER"]);
+    }
+
+    #[test]
+    fn parse_frontend_rejects_trailing_tokens() {
+        let err = parse_frontend("SET TENANT 'acme' junk")
+            .expect_err("parse_frontend should reject trailing tokens");
+        assert!(err.to_string().contains("Unexpected token after query"), "{err}");
     }
 }

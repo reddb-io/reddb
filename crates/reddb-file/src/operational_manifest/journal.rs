@@ -182,25 +182,21 @@ impl<F: VfsFile> Replay<F> {
     fn apply(&mut self, record: Record) -> io::Result<()> {
         self.last_was_generation = matches!(record, Record::Generation(_));
         match record {
-            Record::Collection(name, entry) => match entry {
-                Some(entry) => {
-                    self.manifest.collections.insert(name, entry);
+            Record::Collection(name, Some(entry)) => {
+                self.manifest.collections.insert(name, entry);
+            }
+            Record::Collection(name, None) => {
+                self.manifest.collections.remove(&name);
+            }
+            Record::Segment(name, id, Some(entry)) => {
+                if entry.collection != name || entry.segment_id != id {
+                    return Err(invalid_data("manifest segment identity mismatch"));
                 }
-                None => {
-                    self.manifest.collections.remove(&name);
-                }
-            },
-            Record::Segment(name, id, entry) => match entry {
-                Some(entry) => {
-                    if entry.collection != name || entry.segment_id != id {
-                        return Err(invalid_data("manifest segment identity mismatch"));
-                    }
-                    self.segments.insert((name, id), entry);
-                }
-                None => {
-                    self.segments.remove(&(name, id));
-                }
-            },
+                self.segments.insert((name, id), entry);
+            }
+            Record::Segment(name, id, None) => {
+                self.segments.remove(&(name, id));
+            }
             Record::SegmentRetention {
                 collection,
                 id,
@@ -218,14 +214,12 @@ impl<F: VfsFile> Replay<F> {
                 entry.retention_max_ms = max;
                 entry.retention_timestamp_column = column;
             }
-            Record::Retired(name, entry) => match entry {
-                Some(entry) => {
-                    self.manifest.append_only_retired.insert(name, entry);
-                }
-                None => {
-                    self.manifest.append_only_retired.remove(&name);
-                }
-            },
+            Record::Retired(name, Some(entry)) => {
+                self.manifest.append_only_retired.insert(name, entry);
+            }
+            Record::Retired(name, None) => {
+                self.manifest.append_only_retired.remove(&name);
+            }
             Record::Origin(origin) => self.manifest.fork_origin = origin,
             Record::Generation(generation) => self.manifest.generation = generation,
         }
@@ -256,13 +250,15 @@ fn append(file: &mut impl VfsFile, record: &Record) -> io::Result<()> {
     file.write_all(&bytes)
 }
 
+fn diff_keys<'a, K: Ord + 'a, V>(
+    old: &'a BTreeMap<K, V>,
+    new: &'a BTreeMap<K, V>,
+) -> BTreeSet<&'a K> {
+    old.keys().chain(new.keys()).collect()
+}
+
 fn append_changes(file: &mut impl VfsFile, old: &Manifest, new: &Manifest) -> io::Result<()> {
-    for name in old
-        .collections
-        .keys()
-        .chain(new.collections.keys())
-        .collect::<BTreeSet<_>>()
-    {
+    for name in diff_keys(&old.collections, &new.collections) {
         if old.collections.get(name) != new.collections.get(name) {
             append(
                 file,
@@ -270,21 +266,17 @@ fn append_changes(file: &mut impl VfsFile, old: &Manifest, new: &Manifest) -> io
             )?;
         }
     }
-    let old_segments = old
+    let old_segments: BTreeMap<_, _> = old
         .append_only_segments
         .iter()
-        .map(|entry| ((&entry.collection, entry.segment_id), entry))
-        .collect::<BTreeMap<_, _>>();
-    let new_segments = new
+        .map(|e| ((&e.collection, e.segment_id), e))
+        .collect();
+    let new_segments: BTreeMap<_, _> = new
         .append_only_segments
         .iter()
-        .map(|entry| ((&entry.collection, entry.segment_id), entry))
-        .collect::<BTreeMap<_, _>>();
-    for key in old_segments
-        .keys()
-        .chain(new_segments.keys())
-        .collect::<BTreeSet<_>>()
-    {
+        .map(|e| ((&e.collection, e.segment_id), e))
+        .collect();
+    for key in diff_keys(&old_segments, &new_segments) {
         if old_segments.get(key) == new_segments.get(key) {
             continue;
         }
@@ -314,19 +306,10 @@ fn append_changes(file: &mut impl VfsFile, old: &Manifest, new: &Manifest) -> io
         }
         append(
             file,
-            &Record::Segment(
-                key.0.clone(),
-                key.1,
-                new_segments.get(key).map(|entry| (*entry).clone()),
-            ),
+            &Record::Segment(key.0.clone(), key.1, new_segments.get(key).map(|e| (*e).clone())),
         )?;
     }
-    for name in old
-        .append_only_retired
-        .keys()
-        .chain(new.append_only_retired.keys())
-        .collect::<BTreeSet<_>>()
-    {
+    for name in diff_keys(&old.append_only_retired, &new.append_only_retired) {
         if old.append_only_retired.get(name) != new.append_only_retired.get(name) {
             append(
                 file,
@@ -345,11 +328,7 @@ impl<V: Vfs> OperationalManifest<V> {
         self.ensure_dirs()?;
         // Writers are fenced by the host. Every mutator first loads the head
         // (or validates its pinned snapshot), which populates this baseline.
-        let cached = self
-            .cache
-            .lock()
-            .map_err(|_| io::Error::other("manifest cache poisoned"))?
-            .clone();
+        let cached = self.lock_cache()?.clone();
         let old_head = cached
             .as_ref()
             .map(|cached| Head::decode(&cached.head))
@@ -394,10 +373,7 @@ impl<V: Vfs> OperationalManifest<V> {
         self.write_file(&next, &head, true)?;
         self.vfs.rename(&next, &self.root.join(MANIFEST_FILE))?;
         self.vfs.sync_dir(&self.root)?;
-        *self
-            .cache
-            .lock()
-            .map_err(|_| io::Error::other("manifest cache poisoned"))? = Some(CachedManifest {
+        *self.lock_cache()? = Some(CachedManifest {
             head,
             manifest: manifest.clone(),
         });

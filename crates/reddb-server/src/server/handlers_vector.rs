@@ -125,40 +125,16 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
     };
 
     // Build response
-    let mut out = Map::new();
-    out.insert("ok".to_string(), JsonValue::Bool(true));
-    out.insert("algorithm".to_string(), JsonValue::String(algorithm));
-    out.insert("k".to_string(), JsonValue::Number(result.k as f64));
-    out.insert(
-        "iterations".to_string(),
-        JsonValue::Number(result.iterations as f64),
-    );
-    out.insert("converged".to_string(), JsonValue::Bool(result.converged));
-    out.insert(
-        "cluster_sizes".to_string(),
-        JsonValue::Array(
-            result
-                .cluster_sizes
-                .iter()
-                .map(|&s| JsonValue::Number(s as f64))
-                .collect(),
-        ),
-    );
-
-    // Entity assignments
     let assignments: Vec<JsonValue> = vectors
         .iter()
         .zip(result.assignments.iter())
         .map(|(item, &cluster_id)| {
-            let mut assignment = Map::new();
-            assignment.insert(
-                "entity_id".to_string(),
-                JsonValue::Number(item.entity_id as f64),
-            );
-            assignment.insert(
-                "cluster_id".to_string(),
-                JsonValue::Number(cluster_id as f64),
-            );
+            let JsonValue::Object(mut assignment) = crate::json!({
+                "entity_id": item.entity_id as f64,
+                "cluster_id": cluster_id as f64,
+            }) else {
+                unreachable!()
+            };
             if let Some(linked_row_id) = item.linked_row_id {
                 assignment.insert(
                     "linked_row_id".to_string(),
@@ -178,20 +154,23 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
         })
         .collect();
 
+    let JsonValue::Object(mut out) = crate::json!({
+        "ok": true,
+        "algorithm": algorithm,
+        "k": result.k,
+        "iterations": result.iterations,
+        "converged": result.converged,
+        "cluster_sizes": result.cluster_sizes,
+        "total_vectors": vectors.len(),
+    }) else {
+        unreachable!()
+    };
     out.insert("assignments".to_string(), JsonValue::Array(assignments));
-    out.insert(
-        "total_vectors".to_string(),
-        JsonValue::Number(vectors.len() as f64),
-    );
-
     json_response(200, JsonValue::Object(out))
 }
 
 fn str_field(obj: &Map<std::string::String, JsonValue>, key: &str) -> Option<String> {
-    obj.get(key).and_then(|v| match v {
-        JsonValue::String(s) => Some(s.clone()),
-        _ => None,
-    })
+    obj.get(key).and_then(JsonValue::as_str).map(str::to_string)
 }
 
 fn num_field(obj: &Map<std::string::String, JsonValue>, key: &str) -> Option<f64> {
@@ -203,8 +182,5 @@ fn num_field(obj: &Map<std::string::String, JsonValue>, key: &str) -> Option<f64
 }
 
 fn err(msg: &str) -> JsonValue {
-    let mut obj = Map::<std::string::String, JsonValue>::new();
-    obj.insert("ok".to_string(), JsonValue::Bool(false));
-    obj.insert("error".to_string(), JsonValue::String(msg.to_string()));
-    JsonValue::Object(obj)
+    crate::json!({ "ok": false, "error": msg })
 }

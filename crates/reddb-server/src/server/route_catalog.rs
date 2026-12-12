@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+#[cfg(test)]
 use std::sync::Arc;
 
 use crate::application::OperationContext;
+#[cfg(test)]
 use crate::auth::policies::{self, EvalContext, Policy, ResourceRef};
 
 use super::{transport_surface, HttpResponse, RedDBServer};
@@ -85,6 +87,7 @@ pub(crate) enum CommandAudience {
     Internal,
 }
 
+#[cfg(test)]
 impl CommandAudience {
     fn as_str(self) -> &'static str {
         match self {
@@ -146,20 +149,16 @@ pub(crate) type RouteStability = CommandStability;
 /// Transport-neutral payload shape carried by one command declaration.
 ///
 /// Dispatchers may translate these shapes into HTTP bodies, protobuf
-/// messages, MCP values, or wire frames. `Unspecified` is accepted by the
-/// Rust type so catalog construction can report a useful error instead of
-/// forcing every declaration through a macro.
+/// messages, MCP values, or wire frames.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CommandShape {
-    Unspecified,
     Empty,
     Structured,
-    Stream,
 }
 
 impl CommandShape {
     pub(crate) const fn is_declared(self) -> bool {
-        !matches!(self, Self::Unspecified)
+        true
     }
 }
 
@@ -167,7 +166,6 @@ impl CommandShape {
 pub(crate) enum RouteMiddleware {
     CorsPreflight,
     ListenerSurfaceGate,
-    UiStaticAssetBypass,
     AuthGate,
     QuotaGate,
     QuotaBypass,
@@ -193,19 +191,6 @@ impl RouteAlias {
             method,
             pattern,
             stability: RouteStability::Stable,
-            note,
-        }
-    }
-
-    pub(crate) const fn compatibility(
-        method: RouteMethod,
-        pattern: &'static str,
-        note: &'static str,
-    ) -> Self {
-        Self {
-            method,
-            pattern,
-            stability: RouteStability::Compatibility,
             note,
         }
     }
@@ -368,9 +353,6 @@ impl CommandCatalog {
             if spec.auth == CommandAuthRequirement::Undeclared {
                 return Err(RouteCatalogError::UndeclaredCommandAuth { id: spec.id });
             }
-            if !spec.input_shape.is_declared() || !spec.output_shape.is_declared() {
-                return Err(RouteCatalogError::UndeclaredCommandShape { id: spec.id });
-            }
 
             let pattern = RoutePattern::parse(spec.pattern).map_err(|reason| {
                 RouteCatalogError::InvalidPattern {
@@ -459,6 +441,7 @@ impl CommandCatalog {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn routes(&self) -> impl Iterator<Item = &RouteSpec> {
         self.routes.iter().map(|route| &route.spec)
     }
@@ -650,16 +633,19 @@ pub(crate) trait CommandPolicyEngine {
 }
 
 /// Adapter from command declarations to the ADR 0021 IAM evaluator.
+#[cfg(test)]
 pub(crate) struct IamCommandPolicyEngine<'a> {
     policies: &'a [Arc<Policy>],
 }
 
+#[cfg(test)]
 impl<'a> IamCommandPolicyEngine<'a> {
     pub(crate) fn new(policies: &'a [Arc<Policy>]) -> Self {
         Self { policies }
     }
 }
 
+#[cfg(test)]
 impl CommandPolicyEngine for IamCommandPolicyEngine<'_> {
     fn allows(&self, ctx: &OperationContext, command: &CommandSpec) -> bool {
         let policy = command_policy(command);
@@ -696,6 +682,7 @@ impl CommandPolicyEngine for IamCommandPolicyEngine<'_> {
     }
 }
 
+#[cfg(test)]
 struct CommandPolicy {
     action: &'static str,
     /// Commands whose auth requirement is `Public`/`OptionalUser` need no
@@ -704,6 +691,7 @@ struct CommandPolicy {
     default_allow: bool,
 }
 
+#[cfg(test)]
 fn command_policy(command: &CommandSpec) -> CommandPolicy {
     let method_action = match command.method {
         RouteMethod::Get | RouteMethod::Options | RouteMethod::Head => "select",
@@ -799,9 +787,6 @@ pub(crate) enum RouteCatalogError {
     UndeclaredCommandAuth {
         id: &'static str,
     },
-    UndeclaredCommandShape {
-        id: &'static str,
-    },
     InvalidPattern {
         route_id: &'static str,
         pattern: &'static str,
@@ -830,9 +815,6 @@ impl fmt::Display for RouteCatalogError {
         match self {
             Self::UndeclaredCommandAuth { id } => {
                 write!(f, "command {id} has no authorization decision")
-            }
-            Self::UndeclaredCommandShape { id } => {
-                write!(f, "command {id} has an undeclared input or output shape")
             }
             Self::InvalidPattern {
                 route_id,

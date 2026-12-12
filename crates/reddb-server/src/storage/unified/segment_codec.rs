@@ -24,9 +24,10 @@
 //! header records every codec used so downstream readers don't need
 //! the schema declaration — just the byte buffer.
 
+#[cfg(test)]
+use crate::storage::timeseries::compression::{t64_decode, t64_encode, zstd_compress};
 use crate::storage::timeseries::compression::{
-    delta_decode_timestamps, delta_encode_timestamps, t64_decode, t64_encode, xor_decode_values,
-    xor_encode_values, zstd_compress, zstd_decompress,
+    delta_encode_timestamps, xor_encode_values, zstd_decompress,
 };
 
 /// Codec identifiers. Stored as a single byte in the header.
@@ -192,8 +193,7 @@ pub fn encode_bytes(codecs: &[ColumnCodec], raw: &[u8]) -> CodecResult<Vec<u8>> 
     Ok(out)
 }
 
-/// Inverse of [`encode_bytes`].
-pub fn decode_bytes(buf: &[u8]) -> CodecResult<Vec<u8>> {
+fn parse_codec_header(buf: &[u8]) -> CodecResult<(Vec<ColumnCodec>, &[u8])> {
     if buf.len() < 2 {
         return Err(CodecError::Truncated);
     }
@@ -208,7 +208,6 @@ pub fn decode_bytes(buf: &[u8]) -> CodecResult<Vec<u8>> {
         cursor += 1;
         let codec = match tag {
             2 => {
-                // Zstd level parameter follows.
                 if cursor + 4 > buf.len() {
                     return Err(CodecError::Truncated);
                 }
@@ -220,10 +219,12 @@ pub fn decode_bytes(buf: &[u8]) -> CodecResult<Vec<u8>> {
         };
         codecs.push(codec);
     }
-    // Start decoding from the raw bytes without a copy (#962): pass the
-    // buffer slice directly to the first (outermost) codec, which is
-    // typically LZ4/Zstd.  Subsequent codecs work on owned Vecs as before.
-    let start = &buf[cursor..];
+    Ok((codecs, &buf[cursor..]))
+}
+
+/// Inverse of [`encode_bytes`].
+pub fn decode_bytes(buf: &[u8]) -> CodecResult<Vec<u8>> {
+    let (codecs, start) = parse_codec_header(buf)?;
     let mut rev = codecs.iter().rev();
     match rev.next() {
         None => Ok(start.to_vec()),
@@ -239,52 +240,13 @@ pub fn decode_bytes(buf: &[u8]) -> CodecResult<Vec<u8>> {
 
 /// Decode a column stream whose innermost codec is a fixed-width 8-byte
 /// numeric codec (`Delta` / `DoubleDelta` / `Xor`) straight into an
-/// 8-byte-aligned `Vec<u64>`, skipping the `Vec<u8>` → typed-`Vec` copy the
-/// columnar batch reader would otherwise pay (#962). The returned `u64` words
-/// carry the same little-endian bit pattern [`decode_bytes`] would produce, so
-/// the caller reinterprets them as `i64`/`f64` for free.
-///
-/// Returns `Ok(None)` when the stream's innermost codec is not one of those
-/// (e.g. a `Generic` LZ4-only or `Dict` column); the caller then falls back to
-/// [`decode_bytes`] plus a copy. Header/codec parsing matches [`decode_bytes`]
-/// byte-for-byte, and the result is bit-identical to running `decode_bytes` and
-/// reinterpreting its bytes as `u64` words.
+/// 8-byte-aligned `Vec<u64>` (#962).
 pub fn decode_bytes_to_u64(buf: &[u8]) -> CodecResult<Option<Vec<u64>>> {
-    if buf.len() < 2 {
-        return Err(CodecError::Truncated);
-    }
-    let count = u16::from_le_bytes([buf[0], buf[1]]) as usize;
-    let mut cursor = 2;
-    let mut codecs: Vec<ColumnCodec> = Vec::with_capacity(count);
-    for _ in 0..count {
-        if cursor >= buf.len() {
-            return Err(CodecError::Truncated);
-        }
-        let tag = buf[cursor];
-        cursor += 1;
-        let codec = match tag {
-            2 => {
-                if cursor + 4 > buf.len() {
-                    return Err(CodecError::Truncated);
-                }
-                let level = i32::from_le_bytes(buf[cursor..cursor + 4].try_into().unwrap());
-                cursor += 4;
-                ColumnCodec::Zstd { level }
-            }
-            other => ColumnCodec::from_tag(other).ok_or(CodecError::UnknownCodec(other))?,
-        };
-        codecs.push(codec);
-    }
-    // The innermost codec (encoded first, decoded last) is `codecs[0]`; only the
-    // fixed-width numeric codecs can emit u64 words without an extra copy.
+    let (codecs, start) = parse_codec_header(buf)?;
     match codecs.first() {
         Some(ColumnCodec::Delta | ColumnCodec::DoubleDelta | ColumnCodec::Xor) => {}
         _ => return Ok(None),
     }
-    let inner = codecs[0].clone();
-    let start = &buf[cursor..];
-    // Decode every outer codec (`codecs[len-1..=1]`, in decode order) to raw
-    // bytes, leaving the innermost numeric codec to run typed.
     let decoded_outer;
     let mid: &[u8] = if codecs.len() == 1 {
         start
@@ -296,7 +258,7 @@ pub fn decode_bytes_to_u64(buf: &[u8]) -> CodecResult<Option<Vec<u64>>> {
         decoded_outer = payload;
         &decoded_outer
     };
-    Ok(Some(decode_numeric_to_u64(&inner, mid)?))
+    Ok(Some(decode_numeric_to_u64(&codecs[0], mid)?))
 }
 
 /// Decode a `(count:u32) + 8-byte words` numeric segment — the inner
@@ -581,12 +543,14 @@ fn decode_dict(data: &[u8]) -> CodecResult<Vec<u8>> {
 /// Delta-encode + T64 bit-pack an i64 column, then zstd-compress the
 /// residual. Returns the tuple `(bytes, value_count)` so callers can
 /// decode without scanning the payload.
+#[cfg(test)]
 pub fn encode_delta_t64_zstd(values: &[i64]) -> (Vec<u8>, usize) {
     let (t64_bytes, len) = t64_encode(values);
     let compressed = zstd_compress(&t64_bytes);
     (compressed, len)
 }
 
+#[cfg(test)]
 pub fn decode_delta_t64_zstd(bytes: &[u8], len: usize) -> CodecResult<Vec<i64>> {
     let raw = zstd_decompress(bytes).ok_or(CodecError::InvalidPayload(
         "delta+t64 zstd envelope malformed",
@@ -602,102 +566,10 @@ mod tests {
         let mut out = Vec::new();
         out.extend_from_slice(&(items.len() as u32).to_le_bytes());
         for s in items {
-            let bytes = s.as_bytes();
-            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-            out.extend_from_slice(bytes);
+            out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
         }
         out
-    }
-
-    #[test]
-    fn none_codec_is_pure_passthrough() {
-        let raw = b"hello world".to_vec();
-        let encoded = encode_bytes(&[ColumnCodec::None], &raw).unwrap();
-        let decoded = decode_bytes(&encoded).unwrap();
-        assert_eq!(decoded, raw);
-    }
-
-    #[test]
-    fn lz4_round_trips() {
-        let raw: Vec<u8> = (0..4096).map(|i| (i % 19) as u8).collect();
-        let encoded = encode_bytes(&[ColumnCodec::Lz4], &raw).unwrap();
-        assert!(encoded.len() < raw.len());
-        let decoded = decode_bytes(&encoded).unwrap();
-        assert_eq!(decoded, raw);
-    }
-
-    #[test]
-    fn zstd_round_trips_with_explicit_level() {
-        let raw: Vec<u8> = (0..4096).map(|i| (i % 7) as u8).collect();
-        let encoded = encode_bytes(&[ColumnCodec::Zstd { level: 6 }], &raw).unwrap();
-        let decoded = decode_bytes(&encoded).unwrap();
-        assert_eq!(decoded, raw);
-    }
-
-    #[test]
-    fn lz4_then_zstd_chains_both_codecs() {
-        let raw: Vec<u8> = (0..4096).map(|i| (i as u8).wrapping_mul(17)).collect();
-        let encoded =
-            encode_bytes(&[ColumnCodec::Lz4, ColumnCodec::Zstd { level: 3 }], &raw).unwrap();
-        let decoded = decode_bytes(&encoded).unwrap();
-        assert_eq!(decoded, raw);
-    }
-
-    #[test]
-    fn delta_codec_round_trips_timestamps_as_bytes() {
-        let values: Vec<u64> = (0..1000).map(|i| 1_700_000_000 + i * 1000).collect();
-        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let encoded = encode_bytes(&[ColumnCodec::Delta], &raw).unwrap();
-        let decoded = decode_bytes(&encoded).unwrap();
-        assert_eq!(decoded, raw);
-    }
-
-    #[test]
-    fn dict_codec_compresses_repeated_strings() {
-        let raw = str_stream(&[
-            "us-east-1",
-            "us-east-1",
-            "eu-west-1",
-            "us-east-1",
-            "apac-south-1",
-            "eu-west-1",
-        ]);
-        let encoded = encode_bytes(&[ColumnCodec::Dict], &raw).unwrap();
-        // Dict overhead + indexes should beat the raw stream.
-        assert!(encoded.len() < raw.len());
-        let decoded = decode_bytes(&encoded).unwrap();
-        assert_eq!(decoded, raw);
-    }
-
-    #[test]
-    fn decode_rejects_unknown_codec_tag() {
-        let mut buf = 1u16.to_le_bytes().to_vec();
-        buf.push(99); // invalid
-        buf.push(0); // payload byte
-        let err = decode_bytes(&buf).unwrap_err();
-        assert!(matches!(err, CodecError::UnknownCodec(99)));
-    }
-
-    #[test]
-    fn decode_rejects_truncated_header() {
-        assert!(decode_bytes(&[]).is_err());
-        assert!(decode_bytes(&[0u8]).is_err());
-    }
-
-    #[test]
-    fn typed_delta_t64_zstd_round_trips() {
-        let values: Vec<i64> = (0..10_000).map(|i| 42 + i).collect();
-        let (encoded, len) = encode_delta_t64_zstd(&values);
-        assert_eq!(len, values.len());
-        assert!(encoded.len() < values.len() * 8 / 2);
-        let decoded = decode_delta_t64_zstd(&encoded, len).unwrap();
-        assert_eq!(decoded, values);
-    }
-
-    #[test]
-    fn delta_codec_rejects_non_multiple_of_eight() {
-        let encoded = encode_bytes(&[ColumnCodec::Delta], &[1u8, 2, 3]);
-        assert!(encoded.is_err());
     }
 
     fn f64_stream(values: &[f64]) -> Vec<u8> {
@@ -709,205 +581,99 @@ mod tests {
     }
 
     #[test]
-    fn xor_codec_round_trips_gauge_floats() {
-        // Slowly-varying gauge — the case Gorilla/XOR targets.
-        let values: Vec<f64> = (0..2000).map(|i| 95.0 + (i % 13) as f64 * 0.125).collect();
-        let raw = f64_stream(&values);
-        let encoded = encode_bytes(&[ColumnCodec::Xor], &raw).unwrap();
-        let decoded = decode_bytes(&encoded).unwrap();
-        assert_eq!(decoded, raw);
-    }
+    fn codecs_round_trip_and_validate_errors() {
+        let lz4_raw: Vec<u8> = (0..4096).map(|i| (i % 19) as u8).collect();
+        let zstd_raw: Vec<u8> = (0..4096).map(|i| (i % 7) as u8).collect();
+        let chain_raw: Vec<u8> = (0..4096).map(|i| (i as u8).wrapping_mul(17)).collect();
+        let ts_raw = u64_stream(&(0..1000).map(|i| 1_700_000_000 + i * 1000).collect::<Vec<_>>());
+        let dict_raw = str_stream(&["us-east-1", "us-east-1", "eu-west-1", "us-east-1", "apac-south-1", "eu-west-1"]);
+        let xor_raw = f64_stream(&(0..2000).map(|i| 95.0 + (i % 13) as f64 * 0.125).collect::<Vec<_>>());
+        let special_raw = f64_stream(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0, 1.5, -1.5]);
 
-    #[test]
-    fn xor_codec_is_lossless_for_special_floats() {
-        // NaN / inf / signed zero must survive bit-for-bit.
-        let values = vec![
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            0.0,
-            -0.0,
-            1.5,
-            -1.5,
-        ];
-        let raw = f64_stream(&values);
-        let encoded = encode_bytes(&[ColumnCodec::Xor], &raw).unwrap();
-        let decoded = decode_bytes(&encoded).unwrap();
-        assert_eq!(decoded, raw);
-    }
+        for (codecs, raw, must_shrink) in [
+            (&[ColumnCodec::None][..], b"hello world".as_slice(), false),
+            (&[ColumnCodec::Lz4][..], &lz4_raw, true),
+            (&[ColumnCodec::Zstd { level: 6 }][..], &zstd_raw, false),
+            (&[ColumnCodec::Lz4, ColumnCodec::Zstd { level: 3 }][..], &chain_raw, false),
+            (&[ColumnCodec::Delta][..], &ts_raw, false),
+            (&[ColumnCodec::Dict][..], &dict_raw, true),
+            (&[ColumnCodec::Xor][..], &xor_raw, false),
+            (&[ColumnCodec::Xor][..], &special_raw, false),
+        ] {
+            let encoded = encode_bytes(codecs, raw).unwrap();
+            if must_shrink {
+                assert!(encoded.len() < raw.len());
+            }
+            assert_eq!(decode_bytes(&encoded).unwrap(), raw);
+        }
 
-    #[test]
-    fn xor_codec_rejects_non_multiple_of_eight() {
+        let mut bad = 1u16.to_le_bytes().to_vec();
+        bad.extend_from_slice(&[99, 0]);
+        assert!(matches!(decode_bytes(&bad).unwrap_err(), CodecError::UnknownCodec(99)));
+        assert!(decode_bytes(&[]).is_err() && decode_bytes(&[0u8]).is_err());
+        assert!(encode_bytes(&[ColumnCodec::Delta], &[1u8, 2, 3]).is_err());
         assert!(encode_bytes(&[ColumnCodec::Xor], &[1u8, 2, 3]).is_err());
+        assert_eq!(ColumnCodec::from_tag(ColumnCodec::Xor.tag()), Some(ColumnCodec::Xor));
+
+        let values: Vec<i64> = (0..10_000).map(|i| 42 + i).collect();
+        let (encoded, len) = encode_delta_t64_zstd(&values);
+        assert_eq!(len, values.len());
+        assert!(encoded.len() < values.len() * 8 / 2);
+        assert_eq!(decode_delta_t64_zstd(&encoded, len).unwrap(), values);
     }
 
     #[test]
-    fn xor_tag_round_trips() {
-        assert_eq!(
-            ColumnCodec::from_tag(ColumnCodec::Xor.tag()),
-            Some(ColumnCodec::Xor)
-        );
-    }
-
-    #[test]
-    fn select_codecs_maps_semantics_to_expected_chains() {
-        // Outer codec is LZ4 since #962 (was Zstd(3)).
+    fn selected_codecs_mapping_round_trip_typed_decode_and_ratios() {
         let outer = ColumnCodec::Lz4;
-        assert_eq!(
-            select_codecs(0, ColumnSemantics::Timestamp),
-            vec![ColumnCodec::DoubleDelta, outer.clone()]
-        );
-        assert_eq!(
-            select_codecs(0, ColumnSemantics::Gauge),
-            vec![ColumnCodec::Xor, outer.clone()]
-        );
-        assert_eq!(
-            select_codecs(0, ColumnSemantics::Counter),
-            vec![ColumnCodec::Delta, outer.clone()]
-        );
-        assert_eq!(
-            select_codecs(0, ColumnSemantics::LowCardinality),
-            vec![ColumnCodec::Dict, outer.clone()]
-        );
-        assert_eq!(select_codecs(0, ColumnSemantics::Generic), vec![outer]);
-    }
+        for (sem, expected) in [
+            (ColumnSemantics::Timestamp, vec![ColumnCodec::DoubleDelta, outer.clone()]),
+            (ColumnSemantics::Gauge, vec![ColumnCodec::Xor, outer.clone()]),
+            (ColumnSemantics::Counter, vec![ColumnCodec::Delta, outer.clone()]),
+            (ColumnSemantics::LowCardinality, vec![ColumnCodec::Dict, outer.clone()]),
+            (ColumnSemantics::Generic, vec![outer]),
+        ] {
+            assert_eq!(select_codecs(0, sem), expected);
+        }
 
-    /// Criterion 2: round-trip stays lossless for every codec/type
-    /// combination the selector can produce.
-    #[test]
-    fn selected_codecs_round_trip_losslessly() {
-        let ts = u64_stream(
-            &(0..1000)
-                .map(|i| 1_700_000_000_000 + i * 1_000_000)
-                .collect::<Vec<_>>(),
-        );
-        let gauge = f64_stream(
-            &(0..1000)
-                .map(|i| 50.0 + (i % 9) as f64 * 0.5)
-                .collect::<Vec<_>>(),
-        );
+        let ts = u64_stream(&(0..1000).map(|i| 1_700_000_000_000 + i * 1_000_000).collect::<Vec<_>>());
+        let gauge = f64_stream(&(0..1000).map(|i| 50.0 + (i % 9) as f64 * 0.5).collect::<Vec<_>>());
         let counter = u64_stream(&(0..1000).map(|i| (i * 7) as u64).collect::<Vec<_>>());
         let strings = str_stream(&["a", "a", "b", "c", "a", "b", "b", "a", "c", "a"]);
-        let cases = [
-            (ColumnSemantics::Timestamp, 2u8, &ts),
-            (ColumnSemantics::Gauge, 3u8, &gauge),
-            (ColumnSemantics::Counter, 2u8, &counter),
-            (ColumnSemantics::LowCardinality, 4u8, &strings),
-            (ColumnSemantics::Generic, 4u8, &strings),
-        ];
-        for (sem, ty, raw) in cases {
-            let codecs = select_codecs(ty, sem);
-            let encoded = encode_bytes(&codecs, raw).unwrap();
+
+        for (sem, ty, raw, numeric) in [
+            (ColumnSemantics::Timestamp, 2u8, &ts, true),
+            (ColumnSemantics::Gauge, 3u8, &gauge, true),
+            (ColumnSemantics::Counter, 2u8, &counter, true),
+            (ColumnSemantics::LowCardinality, 4u8, &strings, false),
+            (ColumnSemantics::Generic, 4u8, &strings, false),
+        ] {
+            let encoded = encode_bytes(&select_codecs(ty, sem), raw).unwrap();
             let decoded = decode_bytes(&encoded).unwrap();
             assert_eq!(decoded, *raw, "lossless round-trip failed for {sem:?}");
+            let typed = decode_bytes_to_u64(&encoded).unwrap();
+            if numeric {
+                let words = typed.expect("numeric inner codec must take typed path");
+                let from_words: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                assert_eq!(from_words, decoded);
+                assert_eq!(words.len() * 8, decoded.len());
+            } else {
+                assert!(typed.is_none());
+            }
         }
-    }
 
-    /// #962: the typed `decode_bytes_to_u64` fast path is bit-identical to
-    /// `decode_bytes` reinterpreted as u64 words for numeric-inner-codec
-    /// columns, and declines (`None`) for non-numeric inner codecs so the
-    /// caller falls back to the byte path.
-    #[test]
-    fn decode_bytes_to_u64_matches_decode_bytes() {
-        let ts = u64_stream(
-            &(0..1000)
-                .map(|i| 1_700_000_000_000 + i * 1_000_000)
-                .collect::<Vec<_>>(),
-        );
-        let gauge = f64_stream(
-            &(0..1000)
-                .map(|i| 95.0 + (i % 7) as f64 * 0.25)
-                .collect::<Vec<_>>(),
-        );
-        let counter = u64_stream(&(0..1000).map(|i| (i * 7) as u64).collect::<Vec<_>>());
-        let strings = str_stream(&["a", "a", "b", "c", "a", "b", "b", "a", "c", "a"]);
-
-        // Numeric inner codec (DoubleDelta / Xor / Delta): typed path matches.
-        for (sem, ty, raw) in [
-            (ColumnSemantics::Timestamp, 2u8, &ts),
-            (ColumnSemantics::Gauge, 3u8, &gauge),
-            (ColumnSemantics::Counter, 2u8, &counter),
+        let ts4k = u64_stream(&(0..4000).map(|i| 1_700_000_000_000 + i * 1_000_000).collect::<Vec<_>>());
+        let gauge4k = f64_stream(&(0..4000).map(|i| 95.0 + (i % 5) as f64 * 0.1).collect::<Vec<_>>());
+        let cnt4k = u64_stream(&(0..4000).map(|i| (i * 3) as u64).collect::<Vec<_>>());
+        let labels: Vec<&str> = (0..4000).map(|i| ["us-east-1", "eu-west-1", "apac-south-1"][i % 3]).collect();
+        let str4k = str_stream(&labels);
+        for (sem, ty, raw, div) in [
+            (ColumnSemantics::Timestamp, 2u8, &ts4k, 4),
+            (ColumnSemantics::Gauge, 3u8, &gauge4k, 2),
+            (ColumnSemantics::Counter, 2u8, &cnt4k, 4),
+            (ColumnSemantics::LowCardinality, 4u8, &str4k, 2),
         ] {
-            let encoded = encode_bytes(&select_codecs(ty, sem), raw).unwrap();
-            let bytes = decode_bytes(&encoded).unwrap();
-            let words = decode_bytes_to_u64(&encoded)
-                .unwrap()
-                .expect("numeric inner codec must take the typed path");
-            let from_words: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            assert_eq!(from_words, bytes, "typed/byte mismatch for {sem:?}");
-            assert_eq!(words.len() * 8, bytes.len());
+            let enc = encode_bytes(&select_codecs(ty, sem), raw).unwrap();
+            assert!(enc.len() < raw.len() / div, "{sem:?} ratio too weak: {} -> {}", raw.len(), enc.len());
         }
-
-        // Non-numeric inner codec (Dict / Generic LZ4-only): declines.
-        for (sem, ty, raw) in [
-            (ColumnSemantics::LowCardinality, 4u8, &strings),
-            (ColumnSemantics::Generic, 4u8, &strings),
-        ] {
-            let encoded = encode_bytes(&select_codecs(ty, sem), raw).unwrap();
-            assert!(
-                decode_bytes_to_u64(&encoded).unwrap().is_none(),
-                "non-numeric inner codec must decline the typed path for {sem:?}"
-            );
-        }
-    }
-
-    /// Criterion 3: loose compression-ratio sanity bounds per codec so a
-    /// regression that bloats storage is caught. Bands are deliberately
-    /// generous — they assert "this codec actually shrinks its target
-    /// shape", not a precise ratio.
-    #[test]
-    fn selected_codecs_meet_loose_ratio_bounds() {
-        // Regular timestamps: delta-of-delta collapses to ~0 residuals,
-        // ZSTD then crushes them. Expect a large win.
-        let ts = u64_stream(
-            &(0..4000)
-                .map(|i| 1_700_000_000_000 + i * 1_000_000)
-                .collect::<Vec<_>>(),
-        );
-        let enc = encode_bytes(&select_codecs(2, ColumnSemantics::Timestamp), &ts).unwrap();
-        assert!(
-            enc.len() < ts.len() / 4,
-            "timestamp codec ratio too weak: {} -> {}",
-            ts.len(),
-            enc.len()
-        );
-
-        // Slowly-varying gauge: XOR yields long zero runs, ZSTD shrinks.
-        let gauge = f64_stream(
-            &(0..4000)
-                .map(|i| 95.0 + (i % 5) as f64 * 0.1)
-                .collect::<Vec<_>>(),
-        );
-        let enc = encode_bytes(&select_codecs(3, ColumnSemantics::Gauge), &gauge).unwrap();
-        assert!(
-            enc.len() < gauge.len() / 2,
-            "gauge codec ratio too weak: {} -> {}",
-            gauge.len(),
-            enc.len()
-        );
-
-        // Monotonic counter: constant delta → ~0 residuals.
-        let counter = u64_stream(&(0..4000).map(|i| (i * 3) as u64).collect::<Vec<_>>());
-        let enc = encode_bytes(&select_codecs(2, ColumnSemantics::Counter), &counter).unwrap();
-        assert!(
-            enc.len() < counter.len() / 4,
-            "counter codec ratio too weak: {} -> {}",
-            counter.len(),
-            enc.len()
-        );
-
-        // Low-cardinality strings: dictionary folds repeats.
-        let labels: Vec<&str> = (0..4000)
-            .map(|i| ["us-east-1", "eu-west-1", "apac-south-1"][i % 3])
-            .collect();
-        let strings = str_stream(&labels);
-        let enc =
-            encode_bytes(&select_codecs(4, ColumnSemantics::LowCardinality), &strings).unwrap();
-        assert!(
-            enc.len() < strings.len() / 2,
-            "low-cardinality codec ratio too weak: {} -> {}",
-            strings.len(),
-            enc.len()
-        );
     }
 }

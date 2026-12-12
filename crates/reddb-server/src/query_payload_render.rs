@@ -10,103 +10,63 @@ const MAX_JSON_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
     match value {
         Value::Null => JsonValue::Null,
-        Value::Integer(value) => exact_i64_to_json(*value),
-        Value::UnsignedInteger(value) => exact_u64_to_json(*value),
+        Value::Integer(value) | Value::Timestamp(value) | Value::Duration(value)
+        | Value::TimestampMs(value) | Value::BigInt(value) => exact_i64_to_json(*value),
+        Value::UnsignedInteger(value) | Value::Phone(value) => exact_u64_to_json(*value),
         Value::Float(value) if value.is_finite() => JsonValue::Number(*value),
         // Canonical query envelopes use the same lossless non-finite tags
         // understood by RedDB drivers. Bare NaN/Infinity are not RFC 8259
         // JSON and cannot be read back by `crate::json::from_slice`.
-        Value::Float(value) => {
-            let token = if value.is_nan() {
-                "NaN"
-            } else if value.is_sign_positive() {
-                "Infinity"
-            } else {
-                "-Infinity"
-            };
-            single_key_object("$float", JsonValue::String(token.to_string()))
-        }
+        Value::Float(value) => non_finite_float_to_json(*value),
         Value::Text(value) => JsonValue::String(value.to_string()),
         Value::Blob(value) => JsonValue::String(hex::encode(value)),
         Value::Boolean(value) => JsonValue::Bool(*value),
-        Value::Timestamp(value) => exact_i64_to_json(*value),
-        Value::Duration(value) => exact_i64_to_json(*value),
         Value::IpAddr(value) => JsonValue::String(value.to_string()),
         Value::MacAddr(value) => JsonValue::String(format_mac(value)),
-        Value::Vector(value) => JsonValue::Array(
-            value
-                .iter()
-                .map(|entry| JsonValue::Number(*entry as f64))
-                .collect(),
-        ),
+        Value::Vector(value) => {
+            JsonValue::Array(value.iter().map(|entry| JsonValue::Number(*entry as f64)).collect())
+        }
         Value::Json(value) => storage_json_bytes_to_json(value),
         Value::Uuid(value) => JsonValue::String(hex::encode(value)),
-        Value::NodeRef(value) => JsonValue::String(value.clone()),
-        Value::EdgeRef(value) => JsonValue::String(value.clone()),
-        Value::VectorRef(collection, id) => {
-            let mut object = Map::new();
-            object.insert(
-                "collection".to_string(),
-                JsonValue::String(collection.to_string()),
-            );
-            object.insert("id".to_string(), exact_u64_to_json(*id));
-            JsonValue::Object(object)
+        Value::NodeRef(value)
+        | Value::EdgeRef(value)
+        | Value::Email(value)
+        | Value::Url(value)
+        | Value::AssetCode(value)
+        | Value::TableRef(value) => JsonValue::String(value.clone()),
+        Value::VectorRef(collection, id) | Value::DocRef(collection, id) => {
+            JsonValue::Object(Map::from([
+                ("collection".to_string(), JsonValue::String(collection.to_string())),
+                ("id".to_string(), exact_u64_to_json(*id)),
+            ]))
         }
-        Value::RowRef(table, row_id) => {
-            let mut object = Map::new();
-            object.insert("table".to_string(), JsonValue::String(table.to_string()));
-            object.insert("row_id".to_string(), exact_u64_to_json(*row_id));
-            JsonValue::Object(object)
-        }
+        Value::RowRef(table, row_id) => JsonValue::Object(Map::from([
+            ("table".to_string(), JsonValue::String(table.to_string())),
+            ("row_id".to_string(), exact_u64_to_json(*row_id)),
+        ])),
         Value::Color([r, g, b]) => JsonValue::String(format!("#{:02X}{:02X}{:02X}", r, g, b)),
-        Value::Email(s) => JsonValue::String(s.clone()),
-        Value::Url(s) => JsonValue::String(s.clone()),
-        Value::Phone(n) => exact_u64_to_json(*n),
         Value::Semver(packed) => JsonValue::String(format!(
             "{}.{}.{}",
             packed / 1_000_000,
             (packed / 1_000) % 1_000,
             packed % 1_000
         )),
-        Value::Cidr(ip, prefix) => JsonValue::String(format!(
-            "{}.{}.{}.{}/{}",
-            (ip >> 24) & 0xFF,
-            (ip >> 16) & 0xFF,
-            (ip >> 8) & 0xFF,
-            ip & 0xFF,
-            prefix
-        )),
+        Value::Cidr(ip, prefix) => JsonValue::String(format!("{}/{prefix}", format_ipv4(*ip))),
         Value::Date(days) => JsonValue::Integer(i64::from(*days)),
         Value::Time(ms) => JsonValue::Integer(i64::from(*ms)),
-        Value::Decimal(v) => {
-            exact_decimal_to_json(reddb_types::Value::Decimal(*v).display_string())
-        }
+        Value::Decimal(v) => exact_decimal_to_json(reddb_types::Value::Decimal(*v).display_string()),
         Value::DecimalText(v) => exact_decimal_to_json(v.clone()),
         Value::EnumValue(i) => JsonValue::Integer(i64::from(*i)),
         Value::Array(elems) => JsonValue::Array(elems.iter().map(storage_value_to_json).collect()),
-        Value::TimestampMs(ms) => exact_i64_to_json(*ms),
-        Value::Ipv4(ip) => JsonValue::String(format!(
-            "{}.{}.{}.{}",
-            (ip >> 24) & 0xFF,
-            (ip >> 16) & 0xFF,
-            (ip >> 8) & 0xFF,
-            ip & 0xFF
-        )),
+        Value::Ipv4(ip) => JsonValue::String(format_ipv4(*ip)),
         Value::Ipv6(bytes) => JsonValue::String(format!("{}", std::net::Ipv6Addr::from(*bytes))),
         Value::Subnet(ip, mask) => {
-            let prefix = mask.leading_ones();
-            JsonValue::String(format!(
-                "{}.{}.{}.{}/{}",
-                (ip >> 24) & 0xFF,
-                (ip >> 16) & 0xFF,
-                (ip >> 8) & 0xFF,
-                ip & 0xFF,
-                prefix
-            ))
+            JsonValue::String(format!("{}/{}", format_ipv4(*ip), mask.leading_ones()))
         }
         Value::Port(p) => JsonValue::Integer(i64::from(*p)),
-        Value::Latitude(micro) => JsonValue::Number(*micro as f64 / 1_000_000.0),
-        Value::Longitude(micro) => JsonValue::Number(*micro as f64 / 1_000_000.0),
+        Value::Latitude(micro) | Value::Longitude(micro) => {
+            JsonValue::Number(*micro as f64 / 1_000_000.0)
+        }
         Value::GeoPoint(lat, lon) => JsonValue::String(format!(
             "{:.6},{:.6}",
             *lat as f64 / 1_000_000.0,
@@ -117,55 +77,50 @@ pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
         Value::Lang2(c) => JsonValue::String(String::from_utf8_lossy(c).to_string()),
         Value::Lang5(c) => JsonValue::String(String::from_utf8_lossy(c).to_string()),
         Value::Currency(c) => JsonValue::String(String::from_utf8_lossy(c).to_string()),
-        Value::AssetCode(code) => JsonValue::String(code.clone()),
         Value::Temperature(_) | Value::Cron(_) => value.to_json(),
-        Value::Money(money) => {
-            let mut object = Map::new();
-            object.insert(
-                "asset_code".to_string(),
-                JsonValue::String(money.asset_code.clone()),
-            );
-            object.insert(
-                "minor_units".to_string(),
-                exact_i64_to_json(money.minor_units),
-            );
-            object.insert(
-                "scale".to_string(),
-                exact_i64_to_json(i64::from(money.scale)),
-            );
-            JsonValue::Object(object)
-        }
+        Value::Money(money) => JsonValue::Object(Map::from([
+            ("asset_code".to_string(), JsonValue::String(money.asset_code.clone())),
+            ("minor_units".to_string(), exact_i64_to_json(money.minor_units)),
+            ("scale".to_string(), exact_i64_to_json(i64::from(money.scale))),
+        ])),
         Value::ColorAlpha([r, g, b, a]) => {
             JsonValue::String(format!("#{:02X}{:02X}{:02X}{:02X}", r, g, b, a))
         }
-        Value::BigInt(v) => exact_i64_to_json(*v),
-        Value::KeyRef(pair) => {
-            let mut object = Map::new();
-            object.insert("collection".to_string(), JsonValue::String(pair.0.clone()));
-            object.insert("key".to_string(), JsonValue::String(pair.1.clone()));
-            JsonValue::Object(object)
-        }
-        Value::DocRef(col, id) => {
-            let mut object = Map::new();
-            object.insert(
-                "collection".to_string(),
-                JsonValue::String(col.to_string()),
-            );
-            object.insert("id".to_string(), exact_u64_to_json(*id));
-            JsonValue::Object(object)
-        }
-        Value::TableRef(name) => JsonValue::String(name.clone()),
+        Value::KeyRef(pair) => JsonValue::Object(Map::from([
+            ("collection".to_string(), JsonValue::String(pair.0.clone())),
+            ("key".to_string(), JsonValue::String(pair.1.clone())),
+        ])),
         Value::PageRef(page_id) => exact_u64_to_json(u64::from(*page_id)),
         // Secrets and passwords are always masked in JSON output.
         // SELECT decryption (if the vault is unsealed) happens earlier
         // in the query pipeline and replaces Value::Secret with
         // Value::Text before serialization.
-        Value::Secret(_) => JsonValue::String("***".to_string()),
-        Value::Password(_) => JsonValue::String("***".to_string()),
+        Value::Secret(_) | Value::Password(_) => JsonValue::String("***".to_string()),
     }
 }
 
-fn exact_i64_to_json(value: i64) -> JsonValue {
+fn format_ipv4(ip: u32) -> String {
+    format!(
+        "{}.{}.{}.{}",
+        (ip >> 24) & 0xFF,
+        (ip >> 16) & 0xFF,
+        (ip >> 8) & 0xFF,
+        ip & 0xFF
+    )
+}
+
+pub(crate) fn non_finite_float_to_json(value: f64) -> JsonValue {
+    let token = if value.is_nan() {
+        "NaN"
+    } else if value.is_sign_positive() {
+        "Infinity"
+    } else {
+        "-Infinity"
+    };
+    single_key_object("$float", JsonValue::String(token.to_string()))
+}
+
+pub(crate) fn exact_i64_to_json(value: i64) -> JsonValue {
     if (-MAX_JSON_SAFE_INTEGER..=MAX_JSON_SAFE_INTEGER).contains(&value) {
         JsonValue::Integer(value)
     } else {
@@ -181,7 +136,7 @@ pub(crate) fn exact_u64_to_json(value: u64) -> JsonValue {
     }
 }
 
-fn exact_decimal_to_json(value: String) -> JsonValue {
+pub(crate) fn exact_decimal_to_json(value: String) -> JsonValue {
     single_key_object("$decimal", JsonValue::String(value))
 }
 
@@ -196,17 +151,10 @@ pub(crate) fn storage_json_bytes_to_json(bytes: &[u8]) -> JsonValue {
         return body;
     }
     json_from_slice::<JsonValue>(bytes).unwrap_or_else(|_| {
-        JsonValue::Object(
-            [
-                (
-                    "code".to_string(),
-                    JsonValue::String("INVALID_JSON".to_string()),
-                ),
-                ("hex".to_string(), JsonValue::String(hex::encode(bytes))),
-            ]
-            .into_iter()
-            .collect(),
-        )
+        JsonValue::Object(Map::from([
+            ("code".to_string(), JsonValue::String("INVALID_JSON".to_string())),
+            ("hex".to_string(), JsonValue::String(hex::encode(bytes))),
+        ]))
     })
 }
 
@@ -219,49 +167,47 @@ fn format_mac(bytes: &[u8; 6]) -> String {
 }
 
 pub(crate) fn unified_record_json(record: &UnifiedRecord, columns: &[String]) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "values".to_string(),
-        JsonValue::Object(projected_values_json(record, columns)),
-    );
+    let mut object = Map::from([
+        ("values".to_string(), JsonValue::Object(projected_values_json(record, columns))),
+        (
+            "nodes".to_string(),
+            JsonValue::Object(
+                record
+                    .nodes
+                    .iter()
+                    .map(|(k, v)| (k.clone(), matched_node_json(v)))
+                    .collect(),
+            ),
+        ),
+        (
+            "edges".to_string(),
+            JsonValue::Object(
+                record
+                    .edges
+                    .iter()
+                    .map(|(k, v)| (k.clone(), matched_edge_json(v)))
+                    .collect(),
+            ),
+        ),
+        (
+            "paths".to_string(),
+            JsonValue::Array(record.paths.iter().map(graph_path_json).collect()),
+        ),
+        (
+            "vector_results".to_string(),
+            JsonValue::Array(
+                record
+                    .vector_results
+                    .iter()
+                    .map(vector_search_result_json)
+                    .collect(),
+            ),
+        ),
+    ]);
     let meta = record_metadata_json(record, columns);
     if !meta.is_empty() {
         object.insert("meta".to_string(), JsonValue::Object(meta));
     }
-    object.insert(
-        "nodes".to_string(),
-        JsonValue::Object(
-            record
-                .nodes
-                .iter()
-                .map(|(key, value)| (key.clone(), matched_node_json(value)))
-                .collect(),
-        ),
-    );
-    object.insert(
-        "edges".to_string(),
-        JsonValue::Object(
-            record
-                .edges
-                .iter()
-                .map(|(key, value)| (key.clone(), matched_edge_json(value)))
-                .collect(),
-        ),
-    );
-    object.insert(
-        "paths".to_string(),
-        JsonValue::Array(record.paths.iter().map(graph_path_json).collect()),
-    );
-    object.insert(
-        "vector_results".to_string(),
-        JsonValue::Array(
-            record
-                .vector_results
-                .iter()
-                .map(vector_search_result_json)
-                .collect(),
-        ),
-    );
     JsonValue::Object(object)
 }
 
@@ -323,129 +269,119 @@ fn is_record_metadata_key(key: &str) -> bool {
 }
 
 fn matched_node_json(node: &MatchedNode) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("id".to_string(), JsonValue::String(node.id.clone()));
-    object.insert("label".to_string(), JsonValue::String(node.label.clone()));
-    object.insert(
-        "node_type".to_string(),
-        JsonValue::String(node.node_label.clone()),
-    );
-    JsonValue::Object(object)
+    JsonValue::Object(Map::from([
+        ("id".to_string(), JsonValue::String(node.id.clone())),
+        ("label".to_string(), JsonValue::String(node.label.clone())),
+        (
+            "node_type".to_string(),
+            JsonValue::String(node.node_label.clone()),
+        ),
+    ]))
 }
 
 fn matched_edge_json(edge: &MatchedEdge) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("from".to_string(), JsonValue::String(edge.from.clone()));
-    object.insert("to".to_string(), JsonValue::String(edge.to.clone()));
-    object.insert(
-        "edge_type".to_string(),
-        JsonValue::String(edge.edge_label.clone()),
-    );
-    object.insert("weight".to_string(), JsonValue::Number(edge.weight as f64));
-    JsonValue::Object(object)
+    JsonValue::Object(Map::from([
+        ("from".to_string(), JsonValue::String(edge.from.clone())),
+        ("to".to_string(), JsonValue::String(edge.to.clone())),
+        (
+            "edge_type".to_string(),
+            JsonValue::String(edge.edge_label.clone()),
+        ),
+        ("weight".to_string(), JsonValue::Number(edge.weight as f64)),
+    ]))
 }
 
 fn graph_path_json(path: &GraphPath) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "nodes".to_string(),
-        JsonValue::Array(path.nodes.iter().cloned().map(JsonValue::String).collect()),
-    );
-    object.insert(
-        "edges".to_string(),
-        JsonValue::Array(path.edges.iter().map(matched_edge_json).collect()),
-    );
-    object.insert(
-        "total_weight".to_string(),
-        JsonValue::Number(path.total_weight as f64),
-    );
-    JsonValue::Object(object)
+    JsonValue::Object(Map::from([
+        (
+            "nodes".to_string(),
+            JsonValue::Array(path.nodes.iter().cloned().map(JsonValue::String).collect()),
+        ),
+        (
+            "edges".to_string(),
+            JsonValue::Array(path.edges.iter().map(matched_edge_json).collect()),
+        ),
+        (
+            "total_weight".to_string(),
+            JsonValue::Number(path.total_weight as f64),
+        ),
+    ]))
 }
 
 fn vector_search_result_json(result: &VectorSearchResult) -> JsonValue {
     let score = 1.0 / (1.0 + result.distance);
-    let mut object = Map::new();
-    object.insert("id".to_string(), JsonValue::Number(result.id as f64));
-    object.insert("entity_id".to_string(), JsonValue::Number(result.id as f64));
-    object.insert("rid".to_string(), JsonValue::Number(result.id as f64));
-    object.insert(
-        "collection".to_string(),
-        JsonValue::String(result.collection.clone()),
-    );
-    object.insert(
-        "red_collection".to_string(),
-        JsonValue::String(result.collection.clone()),
-    );
-    object.insert(
-        "red_kind".to_string(),
-        JsonValue::String("vector".to_string()),
-    );
-    object.insert(
-        "red_entity_type".to_string(),
-        JsonValue::String("vector".to_string()),
-    );
-    object.insert(
-        "red_capabilities".to_string(),
-        JsonValue::String("vector,similarity,embedding".to_string()),
-    );
-    object.insert("_score".to_string(), JsonValue::Number(score as f64));
-    object.insert("final_score".to_string(), JsonValue::Number(score as f64));
-    object.insert(
-        "distance".to_string(),
-        JsonValue::Number(result.distance as f64),
-    );
-    object.insert(
-        "_distance".to_string(),
-        JsonValue::Number(result.distance as f64),
-    );
-    object.insert(
-        "vector_distance".to_string(),
-        JsonValue::Number(result.distance as f64),
-    );
-    object.insert(
-        "vector".to_string(),
-        match &result.vector {
-            Some(vector) => JsonValue::Array(
-                vector
-                    .iter()
-                    .map(|value| JsonValue::Number(*value as f64))
-                    .collect(),
-            ),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "metadata".to_string(),
-        match &result.metadata {
-            Some(metadata) => JsonValue::Object(
-                metadata
-                    .iter()
-                    .map(|(key, value)| (key.clone(), storage_value_to_json(value)))
-                    .collect(),
-            ),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "linked_node".to_string(),
-        match &result.linked_node {
-            Some(value) => JsonValue::String(value.clone()),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "linked_row".to_string(),
-        match &result.linked_row {
-            Some((table, row_id)) => {
-                let mut linked = Map::new();
-                linked.insert("table".to_string(), JsonValue::String(table.clone()));
-                linked.insert("row_id".to_string(), JsonValue::Number(*row_id as f64));
-                JsonValue::Object(linked)
-            }
-            None => JsonValue::Null,
-        },
-    );
-    JsonValue::Object(object)
+    JsonValue::Object(Map::from([
+        ("id".to_string(), JsonValue::Number(result.id as f64)),
+        ("entity_id".to_string(), JsonValue::Number(result.id as f64)),
+        ("rid".to_string(), JsonValue::Number(result.id as f64)),
+        (
+            "collection".to_string(),
+            JsonValue::String(result.collection.clone()),
+        ),
+        (
+            "red_collection".to_string(),
+            JsonValue::String(result.collection.clone()),
+        ),
+        ("red_kind".to_string(), JsonValue::String("vector".to_string())),
+        (
+            "red_entity_type".to_string(),
+            JsonValue::String("vector".to_string()),
+        ),
+        (
+            "red_capabilities".to_string(),
+            JsonValue::String("vector,similarity,embedding".to_string()),
+        ),
+        ("_score".to_string(), JsonValue::Number(score as f64)),
+        ("final_score".to_string(), JsonValue::Number(score as f64)),
+        (
+            "distance".to_string(),
+            JsonValue::Number(result.distance as f64),
+        ),
+        (
+            "_distance".to_string(),
+            JsonValue::Number(result.distance as f64),
+        ),
+        (
+            "vector_distance".to_string(),
+            JsonValue::Number(result.distance as f64),
+        ),
+        (
+            "vector".to_string(),
+            result.vector.as_ref().map_or(JsonValue::Null, |vector| {
+                JsonValue::Array(vector.iter().map(|v| JsonValue::Number(*v as f64)).collect())
+            }),
+        ),
+        (
+            "metadata".to_string(),
+            result.metadata.as_ref().map_or(JsonValue::Null, |metadata| {
+                JsonValue::Object(
+                    metadata
+                        .iter()
+                        .map(|(k, v)| (k.clone(), storage_value_to_json(v)))
+                        .collect(),
+                )
+            }),
+        ),
+        (
+            "linked_node".to_string(),
+            result
+                .linked_node
+                .as_ref()
+                .map_or(JsonValue::Null, |v| JsonValue::String(v.clone())),
+        ),
+        (
+            "linked_row".to_string(),
+            result
+                .linked_row
+                .as_ref()
+                .map_or(JsonValue::Null, |(table, row_id)| {
+                    JsonValue::Object(Map::from([
+                        ("table".to_string(), JsonValue::String(table.clone())),
+                        ("row_id".to_string(), JsonValue::Number(*row_id as f64)),
+                    ]))
+                }),
+        ),
+    ]))
 }
 
 /// Write a storage [`Value`] directly as canonical compact JSON, matching
@@ -547,6 +483,50 @@ fn write_json_f64<W: std::fmt::Write + ?Sized>(out: &mut W, value: f64) -> std::
     }
 }
 
+fn write_sorted_map_entries<'a, W: std::fmt::Write + ?Sized, V: 'a>(
+    out: &mut W,
+    entries: impl Iterator<Item = (&'a String, &'a V)>,
+    mut to_json: impl FnMut(&V) -> JsonValue,
+) -> std::fmt::Result {
+    let mut keys: Vec<(&String, &V)> = entries.collect();
+    keys.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    for (idx, (k, v)) in keys.into_iter().enumerate() {
+        if idx > 0 {
+            out.write_str(",")?;
+        }
+        reddb_types::serde_json::write_quoted_string(out, k)?;
+        out.write_str(":")?;
+        to_json(v).write_compact_to(out)?;
+    }
+    Ok(())
+}
+
+fn write_sorted_dedup_fields<W: std::fmt::Write + ?Sized>(
+    out: &mut W,
+    mut fields: Vec<(&str, &Value)>,
+) -> std::fmt::Result {
+    fields.sort_by(|a, b| a.0.cmp(b.0));
+    let mut dedup: Vec<(&str, &Value)> = Vec::with_capacity(fields.len());
+    for pair in fields {
+        if let Some(last) = dedup.last_mut() {
+            if last.0 == pair.0 {
+                *last = pair;
+                continue;
+            }
+        }
+        dedup.push(pair);
+    }
+    for (idx, (k, v)) in dedup.into_iter().enumerate() {
+        if idx > 0 {
+            out.write_str(",")?;
+        }
+        reddb_types::serde_json::write_quoted_string(out, k)?;
+        out.write_str(":")?;
+        write_storage_value_json(out, v)?;
+    }
+    Ok(())
+}
+
 /// Write a [`UnifiedRecord`] directly as canonical compact JSON matching
 /// [`unified_record_json`] byte-for-byte, using pre-sorted column names to
 /// avoid building a `BTreeMap` per row.
@@ -561,98 +541,39 @@ pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
     // Alphabetical key order: edges, [meta], nodes, paths, values, vector_results
     out.write_str("{\"edges\":{")?;
     if !record.edges.is_empty() {
-        let mut keys: Vec<(&String, &MatchedEdge)> = record.edges.iter().collect();
-        keys.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for (idx, (k, edge)) in keys.into_iter().enumerate() {
-            if idx > 0 {
-                out.write_str(",")?;
-            }
-            write_quoted_string(out, k)?;
-            out.write_str(":")?;
-            matched_edge_json(edge).write_compact_to(out)?;
-        }
+        write_sorted_map_entries(out, record.edges.iter(), matched_edge_json)?;
     }
     out.write_str("}")?;
 
     // Optional `meta` (only non-column metadata fields, sorted alphabetically)
-    let mut meta_fields: Vec<(&str, &Value)> = Vec::new();
-    for (key, value) in record.iter_fields() {
-        let k = key.as_ref();
-        if is_record_metadata_key(k) && !columns.iter().any(|c| c == k) {
-            meta_fields.push((k, value));
-        }
-    }
+    let meta_fields: Vec<(&str, &Value)> = record
+        .iter_fields()
+        .filter_map(|(key, value)| {
+            let k = key.as_ref();
+            (is_record_metadata_key(k) && !columns.iter().any(|c| c == k)).then_some((k, value))
+        })
+        .collect();
     if !meta_fields.is_empty() {
-        meta_fields.sort_by(|a, b| a.0.cmp(b.0));
-        let mut dedup: Vec<(&str, &Value)> = Vec::with_capacity(meta_fields.len());
-        for pair in meta_fields {
-            if let Some(last) = dedup.last_mut() {
-                if last.0 == pair.0 {
-                    *last = pair;
-                    continue;
-                }
-            }
-            dedup.push(pair);
-        }
         out.write_str(",\"meta\":{")?;
-        for (idx, (k, v)) in dedup.into_iter().enumerate() {
-            if idx > 0 {
-                out.write_str(",")?;
-            }
-            write_quoted_string(out, k)?;
-            out.write_str(":")?;
-            write_storage_value_json(out, v)?;
-        }
+        write_sorted_dedup_fields(out, meta_fields)?;
         out.write_str("}")?;
     }
 
     out.write_str(",\"nodes\":{")?;
     if !record.nodes.is_empty() {
-        let mut keys: Vec<(&String, &MatchedNode)> = record.nodes.iter().collect();
-        keys.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for (idx, (k, node)) in keys.into_iter().enumerate() {
-            if idx > 0 {
-                out.write_str(",")?;
-            }
-            write_quoted_string(out, k)?;
-            out.write_str(":")?;
-            matched_node_json(node).write_compact_to(out)?;
-        }
+        write_sorted_map_entries(out, record.nodes.iter(), matched_node_json)?;
     }
     out.write_str("},\"paths\":[")?;
-    if !record.paths.is_empty() {
-        for (idx, path) in record.paths.iter().enumerate() {
-            if idx > 0 {
-                out.write_str(",")?;
-            }
-            graph_path_json(path).write_compact_to(out)?;
+    for (idx, path) in record.paths.iter().enumerate() {
+        if idx > 0 {
+            out.write_str(",")?;
         }
+        graph_path_json(path).write_compact_to(out)?;
     }
     out.write_str("],\"values\":{")?;
     if columns.is_empty() {
-        let mut fields: Vec<(&str, &Value)> = record
-            .iter_fields()
-            .map(|(k, v)| (k.as_ref(), v))
-            .collect();
-        fields.sort_by(|a, b| a.0.cmp(b.0));
-        let mut dedup: Vec<(&str, &Value)> = Vec::with_capacity(fields.len());
-        for pair in fields {
-            if let Some(last) = dedup.last_mut() {
-                if last.0 == pair.0 {
-                    *last = pair;
-                    continue;
-                }
-            }
-            dedup.push(pair);
-        }
-        for (idx, (k, v)) in dedup.into_iter().enumerate() {
-            if idx > 0 {
-                out.write_str(",")?;
-            }
-            write_quoted_string(out, k)?;
-            out.write_str(":")?;
-            write_storage_value_json(out, v)?;
-        }
+        let fields = record.iter_fields().map(|(k, v)| (k.as_ref(), v)).collect();
+        write_sorted_dedup_fields(out, fields)?;
     } else {
         let mut first = true;
         for &col in sorted_columns {
@@ -668,13 +589,11 @@ pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
         }
     }
     out.write_str("},\"vector_results\":[")?;
-    if !record.vector_results.is_empty() {
-        for (idx, vr) in record.vector_results.iter().enumerate() {
-            if idx > 0 {
-                out.write_str(",")?;
-            }
-            vector_search_result_json(vr).write_compact_to(out)?;
+    for (idx, vr) in record.vector_results.iter().enumerate() {
+        if idx > 0 {
+            out.write_str(",")?;
         }
+        vector_search_result_json(vr).write_compact_to(out)?;
     }
     out.write_str("]}")
 }

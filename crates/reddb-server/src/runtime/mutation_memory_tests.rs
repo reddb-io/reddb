@@ -2,7 +2,39 @@ use crate::application::entity::{
     PatchEntityInput, PatchEntityOperation, PatchEntityOperationType,
 };
 use crate::application::ports::RuntimeEntityPort;
+use crate::storage::memory_pools::MemoryPool;
+use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEntity};
 use crate::{RedDBOptions, RedDBRuntime};
+use reddb_types::Value;
+use std::path::Path;
+
+fn exec(rt: &RedDBRuntime, sql: &str) -> crate::RuntimeQueryResult {
+    rt.execute_query(sql).expect(sql)
+}
+
+fn exec_p(rt: &RedDBRuntime, sql: &str, params: &[Value]) -> crate::RuntimeQueryResult {
+    rt.execute_query_with_params(sql, params).expect(sql)
+}
+
+fn q_len(rt: &RedDBRuntime, sql: &str) -> usize {
+    exec(rt, sql).result.records.len()
+}
+
+fn budget_rt(budget: u64) -> RedDBRuntime {
+    RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget)).expect("runtime")
+}
+
+fn serverless_opts(path: &Path) -> RedDBOptions {
+    RedDBOptions::persistent(path)
+        .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
+        .expect("paged profile")
+        .with_memory_budget(32 * 1024 * 1024)
+}
+
+fn headroom(rt: &RedDBRuntime) -> u64 {
+    rt.refresh_memory_accounting();
+    rt.memory_budget().resolved_bytes - rt.memory_accounting().total_used_bytes()
+}
 
 fn varied_payload(bytes: usize) -> String {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
@@ -18,86 +50,90 @@ fn varied_payload(bytes: usize) -> String {
 }
 
 fn seeded_runtime(budget: u64, document: bool) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))
-        .expect("runtime");
+    let rt = budget_rt(budget);
     if document {
-        runtime
-            .execute_query("CREATE DOCUMENT growth")
-            .expect("collection");
-        runtime
-            .execute_query("INSERT INTO growth DOCUMENT VALUES ({\"payload\":\"small\"})")
-            .expect("seed");
+        exec(&rt, "CREATE DOCUMENT growth");
+        exec(&rt, "INSERT INTO growth DOCUMENT VALUES ({\"payload\":\"small\"})");
     } else {
-        runtime
-            .execute_query("CREATE TABLE growth (payload TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO growth (payload) VALUES ('small')")
-            .expect("seed");
+        exec(&rt, "CREATE TABLE growth (payload TEXT)");
+        exec(&rt, "INSERT INTO growth (payload) VALUES ('small')");
     }
-    runtime
+    rt
+}
+
+fn set_patch(
+    rt: &RedDBRuntime,
+    collection: &str,
+    id: EntityId,
+    path: &[&str],
+    val: crate::json::Value,
+) -> crate::RedDBResult<()> {
+    rt.patch_entity(PatchEntityInput {
+        collection: collection.to_string(),
+        id,
+        payload: crate::json::Value::Null,
+        operations: vec![PatchEntityOperation {
+            op: PatchEntityOperationType::Set,
+            path: path.iter().map(|s| (*s).to_string()).collect(),
+            value: Some(val),
+        }],
+    })
+    .map(|_| ())
+}
+
+fn run_wal_child(test_name: &str, env_var: &str, path: &Path) {
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", test_name, "--nocapture"])
+        .env(env_var, path)
+        .output()
+        .expect("child");
+    assert!(output.status.success(), "child failed: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+fn assert_all_rows_compact(manager: &crate::storage::unified::SegmentManager, expected_count: usize) {
+    let mut count = 0;
+    manager.for_each_entity(|e| {
+        let row = e.data.as_row().expect("row");
+        assert!(row.named.is_none(), "recovery must compact the named hash map");
+        assert_eq!(row.get_field("payload"), Some(&Value::text("kept")));
+        count += 1;
+        true
+    });
+    assert_eq!(count, expected_count);
 }
 
 #[test]
 fn compressed_secret_expression_input_respects_the_decode_budget() {
-    use reddb_types::Value;
     use std::sync::Arc;
-
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(128 * 1024))
-            .expect("runtime");
-    let auth = Arc::new(crate::auth::AuthStore::new(
-        crate::auth::AuthConfig::default(),
-    ));
+    let rt = budget_rt(128 * 1024);
+    let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig::default()));
     auth.ensure_vault_secret_key();
     let key = auth.vault_secret_key().expect("fixture key");
-    runtime.set_auth_store(auth.clone());
+    rt.set_auth_store(auth.clone());
 
-    // This is the existing typed SECRET expression representation. Its
-    // authenticated ciphertext is small, while decoding its TOAST value
-    // would allocate substantially more than the complete engine allowance.
     let encoded = Value::text("x".repeat(512 * 1024)).to_bytes();
     assert!(encoded.len() < 1024, "fixture must actually be compressed");
     let nonce = [7u8; 12];
-    let ciphertext =
-        crate::crypto::aes_gcm::aes256_gcm_encrypt(&key, &nonce, b"reddb.secret.value", &encoded);
     let mut payload = nonce.to_vec();
-    payload.extend_from_slice(&ciphertext);
+    payload.extend_from_slice(&crate::crypto::aes_gcm::aes256_gcm_encrypt(&key, &nonce, b"reddb.secret.value", &encoded));
     let secret = Value::Secret(payload);
-    for query in [
+
+    for q in [
         "SELECT CASE WHEN true THEN 7 ELSE LENGTH($1) END AS selected",
         "SELECT COALESCE(7, LENGTH($1)) AS selected",
     ] {
-        let result = runtime.execute_query_with_params(query, std::slice::from_ref(&secret));
-        assert!(
-            result.is_ok(),
-            "unused secret branch must stay lazy: {result:?}"
-        );
-        let result = result.unwrap();
-        let selected = result.result.records[0].get("selected").expect("selected");
-        assert_eq!(
-            runtime.try_secret_query_input(selected.clone()).unwrap(),
-            Some(Value::Integer(7))
-        );
+        let res = exec_p(&rt, q, std::slice::from_ref(&secret));
+        let sel = res.result.records[0].get("selected").expect("selected");
+        assert_eq!(rt.try_secret_query_input(sel.clone()).unwrap(), Some(Value::Integer(7)));
     }
-    let result = runtime.execute_query_with_params(
-        "SELECT LENGTH($1) AS expanded_length",
-        std::slice::from_ref(&secret),
-    );
-    let error = result.expect_err("compressed secret input must not bypass memory admission");
-    assert!(error.to_string().contains("read memory limit"), "{error}");
-    assert!(runtime.execute_query("SELECT 1 AS healthy").is_ok());
+    let err = rt.execute_query_with_params("SELECT LENGTH($1) AS expanded_length", std::slice::from_ref(&secret))
+        .expect_err("compressed secret input must not bypass memory admission");
+    assert!(err.to_string().contains("read memory limit"), "{err}");
+    assert!(rt.execute_query("SELECT 1 AS healthy").is_ok());
 
-    runtime
-        .execute_query("CREATE TABLE secret_inputs (id INTEGER, payload SECRET)")
-        .expect("table");
-    runtime
-        .execute_query_with_params(
-            "INSERT INTO secret_inputs (id,payload) VALUES (1,$1),(2,$1),(3,$1)",
-            std::slice::from_ref(&secret),
-        )
-        .expect("small authenticated ciphertext fits the resident allowance");
-    for query in [
+    exec(&rt, "CREATE TABLE secret_inputs (id INTEGER, payload SECRET)");
+    exec_p(&rt, "INSERT INTO secret_inputs (id,payload) VALUES (1,$1),(2,$1),(3,$1)", std::slice::from_ref(&secret));
+    for q in [
         "SELECT LENGTH(payload) AS size FROM secret_inputs",
         "SELECT id FROM secret_inputs WHERE LENGTH(payload) > 0",
         "SELECT MIN(LENGTH(payload)) OVER () AS size FROM secret_inputs",
@@ -113,15 +149,11 @@ fn compressed_secret_expression_input_respects_the_decode_budget() {
         "SELECT payload, COUNT(*) FROM secret_inputs GROUP BY payload",
         "SELECT LENGTH(payload), COUNT(*) FROM secret_inputs GROUP BY LENGTH(payload)",
     ] {
-        let result = runtime.execute_query(query);
-        let error = result.expect_err(query);
-        assert!(
-            error.to_string().contains("read memory limit"),
-            "{query}: {error}"
-        );
-        assert!(runtime.execute_query("SELECT 1 AS healthy").is_ok());
+        let err = rt.execute_query(q).expect_err(q);
+        assert!(err.to_string().contains("read memory limit"), "{q}: {err}");
+        assert!(rt.execute_query("SELECT 1 AS healthy").is_ok());
     }
-    for query in [
+    for q in [
         "SELECT id FROM secret_inputs WHERE payload = $1",
         "SELECT id, LENGTH('x') AS marker FROM secret_inputs WHERE payload = $1",
         "SELECT COUNT(*) FROM secret_inputs WHERE payload = $1",
@@ -130,892 +162,343 @@ fn compressed_secret_expression_input_respects_the_decode_budget() {
         "UPDATE secret_inputs SET id = 77 WHERE payload = $1",
         "DELETE FROM secret_inputs WHERE payload = $1",
     ] {
-        let result = runtime.execute_query_with_params(query, std::slice::from_ref(&secret));
-        let error = result.expect_err(query);
-        assert!(
-            error.to_string().contains("read memory limit"),
-            "{query}: {error}"
-        );
-        assert!(runtime.execute_query("SELECT 1 AS healthy").is_ok());
-        if query.starts_with("UPDATE") || query.starts_with("DELETE") {
-            let rows = runtime
-                .execute_query("SELECT id FROM secret_inputs ORDER BY id")
-                .expect("denial preserves rows");
-            assert_eq!(rows.result.records.len(), 3);
-            for (row, expected) in rows.result.records.iter().zip(1..=3) {
-                assert_eq!(row.get("id"), Some(&Value::Integer(expected)));
+        let err = rt.execute_query_with_params(q, std::slice::from_ref(&secret)).expect_err(q);
+        assert!(err.to_string().contains("read memory limit"), "{q}: {err}");
+        assert!(rt.execute_query("SELECT 1 AS healthy").is_ok());
+        if q.starts_with("UPDATE") || q.starts_with("DELETE") {
+            let rows = exec(&rt, "SELECT id FROM secret_inputs ORDER BY id").result.records;
+            assert_eq!(rows.len(), 3);
+            for (row, exp) in rows.iter().zip(1..=3) {
+                assert_eq!(row.get("id"), Some(&Value::Integer(exp)));
             }
         }
     }
-
-    for query in [
+    for q in [
         "SELECT COUNT(*) AS total FROM secret_inputs",
         "SELECT SUM(CASE WHEN id > 0 THEN 1 ELSE LENGTH(payload) END) AS total FROM secret_inputs",
         "SELECT SUM(COALESCE(1, LENGTH(payload))) AS total FROM secret_inputs",
     ] {
-        let result = runtime
-            .execute_query(query)
-            .expect("unused secret input stays lazy");
-        let total = result.result.records[0]
-            .get("total")
-            .expect("aggregate total");
-        assert_eq!(
-            runtime
-                .try_secret_query_input(total.clone())
-                .expect("small aggregate output"),
-            Some(Value::Integer(3)),
-            "{query}"
-        );
+        let total = exec(&rt, q).result.records[0].get("total").expect("aggregate total").clone();
+        assert_eq!(rt.try_secret_query_input(total).expect("small aggregate output"), Some(Value::Integer(3)), "{q}");
     }
-
-    runtime
-        .execute_query("CREATE INDEX secret_inputs_id ON secret_inputs (id) USING BTREE")
-        .expect("index for direct wire candidates");
-    // Keep enough headroom for the admitted response so this case reaches the
-    // secret decoder. The 512 KiB decoded value still exceeds the whole budget.
-    runtime.refresh_memory_accounting();
-    assert!(
-        runtime
-            .memory_accounting()
-            .total_used_bytes()
-            .saturating_add(4096)
-            < runtime.memory_budget().resolved_bytes,
-        "fixture must reach predicate decoding before output admission refuses"
-    );
+    exec(&rt, "CREATE INDEX secret_inputs_id ON secret_inputs (id) USING BTREE");
+    rt.refresh_memory_accounting();
+    assert!(rt.memory_accounting().total_used_bytes().saturating_add(4096) < rt.memory_budget().resolved_bytes);
     {
-        let _scope = super::execution_context::SecretStoreGuard::install(&runtime);
-        let response = crate::wire::query_direct::try_handle_query_binary_direct(
-            &runtime,
+        let _scope = super::execution_context::SecretStoreGuard::install(&rt);
+        let resp = crate::wire::query_direct::try_handle_query_binary_direct(
+            &rt,
             "SELECT id FROM secret_inputs WHERE id BETWEEN 1 AND 3 AND payload IS NOT NULL",
-        )
-        .expect("direct indexed scan is eligible");
-        assert_eq!(
-            response.get(4),
-            Some(&reddb_wire::legacy::MSG_ERROR),
-            "direct wire scan must reject rather than publish partial rows"
-        );
-        assert!(
-            String::from_utf8_lossy(&response[5..]).contains("read memory limit"),
-            "direct scan error: {}; sampled usage: {}; budget: {}",
-            String::from_utf8_lossy(&response[5..]),
-            runtime.memory_accounting().total_used_bytes(),
-            runtime.memory_budget().resolved_bytes,
-        );
+        ).expect("direct indexed scan is eligible");
+        assert_eq!(resp.get(4), Some(&reddb_wire::legacy::MSG_ERROR));
+        assert!(String::from_utf8_lossy(&resp[5..]).contains("read memory limit"));
     }
-    assert!(runtime.execute_query("SELECT 1 AS healthy").is_ok());
+    assert!(rt.execute_query("SELECT 1 AS healthy").is_ok());
 
-    let larger =
-        RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(4 * 1024 * 1024))
-            .expect("larger runtime");
+    let larger = budget_rt(4 * 1024 * 1024);
     larger.set_auth_store(auth);
-    larger
-        .execute_query("CREATE TABLE secret_inputs (id INTEGER, payload SECRET)")
-        .expect("larger table");
-    larger
-        .execute_query_with_params(
-            "INSERT INTO secret_inputs (id,payload) VALUES (1,$1),(2,$1),(3,$1)",
-            std::slice::from_ref(&secret),
-        )
-        .expect("larger seed");
-    for query in [
+    exec(&larger, "CREATE TABLE secret_inputs (id INTEGER, payload SECRET)");
+    exec_p(&larger, "INSERT INTO secret_inputs (id,payload) VALUES (1,$1),(2,$1),(3,$1)", std::slice::from_ref(&secret));
+    for q in [
         "SELECT id FROM secret_inputs WHERE payload = $1",
         "SELECT id, LENGTH('x') AS marker FROM secret_inputs WHERE payload = $1",
         "SELECT id, COUNT(*) AS total FROM secret_inputs GROUP BY id HAVING LENGTH($1) > 0",
     ] {
-        let result = larger
-            .execute_query_with_params(query, std::slice::from_ref(&secret))
-            .expect("value fits the larger allowance");
-        assert_eq!(result.result.records.len(), 3, "{query}");
+        assert_eq!(exec_p(&larger, q, std::slice::from_ref(&secret)).result.records.len(), 3, "{q}");
     }
-    let result = larger
-        .execute_query("SELECT MIN(payload) AS minimum FROM secret_inputs")
-        .expect("aggregate input fits larger budget");
-    let minimum = result.result.records[0].get("minimum").expect("minimum");
-    assert_eq!(
-        larger
-            .try_secret_query_input(minimum.clone())
-            .expect("decode result"),
-        Some(Value::text("x".repeat(512 * 1024))),
-        "budget enforcement must retain the actual aggregate value"
-    );
+    let min_val = exec(&larger, "SELECT MIN(payload) AS minimum FROM secret_inputs").result.records[0].get("minimum").expect("min").clone();
+    assert_eq!(larger.try_secret_query_input(min_val).expect("decode"), Some(Value::text("x".repeat(512 * 1024))));
 }
 
 #[test]
 fn recovered_row_patch_preserves_fields_outside_the_patch() {
-    use crate::storage::{EntityData, EntityId, UnifiedEntity};
-    use reddb_types::Value;
-
     for document in [false, true] {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query(if document {
-                "CREATE DOCUMENT patch_recovery"
-            } else {
-                "CREATE TABLE patch_recovery (name TEXT, score INT)"
-            })
-            .expect("collection");
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        exec(&rt, if document { "CREATE DOCUMENT patch_recovery" } else { "CREATE TABLE patch_recovery (name TEXT, score INT)" });
         let fields = if document {
             let mut body = Vec::new();
-            reddb_types::document_body_codec::encode(
-                &[
-                    ("name", &Value::text("alice")),
-                    ("score", &Value::Integer(1)),
-                ],
-                &mut body,
-            )
-            .expect("body");
+            reddb_types::document_body_codec::encode(&[("name", &Value::text("alice")), ("score", &Value::Integer(1))], &mut body).expect("body");
             vec![("body".to_string(), Value::Json(body))]
         } else {
-            vec![
-                ("name".to_string(), Value::text("alice")),
-                ("score".to_string(), Value::Integer(1)),
-            ]
+            vec![("name".to_string(), Value::text("alice")), ("score".to_string(), Value::Integer(1))]
         };
-        let mut entity =
-            UnifiedEntity::table_row(EntityId::new(90001), "patch_recovery", 1, vec![]);
-        entity.data = EntityData::Row(crate::storage::unified::entity::RowData {
-            columns: vec![],
-            named: Some(Box::new(fields.into_iter().collect())),
-            schema: None,
-        });
-        let manager = runtime
-            .db()
-            .store()
-            .get_collection("patch_recovery")
-            .expect("manager");
-        manager
-            .restore_snapshot_entity(entity)
-            .expect("recover row");
-        assert!(manager
-            .get(EntityId::new(90001))
-            .expect("row")
-            .data
-            .as_row()
-            .expect("row data")
-            .named
-            .is_none());
-        runtime
-            .patch_entity(PatchEntityInput {
-                collection: "patch_recovery".to_string(),
-                id: EntityId::new(90001),
-                payload: crate::json::Value::Null,
-                operations: vec![PatchEntityOperation {
-                    op: PatchEntityOperationType::Set,
-                    path: vec!["fields".to_string(), "score".to_string()],
-                    value: Some(crate::json::Value::Integer(2)),
-                }],
-            })
-            .expect("patch recovered row");
-        let result = runtime
-            .execute_query("SELECT name, score FROM patch_recovery")
-            .expect("read patched row");
-        assert_eq!(result.result.records.len(), 1);
-        assert_eq!(
-            result.result.records[0].get("name"),
-            Some(&Value::text("alice")),
-            "document={document}"
-        );
-        assert_eq!(
-            result.result.records[0].get("score"),
-            Some(&Value::Integer(2))
-        );
+        let mut entity = UnifiedEntity::table_row(EntityId::new(90001), "patch_recovery", 1, vec![]);
+        entity.data = EntityData::Row(RowData { columns: vec![], named: Some(Box::new(fields.into_iter().collect())), schema: None });
+        let mgr = rt.db().store().get_collection("patch_recovery").expect("manager");
+        mgr.restore_snapshot_entity(entity).expect("recover row");
+        assert!(mgr.get(EntityId::new(90001)).expect("row").data.as_row().expect("row data").named.is_none());
+        set_patch(&rt, "patch_recovery", EntityId::new(90001), &["fields", "score"], crate::json::Value::Integer(2)).expect("patch recovered row");
+        let rows = exec(&rt, "SELECT name, score FROM patch_recovery").result.records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("name"), Some(&Value::text("alice")), "document={document}");
+        assert_eq!(rows[0].get("score"), Some(&Value::Integer(2)));
     }
 }
 
 #[test]
 fn mutation_memory_oversized_update_preserves_table_and_document() {
     for document in [false, true] {
-        let runtime = seeded_runtime(128 * 1024, document);
-        let before = runtime
-            .execute_query("SELECT * FROM growth")
-            .expect("before")
-            .result
-            .records;
-        let result = runtime.execute_query(&format!(
-            "UPDATE growth SET payload = '{}'",
-            varied_payload(512 * 1024)
-        ));
-        assert!(
-            result.is_err(),
-            "growth must be denied: document={document}"
-        );
-        assert!(result
-            .expect_err("denied")
-            .to_string()
-            .contains("over budget"));
-        let after = runtime
-            .execute_query("SELECT * FROM growth")
-            .expect("after")
-            .result
-            .records;
-        assert_eq!(
-            format!("{before:?}"),
-            format!("{after:?}"),
-            "denial cannot publish an update"
-        );
+        let rt = seeded_runtime(128 * 1024, document);
+        let before = exec(&rt, "SELECT * FROM growth").result.records;
+        let err = rt.execute_query(&format!("UPDATE growth SET payload = '{}'", varied_payload(512 * 1024)))
+            .expect_err("denied");
+        assert!(err.to_string().contains("over budget"), "document={document}: {err}");
+        let after = exec(&rt, "SELECT * FROM growth").result.records;
+        assert_eq!(format!("{before:?}"), format!("{after:?}"), "denial cannot publish an update");
     }
 }
 
 #[test]
 fn mutation_memory_successful_update_accounts_for_payload_and_old_version() {
     for document in [false, true] {
-        let runtime = seeded_runtime(4 * 1024 * 1024, document);
-        runtime.refresh_memory_accounting();
-        let before = runtime.memory_accounting().total_used_bytes();
+        let rt = seeded_runtime(4 * 1024 * 1024, document);
+        rt.refresh_memory_accounting();
+        let before = rt.memory_accounting().total_used_bytes();
         let bytes = 64 * 1024;
         let payload = varied_payload(bytes);
-        runtime
-            .execute_query(&format!("UPDATE growth SET payload = '{}'", payload))
-            .expect("within budget");
-        runtime.refresh_memory_accounting();
-        let after = runtime.memory_accounting().total_used_bytes();
-        let expected_minimum = if document { bytes / 2 } else { bytes } as u64;
-        assert_eq!(
-            runtime
-                .execute_query("SELECT payload FROM growth")
-                .expect("readback")
-                .result
-                .records[0]
-                .get("payload"),
-            Some(&reddb_types::Value::text(payload))
-        );
-        assert!(
-            after >= before + expected_minimum,
-            "new payload must be charged: before={before}, after={after}, document={document}"
-        );
+        exec(&rt, &format!("UPDATE growth SET payload = '{payload}'"));
+        rt.refresh_memory_accounting();
+        let after = rt.memory_accounting().total_used_bytes();
+        let expected_min = if document { bytes / 2 } else { bytes } as u64;
+        assert_eq!(exec(&rt, "SELECT payload FROM growth").result.records[0].get("payload"), Some(&Value::text(payload)));
+        assert!(after >= before + expected_min, "before={before}, after={after}, document={document}");
     }
 }
 
 #[test]
 fn mutation_memory_native_patch_rejects_before_publication() {
-    let runtime = seeded_runtime(128 * 1024, true);
-    let manager = runtime
-        .db()
-        .store()
-        .get_collection("growth")
-        .expect("collection");
-    let before = manager.query_all(|_| true).remove(0);
-    let result = runtime.patch_entity(PatchEntityInput {
-        collection: "growth".to_string(),
-        id: before.id,
-        payload: crate::json::Value::Null,
-        operations: vec![PatchEntityOperation {
-            op: PatchEntityOperationType::Set,
-            path: vec!["body".to_string(), "payload".to_string()],
-            value: Some(crate::json::json!(varied_payload(512 * 1024))),
-        }],
-    });
-    assert!(result
-        .expect_err("native PATCH must enforce the same budget")
-        .to_string()
-        .contains("over budget"));
-    assert_eq!(
-        format!("{:?}", before.data),
-        format!("{:?}", manager.get(before.id).expect("unchanged").data)
-    );
-}
-
-fn patch_payload(
-    runtime: &RedDBRuntime,
-    id: crate::storage::EntityId,
-    payload: &str,
-) -> crate::RedDBResult<()> {
-    runtime
-        .patch_entity(PatchEntityInput {
-            collection: "growth".to_string(),
-            id,
-            payload: crate::json::Value::Null,
-            operations: vec![PatchEntityOperation {
-                op: PatchEntityOperationType::Set,
-                path: vec!["fields".to_string(), "payload".to_string()],
-                value: Some(crate::json::json!(payload)),
-            }],
-        })
-        .map(|_| ())
+    let rt = seeded_runtime(128 * 1024, true);
+    let mgr = rt.db().store().get_collection("growth").expect("collection");
+    let before = mgr.query_all(|_| true).remove(0);
+    let err = set_patch(&rt, "growth", before.id, &["body", "payload"], crate::json::json!(varied_payload(512 * 1024)))
+        .expect_err("native PATCH must enforce the same budget");
+    assert!(err.to_string().contains("over budget"));
+    assert_eq!(format!("{:?}", before.data), format!("{:?}", mgr.get(before.id).expect("unchanged").data));
 }
 
 #[test]
 fn mutation_memory_native_patch_updates_growing_and_sealed_counters() {
     for sealed in [false, true] {
-        let runtime = seeded_runtime(4 * 1024 * 1024, false);
-        let manager = runtime
-            .db()
-            .store()
-            .get_collection("growth")
-            .expect("collection");
-        let id = manager.query_all(|_| true)[0].id;
-        if sealed {
-            manager.force_seal().expect("seal");
-        }
-        let before = manager.resident_bytes();
-        patch_payload(&runtime, id, &"x".repeat(64 * 1024)).expect("grow");
-        let grown = manager.resident_bytes();
-        assert!(
-            grown >= before + 64 * 1024,
-            "sealed={sealed}: {before} -> {grown}"
-        );
-        patch_payload(&runtime, id, "small").expect("shrink");
-        assert!(
-            manager.resident_bytes() < grown,
-            "in-place payload was released"
-        );
-        assert!(
-            manager.resident_bytes() > before,
-            "zone bounds still retain the larger payload"
-        );
+        let rt = seeded_runtime(4 * 1024 * 1024, false);
+        let mgr = rt.db().store().get_collection("growth").expect("collection");
+        let id = mgr.query_all(|_| true)[0].id;
+        if sealed { mgr.force_seal().expect("seal"); }
+        let before = mgr.resident_bytes();
+        set_patch(&rt, "growth", id, &["fields", "payload"], crate::json::json!("x".repeat(64 * 1024))).expect("grow");
+        let grown = mgr.resident_bytes();
+        assert!(grown >= before + 64 * 1024, "sealed={sealed}: {before} -> {grown}");
+        set_patch(&rt, "growth", id, &["fields", "payload"], crate::json::json!("small")).expect("shrink");
+        assert!(mgr.resident_bytes() < grown && mgr.resident_bytes() > before);
     }
 }
 
 #[test]
 fn mutation_memory_late_budget_denial_does_not_publish_earlier_chunks() {
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024))
-            .expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE growth (id INT, payload TEXT)")
-        .expect("table");
+    let rt = budget_rt(128 * 1024 * 1024);
+    exec(&rt, "CREATE TABLE growth (id INT, payload TEXT)");
     for start in (0..3000).step_by(500) {
-        let rows = (start..start + 500)
-            .map(|id| format!("({id}, 'small')"))
-            .collect::<Vec<_>>()
-            .join(",");
-        runtime
-            .execute_query(&format!("INSERT INTO growth (id,payload) VALUES {rows}"))
-            .expect("seed");
+        let rows = (start..start + 500).map(|id| format!("({id}, 'small')")).collect::<Vec<_>>().join(",");
+        exec(&rt, &format!("INSERT INTO growth (id,payload) VALUES {rows}"));
     }
-    runtime.refresh_memory_accounting();
-    let fields = vec![
-        ("id".to_string(), reddb_types::Value::Integer(0)),
-        (
-            "payload".to_string(),
-            reddb_types::Value::text("x".repeat(3000)),
-        ),
-    ];
+    let fields = vec![("id".to_string(), Value::Integer(0)), ("payload".to_string(), Value::text("x".repeat(3000)))];
     let per_row = super::memory_admission::estimate_row_growth(&fields)
-        + runtime.index_store_ref().estimate_insert_growth(
-            "growth",
-            std::iter::once(fields.as_slice()),
-            false,
-        );
-    let headroom =
-        runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();
-    let _held = runtime
-        .admit_non_evictable_growth(
-            crate::storage::memory_pools::MemoryPool::SegmentArena,
-            "other work",
-            headroom - per_row * 2100,
-        )
-        .expect("leave space beyond one chunk, but not all rows");
-    let result = runtime.execute_query(&format!(
-        "UPDATE growth SET payload = '{}'",
-        "x".repeat(3000)
-    ));
-    assert!(result
-        .expect_err("all replacement versions exceed the budget")
-        .to_string()
-        .contains("over budget"));
-    assert_eq!(
-        runtime
-            .execute_query("SELECT id FROM growth WHERE payload = 'small'")
-            .expect("readback")
-            .result
-            .records
-            .len(),
-        3000,
-        "no earlier chunk can survive a later admission denial"
-    );
+        + rt.index_store_ref().estimate_insert_growth("growth", std::iter::once(fields.as_slice()), false);
+    let _held = rt.admit_non_evictable_growth(MemoryPool::SegmentArena, "other work", headroom(&rt) - per_row * 2100).expect("reserve");
+    let err = rt.execute_query(&format!("UPDATE growth SET payload = '{}'", "x".repeat(3000))).expect_err("exceeds budget");
+    assert!(err.to_string().contains("over budget"));
+    assert_eq!(q_len(&rt, "SELECT id FROM growth WHERE payload = 'small'"), 3000);
 }
 
 #[test]
 fn mutation_memory_index_growth_is_reserved_before_data_changes() {
-    use crate::storage::memory_pools::MemoryPool;
-    let runtime = seeded_runtime(256 * 1024, false);
-    runtime
-        .execute_query("CREATE INDEX payload_index ON growth (payload) USING BTREE")
-        .expect("index");
-    runtime.refresh_memory_accounting();
-    let headroom =
-        runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();
-    // Enough for the row, not both sorted and equality keys of the BTree.
-    let held = runtime
-        .admit_non_evictable_growth(
-            MemoryPool::SegmentArena,
-            "competing writer",
-            headroom - 90 * 1024,
-        )
-        .expect("reserve");
+    let rt = seeded_runtime(256 * 1024, false);
+    exec(&rt, "CREATE INDEX payload_index ON growth (payload) USING BTREE");
+    let held = rt.admit_non_evictable_growth(MemoryPool::SegmentArena, "competing writer", headroom(&rt) - 90 * 1024).expect("reserve");
     let sql = format!("UPDATE growth SET payload = '{}'", "x".repeat(16 * 1024));
-    assert!(runtime
-        .execute_query(&sql)
-        .expect_err("index bytes must participate in admission")
-        .to_string()
-        .contains("over budget"));
-    assert_eq!(
-        runtime
-            .execute_query("SELECT payload FROM growth WHERE payload = 'small'")
-            .expect("old index read")
-            .result
-            .records
-            .len(),
-        1
-    );
+    assert!(rt.execute_query(&sql).expect_err("index bytes must participate").to_string().contains("over budget"));
+    assert_eq!(q_len(&rt, "SELECT payload FROM growth WHERE payload = 'small'"), 1);
     drop(held);
-    runtime
-        .execute_query(&sql)
-        .expect("retry after reservation returns");
-    assert_eq!(
-        runtime
-            .execute_query("SELECT payload FROM growth WHERE payload = 'small'")
-            .expect("old index entry removed")
-            .result
-            .records
-            .len(),
-        0
-    );
+    exec(&rt, &sql);
+    assert_eq!(q_len(&rt, "SELECT payload FROM growth WHERE payload = 'small'"), 0);
 }
 
 #[test]
 fn mutation_memory_reservation_survives_publication_until_indexes_finish() {
     use super::index_store::MutationTestPhase;
-    use crate::storage::memory_pools::MemoryPool;
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
-    let runtime = seeded_runtime(256 * 1024, false);
-    let (published_send, published_receive) = mpsc::channel();
-    let (resume_send, resume_receive) = mpsc::channel();
-    let resume_receive = parking_lot::Mutex::new(resume_receive);
-    *runtime.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |collection, phase| {
-        if collection == "growth" && phase == MutationTestPhase::StoragePublished {
-            published_send.send(()).expect("notify publication");
-            resume_receive
-                .lock()
-                .recv_timeout(Duration::from_secs(15))
-                .expect("resume writer");
+    let rt = seeded_runtime(256 * 1024, false);
+    let (pub_tx, pub_rx) = mpsc::channel();
+    let (res_tx, res_rx) = mpsc::channel();
+    let res_rx = parking_lot::Mutex::new(res_rx);
+    *rt.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |coll, phase| {
+        if coll == "growth" && phase == MutationTestPhase::StoragePublished {
+            pub_tx.send(()).expect("notify publication");
+            res_rx.lock().recv_timeout(Duration::from_secs(15)).expect("resume writer");
         }
     }));
     std::thread::scope(|scope| {
-        let writer = scope.spawn(|| {
-            runtime.execute_query(&format!(
-                "UPDATE growth SET payload = '{}'",
-                "x".repeat(32 * 1024)
-            ))
-        });
-        published_receive
-            .recv_timeout(Duration::from_secs(15))
-            .expect("storage publication");
-        runtime.refresh_memory_accounting();
-        let reserved = runtime.inner.memory_reservations.lock().reserved_bytes;
-        let headroom =
-            runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();
-        let rejected = runtime
-            .admit_non_evictable_growth(
-                MemoryPool::IndexMemory,
-                "concurrent index writer",
-                headroom,
-            )
-            .is_err();
-        resume_send.send(()).expect("resume writer");
-        writer
-            .join()
-            .expect("writer thread")
-            .expect("writer succeeds");
-        assert!(
-            reserved >= 32 * 1024,
-            "reservation must outlive storage publication"
-        );
-        assert!(
-            rejected,
-            "concurrent writer cannot spend in-flight index headroom"
-        );
+        let writer = scope.spawn(|| rt.execute_query(&format!("UPDATE growth SET payload = '{}'", "x".repeat(32 * 1024))));
+        pub_rx.recv_timeout(Duration::from_secs(15)).expect("storage publication");
+        let h = headroom(&rt);
+        let reserved = rt.inner.memory_reservations.lock().reserved_bytes;
+        let rejected = rt.admit_non_evictable_growth(MemoryPool::IndexMemory, "concurrent index writer", h).is_err();
+        res_tx.send(()).expect("resume writer");
+        writer.join().expect("writer thread").expect("writer succeeds");
+        assert!(reserved >= 32 * 1024, "reservation must outlive storage publication");
+        assert!(rejected, "concurrent writer cannot spend in-flight index headroom");
     });
-    *runtime.index_store_ref().mutation_hook.lock() = None;
-    runtime.refresh_memory_accounting();
-    assert_eq!(runtime.inner.memory_reservations.lock().reserved_bytes, 0);
+    *rt.index_store_ref().mutation_hook.lock() = None;
+    rt.refresh_memory_accounting();
+    assert_eq!(rt.inner.memory_reservations.lock().reserved_bytes, 0);
 }
 
 #[test]
 fn mutation_memory_wal_child() {
-    let Some(path) = std::env::var_os("REDDB_MUTATION_MEMORY_WAL_TEST_PATH") else {
-        return;
-    };
-    let runtime = RedDBRuntime::with_options(
-        RedDBOptions::persistent(path)
-            .with_memory_budget(4 * 1024 * 1024)
-            .with_auto_checkpoint(0),
-    )
-    .expect("persistent runtime");
-    runtime
-        .execute_query("CREATE TABLE growth (payload TEXT)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO growth (payload) VALUES ('small')")
-        .expect("seed");
-    runtime
-        .execute_query("UPDATE growth SET payload = 'committed'")
-        .expect("durable update");
-    // Stay below the parser's 1 MiB input cap. The row plus retained
-    // zone bounds exceed this runtime's 4 MiB memory budget.
-    let denied = runtime
-        .execute_query(&format!(
-            "UPDATE growth SET payload = '{}'",
-            "x".repeat(900 * 1024)
-        ))
-        .expect_err("memory admission must reject the replacement");
+    let Some(path) = std::env::var_os("REDDB_MUTATION_MEMORY_WAL_TEST_PATH") else { return };
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path).with_memory_budget(4 * 1024 * 1024).with_auto_checkpoint(0)).expect("persistent runtime");
+    for sql in ["CREATE TABLE growth (payload TEXT)", "INSERT INTO growth (payload) VALUES ('small')", "UPDATE growth SET payload = 'committed'"] {
+        exec(&rt, sql);
+    }
+    let denied = rt.execute_query(&format!("UPDATE growth SET payload = '{}'", "x".repeat(900 * 1024))).expect_err("denied");
     assert!(denied.to_string().contains("over budget"), "{denied}");
-    // Simulate process loss without running runtime/storage destructors.
     std::process::exit(0);
 }
 
 #[test]
 fn mutation_memory_wal_recovery_preserves_success_and_excludes_denied_update() {
-    let directory = tempfile::tempdir().expect("directory");
-    let path = directory.path().join("growth.rdb");
-    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
-        .args([
-            "--exact",
-            "runtime::mutation_memory_tests::mutation_memory_wal_child",
-            "--nocapture",
-        ])
-        .env("REDDB_MUTATION_MEMORY_WAL_TEST_PATH", &path)
-        .output()
-        .expect("child");
-    assert!(
-        output.status.success(),
-        "child failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let runtime = RedDBRuntime::with_options(
-        RedDBOptions::persistent(&path).with_memory_budget(4 * 1024 * 1024),
-    )
-    .expect("reopen");
-    assert_eq!(
-        runtime
-            .execute_query("SELECT payload FROM growth WHERE payload = 'committed'")
-            .expect("recovered")
-            .result
-            .records
-            .len(),
-        1
-    );
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("growth.rdb");
+    run_wal_child("runtime::mutation_memory_tests::mutation_memory_wal_child", "REDDB_MUTATION_MEMORY_WAL_TEST_PATH", &path);
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path).with_memory_budget(4 * 1024 * 1024)).expect("reopen");
+    assert_eq!(q_len(&rt, "SELECT payload FROM growth WHERE payload = 'committed'"), 1);
 }
 
 #[test]
 fn mutation_memory_late_constraint_error_finishes_published_indexes() {
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024))
-            .expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE growth (id INT, record_key INT UNIQUE)")
-        .expect("table");
-    runtime
-        .execute_query("CREATE INDEX growth_lookup ON growth (record_key) USING BTREE")
-        .expect("index");
+    let rt = budget_rt(128 * 1024 * 1024);
+    exec(&rt, "CREATE TABLE growth (id INT, record_key INT UNIQUE)");
+    exec(&rt, "CREATE INDEX growth_lookup ON growth (record_key) USING BTREE");
     for start in (0..3000).step_by(500) {
-        let rows = (start..start + 500)
-            .map(|id| format!("({id}, {id})"))
-            .collect::<Vec<_>>()
-            .join(",");
-        runtime
-            .execute_query(&format!("INSERT INTO growth (id,record_key) VALUES {rows}"))
-            .expect("seed");
+        let rows = (start..start + 500).map(|id| format!("({id}, {id})")).collect::<Vec<_>>().join(",");
+        exec(&rt, &format!("INSERT INTO growth (id,record_key) VALUES {rows}"));
     }
-    // The first chunk has distinct new keys; the last target collides with
-    // its first published key. Preparing everything must preserve this check.
-    let error = runtime
-        .execute_query(
-            "UPDATE growth SET record_key = CASE WHEN id = 2999 THEN 10000 ELSE id + 10000 END",
-        )
-        .expect_err("cross-chunk collision");
-    assert!(
-        error.to_string().to_lowercase().contains("unique"),
-        "{error}"
-    );
-    let rows = runtime
-        .execute_query("SELECT id FROM growth WHERE record_key = 10000")
-        .expect("published index remains readable")
-        .result
-        .records;
+    let err = rt.execute_query("UPDATE growth SET record_key = CASE WHEN id = 2999 THEN 10000 ELSE id + 10000 END").expect_err("cross-chunk collision");
+    assert!(err.to_string().to_lowercase().contains("unique"), "{err}");
+    let rows = exec(&rt, "SELECT id FROM growth WHERE record_key = 10000").result.records;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].get("id"), Some(&reddb_types::Value::Integer(0)));
-    assert!(runtime
-        .execute_query("SELECT id FROM growth WHERE record_key = 0")
-        .expect("old version hidden")
-        .result
-        .records
-        .is_empty());
+    assert_eq!(rows[0].get("id"), Some(&Value::Integer(0)));
+    assert_eq!(q_len(&rt, "SELECT id FROM growth WHERE record_key = 0"), 0);
 }
 
 #[test]
 fn mutation_memory_native_vector_content_and_graph_type_are_governed() {
     use crate::application::entity::{CreateNodeInput, CreateVectorInput};
     for graph in [false, true] {
-        let runtime = RedDBRuntime::with_options(
-            RedDBOptions::in_memory().with_memory_budget(4 * 1024 * 1024),
-        )
-        .expect("runtime");
-        let (id, path) = if graph {
-            runtime.execute_query("CREATE GRAPH growth").expect("graph");
-            let id = runtime
-                .create_node(CreateNodeInput {
-                    collection: "growth".to_string(),
-                    label: "seed".to_string(),
-                    node_type: Some("small".to_string()),
-                    properties: Vec::new(),
-                    metadata: Vec::new(),
-                    embeddings: Vec::new(),
-                    table_links: Vec::new(),
-                    node_links: Vec::new(),
-                })
-                .expect("node")
-                .id;
-            (id, vec!["node_type".to_string()])
-        } else {
-            let id = runtime
-                .create_vector(CreateVectorInput {
-                    collection: "growth".to_string(),
-                    dense: vec![1.0, 0.0, 0.0],
-                    content: Some("small".to_string()),
-                    metadata: Vec::new(),
-                    link_row: None,
-                    link_node: None,
-                })
-                .expect("vector")
-                .id;
-            (id, vec!["fields".to_string(), "content".to_string()])
-        };
-        let manager = runtime
-            .db()
-            .store()
-            .get_collection("growth")
-            .expect("collection");
-        let snapshot = manager.get(id).expect("before");
-        let patch = |payload: String| {
-            runtime.patch_entity(PatchEntityInput {
+        let rt = budget_rt(4 * 1024 * 1024);
+        let (id, path): (EntityId, &[&str]) = if graph {
+            exec(&rt, "CREATE GRAPH growth");
+            let id = rt.create_node(CreateNodeInput {
                 collection: "growth".to_string(),
-                id,
-                payload: crate::json::Value::Null,
-                operations: vec![PatchEntityOperation {
-                    op: PatchEntityOperationType::Set,
-                    path: path.clone(),
-                    value: Some(crate::json::json!(payload)),
-                }],
-            })
+                label: "seed".to_string(),
+                node_type: Some("small".to_string()),
+                properties: Vec::new(),
+                metadata: Vec::new(),
+                embeddings: Vec::new(),
+                table_links: Vec::new(),
+                node_links: Vec::new(),
+            }).expect("node").id;
+            (id, &["node_type"])
+        } else {
+            let id = rt.create_vector(CreateVectorInput {
+                collection: "growth".to_string(),
+                dense: vec![1.0, 0.0, 0.0],
+                content: Some("small".to_string()),
+                metadata: Vec::new(),
+                link_row: None,
+                link_node: None,
+            }).expect("vector").id;
+            (id, &["fields", "content"])
         };
-        let error =
-            patch("x".repeat(8 * 1024 * 1024)).expect_err("variable payload exceeds budget");
-        assert!(
-            error.to_string().contains("over budget"),
-            "graph={graph}: {error}"
-        );
-        let unchanged = manager.get(id).expect("unchanged");
+        let mgr = rt.db().store().get_collection("growth").expect("collection");
+        let snapshot = mgr.get(id).expect("before");
+        let err = set_patch(&rt, "growth", id, path, crate::json::json!("x".repeat(8 * 1024 * 1024))).expect_err("exceeds budget");
+        assert!(err.to_string().contains("over budget"), "graph={graph}: {err}");
+        let unchanged = mgr.get(id).expect("unchanged");
         assert_eq!(unchanged.kind, snapshot.kind);
-        assert_eq!(
-            format!("{:?}", unchanged.data),
-            format!("{:?}", snapshot.data)
-        );
-        let before = manager.resident_bytes();
-        patch("x".repeat(64 * 1024)).expect("admitted payload");
-        assert!(
-            manager.resident_bytes() >= before + 64 * 1024 - 5,
-            "graph={graph}: charge the admitted payload"
-        );
+        assert_eq!(format!("{:?}", unchanged.data), format!("{:?}", snapshot.data));
+        let before = mgr.resident_bytes();
+        set_patch(&rt, "growth", id, path, crate::json::json!("x".repeat(64 * 1024))).expect("admitted payload");
+        assert!(mgr.resident_bytes() >= before + 64 * 1024 - 5, "graph={graph}");
     }
 }
 
 #[test]
 fn mutation_memory_batch_amortizes_pool_sampling() {
-    let runtime = seeded_runtime(4 * 1024 * 1024, false);
-    for _ in 1..100 {
-        runtime
-            .execute_query("INSERT INTO growth (payload) VALUES ('small')")
-            .expect("seed");
-    }
-    let before = runtime.inner.memory_reservations.lock().samples;
-    runtime
-        .execute_query("UPDATE growth SET payload = 'updated'")
-        .expect("batch update");
-    let samples = runtime.inner.memory_reservations.lock().samples - before;
-    assert!(
-        samples < 10,
-        "100 small mutations must not sample every pool per row: {samples}"
-    );
-    assert_eq!(
-        runtime
-            .execute_query("SELECT payload FROM growth WHERE payload = 'updated'")
-            .expect("readback")
-            .result
-            .records
-            .len(),
-        100
-    );
+    let rt = seeded_runtime(4 * 1024 * 1024, false);
+    for _ in 1..100 { exec(&rt, "INSERT INTO growth (payload) VALUES ('small')"); }
+    let before = rt.inner.memory_reservations.lock().samples;
+    exec(&rt, "UPDATE growth SET payload = 'updated'");
+    let samples = rt.inner.memory_reservations.lock().samples - before;
+    assert!(samples < 10, "100 small mutations must not sample every pool per row: {samples}");
+    assert_eq!(q_len(&rt, "SELECT payload FROM growth WHERE payload = 'updated'"), 100);
 }
 
 #[test]
 fn mutation_memory_batch_optional_slack_cannot_deny_a_fitting_update() {
-    let runtime = seeded_runtime(128 * 1024, false);
-    runtime.refresh_memory_accounting();
-    let headroom =
-        runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();
-    let _held = runtime
-        .admit_non_evictable_growth(
-            crate::storage::memory_pools::MemoryPool::IndexMemory,
-            "competing writer",
-            headroom - 8 * 1024,
-        )
-        .expect("leave less than a reservation quantum");
-    runtime
-        .execute_query("UPDATE growth SET payload = 'updated'")
-        .expect("the replacement fits without speculative slack");
-    assert_eq!(
-        runtime
-            .execute_query("SELECT payload FROM growth WHERE payload = 'updated'")
-            .expect("readback")
-            .result
-            .records
-            .len(),
-        1
-    );
+    let rt = seeded_runtime(128 * 1024, false);
+    let _held = rt.admit_non_evictable_growth(MemoryPool::IndexMemory, "competing writer", headroom(&rt) - 8 * 1024).expect("reserve");
+    exec(&rt, "UPDATE growth SET payload = 'updated'");
+    assert_eq!(q_len(&rt, "SELECT payload FROM growth WHERE payload = 'updated'"), 1);
 }
 
 #[test]
 fn bulk_update_wal_child() {
-    let Some(path) = std::env::var_os("REDDB_BULK_UPDATE_WAL_TEST_PATH") else {
-        return;
-    };
-    let runtime = RedDBRuntime::with_options(
-        RedDBOptions::persistent(&path)
-            .with_memory_budget(32 * 1024 * 1024)
-            .with_auto_checkpoint(0),
-    )
-    .expect("persistent runtime");
-    runtime
-        .execute_query("CREATE TABLE batch_growth (id INT, payload TEXT)")
-        .expect("table");
+    let Some(path) = std::env::var_os("REDDB_BULK_UPDATE_WAL_TEST_PATH") else { return };
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path).with_memory_budget(32 * 1024 * 1024).with_auto_checkpoint(0)).expect("persistent runtime");
+    exec(&rt, "CREATE TABLE batch_growth (id INT, payload TEXT)");
     for start in (0..2050).step_by(500) {
-        let rows = (start..(start + 500).min(2050))
-            .map(|id| format!("({id}, 'seed')"))
-            .collect::<Vec<_>>()
-            .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO batch_growth (id,payload) VALUES {rows}"
-            ))
-            .expect("seed");
+        let rows = (start..(start + 500).min(2050)).map(|id| format!("({id}, 'seed')")).collect::<Vec<_>>().join(",");
+        exec(&rt, &format!("INSERT INTO batch_growth (id,payload) VALUES {rows}"));
     }
-    let generation_before = crate::storage::EmbeddedRdbArtifact::open(&path)
-        .expect("read initial durable boundary")
-        .selected_superblock
-        .generation;
-    runtime
-        .execute_query("UPDATE batch_growth SET payload = 'committed'")
-        .expect("durable bulk update");
-    let generation_after = crate::storage::EmbeddedRdbArtifact::open(&path)
-        .expect("read committed durable boundary")
-        .selected_superblock
-        .generation;
-    // Each embedded WAL append advances the durable superblock generation.
-    // Two chunks require two appends; either chunk may additionally grow the
-    // WAL region with a checkpoint. Per-row appends advanced it 2057 times.
-    let publications = generation_after - generation_before;
-    assert!(
-        (2..=4).contains(&publications),
-        "expected two chunk appends plus at most two growth checkpoints, got {publications}"
-    );
-    // Lose the process without a checkpoint or runtime/storage destructors.
+    let gen_before = crate::storage::EmbeddedRdbArtifact::open(&path).expect("before").selected_superblock.generation;
+    exec(&rt, "UPDATE batch_growth SET payload = 'committed'");
+    let gen_after = crate::storage::EmbeddedRdbArtifact::open(&path).expect("after").selected_superblock.generation;
+    let pubs = gen_after - gen_before;
+    assert!((2..=4).contains(&pubs), "expected 2..=4 publications, got {pubs}");
     std::process::exit(0);
 }
 
 #[test]
 fn bulk_update_wal_batches_and_recovers_every_key_after_process_exit() {
-    let directory = tempfile::tempdir().expect("directory");
-    let path = directory.path().join("batch-growth.rdb");
-    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
-        .args([
-            "--exact",
-            "runtime::mutation_memory_tests::bulk_update_wal_child",
-            "--nocapture",
-        ])
-        .env("REDDB_BULK_UPDATE_WAL_TEST_PATH", &path)
-        .output()
-        .expect("child");
-    assert!(
-        output.status.success(),
-        "child failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-        .expect("reopen after process loss");
-    let records = runtime
-        .execute_query("SELECT id,payload FROM batch_growth ORDER BY id")
-        .expect("recovered rows")
-        .result
-        .records;
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("batch-growth.rdb");
+    run_wal_child("runtime::mutation_memory_tests::bulk_update_wal_child", "REDDB_BULK_UPDATE_WAL_TEST_PATH", &path);
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen after process loss");
+    let records = exec(&rt, "SELECT id,payload FROM batch_growth ORDER BY id").result.records;
     assert_eq!(records.len(), 2050);
     for (id, record) in records.iter().enumerate() {
-        assert_eq!(
-            record.get("id"),
-            Some(&reddb_types::Value::Integer(
-                i64::try_from(id).expect("small fixture")
-            ))
-        );
-        assert_eq!(
-            record.get("payload"),
-            Some(&reddb_types::Value::text("committed")),
-            "recovered payload for id={id}"
-        );
+        assert_eq!(record.get("id"), Some(&Value::Integer(i64::try_from(id).expect("small"))));
+        assert_eq!(record.get("payload"), Some(&Value::text("committed")), "id={id}");
     }
 }
 
 #[test]
 fn recovered_named_rows_share_declared_schema_before_serving_queries() {
-    let directory = tempfile::tempdir().expect("directory");
-    let path = directory.path().join("recovery-memory.rdb");
-    let options = RedDBOptions::persistent(&path).with_memory_budget(32 * 1024 * 1024);
+    let dir = tempfile::tempdir().expect("directory");
+    let options = RedDBOptions::persistent(dir.path().join("recovery-memory.rdb")).with_memory_budget(32 * 1024 * 1024);
     {
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
-        runtime.execute_query("CREATE TABLE recovery_memory (id INTEGER PRIMARY KEY, payload TEXT, dimension INTEGER)").expect("table");
-        for id in 0..128 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO recovery_memory (id,payload,dimension) VALUES ({id},'kept',{id})"
-                ))
-                .expect("insert");
-        }
+        let rt = RedDBRuntime::with_options(options.clone()).expect("create");
+        exec(&rt, "CREATE TABLE recovery_memory (id INTEGER PRIMARY KEY, payload TEXT, dimension INTEGER)");
+        for id in 0..128 { exec(&rt, &format!("INSERT INTO recovery_memory (id,payload,dimension) VALUES ({id},'kept',{id})")); }
     }
     for _ in 0..3 {
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
-        let manager = runtime
-            .inner
-            .db.snapshot()
-            .store()
-            .get_collection("recovery_memory")
-            .expect("collection");
-        let mut count = 0;
-        manager.for_each_entity(|entity| {
-            let row = entity.data.as_row().expect("row");
-            assert!(
-                row.named.is_none(),
-                "recovery must compact the named hash map"
-            );
-            assert_eq!(
-                row.get_field("payload"),
-                Some(&reddb_types::Value::text("kept"))
-            );
-            count += 1;
-            true
-        });
-        assert_eq!(count, 128);
-        let result = runtime
-            .execute_query(
-                "SELECT id,dimension FROM recovery_memory WHERE dimension >= 120 ORDER BY id",
-            )
-            .expect("filtered rows");
-        assert_eq!(result.result.records.len(), 8);
-        for (index, row) in result.result.records.iter().enumerate() {
-            assert_eq!(
-                row.get("id"),
-                Some(&reddb_types::Value::Integer(120 + index as i64))
-            );
+        let rt = RedDBRuntime::with_options(options.clone()).expect("reopen");
+        assert_all_rows_compact(&rt.inner.db.snapshot().store().get_collection("recovery_memory").expect("coll"), 128);
+        let rows = exec(&rt, "SELECT id,dimension FROM recovery_memory WHERE dimension >= 120 ORDER BY id").result.records;
+        assert_eq!(rows.len(), 8);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.get("id"), Some(&Value::Integer(120 + i as i64)));
             assert_eq!(row.get("dimension"), row.get("id"));
         }
     }
@@ -1023,443 +506,189 @@ fn recovered_named_rows_share_declared_schema_before_serving_queries() {
 
 #[test]
 fn paged_recovery_compacts_named_rows_before_runtime_initialization() {
-    let directory = tempfile::tempdir().expect("directory");
-    let path = directory.path().join("early-recovery-memory.rdb");
-    let options = RedDBOptions::persistent(&path)
-        .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
-        .expect("paged profile")
-        .with_memory_budget(32 * 1024 * 1024);
+    let dir = tempfile::tempdir().expect("directory");
+    let options = serverless_opts(&dir.path().join("early-recovery-memory.rdb"));
     {
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
-        runtime
-            .execute_query(
-                "CREATE TABLE early_recovery_memory (id INTEGER PRIMARY KEY, payload TEXT)",
-            )
-            .expect("table");
-        for id in 0..128 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO early_recovery_memory (id,payload) VALUES ({id},'kept')"
-                ))
-                .expect("insert");
-        }
+        let rt = RedDBRuntime::with_options(options.clone()).expect("create");
+        exec(&rt, "CREATE TABLE early_recovery_memory (id INTEGER PRIMARY KEY, payload TEXT)");
+        for id in 0..128 { exec(&rt, &format!("INSERT INTO early_recovery_memory (id,payload) VALUES ({id},'kept')")); }
     }
-    // Open storage alone. No runtime bootstrap or late schema hydration has
-    // run yet, so this pins the memory-saving path to snapshot reconstruction.
     let db = crate::storage::RedDB::open_with_options(&options).expect("cold storage open");
-    let manager = db
-        .store()
-        .get_collection("early_recovery_memory")
-        .expect("collection");
-    let mut count = 0;
-    manager.for_each_entity(|entity| {
-        let row = entity.data.as_row().expect("row");
-        assert!(
-            row.named.is_none(),
-            "paged hydration must compact before full materialization"
-        );
-        assert_eq!(
-            row.get_field("payload"),
-            Some(&reddb_types::Value::text("kept"))
-        );
-        count += 1;
-        true
-    });
-    assert_eq!(count, 128);
+    assert_all_rows_compact(&db.store().get_collection("early_recovery_memory").expect("coll"), 128);
 }
 
 #[test]
 fn paged_recovery_keeps_bootstrap_and_declared_schema_metadata_readable() {
-    let directory = tempfile::tempdir().expect("directory");
-    let path = directory.path().join("bootstrap-recovery-memory.rdb");
-    let options = RedDBOptions::persistent(&path)
-        .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
-        .expect("paged profile")
-        .with_memory_budget(32 * 1024 * 1024);
+    let dir = tempfile::tempdir().expect("directory");
+    let options = serverless_opts(&dir.path().join("bootstrap-recovery-memory.rdb"));
     {
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
-        assert_eq!(
-            runtime.inner.db.snapshot().store().set_config_tree(
-                "system.bootstrap",
-                &crate::serde_json::json!({"completed": true, "preset": "production"}),
-            ),
-            2
-        );
-        runtime
-            .execute_query("CREATE TABLE bootstrap_recovery (id INTEGER, payload TEXT)")
-            .expect("declared schema");
+        let rt = RedDBRuntime::with_options(options.clone()).expect("create");
+        assert_eq!(rt.inner.db.snapshot().store().set_config_tree("system.bootstrap", &crate::serde_json::json!({"completed": true, "preset": "production"})), 2);
+        exec(&rt, "CREATE TABLE bootstrap_recovery (id INTEGER, payload TEXT)");
     }
     for _ in 0..3 {
-        // Bootstrap reads this before a runtime or any late hydration exists.
         {
             let db = crate::storage::RedDB::open_with_options(&options).expect("cold storage open");
-            assert_eq!(
-                db.store()
-                    .get_config(crate::service_cli::BOOTSTRAP_COMPLETED_KEY),
-                Some(reddb_types::Value::Boolean(true)),
-                "an existing vault must not be bootstrapped again after recovery"
-            );
+            assert_eq!(db.store().get_config(crate::service_cli::BOOTSTRAP_COMPLETED_KEY), Some(Value::Boolean(true)));
         }
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime reopen");
-        assert_eq!(
-            runtime
-                .inner
-                .db.snapshot()
-                .store()
-                .get_config(crate::service_cli::BOOTSTRAP_PRESET_KEY),
-            Some(reddb_types::Value::text("production"))
-        );
-        let manager = runtime
-            .inner
-            .db.snapshot()
-            .store()
-            .get_collection("bootstrap_recovery")
-            .expect("table");
-        assert_eq!(
-            manager
-                .column_schema()
-                .expect("rehydrated declared columns")
-                .len(),
-            2
-        );
+        let rt = RedDBRuntime::with_options(options.clone()).expect("runtime reopen");
+        assert_eq!(rt.inner.db.snapshot().store().get_config(crate::service_cli::BOOTSTRAP_PRESET_KEY), Some(Value::text("production")));
+        let mgr = rt.inner.db.snapshot().store().get_collection("bootstrap_recovery").expect("table");
+        assert_eq!(mgr.column_schema().expect("rehydrated declared columns").len(), 2);
     }
 }
 
 #[test]
 fn metadata_publication_memory_does_not_copy_large_unrelated_payloads() {
-    use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEntity};
-    use reddb_types::Value;
     let observe = |payload_bytes| {
-        let directory = tempfile::tempdir().expect("directory");
-        let options = RedDBOptions::persistent(directory.path().join("ddl-memory.rdb"))
-            .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
-            .expect("paged profile")
-            .with_memory_budget(32 * 1024 * 1024);
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE source (id INTEGER, payload BLOB)")
-            .expect("source");
-        let manager = runtime
-            .db()
-            .store()
-            .get_collection("source")
-            .expect("source manager");
+        let dir = tempfile::tempdir().expect("directory");
+        let rt = RedDBRuntime::with_options(serverless_opts(&dir.path().join("ddl-memory.rdb"))).expect("runtime");
+        exec(&rt, "CREATE TABLE source (id INTEGER, payload BLOB)");
+        let mgr = rt.db().store().get_collection("source").expect("source manager");
         for id in 1..=32 {
-            let mut entity =
-                UnifiedEntity::table_row(EntityId::new(1000 + id), "source", id, vec![]);
+            let mut entity = UnifiedEntity::table_row(EntityId::new(1000 + id), "source", id, vec![]);
             entity.data = EntityData::Row(RowData::with_names(
-                vec![
-                    Value::Integer(id as i64),
-                    Value::Blob(vec![255; payload_bytes]),
-                ],
+                vec![Value::Integer(id as i64), Value::Blob(vec![255; payload_bytes])],
                 vec!["id".into(), "payload".into()],
             ));
-            manager.insert(entity).expect("source row");
+            mgr.insert(entity).expect("source row");
         }
-        runtime
-            .checkpoint()
-            .expect("publish source before unrelated DDL");
-        let (result, allocations) =
-            crate::storage::no_malloc_hot_paths::measure_allocations(|| {
-                runtime.execute_query("CREATE TABLE unrelated_empty (id INTEGER)")
-            });
-        result.expect("DDL succeeds independently of unrelated payload size");
-        assert_eq!(manager.count(), 32);
-        assert_eq!(
-            manager
-                .get(EntityId::new(1001))
-                .expect("source survives")
-                .data
-                .as_row()
-                .expect("row")
-                .get_field("payload"),
-            Some(&Value::Blob(vec![255; payload_bytes]))
-        );
-        allocations
+        rt.checkpoint().expect("publish source before unrelated DDL");
+        let (result, allocs) = crate::storage::no_malloc_hot_paths::measure_allocations(|| {
+            rt.execute_query("CREATE TABLE unrelated_empty (id INTEGER)")
+        });
+        result.expect("DDL succeeds");
+        assert_eq!(mgr.count(), 32);
+        assert_eq!(mgr.get(EntityId::new(1001)).expect("survives").data.as_row().expect("row").get_field("payload"), Some(&Value::Blob(vec![255; payload_bytes])));
+        allocs
     };
     let baseline = observe(0);
     let measured = observe(64 * 1024);
-    eprintln!(
-        "DDL allocation bytes: {} -> {}",
-        baseline.allocated_bytes, measured.allocated_bytes
-    );
-    assert!(measured.allocated_bytes <= baseline.allocated_bytes + 1024 * 1024,
-        "metadata publication must not copy unrelated payloads for derived search artifacts: {baseline:?} -> {measured:?}");
+    eprintln!("DDL allocation bytes: {} -> {}", baseline.allocated_bytes, measured.allocated_bytes);
+    assert!(measured.allocated_bytes <= baseline.allocated_bytes + 1024 * 1024, "{baseline:?} -> {measured:?}");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn reopened_catalog_ddl_does_not_rewrite_unrelated_collection_pages() {
-    use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEntity};
-    use reddb_types::Value;
     use std::os::unix::fs::MetadataExt;
-
-    fn space(path: &std::path::Path) -> (u64, u64) {
-        let metadata = std::fs::metadata(path).expect("database metadata");
-        (metadata.len(), metadata.blocks() * 512)
+    fn space(path: &Path) -> (u64, u64) {
+        let m = std::fs::metadata(path).expect("database metadata");
+        (m.len(), m.blocks() * 512)
     }
-
     const COLLECTIONS: u64 = 24;
     const ROWS_PER_COLLECTION: u64 = 512;
-
-    let directory = tempfile::tempdir().expect("directory");
-    let path = directory.path().join("ddl-reopen.rdb");
-    let options = RedDBOptions::persistent(&path)
-        .with_bounded_disk_residency(true)
-        .with_memory_budget(64 * 1024 * 1024);
-
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("ddl-reopen.rdb");
+    let make_opts = |p: &Path| RedDBOptions::persistent(p).with_bounded_disk_residency(true).with_memory_budget(64 * 1024 * 1024);
     {
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
-        for collection_index in 0..COLLECTIONS {
-            let collection = format!("existing_{collection_index}");
-            runtime
-                .execute_query(&format!(
-                    "CREATE TABLE {collection} (id INTEGER, bucket INTEGER, payload BLOB)"
-                ))
-                .expect("source collection");
-            let manager = runtime
-                .db()
-                .store()
-                .get_collection(&collection)
-                .expect("source manager");
-            let rows = (0..ROWS_PER_COLLECTION)
-                .map(|row| {
-                    let id = collection_index * 1_000 + row + 1;
-                    let mut entity = UnifiedEntity::table_row(
-                        EntityId::new(id),
-                        collection.as_str(),
-                        row + 1,
-                        vec![],
-                    );
-                    let mut payload = varied_payload(1024).into_bytes();
-                    payload[..8].copy_from_slice(&id.to_le_bytes());
-                    entity.data = EntityData::Row(RowData::with_names(
-                        vec![
-                            Value::Integer(id as i64),
-                            Value::Integer((row % 32) as i64),
-                            Value::Blob(payload),
-                        ],
-                        vec!["id".into(), "bucket".into(), "payload".into()],
-                    ));
-                    entity
-                })
-                .collect();
-            manager.bulk_insert(rows).expect("source rows");
-            runtime
-                .execute_query(&format!(
-                    "CREATE INDEX idx_{collection_index}_id ON {collection} (id) USING BTREE"
-                ))
-                .expect("id index");
-            runtime
-                .execute_query(&format!(
-                    "CREATE INDEX idx_{collection_index}_bucket ON {collection} (bucket) USING BTREE"
-                ))
-                .expect("bucket index");
+        let rt = RedDBRuntime::with_options(make_opts(&path)).expect("seed runtime");
+        for ci in 0..COLLECTIONS {
+            let coll = format!("existing_{ci}");
+            exec(&rt, &format!("CREATE TABLE {coll} (id INTEGER, bucket INTEGER, payload BLOB)"));
+            let mgr = rt.db().store().get_collection(&coll).expect("source manager");
+            let rows = (0..ROWS_PER_COLLECTION).map(|row| {
+                let id = ci * 1_000 + row + 1;
+                let mut e = UnifiedEntity::table_row(EntityId::new(id), coll.as_str(), row + 1, vec![]);
+                let mut payload = varied_payload(1024).into_bytes();
+                payload[..8].copy_from_slice(&id.to_le_bytes());
+                e.data = EntityData::Row(RowData::with_names(
+                    vec![Value::Integer(id as i64), Value::Integer((row % 32) as i64), Value::Blob(payload)],
+                    vec!["id".into(), "bucket".into(), "payload".into()],
+                ));
+                e
+            }).collect();
+            mgr.bulk_insert(rows).expect("source rows");
+            exec(&rt, &format!("CREATE INDEX idx_{ci}_id ON {coll} (id) USING BTREE"));
+            exec(&rt, &format!("CREATE INDEX idx_{ci}_bucket ON {coll} (bucket) USING BTREE"));
         }
-        runtime.checkpoint().expect("publish source generations");
+        rt.checkpoint().expect("publish source generations");
     }
-
-    let compact_directory = directory.path().join("compact");
-    let report = crate::storage::compact::compact_paged(&path, &compact_directory)
-        .expect("offline physical rewrite");
-    let compacted_path = compact_directory.join("ddl-reopen.rdb");
-    eprintln!(
-        "compacted DDL fixture: {} -> {} bytes, records={}, trees={}",
-        report.source_bytes, report.destination_bytes, report.records, report.trees
-    );
-    let compacted_options = RedDBOptions::persistent(&compacted_path)
-        .with_bounded_disk_residency(true)
-        .with_memory_budget(64 * 1024 * 1024);
+    let compact_dir = dir.path().join("compact");
+    let report = crate::storage::compact::compact_paged(&path, &compact_dir).expect("offline physical rewrite");
+    let compacted_path = compact_dir.join("ddl-reopen.rdb");
+    eprintln!("compacted DDL fixture: {} -> {} bytes, records={}, trees={}", report.source_bytes, report.destination_bytes, report.records, report.trees);
     let before_open = space(&compacted_path);
-    let runtime = RedDBRuntime::with_options(compacted_options).expect("reopen compacted runtime");
+    let rt = RedDBRuntime::with_options(make_opts(&compacted_path)).expect("reopen compacted runtime");
     let after_open = space(&compacted_path);
     eprintln!("cold open space: {before_open:?} -> {after_open:?}");
-    let open_growth = after_open.1.saturating_sub(before_open.1);
-    assert!(
-        open_growth <= 1024 * 1024,
-        "cold open must reuse compacted secondary trees instead of rebuilding them: \
-         before={before_open:?} after={after_open:?} growth={open_growth}"
-    );
+    assert!(after_open.1.saturating_sub(before_open.1) <= 1024 * 1024, "before={before_open:?} after={after_open:?}");
     let before = space(&compacted_path);
-    runtime
-        .execute_query(
-            "CREATE TABLE IF NOT EXISTS database_engine_rollout_claims (\
-                id TEXT, database_id TEXT, environment TEXT, operation_id TEXT, acquired_at TEXT\
-            )",
-        )
-        .expect("small unrelated DDL");
-    runtime.checkpoint().expect("publish small unrelated DDL");
+    exec(&rt, "CREATE TABLE IF NOT EXISTS database_engine_rollout_claims (id TEXT, database_id TEXT, environment TEXT, operation_id TEXT, acquired_at TEXT)");
+    rt.checkpoint().expect("publish small unrelated DDL");
     let after = space(&compacted_path);
     eprintln!("reopened DDL space: {before:?} -> {after:?}");
-
-    let growth = after.1.saturating_sub(before.1);
-    assert!(
-        growth <= 1024 * 1024,
-        "a metadata-only DDL must not physically rewrite unrelated collection pages: \
-         before={before:?} after={after:?} growth={growth}"
-    );
-    for collection_index in 0..COLLECTIONS {
-        let collection = format!("existing_{collection_index}");
-        assert_eq!(
-            runtime
-                .db()
-                .store()
-                .get_collection(&collection)
-                .expect("unrelated collection survives")
-                .count(),
-            ROWS_PER_COLLECTION as usize
-        );
+    assert!(after.1.saturating_sub(before.1) <= 1024 * 1024, "before={before:?} after={after:?}");
+    for ci in 0..COLLECTIONS {
+        assert_eq!(rt.db().store().get_collection(&format!("existing_{ci}")).expect("survives").count(), ROWS_PER_COLLECTION as usize);
     }
 }
 
 #[test]
 fn native_artifact_budget_deferral_is_visible_recoverable_and_reversible() {
-    let directory = tempfile::tempdir().expect("directory");
-    let options = RedDBOptions::persistent(directory.path().join("artifact-budget.rdb"))
-        .with_capability(crate::api::Capability::FullText)
-        .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
-        .expect("paged profile")
-        .with_memory_budget(32 * 1024 * 1024);
+    let dir = tempfile::tempdir().expect("directory");
+    let options = serverless_opts(&dir.path().join("artifact-budget.rdb")).with_capability(crate::api::Capability::FullText);
     let payload = "alpha beta ".repeat(1024);
-    let state = |runtime: &RedDBRuntime| {
-        let metadata = runtime
-            .db()
-            .physical_metadata()
-            .expect("published metadata");
-        let index = metadata
-            .indexes
-            .iter()
-            .find(|index| {
-                index.collection.as_deref() == Some("artifact_budget")
-                    && index.artifact_kind.as_deref() == Some("text.fulltext")
-            })
-            .expect("fulltext index state");
-        index.build_state.clone()
+    let state = |rt: &RedDBRuntime| {
+        rt.db().physical_metadata().expect("metadata").indexes.iter()
+            .find(|i| i.collection.as_deref() == Some("artifact_budget") && i.artifact_kind.as_deref() == Some("text.fulltext"))
+            .expect("fulltext index state").build_state.clone()
     };
     {
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
-        runtime
-            .execute_query("CREATE DOCUMENT artifact_budget")
-            .expect("document collection");
-        let manager = runtime
-            .db()
-            .store()
-            .get_collection("artifact_budget")
-            .expect("manager");
+        let rt = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        exec(&rt, "CREATE DOCUMENT artifact_budget");
+        let mgr = rt.db().store().get_collection("artifact_budget").expect("manager");
         for id in 0..32 {
-            // A legacy document can retain promoted named fields alongside
-            // its canonical JSON body. This exercises both native artifacts.
-            let mut entity = crate::storage::UnifiedEntity::table_row(
-                crate::storage::EntityId::new(1000 + id),
-                "artifact_budget",
-                id,
-                vec![],
-            );
-            entity.data = crate::storage::EntityData::Row(
-                crate::storage::unified::entity::RowData::with_names(
-                    vec![
-                        reddb_types::Value::Integer(id as i64),
-                        reddb_types::Value::text(payload.as_str()),
-                        reddb_types::Value::Json(br#"{"legacy":true}"#.to_vec()),
-                    ],
-                    vec!["id".into(), "payload".into(), "body".into()],
-                ),
-            );
-            manager.insert(entity).expect("legacy source row");
+            let mut e = UnifiedEntity::table_row(EntityId::new(1000 + id), "artifact_budget", id, vec![]);
+            e.data = EntityData::Row(RowData::with_names(
+                vec![Value::Integer(id as i64), Value::text(payload.as_str()), Value::Json(br#"{"legacy":true}"#.to_vec())],
+                vec!["id".into(), "payload".into(), "body".into()],
+            ));
+            mgr.insert(e).expect("legacy source row");
         }
-        runtime.checkpoint().expect("bounded publication");
-        assert_eq!(state(&runtime), "deferred-memory-budget");
+        rt.checkpoint().expect("bounded publication");
+        assert_eq!(state(&rt), "deferred-memory-budget");
     }
-    let runtime = RedDBRuntime::with_options(options).expect("cold reopen");
-    assert_eq!(state(&runtime), "deferred-memory-budget");
-    let records = runtime
-        .execute_query("SELECT id,payload FROM artifact_budget ORDER BY id")
-        .expect("canonical query after deferral")
-        .result
-        .records;
+    let rt = RedDBRuntime::with_options(options).expect("cold reopen");
+    assert_eq!(state(&rt), "deferred-memory-budget");
+    let records = exec(&rt, "SELECT id,payload FROM artifact_budget ORDER BY id").result.records;
     assert_eq!(records.len(), 32);
-    assert!(records
-        .iter()
-        .all(|row| row.get("payload") == Some(&reddb_types::Value::text(payload.as_str()))));
-    runtime
-        .execute_query("DELETE FROM artifact_budget WHERE id >= 1")
-        .expect("delete");
-    runtime
-        .execute_query("VACUUM artifact_budget")
-        .expect("reclaim");
-    runtime.checkpoint().expect("publish smaller artifact");
-    assert_ne!(state(&runtime), "deferred-memory-budget");
-    let store = runtime.db().store();
+    assert!(records.iter().all(|r| r.get("payload") == Some(&Value::text(payload.as_str()))));
+    exec(&rt, "DELETE FROM artifact_budget WHERE id >= 1");
+    exec(&rt, "VACUUM artifact_budget");
+    rt.checkpoint().expect("publish smaller artifact");
+    assert_ne!(state(&rt), "deferred-memory-budget");
+    let store = rt.db().store();
     let header = store.physical_file_header().expect("header");
-    assert!(store
-        .read_native_vector_artifact_blob(
-            header.vector_artifact_page,
-            "artifact_budget",
-            Some("text.fulltext")
-        )
-        .expect("artifact read")
-        .is_some());
+    assert!(store.read_native_vector_artifact_blob(header.vector_artifact_page, "artifact_budget", Some("text.fulltext")).expect("artifact read").is_some());
 }
 
 #[test]
 fn native_kv_reads_recovered_shapes_without_copying_unrelated_payloads() {
-    use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEntity};
-    use reddb_types::Value;
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-    runtime
-        .execute_query("CREATE KV recovered_keys")
-        .expect("KV collection");
-    let manager = runtime
-        .db()
-        .store()
-        .get_collection("recovered_keys")
-        .expect("manager");
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    exec(&rt, "CREATE KV recovered_keys");
+    let mgr = rt.db().store().get_collection("recovered_keys").expect("manager");
     for id in 0..33 {
-        let mut row =
-            UnifiedEntity::table_row(EntityId::new(1000 + id), "recovered_keys", id, vec![]);
+        let mut row = UnifiedEntity::table_row(EntityId::new(1000 + id), "recovered_keys", id, vec![]);
         row.data = EntityData::Row(RowData::with_names(
             vec![
-                Value::text(if id == 0 {
-                    "wanted".to_string()
-                } else {
-                    format!("other-{id}")
-                }),
-                if id == 0 {
-                    Value::text("kept")
-                } else {
-                    Value::Blob(vec![255; 64 * 1024])
-                },
+                Value::text(if id == 0 { "wanted".to_string() } else { format!("other-{id}") }),
+                if id == 0 { Value::text("kept") } else { Value::Blob(vec![255; 64 * 1024]) },
             ],
             vec!["key".into(), "value".into()],
         ));
-        manager
-            .restore_snapshot_entity(row)
-            .expect("recover named record");
+        mgr.restore_snapshot_entity(row).expect("recover named record");
     }
-    let (value, allocations) = crate::storage::no_malloc_hot_paths::measure_allocations(|| {
-        runtime.db().get_kv("recovered_keys", "wanted")
-    });
+    let (value, allocs) = crate::storage::no_malloc_hot_paths::measure_allocations(|| rt.db().get_kv("recovered_keys", "wanted"));
     assert_eq!(value, Some((Value::text("kept"), EntityId::new(1000))));
-    assert!(
-        allocations.allocated_bytes < 65536,
-        "native KV get copied unrelated values: {allocations:?}"
-    );
+    assert!(allocs.allocated_bytes < 65536, "native KV get copied unrelated values: {allocs:?}");
 }
 
 #[test]
 fn dynamic_recovery_shape_preserves_compiled_filters_and_projections() {
-    use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEntity};
-    use reddb_types::Value;
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE dynamic_recovery (id INTEGER)")
-        .expect("table");
-    let manager = runtime
-        .inner
-        .db.snapshot()
-        .store()
-        .get_collection("dynamic_recovery")
-        .expect("manager");
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    exec(&rt, "CREATE TABLE dynamic_recovery (id INTEGER)");
+    let mgr = rt.inner.db.snapshot().store().get_collection("dynamic_recovery").expect("manager");
     let mut entity = UnifiedEntity::table_row(EntityId::new(1000), "dynamic_recovery", 1, vec![]);
     entity.data = EntityData::Row(RowData {
         columns: vec![],
@@ -1470,14 +699,8 @@ fn dynamic_recovery_shape_preserves_compiled_filters_and_projections() {
         ]))),
         schema: None,
     });
-    manager
-        .restore_snapshot_entity(entity)
-        .expect("recover dynamic row");
-    let records = runtime
-        .execute_query("SELECT id,z_payload FROM dynamic_recovery WHERE id = 7")
-        .expect("compiled read")
-        .result
-        .records;
+    mgr.restore_snapshot_entity(entity).expect("recover dynamic row");
+    let records = exec(&rt, "SELECT id,z_payload FROM dynamic_recovery WHERE id = 7").result.records;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].get("id"), Some(&Value::Integer(7)));
     assert_eq!(records[0].get("z_payload"), Some(&Value::Integer(42)));
@@ -1485,98 +708,50 @@ fn dynamic_recovery_shape_preserves_compiled_filters_and_projections() {
 
 #[test]
 fn mutation_memory_event_outbox_rejects_growth_before_publishing_a_message() {
-    use reddb_types::Value;
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(4 * 1024 * 1024))
-            .expect("bounded event runtime");
-    runtime
-        .execute_query("CREATE QUEUE admitted_events")
-        .expect("outbox");
+    let rt = budget_rt(4 * 1024 * 1024);
+    exec(&rt, "CREATE QUEUE admitted_events");
     let payload = varied_payload(256 * 1024);
-    let queue = runtime
-        .db()
-        .store()
-        .get_collection("admitted_events")
-        .expect("event collection");
-    let mut admitted = 0;
-    let mut denied = None;
+    let queue = rt.db().store().get_collection("admitted_events").expect("event collection");
+    let (mut admitted, mut denied) = (0, None);
     for _ in 0..64 {
         let before = queue.count();
-        match runtime.enqueue_event_payload("admitted_events", Value::text(payload.clone())) {
+        match rt.enqueue_event_payload("admitted_events", Value::text(payload.clone())) {
             Ok(_) => admitted += 1,
-            Err(error) => {
-                assert_eq!(queue.count(), before, "denied enqueue published a message");
-                denied = Some(error);
-                break;
-            }
+            Err(err) => { assert_eq!(queue.count(), before, "denied enqueue published"); denied = Some(err); break; }
         }
     }
-    assert!(
-        admitted > 0,
-        "fixture must exercise incremental queue growth"
-    );
-    let error = denied.expect("event outbox must stop resident growth at the shared engine budget");
-    assert!(error.to_string().contains("over budget"), "{error}");
+    assert!(admitted > 0);
+    assert!(denied.expect("budget enforced").to_string().contains("over budget"));
     assert_eq!(queue.count(), admitted);
-    let reservations = runtime.inner.memory_reservations.lock();
-    assert_eq!(
-        reservations.reserved_bytes, reservations.completed_bytes,
-        "admission failure leaked a credit"
-    );
+    let res = rt.inner.memory_reservations.lock();
+    assert_eq!(res.reserved_bytes, res.completed_bytes, "admission failure leaked a credit");
 }
 
 #[test]
 fn mutation_memory_queue_push_rejects_growth_before_message_or_metadata_publication() {
-    // KEY and DELAY are mutually exclusive in the public grammar.
     for metadata_suffix in ["", " KEY 'ordering'", " DELAY 5s"] {
-        let runtime = RedDBRuntime::with_options(
-            RedDBOptions::in_memory().with_memory_budget(4 * 1024 * 1024),
-        )
-        .expect("bounded queue runtime");
-        runtime
-            .execute_query("CREATE QUEUE admitted_push")
-            .expect("queue");
-        let queue = runtime
-            .db()
-            .store()
-            .get_collection("admitted_push")
-            .expect("queue collection");
+        let rt = budget_rt(4 * 1024 * 1024);
+        exec(&rt, "CREATE QUEUE admitted_push");
+        let queue = rt.db().store().get_collection("admitted_push").expect("queue collection");
         let payload = varied_payload(256 * 1024);
-        let mut admitted = 0;
-        let mut denied = None;
+        let (mut admitted, mut denied) = (0, None);
         for attempt in 0..64 {
-            let metadata = runtime
-                .db()
-                .store()
-                .get_collection(super::impl_queue::QUEUE_META_COLLECTION)
-                .expect("queue metadata");
-            let metadata_before = metadata.count();
-            let suffix = if !metadata_suffix.is_empty() {
-                format!("{metadata_suffix} DEDUP 'attempt_{attempt}'")
-            } else {
-                String::new()
-            };
-            match runtime.execute_query(&format!("QUEUE PUSH admitted_push '{payload}'{suffix}")) {
+            let meta = rt.db().store().get_collection(super::impl_queue::QUEUE_META_COLLECTION).expect("queue metadata");
+            let meta_before = meta.count();
+            let suffix = if !metadata_suffix.is_empty() { format!("{metadata_suffix} DEDUP 'attempt_{attempt}'") } else { String::new() };
+            match rt.execute_query(&format!("QUEUE PUSH admitted_push '{payload}'{suffix}")) {
                 Ok(_) => admitted += 1,
-                Err(error) => {
+                Err(err) => {
                     assert_eq!(queue.count(), admitted, "denied push inserted a message");
-                    assert_eq!(
-                        metadata.count(),
-                        metadata_before,
-                        "denied push inserted metadata"
-                    );
-                    denied = Some(error);
+                    assert_eq!(meta.count(), meta_before, "denied push inserted metadata");
+                    denied = Some(err);
                     break;
                 }
             }
         }
-        assert!(
-            admitted > 0,
-            "exercise incremental growth for {metadata_suffix}: {denied:?}"
-        );
-        let error = denied.expect("QUEUE PUSH must enforce the shared memory budget");
-        assert!(error.to_string().contains("over budget"), "{error}");
-        let reservations = runtime.inner.memory_reservations.lock();
-        assert_eq!(reservations.reserved_bytes, reservations.completed_bytes);
+        assert!(admitted > 0, "{metadata_suffix}: {denied:?}");
+        assert!(denied.expect("QUEUE PUSH budget").to_string().contains("over budget"));
+        let res = rt.inner.memory_reservations.lock();
+        assert_eq!(res.reserved_bytes, res.completed_bytes);
     }
 }

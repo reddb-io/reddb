@@ -222,146 +222,41 @@ mod tests {
     use crate::json::json;
 
     #[test]
-    fn identical_trivial() {
-        let v = json!({"a": 1});
-        let r = three_way_merge(&v, &v, &v);
-        assert!(r.is_clean());
-        assert_eq!(r.merged, v);
+    fn clean_merge_cases() {
+        let cases = [
+            ("identical", json!({"a": 1}), json!({"a": 1}), json!({"a": 1}), json!({"a": 1})),
+            ("one_sided_ours", json!({"a": 1}), json!({"a": 2}), json!({"a": 1}), json!({"a": 2})),
+            ("one_sided_theirs", json!({"a": 1}), json!({"a": 1}), json!({"a": 9}), json!({"a": 9})),
+            ("disjoint_object", json!({"a": 1, "b": 2}), json!({"a": 10, "b": 2}), json!({"a": 1, "b": 20}), json!({"a": 10, "b": 20})),
+            ("nested_disjoint", json!({"user": json!({"name": "a", "age": 30})}), json!({"user": json!({"name": "b", "age": 30})}), json!({"user": json!({"name": "a", "age": 31})}), json!({"user": json!({"name": "b", "age": 31})})),
+            ("both_added_equal", json!({}), json!({"x": 1}), json!({"x": 1}), json!({"x": 1})),
+            ("array_elementwise_disjoint", json!([1, 2, 3]), json!([10, 2, 3]), json!([1, 2, 30]), json!([10, 2, 30])),
+            ("array_one_sided_len", json!([1, 2]), json!([1, 2, 3]), json!([1, 2]), json!([1, 2, 3])),
+            ("deletion_both_sides", json!({"a": 1, "b": 2}), json!({"a": 1}), json!({"a": 1}), json!({"a": 1})),
+        ];
+        for (label, base, ours, theirs, expected) in cases {
+            let r = three_way_merge(&base, &ours, &theirs);
+            assert!(r.is_clean(), "{label} should merge cleanly");
+            assert_eq!(r.merged, expected, "{label} merged mismatch");
+        }
     }
 
     #[test]
-    fn one_sided_change_ours() {
-        let base = json!({"a": 1});
-        let ours = json!({"a": 2});
-        let theirs = json!({"a": 1});
-        let r = three_way_merge(&base, &ours, &theirs);
-        assert!(r.is_clean());
-        assert_eq!(r.merged, ours);
-    }
-
-    #[test]
-    fn one_sided_change_theirs() {
-        let base = json!({"a": 1});
-        let ours = json!({"a": 1});
-        let theirs = json!({"a": 9});
-        let r = three_way_merge(&base, &ours, &theirs);
-        assert!(r.is_clean());
-        assert_eq!(r.merged, theirs);
-    }
-
-    #[test]
-    fn disjoint_object_edits_merge_clean() {
-        let base = json!({"a": 1, "b": 2});
-        let ours = json!({"a": 10, "b": 2});
-        let theirs = json!({"a": 1, "b": 20});
-        let r = three_way_merge(&base, &ours, &theirs);
-        assert!(r.is_clean());
-        assert_eq!(r.merged, json!({"a": 10, "b": 20}));
-    }
-
-    #[test]
-    fn conflicting_object_value() {
-        let base = json!({"a": 1});
-        let ours = json!({"a": 2});
-        let theirs = json!({"a": 3});
-        let r = three_way_merge(&base, &ours, &theirs);
-        assert_eq!(r.conflicts.len(), 1);
-        assert_eq!(r.conflicts[0].path, "a");
-    }
-
-    #[test]
-    fn nested_disjoint_edits() {
-        let base = json!({"user": json!({"name": "a", "age": 30})});
-        let ours = json!({"user": json!({"name": "b", "age": 30})});
-        let theirs = json!({"user": json!({"name": "a", "age": 31})});
-        let r = three_way_merge(&base, &ours, &theirs);
-        assert!(r.is_clean());
-        assert_eq!(r.merged, json!({"user": json!({"name": "b", "age": 31})}));
-    }
-
-    #[test]
-    fn both_added_same_key_conflict() {
-        let base = json!({});
-        let ours = json!({"x": 1});
-        let theirs = json!({"x": 2});
-        let r = three_way_merge(&base, &ours, &theirs);
-        assert_eq!(r.conflicts.len(), 1);
-    }
-
-    #[test]
-    fn both_added_same_key_equal() {
-        let base = json!({});
-        let ours = json!({"x": 1});
-        let theirs = json!({"x": 1});
-        let r = three_way_merge(&base, &ours, &theirs);
-        assert!(r.is_clean());
-    }
-
-    #[test]
-    fn array_elementwise_disjoint() {
-        let base = json!([1, 2, 3]);
-        let ours = json!([10, 2, 3]);
-        let theirs = json!([1, 2, 30]);
-        let r = three_way_merge(&base, &ours, &theirs);
-        assert!(r.is_clean());
-        assert_eq!(r.merged, json!([10, 2, 30]));
-    }
-
-    #[test]
-    fn array_elementwise_conflict() {
-        let base = json!([1]);
-        let ours = json!([2]);
-        let theirs = json!([3]);
-        let r = three_way_merge(&base, &ours, &theirs);
-        assert_eq!(r.conflicts.len(), 1);
-        assert_eq!(r.conflicts[0].path, "[0]");
-    }
-
-    #[test]
-    fn array_one_sided_length_change() {
-        let base = json!([1, 2]);
-        let ours = json!([1, 2, 3]);
-        let theirs = json!([1, 2]);
-        let r = three_way_merge(&base, &ours, &theirs);
-        assert!(r.is_clean());
-        assert_eq!(r.merged, ours);
-    }
-
-    #[test]
-    fn array_both_extended_conflict() {
-        let base = json!([1]);
-        let ours = json!([1, 2]);
-        let theirs = json!([1, 3]);
-        let r = three_way_merge(&base, &ours, &theirs);
-        assert_eq!(r.conflicts.len(), 1);
-    }
-
-    #[test]
-    fn deletion_both_sides_clean() {
-        let base = json!({"a": 1, "b": 2});
-        let ours = json!({"a": 1});
-        let theirs = json!({"a": 1});
-        let r = three_way_merge(&base, &ours, &theirs);
-        assert!(r.is_clean());
-        assert_eq!(r.merged, json!({"a": 1}));
-    }
-
-    #[test]
-    fn deletion_vs_modification_conflict() {
-        let base = json!({"a": 1, "b": 2});
-        let ours = json!({"a": 1});
-        let theirs = json!({"a": 1, "b": 99});
-        let r = three_way_merge(&base, &ours, &theirs);
-        assert_eq!(r.conflicts.len(), 1);
-        assert_eq!(r.conflicts[0].path, "b");
-    }
-
-    #[test]
-    fn type_mismatch_conflict() {
-        let base = json!(null);
-        let ours = json!({"a": 1});
-        let theirs = json!([1, 2]);
-        let r = three_way_merge(&base, &ours, &theirs);
-        assert_eq!(r.conflicts.len(), 1);
+    fn conflict_merge_cases() {
+        let cases: [(&str, Value, Value, Value, Option<&str>); 6] = [
+            ("object_value", json!({"a": 1}), json!({"a": 2}), json!({"a": 3}), Some("a")),
+            ("both_added_diff", json!({}), json!({"x": 1}), json!({"x": 2}), Some("x")),
+            ("array_element", json!([1]), json!([2]), json!([3]), Some("[0]")),
+            ("array_both_extended", json!([1]), json!([1, 2]), json!([1, 3]), None),
+            ("deletion_vs_mod", json!({"a": 1, "b": 2}), json!({"a": 1}), json!({"a": 1, "b": 99}), Some("b")),
+            ("type_mismatch", json!(null), json!({"a": 1}), json!([1, 2]), None),
+        ];
+        for (label, base, ours, theirs, expected_path) in cases {
+            let r = three_way_merge(&base, &ours, &theirs);
+            assert_eq!(r.conflicts.len(), 1, "{label} expected 1 conflict");
+            if let Some(path) = expected_path {
+                assert_eq!(r.conflicts[0].path, path, "{label} conflict path mismatch");
+            }
+        }
     }
 }

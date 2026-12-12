@@ -53,8 +53,6 @@ pub struct BitmapColumnIndex {
     id_to_offset: HashMap<EntityId, u32>,
     /// u32 offset → EntityId (reverse mapping)
     offset_to_id: Vec<EntityId>,
-    /// Column name
-    pub column: String,
     /// Next available offset
     next_offset: u32,
     /// Estimated keys, serialized bitmaps and map-entry bytes.
@@ -63,12 +61,11 @@ pub struct BitmapColumnIndex {
 
 impl BitmapColumnIndex {
     /// Create a new bitmap column index
-    pub fn new(column: impl Into<String>) -> Self {
+    pub fn new(_column: impl Into<String>) -> Self {
         Self {
             bitmaps: HashMap::new(),
             id_to_offset: HashMap::new(),
             offset_to_id: Vec::new(),
-            column: column.into(),
             next_offset: 0,
             bitmap_memory_bytes: 0,
         }
@@ -122,6 +119,7 @@ impl BitmapColumnIndex {
     }
 
     /// Get the bitmap for a value (for combining with AND/OR)
+    #[cfg(test)]
     pub fn get_bitmap(&self, value: &[u8]) -> Option<&RoaringBitmap> {
         self.bitmaps.get(value)
     }
@@ -132,6 +130,7 @@ impl BitmapColumnIndex {
     }
 
     /// Get all distinct values and their counts
+    #[cfg(test)]
     pub fn value_counts(&self) -> Vec<(Vec<u8>, u64)> {
         self.bitmaps
             .iter()
@@ -140,6 +139,7 @@ impl BitmapColumnIndex {
     }
 
     /// Number of distinct values (cardinality)
+    #[cfg(test)]
     pub fn cardinality(&self) -> usize {
         self.bitmaps.len()
     }
@@ -159,26 +159,15 @@ impl BitmapColumnIndex {
 }
 
 /// AND two bitmaps, returning entity IDs from the intersection
+#[cfg(test)]
 pub fn bitmap_and(a: &RoaringBitmap, b: &RoaringBitmap) -> RoaringBitmap {
     a & b
 }
 
 /// OR two bitmaps, returning entity IDs from the union
+#[cfg(test)]
 pub fn bitmap_or(a: &RoaringBitmap, b: &RoaringBitmap) -> RoaringBitmap {
     a | b
-}
-
-/// NOT a bitmap against a universe bitmap
-pub fn bitmap_not(universe: &RoaringBitmap, a: &RoaringBitmap) -> RoaringBitmap {
-    universe - a
-}
-
-/// Resolve bitmap offsets back to EntityIds
-pub fn resolve_offsets(bitmap: &RoaringBitmap, offset_to_id: &[EntityId]) -> Vec<EntityId> {
-    bitmap
-        .iter()
-        .filter_map(|off| offset_to_id.get(off as usize).copied())
-        .collect()
 }
 
 /// Manager for bitmap indices across collections
@@ -224,6 +213,13 @@ impl BitmapIndexManager {
             .is_some()
     }
 
+    fn missing(collection: &str, column: &str) -> BitmapIndexError {
+        BitmapIndexError::MissingIndex {
+            collection: collection.to_string(),
+            column: column.to_string(),
+        }
+    }
+
     /// Insert a value into the index
     pub fn insert(
         &self,
@@ -233,15 +229,11 @@ impl BitmapIndexManager {
         value: &[u8],
     ) -> Result<(), BitmapIndexError> {
         let mut indices = self.indices.write();
-        if let Some(index) = indices.get_mut(&(collection.to_string(), column.to_string())) {
-            index.insert(entity_id, value);
-            Ok(())
-        } else {
-            Err(BitmapIndexError::MissingIndex {
-                collection: collection.to_string(),
-                column: column.to_string(),
-            })
-        }
+        let index = indices
+            .get_mut(&(collection.to_string(), column.to_string()))
+            .ok_or_else(|| Self::missing(collection, column))?;
+        index.insert(entity_id, value);
+        Ok(())
     }
 
     /// Remove an entity from the index
@@ -252,15 +244,11 @@ impl BitmapIndexManager {
         entity_id: EntityId,
     ) -> Result<(), BitmapIndexError> {
         let mut indices = self.indices.write();
-        if let Some(index) = indices.get_mut(&(collection.to_string(), column.to_string())) {
-            index.remove(entity_id);
-            Ok(())
-        } else {
-            Err(BitmapIndexError::MissingIndex {
-                collection: collection.to_string(),
-                column: column.to_string(),
-            })
-        }
+        let index = indices
+            .get_mut(&(collection.to_string(), column.to_string()))
+            .ok_or_else(|| Self::missing(collection, column))?;
+        index.remove(entity_id);
+        Ok(())
     }
 
     /// Count entities matching a value — O(1)
@@ -271,14 +259,10 @@ impl BitmapIndexManager {
         value: &[u8],
     ) -> Result<u64, BitmapIndexError> {
         let indices = self.indices.read();
-        if let Some(idx) = indices.get(&(collection.to_string(), column.to_string())) {
-            Ok(idx.count(value))
-        } else {
-            Err(BitmapIndexError::MissingIndex {
-                collection: collection.to_string(),
-                column: column.to_string(),
-            })
-        }
+        indices
+            .get(&(collection.to_string(), column.to_string()))
+            .map(|idx| idx.count(value))
+            .ok_or_else(|| Self::missing(collection, column))
     }
 
     /// Get entity IDs matching a value
@@ -289,31 +273,10 @@ impl BitmapIndexManager {
         value: &[u8],
     ) -> Result<Vec<EntityId>, BitmapIndexError> {
         let indices = self.indices.read();
-        if let Some(idx) = indices.get(&(collection.to_string(), column.to_string())) {
-            Ok(idx.get(value))
-        } else {
-            Err(BitmapIndexError::MissingIndex {
-                collection: collection.to_string(),
-                column: column.to_string(),
-            })
-        }
-    }
-
-    /// Get value distribution for a column (for GROUP BY optimization)
-    pub fn value_counts(
-        &self,
-        collection: &str,
-        column: &str,
-    ) -> Result<Vec<(Vec<u8>, u64)>, BitmapIndexError> {
-        let indices = self.indices.read();
-        if let Some(idx) = indices.get(&(collection.to_string(), column.to_string())) {
-            Ok(idx.value_counts())
-        } else {
-            Err(BitmapIndexError::MissingIndex {
-                collection: collection.to_string(),
-                column: column.to_string(),
-            })
-        }
+        indices
+            .get(&(collection.to_string(), column.to_string()))
+            .map(|idx| idx.get(value))
+            .ok_or_else(|| Self::missing(collection, column))
     }
 
     /// Get stats for a specific bitmap index
@@ -323,20 +286,14 @@ impl BitmapIndexManager {
         column: &str,
     ) -> Result<BitmapIndexStats, BitmapIndexError> {
         let indices = self.indices.read();
-        if let Some(idx) = indices.get(&(collection.to_string(), column.to_string())) {
-            Ok(BitmapIndexStats {
-                column: column.to_string(),
-                collection: collection.to_string(),
-                cardinality: idx.cardinality(),
-                entity_count: idx.entity_count(),
-                memory_bytes: idx.memory_bytes(),
-            })
-        } else {
-            Err(BitmapIndexError::MissingIndex {
-                collection: collection.to_string(),
-                column: column.to_string(),
-            })
-        }
+        let idx = indices
+            .get(&(collection.to_string(), column.to_string()))
+            .ok_or_else(|| Self::missing(collection, column))?;
+        Ok(BitmapIndexStats {
+            #[cfg(test)]
+            cardinality: idx.cardinality(),
+            entity_count: idx.entity_count(),
+        })
     }
 
     /// Approximate resident bytes across every bitmap index — this manager's
@@ -359,14 +316,11 @@ impl Default for BitmapIndexManager {
 /// Statistics for a bitmap index
 #[derive(Debug, Clone)]
 pub struct BitmapIndexStats {
-    pub column: String,
-    pub collection: String,
     /// Number of distinct values
+    #[cfg(test)]
     pub cardinality: usize,
     /// Total indexed entities
     pub entity_count: usize,
-    /// Memory usage in bytes
-    pub memory_bytes: usize,
 }
 
 #[cfg(test)]

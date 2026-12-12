@@ -229,12 +229,10 @@ mod tests {
     fn ident(cn: &str) -> NodeIdentity {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
-
     fn cid() -> ClusterId {
         ClusterId::new("cluster-prod").unwrap()
     }
 
-    /// A two-data-member founding cluster with `node-c` pre-authorized to join.
     fn seed_with_pending_node_c() -> SeedAuthority {
         let catalog = MembershipCatalog::new(
             cid(),
@@ -247,117 +245,52 @@ mod tests {
     }
 
     #[test]
-    fn successful_join_admits_authorized_data_member() {
+    fn join_handshake_admits_empty_is_idempotent_and_gates_autodetect() {
         let mut seed = seed_with_pending_node_c();
-        let req = JoinRequest::authenticated(cid(), ident("CN=node-c"), MemberKind::Data);
-
-        let grant = seed
-            .evaluate_join(req)
-            .expect("authorized join should succeed");
-        assert_eq!(grant.outcome, AdmissionOutcome::Admitted);
-
-        // The candidate is now an authorized member, and the snapshot reflects
-        // the full three-data-member cluster it should adopt.
-        assert!(seed.catalog().is_authorized(&ident("CN=node-c")));
-        assert_eq!(grant.snapshot.cluster_id, cid());
-        assert_eq!(grant.snapshot.members.len(), 3);
-        assert!(seed.catalog().assess_baseline().meets_baseline());
-    }
-
-    #[test]
-    fn joined_data_member_starts_with_no_user_ranges() {
-        let mut seed = seed_with_pending_node_c();
-        let req = JoinRequest::authenticated(cid(), ident("CN=node-c"), MemberKind::Data);
-        seed.evaluate_join(req).unwrap();
-
-        let joined = seed.catalog().member(&ident("CN=node-c")).unwrap();
-        assert!(!joined.holds_user_ranges());
-        assert_eq!(joined.owned_range_count(), 0);
-    }
-
-    #[test]
-    fn unauthorized_peer_is_rejected() {
-        let mut seed = seed_with_pending_node_c();
-        // `node-x` authenticated fine (it has a NodeIdentity) but is not on the
-        // allowlist — an unknown/unauthorized peer.
-        let req = JoinRequest::authenticated(cid(), ident("CN=node-x"), MemberKind::Data);
-
-        let err = seed
-            .evaluate_join(req)
-            .expect_err("unknown peer must be rejected");
-        assert_eq!(err, JoinRejection::UnauthorizedPeer(ident("CN=node-x")));
-        // The catalog is unchanged and the peer is not autodetect-eligible.
-        assert!(!seed.catalog().is_autodetect_eligible(&ident("CN=node-x")));
-        assert_eq!(seed.catalog().len(), 2);
-    }
-
-    #[test]
-    fn wrong_cluster_join_is_rejected() {
-        let mut seed = seed_with_pending_node_c();
-        let other = ClusterId::new("cluster-staging").unwrap();
-        // `node-c` is authorized, but it targets the wrong cluster.
-        let req = JoinRequest::authenticated(other.clone(), ident("CN=node-c"), MemberKind::Data);
-
-        let err = seed
-            .evaluate_join(req)
-            .expect_err("wrong-cluster join must be rejected");
-        assert_eq!(
-            err,
-            JoinRejection::WrongCluster {
-                expected: cid(),
-                presented: other,
-            }
-        );
-        assert!(!seed.catalog().is_authorized(&ident("CN=node-c")));
-    }
-
-    #[test]
-    fn kind_mismatch_is_rejected() {
-        let mut seed = seed_with_pending_node_c();
-        // `node-c` is allow-listed as Data but asks to join as a Witness.
-        let req = JoinRequest::authenticated(cid(), ident("CN=node-c"), MemberKind::Witness);
-
-        let err = seed
-            .evaluate_join(req)
-            .expect_err("kind mismatch must be rejected");
-        assert_eq!(
-            err,
-            JoinRejection::KindMismatch {
-                identity: ident("CN=node-c"),
-                allowed: MemberKind::Data,
-                requested: MemberKind::Witness,
-            }
-        );
-    }
-
-    #[test]
-    fn rejoin_is_idempotent() {
-        let mut seed = seed_with_pending_node_c();
-        let req = || JoinRequest::authenticated(cid(), ident("CN=node-c"), MemberKind::Data);
-
-        let first = seed.evaluate_join(req()).unwrap();
-        assert_eq!(first.outcome, AdmissionOutcome::Admitted);
-
-        let second = seed.evaluate_join(req()).unwrap();
-        assert_eq!(second.outcome, AdmissionOutcome::AlreadyMember);
-        assert_eq!(seed.catalog().len(), 3);
-    }
-
-    #[test]
-    fn autodetect_adopts_only_members_after_join() {
-        let mut seed = seed_with_pending_node_c();
-        // Before join: node-c is not an autodetect candidate.
         assert!(!seed.catalog().is_autodetect_eligible(&ident("CN=node-c")));
 
-        seed.evaluate_join(JoinRequest::authenticated(
-            cid(),
-            ident("CN=node-c"),
-            MemberKind::Data,
-        ))
-        .unwrap();
-
-        // After join: it is, and a never-joined peer still is not.
+        let req = || JoinRequest::authenticated(cid(), ident("CN=node-c"), MemberKind::Data);
+        let first = seed.evaluate_join(req()).expect("authorized join succeeds");
+        assert_eq!((first.outcome, first.snapshot.cluster_id, first.snapshot.members.len()), (AdmissionOutcome::Admitted, cid(), 3));
+        assert!(seed.catalog().is_authorized(&ident("CN=node-c")));
+        assert!(seed.catalog().assess_baseline().meets_baseline());
         assert!(seed.catalog().is_autodetect_eligible(&ident("CN=node-c")));
         assert!(!seed.catalog().is_autodetect_eligible(&ident("CN=stranger")));
+
+        let joined = seed.catalog().member(&ident("CN=node-c")).unwrap();
+        assert!(!joined.holds_user_ranges() && joined.owned_range_count() == 0);
+
+        let second = seed.evaluate_join(req()).expect("idempotent rejoin");
+        assert_eq!((second.outcome, seed.catalog().len()), (AdmissionOutcome::AlreadyMember, 3));
+    }
+
+    #[test]
+    fn join_rejects_unauthorized_wrong_cluster_and_kind_mismatch() {
+        let mut seed = seed_with_pending_node_c();
+        let other = ClusterId::new("cluster-staging").unwrap();
+        let cases = [
+            (
+                JoinRequest::authenticated(cid(), ident("CN=node-x"), MemberKind::Data),
+                JoinRejection::UnauthorizedPeer(ident("CN=node-x")),
+            ),
+            (
+                JoinRequest::authenticated(other.clone(), ident("CN=node-c"), MemberKind::Data),
+                JoinRejection::WrongCluster { expected: cid(), presented: other },
+            ),
+            (
+                JoinRequest::authenticated(cid(), ident("CN=node-c"), MemberKind::Witness),
+                JoinRejection::KindMismatch {
+                    identity: ident("CN=node-c"),
+                    allowed: MemberKind::Data,
+                    requested: MemberKind::Witness,
+                },
+            ),
+        ];
+        for (req, expected) in cases {
+            assert_eq!(seed.evaluate_join(req).unwrap_err(), expected);
+        }
+        assert!(!seed.catalog().is_autodetect_eligible(&ident("CN=node-x")));
+        assert!(!seed.catalog().is_authorized(&ident("CN=node-c")));
+        assert_eq!(seed.catalog().len(), 2);
     }
 }

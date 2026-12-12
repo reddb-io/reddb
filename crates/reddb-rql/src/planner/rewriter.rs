@@ -137,6 +137,25 @@ impl Default for QueryRewriter {
 // Built-in Rewrite Rules
 // =============================================================================
 
+fn rewrite_children(rule: &impl RewriteRule, query: QueryExpr, ctx: &mut RewriteContext) -> QueryExpr {
+    match query {
+        QueryExpr::Join(jq) => QueryExpr::Join(JoinQuery {
+            left: Box::new(rule.apply(*jq.left, ctx)),
+            right: Box::new(rule.apply(*jq.right, ctx)),
+            ..jq
+        }),
+        QueryExpr::Hybrid(mut hq) => {
+            hq.structured = Box::new(rule.apply(*hq.structured, ctx));
+            QueryExpr::Hybrid(hq)
+        }
+        QueryExpr::Explain(mut explain) => {
+            explain.inner = Box::new(rule.apply(*explain.inner, ctx));
+            QueryExpr::Explain(explain)
+        }
+        other => other,
+    }
+}
+
 /// Normalize AST structure
 struct NormalizeRule;
 
@@ -148,135 +167,11 @@ impl RewriteRule for NormalizeRule {
     fn apply(&self, query: QueryExpr, ctx: &mut RewriteContext) -> QueryExpr {
         match query {
             QueryExpr::Table(mut tq) => {
-                // Normalize column order
-                tq.columns.sort_by(|a, b| {
-                    let a_name = projection_name(a);
-                    let b_name = projection_name(b);
-                    a_name.cmp(&b_name)
-                });
+                tq.columns.sort_by_key(projection_name);
                 ctx.stats.expressions_normalized += 1;
                 QueryExpr::Table(tq)
             }
-            QueryExpr::Graph(gq) => {
-                // Graph queries don't need normalization currently
-                QueryExpr::Graph(gq)
-            }
-            QueryExpr::Join(jq) => {
-                // Recursively normalize children
-                let left = self.apply(*jq.left, ctx);
-                let right = self.apply(*jq.right, ctx);
-                QueryExpr::Join(JoinQuery {
-                    left: Box::new(left),
-                    right: Box::new(right),
-                    ..jq
-                })
-            }
-            QueryExpr::Path(pq) => QueryExpr::Path(pq),
-            QueryExpr::Vector(vq) => {
-                // Vector queries don't need normalization currently
-                QueryExpr::Vector(vq)
-            }
-            QueryExpr::Hybrid(mut hq) => {
-                // Normalize the structured part
-                hq.structured = Box::new(self.apply(*hq.structured, ctx));
-                QueryExpr::Hybrid(hq)
-            }
-            QueryExpr::Explain(mut explain) => {
-                explain.inner = Box::new(self.apply(*explain.inner, ctx));
-                QueryExpr::Explain(explain)
-            }
-            // DML/DDL/Command statements pass through without normalization
-            other @ (QueryExpr::Insert(_)
-            | QueryExpr::Update(_)
-            | QueryExpr::Delete(_)
-            | QueryExpr::CreateTable(_)
-            | QueryExpr::CreateCollection(_)
-            | QueryExpr::CreateVector(_)
-            | QueryExpr::DropTable(_)
-            | QueryExpr::DropGraph(_)
-            | QueryExpr::DropVector(_)
-            | QueryExpr::DropDocument(_)
-            | QueryExpr::DropKv(_)
-            | QueryExpr::DropCollection(_)
-            | QueryExpr::Truncate(_)
-            | QueryExpr::AlterTable(_)
-            | QueryExpr::CreateVcsRef(_)
-            | QueryExpr::DropVcsRef(_)
-            | QueryExpr::ForkStore(_)
-            | QueryExpr::PromoteFork(_)
-            | QueryExpr::DropFork(_)
-            | QueryExpr::GraphCommand(_)
-            | QueryExpr::SearchCommand(_)
-            | QueryExpr::CreateIndex(_)
-            | QueryExpr::DropIndex(_)
-            | QueryExpr::ProbabilisticCommand(_)
-            | QueryExpr::Ask(_)
-            | QueryExpr::SetConfig { .. }
-            | QueryExpr::ShowConfig { .. }
-            | QueryExpr::Scrub { .. }
-            | QueryExpr::SetSecret { .. }
-            | QueryExpr::DeleteSecret { .. }
-            | QueryExpr::ShowSecrets { .. }
-            | QueryExpr::SetKv { .. }
-            | QueryExpr::DeleteKv { .. }
-            | QueryExpr::SetTenant(_)
-            | QueryExpr::ShowTenant
-            | QueryExpr::CreateTimeSeries(_)
-            | QueryExpr::CreateMetric(_)
-            | QueryExpr::AlterMetric(_)
-            | QueryExpr::CreateSlo(_)
-            | QueryExpr::DropTimeSeries(_)
-            | QueryExpr::CreateQueue(_)
-            | QueryExpr::AlterQueue(_)
-            | QueryExpr::DropQueue(_)
-            | QueryExpr::QueueSelect(_)
-            | QueryExpr::QueueCommand(_)
-            | QueryExpr::KvCommand(_)
-            | QueryExpr::ConfigCommand(_)
-            | QueryExpr::CreateTree(_)
-            | QueryExpr::DropTree(_)
-            | QueryExpr::TreeCommand(_)
-            | QueryExpr::ExplainAlter(_)
-            | QueryExpr::TransactionControl(_)
-            | QueryExpr::MaintenanceCommand(_)
-            | QueryExpr::VcsCommand(_)
-            | QueryExpr::CreateSchema(_)
-            | QueryExpr::DropSchema(_)
-            | QueryExpr::CreateSequence(_)
-            | QueryExpr::DropSequence(_)
-            | QueryExpr::CopyFrom(_)
-            | QueryExpr::CreateView(_)
-            | QueryExpr::DropView(_)
-            | QueryExpr::RefreshMaterializedView(_)
-            | QueryExpr::CreatePolicy(_)
-            | QueryExpr::DropPolicy(_)
-            | QueryExpr::CreateServer(_)
-            | QueryExpr::DropServer(_)
-            | QueryExpr::CreateForeignTable(_)
-            | QueryExpr::DropForeignTable(_)
-            | QueryExpr::Grant(_)
-            | QueryExpr::Revoke(_)
-            | QueryExpr::AlterUser(_)
-            | QueryExpr::CreateUser(_)
-            | QueryExpr::CreateIamPolicy { .. }
-            | QueryExpr::DropIamPolicy { .. }
-            | QueryExpr::AttachPolicy { .. }
-            | QueryExpr::DetachPolicy { .. }
-            | QueryExpr::ShowPolicies { .. }
-            | QueryExpr::ShowEffectivePermissions { .. }
-            | QueryExpr::RankOf(_)
-            | QueryExpr::ApproxRankOf(_)
-            | QueryExpr::RankRange(_)
-            | QueryExpr::SimulatePolicy { .. }
-            | QueryExpr::LintPolicy { .. }
-            | QueryExpr::MigratePolicyMode { .. }
-            | QueryExpr::CreateMigration(_)
-            | QueryExpr::ApplyMigration(_)
-            | QueryExpr::RollbackMigration(_)
-            | QueryExpr::ExplainMigration(_)
-            | QueryExpr::EventsBackfill(_)
-            | QueryExpr::Function(_)
-            | QueryExpr::EventsBackfillStatus { .. }) => other,
+            other => rewrite_children(self, other, ctx),
         }
     }
 
@@ -318,113 +213,7 @@ impl RewriteRule for SimplifyFiltersRule {
                 jq.right = Box::new(right);
                 QueryExpr::Join(jq)
             }
-            QueryExpr::Path(pq) => QueryExpr::Path(pq),
-            QueryExpr::Vector(vq) => {
-                // Vector queries have MetadataFilter, not AstFilter
-                // Pass through for now
-                QueryExpr::Vector(vq)
-            }
-            QueryExpr::Hybrid(mut hq) => {
-                // Simplify filters in the structured part
-                hq.structured = Box::new(self.apply(*hq.structured, ctx));
-                QueryExpr::Hybrid(hq)
-            }
-            QueryExpr::Explain(mut explain) => {
-                explain.inner = Box::new(self.apply(*explain.inner, ctx));
-                QueryExpr::Explain(explain)
-            }
-            // DML/DDL/Command statements pass through without filter simplification
-            other @ (QueryExpr::Insert(_)
-            | QueryExpr::Update(_)
-            | QueryExpr::Delete(_)
-            | QueryExpr::CreateTable(_)
-            | QueryExpr::CreateCollection(_)
-            | QueryExpr::CreateVector(_)
-            | QueryExpr::DropTable(_)
-            | QueryExpr::DropGraph(_)
-            | QueryExpr::DropVector(_)
-            | QueryExpr::DropDocument(_)
-            | QueryExpr::DropKv(_)
-            | QueryExpr::DropCollection(_)
-            | QueryExpr::Truncate(_)
-            | QueryExpr::AlterTable(_)
-            | QueryExpr::CreateVcsRef(_)
-            | QueryExpr::DropVcsRef(_)
-            | QueryExpr::ForkStore(_)
-            | QueryExpr::PromoteFork(_)
-            | QueryExpr::DropFork(_)
-            | QueryExpr::GraphCommand(_)
-            | QueryExpr::SearchCommand(_)
-            | QueryExpr::CreateIndex(_)
-            | QueryExpr::DropIndex(_)
-            | QueryExpr::ProbabilisticCommand(_)
-            | QueryExpr::Ask(_)
-            | QueryExpr::SetConfig { .. }
-            | QueryExpr::ShowConfig { .. }
-            | QueryExpr::Scrub { .. }
-            | QueryExpr::SetSecret { .. }
-            | QueryExpr::DeleteSecret { .. }
-            | QueryExpr::ShowSecrets { .. }
-            | QueryExpr::SetKv { .. }
-            | QueryExpr::DeleteKv { .. }
-            | QueryExpr::SetTenant(_)
-            | QueryExpr::ShowTenant
-            | QueryExpr::CreateTimeSeries(_)
-            | QueryExpr::CreateMetric(_)
-            | QueryExpr::AlterMetric(_)
-            | QueryExpr::CreateSlo(_)
-            | QueryExpr::DropTimeSeries(_)
-            | QueryExpr::CreateQueue(_)
-            | QueryExpr::AlterQueue(_)
-            | QueryExpr::DropQueue(_)
-            | QueryExpr::QueueSelect(_)
-            | QueryExpr::QueueCommand(_)
-            | QueryExpr::KvCommand(_)
-            | QueryExpr::ConfigCommand(_)
-            | QueryExpr::CreateTree(_)
-            | QueryExpr::DropTree(_)
-            | QueryExpr::TreeCommand(_)
-            | QueryExpr::ExplainAlter(_)
-            | QueryExpr::TransactionControl(_)
-            | QueryExpr::MaintenanceCommand(_)
-            | QueryExpr::VcsCommand(_)
-            | QueryExpr::CreateSchema(_)
-            | QueryExpr::DropSchema(_)
-            | QueryExpr::CreateSequence(_)
-            | QueryExpr::DropSequence(_)
-            | QueryExpr::CopyFrom(_)
-            | QueryExpr::CreateView(_)
-            | QueryExpr::DropView(_)
-            | QueryExpr::RefreshMaterializedView(_)
-            | QueryExpr::CreatePolicy(_)
-            | QueryExpr::DropPolicy(_)
-            | QueryExpr::CreateServer(_)
-            | QueryExpr::DropServer(_)
-            | QueryExpr::CreateForeignTable(_)
-            | QueryExpr::DropForeignTable(_)
-            | QueryExpr::Grant(_)
-            | QueryExpr::Revoke(_)
-            | QueryExpr::AlterUser(_)
-            | QueryExpr::CreateUser(_)
-            | QueryExpr::CreateIamPolicy { .. }
-            | QueryExpr::DropIamPolicy { .. }
-            | QueryExpr::AttachPolicy { .. }
-            | QueryExpr::DetachPolicy { .. }
-            | QueryExpr::ShowPolicies { .. }
-            | QueryExpr::ShowEffectivePermissions { .. }
-            | QueryExpr::RankOf(_)
-            | QueryExpr::ApproxRankOf(_)
-            | QueryExpr::RankRange(_)
-            | QueryExpr::SimulatePolicy { .. }
-            | QueryExpr::LintPolicy { .. }
-            | QueryExpr::MigratePolicyMode { .. }
-            | QueryExpr::CreateMigration(_)
-            | QueryExpr::ApplyMigration(_)
-            | QueryExpr::RollbackMigration(_)
-            | QueryExpr::ExplainMigration(_)
-            | QueryExpr::EventsBackfill(_)
-            | QueryExpr::Function(_)
-            | QueryExpr::EventsBackfillStatus { .. }) => other,
+            other => rewrite_children(self, other, ctx),
         }
     }
 
@@ -432,103 +221,10 @@ impl RewriteRule for SimplifyFiltersRule {
         match query {
             QueryExpr::Table(tq) => effective_table_filter(tq).is_some(),
             QueryExpr::Graph(gq) => effective_graph_filter(gq).is_some(),
-            QueryExpr::Join(_) => true,
-            QueryExpr::Path(_) => false,
+            QueryExpr::Join(_) | QueryExpr::Hybrid(_) => true,
             QueryExpr::Vector(vq) => effective_vector_filter(vq).is_some(),
-            QueryExpr::Hybrid(_) => true, // May have filters in structured part
             QueryExpr::Explain(explain) => self.is_applicable(&explain.inner),
-            // DML/DDL/Command statements are not applicable for filter simplification
-            QueryExpr::Insert(_)
-            | QueryExpr::Update(_)
-            | QueryExpr::Delete(_)
-            | QueryExpr::CreateTable(_)
-            | QueryExpr::CreateCollection(_)
-            | QueryExpr::CreateVector(_)
-            | QueryExpr::DropTable(_)
-            | QueryExpr::DropGraph(_)
-            | QueryExpr::DropVector(_)
-            | QueryExpr::DropDocument(_)
-            | QueryExpr::DropKv(_)
-            | QueryExpr::DropCollection(_)
-            | QueryExpr::Truncate(_)
-            | QueryExpr::AlterTable(_)
-            | QueryExpr::CreateVcsRef(_)
-            | QueryExpr::DropVcsRef(_)
-            | QueryExpr::ForkStore(_)
-            | QueryExpr::PromoteFork(_)
-            | QueryExpr::DropFork(_)
-            | QueryExpr::GraphCommand(_)
-            | QueryExpr::SearchCommand(_)
-            | QueryExpr::CreateIndex(_)
-            | QueryExpr::DropIndex(_)
-            | QueryExpr::ProbabilisticCommand(_)
-            | QueryExpr::Ask(_)
-            | QueryExpr::SetConfig { .. }
-            | QueryExpr::ShowConfig { .. }
-            | QueryExpr::Scrub { .. }
-            | QueryExpr::SetSecret { .. }
-            | QueryExpr::DeleteSecret { .. }
-            | QueryExpr::ShowSecrets { .. }
-            | QueryExpr::SetKv { .. }
-            | QueryExpr::DeleteKv { .. }
-            | QueryExpr::SetTenant(_)
-            | QueryExpr::ShowTenant
-            | QueryExpr::CreateTimeSeries(_)
-            | QueryExpr::CreateMetric(_)
-            | QueryExpr::AlterMetric(_)
-            | QueryExpr::CreateSlo(_)
-            | QueryExpr::DropTimeSeries(_)
-            | QueryExpr::CreateQueue(_)
-            | QueryExpr::AlterQueue(_)
-            | QueryExpr::DropQueue(_)
-            | QueryExpr::QueueSelect(_)
-            | QueryExpr::QueueCommand(_)
-            | QueryExpr::KvCommand(_)
-            | QueryExpr::ConfigCommand(_)
-            | QueryExpr::CreateTree(_)
-            | QueryExpr::DropTree(_)
-            | QueryExpr::TreeCommand(_)
-            | QueryExpr::ExplainAlter(_)
-            | QueryExpr::TransactionControl(_)
-            | QueryExpr::MaintenanceCommand(_)
-            | QueryExpr::VcsCommand(_)
-            | QueryExpr::CreateSchema(_)
-            | QueryExpr::DropSchema(_)
-            | QueryExpr::CreateSequence(_)
-            | QueryExpr::DropSequence(_)
-            | QueryExpr::CopyFrom(_)
-            | QueryExpr::CreateView(_)
-            | QueryExpr::DropView(_)
-            | QueryExpr::RefreshMaterializedView(_)
-            | QueryExpr::CreatePolicy(_)
-            | QueryExpr::DropPolicy(_)
-            | QueryExpr::CreateServer(_)
-            | QueryExpr::DropServer(_)
-            | QueryExpr::CreateForeignTable(_)
-            | QueryExpr::DropForeignTable(_)
-            | QueryExpr::Grant(_)
-            | QueryExpr::Revoke(_)
-            | QueryExpr::AlterUser(_)
-            | QueryExpr::CreateUser(_)
-            | QueryExpr::CreateIamPolicy { .. }
-            | QueryExpr::DropIamPolicy { .. }
-            | QueryExpr::AttachPolicy { .. }
-            | QueryExpr::DetachPolicy { .. }
-            | QueryExpr::ShowPolicies { .. }
-            | QueryExpr::ShowEffectivePermissions { .. }
-            | QueryExpr::RankOf(_)
-            | QueryExpr::ApproxRankOf(_)
-            | QueryExpr::RankRange(_)
-            | QueryExpr::SimulatePolicy { .. }
-            | QueryExpr::LintPolicy { .. }
-            | QueryExpr::MigratePolicyMode { .. }
-            | QueryExpr::CreateMigration(_)
-            | QueryExpr::ApplyMigration(_)
-            | QueryExpr::RollbackMigration(_)
-            | QueryExpr::ExplainMigration(_)
-            | QueryExpr::EventsBackfill(_)
-            | QueryExpr::Function(_)
-            | QueryExpr::EventsBackfillStatus { .. } => false,
+            _ => false,
         }
     }
 }
@@ -631,13 +327,31 @@ fn projection_name(proj: &Projection) -> String {
     }
 }
 
+fn const_bool_filter(truth: bool) -> AstFilter {
+    AstFilter::Compare {
+        field: FieldRef::column("", "1"),
+        op: CompareOp::Eq,
+        value: Value::Integer(i64::from(truth)),
+    }
+}
+
+fn is_const_bool_filter(filter: &AstFilter, expected: i64) -> bool {
+    matches!(
+        filter,
+        AstFilter::Compare {
+            field: FieldRef::TableColumn { column, .. },
+            op: CompareOp::Eq,
+            value: Value::Integer(v),
+        } if column == "1" && *v == expected
+    )
+}
+
 fn simplify_filter(filter: AstFilter, ctx: &mut RewriteContext) -> AstFilter {
     match filter {
         AstFilter::And(left, right) => {
             let left = simplify_filter(*left, ctx);
             let right = simplify_filter(*right, ctx);
 
-            // AND with TRUE -> other side
             if is_always_true(&left) {
                 ctx.stats.filters_simplified += 1;
                 return right;
@@ -646,27 +360,16 @@ fn simplify_filter(filter: AstFilter, ctx: &mut RewriteContext) -> AstFilter {
                 ctx.stats.filters_simplified += 1;
                 return left;
             }
-
-            // AND with FALSE -> FALSE
             if is_always_false(&left) || is_always_false(&right) {
                 ctx.stats.filters_simplified += 1;
-                return AstFilter::Compare {
-                    field: FieldRef::TableColumn {
-                        table: String::new(),
-                        column: "1".to_string(),
-                    },
-                    op: CompareOp::Eq,
-                    value: Value::Integer(0),
-                };
+                return const_bool_filter(false);
             }
-
             AstFilter::And(Box::new(left), Box::new(right))
         }
         AstFilter::Or(left, right) => {
             let left = simplify_filter(*left, ctx);
             let right = simplify_filter(*right, ctx);
 
-            // OR with FALSE -> other side
             if is_always_false(&left) {
                 ctx.stats.filters_simplified += 1;
                 return right;
@@ -675,31 +378,18 @@ fn simplify_filter(filter: AstFilter, ctx: &mut RewriteContext) -> AstFilter {
                 ctx.stats.filters_simplified += 1;
                 return left;
             }
-
-            // OR with TRUE -> TRUE
             if is_always_true(&left) || is_always_true(&right) {
                 ctx.stats.filters_simplified += 1;
-                return AstFilter::Compare {
-                    field: FieldRef::TableColumn {
-                        table: String::new(),
-                        column: "1".to_string(),
-                    },
-                    op: CompareOp::Eq,
-                    value: Value::Integer(1),
-                };
+                return const_bool_filter(true);
             }
-
             AstFilter::Or(Box::new(left), Box::new(right))
         }
         AstFilter::Not(inner) => {
             let inner = simplify_filter(*inner, ctx);
-
-            // NOT NOT x -> x
             if let AstFilter::Not(double_inner) = inner {
                 ctx.stats.filters_simplified += 1;
                 return *double_inner;
             }
-
             AstFilter::Not(Box::new(inner))
         }
         other => other,
@@ -707,27 +397,11 @@ fn simplify_filter(filter: AstFilter, ctx: &mut RewriteContext) -> AstFilter {
 }
 
 fn is_always_true(filter: &AstFilter) -> bool {
-    match filter {
-        AstFilter::Compare { field, op, value } => {
-            // 1 = 1 is always true
-            matches!(field, FieldRef::TableColumn { column, .. } if column == "1")
-                && matches!(op, CompareOp::Eq)
-                && matches!(value, Value::Integer(1))
-        }
-        _ => false,
-    }
+    is_const_bool_filter(filter, 1)
 }
 
 fn is_always_false(filter: &AstFilter) -> bool {
-    match filter {
-        AstFilter::Compare { field, op, value } => {
-            // 1 = 0 is always false
-            matches!(field, FieldRef::TableColumn { column, .. } if column == "1")
-                && matches!(op, CompareOp::Eq)
-                && matches!(value, Value::Integer(0))
-        }
-        _ => false,
-    }
+    is_const_bool_filter(filter, 0)
 }
 
 #[cfg(test)]

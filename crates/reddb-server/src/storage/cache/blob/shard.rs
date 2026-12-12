@@ -7,7 +7,7 @@ use indexmap::IndexMap;
 
 use super::cache::{BlobCacheHit, BlobCacheKey};
 use super::entry::Entry;
-use crate::storage::cache::extended_ttl::{EffectiveExpiry, ExpiryDecision, ExtendedTtlPolicy};
+use crate::storage::cache::extended_ttl::{EffectiveExpiry, ExpiryDecision};
 
 /// Blob Cache L1 shard.
 ///

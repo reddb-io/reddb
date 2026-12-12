@@ -26,7 +26,6 @@
 //! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::RwLock;
 
@@ -269,14 +268,6 @@ impl GraphAdjacencyIndex {
         *self.edge_count.write() = 0;
         *self.node_count.write() = 0;
     }
-
-    fn update_node_count(&self) {
-        let out_nodes: HashSet<_> = self.outgoing.read().keys().copied().collect();
-        let in_nodes: HashSet<_> = self.incoming.read().keys().copied().collect();
-
-        let total: HashSet<_> = out_nodes.union(&in_nodes).collect();
-        *self.node_count.write() = total.len();
-    }
 }
 
 impl Default for GraphAdjacencyIndex {
@@ -289,21 +280,11 @@ impl Default for GraphAdjacencyIndex {
 // Inverted Index for Full-Text Search
 // ============================================================================
 
-/// Token with position information for phrase queries
-#[derive(Debug, Clone)]
-pub struct TokenPosition {
-    pub entity_id: EntityId,
-    pub field: String,
-    pub position: u32,
-}
-
 /// A posting list entry
 #[derive(Debug, Clone)]
 pub struct PostingEntry {
     pub entity_id: EntityId,
     pub collection: String,
-    pub field: String,
-    pub positions: Vec<u32>,
     pub term_frequency: f32,
 }
 
@@ -341,32 +322,27 @@ impl InvertedIndex {
         &self,
         collection: &str,
         entity_id: EntityId,
-        field: &str,
+        _field: &str,
         content: &str,
     ) {
         let tokens = self.tokenize(content);
         let term_count = tokens.len() as f32;
 
         // Count term frequencies
-        let mut term_freqs: HashMap<String, Vec<u32>> = HashMap::new();
-        for (position, token) in tokens.iter().enumerate() {
-            term_freqs
-                .entry(token.clone())
-                .or_default()
-                .push(position as u32);
+        let mut term_freqs: HashMap<String, usize> = HashMap::new();
+        for token in tokens {
+            *term_freqs.entry(token).or_insert(0) += 1;
         }
 
         // Add to index
         {
             let mut index = self.index.write();
-            for (term, positions) in term_freqs {
-                let tf = positions.len() as f32 / term_count.max(1.0);
+            for (term, count) in term_freqs {
+                let tf = count as f32 / term_count.max(1.0);
 
                 let entry = PostingEntry {
                     entity_id,
                     collection: collection.to_string(),
-                    field: field.to_string(),
-                    positions,
                     term_frequency: tf,
                 };
 

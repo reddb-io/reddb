@@ -41,7 +41,7 @@ fn resource(flags: &Flags) -> Result<Value, String> {
                     return Err(format!("Duplicate relation {alias}"));
                 }
                 spec["relations"][alias] =
-                    json!({"local":local,"target":target,"foreign":foreign,"one":flag=="to-one"});
+                    json!({"local": local, "target": target, "foreign": foreign, "one": flag == "to-one"});
             }
         }
     }
@@ -52,7 +52,7 @@ fn resource(flags: &Flags) -> Result<Value, String> {
     ) {
         (Some(relation), Some(open), Some(dedup)) => {
             spec["visitor_insert"] =
-                json!({"relation":relation,"open_field":open,"deduplicate_by":dedup});
+                json!({"relation": relation, "open_field": open, "deduplicate_by": dedup});
         }
         (None, None, None) => {}
         _ => {
@@ -78,10 +78,16 @@ fn describe(doc: &Value) -> String {
     let name = doc["collection"].as_str().unwrap_or_default();
     let scalar = |value: &Value| value.as_str().unwrap_or("unavailable").to_owned();
     if let Some(group) = doc["queue_group"].as_str() {
-        return format!("/rest/v1/{name}  (REST enabled: {})\nQueue group: {group}\nPublished operations: reserve, acknowledge", doc["enabled"]);
+        return format!(
+            "/rest/v1/{name}  (REST enabled: {})\nQueue group: {group}\nPublished operations: reserve, acknowledge",
+            doc["enabled"]
+        );
     }
     if let Some(namespace) = doc["cache_namespace"].as_str() {
-        return format!("/rest/v1/{name}  (REST enabled: {})\nCache namespace: {namespace}\nPublished operations: GET, PUT, DELETE", doc["enabled"]);
+        return format!(
+            "/rest/v1/{name}  (REST enabled: {})\nCache namespace: {namespace}\nPublished operations: GET, PUT, DELETE",
+            doc["enabled"]
+        );
     }
     let mut lines = vec![
         format!("/rest/v1/{name}  (REST enabled: {})", doc["enabled"]),
@@ -101,20 +107,13 @@ fn describe(doc: &Value) -> String {
             format!("Visitor POST: {}", scalar(&visitor["status"])),
             format!("  Decision: {}", scalar(&visitor["reason"])),
             format!("  Input: {}", text_list(&visitor["fields"])),
-            format!(
-                "  Tenant: {} via {}",
-                scalar(&visitor["tenant_from"]),
-                scalar(&visitor["relation"])
-            ),
+            format!("  Tenant: {} via {}", scalar(&visitor["tenant_from"]), scalar(&visitor["relation"])),
             format!("  Requires: {} = true", scalar(&visitor["open_field"])),
             format!("  Deduplicate: {}", scalar(&visitor["deduplicate_by"])),
             format!("  Response: {}", scalar(&visitor["receipt"])),
         ]);
         if visitor["row_security"] == true {
-            lines.push(format!(
-                "  Row conditions: {}",
-                text_list(&visitor["row_conditions"])
-            ));
+            lines.push(format!("  Row conditions: {}", text_list(&visitor["row_conditions"])));
         }
     }
     lines.join("\n")
@@ -134,24 +133,11 @@ pub fn run(args: &[String], flags: &Flags, json_output: bool) -> Result<String, 
             "--tenant applies only to describe. Publication changes apply to the database.".into(),
         );
     }
-    let publish_flags = [
-        "fields",
-        "key",
-        "generate-key",
-        "insert",
-        "update",
-        "delete",
-        "to-one",
-        "to-many",
-        "visitor-from",
-        "open-field",
-        "deduplicate-by",
+    const PUBLISH_FLAGS: &[&str] = &[
+        "fields", "key", "generate-key", "insert", "update", "delete",
+        "to-one", "to-many", "visitor-from", "open-field", "deduplicate-by",
     ];
-    if verb != "publish"
-        && publish_flags
-            .iter()
-            .any(|k| flags.get(*k).is_some_and(FlagValue::is_truthy))
-    {
+    if verb != "publish" && PUBLISH_FLAGS.iter().any(|k| flags.get(*k).is_some_and(FlagValue::is_truthy)) {
         return Err("Field and relation options apply only to publish".into());
     }
     let origin = option(flags, "url")
@@ -176,10 +162,7 @@ pub fn run(args: &[String], flags: &Flags, json_output: bool) -> Result<String, 
         .filter(|value| !value.is_empty())
         .ok_or("Set REDDB_API_KEY to a platform administrator session token or API key")?;
     let auth = format!("Bearer {token}");
-    let url = format!(
-        "{}/collections/{name}/rest-publication",
-        origin.trim_end_matches('/')
-    );
+    let url = format!("{}/collections/{name}/rest-publication", origin.trim_end_matches('/'));
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .http_status_as_error(false)
@@ -233,14 +216,10 @@ pub fn run(args: &[String], flags: &Flags, json_output: bool) -> Result<String, 
         ));
     }
     if verb == "describe" {
-        return Ok(if json_output {
-            result.to_string()
-        } else {
-            describe(&result)
-        });
+        return Ok(if json_output { result.to_string() } else { describe(&result) });
     }
     Ok(if json_output {
-        json!({"ok":true,"collection":name,"operation":verb}).to_string()
+        json!({"ok": true, "collection": name, "operation": verb}).to_string()
     } else {
         format!("{name}: {verb} completed")
     })

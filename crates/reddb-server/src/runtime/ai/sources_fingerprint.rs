@@ -111,147 +111,67 @@ mod tests {
     use super::*;
 
     fn fp(s: &[(&'static str, u64)]) -> String {
-        let v: Vec<Source<'_>> = s
-            .iter()
-            .map(|(u, v)| Source {
-                urn: u,
-                content_version: *v,
-            })
-            .collect();
+        let v: Vec<_> = s.iter().map(|&(urn, content_version)| Source { urn, content_version }).collect();
         fingerprint(&v)
     }
 
     #[test]
     fn empty_input_hashes_to_sha256_of_empty() {
-        // sha256("") == e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-        assert_eq!(
-            fingerprint(&[]),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
+        assert_eq!(fingerprint(&[]), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     }
 
     #[test]
     fn output_is_64_lowercase_hex_chars() {
         let out = fp(&[("urn:doc:a", 1)]);
         assert_eq!(out.len(), 64);
-        assert!(out
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(out.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     }
 
     #[test]
-    fn deterministic_across_calls() {
-        let a = fp(&[("urn:doc:a", 1), ("urn:doc:b", 2)]);
-        let b = fp(&[("urn:doc:a", 1), ("urn:doc:b", 2)]);
-        assert_eq!(a, b);
-    }
+    fn deterministic_across_calls() { assert_eq!(fp(&[("urn:doc:a", 1), ("urn:doc:b", 2)]), fp(&[("urn:doc:a", 1), ("urn:doc:b", 2)])); }
 
     #[test]
-    fn order_independent() {
-        let a = fp(&[("urn:doc:a", 1), ("urn:doc:b", 2)]);
-        let b = fp(&[("urn:doc:b", 2), ("urn:doc:a", 1)]);
-        assert_eq!(a, b);
-    }
+    fn order_independent() { assert_eq!(fp(&[("urn:doc:a", 1), ("urn:doc:b", 2)]), fp(&[("urn:doc:b", 2), ("urn:doc:a", 1)])); }
 
     #[test]
-    fn duplicates_collapse() {
-        // Same source from two buckets must hash like a single occurrence.
-        let one = fp(&[("urn:doc:a", 1)]);
-        let dup = fp(&[("urn:doc:a", 1), ("urn:doc:a", 1)]);
-        assert_eq!(one, dup);
-    }
+    fn duplicates_collapse() { assert_eq!(fp(&[("urn:doc:a", 1)]), fp(&[("urn:doc:a", 1), ("urn:doc:a", 1)])); }
 
     #[test]
-    fn version_change_flips_fingerprint() {
-        let v1 = fp(&[("urn:doc:a", 1)]);
-        let v2 = fp(&[("urn:doc:a", 2)]);
-        assert_ne!(v1, v2);
-    }
+    fn version_change_flips_fingerprint() { assert_ne!(fp(&[("urn:doc:a", 1)]), fp(&[("urn:doc:a", 2)])); }
 
     #[test]
-    fn different_urns_produce_different_fingerprints() {
-        let a = fp(&[("urn:doc:a", 1)]);
-        let b = fp(&[("urn:doc:b", 1)]);
-        assert_ne!(a, b);
-    }
+    fn different_urns_produce_different_fingerprints() { assert_ne!(fp(&[("urn:doc:a", 1)]), fp(&[("urn:doc:b", 1)])); }
 
     #[test]
-    fn same_urn_different_versions_both_count() {
-        // `(urn, v1)` and `(urn, v2)` are distinct tuples — both
-        // contribute. Guards against an over-eager dedup that keys on
-        // urn alone.
-        let single = fp(&[("urn:doc:a", 1)]);
-        let pair = fp(&[("urn:doc:a", 1), ("urn:doc:a", 2)]);
-        assert_ne!(single, pair);
-    }
+    fn same_urn_different_versions_both_count() { assert_ne!(fp(&[("urn:doc:a", 1)]), fp(&[("urn:doc:a", 1), ("urn:doc:a", 2)])); }
 
     #[test]
-    fn version_is_big_endian_8_bytes() {
-        // If the encoding were little-endian or var-width, these two
-        // versions (whose byte representations differ in width or order)
-        // could collide. Pin BE-8 byte semantics.
-        let lo = fp(&[("urn:doc:a", 1)]);
-        let hi = fp(&[("urn:doc:a", 1u64 << 56)]);
-        assert_ne!(lo, hi);
-    }
+    fn version_is_big_endian_8_bytes() { assert_ne!(fp(&[("urn:doc:a", 1)]), fp(&[("urn:doc:a", 1u64 << 56)])); }
 
     #[test]
-    fn urn_boundary_is_injective() {
-        // ("ab", 1) vs ("a", b1...) — the field delimiter must keep
-        // the urn and the version from sliding into each other. With a
-        // delimiter the hashes differ; without one they could collide.
-        let a = fp(&[("ab", 1)]);
-        let b = fp(&[("a", 1)]);
-        assert_ne!(a, b);
-    }
+    fn urn_boundary_is_injective() { assert_ne!(fp(&[("ab", 1)]), fp(&[("a", 1)])); }
 
     #[test]
     fn matches_hand_computed_single_entry() {
-        // Hand-compute sha256("urn:doc:a" || 0x1f || 0x00..0x01 || 0x1e)
-        // and pin it. If anyone changes the delimiter, the field order,
-        // or the version width, this test breaks.
-        let mut hasher = Sha256::new();
-        hasher.update(b"urn:doc:a");
-        hasher.update([0x1f]);
-        hasher.update(1u64.to_be_bytes());
-        hasher.update([0x1e]);
-        let digest = hasher.finalize();
+        use std::fmt::Write;
+        let mut h = Sha256::new();
+        h.update(b"urn:doc:a"); h.update([0x1f]); h.update(1u64.to_be_bytes()); h.update([0x1e]);
         let mut expected = String::new();
-        for byte in digest {
-            use std::fmt::Write;
-            let _ = write!(&mut expected, "{byte:02x}");
-        }
+        for b in h.finalize() { let _ = write!(&mut expected, "{b:02x}"); }
         assert_eq!(fp(&[("urn:doc:a", 1)]), expected);
     }
 
     #[test]
     fn sort_is_byte_order_not_lex() {
-        // Bytewise sort treats "Z" (0x5a) as less than "a" (0x61).
-        // Picking a sort criterion is part of the contract — pin it.
         let mixed = fp(&[("a", 1), ("Z", 1)]);
-        let reversed = fp(&[("Z", 1), ("a", 1)]);
-        assert_eq!(mixed, reversed);
-        // And a hand-ordered "Z" before "a" must yield the same hash.
-        let hand = fp(&[("Z", 1), ("a", 1)]);
-        assert_eq!(mixed, hand);
+        assert_eq!(mixed, fp(&[("Z", 1), ("a", 1)]));
     }
 
     #[test]
     fn version_secondary_sort_for_same_urn() {
-        // Same urn, two versions — order between them must collapse.
-        let ascending = fp(&[("urn:doc:a", 1), ("urn:doc:a", 2)]);
-        let descending = fp(&[("urn:doc:a", 2), ("urn:doc:a", 1)]);
-        assert_eq!(ascending, descending);
+        assert_eq!(fp(&[("urn:doc:a", 1), ("urn:doc:a", 2)]), fp(&[("urn:doc:a", 2), ("urn:doc:a", 1)]));
     }
 
     #[test]
-    fn empty_urn_is_distinct_from_no_entries() {
-        // An empty-string urn at version 0 is still an entry. The
-        // resulting fingerprint must differ from the empty-set
-        // fingerprint, otherwise a malformed retrieval row could mask
-        // itself as "no sources retrieved".
-        let none = fingerprint(&[]);
-        let empty = fp(&[("", 0)]);
-        assert_ne!(none, empty);
-    }
+    fn empty_urn_is_distinct_from_no_entries() { assert_ne!(fingerprint(&[]), fp(&[("", 0)])); }
 }

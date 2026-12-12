@@ -688,12 +688,7 @@ impl<'a> Lexer<'a> {
     /// Maximum identifier-length cap; queried by `scan_identifier`
     /// to bail with a structured `LexerError` when an identifier
     /// would exceed the configured cap.
-    ///
-    /// Exercised only by the embedded unit tests (production code reads the
-    /// `max_identifier_chars` field directly); kept verbatim from the
-    /// pre-extraction server module, where a crate-level `allow(dead_code)`
-    /// masked it. Move-only per #1102.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn max_identifier_chars(&self) -> usize {
         self.max_identifier_chars
     }
@@ -737,45 +732,6 @@ impl<'a> Lexer<'a> {
             return Some(*ch);
         }
         self.chars.peek().copied()
-    }
-
-    /// Skip whitespace and comments
-    ///
-    /// Superseded by `skip_whitespace_simple`; retained verbatim from the
-    /// pre-extraction server module (where a crate-level `allow(dead_code)`
-    /// masked it). Kept untouched per the move-only contract of #1102.
-    #[allow(dead_code)]
-    fn skip_whitespace(&mut self) {
-        while let Some(ch) = self.peek() {
-            if ch.is_whitespace() {
-                self.advance();
-            } else if ch == '-' {
-                // Could be comment (--) or operator
-                let pos = self.position();
-                self.advance();
-                if self.peek() == Some('-') {
-                    // Line comment
-                    self.advance();
-                    while let Some(c) = self.peek() {
-                        if c == '\n' {
-                            break;
-                        }
-                        self.advance();
-                    }
-                } else {
-                    // Not a comment, put back - by restoring state
-                    // Since we can't put back, we'll handle this in next_token
-                    self.line = pos.line;
-                    self.column = pos.column;
-                    self.offset = pos.offset;
-                    // Need to reset chars iterator - this is tricky
-                    // Instead, we'll handle -- in scan_operator
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
     }
 
     /// Peek at the next token without consuming it

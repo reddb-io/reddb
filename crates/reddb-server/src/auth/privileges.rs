@@ -146,12 +146,10 @@ impl Resource {
     pub fn covers(&self, requested: &Resource) -> bool {
         match (self, requested) {
             (Resource::Database, _) => true,
-            (Resource::Schema(s), Resource::Table { schema, .. }) => {
-                schema.as_deref() == Some(s.as_str())
-            }
-            (Resource::Schema(s), Resource::Function { schema, .. }) => {
-                schema.as_deref() == Some(s.as_str())
-            }
+            (
+                Resource::Schema(s),
+                Resource::Table { schema, .. } | Resource::Function { schema, .. },
+            ) => schema.as_deref() == Some(s.as_str()),
             (a, b) => a == b,
         }
     }
@@ -341,28 +339,28 @@ pub fn check_grant(
         return Ok(());
     }
 
+    let denied = || {
+        Err(AuthzError::PermissionDenied {
+            action,
+            resource: resource.clone(),
+            principal: ctx.principal.to_string(),
+        })
+    };
+
     // 2. Legacy fallback: when no grants are configured anywhere, defer
     //    to the role-wide rule so an upgraded instance keeps working.
-    let no_grants_at_all = grants.user_grants.is_empty() && grants.public_grants.is_empty();
-    if no_grants_at_all {
+    if grants.user_grants.is_empty() && grants.public_grants.is_empty() {
         let allowed = match action {
-            Action::Select | Action::Usage | Action::Execute => ctx.effective_role >= Role::Read,
+            Action::Select | Action::Usage | Action::Execute | Action::References => {
+                ctx.effective_role >= Role::Read
+            }
             Action::Insert | Action::Update | Action::Delete | Action::Truncate => {
                 ctx.effective_role >= Role::Write
             }
-            Action::References => ctx.effective_role >= Role::Read,
             // ALL only makes sense for Admin, which already returned above.
             Action::All => false,
         };
-        return if allowed {
-            Ok(())
-        } else {
-            Err(AuthzError::PermissionDenied {
-                action,
-                resource: resource.clone(),
-                principal: ctx.principal.to_string(),
-            })
-        };
+        return if allowed { Ok(()) } else { denied() };
     }
 
     // 3. Walk per-user grants, then PUBLIC grants. First match wins.
@@ -370,12 +368,7 @@ pub fn check_grant(
     if grants.user_grants.iter().any(scan) || grants.public_grants.iter().any(scan) {
         return Ok(());
     }
-
-    Err(AuthzError::PermissionDenied {
-        action,
-        resource: resource.clone(),
-        principal: ctx.principal.to_string(),
-    })
+    denied()
 }
 
 // ---------------------------------------------------------------------------
@@ -441,247 +434,99 @@ mod tests {
     use super::*;
 
     fn t(name: &str) -> Resource {
-        Resource::Table {
-            schema: None,
-            table: name.into(),
-        }
+        Resource::Table { schema: None, table: name.into() }
     }
 
     fn grant_for(user: &str, res: Resource, action: Action) -> Grant {
-        Grant::single(
-            GrantPrincipal::User(UserId::platform(user)),
-            res,
-            action,
-            "admin".into(),
-            0,
-            None,
-        )
+        Grant::single(GrantPrincipal::User(UserId::platform(user)), res, action, "admin".into(), 0, None)
     }
 
     fn ctx<'a>(user: &'a str, role: Role) -> AuthzContext<'a> {
-        AuthzContext {
-            principal: user,
-            effective_role: role,
-            tenant: None,
-        }
+        AuthzContext { principal: user, effective_role: role, tenant: None }
     }
+
+    fn user_view(g: &Grant) -> GrantsView<'_> {
+        GrantsView { user_grants: std::slice::from_ref(g), public_grants: &[] }
+    }
+
+    const EMPTY_VIEW: GrantsView<'static> = GrantsView { user_grants: &[], public_grants: &[] };
 
     #[test]
     fn admin_bypasses_every_check() {
-        let view = GrantsView {
-            user_grants: &[],
-            public_grants: &[],
-        };
-        let ctx = ctx("root", Role::Admin);
-        assert!(check_grant(&ctx, Action::Delete, &t("anything"), &view).is_ok());
+        assert!(check_grant(&ctx("root", Role::Admin), Action::Delete, &t("anything"), &EMPTY_VIEW).is_ok());
     }
 
     #[test]
     fn legacy_fallback_when_no_grants_exist() {
-        let view = GrantsView {
-            user_grants: &[],
-            public_grants: &[],
-        };
-        // Read role can SELECT, can't INSERT.
-        assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &t("u"), &view).is_ok());
-        assert!(check_grant(&ctx("alice", Role::Read), Action::Insert, &t("u"), &view).is_err());
-        // Write role can INSERT.
-        assert!(check_grant(&ctx("bob", Role::Write), Action::Insert, &t("u"), &view).is_ok());
+        assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &t("u"), &EMPTY_VIEW).is_ok());
+        assert!(check_grant(&ctx("alice", Role::Read), Action::Insert, &t("u"), &EMPTY_VIEW).is_err());
+        assert!(check_grant(&ctx("bob", Role::Write), Action::Insert, &t("u"), &EMPTY_VIEW).is_ok());
     }
 
     #[test]
     fn user_grant_allows_action() {
         let g = grant_for("alice", t("orders"), Action::Select);
-        let view = GrantsView {
-            user_grants: std::slice::from_ref(&g),
-            public_grants: &[],
-        };
-        assert!(check_grant(
-            &ctx("alice", Role::Read),
-            Action::Select,
-            &t("orders"),
-            &view
-        )
-        .is_ok());
-        // Different table — denied.
-        assert!(check_grant(
-            &ctx("alice", Role::Read),
-            Action::Select,
-            &t("hosts"),
-            &view
-        )
-        .is_err());
-        // Same table, different action — denied.
-        assert!(check_grant(
-            &ctx("alice", Role::Read),
-            Action::Insert,
-            &t("orders"),
-            &view
-        )
-        .is_err());
+        let view = user_view(&g);
+        assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &t("orders"), &view).is_ok());
+        assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &t("hosts"), &view).is_err());
+        assert!(check_grant(&ctx("alice", Role::Read), Action::Insert, &t("orders"), &view).is_err());
     }
 
     #[test]
     fn schema_grant_covers_tables_in_schema() {
-        let g = Grant::single(
-            GrantPrincipal::User(UserId::platform("alice")),
-            Resource::Schema("acme".into()),
-            Action::Select,
-            "admin".into(),
-            0,
-            None,
-        );
-        let view = GrantsView {
-            user_grants: std::slice::from_ref(&g),
-            public_grants: &[],
-        };
-        let r = Resource::Table {
-            schema: Some("acme".into()),
-            table: "x".into(),
-        };
-        assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &r, &view).is_ok());
-        // Different schema — denied.
-        let bad = Resource::Table {
-            schema: Some("public".into()),
-            table: "x".into(),
-        };
+        let g = grant_for("alice", Resource::Schema("acme".into()), Action::Select);
+        let view = user_view(&g);
+        let ok = Resource::Table { schema: Some("acme".into()), table: "x".into() };
+        let bad = Resource::Table { schema: Some("public".into()), table: "x".into() };
+        assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &ok, &view).is_ok());
         assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &bad, &view).is_err());
     }
 
     #[test]
     fn public_grant_applies_to_everyone() {
-        let g = Grant::single(
-            GrantPrincipal::Public,
-            t("welcome"),
-            Action::Select,
-            "admin".into(),
-            0,
-            None,
-        );
-        let view = GrantsView {
-            user_grants: &[],
-            public_grants: std::slice::from_ref(&g),
-        };
-        assert!(check_grant(
-            &ctx("anyone", Role::Read),
-            Action::Select,
-            &t("welcome"),
-            &view
-        )
-        .is_ok());
+        let g = Grant::single(GrantPrincipal::Public, t("welcome"), Action::Select, "admin".into(), 0, None);
+        let view = GrantsView { user_grants: &[], public_grants: std::slice::from_ref(&g) };
+        assert!(check_grant(&ctx("anyone", Role::Read), Action::Select, &t("welcome"), &view).is_ok());
     }
 
     #[test]
     fn all_action_authorises_everything() {
-        let mut actions = BTreeSet::new();
-        actions.insert(Action::All);
-        let g = Grant {
-            principal: GrantPrincipal::User(UserId::platform("alice")),
-            resource: t("orders"),
-            actions,
-            with_grant_option: true,
-            granted_by: "admin".into(),
-            granted_at: 0,
-            tenant: None,
-            columns: None,
-        };
-        let view = GrantsView {
-            user_grants: std::slice::from_ref(&g),
-            public_grants: &[],
-        };
-        for a in [
-            Action::Select,
-            Action::Insert,
-            Action::Update,
-            Action::Delete,
-            Action::Truncate,
-        ] {
+        let mut g = grant_for("alice", t("orders"), Action::All);
+        g.with_grant_option = true;
+        let view = user_view(&g);
+        for a in [Action::Select, Action::Insert, Action::Update, Action::Delete, Action::Truncate] {
             assert!(check_grant(&ctx("alice", Role::Read), a, &t("orders"), &view).is_ok());
         }
     }
 
     #[test]
     fn cross_tenant_grant_does_not_match() {
-        let g = Grant::single(
-            GrantPrincipal::User(UserId::platform("alice")),
-            t("orders"),
-            Action::Select,
-            "admin".into(),
-            0,
-            Some("acme".into()),
-        );
-        let view = GrantsView {
-            user_grants: std::slice::from_ref(&g),
-            public_grants: &[],
-        };
-        let mut ctx = ctx("alice", Role::Read);
-        ctx.tenant = Some("globex");
-        assert!(check_grant(&ctx, Action::Select, &t("orders"), &view).is_err());
-        ctx.tenant = Some("acme");
-        assert!(check_grant(&ctx, Action::Select, &t("orders"), &view).is_ok());
+        let g = Grant::single(GrantPrincipal::User(UserId::platform("alice")), t("orders"), Action::Select, "admin".into(), 0, Some("acme".into()));
+        let view = user_view(&g);
+        let mut c = ctx("alice", Role::Read);
+        c.tenant = Some("globex");
+        assert!(check_grant(&c, Action::Select, &t("orders"), &view).is_err());
+        c.tenant = Some("acme");
+        assert!(check_grant(&c, Action::Select, &t("orders"), &view).is_ok());
     }
 
     #[test]
     fn permission_cache_expands_all() {
-        let mut actions = BTreeSet::new();
-        actions.insert(Action::All);
-        let g = Grant {
-            principal: GrantPrincipal::User(UserId::platform("alice")),
-            resource: t("orders"),
-            actions,
-            with_grant_option: false,
-            granted_by: "admin".into(),
-            granted_at: 0,
-            tenant: None,
-            columns: None,
-        };
+        let g = grant_for("alice", t("orders"), Action::All);
         let cache = PermissionCache::build(std::slice::from_ref(&g), &[]);
-        assert!(cache.allows(&t("orders"), Action::Select));
-        assert!(cache.allows(&t("orders"), Action::Insert));
-        assert!(cache.allows(&t("orders"), Action::Delete));
+        assert!(cache.allows(&t("orders"), Action::Select) && cache.allows(&t("orders"), Action::Insert) && cache.allows(&t("orders"), Action::Delete));
         assert!(!cache.allows(&t("nope"), Action::Select));
     }
 
     #[test]
     fn resource_table_from_dotted_name() {
-        let r = Resource::table_from_name("public.users");
-        assert_eq!(
-            r,
-            Resource::Table {
-                schema: Some("public".into()),
-                table: "users".into()
-            }
-        );
-        let r = Resource::table_from_name("users");
-        assert_eq!(
-            r,
-            Resource::Table {
-                schema: None,
-                table: "users".into()
-            }
-        );
+        assert_eq!(Resource::table_from_name("public.users"), Resource::Table { schema: Some("public".into()), table: "users".into() });
+        assert_eq!(Resource::table_from_name("users"), Resource::Table { schema: None, table: "users".into() });
     }
 
     #[test]
     fn database_grant_covers_anything() {
-        let g = Grant::single(
-            GrantPrincipal::User(UserId::platform("alice")),
-            Resource::Database,
-            Action::Select,
-            "admin".into(),
-            0,
-            None,
-        );
-        let view = GrantsView {
-            user_grants: std::slice::from_ref(&g),
-            public_grants: &[],
-        };
-        assert!(check_grant(
-            &ctx("alice", Role::Read),
-            Action::Select,
-            &t("anything"),
-            &view
-        )
-        .is_ok());
+        let g = grant_for("alice", Resource::Database, Action::Select);
+        assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &t("anything"), &user_view(&g)).is_ok());
     }
 }

@@ -371,44 +371,26 @@ impl RollbackCoordinator {
 mod tests {
     use super::*;
 
-    /// A scripted fake recording every side effect so tests can assert
-    /// ordering and content. `persist_should_fail` / `recover_should_fail`
-    /// drive the abort paths.
+    #[derive(Default)]
     struct FakeTransport {
-        /// Records the fake hands back from `read_divergent_tail`.
         available_tail: Vec<TailRecord>,
         persist_should_fail: bool,
         recover_should_fail: bool,
-        // Captured effects, in order.
         persisted: Option<DivergentTail>,
         recovered_to: Option<u64>,
         emitted: Option<RollbackEvent>,
         rejoined: Option<(String, u64)>,
-        /// Order log of effect names, to assert preserve-before-recover.
         order: Vec<&'static str>,
     }
 
     impl FakeTransport {
         fn new(available_tail: Vec<TailRecord>) -> Self {
-            Self {
-                available_tail,
-                persist_should_fail: false,
-                recover_should_fail: false,
-                persisted: None,
-                recovered_to: None,
-                emitted: None,
-                rejoined: None,
-                order: Vec::new(),
-            }
+            Self { available_tail, ..Self::default() }
         }
     }
 
     impl RollbackTransport for FakeTransport {
-        fn read_divergent_tail(
-            &mut self,
-            from_exclusive: u64,
-            to_inclusive: u64,
-        ) -> Vec<TailRecord> {
+        fn read_divergent_tail(&mut self, from_exclusive: u64, to_inclusive: u64) -> Vec<TailRecord> {
             self.order.push("read");
             self.available_tail
                 .iter()
@@ -423,10 +405,7 @@ mod tests {
                 return Err("disk full".to_string());
             }
             self.persisted = Some(tail.clone());
-            Ok(format!(
-                "/data/rollback/lsn-{}-{}.rbk",
-                tail.common_point_lsn, tail.to_lsn
-            ))
+            Ok(format!("/data/rollback/lsn-{}-{}.rbk", tail.common_point_lsn, tail.to_lsn))
         }
 
         fn recover_to_lsn(&mut self, target_lsn: u64) -> Result<(), String> {
@@ -460,63 +439,34 @@ mod tests {
     }
 
     fn tail(lsns: &[u64], term: u64) -> Vec<TailRecord> {
-        lsns.iter()
-            .map(|lsn| TailRecord::new(*lsn, term, vec![*lsn as u8]))
-            .collect()
+        lsns.iter().map(|lsn| TailRecord::new(*lsn, term, vec![*lsn as u8])).collect()
     }
 
-    // ------------------------------------------------------------------
-    // Boundary math (pure plan)
-    // ------------------------------------------------------------------
-
     #[test]
-    fn plan_recovers_to_common_point_and_sizes_the_tail() {
-        let plan = RollbackPlan::compute(&request(230, 200, 200)).expect("valid plan");
+    fn plan_boundary_math_and_watermark_guard() {
+        for (frontier, common, wm, expected_tail) in [
+            (230, 200, 200, 30),
+            (300, 250, 200, 50),
+            (220, 200, 200, 20),
+        ] {
+            let plan = RollbackPlan::compute(&request(frontier, common, wm)).expect("valid plan");
+            assert_eq!((plan.recover_to_lsn, plan.tail_lsns), (common, expected_tail));
+            assert!(plan.has_divergent_tail());
+        }
         assert_eq!(
-            plan.recover_to_lsn, 200,
-            "recover target is the common point"
-        );
-        assert_eq!(plan.tail_lsns, 30, "tail spans common_point..frontier");
-        assert!(plan.has_divergent_tail());
-    }
-
-    #[test]
-    fn plan_with_common_point_above_watermark_is_allowed() {
-        // The common point may sit ABOVE the watermark — the deposed
-        // primary agreed with the new primary past the durable floor.
-        // Only what is above the common point is rolled back.
-        let plan = RollbackPlan::compute(&request(300, 250, 200)).expect("valid plan");
-        assert_eq!(plan.recover_to_lsn, 250);
-        assert_eq!(plan.tail_lsns, 50);
-    }
-
-    #[test]
-    fn plan_refuses_common_point_below_watermark() {
-        // HARD INVARIANT: nothing at or below the commit watermark is ever
-        // rolled back. A common point below the watermark would do exactly
-        // that, so the plan is refused.
-        let err = RollbackPlan::compute(&request(300, 150, 200)).expect_err("must refuse");
-        assert_eq!(
-            err,
+            RollbackPlan::compute(&request(300, 150, 200)).expect_err("must refuse"),
             RollbackError::WatermarkViolation {
                 common_point: 150,
                 commit_watermark: 200,
             }
         );
+        let t = DivergentTail {
+            common_point_lsn: 200,
+            to_lsn: 230,
+            records: tail(&[210, 230], 7),
+        };
+        assert_eq!(t.span_lsns(), 30);
     }
-
-    #[test]
-    fn plan_at_watermark_is_the_inclusive_floor() {
-        // common_point == watermark is allowed: the watermark itself is
-        // kept, only strictly-above records are rolled back.
-        let plan = RollbackPlan::compute(&request(220, 200, 200)).expect("valid at floor");
-        assert_eq!(plan.recover_to_lsn, 200);
-        assert_eq!(plan.tail_lsns, 20);
-    }
-
-    // ------------------------------------------------------------------
-    // Full run: happy path
-    // ------------------------------------------------------------------
 
     #[test]
     fn run_preserves_tail_then_recovers_then_emits_then_rejoins() {
@@ -524,36 +474,21 @@ mod tests {
         let outcome =
             RollbackCoordinator::run(&request(230, 200, 200), &mut tx).expect("rollback succeeds");
 
-        // Boundary: recovered to the common point, tail sized correctly.
-        assert_eq!(outcome.recovered_to_lsn, 200);
-        assert_eq!(outcome.tail_lsns, 30);
-        assert!(outcome.rolled_back_tail());
+        assert_eq!((outcome.recovered_to_lsn, outcome.tail_lsns), (200, 30));
+        assert!(outcome.rolled_back_tail() && outcome.event_fired);
+        assert_eq!(outcome.rollback_file.as_deref(), Some("/data/rollback/lsn-200-230.rbk"));
 
-        // Tail preserved: the rollback file holds exactly the records
-        // above the common point.
         let persisted = tx.persisted.as_ref().expect("tail persisted");
-        assert_eq!(persisted.common_point_lsn, 200);
-        assert_eq!(persisted.to_lsn, 230);
+        assert_eq!((persisted.common_point_lsn, persisted.to_lsn), (200, 230));
         assert_eq!(persisted.records, tail(&[201, 210, 230], 7));
-        assert_eq!(
-            outcome.rollback_file.as_deref(),
-            Some("/data/rollback/lsn-200-230.rbk")
-        );
-
-        // Recover-to-LSN hit the common point.
         assert_eq!(tx.recovered_to, Some(200));
 
-        // Loud operator event fired with the boundary + file.
-        assert!(outcome.event_fired);
         let ev = tx.emitted.as_ref().expect("event emitted");
-        assert_eq!(ev.common_point_lsn, 200);
-        assert_eq!(ev.tail_to_lsn, 230);
-        assert_eq!(ev.tail_lsns, 30);
-        assert_eq!(ev.commit_watermark, 200);
+        assert_eq!(
+            (ev.common_point_lsn, ev.tail_to_lsn, ev.tail_lsns, ev.commit_watermark, ev.new_term),
+            (200, 230, 30, 200, 8)
+        );
         assert_eq!(ev.rollback_file, "/data/rollback/lsn-200-230.rbk");
-        assert_eq!(ev.new_term, 8);
-
-        // Rejoined as a replica of the new primary under the new term.
         assert_eq!(tx.rejoined, Some(("http://node-b:55055".to_string(), 8)));
         assert_eq!(
             outcome.role,
@@ -562,118 +497,55 @@ mod tests {
                 term: 8,
             }
         );
-
-        // Critical ordering: tail is preserved BEFORE the timeline is
-        // recovered, and the event fires before rejoin.
-        assert_eq!(
-            tx.order,
-            vec!["read", "persist", "recover", "emit", "rejoin"]
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // Full run: no divergent tail → clean rejoin, no rollback, no event
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn run_with_no_tail_just_rejoins() {
-        // Frontier == common point: nothing diverged.
-        let mut tx = FakeTransport::new(vec![]);
-        let outcome =
-            RollbackCoordinator::run(&request(200, 200, 200), &mut tx).expect("clean rejoin");
-
-        assert_eq!(outcome.tail_lsns, 0);
-        assert!(!outcome.rolled_back_tail());
-        assert!(!outcome.event_fired, "no event when nothing is discarded");
-        assert_eq!(outcome.rollback_file, None);
-        assert!(tx.persisted.is_none(), "nothing persisted");
-        assert!(tx.recovered_to.is_none(), "nothing recovered");
-        assert!(tx.emitted.is_none(), "no operator event");
-        assert_eq!(tx.rejoined, Some(("http://node-b:55055".to_string(), 8)));
-        assert_eq!(tx.order, vec!["rejoin"]);
+        assert_eq!(tx.order, vec!["read", "persist", "recover", "emit", "rejoin"]);
     }
 
     #[test]
-    fn run_with_frontier_below_common_point_is_a_clean_rejoin() {
-        // A node strictly behind the common point has no divergent tail;
-        // it just streams forward as a replica.
-        let mut tx = FakeTransport::new(vec![]);
-        let outcome =
-            RollbackCoordinator::run(&request(180, 200, 150), &mut tx).expect("clean rejoin");
-        assert_eq!(outcome.recovered_to_lsn, 200);
-        assert_eq!(outcome.tail_lsns, 0);
-        assert!(!outcome.event_fired);
-        assert_eq!(tx.order, vec!["rejoin"]);
+    fn run_with_no_divergent_tail_just_rejoins() {
+        for (frontier, common, wm) in [(200, 200, 200), (180, 200, 150)] {
+            let mut tx = FakeTransport::new(vec![]);
+            let outcome =
+                RollbackCoordinator::run(&request(frontier, common, wm), &mut tx).expect("rejoin");
+            assert_eq!((outcome.recovered_to_lsn, outcome.tail_lsns), (common, 0));
+            assert!(!outcome.rolled_back_tail() && !outcome.event_fired);
+            assert_eq!(outcome.rollback_file, None);
+            assert!(tx.persisted.is_none() && tx.recovered_to.is_none() && tx.emitted.is_none());
+            assert_eq!(tx.rejoined, Some(("http://node-b:55055".to_string(), 8)));
+            assert_eq!(tx.order, vec!["rejoin"]);
+        }
     }
 
-    // ------------------------------------------------------------------
-    // Full run: refusal & abort paths
-    // ------------------------------------------------------------------
-
     #[test]
-    fn run_refuses_when_common_point_below_watermark_and_touches_nothing() {
+    fn run_refusal_and_abort_paths_preserve_safety_ordering() {
+        // 1. Common point below watermark refuses and touches nothing.
         let mut tx = FakeTransport::new(tail(&[160, 200, 300], 7));
-        let err = RollbackCoordinator::run(&request(300, 150, 200), &mut tx)
-            .expect_err("must refuse to cross the watermark");
-        assert!(matches!(err, RollbackError::WatermarkViolation { .. }));
+        assert!(matches!(
+            RollbackCoordinator::run(&request(300, 150, 200), &mut tx).unwrap_err(),
+            RollbackError::WatermarkViolation { .. }
+        ));
+        assert!(tx.persisted.is_none() && tx.recovered_to.is_none() && tx.emitted.is_none() && tx.rejoined.is_none() && tx.order.is_empty());
 
-        // Nothing was touched: no read, no persist, no recover, no rejoin.
-        assert!(tx.persisted.is_none());
-        assert!(tx.recovered_to.is_none());
-        assert!(tx.emitted.is_none());
-        assert!(tx.rejoined.is_none());
-        assert!(tx.order.is_empty());
-    }
-
-    #[test]
-    fn run_aborts_without_recovering_when_tail_cannot_be_persisted() {
-        // Rollback is never silent: if the tail cannot be saved, the
-        // timeline is NOT rolled back.
+        // 2. Tail persist failure aborts before recovering.
         let mut tx = FakeTransport::new(tail(&[210, 230], 7));
         tx.persist_should_fail = true;
-        let err = RollbackCoordinator::run(&request(230, 200, 200), &mut tx)
-            .expect_err("must abort when persist fails");
-        assert!(matches!(err, RollbackError::TailPersistFailed { .. }));
-
-        // Read + attempted persist happened; recover/emit/rejoin did NOT.
-        assert!(tx.recovered_to.is_none(), "must not roll back the timeline");
-        assert!(tx.emitted.is_none());
-        assert!(tx.rejoined.is_none());
+        assert!(matches!(
+            RollbackCoordinator::run(&request(230, 200, 200), &mut tx).unwrap_err(),
+            RollbackError::TailPersistFailed { .. }
+        ));
+        assert!(tx.recovered_to.is_none() && tx.emitted.is_none() && tx.rejoined.is_none());
         assert_eq!(tx.order, vec!["read", "persist"]);
-    }
 
-    #[test]
-    fn run_surfaces_recover_failure_after_preserving_the_tail() {
+        // 3. Recover failure leaves tail persisted and does not emit or rejoin.
         let mut tx = FakeTransport::new(tail(&[210, 230], 7));
         tx.recover_should_fail = true;
-        let err = RollbackCoordinator::run(&request(230, 200, 200), &mut tx)
-            .expect_err("recover failure surfaces");
-        match err {
-            RollbackError::RecoverFailed { target_lsn, .. } => assert_eq!(target_lsn, 200),
-            other => panic!("expected RecoverFailed, got {other:?}"),
-        }
-
-        // The tail was preserved before the failed recover, so the writes
-        // are not lost; but the node did not rejoin on a half-rolled state.
-        assert!(tx.persisted.is_some(), "tail preserved before recover");
-        assert!(
-            tx.emitted.is_none(),
-            "no completion event on failed recover"
+        assert_eq!(
+            RollbackCoordinator::run(&request(230, 200, 200), &mut tx).unwrap_err(),
+            RollbackError::RecoverFailed {
+                target_lsn: 200,
+                reason: "history truncated".to_string(),
+            }
         );
-        assert!(
-            tx.rejoined.is_none(),
-            "must not rejoin after a failed recover"
-        );
+        assert!(tx.persisted.is_some() && tx.emitted.is_none() && tx.rejoined.is_none());
         assert_eq!(tx.order, vec!["read", "persist", "recover"]);
-    }
-
-    #[test]
-    fn span_lsns_counts_the_removed_range() {
-        let t = DivergentTail {
-            common_point_lsn: 200,
-            to_lsn: 230,
-            records: tail(&[210, 230], 7),
-        };
-        assert_eq!(t.span_lsns(), 30);
     }
 }

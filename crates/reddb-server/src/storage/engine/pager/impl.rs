@@ -1,7 +1,10 @@
 use super::*;
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) const BTRFS_SUPER_MAGIC: i64 = 0x9123_683e;
+#[cfg(any(target_os = "linux", test))]
 pub(super) const ZFS_SUPER_MAGIC: i64 = 0x2fc1_2fc1;
+#[cfg(any(target_os = "linux", test))]
 pub(super) const FS_NOCOW_FL: u64 = 0x0080_0000;
 
 #[cfg(test)]
@@ -11,11 +14,14 @@ pub(super) const SUPERBLOCK_ZONE_SIZE: usize = reddb_file::PAGED_SUPERBLOCK_ZONE
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CowFilesystemKind {
+    #[cfg(any(target_os = "linux", test))]
     Zfs,
+    #[cfg(any(target_os = "linux", test))]
     BtrfsDataCow,
     TestOverride,
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn classify_cow_filesystem(
     fs_type: i64,
     mount_options: Option<&str>,
@@ -282,6 +288,7 @@ impl Pager {
     /// != 0`. A `fs_block_size` of `0` (probe unavailable / unknown) is
     /// treated as aligned so a missing probe never produces a warning.
     /// Pure function with no I/O so the warn decision is unit-testable.
+    #[cfg(any(unix, test))]
     pub(crate) fn page_size_misaligned_with_block(page_size: usize, fs_block_size: u64) -> bool {
         fs_block_size != 0 && !(page_size as u64).is_multiple_of(fs_block_size)
     }
@@ -490,7 +497,6 @@ impl Pager {
     }
 
     /// Install an ownership recorder while all other mutators are fenced.
-    #[allow(dead_code)] // Used when ownership recovery is activated.
     pub(crate) fn install_ownership_recorder(
         &self,
         recorder: Arc<dyn super::PageOwnershipRecorder>,

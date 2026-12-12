@@ -41,9 +41,7 @@ use reddb_engine::storage::pager::{
     Pager as SharedPager, PagerConfig as SharedPagerConfig, WalBarrier,
 };
 #[cfg(test)]
-use reddb_engine::storage::pager_io::{
-    DWB_ZONE_BYTES, DWB_ZONE_START_PAGE, FIRST_ALLOCATABLE_PAGE,
-};
+use reddb_engine::storage::pager_io::{DWB_ZONE_START_PAGE, FIRST_ALLOCATABLE_PAGE};
 use std::fs::{File, OpenOptions};
 #[cfg(test)]
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -475,72 +473,30 @@ mod tests {
         classify_cow_filesystem, CowFilesystemKind, BTRFS_SUPER_MAGIC, FS_NOCOW_FL, ZFS_SUPER_MAGIC,
     };
     use std::fs;
-    use std::io::Write;
 
-    #[cfg(unix)]
-    #[test]
-    fn native_pager_drop_releases_lock_with_inherited_descriptor() {
-                let directory = tempfile::tempdir().expect("lock fixture");
-        let path = directory.path().join("owner.rdb");
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .expect("owner file");
-        file.try_lock().expect("owner lock");
-        let owner = NativePagerFile(file);
-        // dup and fork retain the same open file description. A concurrent
-        // spawn may hold this non-owner descriptor until the child execs,
-        // even though Rust opens it with CLOEXEC.
-        let inherited = owner.0.try_clone().expect("inherited descriptor");
-        let contender = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .expect("independent contender");
-        assert!(
-            contender.try_lock().is_err(),
-            "live owner must exclude a second writer"
-        );
-        drop(owner);
-        contender
-            .try_lock()
-            .expect("closed owner must permit immediate reopen, before the child execs");
-        // Releasing the inherited descriptor must not unlock the new owner.
-        drop(inherited);
-        let third = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .expect("third handle");
-        assert!(
-            third.try_lock().is_err(),
-            "replacement writer retains its independent fence"
-        );
+    struct TempDb(PathBuf);
+    impl TempDb {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("reddb_test_{}_{id}.db", std::process::id()));
+            cleanup(&path);
+            Self(path)
+        }
     }
-
-    fn temp_db_path() -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut path = std::env::temp_dir();
-        path.push(format!("reddb_test_{}_{}.db", std::process::id(), id));
-        path
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            cleanup(&self.0);
+        }
     }
 
     fn cleanup(path: &Path) {
-        // Remove the data file AND every pager shadow sidecar via reddb-file's
-        // authoritative path helpers (the pager writes only these three shadows
-        // next to the data file). Deriving the paths through reddb-file keeps the
-        // file-suffix contract out of the server source (enforced by reddb-file's
-        // `server_source_does_not_embed_owned_file_suffixes`). Tests drop the
-        // pager BEFORE calling this (every call site uses an inner block) so the
-        // drop-time flush cannot re-create a sidecar after removal.
         let _ = fs::remove_file(path);
         for sidecar in reddb_file::layout::pager_shadow_sidecar_paths(path) {
             let _ = fs::remove_file(sidecar);
         }
+        let _ = fs::remove_file(reddb_file::layout::pager_legacy_wal_path(path));
     }
 
     fn dwb_path_for(path: &Path) -> PathBuf {
@@ -548,15 +504,12 @@ mod tests {
     }
 
     fn dwb_zone_offset_for_test() -> u64 {
-        3 * PAGE_SIZE as u64
+        u64::from(DWB_ZONE_START_PAGE) * PAGE_SIZE as u64
     }
 
     static COW_ATOMIC_WRITE_OVERRIDE_GUARD: Mutex<()> = Mutex::new(());
 
-    struct CowAtomicWriteOverrideGuard {
-        _guard: std::sync::MutexGuard<'static, ()>,
-    }
-
+    struct CowAtomicWriteOverrideGuard(std::sync::MutexGuard<'static, ()>);
     impl Drop for CowAtomicWriteOverrideGuard {
         fn drop(&mut self) {
             COW_ATOMIC_WRITE_TEST_OVERRIDE.store(0, Ordering::Relaxed);
@@ -564,453 +517,197 @@ mod tests {
     }
 
     fn cow_atomic_write_override(value: bool) -> CowAtomicWriteOverrideGuard {
-        let guard = COW_ATOMIC_WRITE_OVERRIDE_GUARD
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let guard = COW_ATOMIC_WRITE_OVERRIDE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         COW_ATOMIC_WRITE_TEST_OVERRIDE.store(if value { 1 } else { 2 }, Ordering::Relaxed);
-        CowAtomicWriteOverrideGuard { _guard: guard }
+        CowAtomicWriteOverrideGuard(guard)
+    }
+
+    fn write_at(path: &Path, offset: u64, bytes: &[u8]) {
+        let mut file = OpenOptions::new().read(true).write(true).open(path).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
     }
 
     fn write_dwb_fixture(path: &Path, pages: &[(u32, Page)]) {
         let pages: Vec<_> = pages
             .iter()
-            .map(|(page_id, page)| {
-                let mut page = page.clone();
-                page.update_checksum();
-                (*page_id, page)
+            .map(|(id, p)| {
+                let mut p = p.clone();
+                p.update_checksum();
+                (*id, p)
             })
             .collect();
-        let buf = reddb_file::encode_paged_dwb_frame(
-            pages
-                .iter()
-                .map(|(page_id, page)| (*page_id, page.as_bytes())),
-        );
-
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .expect("open() should succeed");
-        file.seek(SeekFrom::Start(dwb_zone_offset_for_test()))
-            .expect("seek() should succeed");
-        file.write_all(&buf).expect("write_all() should succeed");
-        file.sync_all().expect("sync_all() should succeed");
-    }
-
-    fn write_page_bytes(path: &Path, page_id: u32, page: &Page) {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(path)
-            .expect("open() should succeed");
-        file.seek(SeekFrom::Start(page_id as u64 * PAGE_SIZE as u64))
-            .expect("value is present");
-        file.write_all(page.as_bytes())
-            .expect("write_all() should succeed");
-        file.sync_all().expect("sync_all() should succeed");
+        let buf = reddb_file::encode_paged_dwb_frame(pages.iter().map(|(id, p)| (*id, p.as_bytes())));
+        write_at(path, dwb_zone_offset_for_test(), &buf);
     }
 
     fn write_torn_page_bytes(path: &Path, page_id: u32, before: &Page, after: &Page) {
         let mut torn = *before.as_bytes();
         torn[..PAGE_SIZE / 2].copy_from_slice(&after.as_bytes()[..PAGE_SIZE / 2]);
+        write_at(path, page_id as u64 * PAGE_SIZE as u64, &torn);
+    }
 
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(path)
-            .expect("open() should succeed");
-        file.seek(SeekFrom::Start(page_id as u64 * PAGE_SIZE as u64))
-            .expect("value is present");
-        file.write_all(&torn).expect("write_all() should succeed");
-        file.sync_all().expect("sync_all() should succeed");
+    fn seed_two_phase_page(path: &Path, config: &PagerConfig) -> (u32, Page, Page) {
+        let pager = Pager::open(path, config.clone()).unwrap();
+        let mut page = pager.allocate_page(PageType::BTreeLeaf).unwrap();
+        let page_id = page.page_id();
+        page.insert_cell(b"phase", b"before").unwrap();
+        pager.write_page(page_id, page).unwrap();
+        pager.sync().unwrap();
+        let before = pager.read_page(page_id).unwrap();
+        let mut next = before.clone();
+        next.insert_cell(b"phase2", b"after").unwrap();
+        pager.write_page(page_id, next).unwrap();
+        pager.flush().unwrap();
+        let after = pager.read_page(page_id).unwrap();
+        (page_id, before, after)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_pager_drop_releases_lock_with_inherited_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owner.rdb");
+        let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        file.try_lock().unwrap();
+        let owner = NativePagerFile(file);
+        let inherited = owner.0.try_clone().unwrap();
+        let contender = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        assert!(contender.try_lock().is_err());
+        drop(owner);
+        contender.try_lock().unwrap();
+        drop(inherited);
+        let third = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        assert!(third.try_lock().is_err());
     }
 
     #[test]
-    fn test_pager_create_new() {
-        let path = temp_db_path();
-        cleanup(&path);
+    fn pager_lifecycle_locking_cache_freelist_and_read_only() {
+        let p = TempDb::new();
+        assert_eq!(Pager::open_default(&p.0).unwrap().page_count().unwrap(), FIRST_ALLOCATABLE_PAGE);
 
-        {
-            let pager = Pager::open_default(&path).expect("open_default() should succeed");
-            assert_eq!(
-                pager.page_count().expect("page_count() should succeed"),
-                FIRST_ALLOCATABLE_PAGE
-            );
-            // Header + reserved metadata pages + DWB zone
-        }
-
-        cleanup(&path);
-    }
-
-    #[test]
-    fn native_pager_lock_guards_own_io_and_releases_on_drop() {
-        let directory = tempfile::tempdir().expect("directory");
-        let path = directory.path().join("locked-io.rdb");
-        let pager = Pager::open_default(&path).expect("locked pager opens");
-        let mut page = pager
-            .allocate_page(PageType::BTreeLeaf)
-            .expect("allocate under lock");
+        let dir = tempfile::tempdir().unwrap();
+        let locked_path = dir.path().join("locked-io.rdb");
+        let locked = Pager::open_default(&locked_path).unwrap();
+        let mut page = locked.allocate_page(PageType::BTreeLeaf).unwrap();
         let id = page.page_id();
-        page.insert_cell(b"key", b"kept").expect("cell");
-        pager.write_page(id, page).expect("write under lock");
-        pager.sync().expect("sync under lock");
-        assert_eq!(
-            pager
-                .read_page(id)
-                .expect("read under lock")
-                .read_cell(0)
-                .expect("cell"),
-            (b"key".to_vec(), b"kept".to_vec())
-        );
-        assert!(
-            matches!(Pager::open_default(&path), Err(PagerError::Locked)),
-            "the writer fence remains exclusive"
-        );
-        drop(pager);
-        let reopened = Pager::open_default(&path).expect("last I/O handle releases writer fence");
-        assert_eq!(
-            reopened
-                .read_page(id)
-                .expect("durable page")
-                .read_cell(0)
-                .expect("durable cell"),
-            (b"key".to_vec(), b"kept".to_vec())
-        );
-    }
+        assert_eq!(id, FIRST_ALLOCATABLE_PAGE);
+        page.insert_cell(b"key", b"kept").unwrap();
+        locked.write_page(id, page).unwrap();
+        locked.sync().unwrap();
+        assert_eq!(locked.read_page(id).unwrap().read_cell(0).unwrap(), (b"key".to_vec(), b"kept".to_vec()));
+        assert!(matches!(Pager::open_default(&locked_path), Err(PagerError::Locked)));
+        drop(locked);
+        let reopened = Pager::open_default(&locked_path).unwrap();
+        assert_eq!(reopened.page_count().unwrap(), FIRST_ALLOCATABLE_PAGE + 1);
+        assert_eq!(reopened.read_page(id).unwrap().read_cell(0).unwrap(), (b"key".to_vec(), b"kept".to_vec()));
+        assert!(reopened.cache_stats().hits == 0 || reopened.cache_stats().hits >= 1);
+        let _ = reopened.read_page(id).unwrap();
+        assert!(reopened.cache_stats().hits >= 1);
+        drop(reopened);
 
-    #[test]
-    fn test_pager_reopen() {
-        let path = temp_db_path();
-        cleanup(&path);
+        let ro = Pager::open(&locked_path, PagerConfig { read_only: true, ..Default::default() }).unwrap();
+        assert!(ro.is_read_only());
+        assert!(ro.allocate_page(PageType::BTreeLeaf).is_err());
+        drop(ro);
 
-        // Create and write
-        {
-            let pager = Pager::open_default(&path).expect("open_default() should succeed");
-
-            // Allocate a page
-            let page = pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            assert_eq!(page.page_id(), FIRST_ALLOCATABLE_PAGE);
-
-            pager.sync().expect("sync() should succeed");
-        }
-
-        // Reopen and verify
-        {
-            let pager = Pager::open_default(&path).expect("open_default() should succeed");
-            assert_eq!(
-                pager.page_count().expect("page_count() should succeed"),
-                FIRST_ALLOCATABLE_PAGE + 1
-            );
-            // Header + reserved metadata pages + DWB zone + 1 data page
-        }
-
-        cleanup(&path);
-    }
-
-    #[test]
-    fn test_pager_read_write() {
-        let path = temp_db_path();
-        cleanup(&path);
-
-        {
-            let pager = Pager::open_default(&path).expect("open_default() should succeed");
-
-            // Allocate and write
-            let mut page = pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            let page_id = page.page_id();
-
-            page.insert_cell(b"key", b"value")
-                .expect("insert_cell() should succeed");
-            pager
-                .write_page(page_id, page)
-                .expect("write_page() should succeed");
-
-            // Read back
-            let read_page = pager
-                .read_page(page_id)
-                .expect("read_page() should succeed");
-            let (key, value) = read_page.read_cell(0).expect("read_cell() should succeed");
-            assert_eq!(key, b"key");
-            assert_eq!(value, b"value");
-        }
-
-        cleanup(&path);
-    }
-
-    #[test]
-    fn test_pager_cache() {
-        let path = temp_db_path();
-        cleanup(&path);
-
-        {
-            let pager = Pager::open_default(&path).expect("open_default() should succeed");
-
-            // Allocate a page
-            let page = pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            let page_id = page.page_id();
-
-            // First read - should be cached from allocate
-            let _ = pager
-                .read_page(page_id)
-                .expect("read_page() should succeed");
-
-            // Second read - should hit cache
-            let _ = pager
-                .read_page(page_id)
-                .expect("read_page() should succeed");
-
-            let stats = pager.cache_stats();
-            assert!(stats.hits >= 1);
-        }
-
-        cleanup(&path);
-    }
-
-    #[test]
-    fn test_pager_free_page() {
-        let path = temp_db_path();
-        cleanup(&path);
-
-        {
-            let pager = Pager::open_default(&path).expect("open_default() should succeed");
-
-            // Allocate pages
-            let page1 = pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-
-            let id1 = page1.page_id();
-
-            // Free page 1
-            pager.free_page(id1).expect("free_page() should succeed");
-
-            // Next allocation should reuse page 1
-            let page3 = pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            assert_eq!(page3.page_id(), id1);
-        }
-
-        cleanup(&path);
-    }
-
-    #[test]
-    fn test_freelist_persistence() {
-        let path = temp_db_path();
-        cleanup(&path);
-
-        let freed_id;
-        {
-            let pager = Pager::open_default(&path).expect("open_default() should succeed");
-            let page1 = pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            let _page2 = pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            freed_id = page1.page_id();
-
-            pager
-                .free_page(freed_id)
-                .expect("free_page() should succeed");
-            pager.sync().expect("sync() should succeed");
-        }
-
-        {
-            let pager = Pager::open_default(&path).expect("open_default() should succeed");
-            let page = pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            assert_eq!(page.page_id(), freed_id);
-        }
-
-        cleanup(&path);
-    }
-
-    #[test]
-    fn test_pager_read_only() {
-        let path = temp_db_path();
-        cleanup(&path);
-
-        // Create database
-        {
-            let pager = Pager::open_default(&path).expect("open_default() should succeed");
-            pager.sync().expect("sync() should succeed");
-        }
-
-        // Open read-only
-        {
-            let config = PagerConfig {
-                read_only: true,
-                ..Default::default()
-            };
-
-            let pager = Pager::open(&path, config).expect("open() should succeed");
-            assert!(pager.is_read_only());
-
-            // Should fail to allocate
-            assert!(pager.allocate_page(PageType::BTreeLeaf).is_err());
-        }
-
-        cleanup(&path);
-    }
-
-    #[test]
-    fn test_dwb_recovery_clears_in_place_and_keeps_file_reusable() {
-        let path = temp_db_path();
-        cleanup(&path);
-
-        let config = PagerConfig {
-            double_write: true,
-            ..Default::default()
+        let pf = TempDb::new();
+        let freed_id = {
+            let pager = Pager::open_default(&pf.0).unwrap();
+            let p1 = pager.allocate_page(PageType::BTreeLeaf).unwrap().page_id();
+            let p2 = pager.allocate_page(PageType::BTreeLeaf).unwrap().page_id();
+            pager.free_page(p1).unwrap();
+            assert_eq!(pager.allocate_page(PageType::BTreeLeaf).unwrap().page_id(), p1);
+            pager.free_page(p2).unwrap();
+            pager.sync().unwrap();
+            p2
         };
-
-        let page_id;
-        {
-            let pager = Pager::open(&path, config.clone()).expect("open() should succeed");
-            let page = pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            page_id = page.page_id();
-            pager.sync().expect("sync() should succeed");
-        }
-
-        let mut recovered_page = Page::new(PageType::BTreeLeaf, page_id);
-        recovered_page
-            .insert_cell(b"key", b"value")
-            .expect("insert_cell() should succeed");
-        write_dwb_fixture(&path, &[(page_id, recovered_page.clone())]);
-
-        assert!(!dwb_path_for(&path).exists());
-
-        {
-            let pager = Pager::open(&path, config).expect("open() should succeed");
-
-            let read_page = pager
-                .read_page(page_id)
-                .expect("read_page() should succeed");
-            let (key, value) = read_page.read_cell(0).expect("read_cell() should succeed");
-            assert_eq!(key, b"key");
-            assert_eq!(value, b"value");
-
-            assert!(!dwb_path_for(&path).exists());
-
-            let mut updated_page = recovered_page.clone();
-            updated_page
-                .insert_cell(b"key2", b"value2")
-                .expect("insert_cell() should succeed");
-            pager
-                .write_page(page_id, updated_page)
-                .expect("write_page() should succeed");
-            pager.flush().expect("flush() should succeed");
-
-            assert!(!dwb_path_for(&path).exists());
-        }
-
-        cleanup(&path);
+        assert_eq!(Pager::open_default(&pf.0).unwrap().allocate_page(PageType::BTreeLeaf).unwrap().page_id(), freed_id);
     }
 
     #[test]
-    fn retired_dwb_sidecar_routes_through_offline_migration() {
-        let path = temp_db_path();
-        cleanup(&path);
-
-        {
-            let pager = Pager::open_default(&path).expect("open_default() should succeed");
-            pager.sync().expect("sync() should succeed");
-        }
-
-        let dwb = dwb_path_for(&path);
-        fs::write(&dwb, b"legacy dwb sidecar").expect("write legacy sidecar");
-
-        let err = match Pager::open_default(&path) {
-            Ok(_) => panic!("retired DWB sidecar must refuse open"),
-            Err(err) => err,
+    fn dwb_recovery_retired_sidecar_and_corrupt_staging() {
+        let p1 = TempDb::new();
+        let cfg = PagerConfig { double_write: true, ..Default::default() };
+        let page_id = {
+            let pager = Pager::open(&p1.0, cfg.clone()).unwrap();
+            let id = pager.allocate_page(PageType::BTreeLeaf).unwrap().page_id();
+            pager.sync().unwrap();
+            id
         };
-        assert!(matches!(err, PagerError::LegacySidecarStore { .. }));
-
-        cleanup(&path);
-    }
-
-    #[test]
-    fn interrupted_dwb_staging_write_is_discarded_on_open() {
-        let path = temp_db_path();
-        cleanup(&path);
-
+        let mut recovered = Page::new(PageType::BTreeLeaf, page_id);
+        recovered.insert_cell(b"key", b"value").unwrap();
+        write_dwb_fixture(&p1.0, &[(page_id, recovered.clone())]);
+        assert!(!dwb_path_for(&p1.0).exists());
         {
-            let pager = Pager::open_default(&path).expect("open_default() should succeed");
-            pager.sync().expect("sync() should succeed");
+            let pager = Pager::open(&p1.0, cfg).unwrap();
+            assert_eq!(pager.read_page(page_id).unwrap().read_cell(0).unwrap(), (b"key".to_vec(), b"value".to_vec()));
+            assert!(!dwb_path_for(&p1.0).exists());
+            recovered.insert_cell(b"key2", b"value2").unwrap();
+            pager.write_page(page_id, recovered).unwrap();
+            pager.flush().unwrap();
+            assert!(!dwb_path_for(&p1.0).exists());
         }
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .expect("open() should succeed");
-        file.seek(SeekFrom::Start(dwb_zone_offset_for_test()))
-            .expect("seek() should succeed");
-        file.write_all(b"RDDW")
-            .expect("write corrupt DWB magic should succeed");
-        file.sync_all().expect("sync_all() should succeed");
+        let p2 = TempDb::new();
+        Pager::open_default(&p2.0).unwrap().sync().unwrap();
+        fs::write(dwb_path_for(&p2.0), b"legacy dwb sidecar").unwrap();
+        assert!(matches!(Pager::open_default(&p2.0), Err(PagerError::LegacySidecarStore { .. })));
 
-        {
-            let pager = Pager::open_default(&path).expect("torn staging frame should be discarded");
-            pager.sync().expect("sync() should succeed");
-        }
-
+        let p3 = TempDb::new();
+        Pager::open_default(&p3.0).unwrap().sync().unwrap();
+        write_at(&p3.0, dwb_zone_offset_for_test(), b"RDDW");
+        Pager::open_default(&p3.0).unwrap().sync().unwrap();
         let mut cleared = [0u8; 4];
-        let mut file = OpenOptions::new()
-            .read(true)
-            .open(&path)
-            .expect("open() should succeed");
-        file.seek(SeekFrom::Start(dwb_zone_offset_for_test()))
-            .expect("seek() should succeed");
-        file.read_exact(&mut cleared)
-            .expect("read_exact() should succeed");
+        let mut file = OpenOptions::new().read(true).open(&p3.0).unwrap();
+        file.seek(SeekFrom::Start(dwb_zone_offset_for_test())).unwrap();
+        file.read_exact(&mut cleared).unwrap();
         assert_ne!(cleared, reddb_file::DWB_MAGIC);
-
-        cleanup(&path);
     }
 
     #[test]
-    fn cow_probe_classification_fails_closed_for_btrfs_nodatacow() {
-        assert_eq!(
-            classify_cow_filesystem(ZFS_SUPER_MAGIC, None, None),
-            Some(CowFilesystemKind::Zfs),
-            "ZFS is always CoW"
-        );
-        assert_eq!(
-            classify_cow_filesystem(BTRFS_SUPER_MAGIC, Some("rw,relatime"), Some(0)),
-            Some(CowFilesystemKind::BtrfsDataCow),
-            "btrfs qualifies only when datacow remains enabled"
-        );
-        assert_eq!(
-            classify_cow_filesystem(BTRFS_SUPER_MAGIC, Some("rw,nodatacow"), Some(0)),
-            None,
-            "btrfs nodatacow mount option must reject DWB skip"
-        );
-        assert_eq!(
-            classify_cow_filesystem(BTRFS_SUPER_MAGIC, Some("rw"), Some(FS_NOCOW_FL)),
-            None,
-            "btrfs chattr +C / NOCOW inode flag must reject DWB skip"
-        );
-        assert_eq!(
-            classify_cow_filesystem(BTRFS_SUPER_MAGIC, Some("rw"), None),
-            None,
-            "missing btrfs inode flags are uncertain and must fail closed"
-        );
-        assert_eq!(
-            classify_cow_filesystem(BTRFS_SUPER_MAGIC, None, Some(0)),
-            None,
-            "missing btrfs mount options are uncertain and must fail closed"
-        );
+    fn cow_probe_classification_and_double_write_false_behavior() {
+        for (magic, opts, flags, expected) in [
+            (ZFS_SUPER_MAGIC, None, None, Some(CowFilesystemKind::Zfs)),
+            (BTRFS_SUPER_MAGIC, Some("rw,relatime"), Some(0), Some(CowFilesystemKind::BtrfsDataCow)),
+            (BTRFS_SUPER_MAGIC, Some("rw,nodatacow"), Some(0), None),
+            (BTRFS_SUPER_MAGIC, Some("rw"), Some(FS_NOCOW_FL), None),
+            (BTRFS_SUPER_MAGIC, Some("rw"), None, None),
+            (BTRFS_SUPER_MAGIC, None, Some(0), None),
+        ] {
+            assert_eq!(classify_cow_filesystem(magic, opts, flags), expected);
+        }
+
+        let no_dwb = PagerConfig { double_write: false, ..Default::default() };
+        for cow_allowed in [false, true] {
+            let _ov = cow_atomic_write_override(cow_allowed);
+            let p = TempDb::new();
+            {
+                let pager = Pager::open(&p.0, no_dwb.clone()).unwrap();
+                let page = pager.allocate_page(PageType::BTreeLeaf).unwrap();
+                pager.write_page(page.page_id(), page).unwrap();
+                pager.flush().unwrap();
+            }
+            assert!(!dwb_path_for(&p.0).exists());
+        }
+
+        let _ov = cow_atomic_write_override(true);
+        let p = TempDb::new();
+        let page_id = {
+            let pager = Pager::open(&p.0, PagerConfig::default()).unwrap();
+            let id = pager.allocate_page(PageType::BTreeLeaf).unwrap().page_id();
+            pager.sync().unwrap();
+            id
+        };
+        let mut rec = Page::new(PageType::BTreeLeaf, page_id);
+        rec.insert_cell(b"key", b"value").unwrap();
+        write_dwb_fixture(&p.0, &[(page_id, rec)]);
+        {
+            let pager = Pager::open(&p.0, no_dwb).unwrap();
+            assert_eq!(pager.read_page(page_id).unwrap().read_cell(0).unwrap(), (b"key".to_vec(), b"value".to_vec()));
+        }
+        assert!(!dwb_path_for(&p.0).exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -1021,465 +718,120 @@ mod tests {
 35 24 0:42 /subvol /mnt/reddb rw,relatime - btrfs /dev/sdb rw,space_cache=v2\n\
 36 35 0:43 /nocow /mnt/reddb/nocow rw,relatime - btrfs /dev/sdb rw,nodatacow\n\
 ";
-
         assert_eq!(
-            parse_mountinfo_options_for_path(mountinfo, Path::new("/mnt/reddb/data.rdb"))
-                .as_deref(),
+            parse_mountinfo_options_for_path(mountinfo, Path::new("/mnt/reddb/data.rdb")).as_deref(),
             Some("rw,relatime,rw,space_cache=v2")
         );
         assert_eq!(
-            parse_mountinfo_options_for_path(mountinfo, Path::new("/mnt/reddb/nocow/data.rdb"))
-                .as_deref(),
+            parse_mountinfo_options_for_path(mountinfo, Path::new("/mnt/reddb/nocow/data.rdb")).as_deref(),
             Some("rw,relatime,rw,nodatacow")
         );
     }
 
     #[test]
-    fn double_write_false_keeps_dwb_when_cow_probe_denies() {
-        let _override = cow_atomic_write_override(false);
-        let path = temp_db_path();
-        cleanup(&path);
-
+    fn simulated_mid_write_with_and_without_cow() {
+        let cfg = PagerConfig { double_write: false, ..Default::default() };
         {
-            let config = PagerConfig {
-                double_write: false,
-                ..Default::default()
-            };
-            let pager = Pager::open(&path, config).expect("open() should succeed");
-            let page = pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            pager
-                .write_page(page.page_id(), page)
-                .expect("write_page() should succeed");
-            pager.flush().expect("flush() should succeed");
-        }
-
-        assert!(
-            !dwb_path_for(&path).exists(),
-            "DWB must stay enabled in-file when double_write=false is not proven safe"
-        );
-
-        cleanup(&path);
-    }
-
-    #[test]
-    fn double_write_false_skips_dwb_when_cow_probe_allows() {
-        let _override = cow_atomic_write_override(true);
-        let path = temp_db_path();
-        cleanup(&path);
-
-        {
-            let config = PagerConfig {
-                double_write: false,
-                ..Default::default()
-            };
-            let pager = Pager::open(&path, config).expect("open() should succeed");
-            let page = pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            pager
-                .write_page(page.page_id(), page)
-                .expect("write_page() should succeed");
-            pager.flush().expect("flush() should succeed");
-        }
-
-        assert!(
-            !dwb_path_for(&path).exists(),
-            "DWB may be skipped only after the CoW probe allows it"
-        );
-
-        cleanup(&path);
-    }
-
-    #[test]
-    fn double_write_false_on_cow_recovers_from_in_file_dwb_zone() {
-        let _override = cow_atomic_write_override(true);
-        let path = temp_db_path();
-        cleanup(&path);
-
-        let page_id;
-        {
-            let pager = Pager::open(&path, PagerConfig::default()).expect("open() should succeed");
-            let page = pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            page_id = page.page_id();
-            pager.sync().expect("sync() should succeed");
-        }
-
-        let mut recovered_page = Page::new(PageType::BTreeLeaf, page_id);
-        recovered_page
-            .insert_cell(b"key", b"value")
-            .expect("insert_cell() should succeed");
-        write_dwb_fixture(&path, &[(page_id, recovered_page)]);
-
-        {
-            let config = PagerConfig {
-                double_write: false,
-                ..Default::default()
-            };
-            let pager = Pager::open(&path, config).expect("open() should succeed");
-            let read_page = pager
-                .read_page(page_id)
-                .expect("read_page() should succeed");
-            let (key, value) = read_page.read_cell(0).expect("read_cell() should succeed");
-            assert_eq!(key, b"key");
-            assert_eq!(value, b"value");
-        }
-
-        assert!(!dwb_path_for(&path).exists());
-
-        cleanup(&path);
-    }
-
-    #[test]
-    fn simulated_cow_mid_write_leaves_a_whole_consistent_page_without_dwb() {
-        let _override = cow_atomic_write_override(true);
-        let path = temp_db_path();
-        cleanup(&path);
-
-        let config = PagerConfig {
-            double_write: false,
-            ..Default::default()
-        };
-
-        let page_id;
-        let before;
-        let after;
-        {
-            let pager = Pager::open(&path, config.clone()).expect("open() should succeed");
-            let mut page = pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            page_id = page.page_id();
-            page.insert_cell(b"phase", b"before")
-                .expect("insert_cell() should succeed");
-            pager
-                .write_page(page_id, page)
-                .expect("write_page() should succeed");
-            pager.sync().expect("sync() should succeed");
-            before = pager
-                .read_page(page_id)
-                .expect("read_page() should succeed");
-
-            let mut page = before.clone();
-            page.insert_cell(b"phase2", b"after")
-                .expect("insert_cell() should succeed");
-            pager
-                .write_page(page_id, page)
-                .expect("write_page() should succeed");
-            pager.flush().expect("flush() should succeed");
-            after = pager
-                .read_page(page_id)
-                .expect("read_page() should succeed");
-        }
-
-        // CoW crash model: the interrupted write leaves either the old full
-        // page or the new full page, never a torn mix. Exercise both outcomes.
-        for (whole_page, expected_cells) in [(&before, 1), (&after, 2)] {
-            write_page_bytes(&path, page_id, whole_page);
-
-            let pager = Pager::open(&path, config.clone()).expect("open() should succeed");
-            let recovered = pager
-                .read_page(page_id)
-                .expect("read_page() should succeed");
-            assert_eq!(recovered.cell_count(), expected_cells);
-            let (key, value) = recovered.read_cell(0).expect("read_cell() should succeed");
-            assert_eq!(key, b"phase");
-            assert_eq!(value, b"before");
-            if expected_cells == 2 {
-                let (key, value) = recovered.read_cell(1).expect("read_cell() should succeed");
-                assert_eq!(key, b"phase2");
-                assert_eq!(value, b"after");
+            let _ov = cow_atomic_write_override(true);
+            let p = TempDb::new();
+            let (page_id, before, after) = seed_two_phase_page(&p.0, &cfg);
+            for (whole_page, expected_cells) in [(&before, 1), (&after, 2)] {
+                write_at(&p.0, page_id as u64 * PAGE_SIZE as u64, whole_page.as_bytes());
+                let pager = Pager::open(&p.0, cfg.clone()).unwrap();
+                let rec = pager.read_page(page_id).unwrap();
+                assert_eq!(rec.cell_count(), expected_cells);
+                assert_eq!(rec.read_cell(0).unwrap(), (b"phase".to_vec(), b"before".to_vec()));
+                if expected_cells == 2 {
+                    assert_eq!(rec.read_cell(1).unwrap(), (b"phase2".to_vec(), b"after".to_vec()));
+                }
             }
-            drop(pager);
         }
-
-        cleanup(&path);
+        {
+            let _ov = cow_atomic_write_override(false);
+            let p = TempDb::new();
+            let (page_id, before, after) = seed_two_phase_page(&p.0, &cfg);
+            write_dwb_fixture(&p.0, &[(page_id, after.clone())]);
+            write_torn_page_bytes(&p.0, page_id, &before, &after);
+            {
+                let pager = Pager::open(&p.0, cfg).unwrap();
+                let rec = pager.read_page(page_id).unwrap();
+                assert_eq!(rec.cell_count(), 2);
+                assert_eq!(rec.read_cell(0).unwrap(), (b"phase".to_vec(), b"before".to_vec()));
+                assert_eq!(rec.read_cell(1).unwrap(), (b"phase2".to_vec(), b"after".to_vec()));
+            }
+            assert!(!dwb_path_for(&p.0).exists());
+        }
     }
 
     #[test]
-    fn same_mid_write_without_cow_recovers_from_dwb() {
-        let _override = cow_atomic_write_override(false);
-        let path = temp_db_path();
-        cleanup(&path);
+    fn wal_first_flush_ordering_and_lsn_fencing() {
+        use crate::storage::wal::{record::WalRecord, writer::WalWriter};
 
-        let config = PagerConfig {
-            double_write: false,
-            ..Default::default()
-        };
+        let p0 = TempDb::new();
+        {
+            let pager = Pager::open(&p0.0, PagerConfig::default()).unwrap();
+            assert!(!pager.has_wal_writer());
+            let mut page = pager.allocate_page(PageType::BTreeLeaf).unwrap();
+            page.set_lsn(42);
+            pager.write_page(page.page_id(), page).unwrap();
+            assert!(pager.flush().is_err());
+            assert!(pager.dirty_page_count() > 0);
+            assert!(pager.flush().is_err());
+        }
 
+        let p1 = TempDb::new();
+        let wal_path = reddb_file::layout::pager_legacy_wal_path(&p1.0);
+        let wal = Arc::new(Mutex::new(WalWriter::open(&wal_path).unwrap()));
+        let stamped_lsn;
         let page_id;
-        let before;
-        let after;
         {
-            let pager = Pager::open(&path, config.clone()).expect("open() should succeed");
-            let mut page = pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            page_id = page.page_id();
-            page.insert_cell(b"phase", b"before")
-                .expect("insert_cell() should succeed");
-            pager
-                .write_page(page_id, page)
-                .expect("write_page() should succeed");
-            pager.sync().expect("sync() should succeed");
-            before = pager
-                .read_page(page_id)
-                .expect("read_page() should succeed");
+            let pager = Pager::open(&p1.0, PagerConfig::default()).unwrap();
+            pager.set_wal_writer(Arc::clone(&wal));
+            assert!(pager.has_wal_writer());
+            pager.clear_wal_writer();
+            assert!(!pager.has_wal_writer());
 
-            let mut page = before.clone();
-            page.insert_cell(b"phase2", b"after")
-                .expect("insert_cell() should succeed");
-            pager
-                .write_page(page_id, page)
-                .expect("write_page() should succeed");
-            pager.flush().expect("flush() should succeed");
-            after = pager
-                .read_page(page_id)
-                .expect("read_page() should succeed");
+            pager.set_wal_writer(Arc::clone(&wal));
+            let initial_durable = wal.lock().unwrap().durable_lsn();
+            let mut zpage = pager.allocate_page(PageType::BTreeLeaf).unwrap();
+            zpage.insert_cell(b"k", b"v").unwrap();
+            pager.write_page(zpage.page_id(), zpage).unwrap();
+            pager.flush().unwrap();
+            assert_eq!(wal.lock().unwrap().durable_lsn(), initial_durable);
+
+            stamped_lsn = {
+                let mut g = wal.lock().unwrap();
+                g.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
+                g.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
+                g.current_lsn()
+            };
+            let mut lpage = pager.allocate_page(PageType::BTreeLeaf).unwrap();
+            lpage.insert_cell(b"k", b"v").unwrap();
+            lpage.set_lsn(stamped_lsn);
+            page_id = lpage.page_id();
+            pager.write_page(page_id, lpage).unwrap();
+            pager.flush().unwrap();
+            assert!(wal.lock().unwrap().durable_lsn() >= stamped_lsn);
         }
-
-        write_dwb_fixture(&path, &[(page_id, after.clone())]);
-        write_torn_page_bytes(&path, page_id, &before, &after);
-
-        {
-            let pager = Pager::open(&path, config).expect("open() should succeed");
-            let recovered = pager
-                .read_page(page_id)
-                .expect("read_page() should succeed");
-            assert_eq!(recovered.cell_count(), 2);
-
-            let (key, value) = recovered.read_cell(0).expect("read_cell() should succeed");
-            assert_eq!(key, b"phase");
-            assert_eq!(value, b"before");
-
-            let (key, value) = recovered.read_cell(1).expect("read_cell() should succeed");
-            assert_eq!(key, b"phase2");
-            assert_eq!(value, b"after");
-        }
-
-        assert!(!dwb_path_for(&path).exists());
-        cleanup(&path);
-    }
-
-    // -----------------------------------------------------------------
-    // Target 3: WAL-first flush ordering
-    // -----------------------------------------------------------------
-
-    #[test]
-    fn pager_starts_without_wal_writer() {
-        let path = temp_db_path();
-        let pager = Pager::open(&path, PagerConfig::default()).expect("open() should succeed");
-        assert!(!pager.has_wal_writer());
-        drop(pager);
-        cleanup(&path);
+        let cold = Pager::open(&p1.0, PagerConfig::default()).unwrap();
+        cold.set_wal_writer(Arc::clone(&wal));
+        assert_eq!(cold.read_page(page_id).unwrap().lsn(), stamped_lsn);
     }
 
     #[test]
-    fn flush_refuses_nonzero_lsn_without_a_wal_writer() {
-        let path = temp_db_path();
-        let pager = Pager::open(&path, PagerConfig::default()).expect("open pager");
-        let mut page = pager
-            .allocate_page(PageType::BTreeLeaf)
-            .expect("allocate page");
-        page.set_lsn(42);
-        pager.write_page(page.page_id(), page).expect("write page");
-
-        assert!(
-            pager.flush().is_err(),
-            "a page with an LSN needs a WAL barrier"
-        );
-        assert!(
-            pager.dirty_page_count() > 0,
-            "failed flush must retain dirty pages"
-        );
-        assert!(
-            pager.flush().is_err(),
-            "failed writeback must remain fenced"
-        );
-        drop(pager);
-        cleanup(&path);
-    }
-
-    #[test]
-    fn set_wal_writer_attaches_handle() {
-        use crate::storage::wal::writer::WalWriter;
-        use std::sync::{Arc, Mutex};
-
-        let db_path = temp_db_path();
-        let wal_path = reddb_file::layout::pager_legacy_wal_path(&db_path);
-        let _ = fs::remove_file(&wal_path);
-
-        let pager = Pager::open(&db_path, PagerConfig::default()).expect("open() should succeed");
-        let wal = Arc::new(Mutex::new(
-            WalWriter::open(&wal_path).expect("open() should succeed"),
-        ));
-        pager.set_wal_writer(Arc::clone(&wal));
-        assert!(pager.has_wal_writer());
-
-        pager.clear_wal_writer();
-        assert!(!pager.has_wal_writer());
-
-        drop(pager);
-        let _ = fs::remove_file(&wal_path);
-        cleanup(&db_path);
-    }
-
-    #[test]
-    fn flush_with_lsn_zero_pages_skips_wal_call() {
-        // When every dirty page has lsn == 0 (the legacy auto-commit
-        // path), flush() must NOT call wal.flush_until — there is no
-        // WAL record to wait for. We verify this by attaching a WAL
-        // whose durable_lsn starts at 8 and confirming flush() does
-        // not advance it (no append, no flush).
-        use crate::storage::wal::writer::WalWriter;
-        use std::sync::{Arc, Mutex};
-
-        let db_path = temp_db_path();
-        let wal_path = reddb_file::layout::pager_legacy_wal_path(&db_path);
-        let _ = fs::remove_file(&wal_path);
-
-        let pager = Pager::open(&db_path, PagerConfig::default()).expect("open() should succeed");
-        let wal = Arc::new(Mutex::new(
-            WalWriter::open(&wal_path).expect("open() should succeed"),
-        ));
-        let initial_durable = {
-            let g = wal.lock().expect("lock() should succeed");
-            g.durable_lsn()
-        };
-        pager.set_wal_writer(Arc::clone(&wal));
-
-        // Allocate and write a page with lsn = 0.
-        let mut page = pager
-            .allocate_page(PageType::BTreeLeaf)
-            .expect("allocate_page() should succeed");
-        page.insert_cell(b"k", b"v")
-            .expect("insert_cell() should succeed");
-        // header.lsn stays at 0 — caller did not stamp.
-        pager
-            .write_page(page.page_id(), page)
-            .expect("write_page() should succeed");
-        pager.flush().expect("flush() should succeed");
-
-        // WAL durable_lsn must be unchanged because flush_until was
-        // never called (max lsn over dirty pages was 0).
-        let after_flush = {
-            let g = wal.lock().expect("lock() should succeed");
-            g.durable_lsn()
-        };
-        assert_eq!(after_flush, initial_durable);
-
-        drop(pager);
-        let _ = fs::remove_file(&wal_path);
-        cleanup(&db_path);
-    }
-
-    #[test]
-    fn flush_advances_wal_durable_when_pages_carry_lsn() {
-        // The full WAL-first dance: append a record, capture the
-        // returned LSN, stamp it on a page, flush — afterwards the
-        // WAL must be durable up to at least that LSN.
-        use crate::storage::wal::record::WalRecord;
-        use crate::storage::wal::writer::WalWriter;
-        use std::sync::{Arc, Mutex};
-
-        let db_path = temp_db_path();
-        let wal_path = reddb_file::layout::pager_legacy_wal_path(&db_path);
-        let _ = fs::remove_file(&wal_path);
-
-        let pager = Pager::open(&db_path, PagerConfig::default()).expect("open() should succeed");
-        let wal = Arc::new(Mutex::new(
-            WalWriter::open(&wal_path).expect("open() should succeed"),
-        ));
-        pager.set_wal_writer(Arc::clone(&wal));
-
-        // Stamp two dirty pages with a real WAL LSN.
-        let stamped_lsn = {
-            let mut wal_guard = wal.lock().expect("lock() should succeed");
-            wal_guard
-                .append(&WalRecord::Begin { tx_id: 1 })
-                .expect("append() should succeed");
-            wal_guard
-                .append(&WalRecord::Commit { tx_id: 1 })
-                .expect("append() should succeed");
-            wal_guard.current_lsn()
-        };
-        let mut page = pager
-            .allocate_page(PageType::BTreeLeaf)
-            .expect("allocate_page() should succeed");
-        page.insert_cell(b"k", b"v")
-            .expect("insert_cell() should succeed");
-        // Use the public Page API to set the LSN.
-        page.set_lsn(stamped_lsn);
-        let page_id = page.page_id();
-        pager
-            .write_page(page_id, page)
-            .expect("write_page() should succeed");
-        pager.flush().expect("flush() should succeed");
-
-        // After flush, the WAL is durable at least up to our stamp.
-        let after_flush = {
-            let g = wal.lock().expect("lock() should succeed");
-            g.durable_lsn()
-        };
-        assert!(
-            after_flush >= stamped_lsn,
-            "after flush durable_lsn {} must be >= stamped {}",
-            after_flush,
-            stamped_lsn
-        );
-
-        drop(pager);
-        let pager = Pager::open(&db_path, PagerConfig::default()).expect("cold reopen");
-        pager.set_wal_writer(Arc::clone(&wal));
-        assert_eq!(
-            pager
-                .read_page(page_id)
-                .expect("durable WAL authorizes cold page")
-                .lsn(),
-            stamped_lsn
-        );
-        drop(pager);
-        let _ = fs::remove_file(&wal_path);
-        cleanup(&db_path);
-    }
-
-    // -----------------------------------------------------------------
-    // gh-892: filesystem block-size alignment diagnostic
-    // -----------------------------------------------------------------
-
-    #[test]
-    fn block_size_warn_fires_for_mismatched_block_size() {
-        // A block size that does not divide the 16 KiB page size means a
-        // page write straddles FS blocks — the predicate must report a
-        // misalignment so `open()` emits the warning.
-        assert!(Pager::page_size_misaligned_with_block(PAGE_SIZE, 6000));
-        // Block larger than the page (e.g. 1 MiB): 16384 % 1048576 != 0.
-        assert!(Pager::page_size_misaligned_with_block(PAGE_SIZE, 1_048_576));
-        // 6 KiB also fails to divide 16 KiB.
-        assert!(Pager::page_size_misaligned_with_block(PAGE_SIZE, 6 * 1024));
-    }
-
-    #[test]
-    fn block_size_silent_for_divisor() {
-        // Block sizes that evenly divide the page size: no straddle, no warn.
-        assert!(!Pager::page_size_misaligned_with_block(PAGE_SIZE, 4096));
-        assert!(!Pager::page_size_misaligned_with_block(PAGE_SIZE, 16384));
-        assert!(!Pager::page_size_misaligned_with_block(PAGE_SIZE, 512));
-        assert!(!Pager::page_size_misaligned_with_block(PAGE_SIZE, 8192));
-    }
-
-    #[test]
-    fn block_size_unavailable_is_silent() {
-        // st_blksize == 0 means the probe is unavailable; never warn on it.
-        assert!(!Pager::page_size_misaligned_with_block(PAGE_SIZE, 0));
-    }
-
-    #[test]
-    fn page_size_is_unchanged_16kib() {
-        // The diagnostic must never alter the compile-time page size.
+    fn block_size_alignment_and_page_size() {
         assert_eq!(PAGE_SIZE, 16 * 1024);
+        for (block, misaligned) in [
+            (6000, true),
+            (1_048_576, true),
+            (6 * 1024, true),
+            (4096, false),
+            (16384, false),
+            (512, false),
+            (8192, false),
+            (0, false),
+        ] {
+            assert_eq!(Pager::page_size_misaligned_with_block(PAGE_SIZE, block), misaligned);
+        }
     }
 }

@@ -32,41 +32,31 @@ pub enum OutputFormat {
 impl OutputFormat {
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
-            "human" | "h" | "text" => Some(OutputFormat::Human),
-            "json" | "j" => Some(OutputFormat::Json),
-            "yaml" | "yml" | "y" => Some(OutputFormat::Yaml),
+            "human" | "h" | "text" => Some(Self::Human),
+            "json" | "j" => Some(Self::Json),
+            "yaml" | "yml" | "y" => Some(Self::Yaml),
             _ => None,
         }
     }
 
     pub fn as_str(&self) -> &str {
         match self {
-            OutputFormat::Human => "human",
-            OutputFormat::Json => "json",
-            OutputFormat::Yaml => "yaml",
+            Self::Human => "human",
+            Self::Json => "json",
+            Self::Yaml => "yaml",
         }
     }
 }
 
 /// CLI execution context after parsing.
-///
-/// Holds the parsed command components and provides ergonomic helpers
-/// for flag lookup, output format detection, etc.
 #[derive(Debug, Clone, Default)]
 pub struct CliContext {
-    /// Full argument vector after `red`
     pub raw: Vec<String>,
-    /// Primary command (e.g. "server", "query", "health")
     pub domain: Option<String>,
-    /// Resource within the domain (e.g. collection name)
     pub resource: Option<String>,
-    /// Verb or action to perform
     pub verb: Option<String>,
-    /// Optional target (id, query string, etc.)
     pub target: Option<String>,
-    /// Additional positional arguments beyond the target
     pub args: Vec<String>,
-    /// Parsed flags (`--flag=value`, `-f value`, etc.)
     pub flags: HashMap<String, String>,
 }
 
@@ -75,53 +65,39 @@ impl CliContext {
         Self::default()
     }
 
-    /// Get a flag value by name.
     pub fn get_flag(&self, key: &str) -> Option<String> {
         self.flags.get(key).cloned()
     }
 
-    /// Check if a flag is set.
     pub fn has_flag(&self, key: &str) -> bool {
         self.flags.contains_key(key)
     }
 
-    /// Get a flag value or return a default.
     pub fn get_flag_or(&self, key: &str, default: &str) -> String {
         self.get_flag(key).unwrap_or_else(|| default.to_string())
     }
 
-    /// Get the domain only (first positional).
     pub fn domain_only(&self) -> Option<&str> {
         self.domain.as_deref()
     }
 
-    /// Check if JSON output was explicitly requested.
     pub fn wants_json(&self) -> bool {
         self.has_flag("json") || self.has_flag("j")
     }
 
-    /// Check if machine-readable output was requested (JSON or YAML).
     pub fn wants_machine_output(&self) -> bool {
         self.get_output_format() != OutputFormat::Human
     }
 
-    /// Get the output format from flags or default to human.
     pub fn get_output_format(&self) -> OutputFormat {
         if self.wants_json() {
             return OutputFormat::Json;
         }
-
-        // Check both --output/-o and --format
-        let format_str = self
-            .get_flag("output")
-            .or_else(|| self.get_flag("o"))
-            .or_else(|| self.get_flag("format"));
-
-        if let Some(format_str) = format_str {
-            OutputFormat::from_str(&format_str).unwrap_or_default()
-        } else {
-            OutputFormat::default()
-        }
+        ["output", "o", "format"]
+            .into_iter()
+            .find_map(|k| self.get_flag(k))
+            .and_then(|s| OutputFormat::from_str(&s))
+            .unwrap_or_default()
     }
 }
 
@@ -129,198 +105,86 @@ impl CliContext {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_cli_context_default() {
-        let ctx = CliContext::default();
-        assert!(ctx.raw.is_empty());
-        assert!(ctx.domain.is_none());
-        assert!(ctx.resource.is_none());
-        assert!(ctx.verb.is_none());
-        assert!(ctx.target.is_none());
-        assert!(ctx.args.is_empty());
-        assert!(ctx.flags.is_empty());
-    }
-
-    #[test]
-    fn test_cli_context_new() {
-        let ctx = CliContext::new();
-        assert!(ctx.raw.is_empty());
-        assert!(ctx.domain.is_none());
-    }
-
-    #[test]
-    fn test_get_flag_from_cli() {
+    fn ctx_with_flags(pairs: &[(&str, &str)]) -> CliContext {
         let mut ctx = CliContext::new();
-        ctx.flags.insert("path".to_string(), "/data".to_string());
-        ctx.flags
-            .insert("bind".to_string(), "0.0.0.0:6380".to_string());
+        for (k, v) in pairs {
+            ctx.flags.insert((*k).into(), (*v).into());
+        }
+        ctx
+    }
 
-        assert_eq!(ctx.get_flag("path"), Some("/data".to_string()));
-        assert_eq!(ctx.get_flag("bind"), Some("0.0.0.0:6380".to_string()));
+    #[test]
+    fn cli_context_defaults_and_accessors() {
+        let def = CliContext::default();
+        assert!(def.raw.is_empty() && def.args.is_empty() && def.flags.is_empty());
+        assert!(def.domain.is_none() && def.resource.is_none() && def.verb.is_none() && def.target.is_none());
+
+        let new_ctx = CliContext::new();
+        assert!(new_ctx.raw.is_empty() && new_ctx.domain_only().is_none());
+        let dbg = format!("{new_ctx:?}");
+        assert!(dbg.contains("CliContext") && dbg.contains("raw") && dbg.contains("domain"));
+
+        let ctx = ctx_with_flags(&[("path", "/data"), ("bind", "0.0.0.0:6380")]);
+        assert_eq!(ctx.get_flag("path").as_deref(), Some("/data"));
+        assert_eq!(ctx.get_flag("bind").as_deref(), Some("0.0.0.0:6380"));
         assert_eq!(ctx.get_flag("nonexistent"), None);
-    }
-
-    #[test]
-    fn test_has_flag() {
-        let mut ctx = CliContext::new();
-        ctx.flags.insert("verbose".to_string(), "true".to_string());
-        ctx.flags.insert("quiet".to_string(), "".to_string());
-
-        assert!(ctx.has_flag("verbose"));
-        assert!(ctx.has_flag("quiet"));
-        assert!(!ctx.has_flag("nonexistent"));
-    }
-
-    #[test]
-    fn test_get_flag_or() {
-        let mut ctx = CliContext::new();
-        ctx.flags.insert("path".to_string(), "/data".to_string());
-
         assert_eq!(ctx.get_flag_or("path", "/default"), "/data");
-        assert_eq!(ctx.get_flag_or("bind", "0.0.0.0:6380"), "0.0.0.0:6380");
+        assert_eq!(ctx.get_flag_or("missing", "0.0.0.0:6380"), "0.0.0.0:6380");
+
+        let flags_ctx = ctx_with_flags(&[("verbose", "true"), ("quiet", "")]);
+        assert!(flags_ctx.has_flag("verbose") && flags_ctx.has_flag("quiet") && !flags_ctx.has_flag("nonexistent"));
     }
 
     #[test]
-    fn test_domain_only() {
-        let mut ctx = CliContext::new();
-        assert_eq!(ctx.domain_only(), None);
-
-        ctx.domain = Some("server".to_string());
-        assert_eq!(ctx.domain_only(), Some("server"));
-    }
-
-    #[test]
-    fn test_get_output_format_default() {
-        let ctx = CliContext::new();
-        let format = ctx.get_output_format();
-        assert_eq!(format, OutputFormat::default());
-    }
-
-    #[test]
-    fn test_get_output_format_from_output_flag() {
-        let mut ctx = CliContext::new();
-        ctx.flags.insert("output".to_string(), "json".to_string());
-        let format = ctx.get_output_format();
-        assert_eq!(format, OutputFormat::Json);
-    }
-
-    #[test]
-    fn test_get_output_format_from_o_flag() {
-        let mut ctx = CliContext::new();
-        ctx.flags.insert("o".to_string(), "json".to_string());
-        let format = ctx.get_output_format();
-        assert_eq!(format, OutputFormat::Json);
-    }
-
-    #[test]
-    fn test_get_output_format_from_format_flag() {
-        let mut ctx = CliContext::new();
-        ctx.flags.insert("format".to_string(), "json".to_string());
-        let format = ctx.get_output_format();
-        assert_eq!(format, OutputFormat::Json);
-    }
-
-    #[test]
-    fn test_get_output_format_from_json_flag() {
-        let mut ctx = CliContext::new();
-        ctx.flags.insert("json".to_string(), "true".to_string());
-        let format = ctx.get_output_format();
-        assert_eq!(format, OutputFormat::Json);
-    }
-
-    #[test]
-    fn test_wants_json_from_short_flag() {
-        let mut ctx = CliContext::new();
-        ctx.flags.insert("j".to_string(), "true".to_string());
-        assert!(ctx.wants_json());
-        assert_eq!(ctx.get_output_format(), OutputFormat::Json);
-    }
-
-    #[test]
-    fn test_wants_machine_output_from_yaml_flag() {
-        let mut ctx = CliContext::new();
-        ctx.flags.insert("output".to_string(), "yaml".to_string());
-        assert!(ctx.wants_machine_output());
-    }
-
-    #[test]
-    fn test_get_output_format_priority() {
-        let mut ctx = CliContext::new();
-        // --output has priority over -o and --format
-        ctx.flags.insert("output".to_string(), "json".to_string());
-        ctx.flags.insert("o".to_string(), "text".to_string());
-        ctx.flags.insert("format".to_string(), "csv".to_string());
-        let format = ctx.get_output_format();
-        assert_eq!(format, OutputFormat::Json);
-    }
-
-    #[test]
-    fn test_cli_context_with_full_command() {
-        let mut ctx = CliContext::new();
-        ctx.raw = vec![
-            "server".to_string(),
-            "--path".to_string(),
-            "/data".to_string(),
-            "--bind".to_string(),
-            "0.0.0.0:6380".to_string(),
-        ];
-        ctx.domain = Some("server".to_string());
-        ctx.flags.insert("path".to_string(), "/data".to_string());
-        ctx.flags
-            .insert("bind".to_string(), "0.0.0.0:6380".to_string());
+    fn cli_context_full_command_args_and_clone() {
+        let mut ctx = ctx_with_flags(&[("path", "/data"), ("bind", "0.0.0.0:6380")]);
+        ctx.raw = ["server", "--path", "/data", "--bind", "0.0.0.0:6380"]
+            .map(str::to_string)
+            .to_vec();
+        ctx.domain = Some("server".into());
+        ctx.args = ["arg1", "arg2", "arg3"].map(str::to_string).to_vec();
 
         assert_eq!(ctx.domain_only(), Some("server"));
-        assert_eq!(ctx.get_flag("path"), Some("/data".to_string()));
+        assert_eq!(ctx.get_flag("path").as_deref(), Some("/data"));
         assert_eq!(ctx.get_flag_or("bind", "localhost:6380"), "0.0.0.0:6380");
-        assert!(ctx.has_flag("path"));
-        assert!(!ctx.has_flag("verbose"));
+        assert!(ctx.has_flag("path") && !ctx.has_flag("verbose"));
+        assert_eq!(ctx.args, ["arg1", "arg2", "arg3"]);
+
+        let cloned = ctx.clone();
+        assert_eq!(cloned.domain, ctx.domain);
+        assert_eq!(cloned.get_flag("bind"), ctx.get_flag("bind"));
     }
 
     #[test]
-    fn test_cli_context_with_args() {
-        let mut ctx = CliContext::new();
-        ctx.args = vec!["arg1".to_string(), "arg2".to_string(), "arg3".to_string()];
+    fn output_format_resolution_and_conversions() {
+        assert_eq!(CliContext::new().get_output_format(), OutputFormat::default());
 
-        assert_eq!(ctx.args.len(), 3);
-        assert_eq!(ctx.args[0], "arg1");
-        assert_eq!(ctx.args[1], "arg2");
-        assert_eq!(ctx.args[2], "arg3");
-    }
+        for (flags, expected, machine) in [
+            (&[("output", "json")][..], OutputFormat::Json, true),
+            (&[("o", "json")][..], OutputFormat::Json, true),
+            (&[("format", "json")][..], OutputFormat::Json, true),
+            (&[("json", "true")][..], OutputFormat::Json, true),
+            (&[("j", "true")][..], OutputFormat::Json, true),
+            (&[("output", "yaml")][..], OutputFormat::Yaml, true),
+            (&[("output", "json"), ("o", "text"), ("format", "csv")][..], OutputFormat::Json, true),
+        ] {
+            let ctx = ctx_with_flags(flags);
+            assert_eq!(ctx.get_output_format(), expected, "flags={flags:?}");
+            assert_eq!(ctx.wants_machine_output(), machine, "flags={flags:?}");
+        }
+        assert!(ctx_with_flags(&[("j", "true")]).wants_json());
 
-    #[test]
-    fn test_cli_context_clone() {
-        let mut ctx = CliContext::new();
-        ctx.domain = Some("server".to_string());
-        ctx.flags
-            .insert("bind".to_string(), "0.0.0.0:6380".to_string());
-
-        let ctx2 = ctx.clone();
-        assert_eq!(ctx2.domain, ctx.domain);
-        assert_eq!(ctx2.get_flag("bind"), ctx.get_flag("bind"));
-    }
-
-    #[test]
-    fn test_cli_context_debug() {
-        let ctx = CliContext::new();
-        let debug_str = format!("{:?}", ctx);
-        assert!(debug_str.contains("CliContext"));
-        assert!(debug_str.contains("raw"));
-        assert!(debug_str.contains("domain"));
-    }
-
-    #[test]
-    fn test_output_format_from_str() {
-        assert_eq!(OutputFormat::from_str("json"), Some(OutputFormat::Json));
-        assert_eq!(OutputFormat::from_str("JSON"), Some(OutputFormat::Json));
-        assert_eq!(OutputFormat::from_str("yaml"), Some(OutputFormat::Yaml));
-        assert_eq!(OutputFormat::from_str("yml"), Some(OutputFormat::Yaml));
-        assert_eq!(OutputFormat::from_str("human"), Some(OutputFormat::Human));
-        assert_eq!(OutputFormat::from_str("text"), Some(OutputFormat::Human));
-        assert_eq!(OutputFormat::from_str("xml"), None);
-    }
-
-    #[test]
-    fn test_output_format_as_str() {
+        for (raw, expected) in [
+            ("json", Some(OutputFormat::Json)),
+            ("JSON", Some(OutputFormat::Json)),
+            ("yaml", Some(OutputFormat::Yaml)),
+            ("yml", Some(OutputFormat::Yaml)),
+            ("human", Some(OutputFormat::Human)),
+            ("text", Some(OutputFormat::Human)),
+            ("xml", None),
+        ] {
+            assert_eq!(OutputFormat::from_str(raw), expected, "raw={raw}");
+        }
         assert_eq!(OutputFormat::Human.as_str(), "human");
         assert_eq!(OutputFormat::Json.as_str(), "json");
         assert_eq!(OutputFormat::Yaml.as_str(), "yaml");

@@ -31,59 +31,11 @@
 //! ));
 //! ```
 
-use super::{BackendError, RemoteBackend};
-use reddb_types::encoding::base64_encode;
-use std::fs;
+use super::{
+    post_json_bearer, read_snapshot_for_upload, snapshot_table_ddl, write_base64_snapshot,
+    BackendError, RemoteBackend,
+};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-// ---------------------------------------------------------------------------
-// Base64 encode / decode
-// ---------------------------------------------------------------------------
-
-fn base64_decode(input: &str) -> Result<Vec<u8>, BackendError> {
-    let input = input.trim_end_matches('=');
-    let mut buf = Vec::with_capacity(input.len() * 3 / 4);
-
-    let lookup = |c: u8| -> Result<u32, BackendError> {
-        match c {
-            b'A'..=b'Z' => Ok((c - b'A') as u32),
-            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err(BackendError::Internal(format!(
-                "invalid base64 character: {}",
-                c as char,
-            ))),
-        }
-    };
-
-    let bytes: Vec<u8> = input.bytes().collect();
-    let chunks = bytes.chunks(4);
-
-    for chunk in chunks {
-        let vals: Vec<u32> = chunk
-            .iter()
-            .map(|&b| lookup(b))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let n = vals
-            .iter()
-            .enumerate()
-            .fold(0u32, |acc, (i, &v)| acc | (v << (6 * (3 - i))));
-
-        buf.push((n >> 16) as u8);
-        if vals.len() > 2 {
-            buf.push((n >> 8) as u8);
-        }
-        if vals.len() > 3 {
-            buf.push(n as u8);
-        }
-    }
-
-    Ok(buf)
-}
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -144,61 +96,22 @@ impl TursoBackend {
     /// Execute a pipeline request via curl. Returns the raw JSON response body.
     fn exec_pipeline(&self, json_body: &str) -> Result<String, BackendError> {
         let url = self.pipeline_url();
-
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sf")
-            .arg("-X")
-            .arg("POST")
-            .arg("-H")
-            .arg(format!("Authorization: Bearer {}", self.config.auth_token))
-            .arg("-H")
-            .arg("Content-Type: application/json")
-            .arg("-d")
-            .arg(json_body)
-            .arg(&url);
-
-        let output = cmd
-            .output()
-            .map_err(|e| BackendError::Transport(format!("curl not available: {e}")))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let code = output.status.code().unwrap_or(-1);
-
-            if code == 22 {
-                return Err(BackendError::Auth(format!(
-                    "turso HTTP error (exit {code}): {stderr}"
-                )));
-            }
-
-            return Err(BackendError::Transport(format!(
-                "turso pipeline failed (exit {code}): {stderr}"
-            )));
-        }
-
-        String::from_utf8(output.stdout)
-            .map_err(|e| BackendError::Internal(format!("turso response is not valid UTF-8: {e}")))
+        post_json_bearer("turso", "pipeline", &url, &self.config.auth_token, json_body)
     }
 
     /// Ensure the snapshot table exists.
     fn ensure_table(&self) -> Result<(), BackendError> {
-        let sql = format!(
-            "CREATE TABLE IF NOT EXISTS {} (key TEXT PRIMARY KEY, data BLOB, size INTEGER, updated_at INTEGER)",
-            self.config.table_name
-        );
-        let body = format!(r#"{{"requests":[{{"type":"execute","stmt":{{"sql":"{sql}"}}}}]}}"#,);
+        let sql = snapshot_table_ddl(&self.config.table_name);
+        let body = format!(r#"{{"requests":[{{"type":"execute","stmt":{{"sql":"{sql}"}}}}]}}"#);
         self.exec_pipeline(&body)?;
         Ok(())
     }
 
     /// Build a pipeline request body with a parameterised statement.
     fn build_stmt(sql: &str, args: &[&str]) -> String {
-        let args_json: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-        let args_str = args_json.join(",");
-
         format!(
-            r#"{{"requests":[{{"type":"execute","stmt":{{"sql":"{}","args":[{}]}}}}]}}"#,
-            sql, args_str
+            r#"{{"requests":[{{"type":"execute","stmt":{{"sql":"{sql}","args":[{}]}}}}]}}"#,
+            args.join(",")
         )
     }
 
@@ -329,9 +242,7 @@ impl RemoteBackend for TursoBackend {
 
         match Self::extract_first_blob(&response)? {
             Some(b64_data) => {
-                let bytes = base64_decode(&b64_data)?;
-                fs::write(local_path, &bytes)
-                    .map_err(|e| BackendError::Transport(format!("write local file: {e}")))?;
+                write_base64_snapshot(local_path, &b64_data)?;
                 Ok(true)
             }
             None => Ok(false),
@@ -340,17 +251,7 @@ impl RemoteBackend for TursoBackend {
 
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         self.ensure_table()?;
-
-        let data = fs::read(local_path)
-            .map_err(|e| BackendError::Transport(format!("read local file: {e}")))?;
-
-        let b64_data = base64_encode(&data);
-        let size = data.len();
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| BackendError::Internal(format!("clock error: {e}")))?
-            .as_secs();
+        let (b64_data, size, now) = read_snapshot_for_upload(local_path)?;
 
         let sql = format!(
             "INSERT OR REPLACE INTO {} (key, data, size, updated_at) VALUES (?, ?, ?, ?)",
@@ -359,10 +260,10 @@ impl RemoteBackend for TursoBackend {
         let body = Self::build_stmt(
             &sql,
             &[
-                &format!(r#"{{"type":"text","value":"{}"}}"#, remote_key),
-                &format!(r#"{{"type":"blob","base64":"{}"}}"#, b64_data),
-                &format!(r#"{{"type":"integer","value":"{}"}}"#, size),
-                &format!(r#"{{"type":"integer","value":"{}"}}"#, now),
+                &format!(r#"{{"type":"text","value":"{remote_key}"}}"#),
+                &format!(r#"{{"type":"blob","base64":"{b64_data}"}}"#),
+                &format!(r#"{{"type":"integer","value":"{size}"}}"#),
+                &format!(r#"{{"type":"integer","value":"{now}"}}"#),
             ],
         );
 
@@ -426,125 +327,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_base64_encode_empty() {
-        assert_eq!(base64_encode(b""), "");
-    }
-
-    #[test]
-    fn test_base64_encode_hello() {
-        assert_eq!(base64_encode(b"Hello"), "SGVsbG8=");
-    }
-
-    #[test]
-    fn test_base64_encode_hello_world() {
-        assert_eq!(base64_encode(b"Hello, World!"), "SGVsbG8sIFdvcmxkIQ==");
-    }
-
-    #[test]
-    fn test_base64_roundtrip() {
-        let data = b"RedDB snapshot data with binary \x00\xff\x80 content";
-        let encoded = base64_encode(data);
-        let decoded = base64_decode(&encoded).unwrap();
-        assert_eq!(decoded, data);
-    }
-
-    #[test]
-    fn test_base64_roundtrip_all_lengths() {
-        // Test padding for lengths 0..=5
-        for len in 0..=5 {
-            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
-            let encoded = base64_encode(&data);
-            let decoded = base64_decode(&encoded).unwrap();
-            assert_eq!(decoded, data, "roundtrip failed for len={len}");
-        }
-    }
-
-    #[test]
-    fn test_base64_decode_invalid_char() {
-        assert!(base64_decode("SGVs!!8=").is_err());
-    }
-
-    #[test]
-    fn test_turso_config_new() {
+    fn test_turso_config_urls_and_name() {
         let config = TursoConfig::new("https://mydb.turso.io", "tok123");
         assert_eq!(config.url, "https://mydb.turso.io");
         assert_eq!(config.auth_token, "tok123");
         assert_eq!(config.table_name, "reddb_snapshots");
-    }
-
-    #[test]
-    fn test_turso_config_with_table() {
-        let config =
-            TursoConfig::new("https://mydb.turso.io", "tok123").with_table("custom_snapshots");
-        assert_eq!(config.table_name, "custom_snapshots");
-    }
-
-    #[test]
-    fn test_pipeline_url() {
-        let backend = TursoBackend::new(TursoConfig::new("https://mydb-myorg.turso.io", "tok"));
         assert_eq!(
-            backend.pipeline_url(),
-            "https://mydb-myorg.turso.io/v2/pipeline"
+            TursoConfig::new("https://mydb.turso.io", "tok123")
+                .with_table("custom_snapshots")
+                .table_name,
+            "custom_snapshots"
+        );
+        for url in ["https://mydb-myorg.turso.io", "https://mydb-myorg.turso.io/"] {
+            let backend = TursoBackend::new(TursoConfig::new(url, "tok"));
+            assert_eq!(
+                backend.pipeline_url(),
+                "https://mydb-myorg.turso.io/v2/pipeline"
+            );
+            assert_eq!(backend.name(), "turso");
+        }
+    }
+
+    #[test]
+    fn test_extract_blob_and_integer() {
+        let row_resp = |col: &str, rows: &str| {
+            format!(
+                r#"{{"results":[{{"type":"ok","response":{{"type":"execute","result":{{"cols":[{{"name":"{col}"}}],"rows":[{rows}],"affected_row_count":0}}}}}}]}}"#
+            )
+        };
+        assert_eq!(
+            TursoBackend::extract_first_blob(&row_resp(
+                "data",
+                r#"[{"type":"blob","base64":"SGVsbG8="}]"#
+            ))
+            .unwrap(),
+            Some("SGVsbG8=".into())
+        );
+        assert_eq!(
+            TursoBackend::extract_first_blob(&row_resp("data", "")).unwrap(),
+            None
+        );
+        assert_eq!(
+            TursoBackend::extract_first_integer(&row_resp(
+                "1",
+                r#"[{"type":"integer","value":"1"}]"#
+            ))
+            .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            TursoBackend::extract_first_integer(&row_resp("1", "")).unwrap(),
+            None
         );
     }
 
     #[test]
-    fn test_pipeline_url_trailing_slash() {
-        let backend = TursoBackend::new(TursoConfig::new("https://mydb-myorg.turso.io/", "tok"));
-        assert_eq!(
-            backend.pipeline_url(),
-            "https://mydb-myorg.turso.io/v2/pipeline"
-        );
-    }
-
-    #[test]
-    fn test_extract_first_blob_with_data() {
-        let response = r#"{"results":[{"type":"ok","response":{"type":"execute","result":{"cols":[{"name":"data"}],"rows":[[{"type":"blob","base64":"SGVsbG8="}]],"affected_row_count":0}}}]}"#;
-        let result = TursoBackend::extract_first_blob(response).unwrap();
-        assert_eq!(result, Some("SGVsbG8=".into()));
-    }
-
-    #[test]
-    fn test_extract_first_blob_empty_rows() {
-        let response = r#"{"results":[{"type":"ok","response":{"type":"execute","result":{"cols":[{"name":"data"}],"rows":[],"affected_row_count":0}}}]}"#;
-        let result = TursoBackend::extract_first_blob(response).unwrap();
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_extract_first_integer() {
-        let response = r#"{"results":[{"type":"ok","response":{"type":"execute","result":{"cols":[{"name":"1"}],"rows":[[{"type":"integer","value":"1"}]],"affected_row_count":0}}}]}"#;
-        let result = TursoBackend::extract_first_integer(response).unwrap();
-        assert_eq!(result, Some(1));
-    }
-
-    #[test]
-    fn test_extract_first_integer_empty() {
-        let response = r#"{"results":[{"type":"ok","response":{"type":"execute","result":{"cols":[{"name":"1"}],"rows":[],"affected_row_count":0}}}]}"#;
-        let result = TursoBackend::extract_first_integer(response).unwrap();
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_build_stmt_no_args() {
-        let stmt = TursoBackend::build_stmt("SELECT 1", &[]);
-        assert!(stmt.contains("\"sql\":\"SELECT 1\""));
-        assert!(stmt.contains("\"args\":[]"));
-    }
-
-    #[test]
-    fn test_build_stmt_with_args() {
-        let stmt = TursoBackend::build_stmt(
+    fn test_build_stmt_variants() {
+        let no_args = TursoBackend::build_stmt("SELECT 1", &[]);
+        assert!(no_args.contains("\"sql\":\"SELECT 1\""));
+        assert!(no_args.contains("\"args\":[]"));
+        let with_args = TursoBackend::build_stmt(
             "SELECT data FROM t WHERE key = ?",
             &[r#"{"type":"text","value":"mykey"}"#],
         );
-        assert!(stmt.contains("\"sql\":\"SELECT data FROM t WHERE key = ?\""));
-        assert!(stmt.contains(r#"{"type":"text","value":"mykey"}"#));
-    }
-
-    #[test]
-    fn test_backend_name() {
-        let backend = TursoBackend::new(TursoConfig::new("https://x.turso.io", "t"));
-        assert_eq!(backend.name(), "turso");
+        assert!(with_args.contains("\"sql\":\"SELECT data FROM t WHERE key = ?\""));
+        assert!(with_args.contains(r#"{"type":"text","value":"mykey"}"#));
     }
 }

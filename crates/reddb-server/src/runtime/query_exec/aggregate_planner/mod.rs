@@ -42,6 +42,7 @@ mod accumulator;
 mod ast;
 mod integer_counts;
 mod planner;
+#[cfg(test)]
 mod scan;
 
 #[cfg(test)]
@@ -49,6 +50,7 @@ mod tests;
 
 pub use ast::{AggregateExpr, AggregateOp, AggregateQueryAst, PlanError};
 pub use planner::AggregateQueryPlanner;
+#[cfg(test)]
 pub use scan::{AggregateRow, AggregateRowStream, ScanIterator, ScanRow};
 
 #[cfg(test)]

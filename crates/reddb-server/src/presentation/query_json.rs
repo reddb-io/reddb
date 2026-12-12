@@ -1,4 +1,5 @@
-use crate::json::{Map, Value as JsonValue};
+use super::{json_array, json_obj};
+use crate::json::Value as JsonValue;
 use crate::runtime::RuntimeIvfSearchResult;
 use crate::storage::unified::devx::SimilarResult;
 use crate::storage::unified::dsl::QueryResult as DslQueryResult;
@@ -15,180 +16,70 @@ pub(crate) fn similar_results_json<F>(
 where
     F: Fn(&UnifiedEntity) -> JsonValue,
 {
-    let mut object = Map::new();
-    object.insert(
-        "collection".to_string(),
-        JsonValue::String(collection.to_string()),
-    );
-    object.insert("k".to_string(), JsonValue::Number(k as f64));
-    object.insert("min_score".to_string(), JsonValue::Number(min_score as f64));
-    object.insert(
-        "results".to_string(),
-        JsonValue::Array(
-            results
-                .iter()
-                .map(|result| {
-                    let mut item = Map::new();
-                    let (entity_type, capabilities) = entity_capability_profile(&result.entity);
-                    item.insert(
-                        "entity_id".to_string(),
-                        JsonValue::Number(result.entity_id.raw() as f64),
-                    );
-                    item.insert(
-                        "rid".to_string(),
-                        JsonValue::Number(result.entity_id.raw() as f64),
-                    );
-                    item.insert("score".to_string(), JsonValue::Number(result.score as f64));
-                    item.insert("_score".to_string(), JsonValue::Number(result.score as f64));
-                    item.insert(
-                        "final_score".to_string(),
-                        JsonValue::Number(result.score as f64),
-                    );
-                    item.insert(
-                        "distance".to_string(),
-                        JsonValue::Number(result.distance as f64),
-                    );
-                    item.insert(
-                        "_distance".to_string(),
-                        JsonValue::Number(result.distance as f64),
-                    );
-                    item.insert(
-                        "vector_distance".to_string(),
-                        JsonValue::Number(result.distance as f64),
-                    );
-                    item.insert(
-                        "red_collection".to_string(),
-                        JsonValue::String(collection.to_string()),
-                    );
-                    item.insert(
-                        "red_kind".to_string(),
-                        JsonValue::String("vector".to_string()),
-                    );
-                    item.insert(
-                        "red_entity_type".to_string(),
-                        JsonValue::String(entity_type),
-                    );
-                    item.insert(
-                        "red_capabilities".to_string(),
-                        JsonValue::String(capabilities),
-                    );
-                    item.insert("entity".to_string(), entity_to_json(&result.entity));
-                    JsonValue::Object(item)
-                })
-                .collect(),
-        ),
-    );
-    JsonValue::Object(object)
+    json_obj! {
+        "collection": collection,
+        "k": k,
+        "min_score": min_score,
+        "results": json_array(results, |result| {
+            let (entity_type, capabilities) = entity_capability_profile(&result.entity);
+            let id = result.entity_id.raw();
+            json_obj! {
+                "entity_id": id,
+                "rid": id,
+                "score": result.score,
+                "_score": result.score,
+                "final_score": result.score,
+                "distance": result.distance,
+                "_distance": result.distance,
+                "vector_distance": result.distance,
+                "red_collection": collection,
+                "red_kind": "vector",
+                "red_entity_type": entity_type,
+                "red_capabilities": capabilities,
+                "entity": entity_to_json(&result.entity),
+            }
+        }),
+    }
 }
 
 pub(crate) fn runtime_ivf_json<F>(result: &RuntimeIvfSearchResult, entity_to_json: F) -> JsonValue
 where
     F: Fn(&UnifiedEntity) -> JsonValue,
 {
-    let mut stats = Map::new();
-    stats.insert(
-        "total_vectors".to_string(),
-        JsonValue::Number(result.stats.total_vectors as f64),
-    );
-    stats.insert(
-        "n_lists".to_string(),
-        JsonValue::Number(result.stats.n_lists as f64),
-    );
-    stats.insert(
-        "non_empty_lists".to_string(),
-        JsonValue::Number(result.stats.non_empty_lists as f64),
-    );
-    stats.insert(
-        "avg_list_size".to_string(),
-        JsonValue::Number(result.stats.avg_list_size),
-    );
-    stats.insert(
-        "max_list_size".to_string(),
-        JsonValue::Number(result.stats.max_list_size as f64),
-    );
-    stats.insert(
-        "min_list_size".to_string(),
-        JsonValue::Number(result.stats.min_list_size as f64),
-    );
-    stats.insert(
-        "dimension".to_string(),
-        JsonValue::Number(result.stats.dimension as f64),
-    );
-    stats.insert("trained".to_string(), JsonValue::Bool(result.stats.trained));
-
-    let mut object = Map::new();
-    object.insert(
-        "collection".to_string(),
-        JsonValue::String(result.collection.clone()),
-    );
-    object.insert("k".to_string(), JsonValue::Number(result.k as f64));
-    object.insert(
-        "n_lists".to_string(),
-        JsonValue::Number(result.n_lists as f64),
-    );
-    object.insert(
-        "n_probes".to_string(),
-        JsonValue::Number(result.n_probes as f64),
-    );
-    object.insert("stats".to_string(), JsonValue::Object(stats));
-    object.insert(
-        "matches".to_string(),
-        JsonValue::Array(
-            result
-                .matches
-                .iter()
-                .map(|item| {
-                    let mut entry = Map::new();
-                    let score = 1.0 / (1.0 + item.distance);
-                    entry.insert(
-                        "entity_id".to_string(),
-                        JsonValue::Number(item.entity_id as f64),
-                    );
-                    entry.insert("rid".to_string(), JsonValue::Number(item.entity_id as f64));
-                    entry.insert(
-                        "distance".to_string(),
-                        JsonValue::Number(item.distance as f64),
-                    );
-                    entry.insert(
-                        "_distance".to_string(),
-                        JsonValue::Number(item.distance as f64),
-                    );
-                    entry.insert(
-                        "vector_distance".to_string(),
-                        JsonValue::Number(item.distance as f64),
-                    );
-                    entry.insert("_score".to_string(), JsonValue::Number(score as f64));
-                    entry.insert("score".to_string(), JsonValue::Number(score as f64));
-                    entry.insert("final_score".to_string(), JsonValue::Number(score as f64));
-                    entry.insert(
-                        "red_collection".to_string(),
-                        JsonValue::String(result.collection.clone()),
-                    );
-                    entry.insert(
-                        "red_kind".to_string(),
-                        JsonValue::String("vector".to_string()),
-                    );
-                    entry.insert(
-                        "red_entity_type".to_string(),
-                        JsonValue::String("vector".to_string()),
-                    );
-                    entry.insert(
-                        "red_capabilities".to_string(),
-                        JsonValue::String("vector,similarity,embedding".to_string()),
-                    );
-                    entry.insert(
-                        "entity".to_string(),
-                        match &item.entity {
-                            Some(entity) => entity_to_json(entity),
-                            None => JsonValue::Null,
-                        },
-                    );
-                    JsonValue::Object(entry)
-                })
-                .collect(),
-        ),
-    );
-    JsonValue::Object(object)
+    json_obj! {
+        "collection": &result.collection,
+        "k": result.k,
+        "n_lists": result.n_lists,
+        "n_probes": result.n_probes,
+        "stats": json_obj! {
+            "total_vectors": result.stats.total_vectors,
+            "n_lists": result.stats.n_lists,
+            "non_empty_lists": result.stats.non_empty_lists,
+            "avg_list_size": result.stats.avg_list_size,
+            "max_list_size": result.stats.max_list_size,
+            "min_list_size": result.stats.min_list_size,
+            "dimension": result.stats.dimension,
+            "trained": result.stats.trained,
+        },
+        "matches": json_array(&result.matches, |item| {
+            let score = 1.0 / (1.0 + item.distance);
+            json_obj! {
+                "entity_id": item.entity_id,
+                "rid": item.entity_id,
+                "distance": item.distance,
+                "_distance": item.distance,
+                "vector_distance": item.distance,
+                "_score": score,
+                "score": score,
+                "final_score": score,
+                "red_collection": &result.collection,
+                "red_kind": "vector",
+                "red_entity_type": "vector",
+                "red_capabilities": "vector,similarity,embedding",
+                "entity": item.entity.as_ref().map(&entity_to_json),
+            }
+        }),
+    }
 }
 
 pub(crate) fn dsl_query_result_json<F>(
@@ -217,25 +108,13 @@ where
             .then_with(|| left.entity.id.raw().cmp(&right.entity.id.raw()))
     });
 
-    let mut object = Map::new();
-    object.insert(
-        "matches".to_string(),
-        JsonValue::Array(matches.into_iter().map(scored_match_to_json).collect()),
-    );
-    object.insert(
-        "scanned".to_string(),
-        JsonValue::Number(result.scanned as f64),
-    );
-    object.insert(
-        "execution_time_us".to_string(),
-        JsonValue::Number(result.execution_time_us as f64),
-    );
-    object.insert(
-        "explanation".to_string(),
-        JsonValue::String(result.explanation.clone()),
-    );
-    object.insert("selection".to_string(), selection);
-    JsonValue::Object(object)
+    json_obj! {
+        "matches": matches.into_iter().map(scored_match_to_json).collect::<Vec<_>>(),
+        "scanned": result.scanned,
+        "execution_time_us": result.execution_time_us,
+        "explanation": &result.explanation,
+        "selection": selection,
+    }
 }
 
 pub(crate) fn scored_match_json<F>(item: &ScoredMatch, entity_to_json: F) -> JsonValue
@@ -251,83 +130,31 @@ where
     let distance = item
         .components
         .vector_similarity
-        .and_then(|value| (value.is_finite()).then_some((1.0 - value).max(0.0)));
+        .and_then(|value| value.is_finite().then_some((1.0 - value).max(0.0)));
+    let id = item.entity.logical_id().raw();
 
-    let mut object = Map::new();
-    object.insert("entity".to_string(), entity_to_json(&item.entity));
-    object.insert("score".to_string(), JsonValue::Number(item.score as f64));
-    object.insert("final_score".to_string(), JsonValue::Number(score as f64));
-    object.insert("_score".to_string(), JsonValue::Number(score as f64));
-    object.insert(
-        "entity_id".to_string(),
-        JsonValue::Number(item.entity.logical_id().raw() as f64),
-    );
-    object.insert(
-        "rid".to_string(),
-        JsonValue::Number(item.entity.logical_id().raw() as f64),
-    );
-    object.insert(
-        "red_collection".to_string(),
-        JsonValue::String(item.entity.kind.collection().to_string()),
-    );
-    object.insert(
-        "red_kind".to_string(),
-        JsonValue::String(item.entity.kind.storage_type().to_string()),
-    );
-    object.insert(
-        "red_entity_type".to_string(),
-        JsonValue::String(entity_type),
-    );
-    object.insert(
-        "red_capabilities".to_string(),
-        JsonValue::String(capabilities),
-    );
-    object.insert(
-        "created_at".to_string(),
-        JsonValue::Number(item.entity.created_at as f64),
-    );
-    object.insert(
-        "updated_at".to_string(),
-        JsonValue::Number(item.entity.updated_at as f64),
-    );
-    object.insert(
-        "red_sequence_id".to_string(),
-        JsonValue::Number(item.entity.sequence_id as f64),
-    );
-    object.insert(
-        "distance".to_string(),
-        distance
-            .map(|value| JsonValue::Number(value as f64))
-            .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "_distance".to_string(),
-        distance
-            .map(|value| JsonValue::Number(value as f64))
-            .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "vector_distance".to_string(),
-        distance
-            .map(|value| JsonValue::Number(value as f64))
-            .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "components".to_string(),
-        match_components_json(&item.components),
-    );
-    object.insert(
-        "path".to_string(),
-        match &item.path {
-            Some(path) => JsonValue::Array(
-                path.iter()
-                    .map(|id| JsonValue::Number(id.raw() as f64))
-                    .collect(),
-            ),
-            None => JsonValue::Null,
-        },
-    );
-    JsonValue::Object(object)
+    json_obj! {
+        "entity": entity_to_json(&item.entity),
+        "score": item.score,
+        "final_score": score,
+        "_score": score,
+        "entity_id": id,
+        "rid": id,
+        "red_collection": item.entity.kind.collection(),
+        "red_kind": item.entity.kind.storage_type(),
+        "red_entity_type": entity_type,
+        "red_capabilities": capabilities,
+        "created_at": item.entity.created_at,
+        "updated_at": item.entity.updated_at,
+        "red_sequence_id": item.entity.sequence_id,
+        "distance": distance,
+        "_distance": distance,
+        "vector_distance": distance,
+        "components": match_components_json(&item.components),
+        "path": item.path.as_ref().map(|path| {
+            JsonValue::Array(path.iter().map(|id| JsonValue::Number(id.raw() as f64)).collect())
+        }),
+    }
 }
 
 fn entity_capability_profile(entity: &UnifiedEntity) -> (String, String) {
@@ -389,267 +216,108 @@ fn value_is_document_like(value: &reddb_types::Value) -> bool {
 }
 
 pub(crate) fn match_components_json(components: &MatchComponents) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "vector_similarity".to_string(),
-        match components.vector_similarity {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "text_relevance".to_string(),
-        match components.text_relevance {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "graph_match".to_string(),
-        match components.graph_match {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "structured_match".to_string(),
-        match components.structured_match {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "filter_match".to_string(),
-        JsonValue::Bool(components.filter_match),
-    );
-    object.insert(
-        "hop_distance".to_string(),
-        match components.hop_distance {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "final_score".to_string(),
-        match components.final_score {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    JsonValue::Object(object)
+    json_obj! {
+        "vector_similarity": components.vector_similarity,
+        "text_relevance": components.text_relevance,
+        "graph_match": components.graph_match,
+        "structured_match": components.structured_match,
+        "filter_match": components.filter_match,
+        "hop_distance": components.hop_distance,
+        "final_score": components.final_score,
+    }
 }
 
 pub(crate) fn context_search_result_json(
     result: &crate::runtime::ContextSearchResult,
 ) -> JsonValue {
     use crate::runtime::{
-        ContextConnection, ContextConnectionType, ContextEntity, ContextSearchResult,
-        ContextSummary, DiscoveryMethod,
+        ContextConnection, ContextConnectionType, ContextEntity, DiscoveryMethod,
     };
 
     fn entity_item_json(item: &ContextEntity) -> JsonValue {
         let (entity_type, capabilities) =
             crate::runtime::record_search_helpers::entity_type_and_capabilities(&item.entity);
-
-        let mut obj = Map::new();
-        obj.insert(
-            "entity".to_string(),
-            crate::presentation::entity_json::entity_json(&item.entity),
-        );
-        obj.insert("score".to_string(), JsonValue::Number(item.score as f64));
-        obj.insert(
-            "red_entity_type".to_string(),
-            JsonValue::String(entity_type.to_string()),
-        );
-        obj.insert(
-            "red_capabilities".to_string(),
-            JsonValue::Array(capabilities.into_iter().map(JsonValue::String).collect()),
-        );
-        obj.insert(
-            "discovery".to_string(),
-            match &item.discovery {
-                DiscoveryMethod::Indexed { field } => {
-                    let mut d = Map::new();
-                    d.insert("type".to_string(), JsonValue::String("indexed".to_string()));
-                    d.insert("field".to_string(), JsonValue::String(field.clone()));
-                    JsonValue::Object(d)
-                }
-                DiscoveryMethod::GlobalScan => JsonValue::String("global_scan".to_string()),
-                DiscoveryMethod::CrossReference {
-                    source_id,
-                    ref_type,
-                } => {
-                    let mut d = Map::new();
-                    d.insert(
-                        "type".to_string(),
-                        JsonValue::String("cross_reference".to_string()),
-                    );
-                    d.insert(
-                        "source_id".to_string(),
-                        JsonValue::Number(*source_id as f64),
-                    );
-                    d.insert("ref_type".to_string(), JsonValue::String(ref_type.clone()));
-                    JsonValue::Object(d)
-                }
-                DiscoveryMethod::GraphTraversal {
-                    source_id,
-                    edge_type,
-                    depth,
-                } => {
-                    let mut d = Map::new();
-                    d.insert(
-                        "type".to_string(),
-                        JsonValue::String("graph_traversal".to_string()),
-                    );
-                    d.insert(
-                        "source_id".to_string(),
-                        JsonValue::Number(*source_id as f64),
-                    );
-                    d.insert(
-                        "edge_type".to_string(),
-                        JsonValue::String(edge_type.clone()),
-                    );
-                    d.insert("depth".to_string(), JsonValue::Number(*depth as f64));
-                    JsonValue::Object(d)
-                }
-                DiscoveryMethod::VectorQuery { similarity } => {
-                    let mut d = Map::new();
-                    d.insert(
-                        "type".to_string(),
-                        JsonValue::String("vector_query".to_string()),
-                    );
-                    d.insert(
-                        "similarity".to_string(),
-                        JsonValue::Number(*similarity as f64),
-                    );
-                    JsonValue::Object(d)
-                }
+        let discovery = match &item.discovery {
+            DiscoveryMethod::Indexed { field } => json_obj! { "type": "indexed", "field": field },
+            DiscoveryMethod::GlobalScan => JsonValue::String("global_scan".to_string()),
+            DiscoveryMethod::CrossReference {
+                source_id,
+                ref_type,
+            } => json_obj! {
+                "type": "cross_reference",
+                "source_id": *source_id,
+                "ref_type": ref_type,
             },
-        );
-        obj.insert(
-            "collection".to_string(),
-            JsonValue::String(item.collection.clone()),
-        );
-        JsonValue::Object(obj)
+            DiscoveryMethod::GraphTraversal {
+                source_id,
+                edge_type,
+                depth,
+            } => json_obj! {
+                "type": "graph_traversal",
+                "source_id": *source_id,
+                "edge_type": edge_type,
+                "depth": *depth,
+            },
+            DiscoveryMethod::VectorQuery { similarity } => json_obj! {
+                "type": "vector_query",
+                "similarity": *similarity,
+            },
+        };
+        json_obj! {
+            "entity": crate::presentation::entity_json::entity_json(&item.entity),
+            "score": item.score,
+            "red_entity_type": entity_type,
+            "red_capabilities": capabilities.into_iter().collect::<Vec<_>>(),
+            "discovery": discovery,
+            "collection": &item.collection,
+        }
     }
 
     fn connection_json(conn: &ContextConnection) -> JsonValue {
-        let mut obj = Map::new();
-        obj.insert(
-            "from_id".to_string(),
-            JsonValue::Number(conn.from_id as f64),
-        );
-        obj.insert("to_id".to_string(), JsonValue::Number(conn.to_id as f64));
-        match &conn.connection_type {
+        let mut obj = super::json_map! {
+            "from_id": conn.from_id,
+            "to_id": conn.to_id,
+            "weight": conn.weight,
+        };
+        let (kind, extra_key, extra_val) = match &conn.connection_type {
             ContextConnectionType::CrossRef(ref_type) => {
-                obj.insert(
-                    "type".to_string(),
-                    JsonValue::String("cross_ref".to_string()),
-                );
-                obj.insert("ref_type".to_string(), JsonValue::String(ref_type.clone()));
+                ("cross_ref", "ref_type", JsonValue::String(ref_type.clone()))
             }
-            ContextConnectionType::GraphEdge(edge_type) => {
-                obj.insert(
-                    "type".to_string(),
-                    JsonValue::String("graph_edge".to_string()),
-                );
-                obj.insert(
-                    "edge_type".to_string(),
-                    JsonValue::String(edge_type.clone()),
-                );
-            }
+            ContextConnectionType::GraphEdge(edge_type) => (
+                "graph_edge",
+                "edge_type",
+                JsonValue::String(edge_type.clone()),
+            ),
             ContextConnectionType::VectorSimilarity(sim) => {
-                obj.insert(
-                    "type".to_string(),
-                    JsonValue::String("vector_similarity".to_string()),
-                );
-                obj.insert("similarity".to_string(), JsonValue::Number(*sim as f64));
+                ("vector_similarity", "similarity", JsonValue::Number(*sim as f64))
             }
-        }
-        obj.insert("weight".to_string(), JsonValue::Number(conn.weight as f64));
+        };
+        obj.insert("type".to_string(), JsonValue::String(kind.to_string()));
+        obj.insert(extra_key.to_string(), extra_val);
         JsonValue::Object(obj)
     }
 
-    let mut root = Map::new();
-    root.insert("query".to_string(), JsonValue::String(result.query.clone()));
-    root.insert(
-        "tables".to_string(),
-        JsonValue::Array(result.tables.iter().map(entity_item_json).collect()),
-    );
-
-    let mut graph = Map::new();
-    graph.insert(
-        "nodes".to_string(),
-        JsonValue::Array(result.graph.nodes.iter().map(entity_item_json).collect()),
-    );
-    graph.insert(
-        "edges".to_string(),
-        JsonValue::Array(result.graph.edges.iter().map(entity_item_json).collect()),
-    );
-    root.insert("graph".to_string(), JsonValue::Object(graph));
-
-    root.insert(
-        "vectors".to_string(),
-        JsonValue::Array(result.vectors.iter().map(entity_item_json).collect()),
-    );
-    root.insert(
-        "documents".to_string(),
-        JsonValue::Array(result.documents.iter().map(entity_item_json).collect()),
-    );
-    root.insert(
-        "key_values".to_string(),
-        JsonValue::Array(result.key_values.iter().map(entity_item_json).collect()),
-    );
-    root.insert(
-        "connections".to_string(),
-        JsonValue::Array(result.connections.iter().map(connection_json).collect()),
-    );
-
-    let mut summary = Map::new();
-    summary.insert(
-        "total_entities".to_string(),
-        JsonValue::Number(result.summary.total_entities as f64),
-    );
-    summary.insert(
-        "direct_matches".to_string(),
-        JsonValue::Number(result.summary.direct_matches as f64),
-    );
-    summary.insert(
-        "expanded_via_graph".to_string(),
-        JsonValue::Number(result.summary.expanded_via_graph as f64),
-    );
-    summary.insert(
-        "expanded_via_cross_refs".to_string(),
-        JsonValue::Number(result.summary.expanded_via_cross_refs as f64),
-    );
-    summary.insert(
-        "expanded_via_vector_query".to_string(),
-        JsonValue::Number(result.summary.expanded_via_vector_query as f64),
-    );
-    summary.insert(
-        "collections_searched".to_string(),
-        JsonValue::Number(result.summary.collections_searched as f64),
-    );
-    summary.insert(
-        "execution_time_us".to_string(),
-        JsonValue::Number(result.summary.execution_time_us as f64),
-    );
-    summary.insert(
-        "tiers_used".to_string(),
-        JsonValue::Array(
-            result
-                .summary
-                .tiers_used
-                .iter()
-                .map(|s| JsonValue::String(s.clone()))
-                .collect(),
-        ),
-    );
-    summary.insert(
-        "entities_reindexed".to_string(),
-        JsonValue::Number(result.summary.entities_reindexed as f64),
-    );
-    root.insert("summary".to_string(), JsonValue::Object(summary));
-
-    JsonValue::Object(root)
+    json_obj! {
+        "query": &result.query,
+        "tables": json_array(&result.tables, entity_item_json),
+        "graph": json_obj! {
+            "nodes": json_array(&result.graph.nodes, entity_item_json),
+            "edges": json_array(&result.graph.edges, entity_item_json),
+        },
+        "vectors": json_array(&result.vectors, entity_item_json),
+        "documents": json_array(&result.documents, entity_item_json),
+        "key_values": json_array(&result.key_values, entity_item_json),
+        "connections": json_array(&result.connections, connection_json),
+        "summary": json_obj! {
+            "total_entities": result.summary.total_entities,
+            "direct_matches": result.summary.direct_matches,
+            "expanded_via_graph": result.summary.expanded_via_graph,
+            "expanded_via_cross_refs": result.summary.expanded_via_cross_refs,
+            "expanded_via_vector_query": result.summary.expanded_via_vector_query,
+            "collections_searched": result.summary.collections_searched,
+            "execution_time_us": result.summary.execution_time_us,
+            "tiers_used": &result.summary.tiers_used,
+            "entities_reindexed": result.summary.entities_reindexed,
+        },
+    }
 }

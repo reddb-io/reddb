@@ -1,57 +1,32 @@
 //! Remote WAL archive and physical generation codecs for serverless writers.
-//!
-//! A serverless writer keeps data and WAL on its local disk. The bucket holds
-//! recovery copies only:
-//!
-//! * immutable, numbered **WAL segments** — batches of logical WAL frames
-//!   copied from the local commit WAL, numbered by a monotonic *stream LSN*
-//!   that survives local checkpoints;
-//! * immutable **generations** — checkpoint-consistent copies of every file
-//!   needed to reopen the store, plus the stream LSN they include;
-//! * the CAS-guarded `HEAD.json` naming the current generation and the
-//!   epochs (writer claims) that own each stream LSN range.
-//!
-//! Restore downloads a generation, then replays only the segments after the
-//! generation's stream LSN. Every segment carries a SHA-256 trailer and the
-//! digest of the previous segment so a corrupted, missing, or foreign segment
-//! is detected before the store opens.
 
-use serde_json::{Map as JsonMap, Value as JsonValue};
+use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use sha2::{Digest, Sha256};
 
-use crate::embedded::{RdbFileError, RdbFileResult};
+use super::{invalid, json_req_str, json_req_u64};
+use crate::embedded::RdbFileResult;
 
 pub const SERVERLESS_WAL_SEGMENT_MAGIC: &[u8; 8] = b"RDBWSEG1";
 pub const SERVERLESS_WAL_SEGMENT_VERSION: u16 = 1;
 pub const SERVERLESS_GENERATION_MANIFEST_FORMAT_VERSION: u64 = 1;
 const SEGMENT_HEADER_BYTES: usize = 8 + 2 + 2 + 8 + 8 + 8 + 8 + 1 + 32 + 8;
 const SEGMENT_TRAILER_BYTES: usize = 32;
-/// Hard cap for one archived frame. The local WAL rejects larger frames long
-/// before this; the cap only keeps a corrupted length from allocating.
 const MAX_ARCHIVED_FRAME_BYTES: u32 = 1 << 30;
 
-/// One writer claim's ownership of the archive stream. A claim owns every
-/// stream LSN from `start_lsn` up to the next claim's `start_lsn`. Segments a
-/// stale writer uploads after a successor claimed the head are therefore never
-/// selected by restore, even though their object keys are distinct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerlessWalEpoch {
     pub epoch: u64,
     pub start_lsn: u64,
 }
 
-/// Generation pointer carried by a format-2 `HEAD.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerlessGenerationRef {
     pub manifest_key: String,
-    /// Last stream LSN whose effects the generation's files contain.
     pub wal_lsn: u64,
-    /// Ordered claim history, oldest first.
     pub wal_epochs: Vec<ServerlessWalEpoch>,
 }
 
 impl ServerlessGenerationRef {
-    /// Owner epoch for one stream LSN, or `None` when no claim covers it.
     pub fn owner_of(&self, lsn: u64) -> Option<u64> {
         self.wal_epochs
             .iter()
@@ -60,19 +35,14 @@ impl ServerlessGenerationRef {
             .map(|claim| claim.epoch)
     }
 
-    /// First LSN past the range owned by `epoch`, or `None` when it is the
-    /// current (open-ended) owner.
     pub fn owned_end(&self, epoch: u64) -> Option<u64> {
         let index = self.wal_epochs.iter().position(|e| e.epoch == epoch)?;
         self.wal_epochs.get(index + 1).map(|next| next.start_lsn)
     }
 }
 
-/// Decoded header of one archived WAL segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerlessWalSegmentHeader {
-    /// Version byte of the local WAL file the frames were copied from. Frames
-    /// are only replayable into a WAL file with the same version.
     pub wal_format_version: u8,
     pub epoch: u64,
     pub first_lsn: u64,
@@ -80,8 +50,6 @@ pub struct ServerlessWalSegmentHeader {
     pub prev_sha256: Option<[u8; 32]>,
 }
 
-/// A verified segment: header, raw WAL frames in stream order, and the
-/// segment's own SHA-256 (the value the next segment links to).
 #[derive(Debug, Clone)]
 pub struct ServerlessWalSegment {
     pub header: ServerlessWalSegmentHeader,
@@ -89,10 +57,6 @@ pub struct ServerlessWalSegment {
     pub sha256: [u8; 32],
 }
 
-/// Encode an archived segment. `payload` is the concatenation of
-/// `u32 little-endian length || frame bytes` entries, exactly as the
-/// archive tap accumulates them; `frame_count` must equal the number of
-/// entries and `last_lsn - first_lsn + 1`.
 pub fn encode_serverless_wal_segment(
     header: &ServerlessWalSegmentHeader,
     frame_count: u64,
@@ -102,18 +66,15 @@ pub fn encode_serverless_wal_segment(
         return Err(invalid("archived WAL segment must contain frames"));
     }
     if header.last_lsn - header.first_lsn + 1 != frame_count {
-        return Err(invalid(
-            "archived WAL segment LSN range differs from frame count",
-        ));
+        return Err(invalid("archived WAL segment LSN range differs from frame count"));
     }
     let mut out = Vec::with_capacity(SEGMENT_HEADER_BYTES + payload.len() + SEGMENT_TRAILER_BYTES);
     out.extend_from_slice(SERVERLESS_WAL_SEGMENT_MAGIC);
     out.extend_from_slice(&SERVERLESS_WAL_SEGMENT_VERSION.to_le_bytes());
     out.extend_from_slice(&u16::from(header.wal_format_version).to_le_bytes());
-    out.extend_from_slice(&header.epoch.to_le_bytes());
-    out.extend_from_slice(&header.first_lsn.to_le_bytes());
-    out.extend_from_slice(&header.last_lsn.to_le_bytes());
-    out.extend_from_slice(&frame_count.to_le_bytes());
+    for v in [header.epoch, header.first_lsn, header.last_lsn, frame_count] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
     match header.prev_sha256 {
         Some(prev) => {
             out.push(1);
@@ -131,8 +92,6 @@ pub fn encode_serverless_wal_segment(
     Ok((out, digest))
 }
 
-/// Decode and verify one archived segment. Fails closed on a bad magic,
-/// version, trailer digest, frame count, or truncated frame.
 pub fn decode_serverless_wal_segment(bytes: &[u8]) -> RdbFileResult<ServerlessWalSegment> {
     if bytes.len() < SEGMENT_HEADER_BYTES + SEGMENT_TRAILER_BYTES {
         return Err(invalid("archived WAL segment is truncated"));
@@ -147,9 +106,7 @@ pub fn decode_serverless_wal_segment(bytes: &[u8]) -> RdbFileResult<ServerlessWa
     }
     let version = u16::from_le_bytes([body[8], body[9]]);
     if version != SERVERLESS_WAL_SEGMENT_VERSION {
-        return Err(invalid(&format!(
-            "unsupported archived WAL segment version {version}"
-        )));
+        return Err(invalid(format!("unsupported archived WAL segment version {version}")));
     }
     let flags = u16::from_le_bytes([body[10], body[11]]);
     let wal_format_version =
@@ -159,8 +116,7 @@ pub fn decode_serverless_wal_segment(bytes: &[u8]) -> RdbFileResult<ServerlessWa
     let last_lsn = read_u64(body, 28);
     let frame_count = read_u64(body, 36);
     let prev_present = body[44];
-    let mut prev = [0u8; 32];
-    prev.copy_from_slice(&body[45..77]);
+    let prev: [u8; 32] = body[45..77].try_into().unwrap();
     let payload_len = read_u64(body, 77);
     let payload = &body[SEGMENT_HEADER_BYTES..];
     if payload.len() as u64 != payload_len {
@@ -172,15 +128,10 @@ pub fn decode_serverless_wal_segment(bytes: &[u8]) -> RdbFileResult<ServerlessWa
     let mut frames = Vec::with_capacity(usize::try_from(frame_count).unwrap_or(0).min(1 << 20));
     let mut cursor = 0usize;
     while cursor < payload.len() {
-        if payload.len() - cursor < 4 {
-            return Err(invalid("archived WAL segment frame header is truncated"));
-        }
-        let len = u32::from_le_bytes([
-            payload[cursor],
-            payload[cursor + 1],
-            payload[cursor + 2],
-            payload[cursor + 3],
-        ]);
+        let len_slice = payload
+            .get(cursor..cursor + 4)
+            .ok_or_else(|| invalid("archived WAL segment frame header is truncated"))?;
+        let len = u32::from_le_bytes(len_slice.try_into().unwrap());
         if len == 0 || len > MAX_ARCHIVED_FRAME_BYTES {
             return Err(invalid("archived WAL segment frame length is invalid"));
         }
@@ -208,7 +159,6 @@ pub fn decode_serverless_wal_segment(bytes: &[u8]) -> RdbFileResult<ServerlessWa
     })
 }
 
-/// Append one frame to an archive payload buffer.
 pub fn push_serverless_wal_segment_frame(payload: &mut Vec<u8>, frame: &[u8]) {
     payload.extend_from_slice(&(frame.len() as u32).to_le_bytes());
     payload.extend_from_slice(frame);
@@ -238,22 +188,16 @@ pub fn serverless_wal_segment_key(
     )
 }
 
-/// Parse `(epoch, first_lsn, last_lsn)` from a segment key produced by
-/// [`serverless_wal_segment_key`]. Any other object under the prefix returns
-/// `None` and is ignored by restore.
 pub fn parse_serverless_wal_segment_key(key: &str) -> Option<(u64, u64, u64)> {
     let rest = &key[key.rfind(".serverless/wal/")? + ".serverless/wal/".len()..];
     let (epoch, file) = rest.split_once('/')?;
-    let range = file.strip_suffix(".seg")?;
-    let (first, last) = range.split_once('-')?;
+    let (first, last) = file.strip_suffix(".seg")?.split_once('-')?;
     if epoch.len() != 20 || first.len() != 20 || last.len() != 20 {
         return None;
     }
     Some((epoch.parse().ok()?, first.parse().ok()?, last.parse().ok()?))
 }
 
-/// Prefix for one generation's objects. `nonce` keeps a retry after a crash
-/// between upload and head claim from colliding with its own leftovers.
 pub fn serverless_generation_prefix(
     database_key: &str,
     epoch: u64,
@@ -271,21 +215,13 @@ pub fn serverless_generation_manifest_key(generation_prefix: &str) -> String {
     format!("{generation_prefix}MANIFEST.json")
 }
 
-/// What a generation file is, so restore can place it next to a data path
-/// whose file name differs from the writer's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerlessGenerationFileRole {
-    /// The paged main data file.
     Data,
-    /// The local commit WAL as of the generation cut (logical frames only).
     Wal,
-    /// A file below the `<data>.red/` support directory.
     Support,
-    /// A file below the `<data>.ops/` operational directory.
     Operational,
-    /// The physical metadata JSON sidecar.
     MetadataJson,
-    /// The physical metadata binary sidecar.
     MetadataBinary,
 }
 
@@ -317,14 +253,12 @@ impl ServerlessGenerationFileRole {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerlessGenerationFile {
     pub role: ServerlessGenerationFileRole,
-    /// Path relative to the role's directory; empty for single-file roles.
     pub relative_path: String,
     pub key: String,
     pub size: u64,
     pub sha256: String,
 }
 
-/// Immutable description of one physical generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerlessGenerationManifest {
     pub database_key: String,
@@ -342,7 +276,6 @@ impl ServerlessGenerationManifest {
     }
 }
 
-/// Reject relative paths that could escape the restore directory.
 pub fn validate_serverless_generation_relative_path(path: &str) -> RdbFileResult<()> {
     if path.is_empty() {
         return Ok(());
@@ -350,11 +283,9 @@ pub fn validate_serverless_generation_relative_path(path: &str) -> RdbFileResult
     let bad = path.starts_with('/')
         || path.contains('\\')
         || path.contains('\0')
-        || path
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..");
+        || path.split('/').any(|p| p.is_empty() || p == "." || p == "..");
     if bad {
-        return Err(invalid(&format!(
+        return Err(invalid(format!(
             "generation file path '{path}' is not a safe relative path"
         )));
     }
@@ -364,63 +295,44 @@ pub fn validate_serverless_generation_relative_path(path: &str) -> RdbFileResult
 pub fn encode_serverless_generation_manifest_json(
     manifest: &ServerlessGenerationManifest,
 ) -> RdbFileResult<Vec<u8>> {
-    let mut object = JsonMap::new();
-    object.insert(
-        "format_version".into(),
-        JsonValue::Number(SERVERLESS_GENERATION_MANIFEST_FORMAT_VERSION.into()),
-    );
-    object.insert(
-        "database_key".into(),
-        JsonValue::String(manifest.database_key.clone()),
-    );
-    object.insert("epoch".into(), JsonValue::Number(manifest.epoch.into()));
-    object.insert(
-        "sequence".into(),
-        JsonValue::Number(manifest.sequence.into()),
-    );
-    object.insert("wal_lsn".into(), JsonValue::Number(manifest.wal_lsn.into()));
-    object.insert(
-        "wal_prev_sha256".into(),
-        manifest
-            .wal_prev_sha256
-            .map(|sha| JsonValue::String(serverless_sha256_hex(&sha)))
-            .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "created_at_ms".into(),
-        JsonValue::Number(manifest.created_at_ms.into()),
-    );
-    let files = manifest
+    let wal_prev = manifest.wal_prev_sha256.map(|s| serverless_sha256_hex(&s));
+    let files: Vec<_> = manifest
         .files
         .iter()
-        .map(|file| {
-            let mut entry = JsonMap::new();
-            entry.insert("role".into(), JsonValue::String(file.role.as_str().into()));
-            entry.insert("path".into(), JsonValue::String(file.relative_path.clone()));
-            entry.insert("key".into(), JsonValue::String(file.key.clone()));
-            entry.insert("size".into(), JsonValue::Number(file.size.into()));
-            entry.insert("sha256".into(), JsonValue::String(file.sha256.clone()));
-            JsonValue::Object(entry)
+        .map(|f| {
+            json!({
+                "role": f.role.as_str(),
+                "path": f.relative_path,
+                "key": f.key,
+                "size": f.size,
+                "sha256": f.sha256,
+            })
         })
         .collect();
-    object.insert("files".into(), JsonValue::Array(files));
-    serde_json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| invalid(&format!("encode generation manifest: {err}")))
+    let value = json!({
+        "format_version": SERVERLESS_GENERATION_MANIFEST_FORMAT_VERSION,
+        "database_key": manifest.database_key,
+        "epoch": manifest.epoch,
+        "sequence": manifest.sequence,
+        "wal_lsn": manifest.wal_lsn,
+        "wal_prev_sha256": wal_prev,
+        "created_at_ms": manifest.created_at_ms,
+        "files": files,
+    });
+    serde_json::to_vec(&value).map_err(|err| invalid(format!("encode generation manifest: {err}")))
 }
 
 pub fn decode_serverless_generation_manifest_json(
     bytes: &[u8],
 ) -> RdbFileResult<ServerlessGenerationManifest> {
     let value: JsonValue = serde_json::from_slice(bytes)
-        .map_err(|err| invalid(&format!("decode generation manifest: {err}")))?;
+        .map_err(|err| invalid(format!("decode generation manifest: {err}")))?;
     let object = value
         .as_object()
         .ok_or_else(|| invalid("generation manifest is not an object"))?;
-    let version = required_u64(object, "format_version")?;
+    let version = json_req_u64(object, "format_version")?;
     if version != SERVERLESS_GENERATION_MANIFEST_FORMAT_VERSION {
-        return Err(invalid(&format!(
-            "unsupported generation manifest version {version}"
-        )));
+        return Err(invalid(format!("unsupported generation manifest version {version}")));
     }
     let wal_prev_sha256 = match object.get("wal_prev_sha256") {
         None | Some(JsonValue::Null) => None,
@@ -436,18 +348,18 @@ pub fn decode_serverless_generation_manifest_json(
         let entry = entry
             .as_object()
             .ok_or_else(|| invalid("generation manifest file is not an object"))?;
-        let role_raw = required_string(entry, "role")?;
+        let role_raw = json_req_str(entry, "role")?;
         let role = ServerlessGenerationFileRole::parse(&role_raw)
-            .ok_or_else(|| invalid(&format!("unknown generation file role '{role_raw}'")))?;
-        let relative_path = required_string(entry, "path")?;
+            .ok_or_else(|| invalid(format!("unknown generation file role '{role_raw}'")))?;
+        let relative_path = json_req_str(entry, "path")?;
         validate_serverless_generation_relative_path(&relative_path)?;
-        let sha256 = required_string(entry, "sha256")?;
+        let sha256 = json_req_str(entry, "sha256")?;
         parse_serverless_sha256_hex(&sha256)?;
         files.push(ServerlessGenerationFile {
             role,
             relative_path,
-            key: required_string(entry, "key")?,
-            size: required_u64(entry, "size")?,
+            key: json_req_str(entry, "key")?,
+            size: json_req_u64(entry, "size")?,
             sha256,
         });
     }
@@ -457,29 +369,21 @@ pub fn decode_serverless_generation_manifest_json(
         .count()
         != 1
     {
-        return Err(invalid(
-            "generation manifest must name exactly one data file",
-        ));
+        return Err(invalid("generation manifest must name exactly one data file"));
     }
     Ok(ServerlessGenerationManifest {
-        database_key: required_string(object, "database_key")?,
-        epoch: required_u64(object, "epoch")?,
-        sequence: required_u64(object, "sequence")?,
-        wal_lsn: required_u64(object, "wal_lsn")?,
+        database_key: json_req_str(object, "database_key")?,
+        epoch: json_req_u64(object, "epoch")?,
+        sequence: json_req_u64(object, "sequence")?,
+        wal_lsn: json_req_u64(object, "wal_lsn")?,
         wal_prev_sha256,
-        created_at_ms: required_u64(object, "created_at_ms")?,
+        created_at_ms: json_req_u64(object, "created_at_ms")?,
         files,
     })
 }
 
 pub fn serverless_sha256_hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(DIGITS[(byte >> 4) as usize] as char);
-        out.push(DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    out
+    hex::encode(bytes)
 }
 
 pub fn parse_serverless_sha256_hex(raw: &str) -> RdbFileResult<[u8; 32]> {
@@ -487,11 +391,7 @@ pub fn parse_serverless_sha256_hex(raw: &str) -> RdbFileResult<[u8; 32]> {
         return Err(invalid("sha256 digest must be 64 hex characters"));
     }
     let mut out = [0u8; 32];
-    for (index, chunk) in raw.as_bytes().chunks(2).enumerate() {
-        let text = std::str::from_utf8(chunk).map_err(|_| invalid("sha256 digest is not hex"))?;
-        out[index] =
-            u8::from_str_radix(text, 16).map_err(|_| invalid("sha256 digest is not hex"))?;
-    }
+    hex::decode_to_slice(raw, &mut out).map_err(|_| invalid("sha256 digest is not hex"))?;
     Ok(out)
 }
 
@@ -499,32 +399,14 @@ pub(super) fn encode_generation_ref(
     object: &mut JsonMap<String, JsonValue>,
     generation: &ServerlessGenerationRef,
 ) {
-    object.insert(
-        "generation_manifest_key".into(),
-        JsonValue::String(generation.manifest_key.clone()),
-    );
-    object.insert(
-        "generation_wal_lsn".into(),
-        JsonValue::Number(generation.wal_lsn.into()),
-    );
-    object.insert(
-        "wal_epochs".into(),
-        JsonValue::Array(
-            generation
-                .wal_epochs
-                .iter()
-                .map(|claim| {
-                    let mut entry = JsonMap::new();
-                    entry.insert("epoch".into(), JsonValue::Number(claim.epoch.into()));
-                    entry.insert(
-                        "start_lsn".into(),
-                        JsonValue::Number(claim.start_lsn.into()),
-                    );
-                    JsonValue::Object(entry)
-                })
-                .collect(),
-        ),
-    );
+    let epochs: Vec<_> = generation
+        .wal_epochs
+        .iter()
+        .map(|claim| json!({ "epoch": claim.epoch, "start_lsn": claim.start_lsn }))
+        .collect();
+    object.insert("generation_manifest_key".into(), JsonValue::from(generation.manifest_key.as_str()));
+    object.insert("generation_wal_lsn".into(), JsonValue::from(generation.wal_lsn));
+    object.insert("wal_epochs".into(), JsonValue::Array(epochs));
 }
 
 pub(super) fn decode_generation_ref(
@@ -540,8 +422,8 @@ pub(super) fn decode_generation_ref(
             .as_object()
             .ok_or_else(|| invalid("wal epoch is not an object"))?;
         wal_epochs.push(ServerlessWalEpoch {
-            epoch: required_u64(entry, "epoch")?,
-            start_lsn: required_u64(entry, "start_lsn")?,
+            epoch: json_req_u64(entry, "epoch")?,
+            start_lsn: json_req_u64(entry, "start_lsn")?,
         });
     }
     if wal_epochs.is_empty() {
@@ -549,40 +431,19 @@ pub(super) fn decode_generation_ref(
     }
     if wal_epochs
         .windows(2)
-        .any(|pair| pair[1].epoch <= pair[0].epoch || pair[1].start_lsn < pair[0].start_lsn)
+        .any(|p| p[1].epoch <= p[0].epoch || p[1].start_lsn < p[0].start_lsn)
     {
         return Err(invalid("wal_epochs must increase monotonically"));
     }
     Ok(ServerlessGenerationRef {
-        manifest_key: required_string(object, "generation_manifest_key")?,
-        wal_lsn: required_u64(object, "generation_wal_lsn")?,
+        manifest_key: json_req_str(object, "generation_manifest_key")?,
+        wal_lsn: json_req_u64(object, "generation_wal_lsn")?,
         wal_epochs,
     })
 }
 
 fn read_u64(bytes: &[u8], offset: usize) -> u64 {
-    let mut raw = [0u8; 8];
-    raw.copy_from_slice(&bytes[offset..offset + 8]);
-    u64::from_le_bytes(raw)
-}
-
-fn required_string(object: &JsonMap<String, JsonValue>, field: &str) -> RdbFileResult<String> {
-    object
-        .get(field)
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string)
-        .ok_or_else(|| invalid(&format!("missing {field}")))
-}
-
-fn required_u64(object: &JsonMap<String, JsonValue>, field: &str) -> RdbFileResult<u64> {
-    object
-        .get(field)
-        .and_then(JsonValue::as_u64)
-        .ok_or_else(|| invalid(&format!("missing {field}")))
-}
-
-fn invalid(message: &str) -> RdbFileError {
-    RdbFileError::InvalidOperation(message.to_string())
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 
 #[cfg(test)]
@@ -609,45 +470,30 @@ mod tests {
     }
 
     #[test]
-    fn segment_round_trips_and_links_previous_digest() {
+    fn segment_round_trips_links_digest_and_fails_closed_on_corruption() {
         let (first, first_sha) = segment(1, &[b"alpha", b"beta"], None);
         let (second, _) = segment(3, &[b"gamma"], Some(first_sha));
-        let decoded_first = decode_serverless_wal_segment(&first).expect("decode first");
-        assert_eq!(
-            decoded_first.frames,
-            vec![b"alpha".to_vec(), b"beta".to_vec()]
-        );
-        assert_eq!(decoded_first.sha256, first_sha);
-        let decoded_second = decode_serverless_wal_segment(&second).expect("decode second");
-        assert_eq!(decoded_second.header.prev_sha256, Some(first_sha));
-        assert_eq!(decoded_second.header.first_lsn, 3);
+        let d1 = decode_serverless_wal_segment(&first).unwrap();
+        assert_eq!(d1.frames, vec![b"alpha".to_vec(), b"beta".to_vec()]);
+        assert_eq!(d1.sha256, first_sha);
+        let d2 = decode_serverless_wal_segment(&second).unwrap();
+        assert_eq!((d2.header.prev_sha256, d2.header.first_lsn), (Some(first_sha), 3));
+
+        let mut bad = first;
+        let mid = bad.len() / 2;
+        bad[mid] ^= 0x40;
+        assert!(decode_serverless_wal_segment(&bad).unwrap_err().to_string().contains("checksum"));
+        let (short, _) = segment(1, &[b"alpha"], None);
+        assert!(decode_serverless_wal_segment(&short[..short.len() - 1]).is_err());
     }
 
     #[test]
-    fn corrupted_segment_fails_closed() {
-        let (mut bytes, _) = segment(1, &[b"alpha", b"beta"], None);
-        let middle = bytes.len() / 2;
-        bytes[middle] ^= 0x40;
-        let err = decode_serverless_wal_segment(&bytes).expect_err("corruption detected");
-        assert!(err.to_string().contains("checksum"), "{err}");
-        let (bytes, _) = segment(1, &[b"alpha"], None);
-        assert!(decode_serverless_wal_segment(&bytes[..bytes.len() - 1]).is_err());
-    }
-
-    #[test]
-    fn segment_keys_sort_and_parse() {
+    fn keys_manifest_and_epoch_ownership_behave_canonically() {
         let key = serverless_wal_segment_key("db/main.rdb", 7, 11, 42);
         assert_eq!(parse_serverless_wal_segment_key(&key), Some((7, 11, 42)));
-        let later = serverless_wal_segment_key("db/main.rdb", 7, 43, 50);
-        assert!(key < later, "zero padding keeps lexical == numeric order");
-        assert_eq!(
-            parse_serverless_wal_segment_key("db/main.rdb.serverless/wal/x/y.seg"),
-            None
-        );
-    }
+        assert!(key < serverless_wal_segment_key("db/main.rdb", 7, 43, 50));
+        assert_eq!(parse_serverless_wal_segment_key("db/main.rdb.serverless/wal/x/y.seg"), None);
 
-    #[test]
-    fn generation_manifest_round_trips_and_rejects_escape() {
         let manifest = ServerlessGenerationManifest {
             database_key: "db/main.rdb".into(),
             epoch: 2,
@@ -672,35 +518,21 @@ mod tests {
                 },
             ],
         };
-        let decoded = decode_serverless_generation_manifest_json(
-            &encode_serverless_generation_manifest_json(&manifest).expect("encode"),
-        )
-        .expect("decode");
-        assert_eq!(decoded, manifest);
-        assert!(validate_serverless_generation_relative_path("../x").is_err());
-        assert!(validate_serverless_generation_relative_path("/etc/passwd").is_err());
-        assert!(validate_serverless_generation_relative_path("a//b").is_err());
-    }
+        let encoded = encode_serverless_generation_manifest_json(&manifest).unwrap();
+        assert_eq!(decode_serverless_generation_manifest_json(&encoded).unwrap(), manifest);
+        for bad_path in ["../x", "/etc/passwd", "a//b"] {
+            assert!(validate_serverless_generation_relative_path(bad_path).is_err());
+        }
 
-    #[test]
-    fn epoch_ownership_selects_the_latest_claim() {
         let generation = ServerlessGenerationRef {
             manifest_key: "m".into(),
             wal_lsn: 0,
             wal_epochs: vec![
-                ServerlessWalEpoch {
-                    epoch: 1,
-                    start_lsn: 1,
-                },
-                ServerlessWalEpoch {
-                    epoch: 4,
-                    start_lsn: 501,
-                },
+                ServerlessWalEpoch { epoch: 1, start_lsn: 1 },
+                ServerlessWalEpoch { epoch: 4, start_lsn: 501 },
             ],
         };
-        assert_eq!(generation.owner_of(500), Some(1));
-        assert_eq!(generation.owner_of(501), Some(4));
-        assert_eq!(generation.owned_end(1), Some(501));
-        assert_eq!(generation.owned_end(4), None);
+        assert_eq!((generation.owner_of(500), generation.owner_of(501)), (Some(1), Some(4)));
+        assert_eq!((generation.owned_end(1), generation.owned_end(4)), (Some(501), None));
     }
 }

@@ -29,16 +29,15 @@ use crate::application::tree::{
 use crate::health::HealthProvider;
 use crate::physical::{ExportDescriptor, ManifestEvent, PhysicalMetadataFile, SnapshotDescriptor};
 use crate::runtime::{
-    RedDBRuntime, RuntimeFilter, RuntimeGraphCentralityAlgorithm, RuntimeGraphCentralityResult,
+    RedDBRuntime, RuntimeGraphCentralityAlgorithm, RuntimeGraphCentralityResult,
     RuntimeGraphClusteringResult, RuntimeGraphCommunityResult, RuntimeGraphComponentsMode,
     RuntimeGraphComponentsResult, RuntimeGraphCyclesResult, RuntimeGraphDirection,
     RuntimeGraphHitsResult, RuntimeGraphNeighborhoodResult, RuntimeGraphPathAlgorithm,
-    RuntimeGraphPathResult, RuntimeGraphPattern, RuntimeGraphProjection,
-    RuntimeGraphPropertiesResult, RuntimeGraphTopologicalSortResult, RuntimeGraphTraversalResult,
-    RuntimeGraphTraversalStrategy, RuntimeQueryResult,
+    RuntimeGraphPathResult, RuntimeGraphProjection, RuntimeGraphPropertiesResult,
+    RuntimeGraphTopologicalSortResult, RuntimeGraphTraversalResult, RuntimeGraphTraversalStrategy,
+    RuntimeQueryResult,
 };
 use crate::storage::engine::PhysicalFileHeader;
-use crate::storage::unified::devx::refs::{NodeRef, TableRef, VectorRef};
 use crate::storage::unified::devx::{
     NativeVectorArtifactBatchInspection, NativeVectorArtifactInspection, PhysicalAuthorityStatus,
 };
@@ -468,303 +467,92 @@ pub trait RuntimeVcsPort {
     fn vcs_is_versioned(&self, collection: &str) -> RedDBResult<bool>;
 }
 
-/// Context-aware extension trait that mirrors `RuntimeEntityPort`
-/// with `&OperationContext` threaded through every method.
-///
-/// This is the migration runway for the `OperationContext` deepening
-/// (PLAN cluster 6). Each default implementation forwards to the
-/// existing context-less method, so today the trait is a pure
-/// pass-through — but new callers can already adopt the
-/// context-passing surface, and a future PR will replace the
-/// defaults with real impls that read `ctx.xid` / `ctx.write_consent`.
-///
-/// Hidden behind the `ctx-ports` feature flag during the migration
-/// window so the impl bloat doesn't burden default builds. Once
-/// every port is migrated, the flag goes away and these traits
-/// become the only surface.
-pub trait RuntimeEntityPortCtx: RuntimeEntityPort {
-    fn create_row_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: CreateRowInput,
-    ) -> RedDBResult<CreateEntityOutput> {
-        let _ = ctx;
-        self.create_row(input)
-    }
-    fn create_node_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: CreateNodeInput,
-    ) -> RedDBResult<CreateEntityOutput> {
-        let _ = ctx;
-        self.create_node(input)
-    }
-    fn create_edge_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: CreateEdgeInput,
-    ) -> RedDBResult<CreateEntityOutput> {
-        let _ = ctx;
-        self.create_edge(input)
-    }
-    fn create_vector_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: CreateVectorInput,
-    ) -> RedDBResult<CreateEntityOutput> {
-        let _ = ctx;
-        self.create_vector(input)
-    }
-    fn create_document_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: CreateDocumentInput,
-    ) -> RedDBResult<CreateEntityOutput> {
-        let _ = ctx;
-        self.create_document(input)
-    }
-    fn create_kv_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: CreateKvInput,
-    ) -> RedDBResult<CreateEntityOutput> {
-        let _ = ctx;
-        self.create_kv(input)
-    }
-    fn create_timeseries_point_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: CreateTimeSeriesPointInput,
-    ) -> RedDBResult<CreateEntityOutput> {
-        let _ = ctx;
-        self.create_timeseries_point(input)
-    }
-    fn get_kv_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        collection: &str,
-        key: &str,
-    ) -> RedDBResult<Option<(reddb_types::Value, crate::storage::EntityId)>> {
-        let _ = ctx;
-        self.get_kv(collection, key)
-    }
-    fn delete_kv_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        collection: &str,
-        key: &str,
-    ) -> RedDBResult<bool> {
-        let _ = ctx;
-        self.delete_kv(collection, key)
-    }
-    fn patch_entity_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: PatchEntityInput,
-    ) -> RedDBResult<CreateEntityOutput> {
-        let _ = ctx;
-        self.patch_entity(input)
-    }
-    fn delete_entity_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: DeleteEntityInput,
-    ) -> RedDBResult<DeleteEntityOutput> {
-        let _ = ctx;
-        self.delete_entity(input)
+/// Context-aware extension traits mirroring the mutating ports with
+/// `&OperationContext` threaded through every method (PLAN cluster 6).
+/// Each default method forwards to the context-less method on the supertrait,
+/// and the blanket impl gives every concrete port the ctx surface automatically.
+macro_rules! ctx_port_trait {
+    (
+        $(#[$meta:meta])*
+        pub trait $trait_name:ident : $base:ident {
+            $(
+                fn $ctx_fn:ident => $base_fn:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty;
+            )*
+        }
+    ) => {
+        $(#[$meta])*
+        pub trait $trait_name: $base {
+            $(
+                fn $ctx_fn(
+                    &self,
+                    ctx: &crate::application::OperationContext,
+                    $($arg: $ty),*
+                ) -> $ret {
+                    let _ = ctx;
+                    self.$base_fn($($arg),*)
+                }
+            )*
+        }
+        impl<T: $base + ?Sized> $trait_name for T {}
+    };
+}
+
+ctx_port_trait! {
+    pub trait RuntimeEntityPortCtx: RuntimeEntityPort {
+        fn create_row_ctx => create_row(input: CreateRowInput) -> RedDBResult<CreateEntityOutput>;
+        fn create_node_ctx => create_node(input: CreateNodeInput) -> RedDBResult<CreateEntityOutput>;
+        fn create_edge_ctx => create_edge(input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput>;
+        fn create_vector_ctx => create_vector(input: CreateVectorInput) -> RedDBResult<CreateEntityOutput>;
+        fn create_document_ctx => create_document(input: CreateDocumentInput) -> RedDBResult<CreateEntityOutput>;
+        fn create_kv_ctx => create_kv(input: CreateKvInput) -> RedDBResult<CreateEntityOutput>;
+        fn create_timeseries_point_ctx => create_timeseries_point(input: CreateTimeSeriesPointInput) -> RedDBResult<CreateEntityOutput>;
+        fn get_kv_ctx => get_kv(collection: &str, key: &str) -> RedDBResult<Option<(reddb_types::Value, crate::storage::EntityId)>>;
+        fn delete_kv_ctx => delete_kv(collection: &str, key: &str) -> RedDBResult<bool>;
+        fn patch_entity_ctx => patch_entity(input: PatchEntityInput) -> RedDBResult<CreateEntityOutput>;
+        fn delete_entity_ctx => delete_entity(input: DeleteEntityInput) -> RedDBResult<DeleteEntityOutput>;
     }
 }
 
-/// Blanket impl: every concrete `RuntimeEntityPort` automatically
-/// gains the context-aware surface via the default forwards above.
-impl<T: RuntimeEntityPort + ?Sized> RuntimeEntityPortCtx for T {}
-
-// ─── ctx extension traits for the remaining mutating ports ───
-//
-// Same pattern as RuntimeEntityPortCtx: methods take
-// `&OperationContext` first, default-forward to the existing
-// context-less call. Blanket impls give every concrete port
-// the new surface for free. Future PRs replace the forwards
-// with real `ctx.write_consent` / `ctx.xid` handling.
-//
-// Read-only ports (RuntimeGraphPort) and the
-// read-only methods of mutating ports are intentionally absent —
-// `OperationContext` adds no locality there until the snapshot-
-// xid migration also lands.
-
-pub trait RuntimeSchemaPortCtx: RuntimeSchemaPort {
-    fn create_table_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: CreateTableInput,
-    ) -> RedDBResult<RuntimeQueryResult> {
-        let _ = ctx;
-        self.create_table(input)
-    }
-    fn drop_table_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: DropTableInput,
-    ) -> RedDBResult<RuntimeQueryResult> {
-        let _ = ctx;
-        self.drop_table(input)
-    }
-    fn create_timeseries_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: CreateTimeSeriesInput,
-    ) -> RedDBResult<RuntimeQueryResult> {
-        let _ = ctx;
-        self.create_timeseries(input)
-    }
-    fn drop_timeseries_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: DropTimeSeriesInput,
-    ) -> RedDBResult<RuntimeQueryResult> {
-        let _ = ctx;
-        self.drop_timeseries(input)
+ctx_port_trait! {
+    pub trait RuntimeSchemaPortCtx: RuntimeSchemaPort {
+        fn create_table_ctx => create_table(input: CreateTableInput) -> RedDBResult<RuntimeQueryResult>;
+        fn drop_table_ctx => drop_table(input: DropTableInput) -> RedDBResult<RuntimeQueryResult>;
+        fn create_timeseries_ctx => create_timeseries(input: CreateTimeSeriesInput) -> RedDBResult<RuntimeQueryResult>;
+        fn drop_timeseries_ctx => drop_timeseries(input: DropTimeSeriesInput) -> RedDBResult<RuntimeQueryResult>;
     }
 }
-impl<T: RuntimeSchemaPort + ?Sized> RuntimeSchemaPortCtx for T {}
 
-pub trait RuntimeTreePortCtx: RuntimeTreePort {
-    fn create_tree_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: CreateTreeInput,
-    ) -> RedDBResult<RuntimeQueryResult> {
-        let _ = ctx;
-        self.create_tree(input)
-    }
-    fn drop_tree_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: DropTreeInput,
-    ) -> RedDBResult<RuntimeQueryResult> {
-        let _ = ctx;
-        self.drop_tree(input)
-    }
-    fn insert_tree_node_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: InsertTreeNodeInput,
-    ) -> RedDBResult<RuntimeQueryResult> {
-        let _ = ctx;
-        self.insert_tree_node(input)
-    }
-    fn move_tree_node_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: MoveTreeNodeInput,
-    ) -> RedDBResult<RuntimeQueryResult> {
-        let _ = ctx;
-        self.move_tree_node(input)
-    }
-    fn delete_tree_node_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: DeleteTreeNodeInput,
-    ) -> RedDBResult<RuntimeQueryResult> {
-        let _ = ctx;
-        self.delete_tree_node(input)
-    }
-    fn rebalance_tree_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: RebalanceTreeInput,
-    ) -> RedDBResult<RuntimeQueryResult> {
-        let _ = ctx;
-        self.rebalance_tree(input)
+ctx_port_trait! {
+    pub trait RuntimeTreePortCtx: RuntimeTreePort {
+        fn create_tree_ctx => create_tree(input: CreateTreeInput) -> RedDBResult<RuntimeQueryResult>;
+        fn drop_tree_ctx => drop_tree(input: DropTreeInput) -> RedDBResult<RuntimeQueryResult>;
+        fn insert_tree_node_ctx => insert_tree_node(input: InsertTreeNodeInput) -> RedDBResult<RuntimeQueryResult>;
+        fn move_tree_node_ctx => move_tree_node(input: MoveTreeNodeInput) -> RedDBResult<RuntimeQueryResult>;
+        fn delete_tree_node_ctx => delete_tree_node(input: DeleteTreeNodeInput) -> RedDBResult<RuntimeQueryResult>;
+        fn rebalance_tree_ctx => rebalance_tree(input: RebalanceTreeInput) -> RedDBResult<RuntimeQueryResult>;
     }
 }
-impl<T: RuntimeTreePort + ?Sized> RuntimeTreePortCtx for T {}
 
-pub trait RuntimeNativePortCtx: RuntimeNativePort {
-    fn create_snapshot_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-    ) -> RedDBResult<SnapshotDescriptor> {
-        let _ = ctx;
-        self.create_snapshot()
-    }
-    fn create_export_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        name: String,
-    ) -> RedDBResult<ExportDescriptor> {
-        let _ = ctx;
-        self.create_export(name)
-    }
-    fn checkpoint_ctx(&self, ctx: &crate::application::OperationContext) -> RedDBResult<()> {
-        let _ = ctx;
-        self.checkpoint()
-    }
-    fn apply_retention_policy_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-    ) -> RedDBResult<()> {
-        let _ = ctx;
-        self.apply_retention_policy()
-    }
-    fn run_maintenance_ctx(&self, ctx: &crate::application::OperationContext) -> RedDBResult<()> {
-        let _ = ctx;
-        self.run_maintenance()
-    }
-    fn repair_native_header_from_metadata_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-    ) -> RedDBResult<String> {
-        let _ = ctx;
-        self.repair_native_header_from_metadata()
-    }
-    fn rebuild_physical_metadata_from_native_state_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-    ) -> RedDBResult<bool> {
-        let _ = ctx;
-        self.rebuild_physical_metadata_from_native_state()
+ctx_port_trait! {
+    pub trait RuntimeNativePortCtx: RuntimeNativePort {
+        fn create_snapshot_ctx => create_snapshot() -> RedDBResult<SnapshotDescriptor>;
+        fn create_export_ctx => create_export(name: String) -> RedDBResult<ExportDescriptor>;
+        fn checkpoint_ctx => checkpoint() -> RedDBResult<()>;
+        fn apply_retention_policy_ctx => apply_retention_policy() -> RedDBResult<()>;
+        fn run_maintenance_ctx => run_maintenance() -> RedDBResult<()>;
+        fn repair_native_header_from_metadata_ctx => repair_native_header_from_metadata() -> RedDBResult<String>;
+        fn rebuild_physical_metadata_from_native_state_ctx => rebuild_physical_metadata_from_native_state() -> RedDBResult<bool>;
     }
 }
-impl<T: RuntimeNativePort + ?Sized> RuntimeNativePortCtx for T {}
 
-pub trait RuntimeVcsPortCtx: RuntimeVcsPort {
-    fn vcs_branch_delete_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        name: &str,
-    ) -> RedDBResult<()> {
-        let _ = ctx;
-        self.vcs_branch_delete(name)
-    }
-    fn vcs_reset_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        input: crate::application::vcs::ResetInput,
-    ) -> RedDBResult<()> {
-        let _ = ctx;
-        self.vcs_reset(input)
-    }
-    fn vcs_set_versioned_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        collection: &str,
-        enabled: bool,
-    ) -> RedDBResult<()> {
-        let _ = ctx;
-        self.vcs_set_versioned(collection, enabled)
-    }
-    fn vcs_conflict_resolve_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        conflict_id: &str,
-        resolved: crate::json::Value,
-    ) -> RedDBResult<()> {
-        let _ = ctx;
-        self.vcs_conflict_resolve(conflict_id, resolved)
+ctx_port_trait! {
+    pub trait RuntimeVcsPortCtx: RuntimeVcsPort {
+        fn vcs_branch_delete_ctx => vcs_branch_delete(name: &str) -> RedDBResult<()>;
+        fn vcs_reset_ctx => vcs_reset(input: crate::application::vcs::ResetInput) -> RedDBResult<()>;
+        fn vcs_set_versioned_ctx => vcs_set_versioned(collection: &str, enabled: bool) -> RedDBResult<()>;
+        fn vcs_conflict_resolve_ctx => vcs_conflict_resolve(conflict_id: &str, resolved: crate::json::Value) -> RedDBResult<()>;
     }
 }
-impl<T: RuntimeVcsPort + ?Sized> RuntimeVcsPortCtx for T {}
 
 /// Port for native migration operations.
 ///

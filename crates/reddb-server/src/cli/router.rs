@@ -9,7 +9,6 @@ use super::error::suggest;
 use super::token::Token;
 use super::types::CommandPath;
 
-/// Global commands that bypass domain/resource/verb routing.
 const GLOBAL_COMMANDS: &[&str] = &["help", "version", "commands"];
 
 /// Result of route resolution.
@@ -43,15 +42,13 @@ pub enum RouteResolution {
     },
 }
 
-// ------------------------------------------------------------------
-// Internal tree structures
-// ------------------------------------------------------------------
-
+#[derive(Default)]
 struct ResourceEntry {
     verbs: HashSet<String>,
     verb_aliases: HashMap<String, String>,
 }
 
+#[derive(Default)]
 struct DomainEntry {
     resources: HashMap<String, ResourceEntry>,
     aliases: HashMap<String, String>,
@@ -63,12 +60,26 @@ pub struct RouteTree {
     aliases: HashMap<String, String>,
 }
 
+fn sorted_keys<'a>(iter: impl Iterator<Item = &'a String>) -> Vec<&'a str> {
+    let mut names: Vec<&str> = iter.map(String::as_str).collect();
+    names.sort();
+    names
+}
+
+fn resolve_key<T>(
+    entries: &HashMap<String, T>,
+    aliases: &HashMap<String, String>,
+    token: &str,
+) -> Option<String> {
+    if entries.contains_key(token) {
+        Some(token.to_string())
+    } else {
+        aliases.get(token).cloned()
+    }
+}
+
 impl RouteTree {
     /// Build from command registry data.
-    ///
-    /// * `domains`   - `(domain_name, domain_aliases)`
-    /// * `resources` - `(domain, resource_name, resource_aliases)`
-    /// * `verbs`     - `(domain, resource, verb_name, verb_aliases)`
     pub fn build(
         domains: &[(String, Vec<String>)],
         resources: &[(String, String, Vec<String>)],
@@ -77,59 +88,29 @@ impl RouteTree {
         let mut tree_domains: HashMap<String, DomainEntry> = HashMap::new();
         let mut tree_aliases: HashMap<String, String> = HashMap::new();
 
-        // Register domains and their aliases.
         for (name, aliases) in domains {
             for alias in aliases {
                 tree_aliases.insert(alias.clone(), name.clone());
             }
-            tree_domains
-                .entry(name.clone())
-                .or_insert_with(|| DomainEntry {
-                    resources: HashMap::new(),
-                    aliases: HashMap::new(),
-                });
+            tree_domains.entry(name.clone()).or_default();
         }
-
-        // Register resources and their aliases within their domain.
         for (domain, resource, aliases) in resources {
-            let domain_entry = tree_domains
-                .entry(domain.clone())
-                .or_insert_with(|| DomainEntry {
-                    resources: HashMap::new(),
-                    aliases: HashMap::new(),
-                });
+            let domain_entry = tree_domains.entry(domain.clone()).or_default();
             for alias in aliases {
                 domain_entry.aliases.insert(alias.clone(), resource.clone());
             }
-            domain_entry
-                .resources
-                .entry(resource.clone())
-                .or_insert_with(|| ResourceEntry {
-                    verbs: HashSet::new(),
-                    verb_aliases: HashMap::new(),
-                });
+            domain_entry.resources.entry(resource.clone()).or_default();
         }
-
-        // Register verbs and their aliases within their domain/resource.
         for (domain, resource, verb, aliases) in verbs {
-            let domain_entry = tree_domains
+            let res_entry = tree_domains
                 .entry(domain.clone())
-                .or_insert_with(|| DomainEntry {
-                    resources: HashMap::new(),
-                    aliases: HashMap::new(),
-                });
-            let resource_entry = domain_entry
+                .or_default()
                 .resources
                 .entry(resource.clone())
-                .or_insert_with(|| ResourceEntry {
-                    verbs: HashSet::new(),
-                    verb_aliases: HashMap::new(),
-                });
-            resource_entry.verbs.insert(verb.clone());
+                .or_default();
+            res_entry.verbs.insert(verb.clone());
             for alias in aliases {
-                resource_entry
-                    .verb_aliases
-                    .insert(alias.clone(), verb.clone());
+                res_entry.verb_aliases.insert(alias.clone(), verb.clone());
             }
         }
 
@@ -141,40 +122,29 @@ impl RouteTree {
 
     /// Resolve tokens into a route.
     pub fn resolve(&self, tokens: &[Token]) -> RouteResolution {
-        // 1. Collect leading positionals (stop at first flag token).
         let mut positionals: Vec<&str> = Vec::new();
-        let mut first_non_pos_idx: Option<usize> = None;
+        let mut first_non_pos_idx = tokens.len();
 
         for (i, token) in tokens.iter().enumerate() {
             match token {
                 Token::Positional(val) => positionals.push(val.as_str()),
                 _ => {
-                    first_non_pos_idx = Some(i);
+                    first_non_pos_idx = i;
                     break;
                 }
             }
         }
 
-        // Remaining = everything after positionals consumed for routing.
         let build_remaining = |consumed: usize| -> Vec<Token> {
-            let start = if consumed < positionals.len() {
-                // Unconsumed positionals + all remaining tokens.
-                consumed
-            } else {
-                positionals.len()
-            };
-            let mut remaining = Vec::new();
-            // Re-emit unconsumed positionals.
-            for &p in &positionals[start..] {
-                remaining.push(Token::Positional(p.to_string()));
-            }
-            // Append everything from the first non-positional onward.
-            let tail_start = first_non_pos_idx.unwrap_or(tokens.len());
-            remaining.extend_from_slice(&tokens[tail_start..]);
+            let start = consumed.min(positionals.len());
+            let mut remaining: Vec<Token> = positionals[start..]
+                .iter()
+                .map(|p| Token::Positional((*p).to_string()))
+                .collect();
+            remaining.extend_from_slice(&tokens[first_non_pos_idx..]);
             remaining
         };
 
-        // 2. If empty: nothing to route.
         if positionals.is_empty() {
             return RouteResolution::Unknown {
                 tokens: vec![],
@@ -183,8 +153,6 @@ impl RouteTree {
         }
 
         let first = positionals[0];
-
-        // 3. Check global commands.
         if GLOBAL_COMMANDS.contains(&first) {
             return RouteResolution::GlobalCommand {
                 name: first.to_string(),
@@ -192,25 +160,16 @@ impl RouteTree {
             };
         }
 
-        // 4. Resolve domain (canonical or alias).
-        let domain = if self.domains.contains_key(first) {
-            first.to_string()
-        } else if let Some(canonical) = self.aliases.get(first) {
-            canonical.clone()
-        } else {
-            // Unknown domain -- generate suggestions.
+        let Some(domain) = resolve_key(&self.domains, &self.aliases, first) else {
             let candidates = self.domain_names();
-            let candidate_refs: Vec<&str> = candidates.iter().map(|s| s.as_str()).collect();
-            let suggestions = suggest(first, &candidate_refs, 3);
+            let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
             return RouteResolution::Unknown {
-                tokens: positionals.iter().map(|s| s.to_string()).collect(),
-                suggestions,
+                tokens: positionals.iter().map(|s| (*s).to_string()).collect(),
+                suggestions: suggest(first, &candidate_refs, 3),
             };
         };
-
         let domain_entry = self.domains.get(&domain).expect("domain just resolved");
 
-        // 5. Only domain given.
         if positionals.len() == 1 {
             return RouteResolution::PartialDomain {
                 domain,
@@ -218,34 +177,24 @@ impl RouteTree {
             };
         }
 
-        let second = positionals[1];
-
-        // 6. Resolve resource (canonical or alias within domain).
-        let resource = if domain_entry.resources.contains_key(second) {
-            second.to_string()
-        } else if let Some(canonical) = domain_entry.aliases.get(second) {
-            canonical.clone()
-        } else {
-            // Before giving up, check compat translation (legacy: domain verb resource).
+        let Some(resource) = resolve_key(&domain_entry.resources, &domain_entry.aliases, positionals[1]) else {
             if positionals.len() >= 3 {
-                if let Some(resolution) = self.try_compat_swap(
+                if let Some(res) = self.try_compat_swap(
                     &domain,
                     domain_entry,
                     positionals[1],
                     positionals[2],
                     &build_remaining(3),
                 ) {
-                    return resolution;
+                    return res;
                 }
             }
-            // Resource not found.
             return RouteResolution::PartialDomain {
                 domain,
                 remaining_tokens: build_remaining(1),
             };
         };
 
-        // 7. Only domain + resource given.
         if positionals.len() == 2 {
             return RouteResolution::PartialResource {
                 domain,
@@ -259,42 +208,32 @@ impl RouteTree {
             .resources
             .get(&resource)
             .expect("resource just resolved");
-
-        // 8. Resolve verb (canonical or alias within resource).
-        if resource_entry.verbs.contains(third) {
+        let resolved_verb = if resource_entry.verbs.contains(third) {
+            Some(third.to_string())
+        } else {
+            resource_entry.verb_aliases.get(third).cloned()
+        };
+        if let Some(verb) = resolved_verb {
             return RouteResolution::Resolved {
                 path: CommandPath {
                     domain,
                     resource: Some(resource),
-                    verb: Some(third.to_string()),
+                    verb: Some(verb),
                 },
                 remaining_tokens: build_remaining(3),
             };
         }
 
-        if let Some(canonical_verb) = resource_entry.verb_aliases.get(third) {
-            return RouteResolution::Resolved {
-                path: CommandPath {
-                    domain,
-                    resource: Some(resource),
-                    verb: Some(canonical_verb.clone()),
-                },
-                remaining_tokens: build_remaining(3),
-            };
-        }
-
-        // 9. Compat translation: try swapping positional[1] and positional[2].
-        if let Some(resolution) = self.try_compat_swap(
+        if let Some(res) = self.try_compat_swap(
             &domain,
             domain_entry,
             positionals[1],
             positionals[2],
             &build_remaining(3),
         ) {
-            return resolution;
+            return res;
         }
 
-        // Verb not found but domain+resource valid.
         RouteResolution::PartialResource {
             domain,
             resource,
@@ -302,50 +241,29 @@ impl RouteTree {
         }
     }
 
-    /// Get all canonical domain names.
     pub fn domains(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = self.domains.keys().map(|s| s.as_str()).collect();
-        names.sort();
-        names
+        sorted_keys(self.domains.keys())
     }
 
-    /// Get canonical resource names for a domain.
     pub fn resources(&self, domain: &str) -> Vec<&str> {
         self.domains
             .get(domain)
-            .map(|entry| {
-                let mut names: Vec<&str> = entry.resources.keys().map(|s| s.as_str()).collect();
-                names.sort();
-                names
-            })
+            .map(|entry| sorted_keys(entry.resources.keys()))
             .unwrap_or_default()
     }
 
-    /// Get canonical verb names for a domain/resource pair.
     pub fn verbs(&self, domain: &str, resource: &str) -> Vec<&str> {
         self.domains
             .get(domain)
             .and_then(|d| d.resources.get(resource))
-            .map(|r| {
-                let mut names: Vec<&str> = r.verbs.iter().map(|s| s.as_str()).collect();
-                names.sort();
-                names
-            })
+            .map(|r| sorted_keys(r.verbs.iter()))
             .unwrap_or_default()
     }
 
-    // ------------------------------------------------------------------
-    // Private helpers
-    // ------------------------------------------------------------------
-
     fn domain_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.domains.keys().cloned().collect();
-        names.sort();
-        names
+        self.domains().into_iter().map(str::to_string).collect()
     }
 
-    /// Try the legacy order swap: `domain verb resource` -> `domain resource verb`.
-    /// Returns `Some(Resolved)` if the swap produces a valid route.
     fn try_compat_swap(
         &self,
         domain: &str,
@@ -354,21 +272,13 @@ impl RouteTree {
         second_token: &str,
         remaining: &[Token],
     ) -> Option<RouteResolution> {
-        // Interpret first_token as verb, second_token as resource.
-        let swapped_resource = if domain_entry.resources.contains_key(second_token) {
-            second_token.to_string()
-        } else {
-            domain_entry.aliases.get(second_token)?.clone()
-        };
-
+        let swapped_resource = resolve_key(&domain_entry.resources, &domain_entry.aliases, second_token)?;
         let resource_entry = domain_entry.resources.get(&swapped_resource)?;
-
         let swapped_verb = if resource_entry.verbs.contains(first_token) {
             first_token.to_string()
         } else {
             resource_entry.verb_aliases.get(first_token)?.clone()
         };
-
         Some(RouteResolution::Resolved {
             path: CommandPath {
                 domain: domain.to_string(),
@@ -380,47 +290,36 @@ impl RouteTree {
     }
 }
 
-// ==================================================================
-// Tests
-// ==================================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::token::Token;
 
-    /// Build a small tree for testing.
+    fn vecs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
     fn test_tree() -> RouteTree {
         let domains = vec![
             ("data".into(), vec![]),
-            ("server".into(), vec!["s".into(), "srv".into()]),
+            ("server".into(), vecs(&["s", "srv"])),
             ("index".into(), vec![]),
-            ("graph".into(), vec!["g".into()]),
+            ("graph".into(), vecs(&["g"])),
         ];
         let resources = vec![
-            ("data".into(), "collection".into(), vec!["col".into()]),
-            ("server".into(), "grpc".into(), vec!["rpc".into()]),
+            ("data".into(), "collection".into(), vecs(&["col"])),
+            ("server".into(), "grpc".into(), vecs(&["rpc"])),
             ("server".into(), "http".into(), vec![]),
             ("index".into(), "vector".into(), vec![]),
-            ("graph".into(), "node".into(), vec!["n".into()]),
+            ("graph".into(), "node".into(), vecs(&["n"])),
         ];
         let verbs = vec![
             ("data".into(), "collection".into(), "list".into(), vec![]),
             ("data".into(), "collection".into(), "create".into(), vec![]),
-            (
-                "server".into(),
-                "grpc".into(),
-                "start".into(),
-                vec!["s".into()],
-            ),
+            ("server".into(), "grpc".into(), "start".into(), vecs(&["s"])),
             ("server".into(), "http".into(), "start".into(), vec![]),
             ("index".into(), "vector".into(), "build".into(), vec![]),
-            (
-                "graph".into(),
-                "node".into(),
-                "query".into(),
-                vec!["q".into()],
-            ),
+            ("graph".into(), "node".into(), "query".into(), vecs(&["q"])),
             ("graph".into(), "node".into(), "traverse".into(), vec![]),
         ];
         RouteTree::build(&domains, &resources, &verbs)
@@ -430,221 +329,81 @@ mod tests {
         Token::Positional(s.to_string())
     }
 
-    fn long_flag(name: &str) -> Token {
-        Token::LongFlag {
-            name: name.to_string(),
-            value: None,
-        }
-    }
-
-    // ----------------------------------------------------------------
-    // 1. Full command resolution
-    // ----------------------------------------------------------------
     #[test]
-    fn test_resolve_full_command() {
+    fn resolve_full_alias_compat_and_remaining_tokens() {
         let tree = test_tree();
-        let tokens = vec![pos("data"), pos("collection"), pos("list")];
-        match tree.resolve(&tokens) {
-            RouteResolution::Resolved {
-                path,
-                remaining_tokens,
-            } => {
-                assert_eq!(path.domain, "data");
-                assert_eq!(path.resource.as_deref(), Some("collection"));
-                assert_eq!(path.verb.as_deref(), Some("list"));
-                assert!(remaining_tokens.is_empty());
+        for (input, exp_d, exp_r, exp_v) in [
+            (vec![pos("data"), pos("collection"), pos("list")], "data", "collection", "list"),
+            (vec![pos("s"), pos("grpc"), pos("s")], "server", "grpc", "start"),
+            (vec![pos("data"), pos("list"), pos("collection")], "data", "collection", "list"),
+        ] {
+            match tree.resolve(&input) {
+                RouteResolution::Resolved { path, remaining_tokens } => {
+                    assert_eq!(path.domain, exp_d);
+                    assert_eq!(path.resource.as_deref(), Some(exp_r));
+                    assert_eq!(path.verb.as_deref(), Some(exp_v));
+                    assert!(remaining_tokens.is_empty());
+                }
+                other => panic!("expected Resolved, got {other:?}"),
             }
-            other => panic!("expected Resolved, got {:?}", other),
         }
-    }
 
-    // ----------------------------------------------------------------
-    // 2. Alias resolution
-    // ----------------------------------------------------------------
-    #[test]
-    fn test_resolve_with_aliases() {
-        let tree = test_tree();
-        let tokens = vec![pos("s"), pos("grpc"), pos("s")];
-        match tree.resolve(&tokens) {
-            RouteResolution::Resolved {
-                path,
-                remaining_tokens,
-            } => {
-                assert_eq!(path.domain, "server");
-                assert_eq!(path.resource.as_deref(), Some("grpc"));
-                assert_eq!(path.verb.as_deref(), Some("start"));
-                assert!(remaining_tokens.is_empty());
-            }
-            other => panic!("expected Resolved, got {:?}", other),
-        }
-    }
-
-    // ----------------------------------------------------------------
-    // 3. Global help
-    // ----------------------------------------------------------------
-    #[test]
-    fn test_resolve_global_help() {
-        let tree = test_tree();
-        let tokens = vec![pos("help")];
-        match tree.resolve(&tokens) {
-            RouteResolution::GlobalCommand {
-                name,
-                remaining_tokens,
-            } => {
-                assert_eq!(name, "help");
-                assert!(remaining_tokens.is_empty());
-            }
-            other => panic!("expected GlobalCommand, got {:?}", other),
-        }
-    }
-
-    // ----------------------------------------------------------------
-    // 4. Global version
-    // ----------------------------------------------------------------
-    #[test]
-    fn test_resolve_global_version() {
-        let tree = test_tree();
-        let tokens = vec![pos("version")];
-        match tree.resolve(&tokens) {
-            RouteResolution::GlobalCommand {
-                name,
-                remaining_tokens,
-            } => {
-                assert_eq!(name, "version");
-                assert!(remaining_tokens.is_empty());
-            }
-            other => panic!("expected GlobalCommand, got {:?}", other),
-        }
-    }
-
-    // ----------------------------------------------------------------
-    // 5. Partial domain
-    // ----------------------------------------------------------------
-    #[test]
-    fn test_resolve_partial_domain() {
-        let tree = test_tree();
-        let tokens = vec![pos("data")];
-        match tree.resolve(&tokens) {
-            RouteResolution::PartialDomain {
-                domain,
-                remaining_tokens,
-            } => {
-                assert_eq!(domain, "data");
-                assert!(remaining_tokens.is_empty());
-            }
-            other => panic!("expected PartialDomain, got {:?}", other),
-        }
-    }
-
-    // ----------------------------------------------------------------
-    // 6. Partial resource
-    // ----------------------------------------------------------------
-    #[test]
-    fn test_resolve_partial_resource() {
-        let tree = test_tree();
-        let tokens = vec![pos("data"), pos("collection")];
-        match tree.resolve(&tokens) {
-            RouteResolution::PartialResource {
-                domain,
-                resource,
-                remaining_tokens,
-            } => {
-                assert_eq!(domain, "data");
-                assert_eq!(resource, "collection");
-                assert!(remaining_tokens.is_empty());
-            }
-            other => panic!("expected PartialResource, got {:?}", other),
-        }
-    }
-
-    // ----------------------------------------------------------------
-    // 7. Unknown domain
-    // ----------------------------------------------------------------
-    #[test]
-    fn test_resolve_unknown_domain() {
-        let tree = test_tree();
-        let tokens = vec![pos("daat"), pos("collection"), pos("list")];
-        match tree.resolve(&tokens) {
-            RouteResolution::Unknown {
-                tokens: toks,
-                suggestions,
-            } => {
-                assert_eq!(toks, vec!["daat", "collection", "list"]);
-                assert!(suggestions.contains(&"data".to_string()));
-            }
-            other => panic!("expected Unknown, got {:?}", other),
-        }
-    }
-
-    // ----------------------------------------------------------------
-    // 8. Compat translation (legacy order: domain verb resource)
-    // ----------------------------------------------------------------
-    #[test]
-    fn test_resolve_compat_translation() {
-        let tree = test_tree();
-        // Legacy: red data list collection -> canonical: red data collection list
-        let tokens = vec![pos("data"), pos("list"), pos("collection")];
-        match tree.resolve(&tokens) {
-            RouteResolution::Resolved { path, .. } => {
-                assert_eq!(path.domain, "data");
-                assert_eq!(path.resource.as_deref(), Some("collection"));
-                assert_eq!(path.verb.as_deref(), Some("list"));
-            }
-            other => panic!("expected Resolved via compat swap, got {:?}", other),
-        }
-    }
-
-    // ----------------------------------------------------------------
-    // 9. Remaining tokens pass-through
-    // ----------------------------------------------------------------
-    #[test]
-    fn test_resolve_with_remaining_tokens() {
-        let tree = test_tree();
         let tokens = vec![
             pos("server"),
             pos("grpc"),
             pos("start"),
             pos("--path"),
-            long_flag("bind"),
+            Token::LongFlag { name: "bind".into(), value: None },
             pos("0.0.0.0:6380"),
         ];
         match tree.resolve(&tokens) {
-            RouteResolution::Resolved {
-                path,
-                remaining_tokens,
-            } => {
-                assert_eq!(path.domain, "server");
-                assert_eq!(path.resource.as_deref(), Some("grpc"));
-                assert_eq!(path.verb.as_deref(), Some("start"));
-                // remaining: "--path" positional, --bind flag, "0.0.0.0:6380" positional
+            RouteResolution::Resolved { path, remaining_tokens } => {
+                assert_eq!((path.domain.as_str(), path.resource.as_deref(), path.verb.as_deref()), ("server", Some("grpc"), Some("start")));
                 assert_eq!(remaining_tokens.len(), 3);
                 assert_eq!(remaining_tokens[0], pos("--path"));
             }
-            other => panic!("expected Resolved, got {:?}", other),
+            other => panic!("expected Resolved, got {other:?}"),
         }
     }
 
-    // ----------------------------------------------------------------
-    // 10. domains() and resources() listing
-    // ----------------------------------------------------------------
     #[test]
-    fn test_domains_and_resources_listing() {
+    fn resolve_globals_partials_unknown_and_listings() {
         let tree = test_tree();
-        let domains = tree.domains();
-        assert!(domains.contains(&"data"));
-        assert!(domains.contains(&"server"));
-        assert!(domains.contains(&"index"));
-        assert!(domains.contains(&"graph"));
+        for cmd in ["help", "version"] {
+            match tree.resolve(&[pos(cmd)]) {
+                RouteResolution::GlobalCommand { name, remaining_tokens } => {
+                    assert_eq!(name, cmd);
+                    assert!(remaining_tokens.is_empty());
+                }
+                other => panic!("expected GlobalCommand({cmd}), got {other:?}"),
+            }
+        }
 
-        let resources = tree.resources("server");
-        assert!(resources.contains(&"grpc"));
-        assert!(resources.contains(&"http"));
+        match tree.resolve(&[pos("data")]) {
+            RouteResolution::PartialDomain { domain, remaining_tokens } => {
+                assert_eq!(domain, "data");
+                assert!(remaining_tokens.is_empty());
+            }
+            other => panic!("expected PartialDomain, got {other:?}"),
+        }
+        match tree.resolve(&[pos("data"), pos("collection")]) {
+            RouteResolution::PartialResource { domain, resource, remaining_tokens } => {
+                assert_eq!((domain.as_str(), resource.as_str()), ("data", "collection"));
+                assert!(remaining_tokens.is_empty());
+            }
+            other => panic!("expected PartialResource, got {other:?}"),
+        }
+        match tree.resolve(&[pos("daat"), pos("collection"), pos("list")]) {
+            RouteResolution::Unknown { tokens, suggestions } => {
+                assert_eq!(tokens, vec!["daat", "collection", "list"]);
+                assert!(suggestions.contains(&"data".to_string()));
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
 
-        let verbs = tree.verbs("data", "collection");
-        assert!(verbs.contains(&"list"));
-        assert!(verbs.contains(&"create"));
-
-        // Non-existent domain returns empty.
+        assert_eq!(tree.domains(), vec!["data", "graph", "index", "server"]);
+        assert_eq!(tree.resources("server"), vec!["grpc", "http"]);
+        assert_eq!(tree.verbs("data", "collection"), vec!["create", "list"]);
         assert!(tree.resources("fake").is_empty());
         assert!(tree.verbs("fake", "foo").is_empty());
     }

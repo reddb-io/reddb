@@ -454,11 +454,11 @@ impl ClientTopology {
             TopologyUpdate::Full(snapshot) => self.apply_refresh(snapshot),
             TopologyUpdate::Range(range) => {
                 let key = range.key();
-                let newer = match self.ranges.get(&key) {
-                    Some(current) => range.version() > current.version(),
-                    None => true,
-                };
-                if !newer {
+                if self
+                    .ranges
+                    .get(&key)
+                    .is_some_and(|current| range.version() <= current.version())
+                {
                     return RefreshOutcome::Ignored;
                 }
                 if range.version() > self.version {
@@ -545,18 +545,12 @@ mod tests {
             ShardKeyMode::Hash,
             RangeBounds::full(),
             ident(owner),
-            replicas.iter().map(|r| ident(r)).collect::<Vec<_>>(),
+            replicas.iter().map(|r| ident(r)),
             PlacementMetadata::with_replication_factor(3),
         )
     }
 
-    fn split_range(
-        coll: &CollectionId,
-        id: u64,
-        lower: RangeBound,
-        upper: RangeBound,
-        owner: &str,
-    ) -> RangeOwnership {
+    fn split_range(coll: &CollectionId, id: u64, lower: RangeBound, upper: RangeBound, owner: &str) -> RangeOwnership {
         RangeOwnership::establish(
             coll.clone(),
             RangeId::new(id),
@@ -568,33 +562,22 @@ mod tests {
         )
     }
 
+    fn two_part_catalog(parts: &CollectionId) -> ShardOwnershipCatalog {
+        catalog_with([
+            split_range(parts, 1, RangeBound::Min, RangeBound::key(b"m"), "CN=node-a"),
+            split_range(parts, 2, RangeBound::key(b"m"), RangeBound::Max, "CN=node-b"),
+        ])
+    }
+
     fn single_hash_slot_bounds(key: &[u8]) -> RangeBounds {
         let slot = super::super::slot::hash_shard_key_to_slot(key);
-        let lower = RangeBound::key(slot.range_key());
         let upper = match slot.value().checked_add(1) {
             Some(next) if next < super::super::slot::PRODUCTION_HASH_SLOT_COUNT => {
                 RangeBound::key(super::super::slot::HashSlot::new(next).unwrap().range_key())
             }
             _ => RangeBound::Max,
         };
-        RangeBounds::new(lower, upper).unwrap()
-    }
-
-    fn hash_slot_range(
-        coll: &CollectionId,
-        id: u64,
-        shard_key: &[u8],
-        owner: &str,
-    ) -> RangeOwnership {
-        RangeOwnership::establish(
-            coll.clone(),
-            RangeId::new(id),
-            ShardKeyMode::Hash,
-            single_hash_slot_bounds(shard_key),
-            ident(owner),
-            Vec::<NodeIdentity>::new(),
-            PlacementMetadata::with_replication_factor(1),
-        )
+        RangeBounds::new(RangeBound::key(slot.range_key()), upper).unwrap()
     }
 
     fn catalog_with(ranges: impl IntoIterator<Item = RangeOwnership>) -> ShardOwnershipCatalog {
@@ -605,528 +588,184 @@ mod tests {
         catalog
     }
 
-    // AC #1: a topology payload carries enough per-range routing metadata (owner,
-    // replicas, epoch, version, bounds) for a driver to route directly.
-    #[test]
-    fn snapshot_exposes_routing_metadata_for_direct_routing() {
-        let orders = collection("orders");
-        let catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
+    fn transfer(cat: &mut ShardOwnershipCatalog, coll: &CollectionId, id: u64, to: &str, replicas: &[&str]) {
+        let cur = cat.range(coll, RangeId::new(id)).unwrap().clone();
+        cat.apply_update(cur.transfer_to(ident(to), replicas.iter().map(|r| ident(r)))).unwrap();
+    }
 
-        let snapshot = catalog.topology_snapshot();
-        assert_eq!(snapshot.version(), CatalogVersion::initial());
-        assert_eq!(snapshot.ranges().len(), 1);
-
-        let range = snapshot
-            .route(&orders, b"any-key")
-            .expect("full range covers all keys");
-        assert_eq!(range.owner(), &ident("CN=node-a"));
-        assert_eq!(range.replicas(), &[ident("CN=node-b")]);
-        assert_eq!(range.epoch(), OwnershipEpoch::initial());
-        assert_eq!(range.range_id(), RangeId::new(1));
+    fn tx_hint(cat: &ShardOwnershipCatalog, from: &str, coll: &CollectionId) -> RoutingHint {
+        let req = RoutedRequest::new(coll.clone(), b"k".to_vec(), RequestOperation::Transaction);
+        match cat.plan_route(&ident(from), &req, &RoutingPolicy::forwarding()) {
+            RouteDecision::Redirect { hint, .. } => hint,
+            other => panic!("expected Redirect, got {other:?}"),
+        }
     }
 
     #[test]
-    fn snapshot_exposes_explicit_replica_roles() {
+    fn snapshot_metadata_replica_roles_transitions_and_client_routing() {
         let orders = collection("orders");
-        let catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])
+        let base_cat = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
+        let snap = base_cat.topology_snapshot();
+        assert_eq!((snap.version(), snap.ranges().len()), (CatalogVersion::initial(), 1));
+        let r = snap.route(&orders, b"any-key").unwrap();
+        assert_eq!(
+            (r.owner(), r.replicas(), r.epoch(), r.range_id()),
+            (&ident("CN=node-a"), &[ident("CN=node-b")][..], OwnershipEpoch::initial(), RangeId::new(1))
+        );
+
+        // Explicit replica roles + group/authority projection across transitions.
+        let mut role_cat = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])
             .with_collection_group(CollectionGroupId::new("commerce").unwrap())
             .with_placement_authority(PlacementAuthorityId::new("pa-commerce-1").unwrap())
             .with_compressed_archive_replicas([ident("CN=node-c")])]);
-
-        let snapshot = catalog.topology_snapshot();
-        assert_eq!(snapshot.authority(), TopologyAuthority::RoutingMetadataOnly);
-        let range = snapshot
-            .route(&orders, b"any-key")
-            .expect("full range covers all keys");
-
-        assert_eq!(range.owner(), &ident("CN=node-a"));
-        assert_eq!(range.range_owner(), &ident("CN=node-a"));
+        let rsnap = role_cat.topology_snapshot();
+        assert_eq!(rsnap.authority(), TopologyAuthority::RoutingMetadataOnly);
+        let rr = rsnap.route(&orders, b"any-key").unwrap();
         assert_eq!(
-            range.collection_group(),
-            &CollectionGroupId::new("commerce").unwrap()
+            (rr.owner(), rr.range_owner(), rr.collection_group(), rr.placement_authority()),
+            (&ident("CN=node-a"), &ident("CN=node-a"), &CollectionGroupId::new("commerce").unwrap(), &PlacementAuthorityId::new("pa-commerce-1").unwrap())
         );
-        assert_eq!(
-            range.placement_authority(),
-            &PlacementAuthorityId::new("pa-commerce-1").unwrap()
-        );
-        assert_eq!(range.hot_mirror_replicas(), &[ident("CN=node-b")]);
-        assert_eq!(range.compressed_archive_replicas(), &[ident("CN=node-c")]);
-        assert_eq!(range.promotion_candidates(), &[ident("CN=node-b")]);
-        assert_eq!(
-            range.replica_role_of(&ident("CN=node-b")),
-            Some(ReplicaRole::HotMirror)
-        );
-        assert_eq!(
-            range.replica_role_of(&ident("CN=node-c")),
-            Some(ReplicaRole::CompressedArchive)
-        );
-    }
+        assert_eq!((rr.hot_mirror_replicas(), rr.compressed_archive_replicas(), rr.promotion_candidates()), (&[ident("CN=node-b")][..], &[ident("CN=node-c")][..], &[ident("CN=node-b")][..]));
+        assert_eq!((rr.replica_role_of(&ident("CN=node-b")), rr.replica_role_of(&ident("CN=node-c"))), (Some(ReplicaRole::HotMirror), Some(ReplicaRole::CompressedArchive)));
 
-    #[test]
-    fn serving_graph_reflects_ownership_transitions_and_replica_roles() {
-        let orders = collection("orders");
-        let range = full_range(&orders, 1, "CN=node-a", &["CN=node-b"])
-            .with_collection_group(CollectionGroupId::new("commerce").unwrap())
-            .with_placement_authority(PlacementAuthorityId::new("pa-commerce-1").unwrap())
-            .with_compressed_archive_replicas([ident("CN=node-c")]);
-        let mut catalog = catalog_with([range]);
-
-        let current = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
-        catalog
-            .apply_update(current.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
-            .unwrap();
-        let current = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
-        catalog
-            .apply_update(current.update_replica_roles([ident("CN=node-a")], [ident("CN=node-d")]))
-            .unwrap();
-
-        let projected = catalog
-            .topology_snapshot()
-            .range(&orders, RangeId::new(1))
-            .unwrap()
-            .clone();
-
-        assert_eq!(projected.range_owner(), &ident("CN=node-b"));
-        assert_eq!(projected.hot_mirror_replicas(), &[ident("CN=node-a")]);
+        transfer(&mut role_cat, &orders, 1, "CN=node-b", &["CN=node-a"]);
+        let cur = role_cat.range(&orders, RangeId::new(1)).unwrap().clone();
+        role_cat.apply_update(cur.update_replica_roles([ident("CN=node-a")], [ident("CN=node-d")])).unwrap();
+        let proj = role_cat.topology_snapshot().range(&orders, RangeId::new(1)).unwrap().clone();
         assert_eq!(
-            projected.compressed_archive_replicas(),
-            &[ident("CN=node-d")]
+            (proj.range_owner(), proj.hot_mirror_replicas(), proj.compressed_archive_replicas(), proj.placement_authority()),
+            (&ident("CN=node-b"), &[ident("CN=node-a")][..], &[ident("CN=node-d")][..], &PlacementAuthorityId::new("pa-commerce-1").unwrap())
         );
-        assert_eq!(
-            projected.placement_authority(),
-            &PlacementAuthorityId::new("pa-commerce-1").unwrap()
-        );
-    }
 
-    // AC #1: an ordered, multi-range collection routes keys to distinct owners
-    // entirely client-side from the snapshot.
-    #[test]
-    fn snapshot_routes_keys_to_distinct_owners() {
+        // Multi-range ordered routing + hash shard-key slot routing.
         let parts = collection("parts");
-        let catalog = catalog_with([
-            split_range(
-                &parts,
-                1,
-                RangeBound::Min,
-                RangeBound::key(b"m"),
-                "CN=node-a",
-            ),
-            split_range(
-                &parts,
-                2,
-                RangeBound::key(b"m"),
-                RangeBound::Max,
-                "CN=node-b",
-            ),
-        ]);
-        let snapshot = catalog.topology_snapshot();
+        let psnap = two_part_catalog(&parts).topology_snapshot();
+        assert_eq!((psnap.route(&parts, b"apple").unwrap().owner(), psnap.route(&parts, b"zebra").unwrap().owner()), (&ident("CN=node-a"), &ident("CN=node-b")));
 
-        assert_eq!(
-            snapshot.route(&parts, b"apple").unwrap().owner(),
-            &ident("CN=node-a")
-        );
-        assert_eq!(
-            snapshot.route(&parts, b"zebra").unwrap().owner(),
-            &ident("CN=node-b")
-        );
-    }
-
-    // AC #3: a driver polls a snapshot and resolves owners from its cache.
-    #[test]
-    fn client_resolves_owner_from_polled_snapshot() {
-        let orders = collection("orders");
-        let catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &[])]);
-        let client = ClientTopology::from_snapshot(catalog.topology_snapshot());
-
-        assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-a"));
-        assert!(!client.needs_refresh());
-    }
-
-    #[test]
-    fn client_resolves_hash_collection_by_shard_key_slot() {
-        let orders = collection("orders");
         let key = b"tenant:42";
-        let catalog = catalog_with([hash_slot_range(&orders, 1, key, "CN=node-a")]);
-        let client = ClientTopology::from_snapshot(catalog.topology_snapshot());
-
-        let routed = client
-            .route_shard_key(&orders, key)
-            .expect("hash slot range covers the logical shard key");
-        assert_eq!(routed.owner(), &ident("CN=node-a"));
+        let slot_cat = catalog_with([RangeOwnership::establish(
+            orders.clone(),
+            RangeId::new(1),
+            ShardKeyMode::Hash,
+            single_hash_slot_bounds(key),
+            ident("CN=node-a"),
+            Vec::<NodeIdentity>::new(),
+            PlacementMetadata::with_replication_factor(1),
+        )]);
+        let client = ClientTopology::from_snapshot(slot_cat.topology_snapshot());
+        assert!(!client.needs_refresh());
+        assert_eq!(client.route_shard_key(&orders, key).unwrap().owner(), &ident("CN=node-a"));
         assert_eq!(client.resolve(&orders, key).unwrap(), &ident("CN=node-a"));
     }
 
-    // AC #3 + polling baseline: refresh is monotonic — a newer poll is adopted, a
-    // stale or duplicate poll is ignored and cannot roll the cache backwards.
     #[test]
-    fn refresh_is_monotonic() {
+    fn monotonic_refresh_same_generation_updates_and_rollback_protection() {
+        // Basic monotonic refresh & duplicate no-op.
         let orders = collection("orders");
-        let mut catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
-        let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
+        let mut cat = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
+        let mut client = ClientTopology::from_snapshot(cat.topology_snapshot());
         let v1 = client.version();
-
-        // Ownership transfers a -> b; poll the new snapshot.
-        let r = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
-        catalog
-            .apply_update(r.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
-            .unwrap();
-        let fresh = catalog.topology_snapshot();
+        transfer(&mut cat, &orders, 1, "CN=node-b", &["CN=node-a"]);
+        let fresh = cat.topology_snapshot();
         assert!(fresh.version() > v1);
-
-        assert_eq!(
-            client.apply_refresh(fresh.clone()),
-            RefreshOutcome::Applied { ranges_changed: 1 }
-        );
+        assert_eq!(client.apply_refresh(fresh.clone()), RefreshOutcome::Applied { ranges_changed: 1 });
         assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
-
-        // Re-applying the same snapshot is a no-op.
         assert_eq!(client.apply_refresh(fresh), RefreshOutcome::Ignored);
-    }
 
-    #[test]
-    fn refresh_applies_same_generation_snapshot_when_another_range_changed() {
+        // Same-generation snapshot with another range changed applies; conflicting fork cannot roll back.
         let parts = collection("parts");
-        let mut catalog = catalog_with([
-            split_range(
-                &parts,
-                1,
-                RangeBound::Min,
-                RangeBound::key(b"m"),
-                "CN=node-a",
-            ),
-            split_range(
-                &parts,
-                2,
-                RangeBound::key(b"m"),
-                RangeBound::Max,
-                "CN=node-b",
-            ),
-        ]);
-        let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
+        let base = two_part_catalog(&parts);
+        let mut live = base.clone();
+        let mut fork = base;
+        let mut c_parts = ClientTopology::from_snapshot(live.topology_snapshot());
 
-        let r1 = catalog.range(&parts, RangeId::new(1)).unwrap().clone();
-        catalog
-            .apply_update(r1.transfer_to(ident("CN=node-c"), Vec::<NodeIdentity>::new()))
-            .unwrap();
-        assert_eq!(
-            client.apply_refresh(catalog.topology_snapshot()),
-            RefreshOutcome::Applied { ranges_changed: 1 }
-        );
-        assert_eq!(
-            client.resolve(&parts, b"apple").unwrap(),
-            &ident("CN=node-c")
-        );
+        transfer(&mut live, &parts, 1, "CN=node-c", &[]);
+        assert_eq!(c_parts.apply_refresh(live.topology_snapshot()), RefreshOutcome::Applied { ranges_changed: 1 });
+        assert_eq!(c_parts.resolve(&parts, b"apple").unwrap(), &ident("CN=node-c"));
 
-        let r2 = catalog.range(&parts, RangeId::new(2)).unwrap().clone();
-        catalog
-            .apply_update(r2.transfer_to(ident("CN=node-d"), Vec::<NodeIdentity>::new()))
-            .unwrap();
-        let same_generation = catalog.topology_snapshot();
-        assert_eq!(same_generation.version(), client.version());
+        // Fork only moved range 2 (range 1 is still v1) -> rejected so range 1 never rolls back.
+        transfer(&mut fork, &parts, 2, "CN=node-d", &[]);
+        let fork_snap = fork.topology_snapshot();
+        assert_eq!(fork_snap.version(), c_parts.version());
+        assert_eq!(c_parts.apply_refresh(fork_snap), RefreshOutcome::Ignored);
+        assert_eq!((c_parts.resolve(&parts, b"apple").unwrap(), c_parts.resolve(&parts, b"zebra").unwrap()), (&ident("CN=node-c"), &ident("CN=node-b")));
 
-        assert_eq!(
-            client.apply_refresh(same_generation),
-            RefreshOutcome::Applied { ranges_changed: 1 }
-        );
-        assert_eq!(
-            client.resolve(&parts, b"zebra").unwrap(),
-            &ident("CN=node-d")
-        );
+        // Live moves range 2 as well (same max version, no rollback) -> applied!
+        transfer(&mut live, &parts, 2, "CN=node-d", &[]);
+        let same_gen = live.topology_snapshot();
+        assert_eq!(same_gen.version(), c_parts.version());
+        assert_eq!(c_parts.apply_refresh(same_gen), RefreshOutcome::Applied { ranges_changed: 1 });
+        assert_eq!(c_parts.resolve(&parts, b"zebra").unwrap(), &ident("CN=node-d"));
     }
 
     #[test]
-    fn equal_generation_refresh_does_not_roll_back_a_newer_range() {
-        let parts = collection("parts");
-        let base = catalog_with([
-            split_range(
-                &parts,
-                1,
-                RangeBound::Min,
-                RangeBound::key(b"m"),
-                "CN=node-a",
-            ),
-            split_range(
-                &parts,
-                2,
-                RangeBound::key(b"m"),
-                RangeBound::Max,
-                "CN=node-b",
-            ),
-        ]);
-        let mut current_catalog = base.clone();
-        let mut stale_fork = base;
-        let mut client = ClientTopology::from_snapshot(current_catalog.topology_snapshot());
-
-        let r1 = current_catalog
-            .range(&parts, RangeId::new(1))
-            .unwrap()
-            .clone();
-        current_catalog
-            .apply_update(r1.transfer_to(ident("CN=node-c"), Vec::<NodeIdentity>::new()))
-            .unwrap();
-        assert!(client
-            .apply_refresh(current_catalog.topology_snapshot())
-            .was_applied());
-
-        let r2 = stale_fork.range(&parts, RangeId::new(2)).unwrap().clone();
-        stale_fork
-            .apply_update(r2.transfer_to(ident("CN=node-d"), Vec::<NodeIdentity>::new()))
-            .unwrap();
-        let fork_snapshot = stale_fork.topology_snapshot();
-        assert_eq!(fork_snapshot.version(), client.version());
-
-        assert_eq!(client.apply_refresh(fork_snapshot), RefreshOutcome::Ignored);
-        assert_eq!(
-            client.resolve(&parts, b"apple").unwrap(),
-            &ident("CN=node-c")
-        );
-        assert_eq!(
-            client.resolve(&parts, b"zebra").unwrap(),
-            &ident("CN=node-b")
-        );
-    }
-
-    // AC #2 + AC #3: a stale-ownership redirect hint corrects the cache without
-    // being authoritative — it advances the owner but raises needs_refresh.
-    #[test]
-    fn redirect_hint_corrects_cache_but_is_not_authoritative() {
+    fn advisory_hints_are_bounded_and_reconciled_by_authoritative_poll() {
         let orders = collection("orders");
-        let mut catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
-        let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
+        let mut cat = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
+        let early_hint = tx_hint(&cat, "CN=node-b", &orders);
+        let mut client = ClientTopology::from_snapshot(cat.topology_snapshot());
 
-        // Ownership moves a -> b on the server; the driver has not polled yet.
-        let r = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
-        catalog
-            .apply_update(r.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
-            .unwrap();
+        transfer(&mut cat, &orders, 1, "CN=node-b", &["CN=node-a"]);
+        assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-a"));
 
-        // The driver routes to its stale owner (node-a); the server redirects.
-        let stale_owner = client.resolve(&orders, b"k").unwrap().clone();
-        assert_eq!(stale_owner, ident("CN=node-a"));
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Transaction);
-        let hint = match catalog.plan_route(&stale_owner, &request, &RoutingPolicy::forwarding()) {
-            RouteDecision::Redirect { hint, .. } => hint,
-            other => panic!("expected redirect, got {other:?}"),
-        };
-
-        // Applying the hint corrects routing but flags the cache as advisory.
+        // Redirect hint corrects routing, flags needs_refresh; authoritative poll clears flag & restores replicas.
+        let hint = tx_hint(&cat, "CN=node-a", &orders);
         assert_eq!(client.apply_hint(&hint), HintOutcome::Corrected);
         assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
-        assert!(
-            client.needs_refresh(),
-            "a hint is advisory, not authoritative"
-        );
-
-        // An authoritative poll reconciles and clears the advisory flag.
-        assert!(client
-            .apply_refresh(catalog.topology_snapshot())
-            .was_applied());
-        assert!(!client.needs_refresh());
-        // Authority restored the replica set a hint never carried.
-        let range = client.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!(range.replicas(), &[ident("CN=node-a")]);
-    }
-
-    // AC #2: a hint cannot introduce a range — hints are not the source of
-    // ownership authority, so an unknown-range hint only forces a refresh.
-    #[test]
-    fn hint_for_unknown_range_does_not_invent_topology() {
-        let orders = collection("orders");
-        let other = collection("other");
-        let catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &[])]);
-        let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
-
-        // Forge a hint for a collection/range the cache has never seen.
-        let foreign = catalog_with([full_range(&other, 9, "CN=node-z", &[])]);
-        let request =
-            RoutedRequest::new(other.clone(), b"k".to_vec(), RequestOperation::Transaction);
-        let hint = foreign
-            .plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding())
-            .hint()
-            .cloned()
-            .unwrap();
-
-        assert_eq!(client.apply_hint(&hint), HintOutcome::UnknownRange);
-        assert!(
-            client.range(&other, RangeId::new(9)).is_none(),
-            "no phantom range"
-        );
         assert!(client.needs_refresh());
-    }
+        assert!(client.apply_refresh(cat.topology_snapshot()).was_applied());
+        assert!(!client.needs_refresh());
+        assert_eq!(client.range(&orders, RangeId::new(1)).unwrap().replicas(), &[ident("CN=node-a")]);
 
-    // AC #2: an authoritative apply that already overtook the hint makes the hint
-    // a no-op — authority wins.
-    #[test]
-    fn stale_hint_is_ignored_after_authoritative_catch_up() {
-        let orders = collection("orders");
-        let mut catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Transaction);
-        // Capture an early hint while a still owns the range.
-        let early_hint = catalog
-            .plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding())
-            .hint()
-            .cloned()
-            .unwrap();
-
-        // Server advances; driver polls the fresh snapshot authoritatively.
-        let r = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
-        catalog
-            .apply_update(r.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
-            .unwrap();
-        let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
-
-        // The stale early hint (owner a, epoch 1) must not roll routing back.
+        // Stale early hint is ignored once authoritative cache is ahead.
         assert_eq!(client.apply_hint(&early_hint), HintOutcome::AlreadyCurrent);
         assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
         assert!(!client.needs_refresh());
+
+        // Hint for unknown range never invents topology, only raises needs_refresh.
+        let other = collection("other");
+        let foreign = catalog_with([full_range(&other, 9, "CN=node-z", &[])]);
+        assert_eq!(client.apply_hint(&tx_hint(&foreign, "CN=node-b", &other)), HintOutcome::UnknownRange);
+        assert!(client.range(&other, RangeId::new(9)).is_none() && client.needs_refresh());
     }
 
-    // AC #4: a pushed full snapshot is adopted exactly like a poll.
     #[test]
-    fn push_full_snapshot_applies_like_a_poll() {
+    fn push_updates_handle_full_delta_missed_and_out_of_order_delivery() {
+        // Full snapshot push & missed-push fallback via hint + poll.
         let orders = collection("orders");
-        let mut catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &[])]);
-        let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
+        let mut cat = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
+        let mut c_full = ClientTopology::from_snapshot(cat.topology_snapshot());
+        let mut c_miss = c_full.clone();
+        transfer(&mut cat, &orders, 1, "CN=node-b", &["CN=node-a"]);
+        let full_push = TopologyUpdate::Full(cat.topology_snapshot());
+        assert!(c_full.apply_update(full_push).was_applied());
+        assert_eq!(c_full.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
 
-        let r = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
-        catalog
-            .apply_update(r.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
-            .unwrap();
-        let update = TopologyUpdate::Full(catalog.topology_snapshot());
+        // c_miss dropped the push -> converges via redirect hint + baseline poll.
+        assert_eq!(c_miss.resolve(&orders, b"k").unwrap(), &ident("CN=node-a"));
+        assert_eq!(c_miss.apply_hint(&tx_hint(&cat, "CN=node-a", &orders)), HintOutcome::Corrected);
+        assert_eq!(c_miss.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
+        assert!(c_miss.needs_refresh() && c_miss.apply_refresh(cat.topology_snapshot()).was_applied() && !c_miss.needs_refresh());
 
-        assert!(client.apply_update(update).was_applied());
-        assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
-    }
-
-    // AC #4: a pushed single-range delta advances just that range.
-    #[test]
-    fn push_range_delta_advances_one_range() {
+        // Single-range delta push advances only target range.
         let parts = collection("parts");
-        let mut catalog = catalog_with([
-            split_range(
-                &parts,
-                1,
-                RangeBound::Min,
-                RangeBound::key(b"m"),
-                "CN=node-a",
-            ),
-            split_range(
-                &parts,
-                2,
-                RangeBound::key(b"m"),
-                RangeBound::Max,
-                "CN=node-b",
-            ),
-        ]);
-        let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
+        let mut pcat = two_part_catalog(&parts);
+        let mut pc = ClientTopology::from_snapshot(pcat.topology_snapshot());
+        transfer(&mut pcat, &parts, 2, "CN=node-c", &[]);
+        let moved = pcat.topology_snapshot().range(&parts, RangeId::new(2)).unwrap().clone();
+        assert_eq!(pc.apply_update(TopologyUpdate::Range(moved)), RefreshOutcome::Applied { ranges_changed: 1 });
+        assert_eq!((pc.resolve(&parts, b"apple").unwrap(), pc.resolve(&parts, b"zebra").unwrap()), (&ident("CN=node-a"), &ident("CN=node-c")));
 
-        // Only range 2 moves b -> c.
-        let r2 = catalog.range(&parts, RangeId::new(2)).unwrap().clone();
-        catalog
-            .apply_update(r2.transfer_to(ident("CN=node-c"), Vec::<NodeIdentity>::new()))
-            .unwrap();
-        let moved = catalog
-            .topology_snapshot()
-            .range(&parts, RangeId::new(2))
-            .unwrap()
-            .clone();
-
-        assert_eq!(
-            client.apply_update(TopologyUpdate::Range(moved)),
-            RefreshOutcome::Applied { ranges_changed: 1 }
-        );
-        // Range 1 untouched, range 2 advanced.
-        assert_eq!(
-            client.resolve(&parts, b"apple").unwrap(),
-            &ident("CN=node-a")
-        );
-        assert_eq!(
-            client.resolve(&parts, b"zebra").unwrap(),
-            &ident("CN=node-c")
-        );
-    }
-
-    // AC #5: behavior when push updates are missed — push is not mandatory for
-    // correctness. A dropped push leaves the cache stale, but a redirect hint and
-    // a later poll converge it anyway.
-    #[test]
-    fn missed_push_still_converges_via_hint_and_poll() {
-        let orders = collection("orders");
-        let mut catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
-        let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
-
-        // Server moves ownership a -> b. The push for this change is DROPPED:
-        // we deliberately never call apply_update with it.
-        let r = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
-        catalog
-            .apply_update(r.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
-            .unwrap();
-        let _dropped_push = TopologyUpdate::Full(catalog.topology_snapshot());
-
-        // The cache is stale and still points at node-a.
-        assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-a"));
-
-        // Correctness path: the stale request is redirected; the hint corrects.
-        let request =
-            RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Transaction);
-        let hint = catalog
-            .plan_route(&ident("CN=node-a"), &request, &RoutingPolicy::forwarding())
-            .hint()
-            .cloned()
-            .unwrap();
-        assert_eq!(client.apply_hint(&hint), HintOutcome::Corrected);
-        assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
-        assert!(client.needs_refresh());
-
-        // Baseline poll reconciles the cache fully despite the missed push.
-        assert!(client
-            .apply_refresh(catalog.topology_snapshot())
-            .was_applied());
-        assert!(!client.needs_refresh());
-    }
-
-    // AC #4: out-of-order pushes are safe — a newer delta applied before an older
-    // one wins, and the older one is then ignored.
-    #[test]
-    fn out_of_order_push_keeps_newest() {
-        let orders = collection("orders");
-        let mut catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
-        let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
-
-        // v2: a -> b.
-        let r1 = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
-        catalog
-            .apply_update(r1.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
-            .unwrap();
-        let push_v2 = catalog
-            .topology_snapshot()
-            .range(&orders, RangeId::new(1))
-            .unwrap()
-            .clone();
-
-        // v3: b -> c.
-        let r2 = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
-        catalog
-            .apply_update(r2.transfer_to(ident("CN=node-c"), [ident("CN=node-b")]))
-            .unwrap();
-        let push_v3 = catalog
-            .topology_snapshot()
-            .range(&orders, RangeId::new(1))
-            .unwrap()
-            .clone();
-
-        // The newer push (v3) arrives first and is applied.
-        assert!(client
-            .apply_update(TopologyUpdate::Range(push_v3))
-            .was_applied());
-        assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-c"));
-        // The older push (v2) arrives late and is ignored — no rollback.
-        assert_eq!(
-            client.apply_update(TopologyUpdate::Range(push_v2)),
-            RefreshOutcome::Ignored
-        );
-        assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-c"));
+        // Out-of-order delta pushes: v3 arrives before v2; late v2 is ignored.
+        let mut ocat = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
+        let mut oc = ClientTopology::from_snapshot(ocat.topology_snapshot());
+        transfer(&mut ocat, &orders, 1, "CN=node-b", &["CN=node-a"]);
+        let push_v2 = ocat.topology_snapshot().range(&orders, RangeId::new(1)).unwrap().clone();
+        transfer(&mut ocat, &orders, 1, "CN=node-c", &["CN=node-b"]);
+        let push_v3 = ocat.topology_snapshot().range(&orders, RangeId::new(1)).unwrap().clone();
+        assert!(oc.apply_update(TopologyUpdate::Range(push_v3)).was_applied());
+        assert_eq!(oc.resolve(&orders, b"k").unwrap(), &ident("CN=node-c"));
+        assert_eq!(oc.apply_update(TopologyUpdate::Range(push_v2)), RefreshOutcome::Ignored);
+        assert_eq!(oc.resolve(&orders, b"k").unwrap(), &ident("CN=node-c"));
     }
 }

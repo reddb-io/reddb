@@ -1393,176 +1393,94 @@ impl RedDB {
                     "native vector artifact not found for collection '{collection}' and kind '{artifact_kind}'"
                 )
             })?;
+        let mut out = NativeVectorArtifactInspection {
+            collection: summary.collection,
+            artifact_kind: summary.artifact_kind,
+            root_page: summary.root_page,
+            page_count: summary.page_count,
+            byte_len: summary.byte_len,
+            checksum: summary.checksum,
+            node_count: 0,
+            dimension: 0,
+            max_layer: 0,
+            total_connections: 0,
+            avg_connections: 0.0,
+            entry_point: None,
+            ivf_n_lists: None,
+            ivf_non_empty_lists: None,
+            ivf_trained: None,
+            graph_edge_count: None,
+            graph_node_count: None,
+            graph_label_count: None,
+            text_doc_count: None,
+            text_term_count: None,
+            text_posting_count: None,
+            document_doc_count: None,
+            document_path_count: None,
+            document_value_count: None,
+            document_unique_value_count: None,
+        };
+        let avg = |num: u64, denom: u64| {
+            if denom == 0 {
+                0.0
+            } else {
+                num as f64 / denom as f64
+            }
+        };
         match artifact_kind {
             "hnsw" => {
-                let index = HnswIndex::from_bytes(&bytes)?;
-                let stats = index.stats();
-                Ok(NativeVectorArtifactInspection {
-                    collection: summary.collection,
-                    artifact_kind: summary.artifact_kind,
-                    root_page: summary.root_page,
-                    page_count: summary.page_count,
-                    byte_len: summary.byte_len,
-                    checksum: summary.checksum,
-                    node_count: stats.node_count as u64,
-                    dimension: stats.dimension as u32,
-                    max_layer: stats.max_layer as u32,
-                    total_connections: stats.total_connections as u64,
-                    avg_connections: stats.avg_connections,
-                    entry_point: stats.entry_point,
-                    ivf_n_lists: None,
-                    ivf_non_empty_lists: None,
-                    ivf_trained: None,
-                    graph_edge_count: None,
-                    graph_node_count: None,
-                    graph_label_count: None,
-                    text_doc_count: None,
-                    text_term_count: None,
-                    text_posting_count: None,
-                    document_doc_count: None,
-                    document_path_count: None,
-                    document_value_count: None,
-                    document_unique_value_count: None,
-                })
+                let stats = HnswIndex::from_bytes(&bytes)?.stats();
+                out.node_count = stats.node_count as u64;
+                out.dimension = stats.dimension as u32;
+                out.max_layer = stats.max_layer as u32;
+                out.total_connections = stats.total_connections as u64;
+                out.avg_connections = stats.avg_connections;
+                out.entry_point = stats.entry_point;
             }
             "ivf" => {
-                let index = IvfIndex::from_bytes(&bytes)?;
-                let stats: IvfStats = index.stats();
-                Ok(NativeVectorArtifactInspection {
-                    collection: summary.collection,
-                    artifact_kind: summary.artifact_kind,
-                    root_page: summary.root_page,
-                    page_count: summary.page_count,
-                    byte_len: summary.byte_len,
-                    checksum: summary.checksum,
-                    node_count: stats.total_vectors as u64,
-                    dimension: stats.dimension as u32,
-                    max_layer: 0,
-                    total_connections: 0,
-                    avg_connections: 0.0,
-                    entry_point: None,
-                    ivf_n_lists: Some(stats.n_lists as u32),
-                    ivf_non_empty_lists: Some(stats.non_empty_lists as u32),
-                    ivf_trained: Some(stats.trained),
-                    graph_edge_count: None,
-                    graph_node_count: None,
-                    graph_label_count: None,
-                    text_doc_count: None,
-                    text_term_count: None,
-                    text_posting_count: None,
-                    document_doc_count: None,
-                    document_path_count: None,
-                    document_value_count: None,
-                    document_unique_value_count: None,
-                })
+                let stats: IvfStats = IvfIndex::from_bytes(&bytes)?.stats();
+                out.node_count = stats.total_vectors as u64;
+                out.dimension = stats.dimension as u32;
+                out.ivf_n_lists = Some(stats.n_lists as u32);
+                out.ivf_non_empty_lists = Some(stats.non_empty_lists as u32);
+                out.ivf_trained = Some(stats.trained);
             }
             "graph.adjacency" => {
                 let (edge_count, node_count, label_count) =
                     Self::inspect_native_graph_adjacency_artifact(&bytes)?;
-                Ok(NativeVectorArtifactInspection {
-                    collection: summary.collection,
-                    artifact_kind: summary.artifact_kind,
-                    root_page: summary.root_page,
-                    page_count: summary.page_count,
-                    byte_len: summary.byte_len,
-                    checksum: summary.checksum,
-                    node_count: edge_count,
-                    dimension: 0,
-                    max_layer: 0,
-                    total_connections: edge_count,
-                    avg_connections: if node_count == 0 {
-                        0.0
-                    } else {
-                        edge_count as f64 / node_count as f64
-                    },
-                    entry_point: None,
-                    ivf_n_lists: None,
-                    ivf_non_empty_lists: None,
-                    ivf_trained: None,
-                    graph_edge_count: Some(edge_count),
-                    graph_node_count: Some(node_count),
-                    graph_label_count: Some(label_count),
-                    text_doc_count: None,
-                    text_term_count: None,
-                    text_posting_count: None,
-                    document_doc_count: None,
-                    document_path_count: None,
-                    document_value_count: None,
-                    document_unique_value_count: None,
-                })
+                out.node_count = edge_count;
+                out.total_connections = edge_count;
+                out.avg_connections = avg(edge_count, node_count);
+                out.graph_edge_count = Some(edge_count);
+                out.graph_node_count = Some(node_count);
+                out.graph_label_count = Some(label_count);
             }
             "text.fulltext" => {
                 let (doc_count, term_count, posting_count) =
                     Self::inspect_native_fulltext_artifact(&bytes)?;
-                Ok(NativeVectorArtifactInspection {
-                    collection: summary.collection,
-                    artifact_kind: summary.artifact_kind,
-                    root_page: summary.root_page,
-                    page_count: summary.page_count,
-                    byte_len: summary.byte_len,
-                    checksum: summary.checksum,
-                    node_count: posting_count,
-                    dimension: 0,
-                    max_layer: term_count as u32,
-                    total_connections: posting_count,
-                    avg_connections: if doc_count == 0 {
-                        0.0
-                    } else {
-                        posting_count as f64 / doc_count as f64
-                    },
-                    entry_point: None,
-                    ivf_n_lists: None,
-                    ivf_non_empty_lists: None,
-                    ivf_trained: None,
-                    graph_edge_count: None,
-                    graph_node_count: None,
-                    graph_label_count: None,
-                    text_doc_count: Some(doc_count),
-                    text_term_count: Some(term_count),
-                    text_posting_count: Some(posting_count),
-                    document_doc_count: None,
-                    document_path_count: None,
-                    document_value_count: None,
-                    document_unique_value_count: None,
-                })
+                out.node_count = posting_count;
+                out.max_layer = term_count as u32;
+                out.total_connections = posting_count;
+                out.avg_connections = avg(posting_count, doc_count);
+                out.text_doc_count = Some(doc_count);
+                out.text_term_count = Some(term_count);
+                out.text_posting_count = Some(posting_count);
             }
             "document.pathvalue" => {
                 let (doc_count, path_count, value_count, unique_value_count) =
                     Self::inspect_native_document_pathvalue_artifact(&bytes)?;
-                Ok(NativeVectorArtifactInspection {
-                    collection: summary.collection,
-                    artifact_kind: summary.artifact_kind,
-                    root_page: summary.root_page,
-                    page_count: summary.page_count,
-                    byte_len: summary.byte_len,
-                    checksum: summary.checksum,
-                    node_count: value_count,
-                    dimension: 0,
-                    max_layer: path_count as u32,
-                    total_connections: value_count,
-                    avg_connections: if doc_count == 0 {
-                        0.0
-                    } else {
-                        value_count as f64 / doc_count as f64
-                    },
-                    entry_point: None,
-                    ivf_n_lists: None,
-                    ivf_non_empty_lists: None,
-                    ivf_trained: None,
-                    graph_edge_count: None,
-                    graph_node_count: None,
-                    graph_label_count: None,
-                    text_doc_count: None,
-                    text_term_count: None,
-                    text_posting_count: None,
-                    document_doc_count: Some(doc_count),
-                    document_path_count: Some(path_count),
-                    document_value_count: Some(value_count),
-                    document_unique_value_count: Some(unique_value_count),
-                })
+                out.node_count = value_count;
+                out.max_layer = path_count as u32;
+                out.total_connections = value_count;
+                out.avg_connections = avg(value_count, doc_count);
+                out.document_doc_count = Some(doc_count);
+                out.document_path_count = Some(path_count);
+                out.document_value_count = Some(value_count);
+                out.document_unique_value_count = Some(unique_value_count);
             }
-            other => Err(format!("unsupported native vector artifact kind '{other}'")),
+            other => return Err(format!("unsupported native vector artifact kind '{other}'")),
         }
+        Ok(out)
     }
 
     pub fn warmup_native_vector_artifact(
@@ -1633,93 +1551,47 @@ impl RedDB {
             .to_string()
         });
 
-        let Some(path) = self.path() else {
-            return PhysicalAuthorityStatus {
-                preference: "path_unavailable".to_string(),
-                sidecar_available: false,
-                native_state_available: native_state.is_some(),
-                native_bootstrap_ready: native_state
-                    .as_ref()
-                    .map(Self::native_state_is_bootstrap_complete)
-                    .unwrap_or(false),
-                native_registry_complete: native_state
-                    .as_ref()
-                    .and_then(|state| state.registry.as_ref())
-                    .map(|registry| {
-                        registry.collections_complete
-                            && registry.indexes_complete
-                            && registry.graph_projections_complete
-                            && registry.analytics_jobs_complete
-                            && registry.vector_artifacts_complete
-                    }),
-                native_recovery_complete: native_state
-                    .as_ref()
-                    .and_then(|state| state.recovery.as_ref())
-                    .map(|recovery| recovery.snapshots_complete && recovery.exports_complete),
-                native_catalog_complete: native_state
-                    .as_ref()
-                    .and_then(|state| state.catalog.as_ref())
-                    .map(|catalog| catalog.collections_complete),
-                sidecar_loaded_from: None,
-                native_header_repair_policy,
-                metadata_sequence: None,
-                native_sequence: native_state.as_ref().map(|state| state.header.sequence),
-                native_metadata_last_loaded_from: native_state
-                    .as_ref()
-                    .and_then(|state| state.metadata_state.as_ref())
-                    .and_then(|summary| summary.last_loaded_from.clone()),
-                native_metadata_generated_at_unix_ms: native_state
-                    .as_ref()
-                    .and_then(|state| state.metadata_state.as_ref())
-                    .map(|summary| summary.generated_at_unix_ms),
-            };
+        let (preference, sidecar, metadata_sequence) = match self.path() {
+            Some(path) => (
+                self.physical_metadata_preference()
+                    .unwrap_or("unknown")
+                    .to_string(),
+                PhysicalMetadataFile::inspect_for_data_path_with_source(path).ok(),
+                self.physical_metadata()
+                    .map(|metadata| metadata.superblock.sequence),
+            ),
+            None => ("path_unavailable".to_string(), None, None),
         };
-
-        let sidecar = PhysicalMetadataFile::inspect_for_data_path_with_source(path).ok();
+        let state = native_state.as_ref();
         PhysicalAuthorityStatus {
-            preference: self
-                .physical_metadata_preference()
-                .unwrap_or("unknown")
-                .to_string(),
+            preference,
             sidecar_available: sidecar.is_some(),
-            native_state_available: native_state.is_some(),
-            native_bootstrap_ready: native_state
-                .as_ref()
+            native_state_available: state.is_some(),
+            native_bootstrap_ready: state
                 .map(Self::native_state_is_bootstrap_complete)
                 .unwrap_or(false),
-            native_registry_complete: native_state
-                .as_ref()
-                .and_then(|state| state.registry.as_ref())
-                .map(|registry| {
-                    registry.collections_complete
-                        && registry.indexes_complete
-                        && registry.graph_projections_complete
-                        && registry.analytics_jobs_complete
-                        && registry.vector_artifacts_complete
-                }),
-            native_recovery_complete: native_state
-                .as_ref()
-                .and_then(|state| state.recovery.as_ref())
-                .map(|recovery| recovery.snapshots_complete && recovery.exports_complete),
-            native_catalog_complete: native_state
-                .as_ref()
-                .and_then(|state| state.catalog.as_ref())
-                .map(|catalog| catalog.collections_complete),
-            sidecar_loaded_from: sidecar
-                .as_ref()
-                .map(|(_, source)| source.as_str().to_string()),
+            native_registry_complete: state.and_then(|s| s.registry.as_ref()).map(|r| {
+                r.collections_complete
+                    && r.indexes_complete
+                    && r.graph_projections_complete
+                    && r.analytics_jobs_complete
+                    && r.vector_artifacts_complete
+            }),
+            native_recovery_complete: state
+                .and_then(|s| s.recovery.as_ref())
+                .map(|r| r.snapshots_complete && r.exports_complete),
+            native_catalog_complete: state
+                .and_then(|s| s.catalog.as_ref())
+                .map(|c| c.collections_complete),
+            sidecar_loaded_from: sidecar.map(|(_, source)| source.as_str().to_string()),
             native_header_repair_policy,
-            metadata_sequence: self
-                .physical_metadata()
-                .map(|metadata| metadata.superblock.sequence),
-            native_sequence: native_state.as_ref().map(|state| state.header.sequence),
-            native_metadata_last_loaded_from: native_state
-                .as_ref()
-                .and_then(|state| state.metadata_state.as_ref())
+            metadata_sequence,
+            native_sequence: state.map(|s| s.header.sequence),
+            native_metadata_last_loaded_from: state
+                .and_then(|s| s.metadata_state.as_ref())
                 .and_then(|summary| summary.last_loaded_from.clone()),
-            native_metadata_generated_at_unix_ms: native_state
-                .as_ref()
-                .and_then(|state| state.metadata_state.as_ref())
+            native_metadata_generated_at_unix_ms: state
+                .and_then(|s| s.metadata_state.as_ref())
                 .map(|summary| summary.generated_at_unix_ms),
         }
     }

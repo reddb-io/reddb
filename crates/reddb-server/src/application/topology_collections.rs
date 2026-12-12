@@ -294,31 +294,17 @@ pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<Refr
     }
 
     let store = rt.db().store();
-    // Replace the whole materialisation atomically enough for a read-only
-    // endpoint: clear, then re-insert. Topology is tiny (cluster cardinality),
-    // so a full rewrite is cheaper than a diff.
-    if let Some(manager) = store.get_collection(CLUSTER) {
-        let ids: Vec<EntityId> = manager
-            .query_all(|_| true)
-            .into_iter()
-            .map(|e| e.id)
-            .collect();
-        for id in ids {
-            let _ = store.delete(CLUSTER, id);
-        }
-    }
+    clear_collection(store.as_ref(), CLUSTER);
 
     let node_entities: Vec<UnifiedEntity> = members
         .iter()
         .map(|m| {
-            let mut props: HashMap<String, Value> = HashMap::new();
-            props.insert("role".to_string(), Value::text(m.role.as_str()));
-            props.insert("region".to_string(), Value::text(m.region.clone()));
-            props.insert("healthy".to_string(), Value::Boolean(m.healthy));
-            props.insert(
-                "lsn".to_string(),
-                Value::UnsignedInteger(m.last_applied_lsn),
-            );
+            let props = HashMap::from([
+                ("role".to_string(), Value::text(m.role.as_str())),
+                ("region".to_string(), Value::text(m.region.clone())),
+                ("healthy".to_string(), Value::Boolean(m.healthy)),
+                ("lsn".to_string(), Value::UnsignedInteger(m.last_applied_lsn)),
+            ]);
             UnifiedEntity::graph_node(EntityId::new(0), m.addr.clone(), m.role.as_str(), props)
         })
         .collect();
@@ -334,9 +320,10 @@ pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<Refr
         .filter_map(|e| {
             let from = addr_to_id.get(&e.source)?;
             let to = addr_to_id.get(&e.target)?;
-            let mut props: HashMap<String, Value> = HashMap::new();
-            props.insert("kind".to_string(), Value::text(EDGE_KIND));
-            props.insert("lag_lsn".to_string(), Value::UnsignedInteger(e.lag_lsn));
+            let props = HashMap::from([
+                ("kind".to_string(), Value::text(EDGE_KIND)),
+                ("lag_lsn".to_string(), Value::UnsignedInteger(e.lag_lsn)),
+            ]);
             Some(UnifiedEntity::graph_edge(
                 EntityId::new(0),
                 EDGE_KIND,
@@ -689,30 +676,22 @@ fn read_meta(rt: &RedDBRuntime) -> Option<MetaRow> {
     })
 }
 
-fn write_meta(rt: &RedDBRuntime, graph_version: u64, computed_at: u64, fingerprint: &str) {
-    let store = rt.db().store();
-    // Single-row collection: clear then insert so the latest state always wins
-    // (set_config_tree appends and would accumulate stale rows).
-    if let Some(manager) = store.get_collection(META) {
-        let ids: Vec<EntityId> = manager
-            .query_all(|_| true)
-            .into_iter()
-            .map(|e| e.id)
-            .collect();
-        for id in ids {
-            let _ = store.delete(META, id);
+fn clear_collection(store: &crate::storage::UnifiedStore, collection: &str) {
+    if let Some(manager) = store.get_collection(collection) {
+        for entity in manager.query_all(|_| true) {
+            let _ = store.delete(collection, entity.id);
         }
     }
-    let mut named: HashMap<String, Value> = HashMap::new();
-    named.insert(
-        "graph_version".to_string(),
-        Value::UnsignedInteger(graph_version),
-    );
-    named.insert(
-        "computed_at".to_string(),
-        Value::UnsignedInteger(computed_at),
-    );
-    named.insert("fingerprint".to_string(), Value::text(fingerprint));
+}
+
+fn write_meta(rt: &RedDBRuntime, graph_version: u64, computed_at: u64, fingerprint: &str) {
+    let store = rt.db().store();
+    clear_collection(store.as_ref(), META);
+    let named = HashMap::from([
+        ("graph_version".to_string(), Value::UnsignedInteger(graph_version)),
+        ("computed_at".to_string(), Value::UnsignedInteger(computed_at)),
+        ("fingerprint".to_string(), Value::text(fingerprint)),
+    ]);
     let entity = UnifiedEntity::new(
         EntityId::new(0),
         EntityKind::TableRow {

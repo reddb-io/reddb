@@ -1,3 +1,46 @@
+/// Forward `pub fn` methods on a thin `*UseCases<'a, P>` wrapper to `self.runtime`.
+macro_rules! delegate_use_case_methods {
+    (
+        $(
+            $(#[$meta:meta])*
+            pub fn $name:ident $(=> $target:ident)? (
+                &self $(, $arg:ident : $ty:ty)* $(,)?
+            ) -> $ret:ty;
+        )*
+    ) => {
+        $(
+            delegate_use_case_methods!(@one $(#[$meta])* pub fn $name $(=> $target)? (&self $(, $arg : $ty)*) -> $ret);
+        )*
+    };
+    (@one $(#[$meta:meta])* pub fn $name:ident => $target:ident (&self $(, $arg:ident : $ty:ty)*) -> $ret:ty) => {
+        $(#[$meta])*
+        pub fn $name(&self $(, $arg : $ty)*) -> $ret {
+            self.runtime.$target($($arg),*)
+        }
+    };
+    (@one $(#[$meta:meta])* pub fn $name:ident (&self $(, $arg:ident : $ty:ty)*) -> $ret:ty) => {
+        $(#[$meta])*
+        pub fn $name(&self $(, $arg : $ty)*) -> $ret {
+            self.runtime.$name($($arg),*)
+        }
+    };
+}
+
+/// Forward trait methods directly to inherent `RedDBRuntime` methods of the same name.
+macro_rules! delegate_runtime_methods {
+    (
+        $(
+            fn $name:ident ( &self $(, $arg:ident : $ty:ty)* $(,)? ) -> $ret:ty;
+        )*
+    ) => {
+        $(
+            fn $name(&self $(, $arg : $ty)*) -> $ret {
+                RedDBRuntime::$name(self $(, $arg)*)
+            }
+        )*
+    };
+}
+
 pub mod admin;
 pub(crate) mod admin_payload;
 pub(crate) mod collection_contract_enforcer;

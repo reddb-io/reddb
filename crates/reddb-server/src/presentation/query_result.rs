@@ -7,7 +7,7 @@
 //!
 //! | target encoding    | renderer                              | consumer                               |
 //! |--------------------|---------------------------------------|----------------------------------------|
-//! | canonical envelope | [`json`], [`envelope_frame`]          | HTTP, RedWire `QueryWithParams` (0x28) |
+//! | canonical envelope | `json`, [`envelope_frame`]            | HTTP, RedWire `QueryWithParams` (0x28) |
 //! | gRPC reply         | [`proto_reply`]                       | `grpc::scan_json::query_reply`         |
 //! | tagged JSON-RPC    | [`tagged_summary`], [`tagged_record`] | stdio drivers                          |
 //! | RedWire summary    | [`summary_frame`]                     | RedWire `Query` (0x01)                 |
@@ -21,9 +21,14 @@
 
 use std::fmt::Write;
 
+use super::{json_array, json_obj};
 #[cfg(not(target_family = "wasm"))]
 use crate::grpc::proto::QueryReply;
 use crate::json::{Map, Value as JsonValue};
+pub(crate) use crate::query_payload_render::single_key_object;
+use crate::query_payload_render::{
+    exact_decimal_to_json, exact_i64_to_json, exact_u64_to_json, non_finite_float_to_json,
+};
 use crate::runtime::RuntimeQueryResult;
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use reddb_types::encoding::base64_encode;
@@ -37,6 +42,7 @@ use reddb_wire::redwire::{
 // Target: canonical JSON envelope
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 pub(crate) fn json(
     result: &RuntimeQueryResult,
     entity_types: &Option<Vec<String>>,
@@ -288,21 +294,11 @@ fn write_value_json(buf: &mut String, value: &Value) {
         Value::UnsignedInteger(n) | Value::Phone(n) => {
             let _ = write!(buf, "{n}");
         }
-        Value::Date(days) => {
-            let _ = write!(buf, "{days}");
-        }
-        Value::Time(ms) => {
-            let _ = write!(buf, "{ms}");
-        }
-        Value::EnumValue(i) => {
-            let _ = write!(buf, "{i}");
-        }
-        Value::Port(p) => {
-            let _ = write!(buf, "{p}");
-        }
-        Value::PageRef(p) => {
-            let _ = write!(buf, "{p}");
-        }
+        Value::Date(days) => { let _ = write!(buf, "{days}"); }
+        Value::Time(ms) => { let _ = write!(buf, "{ms}"); }
+        Value::EnumValue(i) => { let _ = write!(buf, "{i}"); }
+        Value::Port(p) => { let _ = write!(buf, "{p}"); }
+        Value::PageRef(p) => { let _ = write!(buf, "{p}"); }
         Value::Float(f) => {
             if f.is_finite() {
                 let _ = write!(buf, "{f}");
@@ -404,39 +400,26 @@ pub(crate) fn tagged_summary(result: &RuntimeQueryResult) -> JsonValue {
         }
     }
 
-    let mut envelope = Map::new();
-    envelope.insert(
-        "statement".to_string(),
-        JsonValue::String(result.statement_type.to_string()),
-    );
-    envelope.insert(
-        "affected".to_string(),
-        JsonValue::Number(result.affected_rows as f64),
-    );
+    let mut columns: Vec<String> = result
+        .result
+        .records
+        .first()
+        .map(|first| first.column_names().into_iter().map(str::to_string).collect())
+        .unwrap_or_default();
+    columns.sort();
 
-    let mut columns = Vec::new();
-    if let Some(first) = result.result.records.first() {
-        let mut keys: Vec<String> = first
-            .column_names()
-            .into_iter()
-            .map(|key| key.to_string())
-            .collect();
-        keys.sort();
-        columns = keys.into_iter().map(JsonValue::String).collect();
+    json_obj! {
+        "statement": result.statement_type,
+        "affected": result.affected_rows,
+        "columns": columns,
+        "rows": json_array(&result.result.records, tagged_record),
     }
-    envelope.insert("columns".to_string(), JsonValue::Array(columns));
-    envelope.insert(
-        "rows".to_string(),
-        JsonValue::Array(result.result.records.iter().map(tagged_record).collect()),
-    );
-
-    JsonValue::Object(envelope)
 }
 
 /// Positional rows follow the SQL projection, including for an empty result.
 pub(crate) fn tagged_table(result: &RuntimeQueryResult) -> JsonValue {
     let columns = &result.result.columns;
-    let rows = result
+    let rows: Vec<JsonValue> = result
         .result
         .records
         .iter()
@@ -449,30 +432,12 @@ pub(crate) fn tagged_table(result: &RuntimeQueryResult) -> JsonValue {
             )
         })
         .collect();
-    JsonValue::Object(
-        [
-            (
-                "columns".into(),
-                JsonValue::Array(
-                    columns
-                        .iter()
-                        .map(|name| JsonValue::String(name.to_string()))
-                        .collect(),
-                ),
-            ),
-            ("rows".into(), JsonValue::Array(rows)),
-            (
-                "affected".into(),
-                tagged_value(&Value::UnsignedInteger(result.affected_rows)),
-            ),
-            (
-                "statement".into(),
-                JsonValue::String(result.statement_type.to_string()),
-            ),
-        ]
-        .into_iter()
-        .collect(),
-    )
+    json_obj! {
+        "columns": columns,
+        "rows": rows,
+        "affected": tagged_value(&Value::UnsignedInteger(result.affected_rows)),
+        "statement": result.statement_type,
+    }
 }
 
 pub(crate) fn tagged_record(record: &UnifiedRecord) -> JsonValue {
@@ -493,21 +458,12 @@ pub(crate) fn tagged_value(value: &Value) -> JsonValue {
     match value {
         Value::Null => JsonValue::Null,
         Value::Boolean(b) => JsonValue::Bool(*b),
-        Value::Integer(n) => exact_i64_to_json(*n),
+        Value::Integer(n) | Value::BigInt(n) | Value::TimestampMs(n) | Value::Duration(n) => {
+            exact_i64_to_json(*n)
+        }
         Value::UnsignedInteger(n) => exact_u64_to_json(*n),
         Value::Float(n) if n.is_finite() => JsonValue::Number(*n),
-        Value::Float(n) => {
-            let token = if n.is_nan() {
-                "NaN"
-            } else if n.is_sign_positive() {
-                "Infinity"
-            } else {
-                "-Infinity"
-            };
-            single_key_object("$float", JsonValue::String(token.to_string()))
-        }
-        Value::BigInt(n) => exact_i64_to_json(*n),
-        Value::TimestampMs(n) | Value::Duration(n) => exact_i64_to_json(*n),
+        Value::Float(n) => non_finite_float_to_json(*n),
         Value::Decimal(n) => exact_decimal_to_json(Value::Decimal(*n).display_string()),
         Value::DecimalText(n) => exact_decimal_to_json(n.clone()),
         Value::Timestamp(n) => single_key_object("$ts", JsonValue::String(n.to_string())),
@@ -521,32 +477,6 @@ pub(crate) fn tagged_value(value: &Value) -> JsonValue {
         }
         other => JsonValue::String(format!("{other}")),
     }
-}
-
-pub(crate) fn single_key_object(key: &str, value: JsonValue) -> JsonValue {
-    JsonValue::Object([(key.to_string(), value)].into_iter().collect())
-}
-
-const MAX_JSON_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
-
-fn exact_i64_to_json(value: i64) -> JsonValue {
-    if (-MAX_JSON_SAFE_INTEGER..=MAX_JSON_SAFE_INTEGER).contains(&value) {
-        JsonValue::Integer(value)
-    } else {
-        single_key_object("$int", JsonValue::String(value.to_string()))
-    }
-}
-
-fn exact_u64_to_json(value: u64) -> JsonValue {
-    if value <= MAX_JSON_SAFE_INTEGER as u64 {
-        JsonValue::Integer(value as i64)
-    } else {
-        single_key_object("$uint", JsonValue::String(value.to_string()))
-    }
-}
-
-fn exact_decimal_to_json(value: String) -> JsonValue {
-    single_key_object("$decimal", JsonValue::String(value))
 }
 
 /// Drivers decode `$uuid` as the dashed 8-4-4-4-12 form.

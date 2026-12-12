@@ -3,22 +3,79 @@ use std::collections::BTreeMap;
 #[path = "logical_helpers.rs"]
 mod logical_helpers;
 
-use crate::storage::query::is_universal_entity_source as is_universal_query_source;
 use crate::storage::RedDB;
 use reddb_engine::query::runtime::aggregation::has_aggregate_projections;
 use reddb_rql::ast::{
-    FieldRef, Filter, FusionStrategy, JoinQuery, JoinType, OrderByClause, Projection, QueryExpr,
-    TableQuery, VectorSource,
+    Filter, FusionStrategy, JoinType, Projection, QueryExpr, TableQuery, VectorSource,
 };
 use reddb_rql::sql_lowering::{
     effective_graph_filter, effective_graph_projections, effective_join_filter,
     effective_join_projections, effective_path_filter, effective_path_projections,
     effective_vector_filter,
 };
-use reddb_types::Value;
 
-use super::{AccessPathDecision, CanonicalLogicalNode, CardinalityEstimate, CostEstimator};
+use super::{AccessPathDecision, CanonicalLogicalNode, CardinalityEstimate};
 use logical_helpers::*;
+
+fn opt_to_string<T: ToString>(value: Option<T>) -> String {
+    value
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "none".to_string())
+}
+
+fn insert_access_details(details: &mut BTreeMap<String, String>, access: AccessPathDecision) {
+    details.insert("access_path".to_string(), access.path.to_string());
+    details.insert("access_path_reason".to_string(), access.reason);
+    if let Some(warning) = access.warning {
+        details.insert("lifecycle_warning".to_string(), warning);
+    }
+    if let Some(index_hint) = access.index_hint {
+        details.insert("index_hint".to_string(), index_hint);
+    }
+}
+
+fn make_plan_node(
+    operator: &str,
+    source: Option<String>,
+    details: BTreeMap<String, String>,
+    estimate: CardinalityEstimate,
+    children: Vec<CanonicalLogicalNode>,
+) -> CanonicalLogicalNode {
+    CanonicalLogicalNode {
+        operator: operator.to_string(),
+        source,
+        details,
+        estimated_rows: estimate.rows,
+        estimated_selectivity: estimate.selectivity,
+        estimated_confidence: estimate.confidence,
+        operator_cost: operator_cost_estimate(operator, estimate.rows),
+        children,
+    }
+}
+
+fn wrap_filter_and_projection(
+    mut node: CanonicalLogicalNode,
+    filter: Option<&Filter>,
+    projections: &[Projection],
+) -> CanonicalLogicalNode {
+    if let Some(filter) = filter {
+        node = wrap_unary_plan(
+            "filter",
+            btree_details([("predicate", filter_summary(filter))]),
+            None,
+            node,
+        );
+    }
+    if has_explicit_projection(projections) {
+        node = wrap_unary_plan(
+            "projection",
+            btree_details([("columns", projection_summary(projections))]),
+            None,
+            node,
+        );
+    }
+    node
+}
 
 pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> CanonicalLogicalNode {
     match expr {
@@ -30,17 +87,11 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
         QueryExpr::Graph(query) => {
             let mut details = BTreeMap::new();
             let access = graph_access_path_hint(db);
+            let operator = access.path;
             let estimate = estimate_cardinality(expr);
             let effective_filter = effective_graph_filter(query);
             let effective_projections = effective_graph_projections(query);
-            details.insert("access_path".to_string(), access.path.to_string());
-            details.insert("access_path_reason".to_string(), access.reason);
-            if let Some(warning) = access.warning {
-                details.insert("lifecycle_warning".to_string(), warning);
-            }
-            if let Some(index_hint) = access.index_hint {
-                details.insert("index_hint".to_string(), index_hint);
-            }
+            insert_access_details(&mut details, access);
             details.insert("nodes".to_string(), query.pattern.nodes.len().to_string());
             details.insert("edges".to_string(), query.pattern.edges.len().to_string());
             details.insert("filter".to_string(), effective_filter.is_some().to_string());
@@ -48,33 +99,8 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                 "return_count".to_string(),
                 effective_projections.len().to_string(),
             );
-            let mut node = CanonicalLogicalNode {
-                operator: access.path.to_string(),
-                source: None,
-                details,
-                estimated_rows: estimate.rows,
-                estimated_selectivity: estimate.selectivity,
-                estimated_confidence: estimate.confidence,
-                operator_cost: operator_cost_estimate(access.path, estimate.rows),
-                children: Vec::new(),
-            };
-            if let Some(filter) = &effective_filter {
-                node = wrap_unary_plan(
-                    "filter",
-                    btree_details([("predicate", filter_summary(filter))]),
-                    None,
-                    node,
-                );
-            }
-            if has_explicit_projection(&effective_projections) {
-                node = wrap_unary_plan(
-                    "projection",
-                    btree_details([("columns", projection_summary(&effective_projections))]),
-                    None,
-                    node,
-                );
-            }
-            node
+            let node = make_plan_node(operator, None, details, estimate, Vec::new());
+            wrap_filter_and_projection(node, effective_filter.as_ref(), &effective_projections)
         }
         QueryExpr::Join(query) => {
             let mut details = BTreeMap::new();
@@ -87,71 +113,46 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
             let effective_filter = effective_join_filter(query);
             let join_strategy = join_strategy_hint(query);
             let (left_field, right_field) = canonical_join_fields(query);
-            details.insert(
-                "join_type".to_string(),
-                match query.join_type {
-                    JoinType::Inner => "inner",
-                    JoinType::LeftOuter => "left_outer",
-                    JoinType::RightOuter => "right_outer",
-                    JoinType::FullOuter => "full_outer",
-                    JoinType::Cross => "cross",
-                }
-                .to_string(),
-            );
-            details.insert(
-                "left_field".to_string(),
-                field_ref_canonical_string(left_field),
-            );
-            details.insert(
-                "right_field".to_string(),
-                field_ref_canonical_string(right_field),
-            );
-            details.insert(
-                "left_expr_kind".to_string(),
-                query_expr_kind(query.left.as_ref()).to_string(),
-            );
-            details.insert(
-                "right_expr_kind".to_string(),
-                query_expr_kind(query.right.as_ref()).to_string(),
-            );
-            details.insert("join_strategy".to_string(), join_strategy.to_string());
-            details.insert(
-                "join_strategy_reason".to_string(),
-                join_strategy_reason(query).to_string(),
-            );
-            details.insert("filter".to_string(), effective_filter.is_some().to_string());
-            details.insert("order_by".to_string(), query.order_by.len().to_string());
-            details.insert(
-                "limit".to_string(),
-                query
-                    .limit
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "none".to_string()),
-            );
-            details.insert(
-                "offset".to_string(),
-                query
-                    .offset
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "none".to_string()),
-            );
-            details.insert(
-                "return_count".to_string(),
-                effective_projections.len().to_string(),
-            );
-            let mut node = CanonicalLogicalNode {
-                operator: "join".to_string(),
-                source: None,
+            let join_type = match query.join_type {
+                JoinType::Inner => "inner",
+                JoinType::LeftOuter => "left_outer",
+                JoinType::RightOuter => "right_outer",
+                JoinType::FullOuter => "full_outer",
+                JoinType::Cross => "cross",
+            };
+            details.extend(btree_details([
+                ("join_type", join_type.to_string()),
+                ("left_field", field_ref_canonical_string(left_field)),
+                ("right_field", field_ref_canonical_string(right_field)),
+                (
+                    "left_expr_kind",
+                    query_expr_kind(query.left.as_ref()).to_string(),
+                ),
+                (
+                    "right_expr_kind",
+                    query_expr_kind(query.right.as_ref()).to_string(),
+                ),
+                ("join_strategy", join_strategy.to_string()),
+                (
+                    "join_strategy_reason",
+                    join_strategy_reason(query).to_string(),
+                ),
+                ("filter", effective_filter.is_some().to_string()),
+                ("order_by", query.order_by.len().to_string()),
+                ("limit", opt_to_string(query.limit)),
+                ("offset", opt_to_string(query.offset)),
+                ("return_count", effective_projections.len().to_string()),
+            ]));
+            let mut node = make_plan_node(
+                "join",
+                None,
                 details,
-                estimated_rows: estimate.rows,
-                estimated_selectivity: estimate.selectivity,
-                estimated_confidence: estimate.confidence,
-                operator_cost: operator_cost_estimate("join", estimate.rows),
-                children: vec![
+                estimate,
+                vec![
                     logical_plan_node_with_catalog(db, query.left.as_ref()),
                     logical_plan_node_with_catalog(db, query.right.as_ref()),
                 ],
-            };
+            );
             if let Some(filter) = effective_filter.as_ref() {
                 node = wrap_unary_plan(
                     "filter",
@@ -212,13 +213,7 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                 );
                 node = wrap_unary_plan(
                     "offset",
-                    btree_details([(
-                        "offset",
-                        query
-                            .offset
-                            .map(|value| value.to_string())
-                            .unwrap_or_else(|| "none".to_string()),
-                    )]),
+                    btree_details([("offset", opt_to_string(query.offset))]),
                     Some(offset_estimate),
                     node,
                 );
@@ -232,13 +227,7 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                 );
                 node = wrap_unary_plan(
                     "limit",
-                    btree_details([(
-                        "limit",
-                        query
-                            .limit
-                            .map(|value| value.to_string())
-                            .unwrap_or_else(|| "none".to_string()),
-                    )]),
+                    btree_details([("limit", opt_to_string(query.limit))]),
                     Some(limit_estimate),
                     node,
                 );
@@ -256,17 +245,11 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
         QueryExpr::Path(query) => {
             let mut details = BTreeMap::new();
             let access = graph_access_path_hint(db);
+            let operator = access.path;
             let estimate = estimate_cardinality(expr);
             let effective_filter = effective_path_filter(query);
             let effective_projections = effective_path_projections(query);
-            details.insert("access_path".to_string(), access.path.to_string());
-            details.insert("access_path_reason".to_string(), access.reason);
-            if let Some(warning) = access.warning {
-                details.insert("lifecycle_warning".to_string(), warning);
-            }
-            if let Some(index_hint) = access.index_hint {
-                details.insert("index_hint".to_string(), index_hint);
-            }
+            insert_access_details(&mut details, access);
             details.insert("max_length".to_string(), query.max_length.to_string());
             details.insert("via_count".to_string(), query.via.len().to_string());
             details.insert("filter".to_string(), effective_filter.is_some().to_string());
@@ -274,47 +257,16 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                 "return_count".to_string(),
                 effective_projections.len().to_string(),
             );
-            let mut node = CanonicalLogicalNode {
-                operator: access.path.to_string(),
-                source: None,
-                details,
-                estimated_rows: estimate.rows,
-                estimated_selectivity: estimate.selectivity,
-                estimated_confidence: estimate.confidence,
-                operator_cost: operator_cost_estimate(access.path, estimate.rows),
-                children: Vec::new(),
-            };
-            if let Some(filter) = &effective_filter {
-                node = wrap_unary_plan(
-                    "filter",
-                    btree_details([("predicate", filter_summary(filter))]),
-                    None,
-                    node,
-                );
-            }
-            if has_explicit_projection(&effective_projections) {
-                node = wrap_unary_plan(
-                    "projection",
-                    btree_details([("columns", projection_summary(&effective_projections))]),
-                    None,
-                    node,
-                );
-            }
-            node
+            let node = make_plan_node(operator, None, details, estimate, Vec::new());
+            wrap_filter_and_projection(node, effective_filter.as_ref(), &effective_projections)
         }
         QueryExpr::Vector(query) => {
             let mut details = BTreeMap::new();
             let access = vector_access_path_hint(db, query);
+            let operator = access.path;
             let scan_estimate = base_collection_cardinality(db, query.collection.as_str());
             let effective_filter = effective_vector_filter(query);
-            details.insert("access_path".to_string(), access.path.to_string());
-            details.insert("access_path_reason".to_string(), access.reason);
-            if let Some(warning) = access.warning {
-                details.insert("lifecycle_warning".to_string(), warning);
-            }
-            if let Some(index_hint) = access.index_hint {
-                details.insert("index_hint".to_string(), index_hint);
-            }
+            insert_access_details(&mut details, access);
             details.insert("k".to_string(), query.k.to_string());
             details.insert("filter".to_string(), effective_filter.is_some().to_string());
             details.insert(
@@ -324,13 +276,7 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                     .map(|metric| format!("{metric:?}"))
                     .unwrap_or_else(|| "default".to_string()),
             );
-            details.insert(
-                "threshold".to_string(),
-                query
-                    .threshold
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "none".to_string()),
-            );
+            details.insert("threshold".to_string(), opt_to_string(query.threshold));
             details.insert(
                 "vector_source".to_string(),
                 match &query.query_vector {
@@ -339,9 +285,7 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                     VectorSource::Reference {
                         collection,
                         vector_id,
-                    } => {
-                        format!("reference({collection}:{vector_id})")
-                    }
+                    } => format!("reference({collection}:{vector_id})"),
                     VectorSource::Subquery(_) => "subquery".to_string(),
                 },
             );
@@ -349,16 +293,13 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
             if let VectorSource::Subquery(expr) = &query.query_vector {
                 children.push(logical_plan_node_with_catalog(db, expr.as_ref()));
             }
-            let mut node = CanonicalLogicalNode {
-                operator: access.path.to_string(),
-                source: Some(query.collection.clone()),
+            let mut node = make_plan_node(
+                operator,
+                Some(query.collection.clone()),
                 details,
-                estimated_rows: scan_estimate.rows,
-                estimated_selectivity: scan_estimate.selectivity,
-                estimated_confidence: scan_estimate.confidence,
-                operator_cost: operator_cost_estimate(access.path, scan_estimate.rows),
+                scan_estimate,
                 children,
-            };
+            );
             if effective_filter.is_some() {
                 let estimate = heuristic_selectivity(&node, 0.5, 0.75);
                 node = wrap_unary_plan(
@@ -372,13 +313,7 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                 let estimate = heuristic_selectivity(&node, 0.5, 0.8);
                 node = wrap_unary_plan(
                     "similarity_threshold",
-                    btree_details([(
-                        "threshold",
-                        query
-                            .threshold
-                            .map(|value| value.to_string())
-                            .unwrap_or_else(|| "none".to_string()),
-                    )]),
+                    btree_details([("threshold", opt_to_string(query.threshold))]),
                     Some(estimate),
                     node,
                 );
@@ -409,42 +344,32 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
             node
         }
         QueryExpr::Hybrid(query) => {
-            let mut details = BTreeMap::new();
             let estimate = estimate_cardinality(expr);
-            details.insert(
-                "fusion".to_string(),
-                match &query.fusion {
-                    FusionStrategy::Rerank { weight } => format!("rerank({weight})"),
-                    FusionStrategy::FilterThenSearch => "filter_then_search".to_string(),
-                    FusionStrategy::SearchThenFilter => "search_then_filter".to_string(),
-                    FusionStrategy::RRF { k } => format!("rrf({k})"),
-                    FusionStrategy::Intersection => "intersection".to_string(),
-                    FusionStrategy::Union {
-                        structured_weight,
-                        vector_weight,
-                    } => format!("union({structured_weight},{vector_weight})"),
-                },
-            );
-            details.insert(
-                "limit".to_string(),
-                query
-                    .limit
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "none".to_string()),
-            );
-            let node = CanonicalLogicalNode {
-                operator: "hybrid_fusion".to_string(),
-                source: None,
+            let fusion = match &query.fusion {
+                FusionStrategy::Rerank { weight } => format!("rerank({weight})"),
+                FusionStrategy::FilterThenSearch => "filter_then_search".to_string(),
+                FusionStrategy::SearchThenFilter => "search_then_filter".to_string(),
+                FusionStrategy::RRF { k } => format!("rrf({k})"),
+                FusionStrategy::Intersection => "intersection".to_string(),
+                FusionStrategy::Union {
+                    structured_weight,
+                    vector_weight,
+                } => format!("union({structured_weight},{vector_weight})"),
+            };
+            let details = btree_details([
+                ("fusion", fusion),
+                ("limit", opt_to_string(query.limit)),
+            ]);
+            let node = make_plan_node(
+                "hybrid_fusion",
+                None,
                 details,
-                estimated_rows: estimate.rows,
-                estimated_selectivity: estimate.selectivity,
-                estimated_confidence: estimate.confidence,
-                operator_cost: operator_cost_estimate("hybrid_fusion", estimate.rows),
-                children: vec![
+                estimate,
+                vec![
                     logical_plan_node_with_catalog(db, query.structured.as_ref()),
                     logical_plan_node_with_catalog(db, &QueryExpr::Vector(query.vector.clone())),
                 ],
-            };
+            );
             if is_universal_query_expr(query.structured.as_ref()) {
                 let mut node = wrap_unary_plan(
                     "entity_search",
@@ -479,110 +404,16 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
             }
         }
         // DML/DDL statements produce a simple passthrough plan node
-        QueryExpr::Insert(_)
-        | QueryExpr::Update(_)
-        | QueryExpr::Delete(_)
-        | QueryExpr::Function(_)
-        | QueryExpr::CreateTable(_)
-        | QueryExpr::CreateCollection(_)
-        | QueryExpr::CreateVector(_)
-        | QueryExpr::DropTable(_)
-        | QueryExpr::DropGraph(_)
-        | QueryExpr::DropVector(_)
-        | QueryExpr::DropDocument(_)
-        | QueryExpr::DropKv(_)
-        | QueryExpr::DropCollection(_)
-        | QueryExpr::Truncate(_)
-        | QueryExpr::AlterTable(_)
-        | QueryExpr::CreateVcsRef(_)
-        | QueryExpr::DropVcsRef(_)
-        | QueryExpr::ForkStore(_)
-        | QueryExpr::PromoteFork(_)
-        | QueryExpr::DropFork(_)
-        | QueryExpr::VcsCommand(_)
-        | QueryExpr::GraphCommand(_)
-        | QueryExpr::SearchCommand(_)
-        | QueryExpr::CreateIndex(_)
-        | QueryExpr::DropIndex(_)
-        | QueryExpr::ProbabilisticCommand(_)
-        | QueryExpr::Ask(_)
-        | QueryExpr::SetConfig { .. }
-        | QueryExpr::ShowConfig { .. }
-        | QueryExpr::Scrub { .. }
-        | QueryExpr::SetSecret { .. }
-        | QueryExpr::DeleteSecret { .. }
-        | QueryExpr::SetKv { .. }
-        | QueryExpr::DeleteKv { .. }
-        | QueryExpr::ShowSecrets { .. }
-        | QueryExpr::SetTenant(_)
-        | QueryExpr::ShowTenant
-        | QueryExpr::CreateTimeSeries(_)
-        | QueryExpr::DropTimeSeries(_)
-        | QueryExpr::CreateQueue(_)
-        | QueryExpr::AlterQueue(_)
-        | QueryExpr::DropQueue(_)
-        | QueryExpr::QueueSelect(_)
-        | QueryExpr::QueueCommand(_)
-        | QueryExpr::KvCommand(_)
-        | QueryExpr::ConfigCommand(_)
-        | QueryExpr::CreateTree(_)
-        | QueryExpr::DropTree(_)
-        | QueryExpr::TreeCommand(_)
-        | QueryExpr::ExplainAlter(_)
-        | QueryExpr::TransactionControl(_)
-        | QueryExpr::MaintenanceCommand(_)
-        | QueryExpr::CreateSchema(_)
-        | QueryExpr::DropSchema(_)
-        | QueryExpr::CreateSequence(_)
-        | QueryExpr::DropSequence(_)
-        | QueryExpr::CopyFrom(_)
-        | QueryExpr::CreateView(_)
-        | QueryExpr::DropView(_)
-        | QueryExpr::RefreshMaterializedView(_)
-        | QueryExpr::CreatePolicy(_)
-        | QueryExpr::DropPolicy(_)
-        | QueryExpr::CreateServer(_)
-        | QueryExpr::DropServer(_)
-        | QueryExpr::CreateForeignTable(_)
-        | QueryExpr::DropForeignTable(_)
-        | QueryExpr::Grant(_)
-        | QueryExpr::Revoke(_)
-        | QueryExpr::AlterUser(_)
-        | QueryExpr::CreateUser(_)
-        | QueryExpr::CreateMetric(_)
-        | QueryExpr::AlterMetric(_)
-        | QueryExpr::CreateSlo(_)
-        | QueryExpr::CreateIamPolicy { .. }
-        | QueryExpr::DropIamPolicy { .. }
-        | QueryExpr::AttachPolicy { .. }
-        | QueryExpr::DetachPolicy { .. }
-        | QueryExpr::ShowPolicies { .. }
-        | QueryExpr::ShowEffectivePermissions { .. }
-        | QueryExpr::RankOf(_)
-        | QueryExpr::ApproxRankOf(_)
-        | QueryExpr::RankRange(_)
-        | QueryExpr::SimulatePolicy { .. }
-        | QueryExpr::LintPolicy { .. }
-        | QueryExpr::MigratePolicyMode { .. }
-        | QueryExpr::CreateMigration(_)
-        | QueryExpr::ApplyMigration(_)
-        | QueryExpr::RollbackMigration(_)
-        | QueryExpr::ExplainMigration(_)
-        | QueryExpr::EventsBackfill(_)
-        | QueryExpr::EventsBackfillStatus { .. } => {
-            let mut details = BTreeMap::new();
-            details.insert("type".to_string(), "dml_ddl".to_string());
-            CanonicalLogicalNode {
-                operator: "dml_ddl".to_string(),
-                source: None,
-                details,
-                estimated_rows: 0.0,
-                estimated_selectivity: 1.0,
-                estimated_confidence: 1.0,
-                operator_cost: 1.0,
-                children: Vec::new(),
-            }
-        }
+        _ => CanonicalLogicalNode {
+            operator: "dml_ddl".to_string(),
+            source: None,
+            details: btree_details([("type", "dml_ddl".to_string())]),
+            estimated_rows: 0.0,
+            estimated_selectivity: 1.0,
+            estimated_confidence: 1.0,
+            operator_cost: 1.0,
+            children: Vec::new(),
+        },
     }
 }
 

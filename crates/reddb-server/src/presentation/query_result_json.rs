@@ -1,4 +1,5 @@
-use crate::json::{Map, Value as JsonValue};
+use super::{json_map, json_obj};
+use crate::json::Value as JsonValue;
 use crate::runtime::{RuntimeQueryResult, RuntimeStats};
 use crate::storage::query::is_universal_entity_source as is_universal_query_source;
 use crate::storage::query::unified::{QueryStats, UnifiedRecord, UnifiedResult};
@@ -37,73 +38,109 @@ pub(crate) fn runtime_query_json(
         entity_types,
         capabilities,
     );
+    let rendered_result = if result.statement == "ask" {
+        unified_result_json_with_rendered_records(
+            &result.result,
+            super::query_result::ask_json(&records)
+                .into_iter()
+                .collect(),
+        )
+    } else {
+        unified_result_json_with_records(&result.result, &records)
+    };
+    json_obj! {
+        "ok": true,
+        "query": &result.query,
+        "mode": query_mode_name(result.mode),
+        "capability": query_mode_capability_from_runtime_result(result),
+        "statement": result.statement,
+        "engine": result.engine,
+        "record_count": records.len(),
+        if result.affected_rows > 0 => "affected_rows": result.affected_rows,
+        if result.statement_type != "select" => "statement_type": result.statement_type,
+        ?"bookmark": result.bookmark.as_deref(),
+        ?"notice": result.notice.as_deref(),
+        "result": rendered_result,
+        "descriptor": descriptor_json(&result.result, &records),
+        "selection": crate::presentation::query_view::search_selection_json(entity_types, capabilities),
+    }
+}
 
-    let mut object = Map::new();
-    object.insert("ok".to_string(), JsonValue::Bool(true));
-    object.insert("query".to_string(), JsonValue::String(result.query.clone()));
-    object.insert(
-        "mode".to_string(),
-        JsonValue::String(query_mode_name(result.mode).to_string()),
-    );
-    object.insert(
-        "capability".to_string(),
-        JsonValue::String(query_mode_capability_from_runtime_result(result).to_string()),
-    );
-    object.insert(
-        "statement".to_string(),
-        JsonValue::String(result.statement.to_string()),
-    );
-    object.insert(
-        "engine".to_string(),
-        JsonValue::String(result.engine.to_string()),
-    );
-    object.insert(
-        "record_count".to_string(),
-        JsonValue::Number(records.len() as f64),
-    );
-    if result.affected_rows > 0 {
-        object.insert(
-            "affected_rows".to_string(),
-            JsonValue::Number(result.affected_rows as f64),
-        );
+struct DescriptorSummary {
+    rows: usize,
+    nodes: usize,
+    edges: usize,
+    paths: usize,
+    vector_matches: usize,
+    has_table: bool,
+    has_graph: bool,
+    has_vector: bool,
+    result_kind: &'static str,
+}
+
+fn summarize_descriptor(result: &UnifiedResult, records: &[UnifiedRecord]) -> DescriptorSummary {
+    let (mut rows, mut nodes, mut edges, mut paths, mut vector_matches) = (0, 0, 0, 0, 0);
+    for record in records {
+        if record.iter_fields().next().is_some() {
+            rows += 1;
+        }
+        nodes += record.nodes.len();
+        edges += record.edges.len();
+        paths += record.paths.len();
+        vector_matches += record.vector_results.len();
     }
-    if result.statement_type != "select" {
-        object.insert(
-            "statement_type".to_string(),
-            JsonValue::String(result.statement_type.to_string()),
-        );
+    let has_table = rows > 0 || !result.columns.is_empty();
+    let has_graph = nodes > 0 || edges > 0 || paths > 0;
+    let has_vector = vector_matches > 0;
+    let result_kind = match (has_table, has_graph, has_vector) {
+        (false, false, false) => "empty",
+        (true, false, false) => "table",
+        (false, true, false) => "graph",
+        (false, false, true) => "vector",
+        _ => "mixed",
+    };
+    DescriptorSummary {
+        rows,
+        nodes,
+        edges,
+        paths,
+        vector_matches,
+        has_table,
+        has_graph,
+        has_vector,
+        result_kind,
     }
-    if let Some(bookmark) = result.bookmark.as_deref() {
-        object.insert(
-            "bookmark".to_string(),
-            JsonValue::String(bookmark.to_string()),
-        );
+}
+
+fn write_json_str_array<W: std::fmt::Write + ?Sized>(
+    out: &mut W,
+    values: &[String],
+) -> std::fmt::Result {
+    out.write_str("[")?;
+    for (idx, value) in values.iter().enumerate() {
+        if idx > 0 {
+            out.write_str(",")?;
+        }
+        reddb_types::serde_json::write_quoted_string(out, value)?;
     }
-    if let Some(notice) = result.notice.as_deref() {
-        object.insert("notice".to_string(), JsonValue::String(notice.to_string()));
+    out.write_str("]")
+}
+
+fn write_present_labels<W: std::fmt::Write + ?Sized>(
+    out: &mut W,
+    flags: &[(bool, &str)],
+) -> std::fmt::Result {
+    let mut need_comma = false;
+    for &(present, label) in flags {
+        if present {
+            if need_comma {
+                out.write_str(",")?;
+            }
+            need_comma = true;
+            out.write_str(label)?;
+        }
     }
-    object.insert(
-        "result".to_string(),
-        if result.statement == "ask" {
-            unified_result_json_with_rendered_records(
-                &result.result,
-                super::query_result::ask_json(&records)
-                    .into_iter()
-                    .collect(),
-            )
-        } else {
-            unified_result_json_with_records(&result.result, &records)
-        },
-    );
-    object.insert(
-        "descriptor".to_string(),
-        descriptor_json(&result.result, &records),
-    );
-    object.insert(
-        "selection".to_string(),
-        crate::presentation::query_view::search_selection_json(entity_types, capabilities),
-    );
-    JsonValue::Object(object)
+    Ok(())
 }
 
 /// Stream the canonical query response envelope directly to `out` without
@@ -203,33 +240,7 @@ fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
 ) -> std::fmt::Result {
     use reddb_types::serde_json::{write_quoted_string, write_u64};
 
-    let mut rows = 0usize;
-    let mut nodes = 0usize;
-    let mut edges = 0usize;
-    let mut paths = 0usize;
-    let mut vector_matches = 0usize;
-
-    for record in records {
-        if record.iter_fields().next().is_some() {
-            rows += 1;
-        }
-        nodes += record.nodes.len();
-        edges += record.edges.len();
-        paths += record.paths.len();
-        vector_matches += record.vector_results.len();
-    }
-
-    let has_table = rows > 0 || !result.columns.is_empty();
-    let has_graph = nodes > 0 || edges > 0 || paths > 0;
-    let has_vector = vector_matches > 0;
-
-    let result_kind = match (has_table, has_graph, has_vector) {
-        (false, false, false) => "empty",
-        (true, false, false) => "table",
-        (false, true, false) => "graph",
-        (false, false, true) => "vector",
-        _ => "mixed",
-    };
+    let s = summarize_descriptor(result, records);
 
     // Alphabetical keys: columns, counts_by_kind, has_graph, has_metrics,
     // has_queue, has_table, has_timeseries, has_vector, models_present,
@@ -249,64 +260,50 @@ fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
         out.write_str("}")?;
     }
     out.write_str("],\"counts_by_kind\":{\"edges\":")?;
-    write_u64(out, edges as u64)?;
+    write_u64(out, s.edges as u64)?;
     out.write_str(",\"nodes\":")?;
-    write_u64(out, nodes as u64)?;
+    write_u64(out, s.nodes as u64)?;
     out.write_str(",\"paths\":")?;
-    write_u64(out, paths as u64)?;
+    write_u64(out, s.paths as u64)?;
     out.write_str(",\"rows\":")?;
-    write_u64(out, rows as u64)?;
+    write_u64(out, s.rows as u64)?;
     out.write_str(",\"vector_matches\":")?;
-    write_u64(out, vector_matches as u64)?;
+    write_u64(out, s.vector_matches as u64)?;
 
     out.write_str("},\"has_graph\":")?;
-    out.write_str(if has_graph { "true" } else { "false" })?;
+    out.write_str(if s.has_graph { "true" } else { "false" })?;
     out.write_str(",\"has_metrics\":false,\"has_queue\":false,\"has_table\":")?;
-    out.write_str(if has_table { "true" } else { "false" })?;
+    out.write_str(if s.has_table { "true" } else { "false" })?;
     out.write_str(",\"has_timeseries\":false,\"has_vector\":")?;
-    out.write_str(if has_vector { "true" } else { "false" })?;
+    out.write_str(if s.has_vector { "true" } else { "false" })?;
 
     out.write_str(",\"models_present\":[")?;
-    let mut need_comma = false;
-    for (present, label) in [
-        (has_table, "\"table\""),
-        (has_graph, "\"graph\""),
-        (has_vector, "\"vector\""),
-    ] {
-        if present {
-            if need_comma {
-                out.write_str(",")?;
-            }
-            need_comma = true;
-            out.write_str(label)?;
-        }
-    }
+    write_present_labels(
+        out,
+        &[
+            (s.has_table, "\"table\""),
+            (s.has_graph, "\"graph\""),
+            (s.has_vector, "\"vector\""),
+        ],
+    )?;
 
     out.write_str("],\"renderer_hints\":[")?;
-    match result_kind {
+    match s.result_kind {
         "empty" => out.write_str("\"empty\"")?,
         "table" => out.write_str("\"table\"")?,
         "graph" => out.write_str("\"graph\"")?,
         "vector" => out.write_str("\"vector\"")?,
-        _ => {
-            let mut need_comma = false;
-            for (present, label) in [
-                (has_graph, "\"graph\""),
-                (has_vector, "\"vector\""),
-                (has_table, "\"table\""),
-            ] {
-                if present {
-                    if need_comma {
-                        out.write_str(",")?;
-                    }
-                    need_comma = true;
-                    out.write_str(label)?;
-                }
-            }
-        }
+        _ => write_present_labels(
+            out,
+            &[
+                (s.has_graph, "\"graph\""),
+                (s.has_vector, "\"vector\""),
+                (s.has_table, "\"table\""),
+            ],
+        )?,
     }
     out.write_str("],\"result_kind\":")?;
-    write_quoted_string(out, result_kind)?;
+    write_quoted_string(out, s.result_kind)?;
     out.write_str("}")
 }
 
@@ -315,16 +312,9 @@ fn write_unified_result_json<W: std::fmt::Write + ?Sized>(
     records: &[UnifiedRecord],
     out: &mut W,
 ) -> std::fmt::Result {
-    use reddb_types::serde_json::write_quoted_string;
-
     // Alphabetical keys: columns, records, stats
-    out.write_str("{\"columns\":[")?;
-    for (idx, col) in result.columns.iter().enumerate() {
-        if idx > 0 {
-            out.write_str(",")?;
-        }
-        write_quoted_string(out, col)?;
-    }
+    out.write_str("{\"columns\":")?;
+    write_json_str_array(out, &result.columns)?;
 
     // Pre-sort and deduplicate column names once per query so each row
     // serializes `values` in BTreeMap order without allocating a map.
@@ -332,7 +322,7 @@ fn write_unified_result_json<W: std::fmt::Write + ?Sized>(
     sorted_columns.sort_unstable();
     sorted_columns.dedup();
 
-    out.write_str("],\"records\":[")?;
+    out.write_str(",\"records\":[")?;
     for (idx, record) in records.iter().enumerate() {
         if idx > 0 {
             out.write_str(",")?;
@@ -384,8 +374,6 @@ fn write_search_selection_json<W: std::fmt::Write + ?Sized>(
     capabilities: &Option<Vec<String>>,
     out: &mut W,
 ) -> std::fmt::Result {
-    use reddb_types::serde_json::write_quoted_string;
-
     let entity_types = entity_types.as_ref().filter(|value| !value.is_empty());
     let capabilities = capabilities.as_ref().filter(|value| !value.is_empty());
     let has_filter = entity_types.is_some() || capabilities.is_some();
@@ -394,28 +382,16 @@ fn write_search_selection_json<W: std::fmt::Write + ?Sized>(
     out.write_str("{")?;
     let mut need_comma = false;
     if let Some(caps) = capabilities {
-        out.write_str("\"capabilities\":[")?;
-        for (idx, cap) in caps.iter().enumerate() {
-            if idx > 0 {
-                out.write_str(",")?;
-            }
-            write_quoted_string(out, cap)?;
-        }
-        out.write_str("]")?;
+        out.write_str("\"capabilities\":")?;
+        write_json_str_array(out, caps)?;
         need_comma = true;
     }
     if let Some(types) = entity_types {
         if need_comma {
             out.write_str(",")?;
         }
-        out.write_str("\"entity_types\":[")?;
-        for (idx, ty) in types.iter().enumerate() {
-            if idx > 0 {
-                out.write_str(",")?;
-            }
-            write_quoted_string(out, ty)?;
-        }
-        out.write_str("]")?;
+        out.write_str("\"entity_types\":")?;
+        write_json_str_array(out, types)?;
         need_comma = true;
     }
     if need_comma {
@@ -433,124 +409,54 @@ fn write_search_selection_json<W: std::fmt::Write + ?Sized>(
 /// field of the response is unchanged, so legacy clients keep working
 /// unmodified.
 pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord]) -> JsonValue {
-    let mut rows = 0usize;
-    let mut nodes = 0usize;
-    let mut edges = 0usize;
-    let mut paths = 0usize;
-    let mut vector_matches = 0usize;
-
-    for record in records {
-        if record.iter_fields().next().is_some() {
-            rows += 1;
-        }
-        nodes += record.nodes.len();
-        edges += record.edges.len();
-        paths += record.paths.len();
-        vector_matches += record.vector_results.len();
-    }
-
-    let has_table = rows > 0 || !result.columns.is_empty();
-    let has_graph = nodes > 0 || edges > 0 || paths > 0;
-    let has_vector = vector_matches > 0;
-    // The query endpoint doesn't return queue / timeseries / metrics
-    // result shapes today. Acceptance criterion #3 requires honest
-    // false flags here rather than "unknown" — the engine *does* know
-    // these shapes are absent because the result envelope has no
-    // carrier for them.
-    let has_queue = false;
-    let has_timeseries = false;
-    let has_metrics = false;
-
-    let mut models_present: Vec<&'static str> = Vec::new();
-    if has_table {
-        models_present.push("table");
-    }
-    if has_graph {
-        models_present.push("graph");
-    }
-    if has_vector {
-        models_present.push("vector");
-    }
-
-    let result_kind = match (has_table, has_graph, has_vector) {
-        (false, false, false) => "empty",
-        (true, false, false) => "table",
-        (false, true, false) => "graph",
-        (false, false, true) => "vector",
-        _ => "mixed",
-    };
+    let s = summarize_descriptor(result, records);
+    let models_present: Vec<&'static str> = [
+        (s.has_table, "table"),
+        (s.has_graph, "graph"),
+        (s.has_vector, "vector"),
+    ]
+    .into_iter()
+    .filter_map(|(present, label)| present.then_some(label))
+    .collect();
 
     // Renderer hints — first entry is the primary renderer, the
     // remainder are fallback renderers the UI can offer as tabs.
-    let renderer_hints: Vec<&'static str> = match result_kind {
+    let renderer_hints: Vec<&'static str> = match s.result_kind {
         "empty" => vec!["empty"],
         "table" => vec!["table"],
         "graph" => vec!["graph"],
         "vector" => vec!["vector"],
-        _ => {
-            let mut hints = Vec::new();
-            if has_graph {
-                hints.push("graph");
-            }
-            if has_vector {
-                hints.push("vector");
-            }
-            if has_table {
-                hints.push("table");
-            }
-            hints
-        }
+        _ => [
+            (s.has_graph, "graph"),
+            (s.has_vector, "vector"),
+            (s.has_table, "table"),
+        ]
+        .into_iter()
+        .filter_map(|(present, label)| present.then_some(label))
+        .collect(),
     };
 
-    let mut counts = Map::new();
-    counts.insert("rows".to_string(), JsonValue::Number(rows as f64));
-    counts.insert("nodes".to_string(), JsonValue::Number(nodes as f64));
-    counts.insert("edges".to_string(), JsonValue::Number(edges as f64));
-    counts.insert("paths".to_string(), JsonValue::Number(paths as f64));
-    counts.insert(
-        "vector_matches".to_string(),
-        JsonValue::Number(vector_matches as f64),
-    );
-
-    let mut object = Map::new();
-    object.insert(
-        "result_kind".to_string(),
-        JsonValue::String(result_kind.to_string()),
-    );
-    object.insert(
-        "models_present".to_string(),
-        JsonValue::Array(
-            models_present
-                .iter()
-                .map(|name| JsonValue::String((*name).to_string()))
-                .collect(),
-        ),
-    );
-    object.insert(
-        "renderer_hints".to_string(),
-        JsonValue::Array(
-            renderer_hints
-                .iter()
-                .map(|name| JsonValue::String((*name).to_string()))
-                .collect(),
-        ),
-    );
-    object.insert("counts_by_kind".to_string(), JsonValue::Object(counts));
-    object.insert("has_table".to_string(), JsonValue::Bool(has_table));
-    object.insert("has_graph".to_string(), JsonValue::Bool(has_graph));
-    object.insert("has_vector".to_string(), JsonValue::Bool(has_vector));
-    object.insert("has_queue".to_string(), JsonValue::Bool(has_queue));
-    object.insert(
-        "has_timeseries".to_string(),
-        JsonValue::Bool(has_timeseries),
-    );
-    object.insert("has_metrics".to_string(), JsonValue::Bool(has_metrics));
-    object.insert(
-        "columns".to_string(),
-        JsonValue::Array(descriptor_columns_json(&result.columns, records)),
-    );
-
-    JsonValue::Object(object)
+    // The query endpoint doesn't return queue / timeseries / metrics
+    // result shapes today — report honest false flags rather than "unknown".
+    json_obj! {
+        "result_kind": s.result_kind,
+        "models_present": models_present,
+        "renderer_hints": renderer_hints,
+        "counts_by_kind": json_obj! {
+            "rows": s.rows,
+            "nodes": s.nodes,
+            "edges": s.edges,
+            "paths": s.paths,
+            "vector_matches": s.vector_matches,
+        },
+        "has_table": s.has_table,
+        "has_graph": s.has_graph,
+        "has_vector": s.has_vector,
+        "has_queue": false,
+        "has_timeseries": false,
+        "has_metrics": false,
+        "columns": descriptor_columns_json(&result.columns, records),
+    }
 }
 
 /// Issue #805 / #750 — the descriptor frame emitted FIRST on the
@@ -602,12 +508,12 @@ fn descriptor_columns_json(columns: &[String], records: &[UnifiedRecord]) -> Vec
     columns
         .iter()
         .map(|name| {
-            let mut entry = Map::new();
-            entry.insert("name".to_string(), JsonValue::String(name.clone()));
             let (ty, nullable) = infer_column_type(name, records);
-            entry.insert("type".to_string(), JsonValue::String(ty.to_string()));
-            entry.insert("nullable".to_string(), JsonValue::Bool(nullable));
-            JsonValue::Object(entry)
+            json_obj! {
+                "name": name,
+                "type": ty,
+                "nullable": nullable,
+            }
         })
         .collect()
 }
@@ -714,92 +620,32 @@ fn unified_result_json_with_rendered_records(
     result: &UnifiedResult,
     records: Vec<JsonValue>,
 ) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "columns".to_string(),
-        JsonValue::Array(
-            result
-                .columns
-                .iter()
-                .cloned()
-                .map(JsonValue::String)
-                .collect(),
-        ),
-    );
-    object.insert("records".to_string(), JsonValue::Array(records));
-    object.insert("stats".to_string(), query_stats_json(&result.stats));
-    JsonValue::Object(object)
+    json_obj! {
+        "columns": &result.columns,
+        "records": records,
+        "stats": query_stats_json(&result.stats),
+    }
 }
 
 pub(crate) fn query_stats_json(stats: &QueryStats) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "nodes_scanned".to_string(),
-        JsonValue::Number(stats.nodes_scanned as f64),
-    );
-    object.insert(
-        "edges_scanned".to_string(),
-        JsonValue::Number(stats.edges_scanned as f64),
-    );
-    object.insert(
-        "rows_scanned".to_string(),
-        JsonValue::Number(stats.rows_scanned as f64),
-    );
-    object.insert(
-        "segments_total".to_string(),
-        JsonValue::Number(stats.segments_total as f64),
-    );
-    object.insert(
-        "segments_scanned".to_string(),
-        JsonValue::Number(stats.segments_scanned as f64),
-    );
-    object.insert(
-        "segments_pruned".to_string(),
-        JsonValue::Number(stats.segments_pruned as f64),
-    );
-    object.insert(
-        "exec_time_us".to_string(),
-        JsonValue::Number(stats.exec_time_us as f64),
-    );
-    if let Some(vector) = &stats.vector {
-        let mut metrics = Map::new();
-        metrics.insert("operators".into(), vector.operators_json());
-        metrics.insert(
-            "mode_requested".into(),
-            JsonValue::String(vector.mode_requested.clone()),
-        );
-        metrics.insert(
-            "mode_executed".into(),
-            JsonValue::String(vector.mode_executed.clone()),
-        );
-        metrics.insert(
-            "fallback_reason".into(),
-            vector
-                .fallback_reason
-                .as_ref()
-                .map_or(JsonValue::Null, |reason| JsonValue::String(reason.clone())),
-        );
-
-        metrics.insert("cache_hit".to_string(), JsonValue::Bool(vector.cache_hit));
-        metrics.insert(
-            "access_path".to_string(),
-            JsonValue::String(vector.access_path.clone()),
-        );
-        metrics.insert("index_used".to_string(), JsonValue::Bool(vector.index_used));
+    let vector = stats.vector.as_ref().map(|vector| {
+        let mut metrics = json_map! {
+            "operators": vector.operators_json(),
+            "mode_requested": &vector.mode_requested,
+            "mode_executed": &vector.mode_executed,
+            "fallback_reason": &vector.fallback_reason,
+            "cache_hit": vector.cache_hit,
+            "access_path": &vector.access_path,
+            "index_used": vector.index_used,
+        };
         for (name, value) in [
-            (
-                "approximate_distance_evaluations",
-                vector.approximate_distance_evaluations,
-            ),
+            ("approximate_distance_evaluations", vector.approximate_distance_evaluations),
             ("peak_topk_entries", vector.peak_topk_entries),
             ("candidates_examined", vector.candidates_examined),
             ("metadata_rejected", vector.metadata_rejected),
             ("rls_rejected", vector.rls_rejected),
             ("visibility_rejected", vector.visibility_rejected),
-            (
-                "exact_distance_evaluations",
-                vector.exact_distance_evaluations,
-            ),
+            ("exact_distance_evaluations", vector.exact_distance_evaluations),
             ("rows_returned", vector.rows_returned),
         ] {
             metrics.insert(
@@ -807,147 +653,67 @@ pub(crate) fn query_stats_json(stats: &QueryStats) -> JsonValue {
                 StorageValue::UnsignedInteger(value).to_json(),
             );
         }
-        object.insert("vector".to_string(), JsonValue::Object(metrics));
+        metrics
+    });
+    json_obj! {
+        "nodes_scanned": stats.nodes_scanned,
+        "edges_scanned": stats.edges_scanned,
+        "rows_scanned": stats.rows_scanned,
+        "segments_total": stats.segments_total,
+        "segments_scanned": stats.segments_scanned,
+        "segments_pruned": stats.segments_pruned,
+        "exec_time_us": stats.exec_time_us,
+        ?"vector": vector,
     }
-    JsonValue::Object(object)
 }
 
 pub(crate) fn runtime_stats_json(stats: &RuntimeStats) -> JsonValue {
-    let mut store = Map::new();
-    store.insert(
-        "collection_count".to_string(),
-        JsonValue::Number(stats.store.collection_count as f64),
-    );
-    store.insert(
-        "total_entities".to_string(),
-        JsonValue::Number(stats.store.total_entities as f64),
-    );
-    store.insert(
-        "total_memory_bytes".to_string(),
-        JsonValue::Number(stats.store.total_memory_bytes as f64),
-    );
-    store.insert(
-        "cross_ref_count".to_string(),
-        JsonValue::Number(stats.store.cross_ref_count as f64),
-    );
-
-    let mut object = Map::new();
-    object.insert(
-        "active_connections".to_string(),
-        JsonValue::Number(stats.active_connections as f64),
-    );
-    object.insert(
-        "idle_connections".to_string(),
-        JsonValue::Number(stats.idle_connections as f64),
-    );
-    object.insert(
-        "total_checkouts".to_string(),
-        JsonValue::Number(stats.total_checkouts as f64),
-    );
-    object.insert("paged_mode".to_string(), JsonValue::Bool(stats.paged_mode));
-    object.insert(
-        "started_at_unix_ms".to_string(),
-        JsonValue::Number(stats.started_at_unix_ms as f64),
-    );
-    object.insert("store".to_string(), JsonValue::Object(store));
-
     let blob = stats.result_blob_cache;
-    let mut result_blob_cache = Map::new();
-    result_blob_cache.insert("hits".to_string(), JsonValue::Number(blob.hits() as f64));
-    result_blob_cache.insert(
-        "misses".to_string(),
-        JsonValue::Number(blob.misses() as f64),
-    );
-    result_blob_cache.insert(
-        "expirations".to_string(),
-        JsonValue::Number(blob.expirations() as f64),
-    );
-    result_blob_cache.insert(
-        "evictions".to_string(),
-        JsonValue::Number(blob.evictions() as f64),
-    );
-    result_blob_cache.insert(
-        "invalidations".to_string(),
-        JsonValue::Number(blob.invalidations() as f64),
-    );
-    result_blob_cache.insert(
-        "entries".to_string(),
-        JsonValue::Number(blob.entries() as f64),
-    );
-    result_blob_cache.insert(
-        "memory_bytes".to_string(),
-        JsonValue::Number(blob.bytes_in_use() as f64),
-    );
-    result_blob_cache.insert(
-        "l2_memory_bytes".to_string(),
-        JsonValue::Number(blob.l2_bytes_in_use() as f64),
-    );
-    result_blob_cache.insert(
-        "l2_full_rejections".to_string(),
-        JsonValue::Number(blob.l2_full_rejections() as f64),
-    );
-    object.insert(
-        "result_blob_cache".to_string(),
-        JsonValue::Object(result_blob_cache),
-    );
-
     let kv = stats.kv;
-    let mut kv_object = Map::new();
-    kv_object.insert("puts".to_string(), JsonValue::Number(kv.puts as f64));
-    kv_object.insert("gets".to_string(), JsonValue::Number(kv.gets as f64));
-    kv_object.insert("deletes".to_string(), JsonValue::Number(kv.deletes as f64));
-    kv_object.insert("incrs".to_string(), JsonValue::Number(kv.incrs as f64));
-    kv_object.insert(
-        "cas_success".to_string(),
-        JsonValue::Number(kv.cas_success as f64),
-    );
-    kv_object.insert(
-        "cas_conflict".to_string(),
-        JsonValue::Number(kv.cas_conflict as f64),
-    );
-    kv_object.insert(
-        "watch_streams_active".to_string(),
-        JsonValue::Number(kv.watch_streams_active as f64),
-    );
-    kv_object.insert(
-        "watch_events_emitted".to_string(),
-        JsonValue::Number(kv.watch_events_emitted as f64),
-    );
-    kv_object.insert(
-        "watch_drops".to_string(),
-        JsonValue::Number(kv.watch_drops as f64),
-    );
-    object.insert("kv".to_string(), JsonValue::Object(kv_object));
-
-    let mut system = Map::new();
-    system.insert(
-        "pid".to_string(),
-        JsonValue::Number(stats.system.pid as f64),
-    );
-    system.insert(
-        "cpu_cores".to_string(),
-        JsonValue::Number(stats.system.cpu_cores as f64),
-    );
-    system.insert(
-        "total_memory_bytes".to_string(),
-        JsonValue::Number(stats.system.total_memory_bytes as f64),
-    );
-    system.insert(
-        "available_memory_bytes".to_string(),
-        JsonValue::Number(stats.system.available_memory_bytes as f64),
-    );
-    system.insert("os".to_string(), JsonValue::String(stats.system.os.clone()));
-    system.insert(
-        "arch".to_string(),
-        JsonValue::String(stats.system.arch.clone()),
-    );
-    system.insert(
-        "hostname".to_string(),
-        JsonValue::String(stats.system.hostname.clone()),
-    );
-    object.insert("system".to_string(), JsonValue::Object(system));
-
-    JsonValue::Object(object)
+    json_obj! {
+        "active_connections": stats.active_connections,
+        "idle_connections": stats.idle_connections,
+        "total_checkouts": stats.total_checkouts,
+        "paged_mode": stats.paged_mode,
+        "started_at_unix_ms": stats.started_at_unix_ms,
+        "store": json_obj! {
+            "collection_count": stats.store.collection_count,
+            "total_entities": stats.store.total_entities,
+            "total_memory_bytes": stats.store.total_memory_bytes,
+            "cross_ref_count": stats.store.cross_ref_count,
+        },
+        "result_blob_cache": json_obj! {
+            "hits": blob.hits(),
+            "misses": blob.misses(),
+            "expirations": blob.expirations(),
+            "evictions": blob.evictions(),
+            "invalidations": blob.invalidations(),
+            "entries": blob.entries(),
+            "memory_bytes": blob.bytes_in_use(),
+            "l2_memory_bytes": blob.l2_bytes_in_use(),
+            "l2_full_rejections": blob.l2_full_rejections(),
+        },
+        "kv": json_obj! {
+            "puts": kv.puts,
+            "gets": kv.gets,
+            "deletes": kv.deletes,
+            "incrs": kv.incrs,
+            "cas_success": kv.cas_success,
+            "cas_conflict": kv.cas_conflict,
+            "watch_streams_active": kv.watch_streams_active,
+            "watch_events_emitted": kv.watch_events_emitted,
+            "watch_drops": kv.watch_drops,
+        },
+        "system": json_obj! {
+            "pid": stats.system.pid,
+            "cpu_cores": stats.system.cpu_cores,
+            "total_memory_bytes": stats.system.total_memory_bytes,
+            "available_memory_bytes": stats.system.available_memory_bytes,
+            "os": &stats.system.os,
+            "arch": &stats.system.arch,
+            "hostname": &stats.system.hostname,
+        },
+    }
 }
 
 fn query_mode_capability_from_runtime_result(result: &RuntimeQueryResult) -> &'static str {
@@ -1057,17 +823,33 @@ mod descriptor_tests {
         Arc::new(cols.iter().map(|c| Arc::from(*c)).collect())
     }
 
+    fn table_result(cols: &[&str], values: Vec<StorageValue>) -> UnifiedResult {
+        let mut result =
+            UnifiedResult::with_columns(cols.iter().map(|c| (*c).to_string()).collect());
+        result.push(UnifiedRecord::with_schema(arc_schema(cols), values));
+        result
+    }
+
+    fn matched_node(id: &str, label: &str, node_label: &str) -> MatchedNode {
+        MatchedNode {
+            id: id.into(),
+            label: label.into(),
+            node_label: node_label.into(),
+            properties: HashMap::new(),
+        }
+    }
+
     fn descriptor(result: &UnifiedResult) -> JsonValue {
         descriptor_json(result, &result.records)
     }
 
     fn as_kind(d: &JsonValue) -> &str {
-        d.get("result_kind").and_then(JsonValue::as_str).unwrap()
+        d["result_kind"].as_str().unwrap()
     }
 
     fn as_models(d: &JsonValue) -> Vec<String> {
-        d.get("models_present")
-            .and_then(JsonValue::as_array)
+        d["models_present"]
+            .as_array()
             .unwrap()
             .iter()
             .map(|v| v.as_str().unwrap().to_string())
@@ -1075,30 +857,34 @@ mod descriptor_tests {
     }
 
     fn as_count(d: &JsonValue, key: &str) -> f64 {
-        d.get("counts_by_kind")
-            .and_then(|c| c.get(key))
-            .and_then(JsonValue::as_f64)
-            .unwrap()
+        d["counts_by_kind"][key].as_f64().unwrap()
     }
 
     fn as_bool(d: &JsonValue, key: &str) -> bool {
-        d.get(key).and_then(JsonValue::as_bool).unwrap()
+        d[key].as_bool().unwrap()
+    }
+
+    fn col_type<'a>(d: &'a JsonValue, name: &str) -> &'a str {
+        d["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"].as_str() == Some(name))
+            .unwrap()["type"]
+            .as_str()
+            .unwrap()
     }
 
     #[test]
     fn descriptor_table_only_classifies_table_with_typed_columns() {
-        let schema = arc_schema(&["id", "name", "active"]);
-        let rec = UnifiedRecord::with_schema(
-            schema,
+        let result = table_result(
+            &["id", "name", "active"],
             vec![
                 StorageValue::Integer(1),
                 StorageValue::Text(Arc::from("alice")),
                 StorageValue::Boolean(true),
             ],
         );
-        let mut result =
-            UnifiedResult::with_columns(vec!["id".into(), "name".into(), "active".into()]);
-        result.push(rec);
 
         let d = descriptor(&result);
         assert_eq!(as_kind(&d), "table");
@@ -1107,20 +893,19 @@ mod descriptor_tests {
         assert_eq!(as_count(&d, "nodes"), 0.0);
         assert_eq!(as_count(&d, "vector_matches"), 0.0);
         assert!(as_bool(&d, "has_table"));
-        assert!(!as_bool(&d, "has_graph"));
-        assert!(!as_bool(&d, "has_vector"));
-        assert!(!as_bool(&d, "has_queue"));
-        assert!(!as_bool(&d, "has_timeseries"));
-        assert!(!as_bool(&d, "has_metrics"));
+        for flag in ["has_graph", "has_vector", "has_queue", "has_timeseries", "has_metrics"] {
+            assert!(!as_bool(&d, flag), "{flag}");
+        }
 
-        let cols = d.get("columns").and_then(JsonValue::as_array).unwrap();
-        let types: Vec<(&str, &str, bool)> = cols
+        let types: Vec<(&str, &str, bool)> = d["columns"]
+            .as_array()
+            .unwrap()
             .iter()
             .map(|c| {
                 (
-                    c.get("name").and_then(JsonValue::as_str).unwrap(),
-                    c.get("type").and_then(JsonValue::as_str).unwrap(),
-                    c.get("nullable").and_then(JsonValue::as_bool).unwrap(),
+                    c["name"].as_str().unwrap(),
+                    c["type"].as_str().unwrap(),
+                    c["nullable"].as_bool().unwrap(),
                 )
             })
             .collect();
@@ -1136,46 +921,23 @@ mod descriptor_tests {
 
     #[test]
     fn descriptor_document_json_record_is_a_table_with_object_column() {
-        // Document/JSON-shaped responses ride the same UnifiedResult
-        // envelope as table responses (one record per document, with
-        // a `Json` payload column). The descriptor must still resolve
-        // them as `table` rather than guess at a "json" kind.
-        let schema = arc_schema(&["id", "payload"]);
-        let rec = UnifiedRecord::with_schema(
-            schema,
+        let result = table_result(
+            &["id", "payload"],
             vec![
                 StorageValue::Integer(7),
                 StorageValue::Json(b"{\"k\":1}".to_vec()),
             ],
         );
-        let mut result = UnifiedResult::with_columns(vec!["id".into(), "payload".into()]);
-        result.push(rec);
 
         let d = descriptor(&result);
         assert_eq!(as_kind(&d), "table");
-        let cols = d.get("columns").and_then(JsonValue::as_array).unwrap();
-        let payload = cols
-            .iter()
-            .find(|c| c.get("name").and_then(JsonValue::as_str) == Some("payload"))
-            .unwrap();
-        assert_eq!(
-            payload.get("type").and_then(JsonValue::as_str).unwrap(),
-            "object"
-        );
+        assert_eq!(col_type(&d, "payload"), "object");
     }
 
     #[test]
     fn descriptor_graph_only_classifies_graph_and_counts_topology() {
         let mut rec = UnifiedRecord::new();
-        rec.set_node(
-            "n",
-            MatchedNode {
-                id: "n1".into(),
-                label: "n1".into(),
-                node_label: "person".into(),
-                properties: HashMap::new(),
-            },
-        );
+        rec.set_node("n", matched_node("n1", "n1", "person"));
         rec.set_edge("e", MatchedEdge::from_tuple("n1", "knows", "n2", 1.0));
         rec.paths.push(
             GraphPath::start("n1").extend(MatchedEdge::from_tuple("n1", "knows", "n2", 1.0), "n2"),
@@ -1194,21 +956,14 @@ mod descriptor_tests {
         assert!(as_bool(&d, "has_graph"));
         assert!(!as_bool(&d, "has_table"));
         assert!(!as_bool(&d, "has_vector"));
-
-        let hints = d
-            .get("renderer_hints")
-            .and_then(JsonValue::as_array)
-            .unwrap();
-        assert_eq!(hints[0].as_str(), Some("graph"));
+        assert_eq!(d["renderer_hints"].as_array().unwrap()[0].as_str(), Some("graph"));
     }
 
     #[test]
     fn descriptor_vector_only_classifies_vector_and_counts_matches() {
         let mut rec = UnifiedRecord::new();
-        rec.vector_results
-            .push(VectorSearchResult::new(1, "embeddings", 0.1));
-        rec.vector_results
-            .push(VectorSearchResult::new(2, "embeddings", 0.2));
+        rec.vector_results.push(VectorSearchResult::new(1, "embeddings", 0.1));
+        rec.vector_results.push(VectorSearchResult::new(2, "embeddings", 0.2));
         let mut result = UnifiedResult::empty();
         result.push(rec);
 
@@ -1223,66 +978,33 @@ mod descriptor_tests {
 
     #[test]
     fn descriptor_queue_shape_is_absent_from_query_envelope() {
-        // The `/query` endpoint can't carry queue payloads — the
-        // engine has no `queue_results` slot on UnifiedResult. The
-        // descriptor must report this as a known false rather than
-        // an unknown, so the UI can confidently hide queue-only
-        // renderers when reading query responses.
-        let result = UnifiedResult::empty();
-        let d = descriptor(&result);
+        let d = descriptor(&UnifiedResult::empty());
         assert!(!as_bool(&d, "has_queue"));
         assert_eq!(as_kind(&d), "empty");
     }
 
     #[test]
     fn descriptor_timeseries_metrics_shape_is_absent_from_query_envelope() {
-        // Same contract as the queue test: timeseries / metrics
-        // shapes have no query-envelope carrier, so they're known
-        // absent (not unknown).
-        let schema = arc_schema(&["ts", "value"]);
-        let rec = UnifiedRecord::with_schema(
-            schema,
+        let result = table_result(
+            &["ts", "value"],
             vec![
                 StorageValue::TimestampMs(1_700_000_000_000),
                 StorageValue::Float(42.5),
             ],
         );
-        let mut result = UnifiedResult::with_columns(vec!["ts".into(), "value".into()]);
-        result.push(rec);
 
         let d = descriptor(&result);
-        // Even though the payload *looks like* timeseries, the
-        // query envelope's known-shape flag stays false: we
-        // didn't add a typed carrier for it in this slice.
         assert!(!as_bool(&d, "has_timeseries"));
         assert!(!as_bool(&d, "has_metrics"));
         assert_eq!(as_kind(&d), "table");
-        let cols = d.get("columns").and_then(JsonValue::as_array).unwrap();
-        let ts = cols
-            .iter()
-            .find(|c| c.get("name").and_then(JsonValue::as_str) == Some("ts"))
-            .unwrap();
-        assert_eq!(
-            ts.get("type").and_then(JsonValue::as_str).unwrap(),
-            "timestamp"
-        );
+        assert_eq!(col_type(&d, "ts"), "timestamp");
     }
 
     #[test]
     fn descriptor_mixed_multimodel_lists_each_present_model() {
-        let schema = arc_schema(&["id"]);
-        let mut rec = UnifiedRecord::with_schema(schema, vec![StorageValue::Integer(9)]);
-        rec.set_node(
-            "n",
-            MatchedNode {
-                id: "n1".into(),
-                label: "n1".into(),
-                node_label: "doc".into(),
-                properties: HashMap::new(),
-            },
-        );
-        rec.vector_results
-            .push(VectorSearchResult::new(11, "embeds", 0.05));
+        let mut rec = UnifiedRecord::with_schema(arc_schema(&["id"]), vec![StorageValue::Integer(9)]);
+        rec.set_node("n", matched_node("n1", "n1", "doc"));
+        rec.vector_results.push(VectorSearchResult::new(11, "embeds", 0.05));
 
         let mut result = UnifiedResult::with_columns(vec!["id".into()]);
         result.push(rec);
@@ -1290,61 +1012,34 @@ mod descriptor_tests {
         let d = descriptor(&result);
         assert_eq!(as_kind(&d), "mixed");
         let models = as_models(&d);
-        assert!(models.contains(&"table".to_string()));
-        assert!(models.contains(&"graph".to_string()));
-        assert!(models.contains(&"vector".to_string()));
+        for expected in ["table", "graph", "vector"] {
+            assert!(models.contains(&expected.to_string()));
+        }
         assert!(as_bool(&d, "has_table"));
         assert!(as_bool(&d, "has_graph"));
         assert!(as_bool(&d, "has_vector"));
 
-        let hints = d
-            .get("renderer_hints")
-            .and_then(JsonValue::as_array)
-            .unwrap();
-        // mixed → at least 2 renderer hints offered to the UI
+        let hints = d["renderer_hints"].as_array().unwrap();
         assert!(hints.len() >= 2, "expected multiple hints, got {hints:?}");
     }
 
     #[test]
     fn descriptor_column_with_only_nulls_is_unknown_nullable() {
-        // Acceptance criterion #3: safe unknown when the engine
-        // can't determine the column type. We never observed a
-        // non-null value, so `type=unknown, nullable=true`.
-        let schema = arc_schema(&["mystery"]);
-        let rec = UnifiedRecord::with_schema(schema, vec![StorageValue::Null]);
-        let mut result = UnifiedResult::with_columns(vec!["mystery".into()]);
-        result.push(rec);
-
+        let result = table_result(&["mystery"], vec![StorageValue::Null]);
         let d = descriptor(&result);
-        let cols = d.get("columns").and_then(JsonValue::as_array).unwrap();
-        let entry = &cols[0];
-        assert_eq!(
-            entry.get("type").and_then(JsonValue::as_str).unwrap(),
-            "unknown"
-        );
-        assert!(entry.get("nullable").and_then(JsonValue::as_bool).unwrap());
+        let entry = &d["columns"].as_array().unwrap()[0];
+        assert_eq!(entry["type"].as_str(), Some("unknown"));
+        assert_eq!(entry["nullable"].as_bool(), Some(true));
     }
 
     #[test]
     fn descriptor_preserves_existing_query_response_shape() {
-        // Acceptance criterion #2: additive. The base envelope keys
-        // that pre-#737 clients rely on must all still be present,
-        // and `descriptor` is the only new top-level key.
-        use crate::runtime::RuntimeQueryResult;
-        use reddb_rql::modes::QueryMode;
-
-        let mut unified = UnifiedResult::with_columns(vec!["x".into()]);
-        unified.push(UnifiedRecord::with_schema(
-            arc_schema(&["x"]),
-            vec![StorageValue::Integer(1)],
-        ));
-
         let runtime_result = RuntimeQueryResult {
             query: "SELECT x FROM t".to_string(),
             mode: QueryMode::Sql,
             statement: "select",
             engine: "test",
-            result: unified,
+            result: table_result(&["x"], vec![StorageValue::Integer(1)]),
             affected_rows: 0,
             statement_type: "select",
             bookmark: None,
@@ -1371,9 +1066,6 @@ mod descriptor_tests {
 
     #[test]
     fn streaming_runtime_query_json_matches_dom_encoder_byte_for_byte() {
-        use crate::runtime::RuntimeQueryResult;
-        use reddb_rql::modes::QueryMode;
-
         // Exercise rich scalar types, special JSON escapes, metadata fields,
         // graph/vector fields, bookmarks, notices, affected_rows, and filters.
         let schema = arc_schema(&["z_text", "a_num", "m_float", "b_null", "rid"]);
@@ -1387,17 +1079,8 @@ mod descriptor_tests {
                 StorageValue::UnsignedInteger(99),
             ],
         );
-        rec1.nodes.insert(
-            "n1".into(),
-            MatchedNode {
-                id: "n1".into(),
-                label: "Alice".into(),
-                node_label: "Person".into(),
-                properties: HashMap::new(),
-            },
-        );
-        rec1.vector_results
-            .push(VectorSearchResult::new(7, "docs", 0.25));
+        rec1.nodes.insert("n1".into(), matched_node("n1", "Alice", "Person"));
+        rec1.vector_results.push(VectorSearchResult::new(7, "docs", 0.25));
 
         let rec2 = UnifiedRecord::with_schema(
             schema,
@@ -1434,12 +1117,10 @@ mod descriptor_tests {
         };
 
         let entity_types = Some(vec!["table".to_string()]);
-        let capabilities = None;
-
-        let expected = runtime_query_json(&runtime_result, &entity_types, &capabilities)
-            .to_string_compact();
+        let expected =
+            runtime_query_json(&runtime_result, &entity_types, &None).to_string_compact();
         let mut streamed = String::new();
-        write_runtime_query_json(&runtime_result, &entity_types, &capabilities, &mut streamed)
+        write_runtime_query_json(&runtime_result, &entity_types, &None, &mut streamed)
             .expect("streamed JSON writes cleanly");
         assert_eq!(streamed, expected);
 

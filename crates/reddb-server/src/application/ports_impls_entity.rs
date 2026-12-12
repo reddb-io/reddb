@@ -1,11 +1,9 @@
 use std::collections::HashMap;
 
-use crate::application::collection_contract_enforcer::{
-    normalize_row_update_assignment_with_plan, CollectionContractWriteEnforcer,
-};
+use crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer;
 use crate::application::entity::{
-    AppliedEntityMutation, CreateDocumentInput, CreateKvInput, CreateTimeSeriesPointInput,
-    RowUpdateColumnRule, RowUpdateContractPlan,
+    ensure_non_tree_reserved_metadata_key, ensure_non_tree_structural_edge_label,
+    AppliedEntityMutation, RowUpdateContractPlan,
 };
 use crate::application::ttl_payload::{
     normalize_ttl_patch_operations, parse_top_level_ttl_metadata_entries,
@@ -15,9 +13,6 @@ use crate::storage::unified::MetadataValue;
 use reddb_types::Value;
 
 use super::*;
-
-const TREE_METADATA_PREFIX: &str = "red.tree.";
-const TREE_CHILD_EDGE_LABEL: &str = "TREE_CHILD";
 
 fn refresh_context_index(
     db: &crate::storage::unified::devx::RedDB,
@@ -59,19 +54,7 @@ pub(crate) fn entity_row_fields_snapshot(
     entity: &crate::storage::UnifiedEntity,
 ) -> Vec<(String, Value)> {
     let mut fields = match &entity.data {
-        crate::storage::EntityData::Row(row) => {
-            if let Some(named) = &row.named {
-                named.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-            } else if let Some(schema) = &row.schema {
-                schema
-                    .iter()
-                    .zip(row.columns.iter())
-                    .map(|(name, value)| (name.clone(), value.clone()))
-                    .collect()
-            } else {
-                Vec::new()
-            }
-        }
+        crate::storage::EntityData::Row(row) => collect_row_fields(row),
         crate::storage::EntityData::Node(node) => node
             .properties
             .iter()
@@ -165,29 +148,6 @@ fn apply_row_field_assignments_raw<I>(
     for (column, value) in field_assignments {
         set_row_field(row, &column, value);
     }
-}
-
-fn apply_row_field_assignments_incremental<I>(
-    collection: &str,
-    row: &mut crate::storage::unified::entity::RowData,
-    field_assignments: I,
-    row_contract_plan: Option<&RowUpdateContractPlan>,
-) -> RedDBResult<()>
-where
-    I: IntoIterator<Item = (String, Value)>,
-{
-    for (column, value) in field_assignments {
-        let value = normalize_row_update_assignment_with_plan(
-            collection,
-            &column,
-            value,
-            row_contract_plan,
-        )?;
-
-        set_row_field(row, &column, value);
-    }
-
-    Ok(())
 }
 
 fn dedupe_modified_columns(mut modified_columns: Vec<String>) -> Vec<String> {
@@ -293,17 +253,13 @@ fn document_body_from_row(
 }
 
 fn document_body_from_assignment(value: &Value) -> RedDBResult<JsonValue> {
+    let invalid = |err| crate::RedDBError::Query(format!("invalid JSON body: {err}"));
     match value {
-        Value::Json(bytes) | Value::Blob(bytes) => crate::json::from_slice(bytes)
-            .map_err(|err| crate::RedDBError::Query(format!("invalid JSON body: {err}"))),
-        Value::Text(text) => crate::json::from_str(text.as_ref())
-            .map_err(|err| crate::RedDBError::Query(format!("invalid JSON body: {err}"))),
-        Value::Integer(value) => crate::json::from_str(&value.to_string())
-            .map_err(|err| crate::RedDBError::Query(format!("invalid JSON body: {err}"))),
-        Value::UnsignedInteger(value) => crate::json::from_str(&value.to_string())
-            .map_err(|err| crate::RedDBError::Query(format!("invalid JSON body: {err}"))),
-        Value::Float(value) => crate::json::from_str(&value.to_string())
-            .map_err(|err| crate::RedDBError::Query(format!("invalid JSON body: {err}"))),
+        Value::Json(bytes) | Value::Blob(bytes) => crate::json::from_slice(bytes).map_err(invalid),
+        Value::Text(text) => crate::json::from_str(text.as_ref()).map_err(invalid),
+        Value::Integer(n) => crate::json::from_str(&n.to_string()).map_err(invalid),
+        Value::UnsignedInteger(n) => crate::json::from_str(&n.to_string()).map_err(invalid),
+        Value::Float(n) => crate::json::from_str(&n.to_string()).map_err(invalid),
         other => Err(crate::RedDBError::Query(format!(
             "column 'body' expected JSON body, got {other:?}"
         ))),
@@ -459,7 +415,126 @@ fn collect_document_json_merge_patch_operations(
     }
 }
 
+fn require_patch_root(op: &PatchEntityOperation) -> RedDBResult<&str> {
+    op.path
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| crate::RedDBError::Query("patch path cannot be empty".to_string()))
+}
+
+fn strip_nested_patch_target(op: &mut PatchEntityOperation, root_label: &str) -> RedDBResult<()> {
+    if op.path.len() < 2 {
+        return Err(crate::RedDBError::Query(format!(
+            "patch path '{root_label}' requires a nested key"
+        )));
+    }
+    op.path.remove(0);
+    Ok(())
+}
+
+fn strip_scalar_patch_target(op: &mut PatchEntityOperation, root_label: &str) -> RedDBResult<()> {
+    if op.path.len() != 1 {
+        return Err(crate::RedDBError::Query(format!(
+            "patch path '{root_label}' does not allow nested keys"
+        )));
+    }
+    op.path.clear();
+    Ok(())
+}
+
+fn apply_metadata_patch_ops(
+    store: &crate::storage::UnifiedStore,
+    collection: &str,
+    id: crate::storage::EntityId,
+    metadata_ops: &[PatchEntityOperation],
+    patch_metadata: &mut Option<crate::storage::unified::Metadata>,
+    metadata_changed: &mut bool,
+) -> RedDBResult<()> {
+    if metadata_ops.is_empty() {
+        return Ok(());
+    }
+    ensure_non_tree_reserved_metadata_patch_paths(metadata_ops)?;
+    let metadata = patch_metadata.get_or_insert_with(|| store.get_metadata(collection, id).unwrap_or_default());
+    let mut metadata_json = metadata_to_json(metadata);
+    apply_patch_operations_to_json(&mut metadata_json, metadata_ops)
+        .map_err(crate::RedDBError::Query)?;
+    *metadata = metadata_from_json(&metadata_json)?;
+    *metadata_changed = true;
+    Ok(())
+}
+
+fn apply_payload_storage_fields(
+    properties: &mut HashMap<String, Value>,
+    payload: &JsonValue,
+    context_index_dirty: &mut bool,
+) -> RedDBResult<()> {
+    if let Some(fields) = payload.get("fields").and_then(JsonValue::as_object) {
+        *context_index_dirty = true;
+        for (key, value) in fields {
+            properties.insert(key.clone(), json_to_storage_value(value)?);
+        }
+    }
+    Ok(())
+}
+
 impl RedDBRuntime {
+    fn finalize_entity_mutation(
+        &self,
+        store: &crate::storage::UnifiedStore,
+        collection: String,
+        mut entity: crate::storage::UnifiedEntity,
+        patch_metadata: Option<crate::storage::unified::Metadata>,
+        modified_columns: Vec<String>,
+        persist_metadata: bool,
+        context_index_dirty: bool,
+        mut replaced_entity: Option<crate::storage::UnifiedEntity>,
+        replaced_entity_previous_xmax: u64,
+        pre_mutation_fields: Vec<(String, Value)>,
+        patch_versions: bool,
+        current_xid: Option<u64>,
+    ) -> RedDBResult<AppliedEntityMutation> {
+        entity.field_bloom =
+            crate::storage::unified::entity::compute_entity_field_bloom(&entity.data);
+        entity.updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let autocommit_update = (patch_versions && current_xid.is_none()).then(|| {
+            crate::application::entity::AutocommitUpdate::new(self.snapshot_manager(), &collection)
+        });
+        let versioned_update_xid = if patch_versions {
+            current_xid.or_else(|| autocommit_update.as_ref().map(|update| update.xid))
+        } else {
+            None
+        };
+        if let Some(xid) = versioned_update_xid {
+            let logical_id = entity.logical_id();
+            entity.id = store.next_entity_id();
+            entity.set_logical_id(logical_id);
+            entity.set_xmin(xid);
+            entity.set_xmax(0);
+            self.stamp_vcs_creation(&collection, &mut entity)?;
+            if let Some(old) = replaced_entity.as_mut() {
+                old.set_xmax(xid);
+            }
+        }
+
+        Ok(AppliedEntityMutation {
+            autocommit_update,
+            id: entity.id,
+            collection,
+            entity,
+            metadata: patch_metadata,
+            modified_columns: dedupe_modified_columns(modified_columns),
+            persist_metadata,
+            context_index_dirty,
+            replaced_entity,
+            replaced_entity_previous_xmax,
+            pre_mutation_fields,
+        })
+    }
+
     pub(crate) fn apply_loaded_patch_entity_core(
         &self,
         collection: String,
@@ -532,13 +607,7 @@ impl RedDBRuntime {
                 let has_patch_operations = !operations.is_empty();
 
                 for mut op in operations {
-                    let Some(root) = op.path.first().map(String::as_str) else {
-                        return Err(crate::RedDBError::Query(
-                            "patch path cannot be empty".to_string(),
-                        ));
-                    };
-
-                    match root {
+                    match require_patch_root(&op)? {
                         "body" if is_document_collection => {
                             if op.path.len() == 1 {
                                 match op.op {
@@ -561,45 +630,28 @@ impl RedDBRuntime {
                                 }
                                 continue;
                             }
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "document body patch paths require a nested key; use payload.body for full replacement"
-                                        .to_string(),
-                                ));
-                            }
                             op.path.remove(0);
                             reject_document_array_position_path(&op.path)?;
                             document_body_ops.push(op);
                         }
                         "fields" | "named" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'fields' requires a nested key".to_string(),
-                                ));
-                            }
+                            strip_nested_patch_target(&mut op, "fields")?;
                             if row_contract_timestamps {
-                                let leaf = op.path.get(1).map(String::as_str);
-                                if matches!(leaf, Some("created_at") | Some("updated_at")) {
+                                if let Some(leaf @ ("created_at" | "updated_at")) =
+                                    op.path.first().map(String::as_str)
+                                {
                                     return Err(crate::RedDBError::Query(format!(
-                                        "collection '{}' manages '{}' automatically — do not set it in UPDATE",
-                                        collection,
-                                        leaf.unwrap_or("")
+                                        "collection '{collection}' manages '{leaf}' automatically — do not set it in UPDATE"
                                     )));
                                 }
                             }
-                            op.path.remove(0);
                             field_ops.push(op);
                         }
                         "metadata" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'metadata' requires a nested key".to_string(),
-                                ));
-                            }
-                            op.path.remove(0);
+                            strip_nested_patch_target(&mut op, "metadata")?;
                             metadata_ops.push(op);
                         }
-                        _ => {
+                        root => {
                             return Err(crate::RedDBError::Query(format!(
                                 "unsupported patch target '{root}' for table rows. Use fields/*, metadata/*, or weight"
                             )));
@@ -709,30 +761,21 @@ impl RedDBRuntime {
                     }
                 }
 
-                if !metadata_ops.is_empty() {
-                    ensure_non_tree_reserved_metadata_patch_paths(&metadata_ops)?;
-                    let metadata = patch_metadata.get_or_insert_with(|| {
-                        store.get_metadata(&collection, id).unwrap_or_default()
-                    });
-                    let mut metadata_json = metadata_to_json(metadata);
-                    apply_patch_operations_to_json(&mut metadata_json, &metadata_ops)
-                        .map_err(crate::RedDBError::Query)?;
-                    *metadata = metadata_from_json(&metadata_json)?;
-                    metadata_changed = true;
-                }
+                apply_metadata_patch_ops(
+                    store.as_ref(),
+                    &collection,
+                    id,
+                    &metadata_ops,
+                    &mut patch_metadata,
+                    &mut metadata_changed,
+                )?;
 
                 if !modified_columns.is_empty() || row_contract_timestamps {
                     let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
                     let current_fields = if let Some(named) = row.named.take() {
                         named.into_iter().collect::<Vec<_>>()
-                    } else if let Some(schema) = row.schema.as_ref() {
-                        schema
-                            .iter()
-                            .cloned()
-                            .zip(row.columns.iter().cloned())
-                            .collect::<Vec<_>>()
                     } else {
-                        Vec::new()
+                        collect_row_fields(row)
                     };
                     let normalized_fields = contract.normalize_update_fields(current_fields)?;
                     if let Some(schema) = db.collection_contract_arc(&collection) {
@@ -770,46 +813,24 @@ impl RedDBRuntime {
                 }
             }
             crate::storage::EntityData::Node(node) => {
-                let mut field_ops = Vec::new();
-                let mut metadata_ops = Vec::new();
-                let mut node_type_ops = Vec::new();
+                let (mut field_ops, mut metadata_ops, mut node_type_ops) =
+                    (Vec::new(), Vec::new(), Vec::new());
 
                 for mut op in operations {
-                    let Some(root) = op.path.first().map(String::as_str) else {
-                        return Err(crate::RedDBError::Query(
-                            "patch path cannot be empty".to_string(),
-                        ));
-                    };
-
-                    match root {
+                    match require_patch_root(&op)? {
                         "fields" | "properties" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'fields' requires a nested key".to_string(),
-                                ));
-                            }
-                            op.path.remove(0);
+                            strip_nested_patch_target(&mut op, "fields")?;
                             field_ops.push(op);
                         }
                         "metadata" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'metadata' requires a nested key".to_string(),
-                                ));
-                            }
-                            op.path.remove(0);
+                            strip_nested_patch_target(&mut op, "metadata")?;
                             metadata_ops.push(op);
                         }
                         "node_type" => {
-                            if op.path.len() != 1 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'node_type' does not allow nested keys".to_string(),
-                                ));
-                            }
-                            op.path.clear();
+                            strip_scalar_patch_target(&mut op, "node_type")?;
                             node_type_ops.push(op);
                         }
-                        _ => {
+                        root => {
                             return Err(crate::RedDBError::Query(format!(
                                 "unsupported patch target '{root}' for graph nodes. Use fields/*, properties/*, node_type, or metadata/*"
                             )));
@@ -822,7 +843,6 @@ impl RedDBRuntime {
                     let value = op.value.ok_or_else(|| {
                         crate::RedDBError::Query("node_type operations require a value".to_string())
                     })?;
-
                     match op.op {
                         PatchEntityOperationType::Unset => {
                             return Err(crate::RedDBError::Query(
@@ -845,71 +865,35 @@ impl RedDBRuntime {
                     context_index_dirty = true;
                     apply_patch_operations_to_storage_map(&mut node.properties, &field_ops)?;
                 }
-
-                if let Some(fields) = payload
-                    .get("fields")
-                    .and_then(crate::json::Value::as_object)
-                {
-                    context_index_dirty = true;
-                    for (key, value) in fields {
-                        node.properties
-                            .insert(key.clone(), json_to_storage_value(value)?);
-                    }
-                }
-
-                if !metadata_ops.is_empty() {
-                    ensure_non_tree_reserved_metadata_patch_paths(&metadata_ops)?;
-                    let metadata = patch_metadata.get_or_insert_with(|| {
-                        store.get_metadata(&collection, id).unwrap_or_default()
-                    });
-                    let mut metadata_json = metadata_to_json(metadata);
-                    apply_patch_operations_to_json(&mut metadata_json, &metadata_ops)
-                        .map_err(crate::RedDBError::Query)?;
-                    *metadata = metadata_from_json(&metadata_json)?;
-                    metadata_changed = true;
-                }
+                apply_payload_storage_fields(&mut node.properties, &payload, &mut context_index_dirty)?;
+                apply_metadata_patch_ops(
+                    store.as_ref(),
+                    &collection,
+                    id,
+                    &metadata_ops,
+                    &mut patch_metadata,
+                    &mut metadata_changed,
+                )?;
             }
             crate::storage::EntityData::Edge(edge) => {
-                let mut field_ops = Vec::new();
-                let mut metadata_ops = Vec::new();
-                let mut weight_ops = Vec::new();
+                let (mut field_ops, mut metadata_ops, mut weight_ops) =
+                    (Vec::new(), Vec::new(), Vec::new());
 
                 for mut op in operations {
-                    let Some(root) = op.path.first().map(String::as_str) else {
-                        return Err(crate::RedDBError::Query(
-                            "patch path cannot be empty".to_string(),
-                        ));
-                    };
-
-                    match root {
+                    match require_patch_root(&op)? {
                         "fields" | "properties" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'fields' requires a nested key".to_string(),
-                                ));
-                            }
-                            op.path.remove(0);
+                            strip_nested_patch_target(&mut op, "fields")?;
                             field_ops.push(op);
                         }
                         "weight" => {
-                            if op.path.len() != 1 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'weight' does not allow nested keys".to_string(),
-                                ));
-                            }
-                            op.path.clear();
+                            strip_scalar_patch_target(&mut op, "weight")?;
                             weight_ops.push(op);
                         }
                         "metadata" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'metadata' requires a nested key".to_string(),
-                                ));
-                            }
-                            op.path.remove(0);
+                            strip_nested_patch_target(&mut op, "metadata")?;
                             metadata_ops.push(op);
                         }
-                        _ => {
+                        root => {
                             return Err(crate::RedDBError::Query(format!(
                                 "unsupported patch target '{root}' for graph edges. Use fields/*, weight, metadata/*"
                             )));
@@ -927,7 +911,6 @@ impl RedDBRuntime {
                     let value = op.value.ok_or_else(|| {
                         crate::RedDBError::Query("weight operations require a value".to_string())
                     })?;
-
                     match op.op {
                         PatchEntityOperationType::Unset => {
                             return Err(crate::RedDBError::Query(
@@ -947,48 +930,23 @@ impl RedDBRuntime {
                     }
                 }
 
-                if let Some(fields) = payload
-                    .get("fields")
-                    .and_then(crate::json::Value::as_object)
-                {
-                    context_index_dirty = true;
-                    for (key, value) in fields {
-                        edge.properties
-                            .insert(key.clone(), json_to_storage_value(value)?);
-                    }
-                }
-
-                if !metadata_ops.is_empty() {
-                    ensure_non_tree_reserved_metadata_patch_paths(&metadata_ops)?;
-                    let metadata = patch_metadata.get_or_insert_with(|| {
-                        store.get_metadata(&collection, id).unwrap_or_default()
-                    });
-                    let mut metadata_json = metadata_to_json(metadata);
-                    apply_patch_operations_to_json(&mut metadata_json, &metadata_ops)
-                        .map_err(crate::RedDBError::Query)?;
-                    *metadata = metadata_from_json(&metadata_json)?;
-                    metadata_changed = true;
-                }
+                apply_payload_storage_fields(&mut edge.properties, &payload, &mut context_index_dirty)?;
+                apply_metadata_patch_ops(
+                    store.as_ref(),
+                    &collection,
+                    id,
+                    &metadata_ops,
+                    &mut patch_metadata,
+                    &mut metadata_changed,
+                )?;
             }
             crate::storage::EntityData::Vector(vector) => {
-                let mut field_ops = Vec::new();
-                let mut metadata_ops = Vec::new();
+                let (mut field_ops, mut metadata_ops) = (Vec::new(), Vec::new());
 
                 for mut op in operations {
-                    let Some(root) = op.path.first().map(String::as_str) else {
-                        return Err(crate::RedDBError::Query(
-                            "patch path cannot be empty".to_string(),
-                        ));
-                    };
-
-                    match root {
+                    match require_patch_root(&op)? {
                         "fields" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'fields' requires a nested key".to_string(),
-                                ));
-                            }
-                            op.path.remove(0);
+                            strip_nested_patch_target(&mut op, "fields")?;
                             let Some(target) = op.path.first().map(String::as_str) else {
                                 return Err(crate::RedDBError::Query(
                                     "patch path requires a target under fields".to_string(),
@@ -1002,15 +960,10 @@ impl RedDBRuntime {
                             field_ops.push(op);
                         }
                         "metadata" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'metadata' requires a nested key".to_string(),
-                                ));
-                            }
-                            op.path.remove(0);
+                            strip_nested_patch_target(&mut op, "metadata")?;
                             metadata_ops.push(op);
                         }
-                        _ => {
+                        root => {
                             return Err(crate::RedDBError::Query(format!(
                                 "unsupported patch target '{root}' for vectors. Use fields/* or metadata/*"
                             )));
@@ -1023,47 +976,26 @@ impl RedDBRuntime {
                     apply_patch_operations_to_vector_fields(vector, &field_ops)?;
                 }
 
-                if let Some(fields) = payload
-                    .get("fields")
-                    .and_then(crate::json::Value::as_object)
-                {
+                if let Some(fields) = payload.get("fields").and_then(JsonValue::as_object) {
                     context_index_dirty = true;
-                    if let Some(content) =
-                        fields.get("content").and_then(crate::json::Value::as_str)
-                    {
+                    if let Some(content) = fields.get("content").and_then(JsonValue::as_str) {
                         vector.content = Some(content.to_string());
                     }
                     if let Some(dense) = fields.get("dense") {
-                        vector.dense = dense
-                            .as_array()
-                            .ok_or_else(|| {
-                                crate::RedDBError::Query(
-                                    "field 'dense' must be an array".to_string(),
-                                )
-                            })?
-                            .iter()
-                            .map(|value| {
-                                value.as_f64().map(|value| value as f32).ok_or_else(|| {
-                                    crate::RedDBError::Query(
-                                        "field 'dense' must contain only numbers".to_string(),
-                                    )
-                                })
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
+                        vector.dense = crate::application::json_input::parse_f32_array_json_value(
+                            dense, "dense", false,
+                        )?;
                     }
                 }
 
-                if !metadata_ops.is_empty() {
-                    ensure_non_tree_reserved_metadata_patch_paths(&metadata_ops)?;
-                    let metadata = patch_metadata.get_or_insert_with(|| {
-                        store.get_metadata(&collection, id).unwrap_or_default()
-                    });
-                    let mut metadata_json = metadata_to_json(metadata);
-                    apply_patch_operations_to_json(&mut metadata_json, &metadata_ops)
-                        .map_err(crate::RedDBError::Query)?;
-                    *metadata = metadata_from_json(&metadata_json)?;
-                    metadata_changed = true;
-                }
+                apply_metadata_patch_ops(
+                    store.as_ref(),
+                    &collection,
+                    id,
+                    &metadata_ops,
+                    &mut patch_metadata,
+                    &mut metadata_changed,
+                )?;
             }
             crate::storage::EntityData::TimeSeries(_)
             | crate::storage::EntityData::QueueMessage(_) => {
@@ -1109,54 +1041,21 @@ impl RedDBRuntime {
             metadata_changed = true;
         }
 
-        entity.field_bloom =
-            crate::storage::unified::entity::compute_entity_field_bloom(&entity.data);
-        entity.updated_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        // Versioned PATCH: re-stamp the merged post-image as a fresh
-        // physical version keyed on the same logical_id, and close the
-        // prior version's xmax at the same xid. `install_versioned_*`
-        // in persist installs the new row and tombstones the old one;
-        // `record_pending_versioned_update` arms first-committer-wins.
         let current_xid = self.current_xid();
-        let autocommit_update = (patch_versions && current_xid.is_none()).then(|| {
-            crate::application::entity::AutocommitUpdate::new(self.snapshot_manager(), &collection)
-        });
-        let versioned_update_xid = if patch_versions {
-            current_xid.or_else(|| autocommit_update.as_ref().map(|update| update.xid))
-        } else {
-            None
-        };
-        if let Some(xid) = versioned_update_xid {
-            let logical_id = entity.logical_id();
-            entity.id = store.next_entity_id();
-            entity.set_logical_id(logical_id);
-            entity.set_xmin(xid);
-            entity.set_xmax(0);
-            self.stamp_vcs_creation(&collection, &mut entity)?;
-            if let Some(old) = replaced_entity.as_mut() {
-                old.set_xmax(xid);
-            }
-        }
-
-        modified_columns = dedupe_modified_columns(modified_columns);
-
-        Ok(AppliedEntityMutation {
-            autocommit_update,
-            id: entity.id,
+        self.finalize_entity_mutation(
+            store.as_ref(),
             collection,
             entity,
-            metadata: patch_metadata,
+            patch_metadata,
             modified_columns,
-            persist_metadata: metadata_changed,
+            metadata_changed,
             context_index_dirty,
             replaced_entity,
-            replaced_entity_previous_xmax: previous_xmax,
+            previous_xmax,
             pre_mutation_fields,
-        })
+            patch_versions,
+            current_xid,
+        )
     }
 
     pub(crate) fn apply_loaded_sql_update_row_core(
@@ -1186,7 +1085,7 @@ impl RedDBRuntime {
             )));
         };
 
-        let mut replaced_entity = Some(entity.clone());
+        let replaced_entity = Some(entity.clone());
 
         let mut patch_metadata: Option<crate::storage::unified::Metadata> = None;
         let row_contract_timestamps = row_contract_plan
@@ -1196,9 +1095,6 @@ impl RedDBRuntime {
         let mut modified_columns = row_modified_columns_template.to_vec();
         let mut context_index_dirty = !modified_columns.is_empty();
 
-        // Snapshot OLD field values BEFORE applying the assignments —
-        // the secondary-index maintenance hook needs both before/after to
-        // delete-then-insert under changed indexed columns.
         let pre_mutation_fields = entity_row_fields_snapshot(&entity);
 
         let crate::storage::EntityData::Row(row) = &mut entity.data else {
@@ -1207,13 +1103,6 @@ impl RedDBRuntime {
             ));
         };
 
-        let _ = row_contract_plan;
-
-        // Documents store the full JSON under the `body` column. Legacy rows
-        // also promote top-level keys for filtering, while binary body mode
-        // keeps `body` as the single source of truth. Reflect non-body SET
-        // assignments into `body` as patch operations so dotted paths update
-        // nested JSON instead of becoming literal top-level keys.
         let declared_model = db
             .collection_contract_arc(&collection)
             .map(|contract| contract.declared_model);
@@ -1265,25 +1154,12 @@ impl RedDBRuntime {
                 None => {
                     // #1365: no `body` assignment — fall back to nested-path
                     // partial update via document_body_set_operation.
-                    let mut static_row_assignments = Vec::new();
-                    let mut dynamic_row_assignments = Vec::new();
-                    let mut document_body_ops = Vec::new();
-                    for (column, value) in static_field_assignments.iter().cloned() {
-                        if column == "body" {
-                            static_row_assignments.push((column, value));
-                        } else {
-                            document_body_ops.push(document_body_set_operation(&column, value));
-                        }
-                    }
-                    for (column, value) in dynamic_field_assignments {
-                        if column == "body" {
-                            dynamic_row_assignments.push((column, value));
-                        } else {
-                            document_body_ops.push(document_body_set_operation(&column, value));
-                        }
-                    }
-                    apply_row_field_assignments_raw(row, static_row_assignments);
-                    apply_row_field_assignments_raw(row, dynamic_row_assignments);
+                    let document_body_ops: Vec<_> = static_field_assignments
+                        .iter()
+                        .cloned()
+                        .chain(dynamic_field_assignments)
+                        .map(|(column, value)| document_body_set_operation(&column, value))
+                        .collect();
                     if !document_body_ops.is_empty() {
                         let mut body = document_body_from_row(row)?;
                         apply_document_body_patch_operations(&mut body, &document_body_ops)?;
@@ -1357,45 +1233,20 @@ impl RedDBRuntime {
             }
         }
 
-        entity.field_bloom =
-            crate::storage::unified::entity::compute_entity_field_bloom(&entity.data);
-        entity.updated_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        let autocommit_update = current_xid.is_none().then(|| {
-            crate::application::entity::AutocommitUpdate::new(self.snapshot_manager(), &collection)
-        });
-        let versioned_update_xid =
-            current_xid.or_else(|| autocommit_update.as_ref().map(|update| update.xid));
-        if let Some(xid) = versioned_update_xid {
-            let logical_id = entity.logical_id();
-            entity.id = store.next_entity_id();
-            entity.set_logical_id(logical_id);
-            entity.set_xmin(xid);
-            entity.set_xmax(0);
-            self.stamp_vcs_creation(&collection, &mut entity)?;
-            if let Some(old) = replaced_entity.as_mut() {
-                old.set_xmax(xid);
-            }
-        }
-
-        modified_columns = dedupe_modified_columns(modified_columns);
-
-        Ok(AppliedEntityMutation {
-            autocommit_update,
-            id: entity.id,
+        self.finalize_entity_mutation(
+            store.as_ref(),
             collection,
             entity,
-            metadata: patch_metadata,
+            patch_metadata,
             modified_columns,
-            persist_metadata: metadata_changed,
+            metadata_changed,
             context_index_dirty,
             replaced_entity,
-            replaced_entity_previous_xmax: previous_xmax,
+            previous_xmax,
             pre_mutation_fields,
-        })
+            true,
+            current_xid,
+        )
     }
 
     /// The caller holds store publication until every checked version has been installed.
@@ -1417,6 +1268,35 @@ impl RedDBRuntime {
             self.check_autocommit_predecessor(&item.collection, current.logical_id(), xmax)?;
         }
         Ok(())
+    }
+
+    fn undo_incomplete_autocommit_update(
+        &self,
+        manager: &crate::storage::SegmentManager,
+        collection: &str,
+        epoch: Option<u64>,
+        old_version_id: crate::storage::EntityId,
+        item: &AppliedEntityMutation,
+    ) {
+        let Some(update) = &item.autocommit_update else {
+            return;
+        };
+        let changed = manager.get_with(old_version_id, |old| {
+            epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch)) == update.xid
+        }) == Some(true);
+        if changed {
+            let topology = self.index_store_ref().collection_topology_lock(collection);
+            if let Err(undo) = self.revive_versioned_update(
+                collection,
+                old_version_id,
+                item.entity.id,
+                update.xid,
+                item.replaced_entity_previous_xmax,
+                topology.read_recursive(),
+            ) {
+                tracing::error!(%undo, "failed to undo incomplete autocommit update");
+            }
+        }
     }
 
     pub(crate) fn persist_applied_entity_mutations(
@@ -1491,48 +1371,28 @@ impl RedDBRuntime {
                         "missing autocommit update WAL scope".into(),
                     ));
                 }
+                let item_meta = item.persist_metadata.then_some(item.metadata.as_ref()).flatten();
                 let persist_outcome = if can_defer_embedded_wait {
                     match store.install_versioned_table_row_update_enqueued(
                         collection,
                         old_version.clone(),
                         item.entity.clone(),
-                        if item.persist_metadata {
-                            item.metadata.as_ref()
-                        } else {
-                            None
-                        },
+                        item_meta,
                     ) {
                         Ok(Some((mut pending, actions))) => {
                             // Release `vault_publication_lock` before awaiting the
                             // embedded group-commit fsync so concurrent autocommit
                             // writers coalesce into one durable WAL publication.
                             drop(publication);
-                            let res = store.complete_grouped_actions(&mut pending, &actions);
-                            if let Err(error) = res {
-                                if let Some(update) = &item.autocommit_update {
-                                    let changed = manager.get_with(old_version.id, |old| {
-                                        epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch))
-                                            == update.xid
-                                    }) == Some(true);
-                                    if changed {
-                                        let topology = self
-                                            .index_store_ref()
-                                            .collection_topology_lock(collection);
-                                        if let Err(undo) = self.revive_versioned_update(
-                                            collection,
-                                            old_version.id,
-                                            item.entity.id,
-                                            update.xid,
-                                            item.replaced_entity_previous_xmax,
-                                            topology.read_recursive(),
-                                        ) {
-                                            tracing::error!(
-                                                %undo,
-                                                "failed to undo incomplete autocommit update"
-                                            );
-                                        }
-                                    }
-                                }
+                            if let Err(error) = store.complete_grouped_actions(&mut pending, &actions)
+                            {
+                                self.undo_incomplete_autocommit_update(
+                                    &manager,
+                                    collection,
+                                    epoch,
+                                    old_version.id,
+                                    item,
+                                );
                                 return Err(crate::RedDBError::Internal(error.to_string()));
                             }
                             if let Some(update) = &item.autocommit_update {
@@ -1550,33 +1410,17 @@ impl RedDBRuntime {
                         collection,
                         old_version.clone(),
                         item.entity.clone(),
-                        if item.persist_metadata {
-                            item.metadata.as_ref()
-                        } else {
-                            None
-                        },
+                        item_meta,
                     )
                 };
                 if let Err(error) = persist_outcome {
-                    if let Some(update) = &item.autocommit_update {
-                        let changed = manager.get_with(old_version.id, |old| {
-                            epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch)) == update.xid
-                        }) == Some(true);
-                        if changed {
-                            let topology =
-                                self.index_store_ref().collection_topology_lock(collection);
-                            if let Err(undo) = self.revive_versioned_update(
-                                collection,
-                                old_version.id,
-                                item.entity.id,
-                                update.xid,
-                                item.replaced_entity_previous_xmax,
-                                topology.read_recursive(),
-                            ) {
-                                tracing::error!(%undo, "failed to undo incomplete autocommit update");
-                            }
-                        }
-                    }
+                    self.undo_incomplete_autocommit_update(
+                        &manager,
+                        collection,
+                        epoch,
+                        old_version.id,
+                        item,
+                    );
                     return Err(crate::RedDBError::Internal(error.to_string()));
                 }
                 if let Some(update) = &item.autocommit_update {
@@ -1885,20 +1729,9 @@ fn ensure_non_tree_reserved_metadata_patch_paths(
     operations: &[PatchEntityOperation],
 ) -> RedDBResult<()> {
     for operation in operations {
-        let Some(key) = operation.path.first().map(String::as_str) else {
-            continue;
-        };
-        ensure_non_tree_reserved_metadata_key(key)?;
-    }
-    Ok(())
-}
-
-fn ensure_non_tree_reserved_metadata_key(key: &str) -> RedDBResult<()> {
-    if key.starts_with(TREE_METADATA_PREFIX) {
-        return Err(crate::RedDBError::Query(format!(
-            "metadata key '{}' is reserved for managed trees",
-            key
-        )));
+        if let Some(key) = operation.path.first().map(String::as_str) {
+            ensure_non_tree_reserved_metadata_key(key)?;
+        }
     }
     Ok(())
 }
@@ -1912,28 +1745,105 @@ fn ensure_non_tree_reserved_metadata_entries(
     Ok(())
 }
 
-fn ensure_non_tree_structural_edge_label(label: &str) -> RedDBResult<()> {
-    if label.eq_ignore_ascii_case(TREE_CHILD_EDGE_LABEL) {
-        return Err(crate::RedDBError::Query(format!(
-            "edge label '{}' is reserved for managed trees",
-            TREE_CHILD_EDGE_LABEL
-        )));
+fn materialise_columnar_inputs(
+    collection: &str,
+    column_names: &[String],
+    rows: Vec<Vec<reddb_types::Value>>,
+) -> Vec<CreateRowInput> {
+    rows.into_iter()
+        .map(|values| CreateRowInput {
+            collection: collection.to_string(),
+            fields: column_names.iter().cloned().zip(values).collect(),
+            metadata: Vec::new(),
+            node_links: Vec::new(),
+            vector_links: Vec::new(),
+        })
+        .collect()
+}
+
+fn prepare_batch_mutation_rows(
+    collection: &str,
+    rows: Vec<CreateRowInput>,
+    default_ttl: Option<reddb_engine::catalog::enforcement::DefaultTtlPlan>,
+) -> RedDBResult<Vec<crate::runtime::mutation::MutationRow>> {
+    let mut mutation_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.collection != collection {
+            return Err(crate::RedDBError::Query(format!(
+                "batch row collection mismatch: expected '{collection}', got '{}'",
+                row.collection
+            )));
+        }
+        let mut metadata = row.metadata;
+        if let Some(ref plan) = default_ttl {
+            plan.apply(&mut metadata);
+        }
+        mutation_rows.push(crate::runtime::mutation::MutationRow {
+            fields: row.fields,
+            metadata,
+            node_links: row.node_links,
+            vector_links: row.vector_links,
+        });
     }
-    Ok(())
+    Ok(mutation_rows)
 }
 
 impl RedDBRuntime {
+    fn maybe_versioned_graph_insert<T>(
+        &self,
+        collection: &str,
+        include_constraint_pub: bool,
+        f: impl FnOnce() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        if self.vcs_is_versioned(collection)?
+            || (include_constraint_pub && self.needs_constraint_publication(collection))
+        {
+            self.with_versioned_graph_insert(f)
+        } else {
+            f()
+        }
+    }
+
+    fn finish_entity_insert(
+        &self,
+        db: &crate::storage::unified::devx::RedDB,
+        collection: &str,
+        id: crate::storage::EntityId,
+        cdc_kind: &str,
+    ) -> RedDBResult<CreateEntityOutput> {
+        refresh_context_index(db, collection, id)?;
+        self.cdc_emit(
+            crate::replication::cdc::ChangeOperation::Insert,
+            collection,
+            id.raw(),
+            cdc_kind,
+        )?;
+        Ok(CreateEntityOutput {
+            id,
+            entity: db.store().get(collection, id),
+        })
+    }
+
+    fn mutation_engine_for(
+        &self,
+        suppress_events: bool,
+    ) -> crate::runtime::mutation::MutationEngine<'_> {
+        let engine = self.mutation_engine();
+        if suppress_events {
+            engine.with_suppress_events()
+        } else {
+            engine
+        }
+    }
+
     pub(crate) fn create_node_unchecked(
         &self,
         input: CreateNodeInput,
     ) -> RedDBResult<CreateEntityOutput> {
-        if self.vcs_is_versioned(&input.collection)?
-            || self.needs_constraint_publication(&input.collection)
-        {
-            self.with_versioned_graph_insert(|| self.create_node_unchecked_inner(input))
-        } else {
+        let collection = input.collection.clone();
+        self.maybe_versioned_graph_insert(&collection, true, || {
             self.create_node_unchecked_inner(input)
-        }
+        })
     }
 
     fn create_node_unchecked_inner(
@@ -2002,30 +1912,17 @@ impl RedDBRuntime {
             self.current_xid().or_else(|| self.graph_insert_xid()),
             self.vcs_writer_epoch(&input.collection)?,
         )?;
-        refresh_context_index(&db, &input.collection, id)?;
-        self.cdc_emit(
-            crate::replication::cdc::ChangeOperation::Insert,
-            &input.collection,
-            id.raw(),
-            "graph_node",
-        )?;
-        Ok(CreateEntityOutput {
-            id,
-            entity: db.store().get(&input.collection, id),
-        })
+        self.finish_entity_insert(&db, &input.collection, id, "graph_node")
     }
 
     pub(crate) fn create_edge_unchecked(
         &self,
         input: CreateEdgeInput,
     ) -> RedDBResult<CreateEntityOutput> {
-        if self.vcs_is_versioned(&input.collection)?
-            || self.needs_constraint_publication(&input.collection)
-        {
-            self.with_versioned_graph_insert(|| self.create_edge_unchecked_inner(input))
-        } else {
+        let collection = input.collection.clone();
+        self.maybe_versioned_graph_insert(&collection, true, || {
             self.create_edge_unchecked_inner(input)
-        }
+        })
     }
 
     fn create_edge_unchecked_inner(
@@ -2081,17 +1978,7 @@ impl RedDBRuntime {
             self.current_xid().or_else(|| self.graph_insert_xid()),
             self.vcs_writer_epoch(&input.collection)?,
         )?;
-        refresh_context_index(&db, &input.collection, id)?;
-        self.cdc_emit(
-            crate::replication::cdc::ChangeOperation::Insert,
-            &input.collection,
-            id.raw(),
-            "graph_edge",
-        )?;
-        Ok(CreateEntityOutput {
-            id,
-            entity: db.store().get(&input.collection, id),
-        })
+        self.finish_entity_insert(&db, &input.collection, id, "graph_edge")
     }
 }
 
@@ -2111,16 +1998,7 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
         return Ok(Vec::new());
     }
     if crate::runtime::execution_context::current_auth_identity().is_some() {
-        let inputs = rows
-            .into_iter()
-            .map(|values| CreateRowInput {
-                collection: collection.clone(),
-                fields: column_names.iter().cloned().zip(values).collect(),
-                metadata: Vec::new(),
-                node_links: Vec::new(),
-                vector_links: Vec::new(),
-            })
-            .collect();
+        let inputs = materialise_columnar_inputs(&collection, &column_names, rows);
         return runtime.create_rows_batch_prevalidated_with_outputs(CreateRowsBatchInput {
             collection,
             rows: inputs,
@@ -2371,29 +2249,7 @@ impl RuntimeEntityPort for RedDBRuntime {
             );
         }
 
-        // Slow path: contract requires per-row normalisation /
-        // uniqueness checks. Materialise `Vec<(String, Value)>` from
-        // the columnar layout (this still pays N×ncols `String::clone`
-        // — but it's deferred out of the wire decoder hot loop and
-        // happens behind a runtime API, not the per-row decode loop)
-        // and fall through to the existing `create_rows_batch` path.
-        let ncols = column_names.len();
-        let tuple_rows: Vec<CreateRowInput> = rows
-            .into_iter()
-            .map(|values| {
-                let mut fields: Vec<(String, reddb_types::Value)> = Vec::with_capacity(ncols);
-                for (name, value) in column_names.iter().zip(values) {
-                    fields.push((name.clone(), value));
-                }
-                CreateRowInput {
-                    collection: collection.clone(),
-                    fields,
-                    metadata: Vec::new(),
-                    node_links: Vec::new(),
-                    vector_links: Vec::new(),
-                }
-            })
-            .collect();
+        let tuple_rows = materialise_columnar_inputs(&collection, &column_names, rows);
         self.create_rows_batch(CreateRowsBatchInput {
             collection,
             rows: tuple_rows,
@@ -2419,50 +2275,17 @@ impl RuntimeEntityPort for RedDBRuntime {
 
         let db = self.db();
         let collection = input.collection;
-        let suppress_events = input.suppress_events;
-        // Still verify the collection's declared model before we blast
-        // rows at it — this one-off check is O(1), independent of
-        // ncols, and catches schema-kind mismatches that the client
-        // can't always see.
         let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
         contract.ensure_model(crate::catalog::CollectionModel::Table)?;
 
-        // Hoist the per-collection default TTL lookup out of the
-        // per-row loop — it only depends on the collection, not on
-        // individual rows, and the old path did one HashMap read per
-        // row (25k reads for a 25k typed_insert bulk). Fetch it once,
-        // apply to any row whose metadata doesn't already carry a TTL.
-        let default_ttl_plan = contract.default_ttl_plan();
-
-        let mutation_rows: Vec<crate::runtime::mutation::MutationRow> =
-            Vec::with_capacity(input.rows.len());
-        let mut mutation_rows = mutation_rows;
-        for row in input.rows {
-            if row.collection != collection {
-                return Err(crate::RedDBError::Query(format!(
-                    "batch row collection mismatch: expected '{}', got '{}'",
-                    collection, row.collection
-                )));
-            }
-            let mut metadata = row.metadata;
-            default_ttl_plan.apply(&mut metadata);
-            mutation_rows.push(crate::runtime::mutation::MutationRow {
-                fields: row.fields,
-                metadata,
-                node_links: row.node_links,
-                vector_links: row.vector_links,
-            });
-        }
-
-        let engine = {
-            let engine = self.mutation_engine();
-            if suppress_events {
-                engine.with_suppress_events()
-            } else {
-                engine
-            }
-        };
-        let result = engine.apply(collection.clone(), mutation_rows)?;
+        let mutation_rows = prepare_batch_mutation_rows(
+            &collection,
+            input.rows,
+            Some(contract.default_ttl_plan()),
+        )?;
+        let result = self
+            .mutation_engine_for(input.suppress_events)
+            .apply(collection.clone(), mutation_rows)?;
         let store = db.store();
         Ok(result
             .ids
@@ -2708,33 +2531,16 @@ impl RuntimeEntityPort for RedDBRuntime {
                     builder = builder.link_to_vector(vector);
                 }
 
-                let create = || -> RedDBResult<crate::storage::EntityId> {
+                let id = self.maybe_versioned_graph_insert(&input.collection, true, || {
                     Ok(builder.save_with_mvcc(
                         self.current_xid().or_else(|| self.graph_insert_xid()),
                         self.vcs_writer_epoch(&input.collection)?,
                     )?)
-                };
-                let id = if self.vcs_is_versioned(&input.collection)?
-                    || self.needs_constraint_publication(&input.collection)
-                {
-                    self.with_versioned_graph_insert(create)?
-                } else {
-                    create()?
-                };
+                })?;
                 self.index_store_ref()
                     .index_entity_insert(&input.collection, id, &fields)
                     .map_err(crate::RedDBError::Internal)?;
-                refresh_context_index(&db, &input.collection, id)?;
-                self.cdc_emit(
-                    crate::replication::cdc::ChangeOperation::Insert,
-                    &input.collection,
-                    id.raw(),
-                    "document",
-                )?;
-                Ok(CreateEntityOutput {
-                    id,
-                    entity: db.store().get(&input.collection, id),
-                })
+                self.finish_entity_insert(&db, &input.collection, id, "document")
             })();
         }
     }
@@ -3055,30 +2861,15 @@ impl RedDBRuntime {
             let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
             contract.ensure_model(crate::catalog::CollectionModel::Table)?;
             if contract.normalize_and_check_columnar_batch(&column_names, &mut rows)? {
-                let engine = {
-                    let e = self.mutation_engine();
-                    if suppress_events {
-                        e.with_suppress_events()
-                    } else {
-                        e
-                    }
-                };
-                let result = engine.apply_columnar(collection, column_names, rows)?;
+                let result = self
+                    .mutation_engine_for(suppress_events)
+                    .apply_columnar(collection, column_names, rows)?;
                 return Ok(result.ids.len());
             }
         }
         // Fallback: materialize `CreateRowInput` for tables with TTL/VCS/RLS/
         // tenant/moderation/generated/CHECK/subset columns.
-        let inputs = rows
-            .into_iter()
-            .map(|values| CreateRowInput {
-                collection: collection.clone(),
-                fields: column_names.iter().cloned().zip(values).collect(),
-                metadata: Vec::new(),
-                node_links: Vec::new(),
-                vector_links: Vec::new(),
-            })
-            .collect();
+        let inputs = materialise_columnar_inputs(&collection, &column_names, rows);
         self.create_rows_batch_count(CreateRowsBatchInput {
             collection,
             rows: inputs,
@@ -3119,38 +2910,15 @@ impl RedDBRuntime {
 
         let db = self.db();
         let collection = input.collection;
-        let suppress_events = input.suppress_events;
         let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
         contract.ensure_model(crate::catalog::CollectionModel::Table)?;
 
-        let mut mutation_rows: Vec<crate::runtime::mutation::MutationRow> =
-            Vec::with_capacity(input.rows.len());
-        for row in input.rows {
-            if row.collection != collection {
-                return Err(crate::RedDBError::Query(format!(
-                    "batch row collection mismatch: expected '{}', got '{}'",
-                    collection, row.collection
-                )));
-            }
-            mutation_rows.push(crate::runtime::mutation::MutationRow {
-                fields: row.fields,
-                metadata: row.metadata,
-                node_links: row.node_links,
-                vector_links: row.vector_links,
-            });
-        }
-
+        let mut mutation_rows = prepare_batch_mutation_rows(&collection, input.rows, None)?;
         contract.normalize_and_check_insert_batch(&mut mutation_rows)?;
 
-        let engine = {
-            let e = self.mutation_engine();
-            if suppress_events {
-                e.with_suppress_events()
-            } else {
-                e
-            }
-        };
-        let result = engine.apply(collection.clone(), mutation_rows)?;
+        let result = self
+            .mutation_engine_for(input.suppress_events)
+            .apply(collection.clone(), mutation_rows)?;
         let count = result.ids.len();
 
         if !fetch_entities {

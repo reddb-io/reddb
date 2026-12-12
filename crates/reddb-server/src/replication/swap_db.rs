@@ -196,14 +196,24 @@ impl<D> SwapDb<D> {
         self.complete_rebootstrap_arc(Arc::new(fresh))
     }
 
+    fn lock_all_shards(&self) -> Vec<parking_lot::RwLockWriteGuard<'_, Option<Arc<D>>>> {
+        self.shards.iter().map(|s| s.current.write()).collect()
+    }
+
+    fn write_all_shards(
+        guards: &mut [parking_lot::RwLockWriteGuard<'_, Option<Arc<D>>>],
+        data: &Arc<D>,
+    ) {
+        for guard in guards {
+            **guard = Some(Arc::clone(data));
+        }
+    }
+
     /// Atomically install an `Arc<D>` as the new dataset while keeping
     /// `rebootstrapping == true` until the caller finishes rehydrating caches
     /// and invokes [`Self::finish_rebootstrap`].
     pub fn install_rebootstrap_arc(&self, fresh: Arc<D>) -> Arc<D> {
-        let mut guards = Vec::with_capacity(SWAP_SHARD_COUNT);
-        for shard in &self.shards {
-            guards.push(shard.current.write());
-        }
+        let mut guards = self.lock_all_shards();
         let mut previous = None;
         for guard in &mut guards {
             let old = guard.replace(Arc::clone(&fresh));
@@ -246,10 +256,7 @@ impl<D> SwapDb<D> {
     where
         F: FnOnce(Arc<D>) -> Result<Arc<D>, (E, Option<Arc<D>>)>,
     {
-        let mut guards = Vec::with_capacity(SWAP_SHARD_COUNT);
-        for shard in &self.shards {
-            guards.push(shard.current.write());
-        }
+        let mut guards = self.lock_all_shards();
         let mut old: Option<Arc<D>> = None;
         for guard in &mut guards {
             let taken = guard.take();
@@ -259,24 +266,18 @@ impl<D> SwapDb<D> {
         }
         let old = old.expect("invariant: SwapDb held an installed dataset");
         if Arc::strong_count(&old) > 1 {
-            for guard in &mut guards {
-                **guard = Some(Arc::clone(&old));
-            }
+            Self::write_all_shards(&mut guards, &old);
             return Err(ExclusiveSwapError::Busy);
         }
         match build_fresh(old) {
             Ok(fresh) => {
-                for guard in &mut guards {
-                    **guard = Some(Arc::clone(&fresh));
-                }
+                Self::write_all_shards(&mut guards, &fresh);
                 drop(guards);
                 Ok(())
             }
             Err((err, fallback)) => {
                 if let Some(restored) = fallback {
-                    for guard in &mut guards {
-                        **guard = Some(Arc::clone(&restored));
-                    }
+                    Self::write_all_shards(&mut guards, &restored);
                 }
                 Err(ExclusiveSwapError::Failed(err))
             }
@@ -289,67 +290,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serves_noncausal_reads_from_old_data_during_rebuild() {
-        let db = SwapDb::new(vec![1, 2, 3]);
-        db.begin_rebootstrap();
-        assert!(db.is_rebootstrapping());
-        // Old data stays readable for non-causal reads.
-        assert_eq!(*db.read_noncausal(), vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn refuses_causal_reads_during_rebuild() {
+    fn rebootstrap_stays_noncausal_readable_blocks_causal_and_swaps_atomically() {
         let db = SwapDb::new(vec![1, 2, 3]);
         assert!(db.read_causal().is_ok());
-        db.begin_rebootstrap();
-        assert_eq!(db.read_causal(), Err(RebootstrapInProgress));
-    }
+        let pre = db.read_noncausal();
 
-    #[test]
-    fn swap_replaces_data_and_resumes_causal_reads() {
-        let db = SwapDb::new(vec![1, 2, 3]);
         db.begin_rebootstrap();
+        db.begin_rebootstrap(); // idempotent
+        assert!(db.is_rebootstrapping());
+        assert_eq!(*db.read_noncausal(), vec![1, 2, 3]);
+        assert_eq!(db.read_causal(), Err(RebootstrapInProgress));
+
         let old = db.complete_rebootstrap(vec![9, 9, 9, 9]);
-        assert_eq!(*old, vec![1, 2, 3]);
+        assert_eq!((*old, *pre), (vec![1, 2, 3], vec![1, 2, 3]));
         assert!(!db.is_rebootstrapping());
-        // New data is now served on both paths.
         assert_eq!(*db.read_noncausal(), vec![9, 9, 9, 9]);
         assert_eq!(*db.read_causal().expect("causal ok"), vec![9, 9, 9, 9]);
-    }
 
-    #[test]
-    fn swap_is_atomic_old_reader_keeps_complete_old_dataset() {
-        let db = SwapDb::new(vec![1, 2, 3]);
-        // Capture the dataset before the swap.
-        let pre = db.read_noncausal();
-        db.begin_rebootstrap();
-        db.complete_rebootstrap(vec![7, 8]);
-        // The pre-swap handle still observes the *whole* old dataset —
-        // never a torn/half-built view.
-        assert_eq!(*pre, vec![1, 2, 3]);
-        // A fresh read sees the new dataset.
-        assert_eq!(*db.read_noncausal(), vec![7, 8]);
-    }
-
-    #[test]
-    fn begin_rebootstrap_is_idempotent() {
-        let db = SwapDb::new(0u64);
-        db.begin_rebootstrap();
-        db.begin_rebootstrap();
-        assert!(db.is_rebootstrapping());
-        db.complete_rebootstrap(42);
-        assert!(!db.is_rebootstrapping());
-        assert_eq!(*db.snapshot(), 42);
-    }
-
-    #[test]
-    fn rebuild_then_swap_cycle_can_repeat() {
-        let db = SwapDb::new(1u32);
+        // Repeated rebuild/swap cycles remain atomic and resume causal reads.
+        let repeat = SwapDb::new(1u32);
         for n in 2..=5 {
-            db.begin_rebootstrap();
-            assert!(db.read_causal().is_err());
-            db.complete_rebootstrap(n);
-            assert_eq!(*db.read_causal().expect("ok"), n);
+            repeat.begin_rebootstrap();
+            assert!(repeat.read_causal().is_err());
+            repeat.complete_rebootstrap(n);
+            assert_eq!(*repeat.read_causal().expect("ok"), n);
         }
     }
 }

@@ -1,42 +1,87 @@
 //! IAM policy admin HTTP endpoints.
 
+use super::handlers_auth::resolve_auth_caller;
 use super::*;
 use std::collections::BTreeMap;
 
-struct IamPolicyCaller {
-    id: crate::auth::UserId,
-    role: crate::auth::Role,
+fn no_content_204() -> HttpResponse {
+    HttpResponse {
+        status: 204,
+        content_type: "application/json",
+        body: Vec::new().into(),
+        extra_headers: Vec::new(),
+    }
 }
 
-fn resolve_iam_policy_caller(
-    server: &RedDBServer,
-    headers: &BTreeMap<String, String>,
-) -> Option<IamPolicyCaller> {
-    let token = headers
-        .get("authorization")
-        .and_then(|v| v.strip_prefix("Bearer "))?;
-    let auth_store = server.auth_store.as_ref()?;
-    if super::routing::looks_like_jwt(token) {
-        if let Some(validator) = server.runtime.oauth_validator() {
-            if let Ok((tenant, username, role)) =
-                crate::wire::redwire::auth::validate_oauth_jwt_full(&validator, token)
-            {
-                return Some(IamPolicyCaller {
-                    id: crate::auth::UserId::from_parts(tenant.as_deref(), &username),
-                    role,
-                });
-            }
-        }
+fn count_envelope(key: &str, items: Vec<JsonValue>) -> HttpResponse {
+    let JsonValue::Object(mut envelope) = crate::json!({ "count": items.len() }) else {
+        unreachable!()
+    };
+    envelope.insert(key.to_string(), JsonValue::Array(items));
+    json_response(200, JsonValue::Object(envelope))
+}
+
+fn parse_json_object(body: &[u8]) -> Result<Map<String, JsonValue>, HttpResponse> {
+    let parsed = crate::serde_json::from_str::<crate::serde_json::Value>(
+        std::str::from_utf8(body).unwrap_or(""),
+    )
+    .map_err(|e| json_error(400, format!("invalid JSON body: {e}")))?;
+    match parsed {
+        JsonValue::Object(o) => Ok(o),
+        _ => Err(json_error(400, "body must be a JSON object")),
     }
-    let (id, role) = auth_store.validate_token_full(token)?;
-    Some(IamPolicyCaller { id, role })
 }
 
 impl RedDBServer {
+    fn require_iam_auth_store(&self) -> Result<&crate::auth::AuthStore, HttpResponse> {
+        self.auth_store
+            .as_deref()
+            .ok_or_else(|| json_error(503, "auth store not configured"))
+    }
+
     fn iam_audit(&self, action: &str, target: &str, outcome: &str) {
         self.runtime
             .audit_log()
             .record(action, "operator", target, outcome, JsonValue::Null);
+    }
+
+    fn mutate_policy_attachment(
+        &self,
+        headers: &BTreeMap<String, String>,
+        principal: crate::auth::store::PrincipalRef,
+        target_label: &str,
+        policy_id: &str,
+        attach: bool,
+    ) -> HttpResponse {
+        let store = match self.require_iam_auth_store() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let (action, audit_action) = if attach {
+            ("policy:attach", "iam/policy.attach")
+        } else {
+            ("policy:detach", "iam/policy.detach")
+        };
+        if let Some(response) = self.authorize_policy_mutation(headers, action, policy_id) {
+            return response;
+        }
+        let result = if attach {
+            store.attach_policy(principal, policy_id)
+        } else {
+            store.detach_policy(principal, policy_id)
+        };
+        match result {
+            Ok(()) => {
+                self.runtime.invalidate_result_cache();
+                self.iam_audit(audit_action, target_label, "ok");
+                if attach {
+                    json_response(200, crate::json!({ "ok": true }))
+                } else {
+                    no_content_204()
+                }
+            }
+            Err(e) => json_error(400, e.to_string()),
+        }
     }
 
     pub(super) fn authorize_policy_mutation(
@@ -45,14 +90,14 @@ impl RedDBServer {
         action: &str,
         policy_id: &str,
     ) -> Option<HttpResponse> {
-        let Some(store) = self.auth_store.as_ref() else {
-            return Some(json_error(503, "auth store not configured"));
+        let store = match self.require_iam_auth_store() {
+            Ok(s) => s,
+            Err(r) => return Some(r),
         };
         if !store.iam_authorization_enabled() {
             return None;
         }
-        let caller = resolve_iam_policy_caller(self, headers);
-        let Some(caller) = caller else {
+        let Some(caller) = resolve_auth_caller(self, headers) else {
             if store.is_enabled() && store.config().require_auth {
                 return Some(json_error(401, "authentication required"));
             }
@@ -77,8 +122,9 @@ impl RedDBServer {
         id: &str,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let Some(store) = self.auth_store.as_ref() else {
-            return json_error(503, "auth store not configured");
+        let store = match self.require_iam_auth_store() {
+            Ok(s) => s,
+            Err(r) => return r,
         };
         if let Some(response) = self.authorize_policy_mutation(headers, "policy:put", id) {
             return response;
@@ -98,59 +144,45 @@ impl RedDBServer {
         }
         self.runtime.invalidate_result_cache();
         self.iam_audit("iam/policy.put", id, "ok");
-        let mut obj = Map::new();
-        obj.insert("ok".to_string(), JsonValue::Bool(true));
-        obj.insert("id".to_string(), JsonValue::String(id.to_string()));
-        json_response(200, JsonValue::Object(obj))
+        json_response(200, crate::json!({ "ok": true, "id": id }))
     }
 
     /// `GET /admin/policies/:id` — fetch a single policy as JSON.
     pub(crate) fn handle_iam_policy_get(&self, id: &str) -> HttpResponse {
-        let Some(store) = self.auth_store.as_ref() else {
-            return json_error(503, "auth store not configured");
+        let store = match self.require_iam_auth_store() {
+            Ok(s) => s,
+            Err(r) => return r,
         };
         let Some(p) = store.get_policy(id) else {
             return json_error(404, format!("policy `{id}` not found"));
         };
-        let body = p.to_json_string();
         HttpResponse {
             status: 200,
             content_type: "application/json",
-            body: body.into_bytes().into(),
+            body: p.to_json_string().into_bytes().into(),
             extra_headers: Vec::new(),
         }
     }
 
     /// `GET /admin/policies` — list policies (id-sorted summary).
     pub(crate) fn handle_iam_policy_list(&self) -> HttpResponse {
-        let Some(store) = self.auth_store.as_ref() else {
-            return json_error(503, "auth store not configured");
+        let store = match self.require_iam_auth_store() {
+            Ok(s) => s,
+            Err(r) => return r,
         };
-        let pols = store.list_policies();
-        let items: Vec<JsonValue> = pols
+        let items: Vec<JsonValue> = store
+            .list_policies()
             .iter()
             .map(|p| {
-                let mut obj = Map::new();
-                obj.insert("id".to_string(), JsonValue::String(p.id.clone()));
-                obj.insert("version".to_string(), JsonValue::Number(p.version as f64));
-                obj.insert(
-                    "statements".to_string(),
-                    JsonValue::Number(p.statements.len() as f64),
-                );
-                obj.insert(
-                    "tenant".to_string(),
-                    p.tenant
-                        .as_deref()
-                        .map(|t| JsonValue::String(t.to_string()))
-                        .unwrap_or(JsonValue::Null),
-                );
-                JsonValue::Object(obj)
+                crate::json!({
+                    "id": p.id,
+                    "version": p.version as f64,
+                    "statements": p.statements.len(),
+                    "tenant": p.tenant,
+                })
             })
             .collect();
-        let mut envelope = Map::new();
-        envelope.insert("count".to_string(), JsonValue::Number(items.len() as f64));
-        envelope.insert("items".to_string(), JsonValue::Array(items));
-        json_response(200, JsonValue::Object(envelope))
+        count_envelope("items", items)
     }
 
     /// `GET /admin/policies/actions` — list every recognised policy
@@ -163,45 +195,24 @@ impl RedDBServer {
             .iter()
             .map(|entry| {
                 let (state, replacement, since_version) = match &entry.lifecycle_state {
-                    LifecycleState::Active => ("active", JsonValue::Null, JsonValue::Null),
+                    LifecycleState::Active => ("active", None, None),
                     LifecycleState::Deprecated {
                         replacement,
                         since_version,
-                    } => (
-                        "deprecated",
-                        replacement
-                            .map(|r| JsonValue::String(r.to_string()))
-                            .unwrap_or(JsonValue::Null),
-                        JsonValue::String(since_version.to_string()),
-                    ),
-                    LifecycleState::Removed => ("removed", JsonValue::Null, JsonValue::Null),
+                    } => ("deprecated", *replacement, Some(*since_version)),
+                    LifecycleState::Removed => ("removed", None, None),
                 };
-                let mut obj = Map::new();
-                obj.insert(
-                    "name".to_string(),
-                    JsonValue::String(entry.name.to_string()),
-                );
-                obj.insert(
-                    "category".to_string(),
-                    JsonValue::String(entry.category.as_str().to_string()),
-                );
-                obj.insert(
-                    "lifecycle_state".to_string(),
-                    JsonValue::String(state.to_string()),
-                );
-                obj.insert("replacement".to_string(), replacement);
-                obj.insert("since_version".to_string(), since_version);
-                obj.insert(
-                    "gates_description".to_string(),
-                    JsonValue::String(entry.gates_description.to_string()),
-                );
-                JsonValue::Object(obj)
+                crate::json!({
+                    "name": entry.name,
+                    "category": entry.category.as_str(),
+                    "lifecycle_state": state,
+                    "replacement": replacement,
+                    "since_version": since_version,
+                    "gates_description": entry.gates_description,
+                })
             })
             .collect();
-        let mut envelope = Map::new();
-        envelope.insert("count".to_string(), JsonValue::Number(items.len() as f64));
-        envelope.insert("items".to_string(), JsonValue::Array(items));
-        json_response(200, JsonValue::Object(envelope))
+        count_envelope("items", items)
     }
 
     /// `POST /admin/policies/lint` — lint a policy document supplied
@@ -216,12 +227,11 @@ impl RedDBServer {
         let Ok(text) = std::str::from_utf8(&body) else {
             return json_error(400, "body must be utf-8 JSON");
         };
-        let diags = crate::auth::policy_linter::lint(text);
-        let items: Vec<JsonValue> = diags.iter().map(|d| d.to_json_value()).collect();
-        let mut envelope = Map::new();
-        envelope.insert("count".to_string(), JsonValue::Number(items.len() as f64));
-        envelope.insert("diagnostics".to_string(), JsonValue::Array(items));
-        json_response(200, JsonValue::Object(envelope))
+        let items: Vec<JsonValue> = crate::auth::policy_linter::lint(text)
+            .iter()
+            .map(|d| d.to_json_value())
+            .collect();
+        count_envelope("diagnostics", items)
     }
 
     /// `POST /admin/policies/migrate-mode` — body
@@ -235,36 +245,27 @@ impl RedDBServer {
         };
         use crate::auth::policies::ResourceRef;
 
-        let Some(store) = self.auth_store.as_ref() else {
-            return json_error(503, "auth store not configured");
+        let store = match self.require_iam_auth_store() {
+            Ok(s) => s,
+            Err(r) => return r,
         };
-        let parsed = match crate::serde_json::from_str::<crate::serde_json::Value>(
-            std::str::from_utf8(&body).unwrap_or(""),
-        ) {
-            Ok(v) => v,
-            Err(e) => return json_error(400, format!("invalid JSON body: {e}")),
+        let obj = match parse_json_object(&body) {
+            Ok(o) => o,
+            Err(r) => return r,
         };
-        let obj = match parsed.as_object() {
-            Some(o) => o,
-            None => return json_error(400, "body must be a JSON object"),
-        };
-        let target = match obj.get("target").and_then(|v| v.as_str()) {
-            Some(s) => s.to_string(),
-            None => return json_error(400, "missing `target`"),
+        let Some(target) = obj.get("target").and_then(|v| v.as_str()) else {
+            return json_error(400, "missing `target`");
         };
         let dry_run = obj
             .get("dry_run")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let parsed_mode = match PolicyEnforcementMode::parse(&target) {
-            Some(m) => m,
-            None => {
-                return json_error(
-                    400,
-                    format!("invalid target `{target}` (expected `policy_only`)"),
-                );
-            }
+        let Some(parsed_mode) = PolicyEnforcementMode::parse(target) else {
+            return json_error(
+                400,
+                format!("invalid target `{target}` (expected `policy_only`)"),
+            );
         };
         if parsed_mode != PolicyEnforcementMode::PolicyOnly {
             return json_error(
@@ -281,7 +282,7 @@ impl RedDBServer {
             .collect();
         let now_ms = crate::utils::now_unix_millis() as u128;
         let deltas: Vec<MigratePolicyDelta> =
-            simulate_migration_delta(store.as_ref(), &resources, now_ms);
+            simulate_migration_delta(store, &resources, now_ms);
 
         let outcome_str = if dry_run {
             "dry_run"
@@ -290,40 +291,28 @@ impl RedDBServer {
         } else {
             "refused"
         };
-        self.iam_audit("iam/policy.migrate_mode", &target, outcome_str);
+        self.iam_audit("iam/policy.migrate_mode", target, outcome_str);
 
         let items: Vec<JsonValue> = deltas
             .iter()
             .map(|d| {
-                let mut row = Map::new();
-                row.insert(
-                    "principal".to_string(),
-                    JsonValue::String(principal_label(&d.principal)),
-                );
-                row.insert(
-                    "role".to_string(),
-                    JsonValue::String(d.role.as_str().to_string()),
-                );
-                row.insert("action".to_string(), JsonValue::String(d.action.clone()));
-                row.insert(
-                    "resource_kind".to_string(),
-                    JsonValue::String(d.resource_kind.clone()),
-                );
-                row.insert(
-                    "resource_name".to_string(),
-                    JsonValue::String(d.resource_name.clone()),
-                );
-                JsonValue::Object(row)
+                crate::json!({
+                    "principal": principal_label(&d.principal),
+                    "role": d.role.as_str(),
+                    "action": d.action,
+                    "resource_kind": d.resource_kind,
+                    "resource_name": d.resource_name,
+                })
             })
             .collect();
-        let mut envelope = Map::new();
-        envelope.insert("target".to_string(), JsonValue::String(target.clone()));
-        envelope.insert("dry_run".to_string(), JsonValue::Bool(dry_run));
-        envelope.insert(
-            "outcome".to_string(),
-            JsonValue::String(outcome_str.to_string()),
-        );
-        envelope.insert("count".to_string(), JsonValue::Number(items.len() as f64));
+        let JsonValue::Object(mut envelope) = crate::json!({
+            "target": target,
+            "dry_run": dry_run,
+            "outcome": outcome_str,
+            "count": items.len(),
+        }) else {
+            unreachable!()
+        };
         envelope.insert("delta".to_string(), JsonValue::Array(items));
 
         if !dry_run && !deltas.is_empty() {
@@ -343,8 +332,9 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         id: &str,
     ) -> HttpResponse {
-        let Some(store) = self.auth_store.as_ref() else {
-            return json_error(503, "auth store not configured");
+        let store = match self.require_iam_auth_store() {
+            Ok(s) => s,
+            Err(r) => return r,
         };
         if let Some(response) = self.authorize_policy_mutation(headers, "policy:drop", id) {
             return response;
@@ -353,12 +343,7 @@ impl RedDBServer {
             Ok(()) => {
                 self.runtime.invalidate_result_cache();
                 self.iam_audit("iam/policy.drop", id, "ok");
-                HttpResponse {
-                    status: 204,
-                    content_type: "application/json",
-                    body: Vec::new().into(),
-                    extra_headers: Vec::new(),
-                }
+                no_content_204()
             }
             Err(e) => json_error(404, e.to_string()),
         }
@@ -372,31 +357,15 @@ impl RedDBServer {
         user: &str,
         policy_id: &str,
     ) -> HttpResponse {
-        let Some(store) = self.auth_store.as_ref() else {
-            return json_error(503, "auth store not configured");
-        };
-        if let Some(response) = self.authorize_policy_mutation(headers, "policy:attach", policy_id)
-        {
-            return response;
-        }
         let uid = decode_user_arg(user);
-        match store.attach_policy(
-            crate::auth::store::PrincipalRef::User(uid.clone()),
+        let label = format!("user:{uid}::{policy_id}");
+        self.mutate_policy_attachment(
+            headers,
+            crate::auth::store::PrincipalRef::User(uid),
+            &label,
             policy_id,
-        ) {
-            Ok(()) => {
-                self.runtime.invalidate_result_cache();
-                self.iam_audit(
-                    "iam/policy.attach",
-                    &format!("user:{uid}::{policy_id}"),
-                    "ok",
-                );
-                let mut obj = Map::new();
-                obj.insert("ok".to_string(), JsonValue::Bool(true));
-                json_response(200, JsonValue::Object(obj))
-            }
-            Err(e) => json_error(400, e.to_string()),
-        }
+            true,
+        )
     }
 
     /// `DELETE /admin/users/:user/policies/:policy_id`.
@@ -406,49 +375,29 @@ impl RedDBServer {
         user: &str,
         policy_id: &str,
     ) -> HttpResponse {
-        let Some(store) = self.auth_store.as_ref() else {
-            return json_error(503, "auth store not configured");
-        };
-        if let Some(response) = self.authorize_policy_mutation(headers, "policy:detach", policy_id)
-        {
-            return response;
-        }
         let uid = decode_user_arg(user);
-        match store.detach_policy(
-            crate::auth::store::PrincipalRef::User(uid.clone()),
+        let label = format!("user:{uid}::{policy_id}");
+        self.mutate_policy_attachment(
+            headers,
+            crate::auth::store::PrincipalRef::User(uid),
+            &label,
             policy_id,
-        ) {
-            Ok(()) => {
-                self.runtime.invalidate_result_cache();
-                self.iam_audit(
-                    "iam/policy.detach",
-                    &format!("user:{uid}::{policy_id}"),
-                    "ok",
-                );
-                HttpResponse {
-                    status: 204,
-                    content_type: "application/json",
-                    body: Vec::new().into(),
-                    extra_headers: Vec::new(),
-                }
-            }
-            Err(e) => json_error(400, e.to_string()),
-        }
+            false,
+        )
     }
 
     /// `PUT /admin/users/:user/groups/:group`.
     pub(crate) fn handle_iam_add_user_group(&self, user: &str, group: &str) -> HttpResponse {
-        let Some(store) = self.auth_store.as_ref() else {
-            return json_error(503, "auth store not configured");
+        let store = match self.require_iam_auth_store() {
+            Ok(s) => s,
+            Err(r) => return r,
         };
         let uid = decode_user_arg(user);
         match store.add_user_to_group(&uid, group) {
             Ok(()) => {
                 self.runtime.invalidate_result_cache();
                 self.iam_audit("iam/group.add", &format!("user:{uid}::group:{group}"), "ok");
-                let mut obj = Map::new();
-                obj.insert("ok".to_string(), JsonValue::Bool(true));
-                json_response(200, JsonValue::Object(obj))
+                json_response(200, crate::json!({ "ok": true }))
             }
             Err(e) => json_error(400, e.to_string()),
         }
@@ -456,8 +405,9 @@ impl RedDBServer {
 
     /// `DELETE /admin/users/:user/groups/:group`.
     pub(crate) fn handle_iam_remove_user_group(&self, user: &str, group: &str) -> HttpResponse {
-        let Some(store) = self.auth_store.as_ref() else {
-            return json_error(503, "auth store not configured");
+        let store = match self.require_iam_auth_store() {
+            Ok(s) => s,
+            Err(r) => return r,
         };
         let uid = decode_user_arg(user);
         match store.remove_user_from_group(&uid, group) {
@@ -468,12 +418,7 @@ impl RedDBServer {
                     &format!("user:{uid}::group:{group}"),
                     "ok",
                 );
-                HttpResponse {
-                    status: 204,
-                    content_type: "application/json",
-                    body: Vec::new().into(),
-                    extra_headers: Vec::new(),
-                }
+                no_content_204()
             }
             Err(e) => json_error(400, e.to_string()),
         }
@@ -486,30 +431,14 @@ impl RedDBServer {
         group: &str,
         policy_id: &str,
     ) -> HttpResponse {
-        let Some(store) = self.auth_store.as_ref() else {
-            return json_error(503, "auth store not configured");
-        };
-        if let Some(response) = self.authorize_policy_mutation(headers, "policy:attach", policy_id)
-        {
-            return response;
-        }
-        match store.attach_policy(
+        let label = format!("group:{group}::{policy_id}");
+        self.mutate_policy_attachment(
+            headers,
             crate::auth::store::PrincipalRef::Group(group.to_string()),
+            &label,
             policy_id,
-        ) {
-            Ok(()) => {
-                self.runtime.invalidate_result_cache();
-                self.iam_audit(
-                    "iam/policy.attach",
-                    &format!("group:{group}::{policy_id}"),
-                    "ok",
-                );
-                let mut obj = Map::new();
-                obj.insert("ok".to_string(), JsonValue::Bool(true));
-                json_response(200, JsonValue::Object(obj))
-            }
-            Err(e) => json_error(400, e.to_string()),
-        }
+            true,
+        )
     }
 
     /// `DELETE /admin/groups/:group/policies/:policy_id`.
@@ -519,33 +448,14 @@ impl RedDBServer {
         group: &str,
         policy_id: &str,
     ) -> HttpResponse {
-        let Some(store) = self.auth_store.as_ref() else {
-            return json_error(503, "auth store not configured");
-        };
-        if let Some(response) = self.authorize_policy_mutation(headers, "policy:detach", policy_id)
-        {
-            return response;
-        }
-        match store.detach_policy(
+        let label = format!("group:{group}::{policy_id}");
+        self.mutate_policy_attachment(
+            headers,
             crate::auth::store::PrincipalRef::Group(group.to_string()),
+            &label,
             policy_id,
-        ) {
-            Ok(()) => {
-                self.runtime.invalidate_result_cache();
-                self.iam_audit(
-                    "iam/policy.detach",
-                    &format!("group:{group}::{policy_id}"),
-                    "ok",
-                );
-                HttpResponse {
-                    status: 204,
-                    content_type: "application/json",
-                    body: Vec::new().into(),
-                    extra_headers: Vec::new(),
-                }
-            }
-            Err(e) => json_error(400, e.to_string()),
-        }
+            false,
+        )
     }
 
     /// `GET /admin/users/:user/effective-permissions[?resource=kind:name]`.
@@ -554,8 +464,9 @@ impl RedDBServer {
         user: &str,
         query: &std::collections::BTreeMap<String, String>,
     ) -> HttpResponse {
-        let Some(store) = self.auth_store.as_ref() else {
-            return json_error(503, "auth store not configured");
+        let store = match self.require_iam_auth_store() {
+            Ok(s) => s,
+            Err(r) => return r,
         };
         let uid = decode_user_arg(user);
         let pols = store.effective_policies(&uid);
@@ -564,25 +475,19 @@ impl RedDBServer {
         // The optional `resource` query string parameter is parsed but
         // currently only echoed back — fine-grained matching falls
         // through to `simulate`.
-        let resource_echo = query.get("resource").cloned();
         let items: Vec<JsonValue> = pols
             .iter()
-            .map(|p| {
-                let mut obj = Map::new();
-                obj.insert("id".to_string(), JsonValue::String(p.id.clone()));
-                obj.insert(
-                    "statements".to_string(),
-                    JsonValue::Number(p.statements.len() as f64),
-                );
-                JsonValue::Object(obj)
-            })
+            .map(|p| crate::json!({ "id": p.id, "statements": p.statements.len() }))
             .collect();
-        let mut envelope = Map::new();
-        envelope.insert("user".to_string(), JsonValue::String(uid.to_string()));
-        if let Some(r) = resource_echo {
-            envelope.insert("resource".to_string(), JsonValue::String(r));
+        let JsonValue::Object(mut envelope) = crate::json!({
+            "user": uid.to_string(),
+            "count": items.len(),
+        }) else {
+            unreachable!()
+        };
+        if let Some(r) = query.get("resource") {
+            envelope.insert("resource".to_string(), JsonValue::String(r.clone()));
         }
-        envelope.insert("count".to_string(), JsonValue::Number(items.len() as f64));
         envelope.insert("policies".to_string(), JsonValue::Array(items));
         json_response(200, JsonValue::Object(envelope))
     }
@@ -590,39 +495,28 @@ impl RedDBServer {
     /// `POST /admin/policies/simulate` —
     /// body: `{principal, action, resource: {kind, name, tenant?}, ctx?}`.
     pub(crate) fn handle_iam_simulate(&self, body: Vec<u8>) -> HttpResponse {
-        let Some(store) = self.auth_store.as_ref() else {
-            return json_error(503, "auth store not configured");
+        let store = match self.require_iam_auth_store() {
+            Ok(s) => s,
+            Err(r) => return r,
         };
-        let parsed = match crate::serde_json::from_str::<crate::serde_json::Value>(
-            std::str::from_utf8(&body).unwrap_or(""),
-        ) {
-            Ok(v) => v,
-            Err(e) => return json_error(400, format!("invalid JSON body: {e}")),
+        let obj = match parse_json_object(&body) {
+            Ok(o) => o,
+            Err(r) => return r,
         };
-        let obj = match parsed.as_object() {
-            Some(o) => o,
-            None => return json_error(400, "body must be a JSON object"),
+        let Some(principal) = obj
+            .get("principal")
+            .and_then(|v| v.as_str())
+            .map(decode_user_arg)
+        else {
+            return json_error(400, "missing `principal`");
         };
-        let principal = match obj.get("principal").and_then(|v| v.as_str()) {
-            Some(s) => decode_user_arg(s),
-            None => return json_error(400, "missing `principal`"),
-        };
-        let action = match obj.get("action").and_then(|v| v.as_str()) {
-            Some(s) => s.to_string(),
-            None => return json_error(400, "missing `action`"),
+        let Some(action) = obj.get("action").and_then(|v| v.as_str()) else {
+            return json_error(400, "missing `action`");
         };
         let resource = match obj.get("resource") {
             Some(JsonValue::Object(r)) => {
-                let kind = r
-                    .get("kind")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let name = r
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 if kind.is_empty() || name.is_empty() {
                     return json_error(400, "resource needs kind+name");
                 }
@@ -659,57 +553,37 @@ impl RedDBServer {
                 sim_ctx.now_ms = Some(ms as u128);
             }
         }
-        let outcome = store.simulate(&principal, &action, &resource, sim_ctx);
+        let outcome = store.simulate(&principal, action, &resource, sim_ctx);
         let (decision_str, matched_pid, matched_sid) =
             crate::runtime::impl_core::decision_to_strings(&outcome.decision);
 
         self.iam_audit("iam/policy.simulate", &principal.to_string(), &decision_str);
 
-        let mut envelope = Map::new();
-        envelope.insert("decision".to_string(), JsonValue::String(decision_str));
-        envelope.insert(
-            "matched_policy_id".to_string(),
-            matched_pid
-                .map(JsonValue::String)
-                .unwrap_or(JsonValue::Null),
-        );
-        envelope.insert(
-            "matched_sid".to_string(),
-            matched_sid
-                .map(JsonValue::String)
-                .unwrap_or(JsonValue::Null),
-        );
-        envelope.insert("reason".to_string(), JsonValue::String(outcome.reason));
         let trail: Vec<JsonValue> = outcome
             .trail
             .into_iter()
             .map(|t| {
-                let mut obj = Map::new();
-                obj.insert("policy_id".to_string(), JsonValue::String(t.policy_id));
-                obj.insert(
-                    "sid".to_string(),
-                    t.sid.map(JsonValue::String).unwrap_or(JsonValue::Null),
-                );
-                obj.insert("matched".to_string(), JsonValue::Bool(t.matched));
-                obj.insert(
-                    "effect".to_string(),
-                    JsonValue::String(
-                        match t.effect {
-                            crate::auth::policies::Effect::Allow => "allow",
-                            crate::auth::policies::Effect::Deny => "deny",
-                        }
-                        .to_string(),
-                    ),
-                );
-                obj.insert(
-                    "why_skipped".to_string(),
-                    t.why_skipped
-                        .map(|s| JsonValue::String(s.to_string()))
-                        .unwrap_or(JsonValue::Null),
-                );
-                JsonValue::Object(obj)
+                let effect = match t.effect {
+                    crate::auth::policies::Effect::Allow => "allow",
+                    crate::auth::policies::Effect::Deny => "deny",
+                };
+                crate::json!({
+                    "policy_id": t.policy_id,
+                    "sid": t.sid,
+                    "matched": t.matched,
+                    "effect": effect,
+                    "why_skipped": t.why_skipped.as_ref().map(|s| s.to_string()),
+                })
             })
             .collect();
+        let JsonValue::Object(mut envelope) = crate::json!({
+            "decision": decision_str,
+            "matched_policy_id": matched_pid,
+            "matched_sid": matched_sid,
+            "reason": outcome.reason,
+        }) else {
+            unreachable!()
+        };
         envelope.insert("trail".to_string(), JsonValue::Array(trail));
         json_response(200, JsonValue::Object(envelope))
     }
@@ -718,10 +592,7 @@ impl RedDBServer {
 fn decode_user_arg(raw: &str) -> crate::auth::UserId {
     // Accepts `username` (platform tenant), `tenant.username` or
     // `tenant/username` to align with the SQL path / display form.
-    if let Some((tenant, name)) = raw.split_once('/') {
-        return crate::auth::UserId::scoped(tenant.to_string(), name.to_string());
-    }
-    if let Some((tenant, name)) = raw.split_once('.') {
+    if let Some((tenant, name)) = raw.split_once('/').or_else(|| raw.split_once('.')) {
         return crate::auth::UserId::scoped(tenant.to_string(), name.to_string());
     }
     crate::auth::UserId::platform(raw.to_string())

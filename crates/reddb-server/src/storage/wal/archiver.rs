@@ -460,112 +460,64 @@ mod tests {
     use crate::storage::backend::local::LocalBackend;
     use std::io::Write;
 
-    #[test]
-    fn test_archive_and_download() {
-        // Auto-cleaning temp dir: removed on drop (incl. panic), so the test
-        // leaves no residue even if an assertion fails.
-        let dir = tempfile::Builder::new()
-            .prefix("reddb-archiver-test-")
-            .tempdir()
-            .unwrap();
-        let temp_dir = dir.path().to_path_buf();
-        let backend_dir = temp_dir.join("backend");
-        let _ = std::fs::create_dir_all(&backend_dir);
+    fn temp_root(prefix: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+        let root = format!("{}/", dir.path().to_string_lossy());
+        (dir, root)
+    }
 
-        let backend = Arc::new(LocalBackend);
-        // Anchor the archive prefix inside the temp dir. `backup_wal_prefix("")`
-        // yields a cwd-relative `wal/` directory, which leaks archived segments
-        // into the working tree (`crates/reddb-server/wal/`) and is never cleaned.
-        let wal_prefix = reddb_file::backup_wal_prefix(&format!("{}/", temp_dir.to_string_lossy()));
-        let archiver = WalArchiver::new(backend, &wal_prefix);
-
-        // Create a fake WAL file
-        let wal_path = reddb_file::layout::wal_component_temp_path(
-            &temp_dir,
-            "archiver",
-            "source",
-            std::process::id(),
-        );
-        {
-            let mut f = std::fs::File::create(&wal_path).unwrap();
-            f.write_all(b"fake wal data").unwrap();
+    fn make_change(lsn: u64, entity_id: u64, bytes: Vec<u8>) -> ChangeRecord {
+        ChangeRecord {
+            term: crate::replication::DEFAULT_REPLICATION_TERM,
+            lsn,
+            timestamp: lsn * 1000,
+            operation: crate::replication::cdc::ChangeOperation::Insert,
+            collection: "users".into(),
+            entity_id,
+            entity_kind: "row".into(),
+            entity_bytes: Some(bytes),
+            metadata: None,
+            publication: None,
+            old_key: None,
+            refresh_records: None,
+            range_id: None,
+            ownership_epoch: None,
         }
-
-        // Archive it
-        let meta = archiver.archive_segment(&wal_path, 8, 500, None).unwrap();
-        assert_eq!(meta.lsn_start, 8);
-        assert_eq!(meta.lsn_end, 500);
-        assert!(meta.key.starts_with(&wal_prefix));
-        assert!(is_archived_wal_segment_key(&meta.key));
-
-        // Download it
-        let dest = reddb_file::layout::wal_component_temp_path(
-            &temp_dir,
-            "archiver",
-            "downloaded",
-            std::process::id(),
-        );
-        let found = archiver.download_segment(&meta.key, &dest).unwrap();
-        assert!(found);
-        assert!(dest.exists());
-
-        // `dir` (TempDir) auto-removes the whole tree on drop.
     }
 
     #[test]
-    fn test_backup_head_roundtrip() {
-        // Auto-cleaning temp dir: removed on drop (incl. panic), so the test
-        // leaves no residue even if an assertion fails.
-        let dir = tempfile::Builder::new()
-            .prefix("reddb-backup-head-test-")
-            .tempdir()
-            .unwrap();
+    fn test_archive_download_and_manifests_roundtrip() {
+        let (dir, root) = temp_root("reddb-archiver-test-");
         let temp_dir = dir.path().to_path_buf();
-        let backend = LocalBackend;
-        let root_prefix = format!("{}/", temp_dir.to_string_lossy());
-        let head_key = reddb_file::backup_head_key(&root_prefix);
+        let _ = std::fs::create_dir_all(temp_dir.join("backend"));
+        let wal_prefix = reddb_file::backup_wal_prefix(&root);
+        let archiver = WalArchiver::new(Arc::new(LocalBackend), &wal_prefix);
 
+        let wal_path = reddb_file::layout::wal_component_temp_path(&temp_dir, "archiver", "source", std::process::id());
+        std::fs::File::create(&wal_path).unwrap().write_all(b"fake wal data").unwrap();
+        let meta = archiver.archive_segment(&wal_path, 8, 500, None).unwrap();
+        assert_eq!((meta.lsn_start, meta.lsn_end), (8, 500));
+        assert!(meta.key.starts_with(&wal_prefix) && is_archived_wal_segment_key(&meta.key));
+        let dest = reddb_file::layout::wal_component_temp_path(&temp_dir, "archiver", "downloaded", std::process::id());
+        assert!(archiver.download_segment(&meta.key, &dest).unwrap() && dest.exists());
+
+        let backend = LocalBackend;
+        let head_key = reddb_file::backup_head_key(&root);
         let head = BackupHead {
-            timeline_id: "main".to_string(),
-            snapshot_key: reddb_file::archived_snapshot_key(
-                &reddb_file::backup_snapshot_prefix(""),
-                1,
-                123,
-            ),
+            timeline_id: "main".into(),
+            snapshot_key: reddb_file::archived_snapshot_key(&reddb_file::backup_snapshot_prefix(""), 1, 123),
             snapshot_id: 1,
             snapshot_time: 123,
             current_lsn: 456,
             last_archived_lsn: 456,
             wal_prefix: reddb_file::backup_wal_prefix(""),
         };
-
         publish_backup_head(&backend, &head_key, &head).unwrap();
-        let loaded = load_backup_head(&backend, &head_key)
-            .unwrap()
-            .expect("head");
-        assert_eq!(loaded, head);
+        assert_eq!(load_backup_head(&backend, &head_key).unwrap(), Some(head));
 
-        // `dir` (TempDir) auto-removes the whole tree on drop.
-    }
-
-    #[test]
-    fn test_snapshot_manifest_roundtrip() {
-        // Auto-cleaning temp dir: removed on drop (incl. panic), so the test
-        // leaves no residue even if an assertion fails.
-        let dir = tempfile::Builder::new()
-            .prefix("reddb-snapshot-manifest-test-")
-            .tempdir()
-            .unwrap();
-        let temp_dir = dir.path().to_path_buf();
-        let backend = LocalBackend;
-        let root_prefix = format!("{}/", temp_dir.to_string_lossy());
-        let manifest = SnapshotManifest {
-            timeline_id: "main".to_string(),
-            snapshot_key: reddb_file::archived_snapshot_key(
-                &reddb_file::backup_snapshot_prefix(&root_prefix),
-                1,
-                123,
-            ),
+        let snap = SnapshotManifest {
+            timeline_id: "main".into(),
+            snapshot_key: reddb_file::archived_snapshot_key(&reddb_file::backup_snapshot_prefix(&root), 1, 123),
             snapshot_id: 1,
             snapshot_time: 123,
             base_lsn: 456,
@@ -573,291 +525,90 @@ mod tests {
             format_version: crate::api::REDDB_FORMAT_VERSION,
             snapshot_sha256: None,
         };
+        publish_snapshot_manifest(&backend, &snap).unwrap();
+        assert_eq!(load_snapshot_manifest(&backend, &snap.snapshot_key).unwrap(), Some(snap));
 
-        publish_snapshot_manifest(&backend, &manifest).unwrap();
-        let loaded = load_snapshot_manifest(&backend, &manifest.snapshot_key)
-            .unwrap()
-            .expect("manifest");
-        assert_eq!(loaded, manifest);
-
-        // `dir` (TempDir) auto-removes the whole tree on drop.
+        let empty_prefix = dir.path().to_string_lossy().to_string();
+        publish_unified_manifest(&backend, &empty_prefix, &UnifiedManifest::new(vec![], vec![])).unwrap();
+        let loaded = load_unified_manifest(&backend, &empty_prefix).unwrap().unwrap();
+        assert_eq!((loaded.version.as_str(), loaded.latest_lsn), ("1.0", 0));
     }
 
     #[test]
-    fn test_archived_change_records_roundtrip() {
-        // Auto-cleaning temp dir: removed on drop (incl. panic), so the test
-        // leaves no residue even if an assertion fails.
-        let dir = tempfile::Builder::new()
-            .prefix("reddb-archived-change-records-test-")
-            .tempdir()
-            .unwrap();
-        let temp_dir = dir.path().to_path_buf();
+    fn test_archived_change_records_sidecar_and_prev_hash_chain() {
+        let (_dir, root) = temp_root("reddb-archive-chain-");
         let backend = LocalBackend;
-        let root_prefix = format!("{}/", temp_dir.to_string_lossy());
-        let prefix = reddb_file::backup_wal_prefix(&root_prefix);
-        let record = ChangeRecord {
-            term: crate::replication::DEFAULT_REPLICATION_TERM,
-            lsn: 7,
-            timestamp: 1234,
-            operation: crate::replication::cdc::ChangeOperation::Insert,
-            collection: "users".to_string(),
-            entity_id: 42,
-            entity_kind: "row".to_string(),
-            entity_bytes: Some(vec![1, 2, 3]),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
-        };
+        let prefix = reddb_file::backup_wal_prefix(&root);
 
-        let meta =
-            archive_change_records(&backend, &prefix, &[(record.lsn, record.encode())], None)
-                .unwrap()
-                .expect("meta");
-        let loaded = load_archived_change_records(&backend, &meta.key).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].lsn, 7);
+        let r0 = make_change(7, 42, vec![1, 2, 3]);
+        let m0 = archive_change_records(&backend, &prefix, &[(r0.lsn, r0.encode())], None).unwrap().unwrap();
+        let loaded = load_archived_change_records(&backend, &m0.key).unwrap();
+        assert_eq!((loaded.len(), loaded[0].lsn), (1, 7));
+        assert!(m0.sha256.is_some());
+        let sidecar = load_wal_segment_manifest(&backend, &m0.key).unwrap().unwrap();
+        assert_eq!((&sidecar.key, sidecar.lsn_start, sidecar.lsn_end, &sidecar.sha256), (&m0.key, m0.lsn_start, m0.lsn_end, &m0.sha256));
+        let (_, computed) = load_archived_change_records_with_sha256(&backend, &m0.key).unwrap();
+        assert_eq!(computed, m0.sha256);
 
-        // `dir` (TempDir) auto-removes the whole tree on drop.
+        let r1 = make_change(10, 10, b"payload-10".to_vec());
+        let m1 = archive_change_records(&backend, &prefix, &[(r1.lsn, r1.encode())], None).unwrap().unwrap();
+        let r2 = make_change(11, 11, b"payload-11".to_vec());
+        let m2 = archive_change_records(&backend, &prefix, &[(r2.lsn, r2.encode())], m1.sha256.clone()).unwrap().unwrap();
+        let r3 = make_change(12, 12, b"payload-12".to_vec());
+        let m3 = archive_change_records(&backend, &prefix, &[(r3.lsn, r3.encode())], m2.sha256.clone()).unwrap().unwrap();
+        assert!(load_wal_segment_manifest(&backend, &m1.key).unwrap().unwrap().prev_hash.is_none());
+        assert_eq!(load_wal_segment_manifest(&backend, &m2.key).unwrap().unwrap().prev_hash, m1.sha256);
+        assert_eq!(load_wal_segment_manifest(&backend, &m3.key).unwrap().unwrap().prev_hash, m2.sha256);
     }
 
     #[test]
-    fn archive_change_records_writes_sidecar_with_sha256() {
-        // Auto-cleaning temp dir: removed on drop (incl. panic), so the test
-        // leaves no residue even if an assertion fails.
-        let dir = tempfile::Builder::new()
-            .prefix("reddb-archiver-sidecar-")
-            .tempdir()
-            .unwrap();
-        let temp_dir = dir.path().to_path_buf();
-        let backend = LocalBackend;
-        let root_prefix = format!("{}/", temp_dir.to_string_lossy());
-        let prefix = reddb_file::backup_wal_prefix(&root_prefix);
-        let record = ChangeRecord {
-            term: crate::replication::DEFAULT_REPLICATION_TERM,
-            lsn: 11,
-            timestamp: 99,
-            operation: crate::replication::cdc::ChangeOperation::Insert,
-            collection: "users".to_string(),
-            entity_id: 1,
-            entity_kind: "row".to_string(),
-            entity_bytes: Some(b"x".to_vec()),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
-        };
-        let meta =
-            archive_change_records(&backend, &prefix, &[(record.lsn, record.encode())], None)
-                .unwrap()
-                .expect("meta");
-        assert!(meta.sha256.is_some(), "WalSegmentMeta should carry sha256");
-
-        let sidecar = load_wal_segment_manifest(&backend, &meta.key)
-            .unwrap()
-            .expect("sidecar");
-        assert_eq!(sidecar.key, meta.key);
-        assert_eq!(sidecar.lsn_start, meta.lsn_start);
-        assert_eq!(sidecar.lsn_end, meta.lsn_end);
-        assert_eq!(sidecar.sha256, meta.sha256);
-
-        let (_records, computed) =
-            load_archived_change_records_with_sha256(&backend, &meta.key).unwrap();
-        assert_eq!(computed, meta.sha256, "computed sha must match sidecar");
-
-        // `dir` (TempDir) auto-removes the whole tree on drop.
-    }
-
-    #[test]
-    fn unified_manifest_json_roundtrip() {
+    fn unified_and_segment_manifest_json_and_backup_root_derivation() {
         let manifest = UnifiedManifest::new(
             vec![UnifiedSnapshotEntry {
                 id: 7,
                 lsn: 100,
                 ts: 1730000000000,
                 bytes: 4096,
-                key: reddb_file::archived_snapshot_key(
-                    &reddb_file::backup_snapshot_prefix(""),
-                    7,
-                    1730000000000,
-                ),
-                checksum: Some("9f8b".to_string()),
+                key: reddb_file::archived_snapshot_key(&reddb_file::backup_snapshot_prefix(""), 7, 1730000000000),
+                checksum: Some("9f8b".into()),
             }],
             vec![UnifiedWalEntry {
                 lsn_start: 100,
                 lsn_end: 250,
-                key: reddb_file::archived_wal_segment_key(
-                    &reddb_file::backup_wal_prefix(""),
-                    100,
-                    250,
-                ),
+                key: reddb_file::archived_wal_segment_key(&reddb_file::backup_wal_prefix(""), 100, 250),
                 bytes: 1024,
-                checksum: Some("c1d2".to_string()),
-                prev_hash: Some("9f8b".to_string()),
+                checksum: Some("c1d2".into()),
+                prev_hash: Some("9f8b".into()),
             }],
         );
-
         let json = reddb_file::encode_unified_manifest_json(&manifest).unwrap();
         let parsed = reddb_file::decode_unified_manifest_json(&json).unwrap();
-        assert_eq!(parsed, manifest);
-        assert_eq!(parsed.latest_lsn, 250);
-
-        // prev_hash must round-trip with `sha256:` prefix on the wire
-        // (PLAN.md Phase 11.3) so external verifiers can validate
-        // the chain end-to-end without parsing the per-segment sidecar.
+        assert_eq!((&parsed, parsed.latest_lsn), (&manifest, 250));
         assert_eq!(parsed.wal_segments[0].prev_hash.as_deref(), Some("9f8b"));
-        let wal_wire = String::from_utf8(json.clone()).unwrap();
-        assert!(
-            wal_wire.contains("\"prev_hash\":\"sha256:9f8b\""),
-            "wire form must include sha256: prefix on prev_hash; got: {wal_wire}"
-        );
-
-        // Checksum should round-trip with the `sha256:` prefix in the
-        // wire form but parse back to the bare hex.
-        let body = String::from_utf8(json).unwrap();
-        assert!(
-            body.contains("\"sha256:9f8b\""),
-            "wire form must include sha256: prefix"
-        );
         assert_eq!(parsed.snapshots[0].checksum.as_deref(), Some("9f8b"));
-    }
+        let wire = String::from_utf8(json).unwrap();
+        assert!(wire.contains("\"prev_hash\":\"sha256:9f8b\"") && wire.contains("\"sha256:9f8b\""));
 
-    #[test]
-    fn unified_manifest_publish_load_roundtrip() {
-        // Auto-cleaning temp dir: removed on drop (incl. panic), so the test
-        // leaves no residue even if an assertion fails.
-        let dir = tempfile::Builder::new()
-            .prefix("reddb-unified-manifest-")
-            .tempdir()
-            .unwrap();
-        let temp_dir = dir.path().to_path_buf();
-        let prefix = temp_dir.to_string_lossy().to_string();
-
-        let backend = LocalBackend;
-        let manifest = UnifiedManifest::new(vec![], vec![]);
-        publish_unified_manifest(&backend, &prefix, &manifest).unwrap();
-        let loaded = load_unified_manifest(&backend, &prefix)
-            .unwrap()
-            .expect("manifest");
-        assert_eq!(loaded.version, "1.0");
-        assert_eq!(loaded.latest_lsn, 0);
-
-        // `dir` (TempDir) auto-removes the whole tree on drop.
-    }
-
-    #[test]
-    fn archive_change_records_chains_prev_hash() {
-        // Auto-cleaning temp dir: removed on drop (incl. panic), so the test
-        // leaves no residue even if an assertion fails.
-        let dir = tempfile::Builder::new()
-            .prefix("reddb-archive-chain-")
-            .tempdir()
-            .unwrap();
-        let temp_dir = dir.path().to_path_buf();
-        let backend = LocalBackend;
-        let root_prefix = format!("{}/", temp_dir.to_string_lossy());
-        let prefix = reddb_file::backup_wal_prefix(&root_prefix);
-
-        let mk = |lsn: u64| ChangeRecord {
-            term: crate::replication::DEFAULT_REPLICATION_TERM,
-            lsn,
-            timestamp: lsn * 1000,
-            operation: crate::replication::cdc::ChangeOperation::Insert,
-            collection: "users".to_string(),
-            entity_id: lsn,
-            entity_kind: "row".to_string(),
-            entity_bytes: Some(format!("payload-{lsn}").into_bytes()),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
-        };
-
-        let r1 = mk(10);
-        let m1 = archive_change_records(&backend, &prefix, &[(r1.lsn, r1.encode())], None)
-            .unwrap()
-            .expect("seg 1");
-        let r2 = mk(11);
-        let m2 = archive_change_records(
-            &backend,
-            &prefix,
-            &[(r2.lsn, r2.encode())],
-            m1.sha256.clone(),
-        )
-        .unwrap()
-        .expect("seg 2");
-        let r3 = mk(12);
-        let m3 = archive_change_records(
-            &backend,
-            &prefix,
-            &[(r3.lsn, r3.encode())],
-            m2.sha256.clone(),
-        )
-        .unwrap()
-        .expect("seg 3");
-
-        let s1 = load_wal_segment_manifest(&backend, &m1.key)
-            .unwrap()
-            .unwrap();
-        let s2 = load_wal_segment_manifest(&backend, &m2.key)
-            .unwrap()
-            .unwrap();
-        let s3 = load_wal_segment_manifest(&backend, &m3.key)
-            .unwrap()
-            .unwrap();
-        assert!(s1.prev_hash.is_none(), "first segment has no prev_hash");
-        assert_eq!(s2.prev_hash, m1.sha256, "seg 2 links to seg 1 sha256");
-        assert_eq!(s3.prev_hash, m2.sha256, "seg 3 links to seg 2 sha256");
-
-        // `dir` (TempDir) auto-removes the whole tree on drop.
-    }
-
-    #[test]
-    fn wal_segment_manifest_carries_prev_hash_through_json() {
-        let m = WalSegmentManifest {
+        let seg = WalSegmentManifest {
             key: reddb_file::archived_wal_segment_key(&reddb_file::backup_wal_prefix(""), 10, 10),
             lsn_start: 10,
             lsn_end: 10,
             size_bytes: 128,
             created_at: 1730000000000,
-            sha256: Some("abc".to_string()),
-            prev_hash: Some("def".to_string()),
+            sha256: Some("abc".into()),
+            prev_hash: Some("def".into()),
         };
-        let parsed = reddb_file::decode_wal_segment_manifest_json(
-            &reddb_file::encode_wal_segment_manifest_json(&m).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(parsed, m);
-    }
+        assert_eq!(reddb_file::decode_wal_segment_manifest_json(&reddb_file::encode_wal_segment_manifest_json(&seg).unwrap()).unwrap(), seg);
 
-    #[test]
-    fn derive_backup_root_handles_typical_prefixes() {
-        assert_eq!(reddb_file::backup_root_from_snapshot_prefix(""), "");
-        assert_eq!(
-            reddb_file::backup_root_from_snapshot_prefix("snapshots/"),
-            ""
-        );
-        assert_eq!(
-            reddb_file::backup_root_from_snapshot_prefix("snapshots"),
-            ""
-        );
-        assert_eq!(
-            reddb_file::backup_root_from_snapshot_prefix("clusters/dev/snapshots/"),
-            "clusters/dev/"
-        );
-        assert_eq!(
-            reddb_file::backup_root_from_snapshot_prefix("clusters/dev/snapshots"),
-            "clusters/dev/"
-        );
-        assert_eq!(
-            reddb_file::backup_root_from_snapshot_prefix("clusters/dev/"),
-            "clusters/dev/"
-        );
+        for (input, expected) in [
+            ("", ""),
+            ("snapshots/", ""),
+            ("snapshots", ""),
+            ("clusters/dev/snapshots/", "clusters/dev/"),
+            ("clusters/dev/snapshots", "clusters/dev/"),
+            ("clusters/dev/", "clusters/dev/"),
+        ] {
+            assert_eq!(reddb_file::backup_root_from_snapshot_prefix(input), expected);
+        }
     }
 }

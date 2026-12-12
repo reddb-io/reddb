@@ -126,6 +126,94 @@ fn try_value_as_join_i64(value: &Value) -> Option<i64> {
     }
 }
 
+enum IntProbeKey {
+    Missing,
+    Null,
+    Int(i64),
+    Unmatched,
+}
+
+#[inline(always)]
+fn classify_left_int_key(
+    left_col: &DirectColumn<'_>,
+    left_record: &UnifiedRecord,
+    left_join_field: &FieldRef,
+    left_table_name: Option<&str>,
+    left_table_alias: Option<&str>,
+) -> IntProbeKey {
+    match resolve_direct_or_fallback(
+        left_col,
+        left_record,
+        left_join_field,
+        left_table_name,
+        left_table_alias,
+    ) {
+        None => IntProbeKey::Missing,
+        Some(v) => match v.as_ref() {
+            Value::Null => IntProbeKey::Null,
+            Value::Text(s) => {
+                if s.is_empty() {
+                    IntProbeKey::Missing
+                } else if s.as_ref() == "NULL" {
+                    IntProbeKey::Null
+                } else if let Ok(n) = s.parse::<i64>() {
+                    IntProbeKey::Int(n)
+                } else {
+                    IntProbeKey::Unmatched
+                }
+            }
+            other => {
+                if let Some(n) = try_value_as_join_i64(other) {
+                    IntProbeKey::Int(n)
+                } else if let Ok(n) = other.to_string().parse::<i64>() {
+                    IntProbeKey::Int(n)
+                } else {
+                    IntProbeKey::Unmatched
+                }
+            }
+        },
+    }
+}
+
+#[inline]
+fn build_flat_int_chains(
+    entries: &[(i64, u32)],
+    heads: &mut crate::runtime::fast_hash::FastHashMap<i64, u32>,
+    next: &mut Vec<u32>,
+) {
+    heads.clear();
+    next.clear();
+    next.resize(entries.len(), FLAT_CHAIN_END);
+    for (pos, &(k, _)) in entries.iter().enumerate().rev() {
+        let pos_u32 = pos as u32;
+        if let Some(head) = heads.get_mut(&k) {
+            next[pos] = *head;
+            *head = pos_u32;
+        } else {
+            heads.insert(k, pos_u32);
+        }
+    }
+}
+
+#[inline]
+fn emit_unmatched_right(
+    need_matched_right: bool,
+    matched_right: Vec<bool>,
+    right_records: &[UnifiedRecord],
+    merger: &mut JoinRecordMerger<'_>,
+    records: &mut Vec<UnifiedRecord>,
+) -> RedDBResult<()> {
+    if need_matched_right {
+        for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
+            crate::runtime::function_budget::charge(1)?;
+            if !matched {
+                records.push(merger.merge(None, Some(right_record)));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 fn resolve_direct_or_fallback<'r>(
     direct: &DirectColumn<'_>,
@@ -298,14 +386,13 @@ pub(crate) fn execute_runtime_hash_join(
         }
     }
 
-    if need_matched_right {
-        for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
-            crate::runtime::function_budget::charge(1)?;
-            if !matched {
-                records.push(merger.merge(None, Some(right_record)));
-            }
-        }
-    }
+    emit_unmatched_right(
+        need_matched_right,
+        matched_right,
+        right_records,
+        &mut merger,
+        &mut records,
+    )?;
 
     Ok(records)
 }
@@ -364,48 +451,28 @@ fn execute_int_hash_join(
         for (l_idx, left_record) in left_records.iter().enumerate() {
             crate::runtime::function_budget::charge(1)?;
             let l_u32 = l_idx as u32;
-            match resolve_direct_or_fallback(
+            match classify_left_int_key(
                 left_col,
                 left_record,
                 left_join_field,
                 left_table_name,
                 left_table_alias,
             ) {
-                None => {
+                IntProbeKey::Missing => {
                     for &r_idx in right_missing {
                         special_pairs.push((l_u32, r_idx));
                     }
                 }
-                Some(v) => match v.as_ref() {
-                    Value::Null => {
-                        for &r_idx in right_nulls {
-                            special_pairs.push((l_u32, r_idx));
-                        }
+                IntProbeKey::Null => {
+                    for &r_idx in right_nulls {
+                        special_pairs.push((l_u32, r_idx));
                     }
-                    Value::Text(s) => {
-                        if s.is_empty() {
-                            for &r_idx in right_missing {
-                                special_pairs.push((l_u32, r_idx));
-                            }
-                        } else if s.as_ref() == "NULL" {
-                            for &r_idx in right_nulls {
-                                special_pairs.push((l_u32, r_idx));
-                            }
-                        } else if let Ok(n) = s.parse::<i64>() {
-                            let p = (hasher.hash_i64(n) >> (64 - RADIX_JOIN_BITS)) as usize;
-                            left_parts[p].push((n, l_u32));
-                        }
-                    }
-                    other => {
-                        if let Some(n) = try_value_as_join_i64(other) {
-                            let p = (hasher.hash_i64(n) >> (64 - RADIX_JOIN_BITS)) as usize;
-                            left_parts[p].push((n, l_u32));
-                        } else if let Ok(n) = other.to_string().parse::<i64>() {
-                            let p = (hasher.hash_i64(n) >> (64 - RADIX_JOIN_BITS)) as usize;
-                            left_parts[p].push((n, l_u32));
-                        }
-                    }
-                },
+                }
+                IntProbeKey::Int(n) => {
+                    let p = (hasher.hash_i64(n) >> (64 - RADIX_JOIN_BITS)) as usize;
+                    left_parts[p].push((n, l_u32));
+                }
+                IntProbeKey::Unmatched => {}
             }
         }
 
@@ -423,19 +490,7 @@ fn execute_int_hash_join(
             if r_part.is_empty() || l_part.is_empty() {
                 continue;
             }
-            heads.clear();
-            next.clear();
-            next.resize(r_part.len(), FLAT_CHAIN_END);
-            // Reverse iterate so prepending preserves ascending original right_idx order.
-            for (local_pos, &(k, _)) in r_part.iter().enumerate().rev() {
-                let pos_u32 = local_pos as u32;
-                if let Some(head) = heads.get_mut(&k) {
-                    next[local_pos] = *head;
-                    *head = pos_u32;
-                } else {
-                    heads.insert(k, pos_u32);
-                }
-            }
+            build_flat_int_chains(r_part, &mut heads, &mut next);
             for &(k, l_idx) in l_part {
                 if let Some(&head) = heads.get(&k) {
                     let mut cur = head;
@@ -487,14 +542,13 @@ fn execute_int_hash_join(
             }
         }
 
-        if need_matched_right {
-            for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
-                crate::runtime::function_budget::charge(1)?;
-                if !matched {
-                    records.push(merger.merge(None, Some(right_record)));
-                }
-            }
-        }
+        emit_unmatched_right(
+            need_matched_right,
+            matched_right,
+            right_records,
+            merger,
+            &mut records,
+        )?;
         return Ok(records);
     }
 
@@ -504,108 +558,52 @@ fn execute_int_hash_join(
             right_int_entries.len(),
             hasher,
         );
-    let mut next: Vec<u32> = vec![FLAT_CHAIN_END; right_int_entries.len()];
-    for (pos, &(k, _)) in right_int_entries.iter().enumerate().rev() {
-        let pos_u32 = pos as u32;
-        if let Some(head) = heads.get_mut(&k) {
-            next[pos] = *head;
-            *head = pos_u32;
-        } else {
-            heads.insert(k, pos_u32);
-        }
-    }
+    let mut next: Vec<u32> = Vec::with_capacity(right_int_entries.len());
+    build_flat_int_chains(right_int_entries, &mut heads, &mut next);
 
     let mut records = Vec::with_capacity(left_records.len());
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
         let mut matched = false;
-        let emit_slice = |slice: &[u32],
-                          matched: &mut bool,
-                          matched_right: &mut [bool],
-                          records: &mut Vec<UnifiedRecord>,
-                          merger: &mut JoinRecordMerger<'_>|
-         -> RedDBResult<()> {
-            for &r_idx in slice {
-                crate::runtime::function_budget::charge(1)?;
-                let idx = r_idx as usize;
-                *matched = true;
-                if need_matched_right {
-                    matched_right[idx] = true;
-                }
-                records.push(merger.merge(Some(left_record), Some(&right_records[idx])));
+        let mut emit_idx = |idx: usize| {
+            matched = true;
+            if need_matched_right {
+                matched_right[idx] = true;
             }
-            Ok(())
+            records.push(merger.merge(Some(left_record), Some(&right_records[idx])));
         };
 
-        let mut int_probe: Option<i64> = None;
-        match resolve_direct_or_fallback(
+        match classify_left_int_key(
             left_col,
             left_record,
             left_join_field,
             left_table_name,
             left_table_alias,
         ) {
-            None => emit_slice(
-                right_missing,
-                &mut matched,
-                &mut matched_right,
-                &mut records,
-                merger,
-            )?,
-            Some(v) => match v.as_ref() {
-                Value::Null => emit_slice(
-                    right_nulls,
-                    &mut matched,
-                    &mut matched_right,
-                    &mut records,
-                    merger,
-                )?,
-                Value::Text(s) => {
-                    if s.is_empty() {
-                        emit_slice(
-                            right_missing,
-                            &mut matched,
-                            &mut matched_right,
-                            &mut records,
-                            merger,
-                        )?;
-                    } else if s.as_ref() == "NULL" {
-                        emit_slice(
-                            right_nulls,
-                            &mut matched,
-                            &mut matched_right,
-                            &mut records,
-                            merger,
-                        )?;
-                    } else if let Ok(n) = s.parse::<i64>() {
-                        int_probe = Some(n);
-                    }
-                }
-                other => {
-                    if let Some(n) = try_value_as_join_i64(other) {
-                        int_probe = Some(n);
-                    } else if let Ok(n) = other.to_string().parse::<i64>() {
-                        int_probe = Some(n);
-                    }
-                }
-            },
-        }
-
-        if let Some(n) = int_probe {
-            if let Some(&head) = heads.get(&n) {
-                let mut cur = head;
-                while cur != FLAT_CHAIN_END {
+            IntProbeKey::Missing => {
+                for &r_idx in right_missing {
                     crate::runtime::function_budget::charge(1)?;
-                    let pos = cur as usize;
-                    let idx = right_int_entries[pos].1 as usize;
-                    matched = true;
-                    if need_matched_right {
-                        matched_right[idx] = true;
-                    }
-                    records.push(merger.merge(Some(left_record), Some(&right_records[idx])));
-                    cur = next[pos];
+                    emit_idx(r_idx as usize);
                 }
             }
+            IntProbeKey::Null => {
+                for &r_idx in right_nulls {
+                    crate::runtime::function_budget::charge(1)?;
+                    emit_idx(r_idx as usize);
+                }
+            }
+            IntProbeKey::Int(n) => {
+                if let Some(&head) = heads.get(&n) {
+                    let mut cur = head;
+                    while cur != FLAT_CHAIN_END {
+                        crate::runtime::function_budget::charge(1)?;
+                        let pos = cur as usize;
+                        emit_idx(right_int_entries[pos].1 as usize);
+                        cur = next[pos];
+                    }
+                }
+            }
+            IntProbeKey::Unmatched => {}
         }
 
         if !matched && matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
@@ -613,14 +611,13 @@ fn execute_int_hash_join(
         }
     }
 
-    if need_matched_right {
-        for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
-            crate::runtime::function_budget::charge(1)?;
-            if !matched {
-                records.push(merger.merge(None, Some(right_record)));
-            }
-        }
-    }
+    emit_unmatched_right(
+        need_matched_right,
+        matched_right,
+        right_records,
+        merger,
+        &mut records,
+    )?;
 
     Ok(records)
 }
@@ -785,16 +782,8 @@ pub(crate) fn execute_runtime_indexed_join(
                 right_int_keys.len(),
                 hasher,
             );
-        let mut next: Vec<u32> = vec![FLAT_CHAIN_END; right_int_keys.len()];
-        for (pos, &(k, _)) in right_int_keys.iter().enumerate().rev() {
-            let pos_u32 = pos as u32;
-            if let Some(head) = heads.get_mut(&k) {
-                next[pos] = *head;
-                *head = pos_u32;
-            } else {
-                heads.insert(k, pos_u32);
-            }
-        }
+        let mut next: Vec<u32> = Vec::with_capacity(right_int_keys.len());
+        build_flat_int_chains(&right_int_keys, &mut heads, &mut next);
 
         let need_matched_right = matches!(join_type, JoinType::RightOuter | JoinType::FullOuter);
         let mut matched_right = if need_matched_right {
@@ -805,67 +794,57 @@ pub(crate) fn execute_runtime_indexed_join(
         let mut merger = JoinRecordMerger::new(left_query, right_table_alias.or(right_table_name));
         let mut records = Vec::with_capacity(left_records.len());
 
+        let cond_matches = |left_record: &UnifiedRecord, right_record: &UnifiedRecord| {
+            join_condition_matches(
+                left_record,
+                left_table_name,
+                left_table_alias,
+                left_join_field,
+                right_record,
+                right_table_name,
+                right_table_alias,
+                right_join_field,
+            )
+        };
+
         for left_record in left_records {
             crate::runtime::function_budget::charge(1)?;
             let mut matched = false;
+            let mut emit_match = |idx: usize, check_cond: bool| {
+                let right_record = &right_records[idx];
+                if !check_cond || cond_matches(left_record, right_record) {
+                    matched = true;
+                    if need_matched_right {
+                        matched_right[idx] = true;
+                    }
+                    records.push(merger.merge(Some(left_record), Some(right_record)));
+                }
+            };
+            let mut probe_chain = |n: i64, check_cond: bool| -> RedDBResult<()> {
+                if let Some(&head) = heads.get(&n) {
+                    let mut cur = head;
+                    while cur != FLAT_CHAIN_END {
+                        crate::runtime::function_budget::charge(1)?;
+                        let pos = cur as usize;
+                        emit_match(right_int_keys[pos].1 as usize, check_cond);
+                        cur = next[pos];
+                    }
+                }
+                Ok(())
+            };
             match left_column.value(left_record) {
                 Some(Value::Null) => {}
                 Some(v) if !matches!(v, Value::Secret(_)) => {
                     if let Some(n) = try_value_as_join_i64(v) {
-                        if let Some(&head) = heads.get(&n) {
-                            let mut cur = head;
-                            while cur != FLAT_CHAIN_END {
-                                crate::runtime::function_budget::charge(1)?;
-                                let pos = cur as usize;
-                                let idx = right_int_keys[pos].1 as usize;
-                                matched = true;
-                                if need_matched_right {
-                                    matched_right[idx] = true;
-                                }
-                                records.push(
-                                    merger.merge(Some(left_record), Some(&right_records[idx])),
-                                );
-                                cur = next[pos];
-                            }
-                        }
-                    } else if let Some(key) = runtime_join_lookup_key(v) {
-                        if let RuntimeJoinKey::Number(bits) = key {
-                            let f = f64::from_bits(bits);
-                            if f.is_finite()
-                                && f.fract() == 0.0
-                                && f >= i64::MIN as f64
-                                && f < 9_223_372_036_854_775_808.0
-                            {
-                                let n = f as i64;
-                                if let Some(&head) = heads.get(&n) {
-                                    let mut cur = head;
-                                    while cur != FLAT_CHAIN_END {
-                                        crate::runtime::function_budget::charge(1)?;
-                                        let pos = cur as usize;
-                                        let idx = right_int_keys[pos].1 as usize;
-                                        let right_record = &right_records[idx];
-                                        if join_condition_matches(
-                                            left_record,
-                                            left_table_name,
-                                            left_table_alias,
-                                            left_join_field,
-                                            right_record,
-                                            right_table_name,
-                                            right_table_alias,
-                                            right_join_field,
-                                        ) {
-                                            matched = true;
-                                            if need_matched_right {
-                                                matched_right[idx] = true;
-                                            }
-                                            records.push(
-                                                merger.merge(Some(left_record), Some(right_record)),
-                                            );
-                                        }
-                                        cur = next[pos];
-                                    }
-                                }
-                            }
+                        probe_chain(n, false)?;
+                    } else if let Some(RuntimeJoinKey::Number(bits)) = runtime_join_lookup_key(v) {
+                        let f = f64::from_bits(bits);
+                        if f.is_finite()
+                            && f.fract() == 0.0
+                            && f >= i64::MIN as f64
+                            && f < 9_223_372_036_854_775_808.0
+                        {
+                            probe_chain(f as i64, true)?;
                         }
                     }
                 }
@@ -877,55 +856,12 @@ pub(crate) fn execute_runtime_indexed_join(
                         left_table_alias,
                     ) {
                         if let Some(n) = try_value_as_join_i64(&left_val) {
-                            if let Some(&head) = heads.get(&n) {
-                                let mut cur = head;
-                                while cur != FLAT_CHAIN_END {
-                                    crate::runtime::function_budget::charge(1)?;
-                                    let pos = cur as usize;
-                                    let idx = right_int_keys[pos].1 as usize;
-                                    let right_record = &right_records[idx];
-                                    if join_condition_matches(
-                                        left_record,
-                                        left_table_name,
-                                        left_table_alias,
-                                        left_join_field,
-                                        right_record,
-                                        right_table_name,
-                                        right_table_alias,
-                                        right_join_field,
-                                    ) {
-                                        matched = true;
-                                        if need_matched_right {
-                                            matched_right[idx] = true;
-                                        }
-                                        records.push(
-                                            merger.merge(Some(left_record), Some(right_record)),
-                                        );
-                                    }
-                                    cur = next[pos];
-                                }
-                            }
+                            probe_chain(n, true)?;
                         } else if !left_val.is_null() {
-                            for (idx, right_record) in right_records.iter().enumerate() {
+                            drop(probe_chain);
+                            for idx in 0..right_records.len() {
                                 crate::runtime::function_budget::charge(1)?;
-                                if join_condition_matches(
-                                    left_record,
-                                    left_table_name,
-                                    left_table_alias,
-                                    left_join_field,
-                                    right_record,
-                                    right_table_name,
-                                    right_table_alias,
-                                    right_join_field,
-                                ) {
-                                    matched = true;
-                                    if need_matched_right {
-                                        matched_right[idx] = true;
-                                    }
-                                    records.push(
-                                        merger.merge(Some(left_record), Some(right_record)),
-                                    );
-                                }
+                                emit_match(idx, true);
                             }
                         }
                     }
@@ -937,14 +873,13 @@ pub(crate) fn execute_runtime_indexed_join(
             }
         }
 
-        if need_matched_right {
-            for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
-                crate::runtime::function_budget::charge(1)?;
-                if !matched {
-                    records.push(merger.merge(None, Some(right_record)));
-                }
-            }
-        }
+        emit_unmatched_right(
+            need_matched_right,
+            matched_right,
+            right_records,
+            &mut merger,
+            &mut records,
+        )?;
 
         return Ok(records);
     }
@@ -1053,14 +988,13 @@ pub(crate) fn execute_runtime_indexed_join(
         }
     }
 
-    if need_matched_right {
-        for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
-            crate::runtime::function_budget::charge(1)?;
-            if !matched {
-                records.push(merger.merge(None, Some(right_record)));
-            }
-        }
-    }
+    emit_unmatched_right(
+        need_matched_right,
+        matched_right,
+        right_records,
+        &mut merger,
+        &mut records,
+    )?;
 
     Ok(records)
 }

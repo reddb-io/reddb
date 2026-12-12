@@ -1,25 +1,17 @@
-pub(crate) use crate::application::json_input::{
-    json_bool_field, json_f32_field, json_string_field, json_usize_field,
-};
+pub(crate) use crate::application::json_input::{json_bool_field, json_string_field};
 pub(crate) use crate::application::{
-    AdminUseCases, CreateEdgeInput, CreateEntityOutput, CreateNodeGraphLinkInput, CreateNodeInput,
-    CreateNodeTableLinkInput, CreateRowInput, CreateVectorInput, DeleteEntityInput, EntityUseCases,
-    ExplainQueryInput, GraphCentralityInput, GraphClusteringInput, GraphCommunitiesInput,
-    GraphComponentsInput, GraphCyclesInput, GraphHitsInput, GraphNeighborhoodInput,
-    GraphPersonalizedPageRankInput, GraphShortestPathInput, GraphTopologicalSortInput,
-    GraphTraversalInput, GraphUseCases, InspectNativeArtifactInput, NativeUseCases,
-    PatchEntityInput, SearchHybridInput, SearchIvfInput, SearchSimilarInput, SearchTextInput,
+    AdminUseCases, CreateEntityOutput, CreateRowInput, DeleteEntityInput, EntityUseCases,
+    GraphUseCases, InspectNativeArtifactInput, NativeUseCases, PatchEntityInput,
 };
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::api::{RedDBOptions, RedDBResult};
 use crate::auth::middleware::{check_permission, AuthResult, AuthSource};
 use crate::auth::store::AuthStore;
 use crate::auth::Role;
-use crate::health::{HealthProvider, HealthState};
+use crate::health::HealthState;
 use crate::json::{
     from_str as json_from_str, to_string as json_to_string, Map, Value as JsonValue,
 };
@@ -27,19 +19,9 @@ use crate::runtime::query_request::{
     ParamValue, PreparedId, PreparedRegistry, QueryRequest as RuntimeQueryRequest,
     QueryRequestExecutor,
 };
-use crate::runtime::{
-    RedDBRuntime, RuntimeFilter, RuntimeFilterValue, RuntimeGraphCentralityAlgorithm,
-    RuntimeGraphCentralityResult, RuntimeGraphClusteringResult, RuntimeGraphCommunityAlgorithm,
-    RuntimeGraphCommunityResult, RuntimeGraphComponentsMode, RuntimeGraphComponentsResult,
-    RuntimeGraphCyclesResult, RuntimeGraphDirection, RuntimeGraphHitsResult,
-    RuntimeGraphNeighborhoodResult, RuntimeGraphPathAlgorithm, RuntimeGraphPathResult,
-    RuntimeGraphPattern, RuntimeGraphProjection, RuntimeGraphTopologicalSortResult,
-    RuntimeGraphTraversalResult, RuntimeGraphTraversalStrategy, RuntimeIvfSearchResult,
-    RuntimeQueryResult, RuntimeQueryWeights, RuntimeStats, ScanPage,
-};
-use crate::storage::unified::devx::refs::{NodeRef, TableRef};
-use crate::storage::unified::{Metadata, MetadataValue};
-use crate::storage::{EntityData, EntityId, UnifiedEntity};
+use crate::runtime::{RedDBRuntime, RuntimeGraphProjection, RuntimeQueryResult, ScanPage};
+use crate::storage::unified::MetadataValue;
+use crate::storage::{EntityId, UnifiedEntity};
 use prost::Message;
 use reddb_types::Value;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -655,21 +637,46 @@ mod grpc_query_value_tests {
     use super::*;
     use proto::query_value::Kind;
 
+    fn mem_runtime() -> RedDBRuntime {
+        RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime")
+    }
+
+    fn qv(kind: Kind) -> QueryValue {
+        QueryValue { kind: Some(kind) }
+    }
+
     fn mutation_field(name: &str, kind: Kind) -> proto::MutationField {
-        proto::MutationField {
-            name: name.to_string(),
-            value: Some(QueryValue { kind: Some(kind) }),
-        }
+        proto::MutationField { name: name.to_string(), value: Some(qv(kind)) }
+    }
+
+    fn query_req(query: &str, params: Vec<QueryValue>) -> Request<QueryRequest> {
+        Request::new(QueryRequest {
+            query: query.to_string(),
+            entity_types: Vec::new(),
+            capabilities: Vec::new(),
+            params,
+        })
+    }
+
+    fn exec_prepared_req(prepared_id: u64, bind_json: &[&str]) -> Request<ExecutePreparedRequest> {
+        Request::new(ExecutePreparedRequest {
+            prepared_id,
+            bind_json: bind_json.iter().map(|s| (*s).to_string()).collect(),
+        })
+    }
+
+    async fn prepare_sql(service: &GrpcRuntime, sql: &str) -> PrepareQueryReply {
+        RedDb::prepare_query(service, Request::new(PrepareQueryRequest { query: sql.to_string() }))
+            .await
+            .expect("prepare query")
+            .into_inner()
     }
 
     #[tokio::test]
     async fn grpc_execution_refuses_when_shared_runtime_queue_is_full() {
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        let runtime = mem_runtime();
         runtime.configure_execution_admission(1, 0, 100);
-        let admission = runtime.execution_admission();
-        let active = admission.acquire().await.expect("active slot");
-
+        let active = runtime.execution_admission().acquire().await.expect("active slot");
         let status = grpc_spawn_blocking(&runtime, || ()).await.unwrap_err();
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
         assert!(status.message().contains("execution_queue_full"));
@@ -678,12 +685,9 @@ mod grpc_query_value_tests {
 
     #[tokio::test]
     async fn grpc_execution_reports_queue_deadline_separately() {
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        let runtime = mem_runtime();
         runtime.configure_execution_admission(1, 1, 1);
-        let admission = runtime.execution_admission();
-        let active = admission.acquire().await.expect("active slot");
-
+        let active = runtime.execution_admission().acquire().await.expect("active slot");
         let status = grpc_spawn_blocking(&runtime, || ()).await.unwrap_err();
         assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
         assert!(status.message().contains("execution_queue_timeout"));
@@ -692,124 +696,50 @@ mod grpc_query_value_tests {
 
     #[test]
     fn grpc_query_value_maps_to_request_param_variants() {
-        let cases = vec![
-            (
-                QueryValue {
-                    kind: Some(Kind::NullValue(proto::QueryNull {})),
-                },
-                ParamValue::Null,
-            ),
-            (
-                QueryValue {
-                    kind: Some(Kind::BoolValue(true)),
-                },
-                ParamValue::Bool(true),
-            ),
-            (
-                QueryValue {
-                    kind: Some(Kind::IntValue(42)),
-                },
-                ParamValue::Int64(42),
-            ),
-            (
-                QueryValue {
-                    kind: Some(Kind::FloatValue(1.5)),
-                },
-                ParamValue::Float64(1.5),
-            ),
-            (
-                QueryValue {
-                    kind: Some(Kind::BytesValue(vec![0, 1, 2])),
-                },
-                ParamValue::Bytes(vec![0, 1, 2]),
-            ),
-            (
-                QueryValue {
-                    kind: Some(Kind::VectorValue(proto::QueryVector {
-                        values: vec![0.25, 0.5],
-                    })),
-                },
-                ParamValue::Vector(vec![0.25, 0.5]),
-            ),
-            (
-                QueryValue {
-                    kind: Some(Kind::TimestampValue(1_779_999_000)),
-                },
-                ParamValue::Timestamp(1_779_999_000),
-            ),
-            (
-                QueryValue {
-                    kind: Some(Kind::UuidValue(vec![0x11; 16])),
-                },
-                ParamValue::Uuid([0x11; 16]),
-            ),
-        ];
-
-        for (input, expected) in cases {
+        for (input, expected) in [
+            (qv(Kind::NullValue(proto::QueryNull {})), ParamValue::Null),
+            (qv(Kind::BoolValue(true)), ParamValue::Bool(true)),
+            (qv(Kind::IntValue(42)), ParamValue::Int64(42)),
+            (qv(Kind::FloatValue(1.5)), ParamValue::Float64(1.5)),
+            (qv(Kind::BytesValue(vec![0, 1, 2])), ParamValue::Bytes(vec![0, 1, 2])),
+            (qv(Kind::VectorValue(proto::QueryVector { values: vec![0.25, 0.5] })), ParamValue::Vector(vec![0.25, 0.5])),
+            (qv(Kind::TimestampValue(1_779_999_000)), ParamValue::Timestamp(1_779_999_000)),
+            (qv(Kind::UuidValue(vec![0x11; 16])), ParamValue::Uuid([0x11; 16])),
+            (qv(Kind::TextValue("alice".into())), ParamValue::Text("alice".to_string())),
+            (qv(Kind::JsonValue("{\"role\":\"admin\"}".into())), ParamValue::Json(b"{\"role\":\"admin\"}".to_vec())),
+        ] {
             assert_eq!(grpc_query_value_to_param_value(input).unwrap(), expected);
         }
-
-        assert_eq!(
-            grpc_query_value_to_param_value(QueryValue {
-                kind: Some(Kind::TextValue("alice".into())),
-            })
-            .unwrap(),
-            ParamValue::Text("alice".to_string())
-        );
-        assert_eq!(
-            grpc_query_value_to_param_value(QueryValue {
-                kind: Some(Kind::JsonValue("{\"role\":\"admin\"}".into())),
-            })
-            .unwrap(),
-            ParamValue::Json(b"{\"role\":\"admin\"}".to_vec())
-        );
     }
 
     #[test]
     fn grpc_query_value_rejects_missing_kind_and_bad_uuid() {
         assert!(grpc_query_value_to_param_value(QueryValue { kind: None }).is_err());
-        assert!(grpc_query_value_to_param_value(QueryValue {
-            kind: Some(Kind::UuidValue(vec![0; 15])),
-        })
-        .is_err());
+        assert!(grpc_query_value_to_param_value(qv(Kind::UuidValue(vec![0; 15]))).is_err());
     }
 
     #[test]
     fn grpc_query_rejects_empty_query_before_runtime_parse() {
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
-        let prepared = PreparedRegistry::new();
-        let err = execute_grpc_query_request(
-            &runtime,
-            &prepared,
-            None,
-            "  ".to_string(),
-            Vec::new(),
-            None,
-        )
-        .expect_err("empty query should fail");
-
+        let runtime = mem_runtime();
+        let err = execute_grpc_query_request(&runtime, &PreparedRegistry::new(), None, "  ".to_string(), Vec::new(), None)
+            .expect_err("empty query should fail");
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert_eq!(err.message(), "query field cannot be empty");
     }
 
     #[test]
     fn grpc_query_params_are_bound_before_execution() {
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        let runtime = mem_runtime();
         seed_grpc_param_table(&runtime);
-        let prepared = PreparedRegistry::new();
-
         let result = execute_grpc_query_request(
             &runtime,
-            &prepared,
+            &PreparedRegistry::new(),
             None,
             "SELECT id, name FROM p WHERE id = $1 AND name = $2".to_string(),
             grpc_param_values(),
             None,
         )
         .expect("parameterized query");
-
         assert_eq!(result.result.records.len(), 1);
     }
 
@@ -829,11 +759,9 @@ mod grpc_query_value_tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("runtime");
-        let prepared = PreparedRegistry::new();
-
         let err = execute_grpc_query_request(
             &runtime,
-            &prepared,
+            &PreparedRegistry::new(),
             None,
             "INSERT INTO grpc_ack_items (id, name) VALUES (1, 'alpha')".to_string(),
             Vec::new(),
@@ -847,39 +775,22 @@ mod grpc_query_value_tests {
                 && err.message().contains("local commit is durable"),
             "error should identify commit policy timeout, got {err:?}"
         );
-        assert!(
-            runtime.cdc_current_lsn() > 0,
-            "local mutation should advance CDC before gRPC response fails"
-        );
-
+        assert!(runtime.cdc_current_lsn() > 0, "local mutation should advance CDC before gRPC response fails");
         cleanup(&data_path);
     }
 
     #[tokio::test]
     async fn grpc_query_rpc_binds_query_request_params() {
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        let runtime = mem_runtime();
         seed_grpc_param_table(&runtime);
-        let service = GrpcRuntime {
-            runtime,
-            auth_store: Arc::new(AuthStore::new(crate::auth::AuthConfig::default())),
-            prepared_registry: Arc::new(PreparedRegistry::new()),
-            oauth_validator: None,
-        };
-
+        let service = RedDBGrpcServer::new(runtime).grpc_runtime();
         let reply = RedDb::query(
             &service,
-            Request::new(QueryRequest {
-                query: "SELECT id, name FROM p WHERE id = $1 AND name = $2".to_string(),
-                entity_types: Vec::new(),
-                capabilities: Vec::new(),
-                params: grpc_param_values(),
-            }),
+            query_req("SELECT id, name FROM p WHERE id = $1 AND name = $2", grpc_param_values()),
         )
         .await
         .expect("query rpc")
         .into_inner();
-
         assert_eq!(reply.record_count, 1);
         assert!(reply.result_json.contains("Alice"), "{}", reply.result_json);
         assert!(!reply.result_json.contains("Bob"), "{}", reply.result_json);
@@ -887,15 +798,13 @@ mod grpc_query_value_tests {
 
     #[tokio::test]
     async fn grpc_typed_create_row_preserves_types_and_uses_contract_defaults() {
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        let runtime = mem_runtime();
         runtime
             .execute_query(
                 "CREATE TABLE typed_users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN DEFAULT = true)",
             )
             .expect("create typed table");
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
-
         let reply = RedDb::create_row_typed(
             &service,
             Request::new(TypedCreateRowRequest {
@@ -909,34 +818,22 @@ mod grpc_query_value_tests {
         .await
         .expect("typed insert")
         .into_inner();
-
         assert!(reply.ok);
+
         let selected = runtime
             .execute_query("SELECT id, name, active FROM typed_users WHERE id = 7")
             .expect("select typed row");
         assert_eq!(selected.result.records.len(), 1);
-        assert_eq!(
-            selected.result.records[0].get("id"),
-            Some(&Value::Integer(7))
-        );
-        assert_eq!(
-            selected.result.records[0].get("name"),
-            Some(&Value::text("Ada"))
-        );
-        assert_eq!(
-            selected.result.records[0].get("active"),
-            Some(&Value::Boolean(true))
-        );
+        assert_eq!(selected.result.records[0].get("id"), Some(&Value::Integer(7)));
+        assert_eq!(selected.result.records[0].get("name"), Some(&Value::text("Ada")));
+        assert_eq!(selected.result.records[0].get("active"), Some(&Value::Boolean(true)));
     }
 
     #[tokio::test]
     async fn grpc_typed_create_row_rejects_ambiguous_or_invalid_fields_before_write() {
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        let runtime = mem_runtime();
         runtime
-            .execute_query(
-                "CREATE TABLE typed_rejects (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
-            )
+            .execute_query("CREATE TABLE typed_rejects (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
             .expect("create typed table");
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
 
@@ -969,125 +866,62 @@ mod grpc_query_value_tests {
         .await
         .expect_err("missing value kind must fail");
         assert_eq!(missing_kind.code(), tonic::Code::InvalidArgument);
-
-        let selected = runtime
-            .execute_query("SELECT id FROM typed_rejects")
-            .expect("select after rejected inserts");
-        assert!(selected.result.records.is_empty());
+        assert!(runtime.execute_query("SELECT id FROM typed_rejects").expect("select").result.records.is_empty());
     }
 
     #[tokio::test]
     async fn grpc_prepared_id_is_shared_by_connection_listeners_only() {
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        let runtime = mem_runtime();
         let server = RedDBGrpcServer::new(runtime.clone());
         let plain_listener = server.grpc_runtime();
         let tls_listener = server.grpc_runtime();
         let second_connection = RedDBGrpcServer::new(runtime).grpc_runtime();
 
-        let prepared = RedDb::prepare_query(
-            &plain_listener,
-            Request::new(PrepareQueryRequest {
-                query: "SELECT 7 AS value".to_string(),
-            }),
-        )
-        .await
-        .expect("prepare on plaintext listener")
-        .into_inner();
-
-        let reply = RedDb::execute_prepared(
-            &tls_listener,
-            Request::new(ExecutePreparedRequest {
-                prepared_id: prepared.prepared_id,
-                bind_json: vec!["42".to_string()],
-            }),
-        )
-        .await
-        .expect("execute on TLS listener of the same connection")
-        .into_inner();
+        let prepared = prepare_sql(&plain_listener, "SELECT 7 AS value").await;
+        let reply = RedDb::execute_prepared(&tls_listener, exec_prepared_req(prepared.prepared_id, &["42"]))
+            .await
+            .expect("execute on TLS listener of the same connection")
+            .into_inner();
         assert!(reply.result_json.contains("42"), "{}", reply.result_json);
 
-        let error = RedDb::execute_prepared(
-            &second_connection,
-            Request::new(ExecutePreparedRequest {
-                prepared_id: prepared.prepared_id,
-                bind_json: vec!["42".to_string()],
-            }),
-        )
-        .await
-        .expect_err("another connection must not resolve the prepared ID");
+        let error = RedDb::execute_prepared(&second_connection, exec_prepared_req(prepared.prepared_id, &["42"]))
+            .await
+            .expect_err("another connection must not resolve the prepared ID");
         assert_eq!(error.code(), tonic::Code::NotFound);
     }
 
     #[tokio::test]
     async fn grpc_execute_prepared_rejects_a_stale_ddl_epoch() {
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        let runtime = mem_runtime();
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
-        let prepared = RedDb::prepare_query(
-            &service,
-            Request::new(PrepareQueryRequest {
-                query: "SELECT 7 AS value".to_string(),
-            }),
-        )
-        .await
-        .expect("prepare query")
-        .into_inner();
+        let prepared = prepare_sql(&service, "SELECT 7 AS value").await;
+        runtime.execute_query("CREATE TABLE grpc_prepared_epoch (id INTEGER)").expect("execute DDL");
 
-        runtime
-            .execute_query("CREATE TABLE grpc_prepared_epoch (id INTEGER)")
-            .expect("execute DDL");
-
-        let error = RedDb::execute_prepared(
-            &service,
-            Request::new(ExecutePreparedRequest {
-                prepared_id: prepared.prepared_id,
-                bind_json: vec!["42".to_string()],
-            }),
-        )
-        .await
-        .expect_err("DDL must invalidate the gRPC prepared shape");
+        let error = RedDb::execute_prepared(&service, exec_prepared_req(prepared.prepared_id, &["42"]))
+            .await
+            .expect_err("DDL must invalidate the gRPC prepared shape");
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
         assert_eq!(error.message(), "prepared_needs_replan");
     }
 
     #[tokio::test]
     async fn grpc_prepared_kill_switch_rejects_prepare_and_execute() {
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
-        let service = RedDBGrpcServer::new(runtime).grpc_runtime();
-        let prepared = RedDb::prepare_query(
-            &service,
-            Request::new(PrepareQueryRequest {
-                query: "SELECT 7 AS value".to_string(),
-            }),
-        )
-        .await
-        .expect("prepare before kill switch")
-        .into_inner();
-
+        let service = RedDBGrpcServer::new(mem_runtime()).grpc_runtime();
+        let prepared = prepare_sql(&service, "SELECT 7 AS value").await;
         service.prepared_registry.disable();
 
         let prepare_error = RedDb::prepare_query(
             &service,
-            Request::new(PrepareQueryRequest {
-                query: "SELECT 1".to_string(),
-            }),
+            Request::new(PrepareQueryRequest { query: "SELECT 1".to_string() }),
         )
         .await
         .expect_err("kill switch must reject prepare");
         assert_eq!(prepare_error.code(), tonic::Code::FailedPrecondition);
         assert_eq!(prepare_error.message(), "prepared statements disabled");
 
-        let execute_error = RedDb::execute_prepared(
-            &service,
-            Request::new(ExecutePreparedRequest {
-                prepared_id: prepared.prepared_id,
-                bind_json: vec!["42".to_string()],
-            }),
-        )
-        .await
-        .expect_err("kill switch must reject execute");
+        let execute_error = RedDb::execute_prepared(&service, exec_prepared_req(prepared.prepared_id, &["42"]))
+            .await
+            .expect_err("kill switch must reject execute");
         assert_eq!(execute_error.code(), tonic::Code::FailedPrecondition);
         assert_eq!(execute_error.message(), "prepared statements disabled");
     }
@@ -1101,30 +935,17 @@ mod grpc_query_value_tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE grpc_request_policy (id INTEGER)")
-            .expect("create table");
+        runtime.execute_query("CREATE TABLE grpc_request_policy (id INTEGER)").expect("create table");
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
-        let mut request = Request::new(QueryRequest {
-            query: "INSERT INTO grpc_request_policy (id) VALUES (1)".to_string(),
-            entity_types: Vec::new(),
-            capabilities: Vec::new(),
-            params: Vec::new(),
-        });
-        request
-            .metadata_mut()
-            .insert("x-reddb-commit-policy", "local".parse().expect("metadata"));
+        let mut request = query_req("INSERT INTO grpc_request_policy (id) VALUES (1)", Vec::new());
+        request.metadata_mut().insert("x-reddb-commit-policy", "local".parse().expect("metadata"));
 
         let error = RedDb::query(&service, request)
             .await
             .expect_err("weaker per-request policy must fail before mutation");
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert!(error.message().contains("weaker than resolved floor"));
-
-        let rows = runtime
-            .execute_query("SELECT id FROM grpc_request_policy")
-            .expect("read rows");
-        assert!(rows.result.records.is_empty());
+        assert!(runtime.execute_query("SELECT id FROM grpc_request_policy").expect("read rows").result.records.is_empty());
     }
 
     #[tokio::test]
@@ -1139,19 +960,9 @@ mod grpc_query_value_tests {
             require_auth: true,
             ..crate::auth::AuthConfig::default()
         }));
-        let bootstrap = auth_store
-            .bootstrap("replica", "secret")
-            .expect("bootstrap");
+        let bootstrap = auth_store.bootstrap("replica", "secret").expect("bootstrap");
         let policy = crate::auth::policies::Policy::from_json_str(
-            r#"{
-                "id": "replication-stream",
-                "version": 1,
-                "statements": [{
-                    "effect": "allow",
-                    "actions": ["cluster:replication:stream"],
-                    "resources": ["cluster:replication"]
-                }]
-            }"#,
+            r#"{"id":"replication-stream","version":1,"statements":[{"effect":"allow","actions":["cluster:replication:stream"],"resources":["cluster:replication"]}]}"#,
         )
         .expect("policy");
         auth_store.put_policy(policy).expect("install policy");
@@ -1180,17 +991,13 @@ mod grpc_query_value_tests {
         let mut request = Request::new(JsonPayloadRequest {
             payload_json: String::from_utf8(open.encode_json()).expect("json"),
         });
-        request.metadata_mut().insert(
-            "authorization",
-            format!("Bearer {}", bootstrap.api_key.key)
-                .parse()
-                .expect("metadata"),
-        );
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {}", bootstrap.api_key.key).parse().expect("metadata"));
 
         let err = RedDb::pull_wal_records(&service, request)
             .await
             .expect_err("stale term should be fenced");
-
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
         assert!(
             err.message().contains("stale")
@@ -1201,26 +1008,13 @@ mod grpc_query_value_tests {
     }
 
     fn seed_grpc_param_table(runtime: &RedDBRuntime) {
-        runtime
-            .execute_query("CREATE TABLE p (id INTEGER, name TEXT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO p (id, name) VALUES (1, 'Alice')")
-            .expect("insert alice");
-        runtime
-            .execute_query("INSERT INTO p (id, name) VALUES (2, 'Bob')")
-            .expect("insert bob");
+        runtime.execute_query("CREATE TABLE p (id INTEGER, name TEXT)").expect("create table");
+        runtime.execute_query("INSERT INTO p (id, name) VALUES (1, 'Alice')").expect("insert alice");
+        runtime.execute_query("INSERT INTO p (id, name) VALUES (2, 'Bob')").expect("insert bob");
     }
 
     fn grpc_param_values() -> Vec<QueryValue> {
-        vec![
-            QueryValue {
-                kind: Some(Kind::IntValue(1)),
-            },
-            QueryValue {
-                kind: Some(Kind::TextValue("Alice".to_string())),
-            },
-        ]
+        vec![qv(Kind::IntValue(1)), qv(Kind::TextValue("Alice".to_string()))]
     }
 
     fn env_lock() -> &'static std::sync::Mutex<()> {
@@ -1234,12 +1028,9 @@ mod grpc_query_value_tests {
 
     impl EnvGuard {
         fn set(vars: &[(&'static str, &'static str)]) -> Self {
-            let previous = vars
-                .iter()
-                .map(|(key, _)| (*key, std::env::var(key).ok()))
-                .collect();
-            for (key, value) in vars {
-                std::env::set_var(key, value);
+            let previous = vars.iter().map(|(k, _)| (*k, std::env::var(k).ok())).collect();
+            for (k, v) in vars {
+                std::env::set_var(k, v);
             }
             Self { previous }
         }
@@ -1247,18 +1038,18 @@ mod grpc_query_value_tests {
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            for (key, value) in self.previous.iter().rev() {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
+            for (k, v) in self.previous.iter().rev() {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
                 }
             }
         }
     }
 
     fn temp_data_path(name: &str) -> std::path::PathBuf {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("reddb_{name}_{suffix}.rdb"))
@@ -1266,12 +1057,8 @@ mod grpc_query_value_tests {
 
     fn cleanup(data_path: &std::path::Path) {
         let _ = std::fs::remove_file(data_path);
-        let _ = std::fs::remove_file(
-            crate::replication::primary::PrimaryReplication::slot_path_for(data_path),
-        );
-        let _ = std::fs::remove_file(crate::replication::primary::LogicalWalSpool::path_for(
-            data_path,
-        ));
+        let _ = std::fs::remove_file(crate::replication::primary::PrimaryReplication::slot_path_for(data_path));
+        let _ = std::fs::remove_file(crate::replication::primary::LogicalWalSpool::path_for(data_path));
         let _ = std::fs::remove_dir_all(
             crate::replication::primary::PrimaryReplication::primary_replica_root_for(data_path),
         );
@@ -1286,191 +1073,114 @@ mod grpc_ask_query_reply_tests {
     use reddb_rql::modes::QueryMode;
     use reddb_types::Value as SchemaValue;
 
-    fn ask_runtime_result() -> RuntimeQueryResult {
-        let mut result = UnifiedResult::with_columns(vec![
-            "answer".into(),
-            "provider".into(),
-            "model".into(),
-            "mode".into(),
-            "retry_count".into(),
-            "prompt_tokens".into(),
-            "completion_tokens".into(),
-            "sources_flat".into(),
-            "citations".into(),
-            "validation".into(),
-        ]);
+    fn single_row_reply(
+        query: &str,
+        statement: &'static str,
+        engine: &'static str,
+        fields: Vec<(&str, SchemaValue)>,
+    ) -> (QueryReply, crate::json::Value) {
+        let mut result = UnifiedResult::with_columns(fields.iter().map(|(k, _)| (*k).into()).collect());
         let mut record = UnifiedRecord::new();
-        record.set("answer", SchemaValue::text("Deploy failed [^1]."));
-        record.set("provider", SchemaValue::text("openai"));
-        record.set("model", SchemaValue::text("gpt-4o-mini"));
-        record.set("mode", SchemaValue::text("strict"));
-        record.set("retry_count", SchemaValue::Integer(0));
-        record.set("prompt_tokens", SchemaValue::Integer(11));
-        record.set("completion_tokens", SchemaValue::Integer(7));
-        record.set(
-            "sources_flat",
-            SchemaValue::Json(
-                br#"[{"urn":"urn:reddb:row:deployments:1","kind":"row","collection":"deployments","id":"1"}]"#.to_vec(),
-            ),
-        );
-        record.set(
-            "citations",
-            SchemaValue::Json(br#"[{"marker":1,"urn":"urn:reddb:row:deployments:1"}]"#.to_vec()),
-        );
-        record.set(
-            "validation",
-            SchemaValue::Json(br#"{"ok":true,"warnings":[],"errors":[]}"#.to_vec()),
-        );
-        result.push(record);
-
-        RuntimeQueryResult {
-            query: "ASK 'why did deploy fail?'".to_string(),
-            mode: QueryMode::Sql,
-            statement: "ask",
-            engine: "runtime-ai",
-            result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
+        for (k, v) in fields {
+            record.set(k, v);
         }
+        result.push(record);
+        let reply = query_reply(
+            RuntimeQueryResult {
+                query: query.to_string(),
+                mode: QueryMode::Sql,
+                statement,
+                engine,
+                result,
+                affected_rows: 0,
+                statement_type: "select",
+                bookmark: None,
+                notice: None,
+            },
+            &None,
+            &None,
+        );
+        let json: crate::json::Value = crate::json::from_str(&reply.result_json).expect("valid json");
+        (reply, json)
     }
 
     #[test]
     fn query_reply_ask_result_json_uses_full_canonical_schema() {
-        let reply = query_reply(ask_runtime_result(), &None, &None);
-        let json: crate::json::Value =
-            crate::json::from_str(&reply.result_json).expect("valid ask json");
+        let (reply, json) = single_row_reply(
+            "ASK 'why did deploy fail?'",
+            "ask",
+            "runtime-ai",
+            vec![
+                ("answer", SchemaValue::text("Deploy failed [^1].")),
+                ("provider", SchemaValue::text("openai")),
+                ("model", SchemaValue::text("gpt-4o-mini")),
+                ("mode", SchemaValue::text("strict")),
+                ("retry_count", SchemaValue::Integer(0)),
+                ("prompt_tokens", SchemaValue::Integer(11)),
+                ("completion_tokens", SchemaValue::Integer(7)),
+                (
+                    "sources_flat",
+                    SchemaValue::Json(
+                        br#"[{"urn":"urn:reddb:row:deployments:1","kind":"row","collection":"deployments","id":"1"}]"#
+                            .to_vec(),
+                    ),
+                ),
+                ("citations", SchemaValue::Json(br#"[{"marker":1,"urn":"urn:reddb:row:deployments:1"}]"#.to_vec())),
+                ("validation", SchemaValue::Json(br#"{"ok":true,"warnings":[],"errors":[]}"#.to_vec())),
+            ],
+        );
 
-        assert_eq!(
-            json.get("answer").and_then(crate::json::Value::as_str),
-            Some("Deploy failed [^1].")
-        );
-        assert_eq!(
-            json.get("cache_hit").and_then(crate::json::Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            json.get("cost_usd").and_then(crate::json::Value::as_f64),
-            Some(0.0)
-        );
-        assert_eq!(
-            json.get("mode").and_then(crate::json::Value::as_str),
-            Some("strict")
-        );
-        assert_eq!(
-            json.get("retry_count").and_then(crate::json::Value::as_u64),
-            Some(0)
-        );
-        assert!(
-            json.get("records").is_none(),
-            "ASK must not be row-wrapped: {}",
-            reply.result_json
-        );
+        assert_eq!(json.get("answer").and_then(crate::json::Value::as_str), Some("Deploy failed [^1]."));
+        assert_eq!(json.get("cache_hit").and_then(crate::json::Value::as_bool), Some(false));
+        assert_eq!(json.get("cost_usd").and_then(crate::json::Value::as_f64), Some(0.0));
+        assert_eq!(json.get("mode").and_then(crate::json::Value::as_str), Some("strict"));
+        assert_eq!(json.get("retry_count").and_then(crate::json::Value::as_u64), Some(0));
+        assert!(json.get("records").is_none(), "ASK must not be row-wrapped: {}", reply.result_json);
         assert!(
             json.get("sources_flat")
                 .and_then(crate::json::Value::as_array)
                 .is_some_and(|sources| sources.len() == 1
-                    && sources[0]
-                        .get("payload")
-                        .and_then(crate::json::Value::as_str)
-                        .is_some()),
+                    && sources[0].get("payload").and_then(crate::json::Value::as_str).is_some()),
             "sources_flat must be parsed with payload fallback: {}",
             reply.result_json
         );
         assert!(
-            json.get("citations")
-                .and_then(crate::json::Value::as_array)
-                .is_some_and(|citations| citations.len() == 1),
+            json.get("citations").and_then(crate::json::Value::as_array).is_some_and(|c| c.len() == 1),
             "citations must be parsed: {}",
             reply.result_json
         );
-        assert_eq!(
-            json.get("validation")
-                .and_then(|v| v.get("ok"))
-                .and_then(crate::json::Value::as_bool),
-            Some(true)
-        );
+        assert_eq!(json.get("validation").and_then(|v| v.get("ok")).and_then(crate::json::Value::as_bool), Some(true));
     }
 
     #[test]
     fn query_reply_non_ask_answer_column_keeps_row_shape() {
-        let mut result = UnifiedResult::with_columns(vec!["answer".into()]);
-        let mut record = UnifiedRecord::new();
-        record.set("answer", SchemaValue::text("plain select"));
-        result.push(record);
-
-        let reply = query_reply(
-            RuntimeQueryResult {
-                query: "SELECT 'plain select' AS answer".to_string(),
-                mode: QueryMode::Sql,
-                statement: "select",
-                engine: "runtime-sql",
-                result,
-                affected_rows: 0,
-                statement_type: "select",
-                bookmark: None,
-                notice: None,
-            },
-            &None,
-            &None,
+        let (_, json) = single_row_reply(
+            "SELECT 'plain select' AS answer",
+            "select",
+            "runtime-sql",
+            vec![("answer", SchemaValue::text("plain select"))],
         );
-        let json: crate::json::Value =
-            crate::json::from_str(&reply.result_json).expect("valid query json");
-
-        assert!(
-            json.get("records").is_some(),
-            "non-ASK must stay row-wrapped"
-        );
-        assert!(
-            json.get("answer").is_none(),
-            "non-ASK must not use ASK envelope"
-        );
+        assert!(json.get("records").is_some(), "non-ASK must stay row-wrapped");
+        assert!(json.get("answer").is_none(), "non-ASK must not use ASK envelope");
     }
 
     #[test]
     fn query_reply_non_ask_json_column_preserves_object() {
-        let mut result = UnifiedResult::with_columns(vec!["value".into()]);
-        let mut record = UnifiedRecord::new();
-        record.set(
-            "value",
-            SchemaValue::Json(br#"{"alpha":"A","nested":{"leaf":12}}"#.to_vec()),
+        let (_, json) = single_row_reply(
+            "LIST KV proj AS JSON",
+            "kv_list_json",
+            "kv",
+            vec![("value", SchemaValue::Json(br#"{"alpha":"A","nested":{"leaf":12}}"#.to_vec()))],
         );
-        result.push(record);
-
-        let reply = query_reply(
-            RuntimeQueryResult {
-                query: "LIST KV proj AS JSON".to_string(),
-                mode: QueryMode::Sql,
-                statement: "kv_list_json",
-                engine: "kv",
-                result,
-                affected_rows: 0,
-                statement_type: "select",
-                bookmark: None,
-                notice: None,
-            },
-            &None,
-            &None,
-        );
-        let json: crate::json::Value =
-            crate::json::from_str(&reply.result_json).expect("valid query json");
         let value = json
             .get("records")
             .and_then(crate::json::Value::as_array)
-            .and_then(|records| records.first())
-            .and_then(|record| record.get("value"))
+            .and_then(|r| r.first())
+            .and_then(|r| r.get("value"))
             .expect("value column");
-
+        assert_eq!(value.get("alpha").and_then(crate::json::Value::as_str), Some("A"));
         assert_eq!(
-            value.get("alpha").and_then(crate::json::Value::as_str),
-            Some("A")
-        );
-        assert_eq!(
-            value
-                .get("nested")
-                .and_then(|nested| nested.get("leaf"))
-                .and_then(crate::json::Value::as_f64),
+            value.get("nested").and_then(|n| n.get("leaf")).and_then(crate::json::Value::as_f64),
             Some(12.0)
         );
     }

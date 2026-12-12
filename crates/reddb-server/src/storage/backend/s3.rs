@@ -30,6 +30,7 @@
 //! ```
 
 use super::{
+    conditional_status_error, header_value, null_device, split_http_status, uri_encode,
     AtomicRemoteBackend, BackendError, BackendObjectVersion, ConditionalDelete, ConditionalPut,
     RemoteBackend,
 };
@@ -78,63 +79,51 @@ pub struct S3Config {
 }
 
 impl S3Config {
-    /// Create a config targeting **AWS S3**.
+    /// Create a config targeting the standard S3 regional endpoint.
     pub fn aws(bucket: &str, region: &str, access_key: &str, secret_key: &str) -> Self {
-        Self {
-            endpoint: format!("https://s3.{region}.amazonaws.com"),
-            bucket: bucket.into(),
-            key_prefix: String::new(),
-            access_key: access_key.into(),
-            secret_key: secret_key.into(),
-            region: region.into(),
-            path_style: true,
-        }
+        Self::generic(
+            &format!("https://s3.{region}.amazonaws.com"),
+            bucket,
+            access_key,
+            secret_key,
+        )
+        .with_region(region)
     }
 
-    /// Create a config targeting **Cloudflare R2**.
+    /// Create a config targeting Cloudflare R2.
     pub fn r2(account_id: &str, bucket: &str, access_key: &str, secret_key: &str) -> Self {
-        Self {
-            endpoint: format!("https://{account_id}.r2.cloudflarestorage.com"),
-            bucket: bucket.into(),
-            key_prefix: String::new(),
-            access_key: access_key.into(),
-            secret_key: secret_key.into(),
-            region: "auto".into(),
-            path_style: true,
-        }
+        Self::generic(
+            &format!("https://{account_id}.r2.cloudflarestorage.com"),
+            bucket,
+            access_key,
+            secret_key,
+        )
+        .with_region("auto")
     }
 
-    /// Create a config targeting **DigitalOcean Spaces**.
+    /// Create a config targeting DigitalOcean Spaces.
     pub fn digitalocean(region: &str, bucket: &str, access_key: &str, secret_key: &str) -> Self {
-        Self {
-            endpoint: format!("https://{region}.digitaloceanspaces.com"),
-            bucket: bucket.into(),
-            key_prefix: String::new(),
-            access_key: access_key.into(),
-            secret_key: secret_key.into(),
-            region: region.into(),
-            path_style: true,
-        }
+        Self::generic(
+            &format!("https://{region}.digitaloceanspaces.com"),
+            bucket,
+            access_key,
+            secret_key,
+        )
+        .with_region(region)
     }
 
-    /// Create a config targeting **Google Cloud Storage** (S3-compatible mode).
+    /// Create a config targeting S3-compatible interoperability endpoint.
     pub fn gcs(bucket: &str, access_key: &str, secret_key: &str) -> Self {
-        Self {
-            endpoint: "https://storage.googleapis.com".into(),
-            bucket: bucket.into(),
-            key_prefix: String::new(),
-            access_key: access_key.into(),
-            secret_key: secret_key.into(),
-            region: "us".into(),
-            path_style: true,
-        }
+        Self::generic(
+            "https://storage.googleapis.com",
+            bucket,
+            access_key,
+            secret_key,
+        )
+        .with_region("us")
     }
 
-    /// Create a config targeting a generic S3-compatible endpoint
-    /// (MinIO, Ceph, Garage, SeaweedFS, B2 S3-compat, IDrive,
-    /// Storj, Wasabi, etc.). The operator passes the full endpoint
-    /// URL; region defaults to `us-east-1` because most self-hosted
-    /// stores ignore it.
+    /// Create a config targeting a generic S3-compatible endpoint.
     pub fn generic(endpoint: &str, bucket: &str, access_key: &str, secret_key: &str) -> Self {
         Self {
             endpoint: endpoint.trim_end_matches('/').into(),
@@ -404,50 +393,8 @@ impl S3Backend {
         Ok(headers)
     }
 
-    fn split_status(stdout: &[u8]) -> (u16, Vec<u8>) {
-        // Search the raw bytes: an index into a lossily decoded copy does not
-        // line up with `stdout` once a non-UTF-8 byte was replaced.
-        const MARKER: &[u8] = b"HTTPSTATUS:";
-        match stdout
-            .windows(MARKER.len())
-            .rposition(|window| window == MARKER)
-        {
-            Some(idx) => {
-                let code = std::str::from_utf8(&stdout[idx + MARKER.len()..])
-                    .ok()
-                    .and_then(|raw| raw.trim().parse().ok())
-                    .unwrap_or(0);
-                (code, stdout[..idx].to_vec())
-            }
-            None => (0, stdout.to_vec()),
-        }
-    }
-
-    fn header_value(headers: &[u8], name: &str) -> Option<String> {
-        let needle = format!("{}:", name.to_ascii_lowercase());
-        String::from_utf8_lossy(headers)
-            .lines()
-            .filter_map(|line| {
-                let trimmed = line.trim();
-                let lower = trimmed.to_ascii_lowercase();
-                lower
-                    .starts_with(&needle)
-                    .then(|| trimmed[needle.len()..].trim().to_string())
-            })
-            .last()
-            .filter(|value| !value.is_empty())
-    }
-
     /// Build the full URL for the given object key, honoring the
     /// configured addressing style.
-    ///
-    /// Path-style: `https://endpoint/bucket/key` — what MinIO, Ceph,
-    /// Garage, SeaweedFS, and self-hosted S3-compatible stores
-    /// require.
-    ///
-    /// Virtual-host style: `https://bucket.endpoint-host/key` — the
-    /// modern AWS default. Switching is a one-line config change in
-    /// case a provider rejects path-style.
     fn object_url(&self, object_key: &str) -> String {
         if self.config.path_style {
             return format!(
@@ -476,19 +423,52 @@ impl S3Backend {
         format!("{}{}", self.config.key_prefix, remote_key)
     }
 
-    /// Execute a curl command and return its output.
-    fn exec_curl(cmd: &mut std::process::Command) -> Result<std::process::Output, BackendError> {
-        // A request must never hang forever: bound the connect, and abort a
-        // transfer that stalls below 1 KiB/s for a minute. Large objects
-        // still stream for as long as they keep moving.
-        cmd.arg("--connect-timeout")
+    /// Execute a curl command with signed headers and bounded timeouts.
+    fn exec_signed_curl(
+        args: &[&std::ffi::OsStr],
+        headers: &BTreeMap<String, String>,
+        url: &str,
+    ) -> Result<std::process::Output, BackendError> {
+        let mut cmd = std::process::Command::new("curl");
+        for arg in args {
+            cmd.arg(arg);
+        }
+        for (k, v) in headers {
+            cmd.arg("-H").arg(format!("{k}: {v}"));
+        }
+        cmd.arg(url)
+            .arg("--connect-timeout")
             .arg(CURL_CONNECT_TIMEOUT_SECS.to_string())
             .arg("--speed-limit")
             .arg("1024")
             .arg("--speed-time")
-            .arg(CURL_STALL_TIMEOUT_SECS.to_string());
-        cmd.output()
+            .arg(CURL_STALL_TIMEOUT_SECS.to_string())
+            .output()
             .map_err(|e| BackendError::Transport(format!("curl not available: {e}")))
+    }
+
+    /// Run a signed curl request that appends `HTTPSTATUS:%{http_code}` and
+    /// fail with a Transport error when curl exits non-zero.
+    fn exec_signed_status(
+        op: &str,
+        args: &[&std::ffi::OsStr],
+        headers: &BTreeMap<String, String>,
+        url: &str,
+    ) -> Result<(u16, Vec<u8>), BackendError> {
+        let mut full = Vec::with_capacity(args.len() + 3);
+        full.push(std::ffi::OsStr::new("-sS"));
+        full.extend_from_slice(args);
+        full.push(std::ffi::OsStr::new("-w"));
+        full.push(std::ffi::OsStr::new("HTTPSTATUS:%{http_code}"));
+        let output = Self::exec_signed_curl(&full, headers, url)?;
+        if !output.status.success() {
+            return Err(BackendError::Transport(format!(
+                "{op} (exit {}): {}",
+                output.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(split_http_status(&output.stdout))
     }
 
     /// Streamed SHA-256 of an upload body plus a size check against the
@@ -522,21 +502,6 @@ impl S3Backend {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ))
     }
-
-    /// Platform-specific "null device" for `curl -o`. On Unix it's
-    /// `/dev/null`; on Windows it's `NUL`. Callers that pass this to
-    /// the `-o` flag get discarded response bodies on every platform.
-    #[inline]
-    fn null_device() -> &'static str {
-        #[cfg(windows)]
-        {
-            "NUL"
-        }
-        #[cfg(not(windows))]
-        {
-            "/dev/null"
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -551,35 +516,16 @@ impl RemoteBackend for S3Backend {
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
-
         let headers = self.build_signed_request("GET", &object_key, &[])?;
 
-        // Callers download over live files (`/admin/restore` targets the
-        // data file). Write a sibling temporary file and rename it into
-        // place only after a complete 2xx; on any other outcome the target
-        // is left untouched.
         let temp = Self::download_temp_path(local_path);
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sS")
-            .arg("-o")
-            .arg(temp.as_os_str())
-            .arg("-w")
-            .arg("HTTPSTATUS:%{http_code}");
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&url);
-
         let result = (|| {
-            let output = Self::exec_curl(&mut cmd)?;
-            if !output.status.success() {
-                return Err(BackendError::Transport(format!(
-                    "download failed (exit {}): {}",
-                    output.status.code().unwrap_or(-1),
-                    String::from_utf8_lossy(&output.stderr)
-                )));
-            }
-            let (code, _) = Self::split_status(&output.stdout);
+            let (code, _) = Self::exec_signed_status(
+                "download failed",
+                &[std::ffi::OsStr::new("-o"), temp.as_os_str()],
+                &headers,
+                &url,
+            )?;
             if !Self::read_status("GET", &url, code)? {
                 return Ok(false);
             }
@@ -599,23 +545,19 @@ impl RemoteBackend for S3Backend {
 
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         let body_hash = Self::upload_body_hash(local_path)?;
-
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
-
         let headers =
             self.build_signed_request_with_body_hash("PUT", &object_key, "", &body_hash, &[])?;
-
-        // `-T` streams the file from disk; `--data-binary @file` buffers it.
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sf").arg("-T").arg(local_path.as_os_str());
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&url);
-
-        let output = Self::exec_curl(&mut cmd)?;
-
+        let output = Self::exec_signed_curl(
+            &[
+                std::ffi::OsStr::new("-sf"),
+                std::ffi::OsStr::new("-T"),
+                local_path.as_os_str(),
+            ],
+            &headers,
+            &url,
+        )?;
         if output.status.success() {
             Ok(())
         } else {
@@ -630,53 +572,35 @@ impl RemoteBackend for S3Backend {
     fn exists(&self, remote_key: &str) -> Result<bool, BackendError> {
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
-
         let headers = self.build_signed_request("HEAD", &object_key, &[])?;
-
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sS")
-            .arg("-I") // HEAD request
-            .arg("-o")
-            .arg(Self::null_device())
-            .arg("-w")
-            .arg("HTTPSTATUS:%{http_code}");
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&url);
-
-        let output = Self::exec_curl(&mut cmd)?;
-        if !output.status.success() {
-            return Err(BackendError::Transport(format!(
-                "exists check failed (exit {}): {}",
-                output.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        let (code, _) = Self::split_status(&output.stdout);
+        let (code, _) = Self::exec_signed_status(
+            "exists check failed",
+            &[
+                std::ffi::OsStr::new("-I"),
+                std::ffi::OsStr::new("-o"),
+                std::ffi::OsStr::new(null_device()),
+            ],
+            &headers,
+            &url,
+        )?;
         Self::read_status("HEAD", &url, code)
     }
 
     fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
-
         let headers = self.build_signed_request("DELETE", &object_key, &[])?;
-
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sf")
-            .arg("-X")
-            .arg("DELETE")
-            .arg("-o")
-            .arg(Self::null_device());
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&url);
-
-        let output = Self::exec_curl(&mut cmd)?;
-
-        // S3 returns 204 on successful delete, or 404 if already gone -- both are fine.
+        let output = Self::exec_signed_curl(
+            &[
+                std::ffi::OsStr::new("-sf"),
+                std::ffi::OsStr::new("-X"),
+                std::ffi::OsStr::new("DELETE"),
+                std::ffi::OsStr::new("-o"),
+                std::ffi::OsStr::new(null_device()),
+            ],
+            &headers,
+            &url,
+        )?;
         if output.status.success() || output.status.code() == Some(22) {
             Ok(())
         } else {
@@ -692,10 +616,7 @@ impl RemoteBackend for S3Backend {
         let object_prefix = self.full_key(prefix);
         let mut keys = Vec::new();
         let mut continuation: Option<String> = None;
-        // ListObjectsV2 returns at most 1000 keys per page. Restore treats a
-        // missing archived WAL segment as data loss, so every page is read.
         loop {
-            // SigV4 canonical query parameters are sorted by name.
             let canonical_querystring = match &continuation {
                 Some(token) => format!(
                     "continuation-token={}&list-type=2&prefix={}",
@@ -710,15 +631,7 @@ impl RemoteBackend for S3Backend {
             );
             let headers =
                 self.build_signed_request_with_query("GET", "", &canonical_querystring, &[])?;
-
-            let mut cmd = std::process::Command::new("curl");
-            cmd.arg("-sf");
-            for (k, v) in &headers {
-                cmd.arg("-H").arg(format!("{k}: {v}"));
-            }
-            cmd.arg(&url);
-
-            let output = Self::exec_curl(&mut cmd)?;
+            let output = Self::exec_signed_curl(&[std::ffi::OsStr::new("-sf")], &headers, &url)?;
             if !output.status.success() {
                 return Err(BackendError::Transport(format!(
                     "list failed (exit {}): {}",
@@ -726,7 +639,6 @@ impl RemoteBackend for S3Backend {
                     String::from_utf8_lossy(&output.stderr)
                 )));
             }
-
             let xml = String::from_utf8(output.stdout).map_err(|err| {
                 BackendError::Transport(format!("list response was not utf-8: {err}"))
             })?;
@@ -756,34 +668,20 @@ impl AtomicRemoteBackend for S3Backend {
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
         let headers = self.build_signed_request("HEAD", &object_key, &[])?;
-
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sS")
-            .arg("-D")
-            .arg("-")
-            .arg("-o")
-            .arg(Self::null_device())
-            .arg("-w")
-            .arg("HTTPSTATUS:%{http_code}")
-            // `-I`, not `-X HEAD`: with `-X HEAD` curl still waits for the
-            // `Content-Length` body a HEAD response never sends, and blocks
-            // until the server drops the connection (minutes on R2).
-            .arg("-I");
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&url);
-
-        let output = Self::exec_curl(&mut cmd)?;
-        if !output.status.success() {
-            return Err(BackendError::Transport(format!(
-                "s3 HEAD {url}: curl failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        let (code, body) = Self::split_status(&output.stdout);
+        let (code, body) = Self::exec_signed_status(
+            &format!("s3 HEAD {url}: curl failed"),
+            &[
+                std::ffi::OsStr::new("-D"),
+                std::ffi::OsStr::new("-"),
+                std::ffi::OsStr::new("-o"),
+                std::ffi::OsStr::new(null_device()),
+                std::ffi::OsStr::new("-I"),
+            ],
+            &headers,
+            &url,
+        )?;
         match code {
-            200..=299 => Self::header_value(&body, "etag")
+            200..=299 => header_value(&body, "etag")
                 .map(BackendObjectVersion::new)
                 .map(Some)
                 .ok_or_else(|| BackendError::Internal(format!("s3 HEAD {url} missing ETag"))),
@@ -817,30 +715,19 @@ impl AtomicRemoteBackend for S3Backend {
             &body_hash,
             &[condition_header],
         )?;
-
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sS")
-            .arg("-D")
-            .arg("-")
-            .arg("-o")
-            .arg(Self::null_device())
-            .arg("-w")
-            .arg("HTTPSTATUS:%{http_code}")
-            .arg("-T")
-            .arg(local_path.as_os_str());
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&url);
-
-        let output = Self::exec_curl(&mut cmd)?;
-        if !output.status.success() {
-            return Err(BackendError::Transport(format!(
-                "s3 conditional PUT {url}: curl failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        let (code, response_headers) = Self::split_status(&output.stdout);
+        let (code, response_headers) = Self::exec_signed_status(
+            &format!("s3 conditional PUT {url}: curl failed"),
+            &[
+                std::ffi::OsStr::new("-D"),
+                std::ffi::OsStr::new("-"),
+                std::ffi::OsStr::new("-o"),
+                std::ffi::OsStr::new(null_device()),
+                std::ffi::OsStr::new("-T"),
+                local_path.as_os_str(),
+            ],
+            &headers,
+            &url,
+        )?;
         Self::conditional_put_version(&url, code, &response_headers)
     }
 
@@ -859,48 +746,31 @@ impl AtomicRemoteBackend for S3Backend {
             &[],
             &[("if-match", version.token.as_str())],
         )?;
-
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sS")
-            .arg("-o")
-            .arg(Self::null_device())
-            .arg("-w")
-            .arg("HTTPSTATUS:%{http_code}")
-            .arg("-X")
-            .arg("DELETE");
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&url);
-
-        let output = Self::exec_curl(&mut cmd)?;
-        if !output.status.success() {
-            return Err(BackendError::Transport(format!(
-                "s3 conditional DELETE {url}: curl failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        let (code, _) = Self::split_status(&output.stdout);
+        let (code, _) = Self::exec_signed_status(
+            &format!("s3 conditional DELETE {url}: curl failed"),
+            &[
+                std::ffi::OsStr::new("-o"),
+                std::ffi::OsStr::new(null_device()),
+                std::ffi::OsStr::new("-X"),
+                std::ffi::OsStr::new("DELETE"),
+            ],
+            &headers,
+            &url,
+        )?;
         match code {
             200..=299 => Ok(()),
-            404 | 409 | 412 => Err(BackendError::PreconditionFailed(format!(
-                "s3 conditional DELETE {url} returned status {code}"
-            ))),
-            401 | 403 => Err(BackendError::Auth(format!(
-                "s3 conditional DELETE {url} returned status {code}"
-            ))),
-            other => Err(BackendError::Transport(format!(
-                "s3 conditional DELETE {url} returned status {other}"
-            ))),
+            other => Err(conditional_status_error(
+                "s3 conditional DELETE",
+                &url,
+                other,
+                None,
+            )),
         }
     }
 }
 
 impl S3Backend {
-    /// Map a GET/HEAD status to "present", "absent", or an error. Only 404
-    /// means absent: a 401/403 is an authorization failure, and reporting it
-    /// as a missing object would let a misconfigured boot start from empty
-    /// state or a restore skip data.
+    /// Map a GET/HEAD status to "present", "absent", or an error.
     fn read_status(method: &str, url: &str, code: u16) -> Result<bool, BackendError> {
         match code {
             200..=299 => Ok(true),
@@ -915,34 +785,25 @@ impl S3Backend {
     }
 
     /// Map a conditional PUT response to the version it installed.
-    ///
-    /// The version must come from this PUT's own response. A follow-up HEAD
-    /// races a successor: if this writer stalls after its PUT commits and a
-    /// successor CASes the object, the HEAD returns the successor's ETag, and
-    /// this writer's next `If-Match` would overwrite the successor. A 2xx
-    /// without an ETag therefore fails closed instead of falling back to HEAD.
     fn conditional_put_version(
         url: &str,
         code: u16,
         response_headers: &[u8],
     ) -> Result<BackendObjectVersion, BackendError> {
         match code {
-            200..=299 => Self::header_value(response_headers, "etag")
+            200..=299 => header_value(response_headers, "etag")
                 .map(BackendObjectVersion::new)
                 .ok_or_else(|| {
                     BackendError::Internal(format!(
                         "s3 conditional PUT {url} response missing ETag"
                     ))
                 }),
-            404 | 409 | 412 => Err(BackendError::PreconditionFailed(format!(
-                "s3 conditional PUT {url} returned status {code}"
-            ))),
-            401 | 403 => Err(BackendError::Auth(format!(
-                "s3 conditional PUT {url} returned status {code}"
-            ))),
-            other => Err(BackendError::Transport(format!(
-                "s3 conditional PUT {url} returned status {other}"
-            ))),
+            other => Err(conditional_status_error(
+                "s3 conditional PUT",
+                url,
+                other,
+                None,
+            )),
         }
     }
 }
@@ -1091,32 +952,6 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
 /// SHA-256 returning lower-case hex string.
 fn sha256_hex(data: &[u8]) -> String {
     hex::encode(crypto::sha256::sha256(data))
-}
-
-// ---------------------------------------------------------------------------
-// URI encoding helpers (per AWS Sig v4 spec)
-// ---------------------------------------------------------------------------
-
-/// URI-encode a string per RFC 3986, plus AWS quirks:
-///   - Unreserved characters (A-Z a-z 0-9 - _ . ~) are NOT encoded.
-///   - Everything else is percent-encoded.
-///   - If `encode_slash` is false, '/' is kept literal (for path components).
-fn uri_encode(input: &str, encode_slash: bool) -> String {
-    let mut encoded = String::with_capacity(input.len() * 2);
-    for byte in input.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(byte as char);
-            }
-            b'/' if !encode_slash => {
-                encoded.push('/');
-            }
-            _ => {
-                encoded.push_str(&format!("%{:02X}", byte));
-            }
-        }
-    }
-    encoded
 }
 
 /// URI-encode a full object key path, keeping '/' separators literal.
@@ -1571,10 +1406,10 @@ mod tests {
     fn split_status_finds_the_marker_in_raw_bytes() {
         let mut stdout = vec![0xff, 0xfe, b'x'];
         stdout.extend_from_slice(b"HTTPSTATUS:412");
-        let (code, body) = S3Backend::split_status(&stdout);
+        let (code, body) = split_http_status(&stdout);
         assert_eq!(code, 412);
         assert_eq!(body, vec![0xff, 0xfe, b'x']);
-        assert_eq!(S3Backend::split_status(b"no marker").0, 0);
+        assert_eq!(split_http_status(b"no marker").0, 0);
     }
 
     #[test]

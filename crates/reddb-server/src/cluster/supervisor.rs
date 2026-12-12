@@ -64,9 +64,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::replication::{
-    LivenessObservation, LivenessStatus, MemberHealthInput, ReceivedSignal, SignalPlaneMessage,
-};
+use crate::replication::{LivenessStatus, MemberHealthInput, ReceivedSignal, SignalPlaneMessage};
 
 use super::identity::NodeIdentity;
 use super::identity::NodeIdentityError;
@@ -691,10 +689,11 @@ fn remaining_replicas(replicas: &[NodeIdentity], promoted: &NodeIdentity) -> Vec
 mod tests {
     use super::*;
     use crate::cluster::membership::{ClusterId, ClusterMember, MemberKind};
-    use crate::cluster::ownership::{CatalogVersion, OwnershipEpoch};
     use crate::cluster::ownership::{
-        PlacementMetadata, RangeBounds, RangeOwnership, RangeRole, RangeWriteReject, ShardKeyMode,
+        CatalogVersion, OwnershipEpoch, PlacementMetadata, RangeBounds, RangeOwnership, RangeRole,
+        RangeWriteReject, ShardKeyMode,
     };
+    use crate::replication::LivenessObservation;
     use std::collections::HashMap;
 
     fn ident(cn: &str) -> NodeIdentity {
@@ -705,19 +704,15 @@ mod tests {
         CollectionId::new(name).unwrap()
     }
 
-    fn data_member(cn: &str) -> ClusterMember {
-        ClusterMember::joined_empty(ident(cn), MemberKind::Data)
-    }
-
     fn membership(members: &[&str]) -> MembershipCatalog {
         MembershipCatalog::new(
             ClusterId::new("cluster-x").unwrap(),
-            members.iter().map(|m| data_member(m)),
+            members
+                .iter()
+                .map(|m| ClusterMember::joined_empty(ident(m), MemberKind::Data)),
         )
     }
 
-    /// A catalog with one full-keyspace range `orders/1` owned by `owner` with
-    /// `replicas`, at the initial epoch/version.
     fn catalog_with(owner: &str, replicas: &[&str]) -> (ShardOwnershipCatalog, CollectionId) {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
@@ -728,15 +723,13 @@ mod tests {
                 ShardKeyMode::Hash,
                 RangeBounds::full(),
                 ident(owner),
-                replicas.iter().map(|r| ident(r)).collect::<Vec<_>>(),
+                replicas.iter().map(|r| ident(r)).collect(),
                 PlacementMetadata::with_replication_factor(3),
             ))
             .unwrap();
         (catalog, orders)
     }
 
-    /// A scripted [`ClusterSignals`]: per-member signals, one shared watermark,
-    /// and per-(range,candidate) catch-up evidence keyed by candidate CN.
     struct FakeSignals {
         members: HashMap<NodeIdentity, MemberSignals>,
         watermark: CommitWatermark,
@@ -758,469 +751,241 @@ mod tests {
         }
 
         fn with_catch_up(mut self, cn: &str, applied_term: u64, applied_lsn: u64) -> Self {
-            self.catch_up.insert(
-                ident(cn),
-                CatchUpEvidence::new(ident(cn), applied_term, applied_lsn),
-            );
+            self.catch_up
+                .insert(ident(cn), CatchUpEvidence::new(ident(cn), applied_term, applied_lsn));
             self
         }
     }
 
     impl ClusterSignals for FakeSignals {
         fn member_signals(&self, member: &NodeIdentity) -> MemberSignals {
-            self.members
-                .get(member)
-                .copied()
-                .unwrap_or_else(MemberSignals::healthy)
+            self.members.get(member).copied().unwrap_or_else(MemberSignals::healthy)
         }
-
-        fn commit_watermark(
-            &self,
-            _collection: &CollectionId,
-            _range_id: RangeId,
-        ) -> CommitWatermark {
+        fn commit_watermark(&self, _: &CollectionId, _: RangeId) -> CommitWatermark {
             self.watermark
         }
-
-        fn catch_up(
-            &self,
-            _collection: &CollectionId,
-            _range_id: RangeId,
-            candidate: &NodeIdentity,
-        ) -> Option<CatchUpEvidence> {
-            self.catch_up.get(candidate).cloned()
+        fn catch_up(&self, _: &CollectionId, _: RangeId, c: &NodeIdentity) -> Option<CatchUpEvidence> {
+            self.catch_up.get(c).cloned()
         }
     }
 
-    /// Signals for a failed-and-past-grace owner: no heartbeat for a long time,
-    /// well over the default grace period.
-    fn failed_signals() -> MemberSignals {
+    fn sig(hb_s: u64, lag: u64, errs: u32, unhealthy_s: u64) -> MemberSignals {
         MemberSignals {
-            since_last_heartbeat: Duration::from_secs(60),
-            replication_lag_lsn: 50_000,
-            recent_errors: 100,
-            unhealthy_for: Duration::from_secs(60),
+            since_last_heartbeat: Duration::from_secs(hb_s),
+            replication_lag_lsn: lag,
+            recent_errors: errs,
+            unhealthy_for: Duration::from_secs(unhealthy_s),
         }
     }
 
-    // --- health scoring ---------------------------------------------------
+    fn failed_signals() -> MemberSignals {
+        sig(60, 50_000, 100, 60)
+    }
 
-    #[test]
-    fn fresh_member_scores_perfectly_healthy() {
-        let policy = HealthPolicy::default();
-        let score = policy.evaluate(&MemberSignals::healthy());
-        assert_eq!(score.overall, 100);
-        assert_eq!(score.class, HealthClass::Healthy);
+    fn gossip_with(
+        observer: &str,
+        observed: &str,
+        incarnation: u64,
+        status: LivenessStatus,
+        error_count: u32,
+        replication_lag_records: u64,
+    ) -> GossipMemberSignals {
+        let mut gossip = GossipMemberSignals::default();
+        gossip
+            .record_message(
+                Duration::ZERO,
+                &SignalPlaneMessage::LivenessObservation(LivenessObservation {
+                    observer: observer.to_string(),
+                    observed: observed.to_string(),
+                    incarnation,
+                    status,
+                }),
+            )
+            .unwrap();
+        gossip
+            .record_message(
+                Duration::ZERO,
+                &SignalPlaneMessage::MemberHealthInput(MemberHealthInput {
+                    member: observed.to_string(),
+                    error_count,
+                    replication_lag_records,
+                    read_only: false,
+                    self_fenced: false,
+                }),
+            )
+            .unwrap();
+        gossip
     }
 
     #[test]
-    fn score_combines_signals_not_just_a_timeout() {
-        // A member with a *brief* heartbeat gap but good lag and no errors should
-        // not be treated as dead the way a short fixed timeout would. Its liveness
-        // sub-score dips, but lag/errors keep the overall in the Healthy band.
+    fn health_scoring_matrix_across_axes() {
         let policy = HealthPolicy::default();
-        let signals = MemberSignals {
-            since_last_heartbeat: Duration::from_secs(2), // 1/5 of the 10s timeout
-            replication_lag_lsn: 0,
-            recent_errors: 0,
-            unhealthy_for: Duration::ZERO,
-        };
-        let score = policy.evaluate(&signals);
-        assert_eq!(score.liveness, 80, "heartbeat at 1/5 of the timeout");
-        assert_eq!(score.lag, 100);
-        assert_eq!(score.errors, 100);
-        // overall = 0.7*80 + 0.2*100 + 0.1*100 = 56 + 20 + 10 = 86 -> Healthy.
-        // A 2s fixed timeout would have declared this member dead.
-        assert_eq!(score.overall, 86);
-        assert_eq!(score.class, HealthClass::Healthy);
+        // (signals, expected_overall, expected_class, expected_subscores_opt)
+        let cases = [
+            (MemberSignals::healthy(), 100, HealthClass::Healthy, Some((100, 100, 100))),
+            (sig(2, 0, 0, 0), 86, HealthClass::Healthy, Some((80, 100, 100))),
+            (sig(0, 10_000, 20, 0), 70, HealthClass::Degraded, Some((100, 0, 0))),
+            (sig(30, 0, 0, 30), 30, HealthClass::Failed, Some((0, 100, 100))),
+            (sig(30, 50_000, 100, 30), 0, HealthClass::Failed, Some((0, 0, 0))),
+        ];
+        for (signals, expected_overall, expected_class, subs) in cases {
+            let score = policy.evaluate(&signals);
+            assert_eq!((score.overall, score.class), (expected_overall, expected_class));
+            if let Some((liv, lag, err)) = subs {
+                assert_eq!((score.liveness, score.lag, score.errors), (liv, lag, err));
+            }
+        }
     }
 
     #[test]
-    fn lag_and_errors_pull_a_live_member_into_degraded() {
-        // A member that is heartbeating fine but far behind and erroring is
-        // penalised — a single timeout would have called it perfectly healthy.
-        let policy = HealthPolicy::default();
-        let signals = MemberSignals {
-            since_last_heartbeat: Duration::ZERO,
-            replication_lag_lsn: 10_000, // at the cap -> lag sub-score 0
-            recent_errors: 20,           // at the cap -> error sub-score 0
-            unhealthy_for: Duration::ZERO,
-        };
-        let score = policy.evaluate(&signals);
-        // overall = 0.7*100 + 0.2*0 + 0.1*0 = 70 -> Degraded (<= degraded threshold).
-        assert_eq!(score.overall, 70);
-        assert_eq!(score.class, HealthClass::Degraded);
-    }
-
-    #[test]
-    fn dead_heartbeat_alone_reaches_failed() {
-        // A crashed node stops heartbeating; even if its last-known lag/errors
-        // look perfect, liveness alone must carry it to the failover band — else
-        // the most common failure (a clean crash) would never fail over.
-        let policy = HealthPolicy::default();
-        let signals = MemberSignals {
-            since_last_heartbeat: Duration::from_secs(30),
-            replication_lag_lsn: 0,
-            recent_errors: 0,
-            unhealthy_for: Duration::from_secs(30),
-        };
-        let score = policy.evaluate(&signals);
-        assert_eq!(score.liveness, 0);
-        // overall = 0.7*0 + 0.2*100 + 0.1*100 = 30 -> Failed (<= failover threshold).
-        assert_eq!(score.overall, 30);
-        assert_eq!(score.class, HealthClass::Failed);
-    }
-
-    #[test]
-    fn totally_unreachable_member_is_failed() {
-        // A member we cannot reach reports a dead heartbeat *and* growing lag and
-        // errors — every axis bottoms out, so it lands well under the failover
-        // threshold.
-        let policy = HealthPolicy::default();
-        let signals = MemberSignals {
-            since_last_heartbeat: Duration::from_secs(30),
-            replication_lag_lsn: 50_000,
-            recent_errors: 100,
-            unhealthy_for: Duration::from_secs(30),
-        };
-        let score = policy.evaluate(&signals);
-        assert_eq!(score.overall, 0);
-        assert_eq!(score.class, HealthClass::Failed);
-    }
-
-    // --- failover planning: the five acceptance scenarios -----------------
-
-    #[test]
-    fn healthy_cluster_is_a_no_op() {
+    fn healthy_degraded_and_within_grace_owners_are_not_failed_over() {
         let supervisor = ClusterSupervisor::default();
+
+        // Healthy cluster -> empty plan.
         let members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
-        let (catalog, _orders) = catalog_with("CN=node-a", &["CN=node-b", "CN=node-c"]);
-        // All members healthy by default.
-        let signals = FakeSignals::new(CommitWatermark::new(1, 10));
+        let (catalog, _) = catalog_with("CN=node-a", &["CN=node-b", "CN=node-c"]);
+        assert!(supervisor
+            .plan_failovers(&members, &catalog, &FakeSignals::new(CommitWatermark::new(1, 10)))
+            .is_empty());
 
-        let plan = supervisor.plan_failovers(&members, &catalog, &signals);
-        assert!(plan.is_empty(), "no failover when every owner is healthy");
-    }
-
-    #[test]
-    fn degraded_owner_is_detected_but_not_failed_over() {
-        // node-a is degraded (live, but lagging+erroring) — observable, but the
-        // supervisor must not move ownership for a merely-degraded owner.
-        let supervisor = ClusterSupervisor::default();
+        // Degraded owner is observable as Degraded but not failed over.
         let members = membership(&["CN=node-a", "CN=node-b"]);
-        let (catalog, _orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        let signals = FakeSignals::new(CommitWatermark::new(1, 10)).with_member(
-            "CN=node-a",
-            MemberSignals {
-                since_last_heartbeat: Duration::ZERO,
-                replication_lag_lsn: 10_000,
-                recent_errors: 20,
-                unhealthy_for: Duration::ZERO,
-            },
-        );
+        let (catalog, _) = catalog_with("CN=node-a", &["CN=node-b"]);
+        let degraded = FakeSignals::new(CommitWatermark::new(1, 10))
+            .with_member("CN=node-a", sig(0, 10_000, 20, 0));
+        assert_eq!(supervisor.assess(&degraded.member_signals(&ident("CN=node-a"))).class, HealthClass::Degraded);
+        assert!(supervisor.plan_failovers(&members, &catalog, &degraded).is_empty());
 
-        let score = supervisor.assess(&signals.member_signals(&ident("CN=node-a")));
-        assert_eq!(score.class, HealthClass::Degraded, "detected as degraded");
-
-        let plan = supervisor.plan_failovers(&members, &catalog, &signals);
-        assert!(plan.is_empty(), "a degraded owner is not failed over");
+        // Flapping owner scored Failed but inside 30s grace period is damped.
+        let flapping = FakeSignals::new(CommitWatermark::new(1, 10))
+            .with_member("CN=node-a", sig(30, 50_000, 100, 2))
+            .with_catch_up("CN=node-b", 1, 10);
+        assert_eq!(supervisor.assess(&flapping.member_signals(&ident("CN=node-a"))).class, HealthClass::Failed);
+        assert!(supervisor.plan_failovers(&members, &catalog, &flapping).is_empty());
     }
 
     #[test]
-    fn safe_candidate_is_promoted_and_old_owner_is_fenced() {
+    fn safe_promotion_fences_old_owner_updates_replicas_and_prefers_healthiest() {
         let supervisor = ClusterSupervisor::default();
         let members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b", "CN=node-c"]);
         let signals = FakeSignals::new(CommitWatermark::new(1, 10))
             .with_member("CN=node-a", failed_signals())
-            // node-b is healthy and fully caught up; node-c is caught up too but
-            // we expect node-b chosen on identity tie-break.
             .with_catch_up("CN=node-b", 1, 10)
             .with_catch_up("CN=node-c", 1, 10);
 
         let (outcomes, plan) = supervisor.run_failovers(&members, &mut catalog, &signals);
         assert_eq!(plan.promotions.len(), 1);
         assert!(plan.blocked.is_empty());
-        let promotion = &plan.promotions[0];
-        assert_eq!(promotion.failed_owner, ident("CN=node-a"));
         assert_eq!(
-            promotion.candidate,
-            ident("CN=node-b"),
-            "healthiest, tie -> lowest id"
+            (&plan.promotions[0].failed_owner, &plan.promotions[0].candidate),
+            (&ident("CN=node-a"), &ident("CN=node-b"))
         );
-
         let outcome = outcomes[0].as_ref().expect("promotion should activate");
         assert_eq!(outcome.kind, TransitionKind::Promote);
-        assert!(
-            outcome.fenced_old_owner(),
-            "epoch bumped to fence old owner"
-        );
+        assert!(outcome.fenced_old_owner());
         assert_eq!(outcome.new_owner, ident("CN=node-b"));
 
-        // The catalog now makes node-b the owner at the bumped epoch, and the old
-        // owner node-a is fenced from public writes under the old epoch.
         let range = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!(range.owner(), &ident("CN=node-b"));
-        assert_eq!(range.role_of(&ident("CN=node-b")), RangeRole::Owner);
-        let err = catalog
-            .admit_public_write(
-                &ident("CN=node-a"),
-                &orders,
-                b"k",
-                OwnershipEpoch::initial(),
-            )
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            RangeWriteReject::NotOwner { .. } | RangeWriteReject::StaleEpoch { .. }
-        ));
-    }
-
-    #[test]
-    fn unsafe_candidate_behind_watermark_is_rejected() {
-        // node-a failed; its only replica node-b is a copy of the range but has
-        // NOT caught up to the commit watermark (term 2 lsn 50 vs applied 2/49).
-        // Promoting it could lose committed writes, so failover is blocked and
-        // the catalog is untouched.
-        let supervisor = ClusterSupervisor::default();
-        let members = membership(&["CN=node-a", "CN=node-b"]);
-        let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        let signals = FakeSignals::new(CommitWatermark::new(2, 50))
-            .with_member("CN=node-a", failed_signals())
-            .with_catch_up("CN=node-b", 2, 49); // one LSN short
-
-        let (outcomes, plan) = supervisor.run_failovers(&members, &mut catalog, &signals);
-        assert!(plan.promotions.is_empty(), "no safe promotion");
-        assert!(outcomes.is_empty());
-        assert_eq!(plan.blocked.len(), 1);
-        assert_eq!(plan.blocked[0].reason, BlockedReason::NoSafeCandidate);
-        assert_eq!(plan.blocked[0].failed_owner, ident("CN=node-a"));
-
-        // Catalog is unchanged — node-a still owner at the initial epoch.
-        let range = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!(range.owner(), &ident("CN=node-a"));
-        assert_eq!(range.epoch(), OwnershipEpoch::initial());
-        assert_eq!(range.version(), CatalogVersion::initial());
-    }
-
-    #[test]
-    fn flapping_owner_within_grace_period_is_not_failed_over() {
-        // node-a's score is Failed, but it has only been unhealthy for 2s — well
-        // inside the default 30s grace period. A flap must not move ownership.
-        let supervisor = ClusterSupervisor::default();
-        let members = membership(&["CN=node-a", "CN=node-b"]);
-        let (catalog, _orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        let signals = FakeSignals::new(CommitWatermark::new(1, 10))
-            .with_member(
-                "CN=node-a",
-                MemberSignals {
-                    since_last_heartbeat: Duration::from_secs(30),
-                    replication_lag_lsn: 50_000,
-                    recent_errors: 100,
-                    unhealthy_for: Duration::from_secs(2), // inside grace
-                },
-            )
-            .with_catch_up("CN=node-b", 1, 10);
-
-        // The owner *is* scored Failed...
-        let score = supervisor.assess(&signals.member_signals(&ident("CN=node-a")));
-        assert_eq!(score.class, HealthClass::Failed);
-        // ...but the grace period holds the failover back.
-        let plan = supervisor.plan_failovers(&members, &catalog, &signals);
-        assert!(plan.is_empty(), "flap inside grace period is damped");
-    }
-
-    #[test]
-    fn unknown_candidate_progress_blocks_failover() {
-        // node-a failed; node-b is a replica and a member, but the supervisor has
-        // no catch-up evidence for it. Fail closed: blocked, not promoted.
-        let supervisor = ClusterSupervisor::default();
-        let members = membership(&["CN=node-a", "CN=node-b"]);
-        let (catalog, _orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        let signals = FakeSignals::new(CommitWatermark::new(1, 10))
-            .with_member("CN=node-a", failed_signals());
-
-        let plan = supervisor.plan_failovers(&members, &catalog, &signals);
-        assert_eq!(plan.blocked.len(), 1);
-        assert_eq!(plan.blocked[0].reason, BlockedReason::NoSafeCandidate);
-    }
-
-    #[test]
-    fn non_replica_node_is_never_a_candidate() {
-        // node-a failed and has NO replicas for the range. node-c is a healthy,
-        // caught-up member — but it is not a replica, so it is never considered.
-        let supervisor = ClusterSupervisor::default();
-        let members = membership(&["CN=node-a", "CN=node-c"]);
-        let (catalog, _orders) = catalog_with("CN=node-a", &[]);
-        let signals = FakeSignals::new(CommitWatermark::new(1, 10))
-            .with_member("CN=node-a", failed_signals())
-            .with_catch_up("CN=node-c", 9, 999);
-
-        let plan = supervisor.plan_failovers(&members, &catalog, &signals);
-        assert_eq!(plan.blocked.len(), 1, "no replica -> no safe candidate");
-        assert!(plan.promotions.is_empty());
-    }
-
-    #[test]
-    fn failed_replica_is_not_promoted() {
-        // node-a failed; node-b is a caught-up replica but is itself failed.
-        // Promoting it would just move the outage, so it is not selected.
-        let supervisor = ClusterSupervisor::default();
-        let members = membership(&["CN=node-a", "CN=node-b"]);
-        let (catalog, _orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        let signals = FakeSignals::new(CommitWatermark::new(1, 10))
-            .with_member("CN=node-a", failed_signals())
-            .with_member("CN=node-b", failed_signals())
-            .with_catch_up("CN=node-b", 1, 10);
-
-        let plan = supervisor.plan_failovers(&members, &catalog, &signals);
-        assert_eq!(plan.blocked.len(), 1);
-        assert_eq!(plan.blocked[0].reason, BlockedReason::NoSafeCandidate);
-    }
-
-    #[test]
-    fn healthiest_caught_up_candidate_is_preferred() {
-        // Both replicas are caught up, but node-c is healthier than node-b, so it
-        // wins despite node-b sorting first by identity.
-        let supervisor = ClusterSupervisor::default();
-        let members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
-        let (catalog, _orders) = catalog_with("CN=node-a", &["CN=node-b", "CN=node-c"]);
-        let signals = FakeSignals::new(CommitWatermark::new(1, 10))
-            .with_member("CN=node-a", failed_signals())
-            .with_member(
-                "CN=node-b",
-                MemberSignals {
-                    since_last_heartbeat: Duration::from_secs(4),
-                    replication_lag_lsn: 0,
-                    recent_errors: 0,
-                    unhealthy_for: Duration::ZERO,
-                },
-            ) // degraded-ish liveness, lower score
-            .with_member("CN=node-c", MemberSignals::healthy())
-            .with_catch_up("CN=node-b", 1, 10)
-            .with_catch_up("CN=node-c", 1, 10);
-
-        let plan = supervisor.plan_failovers(&members, &catalog, &signals);
-        assert_eq!(plan.promotions.len(), 1);
-        assert_eq!(
-            plan.promotions[0].candidate,
-            ident("CN=node-c"),
-            "healthier candidate preferred over identity tie-break",
-        );
-    }
-
-    #[test]
-    fn promoted_owner_drops_itself_from_the_replica_set() {
-        let supervisor = ClusterSupervisor::default();
-        let members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
-        let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b", "CN=node-c"]);
-        let signals = FakeSignals::new(CommitWatermark::new(1, 10))
-            .with_member("CN=node-a", failed_signals())
-            .with_catch_up("CN=node-b", 1, 10)
-            .with_catch_up("CN=node-c", 1, 10);
-
-        supervisor.run_failovers(&members, &mut catalog, &signals);
-        let range = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!(range.owner(), &ident("CN=node-b"));
-        // node-b is no longer in its own replica set; node-c remains; the fenced
-        // old owner node-a is not re-added.
+        assert_eq!((range.owner(), range.role_of(&ident("CN=node-b"))), (&ident("CN=node-b"), RangeRole::Owner));
         assert!(!range.replicas().contains(&ident("CN=node-b")));
         assert!(range.replicas().contains(&ident("CN=node-c")));
         assert!(!range.replicas().contains(&ident("CN=node-a")));
+        assert!(matches!(
+            catalog
+                .admit_public_write(&ident("CN=node-a"), &orders, b"k", OwnershipEpoch::initial())
+                .unwrap_err(),
+            RangeWriteReject::NotOwner { .. } | RangeWriteReject::StaleEpoch { .. }
+        ));
+
+        // Healthier candidate wins over lower identity tie-break.
+        let (catalog2, _) = catalog_with("CN=node-a", &["CN=node-b", "CN=node-c"]);
+        let health_pref = FakeSignals::new(CommitWatermark::new(1, 10))
+            .with_member("CN=node-a", failed_signals())
+            .with_member("CN=node-b", sig(4, 0, 0, 0))
+            .with_member("CN=node-c", MemberSignals::healthy())
+            .with_catch_up("CN=node-b", 1, 10)
+            .with_catch_up("CN=node-c", 1, 10);
+        let plan2 = supervisor.plan_failovers(&members, &catalog2, &health_pref);
+        assert_eq!(plan2.promotions.len(), 1);
+        assert_eq!(plan2.promotions[0].candidate, ident("CN=node-c"));
     }
 
     #[test]
-    fn assess_members_scores_every_authorized_member() {
+    fn unsafe_unknown_non_replica_and_failed_candidates_block_failover() {
+        let supervisor = ClusterSupervisor::default();
+
+        // 1. Replica one LSN behind commit watermark -> blocked and catalog untouched.
+        let members = membership(&["CN=node-a", "CN=node-b"]);
+        let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
+        let behind = FakeSignals::new(CommitWatermark::new(2, 50))
+            .with_member("CN=node-a", failed_signals())
+            .with_catch_up("CN=node-b", 2, 49);
+        let (outcomes, plan) = supervisor.run_failovers(&members, &mut catalog, &behind);
+        assert!(plan.promotions.is_empty() && outcomes.is_empty());
+        assert_eq!(plan.blocked.len(), 1);
+        assert_eq!((&plan.blocked[0].reason, &plan.blocked[0].failed_owner), (&BlockedReason::NoSafeCandidate, &ident("CN=node-a")));
+        let range = catalog.range(&orders, RangeId::new(1)).unwrap();
+        assert_eq!((range.owner(), range.epoch(), range.version()), (&ident("CN=node-a"), OwnershipEpoch::initial(), CatalogVersion::initial()));
+
+        // 2. Unknown catch-up progress -> blocked.
+        let unknown = FakeSignals::new(CommitWatermark::new(1, 10))
+            .with_member("CN=node-a", failed_signals());
+        let plan = supervisor.plan_failovers(&members, &catalog, &unknown);
+        assert_eq!(plan.blocked.len(), 1);
+        assert_eq!(plan.blocked[0].reason, BlockedReason::NoSafeCandidate);
+
+        // 3. Non-replica caught-up member -> blocked.
+        let non_rep_members = membership(&["CN=node-a", "CN=node-c"]);
+        let (no_rep_cat, _) = catalog_with("CN=node-a", &[]);
+        let non_rep_sig = FakeSignals::new(CommitWatermark::new(1, 10))
+            .with_member("CN=node-a", failed_signals())
+            .with_catch_up("CN=node-c", 9, 999);
+        let plan = supervisor.plan_failovers(&non_rep_members, &no_rep_cat, &non_rep_sig);
+        assert_eq!(plan.blocked.len(), 1);
+        assert!(plan.promotions.is_empty());
+
+        // 4. Caught-up replica that is itself Failed -> blocked.
+        let failed_rep = FakeSignals::new(CommitWatermark::new(1, 10))
+            .with_member("CN=node-a", failed_signals())
+            .with_member("CN=node-b", failed_signals())
+            .with_catch_up("CN=node-b", 1, 10);
+        let plan = supervisor.plan_failovers(&members, &catalog, &failed_rep);
+        assert_eq!(plan.blocked.len(), 1);
+        assert_eq!(plan.blocked[0].reason, BlockedReason::NoSafeCandidate);
+    }
+
+    #[test]
+    fn assess_members_and_gossip_derived_signals() {
         let supervisor = ClusterSupervisor::default();
         let members = membership(&["CN=node-a", "CN=node-b"]);
         let signals = FakeSignals::new(CommitWatermark::new(1, 10))
             .with_member("CN=node-a", failed_signals());
-
         let scores = supervisor.assess_members(&members, &signals);
         assert_eq!(scores.len(), 2);
         assert_eq!(scores[&ident("CN=node-a")].class, HealthClass::Failed);
         assert_eq!(scores[&ident("CN=node-b")].class, HealthClass::Healthy);
-    }
 
-    #[test]
-    fn gossip_alive_observation_scores_member_healthy_without_direct_heartbeat() {
+        // Gossip Alive observation keeps member healthy without direct heartbeat.
         let policy = HealthPolicy::default();
-        let member = ident("CN=node-a");
-        let mut gossip = GossipMemberSignals::default();
-        gossip
-            .record_message(
-                Duration::ZERO,
-                &SignalPlaneMessage::LivenessObservation(LivenessObservation {
-                    observer: "CN=node-c".to_string(),
-                    observed: "CN=node-a".to_string(),
-                    incarnation: 1,
-                    status: LivenessStatus::Alive,
-                }),
-            )
-            .unwrap();
-        gossip
-            .record_message(
-                Duration::ZERO,
-                &SignalPlaneMessage::MemberHealthInput(MemberHealthInput {
-                    member: "CN=node-a".to_string(),
-                    error_count: 0,
-                    replication_lag_records: 0,
-                    read_only: false,
-                    self_fenced: false,
-                }),
-            )
-            .unwrap();
+        let alive_gossip = gossip_with("CN=node-c", "CN=node-a", 1, LivenessStatus::Alive, 0, 0);
+        let s = alive_gossip.member_signals_at(&ident("CN=node-a"), Duration::from_secs(60), &policy);
+        assert_eq!(s, MemberSignals::healthy());
+        assert_eq!(policy.evaluate(&s).class, HealthClass::Healthy);
 
-        let signals = gossip.member_signals_at(&member, Duration::from_secs(60), &policy);
-        let score = policy.evaluate(&signals);
-
-        assert_eq!(signals, MemberSignals::healthy());
-        assert_eq!(score.class, HealthClass::Healthy);
-    }
-
-    #[test]
-    fn gossip_unreachable_observation_crosses_grace_and_triggers_failover() {
-        let policy = HealthPolicy {
-            grace_period: Duration::from_secs(5),
-            ..HealthPolicy::default()
-        };
-        let supervisor = ClusterSupervisor::new(policy);
-        let members = membership(&["CN=node-a", "CN=node-b"]);
-        let (mut catalog, _orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        let base_signals =
-            FakeSignals::new(CommitWatermark::new(1, 10)).with_catch_up("CN=node-b", 1, 10);
-        let mut gossip = GossipMemberSignals::default();
-        gossip
-            .record_message(
-                Duration::ZERO,
-                &SignalPlaneMessage::LivenessObservation(LivenessObservation {
-                    observer: "CN=node-b".to_string(),
-                    observed: "CN=node-a".to_string(),
-                    incarnation: 2,
-                    status: LivenessStatus::Unreachable,
-                }),
-            )
-            .unwrap();
-        gossip
-            .record_message(
-                Duration::ZERO,
-                &SignalPlaneMessage::MemberHealthInput(MemberHealthInput {
-                    member: "CN=node-a".to_string(),
-                    error_count: 100,
-                    replication_lag_records: 50_000,
-                    read_only: false,
-                    self_fenced: false,
-                }),
-            )
-            .unwrap();
-        let signals =
-            GossipDerivedSignals::new(&gossip, &base_signals, policy.grace_period, policy);
-
-        let (outcomes, plan) = supervisor.run_failovers(&members, &mut catalog, &signals);
-
+        // Gossip Unreachable observation crosses grace period and triggers failover.
+        let fast_policy = HealthPolicy { grace_period: Duration::from_secs(5), ..HealthPolicy::default() };
+        let fast_sup = ClusterSupervisor::new(fast_policy);
+        let (mut catalog, _) = catalog_with("CN=node-a", &["CN=node-b"]);
+        let base = FakeSignals::new(CommitWatermark::new(1, 10)).with_catch_up("CN=node-b", 1, 10);
+        let dead_gossip = gossip_with("CN=node-b", "CN=node-a", 2, LivenessStatus::Unreachable, 100, 50_000);
+        let derived = GossipDerivedSignals::new(&dead_gossip, &base, fast_policy.grace_period, fast_policy);
+        let (outcomes, plan) = fast_sup.run_failovers(&members, &mut catalog, &derived);
         assert_eq!(plan.promotions.len(), 1);
-        assert_eq!(plan.promotions[0].failed_owner, ident("CN=node-a"));
-        assert_eq!(plan.promotions[0].candidate, ident("CN=node-b"));
+        assert_eq!(
+            (&plan.promotions[0].failed_owner, &plan.promotions[0].candidate),
+            (&ident("CN=node-a"), &ident("CN=node-b"))
+        );
         assert!(outcomes[0].as_ref().unwrap().fenced_old_owner());
     }
 }

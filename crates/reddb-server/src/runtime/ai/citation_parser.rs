@@ -318,188 +318,113 @@ fn count_preceding_backslashes(bytes: &[u8], i: usize) -> usize {
 mod tests {
     use super::*;
 
-    fn parse(text: &str, n_sources: usize) -> CitationParseResult {
-        parse_citations(text, n_sources)
+    fn parse(text: &str, n_sources: usize) -> CitationParseResult { parse_citations(text, n_sources) }
+    fn markers(r: &CitationParseResult) -> Vec<u32> { r.citations.iter().map(|c| c.marker).collect() }
+    fn assert_malformed(text: &str, n: usize) {
+        let r = parse(text, n);
+        assert!(r.citations.is_empty() && r.warnings.len() == 1 && matches!(r.warnings[0].kind, CitationWarningKind::Malformed));
     }
 
     #[test]
     fn well_formed_single_marker() {
-        let r = parse("Churn was driven by pricing[^1].", 1);
-        assert_eq!(r.citations.len(), 1);
-        assert!(r.warnings.is_empty());
-        assert_eq!(r.citations[0].marker, 1);
-        assert_eq!(r.citations[0].source_index, 0);
-        // span covers `[^1]`
-        let c = &r.citations[0];
-        assert_eq!(&"Churn was driven by pricing[^1]."[c.span.clone()], "[^1]");
+        let t = "Churn was driven by pricing[^1].";
+        let r = parse(t, 1);
+        assert_eq!((r.citations.len(), r.warnings.is_empty(), r.citations[0].marker, r.citations[0].source_index, &t[r.citations[0].span.clone()]), (1, true, 1, 0, "[^1]"));
     }
 
     #[test]
     fn well_formed_multi_digit_marker() {
         let r = parse("see [^42] and [^1234]", 1300);
-        assert_eq!(
-            r.citations.iter().map(|c| c.marker).collect::<Vec<_>>(),
-            vec![42, 1234]
-        );
-        assert!(r.warnings.is_empty());
+        assert_eq!((markers(&r), r.warnings.is_empty()), (vec![42, 1234], true));
     }
 
     #[test]
     fn repeated_markers_are_each_emitted() {
         let r = parse("a[^1] b[^1] c[^2]", 2);
-        assert_eq!(r.citations.len(), 3);
-        assert_eq!(r.citations[0].marker, 1);
-        assert_eq!(r.citations[1].marker, 1);
-        assert_eq!(r.citations[2].marker, 2);
-        assert!(r.warnings.is_empty());
+        assert_eq!((markers(&r), r.warnings.is_empty()), (vec![1, 1, 2], true));
     }
 
     #[test]
-    fn empty_marker_body_is_malformed() {
-        let r = parse("a[^] b", 0);
-        assert!(r.citations.is_empty());
-        assert_eq!(r.warnings.len(), 1);
-        assert!(matches!(r.warnings[0].kind, CitationWarningKind::Malformed));
-    }
+    fn empty_marker_body_is_malformed() { assert_malformed("a[^] b", 0); }
 
     #[test]
-    fn non_digit_marker_is_malformed() {
-        let r = parse("see [^abc] for context", 0);
-        assert!(r.citations.is_empty());
-        assert_eq!(r.warnings.len(), 1);
-        assert!(matches!(r.warnings[0].kind, CitationWarningKind::Malformed));
-    }
+    fn non_digit_marker_is_malformed() { assert_malformed("see [^abc] for context", 0); }
 
     #[test]
-    fn negative_looking_marker_is_malformed() {
-        let r = parse("nope[^-1]nope", 0);
-        // `-` is not a digit → malformed.
-        assert!(r.citations.is_empty());
-        assert_eq!(r.warnings.len(), 1);
-        assert!(matches!(r.warnings[0].kind, CitationWarningKind::Malformed));
-    }
+    fn negative_looking_marker_is_malformed() { assert_malformed("nope[^-1]nope", 0); }
 
     #[test]
-    fn leading_zero_marker_is_malformed() {
-        let r = parse("nope[^01]nope", 5);
-        assert!(r.citations.is_empty());
-        assert_eq!(r.warnings.len(), 1);
-        assert!(matches!(r.warnings[0].kind, CitationWarningKind::Malformed));
-    }
+    fn leading_zero_marker_is_malformed() { assert_malformed("nope[^01]nope", 5); }
 
     #[test]
     fn lone_zero_marker_is_malformed() {
         let r = parse("nope[^0]nope", 5);
-        assert!(r.citations.is_empty());
-        assert_eq!(r.warnings.len(), 1);
+        assert!(r.citations.is_empty() && r.warnings.len() == 1);
     }
 
     #[test]
     fn very_large_marker_within_u32() {
         let r = parse("see [^4294967295]", 1);
-        assert_eq!(r.citations.len(), 1);
-        assert_eq!(r.citations[0].marker, u32::MAX);
-        // Out of range vs 1 source.
-        assert_eq!(r.warnings.len(), 1);
-        assert!(matches!(
-            r.warnings[0].kind,
-            CitationWarningKind::OutOfRange
-        ));
+        assert_eq!((r.citations.len(), r.citations[0].marker, r.warnings.len()), (1, u32::MAX, 1));
+        assert!(matches!(r.warnings[0].kind, CitationWarningKind::OutOfRange));
     }
 
     #[test]
-    fn marker_over_u32_is_malformed() {
-        let r = parse("see [^9999999999999]", 0);
-        assert!(r.citations.is_empty());
-        assert_eq!(r.warnings.len(), 1);
-        assert!(matches!(r.warnings[0].kind, CitationWarningKind::Malformed));
-    }
+    fn marker_over_u32_is_malformed() { assert_malformed("see [^9999999999999]", 0); }
 
     #[test]
     fn escaped_marker_is_not_parsed() {
         let r = parse(r"literal \[^1\] in text", 1);
-        assert!(r.citations.is_empty());
-        assert!(r.warnings.is_empty());
+        assert!(r.citations.is_empty() && r.warnings.is_empty());
     }
 
     #[test]
-    fn double_backslash_does_not_escape() {
-        // `\\[^1]` — the backslash before `[` is itself escaped, so
-        // the marker should parse.
-        let r = parse(r"path\\[^1] continues", 1);
-        assert_eq!(r.citations.len(), 1);
-    }
+    fn double_backslash_does_not_escape() { assert_eq!(parse(r"path\\[^1] continues", 1).citations.len(), 1); }
 
     #[test]
     fn marker_inside_code_fence_is_ignored() {
-        let text = "before[^1]\n```\nthe code uses [^2] internally\n```\nafter[^3]";
-        let r = parse(text, 3);
-        let markers: Vec<u32> = r.citations.iter().map(|c| c.marker).collect();
-        assert_eq!(markers, vec![1, 3]);
-        assert!(r.warnings.is_empty());
+        let r = parse("before[^1]\n```\nthe code uses [^2] internally\n```\nafter[^3]", 3);
+        assert_eq!((markers(&r), r.warnings.is_empty()), (vec![1, 3], true));
     }
 
     #[test]
     fn fenced_with_info_string_still_ignored() {
-        let text = "head[^1]\n```rust\nlet x = [^99];\n```\ntail[^2]";
-        let r = parse(text, 2);
-        let markers: Vec<u32> = r.citations.iter().map(|c| c.marker).collect();
-        assert_eq!(markers, vec![1, 2]);
+        assert_eq!(markers(&parse("head[^1]\n```rust\nlet x = [^99];\n```\ntail[^2]", 2)), vec![1, 2]);
     }
 
     #[test]
     fn unicode_neighbors_are_safe() {
         let text = "感谢[^1]谢谢";
         let r = parse(text, 1);
-        assert_eq!(r.citations.len(), 1);
-        let span = r.citations[0].span.clone();
-        assert_eq!(&text[span], "[^1]");
+        assert_eq!((r.citations.len(), &text[r.citations[0].span.clone()]), (1, "[^1]"));
     }
 
     #[test]
     fn out_of_range_emits_citation_and_warning() {
         let r = parse("see [^5] and [^1]", 2);
-        assert_eq!(r.citations.len(), 2);
-        assert_eq!(r.warnings.len(), 1);
-        assert_eq!(r.warnings[0].kind, CitationWarningKind::OutOfRange);
-        // Out-of-range citation still present so the caller can render
-        // it as a soft error.
-        assert_eq!(r.citations[0].marker, 5);
-        assert_eq!(r.citations[0].source_index, 4);
+        assert_eq!((r.citations.len(), r.warnings.len(), r.warnings[0].kind, r.citations[0].marker, r.citations[0].source_index), (2, 1, CitationWarningKind::OutOfRange, 5, 4));
     }
 
     #[test]
     fn empty_text_yields_empty_result() {
         let r = parse("", 0);
-        assert!(r.citations.is_empty());
-        assert!(r.warnings.is_empty());
+        assert!(r.citations.is_empty() && r.warnings.is_empty());
     }
 
     #[test]
     fn no_panics_on_truncated_markers() {
-        // Adversarial inputs that look like the start of a marker but
-        // never close. None of these should panic or allocate
-        // unbounded.
-        for bad in ["[", "[^", "[^1", "[^123", "[^abc", "[^\n1]", "[^99"] {
-            let _ = parse(bad, 0);
-        }
+        for bad in ["[", "[^", "[^1", "[^123", "[^abc", "[^\n1]", "[^99"] { let _ = parse(bad, 0); }
     }
 
     #[test]
     fn malformed_with_newline_inside_body() {
         let r = parse("see [^12\n] here", 0);
-        // Newline aborts the scan; nothing emitted.
-        assert!(r.citations.is_empty());
-        assert!(r.warnings.is_empty());
+        assert!(r.citations.is_empty() && r.warnings.is_empty());
     }
 
     #[test]
     fn back_to_back_markers() {
         let r = parse("[^1][^2][^3]", 3);
-        assert_eq!(
-            r.citations.iter().map(|c| c.marker).collect::<Vec<_>>(),
-            vec![1, 2, 3]
-        );
-        assert!(r.warnings.is_empty());
+        assert_eq!((markers(&r), r.warnings.is_empty()), (vec![1, 2, 3], true));
     }
 }

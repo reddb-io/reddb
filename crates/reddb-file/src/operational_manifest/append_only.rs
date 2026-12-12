@@ -64,11 +64,7 @@ impl<V: Vfs> OperationalManifest<V> {
             return Err(invalid_data("append-only segment codec metadata mismatch"));
         }
         let mut manifest = self.load_current()?.unwrap_or_else(empty_manifest);
-        if manifest
-            .append_only_segments
-            .iter()
-            .any(|entry| entry.collection == collection && entry.segment_id == segment_id)
-        {
+        if find_segment_index(&manifest, collection, segment_id).is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("append-only segment already published: {collection}/{segment_id}"),
@@ -128,23 +124,18 @@ impl<V: Vfs> OperationalManifest<V> {
         segment_id: u64,
     ) -> io::Result<bool> {
         self.ensure_dirs()?;
-        let mut manifest = match self.load_current()? {
-            Some(manifest) => manifest,
-            None => return Ok(false),
-        };
-        let Some(entry) = manifest
-            .append_only_segments
-            .iter_mut()
-            .find(|entry| entry.collection == collection && entry.segment_id == segment_id)
-        else {
+        let Some(mut manifest) = self.load_current()? else {
             return Ok(false);
         };
-        if entry.state == AppendOnlySegmentState::PendingDrop {
-            return Ok(true);
+        let Some(index) = find_segment_index(&manifest, collection, segment_id) else {
+            return Ok(false);
+        };
+        let entry = &mut manifest.append_only_segments[index];
+        if entry.state != AppendOnlySegmentState::PendingDrop {
+            entry.state = AppendOnlySegmentState::PendingDrop;
+            manifest.generation += 1;
+            self.publish(&manifest)?;
         }
-        entry.state = AppendOnlySegmentState::PendingDrop;
-        manifest.generation += 1;
-        self.publish(&manifest)?;
         Ok(true)
     }
 
@@ -154,15 +145,10 @@ impl<V: Vfs> OperationalManifest<V> {
         segment_id: u64,
     ) -> io::Result<bool> {
         self.ensure_dirs()?;
-        let mut manifest = match self.load_current()? {
-            Some(manifest) => manifest,
-            None => return Ok(false),
+        let Some(mut manifest) = self.load_current()? else {
+            return Ok(false);
         };
-        let Some(index) = manifest
-            .append_only_segments
-            .iter()
-            .position(|entry| entry.collection == collection && entry.segment_id == segment_id)
-        else {
+        let Some(mut index) = find_segment_index(&manifest, collection, segment_id) else {
             return Ok(false);
         };
         if manifest.append_only_segments[index].state != AppendOnlySegmentState::PendingDrop {
@@ -170,14 +156,11 @@ impl<V: Vfs> OperationalManifest<V> {
             manifest.generation += 1;
             self.publish(&manifest)?;
             manifest = self.load_current()?.unwrap_or_else(empty_manifest);
+            let Some(refreshed) = find_segment_index(&manifest, collection, segment_id) else {
+                return Ok(false);
+            };
+            index = refreshed;
         }
-        let Some(index) = manifest
-            .append_only_segments
-            .iter()
-            .position(|entry| entry.collection == collection && entry.segment_id == segment_id)
-        else {
-            return Ok(false);
-        };
         self.remove_append_only_segment_file(&manifest.append_only_segments[index])?;
         self.vfs.sync_dir(&self.append_only_segments_dir())?;
         let entry = manifest.append_only_segments.remove(index);
@@ -229,14 +212,9 @@ impl<V: Vfs> OperationalManifest<V> {
         let mut selected = Vec::new();
         let mut changed = false;
         for entry in &mut manifest.append_only_segments {
-            let eligible = entry.state == AppendOnlySegmentState::PendingDrop
-                || cutoffs
-                    .get(&entry.collection)
-                    .is_some_and(|(cutoff, column)| {
-                        entry.retention_timestamp_column.as_ref() == Some(column)
-                            && entry.retention_max_ms.is_some_and(|max| max < *cutoff)
-                    });
-            if !eligible {
+            if entry.state != AppendOnlySegmentState::PendingDrop
+                && !matches_retention_cutoff(entry, cutoffs)
+            {
                 continue;
             }
             if entry.state == AppendOnlySegmentState::Active {
@@ -255,33 +233,19 @@ impl<V: Vfs> OperationalManifest<V> {
             manifest.generation += 1;
             self.publish(manifest)?;
         }
-        let mut selected_set: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
-        for (collection, segment_id) in &selected {
-            selected_set
-                .entry(collection)
-                .or_default()
-                .insert(*segment_id);
-        }
-        let is_selected = |entry: &AppendOnlySegmentManifestEntry| {
-            selected_set
-                .get(entry.collection.as_str())
-                .is_some_and(|ids| ids.contains(&entry.segment_id))
-        };
+        let selected_set: BTreeSet<(&str, u64)> =
+            selected.iter().map(|(c, id)| (c.as_str(), *id)).collect();
+        let mut removed = Vec::new();
         for entry in &manifest.append_only_segments {
-            if is_selected(entry) {
+            if selected_set.contains(&(entry.collection.as_str(), entry.segment_id)) {
                 self.remove_append_only_segment_file(entry)?;
+                removed.push(entry.clone());
             }
         }
         self.vfs.sync_dir(&self.append_only_segments_dir())?;
-        let removed = manifest
-            .append_only_segments
-            .iter()
-            .filter(|entry| is_selected(entry))
-            .cloned()
-            .collect::<Vec<_>>();
         manifest
             .append_only_segments
-            .retain(|entry| !is_selected(entry));
+            .retain(|e| !selected_set.contains(&(e.collection.as_str(), e.segment_id)));
         for entry in &removed {
             record_retired_append_only_segment(manifest, entry);
         }
@@ -424,17 +388,9 @@ impl<V: Vfs> OperationalManifest<V> {
         Ok(manifest
             .append_only_segments
             .iter()
-            .filter(|segment| segment.state == AppendOnlySegmentState::Active)
-            .filter(|segment| {
-                cutoffs
-                    .get(&segment.collection)
-                    .is_some_and(|(cutoff, column)| {
-                        segment.retention_timestamp_column.as_ref() == Some(column)
-                            && segment.retention_max_ms.is_some_and(|max| max < *cutoff)
-                    })
-            })
+            .filter(|s| s.state == AppendOnlySegmentState::Active && matches_retention_cutoff(s, cutoffs))
             .take(limit)
-            .map(|segment| (segment.collection.clone(), segment.segment_id))
+            .map(|s| (s.collection.clone(), s.segment_id))
             .collect())
     }
 
@@ -464,6 +420,23 @@ impl<V: Vfs> OperationalManifest<V> {
             .map(|manifest| next_append_only_segment_id(&manifest, collection))
             .unwrap_or(1))
     }
+}
+
+fn find_segment_index(manifest: &Manifest, collection: &str, segment_id: u64) -> Option<usize> {
+    manifest
+        .append_only_segments
+        .iter()
+        .position(|entry| entry.collection == collection && entry.segment_id == segment_id)
+}
+
+fn matches_retention_cutoff(
+    entry: &AppendOnlySegmentManifestEntry,
+    cutoffs: &BTreeMap<String, (i64, String)>,
+) -> bool {
+    cutoffs.get(&entry.collection).is_some_and(|(cutoff, column)| {
+        entry.retention_timestamp_column.as_ref() == Some(column)
+            && entry.retention_max_ms.is_some_and(|max| max < *cutoff)
+    })
 }
 
 pub(super) fn next_unverified_from_manifest(

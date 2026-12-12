@@ -22,30 +22,8 @@ impl ServerlessHydrationRequest {
     }
 
     pub fn validate_payload(&self, payload: &[u8]) -> RdbFileResult<()> {
-        if payload.len() as u64 != self.bytes {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "serverless hydration range {} has {} bytes, expected {}",
-                self.relative_path.display(),
-                payload.len(),
-                self.bytes
-            )));
-        }
-        let computed_crc = crc32(payload);
-        if computed_crc != self.checksum {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "serverless hydration range {} checksum mismatch: stored {:#010x}, computed {computed_crc:#010x}",
-                self.relative_path.display(),
-                self.checksum
-            )));
-        }
-        let computed_hash = ServerlessContentHash::from_bytes(payload);
-        if !self.content_hash.is_zero() && computed_hash != self.content_hash {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "serverless hydration range {} content hash mismatch",
-                self.relative_path.display()
-            )));
-        }
-        Ok(())
+        let label = format!("serverless hydration range {}", self.relative_path.display());
+        validate_payload_integrity(&label, payload, self.bytes, self.checksum, self.content_hash, true)
     }
 }
 
@@ -72,21 +50,25 @@ pub struct ServerlessHydratedRange {
 }
 
 impl ServerlessFilePlan {
-    pub fn hydrate_local_plan(
+    fn hydrate_plan_with(
         &self,
         plan: &ServerlessHydrationPlan,
+        mut fetch: impl FnMut(&ServerlessHydrationRequest) -> RdbFileResult<ServerlessHydratedRange>,
     ) -> RdbFileResult<Vec<ServerlessHydratedRange>> {
         if plan.generation != self.generation {
-            return Err(RdbFileError::InvalidOperation(format!(
+            return Err(invalid(format!(
                 "hydration plan generation {} does not match file plan generation {}",
                 plan.generation, self.generation
             )));
         }
-        let mut hydrated = Vec::with_capacity(plan.requests.len());
-        for request in &plan.requests {
-            hydrated.push(self.hydrate_local_request(request)?);
-        }
-        Ok(hydrated)
+        plan.requests.iter().map(&mut fetch).collect()
+    }
+
+    pub fn hydrate_local_plan(
+        &self,
+        plan: &ServerlessHydrationPlan,
+    ) -> RdbFileResult<Vec<ServerlessHydratedRange>> {
+        self.hydrate_plan_with(plan, |r| self.hydrate_local_request(r))
     }
 
     pub fn hydrate_local_plan_cached(
@@ -94,51 +76,35 @@ impl ServerlessFilePlan {
         plan: &ServerlessHydrationPlan,
         cache: &ServerlessLocalCache,
     ) -> RdbFileResult<Vec<ServerlessHydratedRange>> {
-        if plan.generation != self.generation {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "hydration plan generation {} does not match file plan generation {}",
-                plan.generation, self.generation
-            )));
-        }
-        let mut hydrated = Vec::with_capacity(plan.requests.len());
-        for request in &plan.requests {
-            hydrated.push(self.hydrate_local_request_cached(request, cache)?);
-        }
-        Ok(hydrated)
+        self.hydrate_plan_with(plan, |r| self.hydrate_local_request_cached(r, cache))
     }
 
     pub fn hydrate_local_request(
         &self,
         request: &ServerlessHydrationRequest,
     ) -> RdbFileResult<ServerlessHydratedRange> {
-        validate_hydration_relative_path(&request.relative_path)?;
+        validate_relative_path(&request.relative_path, "serverless hydration path")?;
         let end = request
             .offset
             .checked_add(request.bytes)
-            .ok_or_else(|| RdbFileError::InvalidOperation("hydration range overflow".into()))?;
-        let len = usize::try_from(request.bytes).map_err(|_| {
-            RdbFileError::InvalidOperation("hydration range too large for local memory".into())
-        })?;
-        let path = self.generation_dir().join(&request.relative_path);
-        let mut file = File::open(&path)?;
+            .ok_or_else(|| invalid("hydration range overflow"))?;
+        let len = usize::try_from(request.bytes)
+            .map_err(|_| invalid("hydration range too large for local memory"))?;
+        let mut file = File::open(self.generation_dir().join(&request.relative_path))?;
         let file_len = file.metadata()?.len();
         if end > file_len {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "hydration range {}..{} exceeds pack {} length {}",
+            return Err(invalid(format!(
+                "hydration range {}..{} exceeds pack {} length {file_len}",
                 request.offset,
                 end,
-                request.relative_path.display(),
-                file_len
+                request.relative_path.display()
             )));
         }
         file.seek(SeekFrom::Start(request.offset))?;
         let mut payload = vec![0u8; len];
         file.read_exact(&mut payload)?;
         request.validate_payload(&payload)?;
-        Ok(ServerlessHydratedRange {
-            request: request.clone(),
-            payload,
-        })
+        Ok(ServerlessHydratedRange { request: request.clone(), payload })
     }
 
     pub fn hydrate_local_request_cached(
@@ -147,7 +113,7 @@ impl ServerlessFilePlan {
         cache: &ServerlessLocalCache,
     ) -> RdbFileResult<ServerlessHydratedRange> {
         if cache.generation != self.generation {
-            return Err(RdbFileError::InvalidOperation(format!(
+            return Err(invalid(format!(
                 "serverless cache generation {} does not match file plan generation {}",
                 cache.generation, self.generation
             )));
@@ -175,21 +141,4 @@ impl ServerlessFilePlan {
     ) -> RdbFileResult<Vec<ServerlessHydratedRange>> {
         self.hydrate_local_plan_cached(&index.hot_hydration_plan(), cache)
     }
-}
-
-fn validate_hydration_relative_path(path: &Path) -> RdbFileResult<()> {
-    if path.is_absolute() {
-        return Err(RdbFileError::InvalidOperation(
-            "serverless hydration path must be relative".into(),
-        ));
-    }
-    if path
-        .components()
-        .any(|component| matches!(component, std::path::Component::ParentDir))
-    {
-        return Err(RdbFileError::InvalidOperation(
-            "serverless hydration path must not contain parent components".into(),
-        ));
-    }
-    Ok(())
 }

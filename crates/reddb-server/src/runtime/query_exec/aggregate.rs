@@ -16,7 +16,7 @@ use reddb_engine::query::planning::aggregation::{
     AggregateGroupBinding, AggregateShapeHost,
 };
 use reddb_engine::query::runtime::aggregation::{
-    aggregate_argument_key, array_agg_order_keys, build_aggregate_group_key, sum_f64_to_value,
+    array_agg_order_keys, build_aggregate_group_key, sum_f64_to_value,
     AggregateGroupKey, AggregateHost, CompiledAggPlan, GroupKeyPart, ProjSlot, SlottedAggState,
 };
 pub(crate) use reddb_engine::query::runtime::aggregation::{
@@ -1717,111 +1717,31 @@ mod agg_spill_codec {
         }
     }
 
-    fn family_to_tag(family: CanonicalKeyFamily) -> u8 {
-        match family {
-            CanonicalKeyFamily::Null => 0,
-            CanonicalKeyFamily::Boolean => 1,
-            CanonicalKeyFamily::Integer => 2,
-            CanonicalKeyFamily::BigInt => 3,
-            CanonicalKeyFamily::UnsignedInteger => 4,
-            CanonicalKeyFamily::Float => 5,
-            CanonicalKeyFamily::Text => 6,
-            CanonicalKeyFamily::Blob => 7,
-            CanonicalKeyFamily::Timestamp => 8,
-            CanonicalKeyFamily::Duration => 9,
-            CanonicalKeyFamily::IpAddr => 10,
-            CanonicalKeyFamily::MacAddr => 11,
-            CanonicalKeyFamily::Json => 12,
-            CanonicalKeyFamily::Uuid => 13,
-            CanonicalKeyFamily::NodeRef => 14,
-            CanonicalKeyFamily::EdgeRef => 15,
-            CanonicalKeyFamily::VectorRef => 16,
-            CanonicalKeyFamily::RowRef => 17,
-            CanonicalKeyFamily::Color => 18,
-            CanonicalKeyFamily::Email => 19,
-            CanonicalKeyFamily::Url => 20,
-            CanonicalKeyFamily::Phone => 21,
-            CanonicalKeyFamily::Semver => 22,
-            CanonicalKeyFamily::Cidr => 23,
-            CanonicalKeyFamily::Date => 24,
-            CanonicalKeyFamily::Time => 25,
-            CanonicalKeyFamily::Decimal => 26,
-            CanonicalKeyFamily::EnumValue => 27,
-            CanonicalKeyFamily::TimestampMs => 28,
-            CanonicalKeyFamily::Ipv4 => 29,
-            CanonicalKeyFamily::Ipv6 => 30,
-            CanonicalKeyFamily::Subnet => 31,
-            CanonicalKeyFamily::Port => 32,
-            CanonicalKeyFamily::Latitude => 33,
-            CanonicalKeyFamily::Longitude => 34,
-            CanonicalKeyFamily::GeoPoint => 35,
-            CanonicalKeyFamily::Country2 => 36,
-            CanonicalKeyFamily::Country3 => 37,
-            CanonicalKeyFamily::Lang2 => 38,
-            CanonicalKeyFamily::Lang5 => 39,
-            CanonicalKeyFamily::Currency => 40,
-            CanonicalKeyFamily::ColorAlpha => 41,
-            CanonicalKeyFamily::KeyRef => 42,
-            CanonicalKeyFamily::DocRef => 43,
-            CanonicalKeyFamily::TableRef => 44,
-            CanonicalKeyFamily::PageRef => 45,
-            CanonicalKeyFamily::Password => 46,
-        }
+    macro_rules! canonical_family_tags {
+        ($($tag:literal => $variant:ident),* $(,)?) => {
+            fn family_to_tag(family: CanonicalKeyFamily) -> u8 {
+                match family { $(CanonicalKeyFamily::$variant => $tag),* }
+            }
+            fn tag_to_family(tag: u8) -> Result<CanonicalKeyFamily, SpillError> {
+                match tag {
+                    $($tag => Ok(CanonicalKeyFamily::$variant),)*
+                    other => Err(SpillError::Codec(format!("unknown canonical key family tag {other}"))),
+                }
+            }
+        };
     }
 
-    fn tag_to_family(tag: u8) -> Result<CanonicalKeyFamily, SpillError> {
-        match tag {
-            0 => Ok(CanonicalKeyFamily::Null),
-            1 => Ok(CanonicalKeyFamily::Boolean),
-            2 => Ok(CanonicalKeyFamily::Integer),
-            3 => Ok(CanonicalKeyFamily::BigInt),
-            4 => Ok(CanonicalKeyFamily::UnsignedInteger),
-            5 => Ok(CanonicalKeyFamily::Float),
-            6 => Ok(CanonicalKeyFamily::Text),
-            7 => Ok(CanonicalKeyFamily::Blob),
-            8 => Ok(CanonicalKeyFamily::Timestamp),
-            9 => Ok(CanonicalKeyFamily::Duration),
-            10 => Ok(CanonicalKeyFamily::IpAddr),
-            11 => Ok(CanonicalKeyFamily::MacAddr),
-            12 => Ok(CanonicalKeyFamily::Json),
-            13 => Ok(CanonicalKeyFamily::Uuid),
-            14 => Ok(CanonicalKeyFamily::NodeRef),
-            15 => Ok(CanonicalKeyFamily::EdgeRef),
-            16 => Ok(CanonicalKeyFamily::VectorRef),
-            17 => Ok(CanonicalKeyFamily::RowRef),
-            18 => Ok(CanonicalKeyFamily::Color),
-            19 => Ok(CanonicalKeyFamily::Email),
-            20 => Ok(CanonicalKeyFamily::Url),
-            21 => Ok(CanonicalKeyFamily::Phone),
-            22 => Ok(CanonicalKeyFamily::Semver),
-            23 => Ok(CanonicalKeyFamily::Cidr),
-            24 => Ok(CanonicalKeyFamily::Date),
-            25 => Ok(CanonicalKeyFamily::Time),
-            26 => Ok(CanonicalKeyFamily::Decimal),
-            27 => Ok(CanonicalKeyFamily::EnumValue),
-            28 => Ok(CanonicalKeyFamily::TimestampMs),
-            29 => Ok(CanonicalKeyFamily::Ipv4),
-            30 => Ok(CanonicalKeyFamily::Ipv6),
-            31 => Ok(CanonicalKeyFamily::Subnet),
-            32 => Ok(CanonicalKeyFamily::Port),
-            33 => Ok(CanonicalKeyFamily::Latitude),
-            34 => Ok(CanonicalKeyFamily::Longitude),
-            35 => Ok(CanonicalKeyFamily::GeoPoint),
-            36 => Ok(CanonicalKeyFamily::Country2),
-            37 => Ok(CanonicalKeyFamily::Country3),
-            38 => Ok(CanonicalKeyFamily::Lang2),
-            39 => Ok(CanonicalKeyFamily::Lang5),
-            40 => Ok(CanonicalKeyFamily::Currency),
-            41 => Ok(CanonicalKeyFamily::ColorAlpha),
-            42 => Ok(CanonicalKeyFamily::KeyRef),
-            43 => Ok(CanonicalKeyFamily::DocRef),
-            44 => Ok(CanonicalKeyFamily::TableRef),
-            45 => Ok(CanonicalKeyFamily::PageRef),
-            46 => Ok(CanonicalKeyFamily::Password),
-            other => Err(SpillError::Codec(format!(
-                "unknown canonical key family tag {other}"
-            ))),
-        }
+    canonical_family_tags! {
+        0 => Null, 1 => Boolean, 2 => Integer, 3 => BigInt, 4 => UnsignedInteger,
+        5 => Float, 6 => Text, 7 => Blob, 8 => Timestamp, 9 => Duration,
+        10 => IpAddr, 11 => MacAddr, 12 => Json, 13 => Uuid, 14 => NodeRef,
+        15 => EdgeRef, 16 => VectorRef, 17 => RowRef, 18 => Color, 19 => Email,
+        20 => Url, 21 => Phone, 22 => Semver, 23 => Cidr, 24 => Date,
+        25 => Time, 26 => Decimal, 27 => EnumValue, 28 => TimestampMs, 29 => Ipv4,
+        30 => Ipv6, 31 => Subnet, 32 => Port, 33 => Latitude, 34 => Longitude,
+        35 => GeoPoint, 36 => Country2, 37 => Country3, 38 => Lang2, 39 => Lang5,
+        40 => Currency, 41 => ColorAlpha, 42 => KeyRef, 43 => DocRef, 44 => TableRef,
+        45 => PageRef, 46 => Password,
     }
 
     fn w_canonical_key<W: Write>(w: &mut W, key: &CanonicalKey) -> Result<usize, SpillError> {
@@ -2004,223 +1924,98 @@ mod agg_spill_codec {
 
     // ── compound helpers: Vec<T> ─────────────────────────────────────────────
 
-    fn w_vec_f64<W: Write>(w: &mut W, v: &[f64]) -> std::io::Result<usize> {
-        w.write_all(&(v.len() as u32).to_le_bytes())?;
-        let mut t = 4;
-        for &f in v {
-            t += w_f64(w, f)?;
-        }
-        Ok(t)
-    }
-    fn r_vec_f64<R: Read>(r: &mut R, budget: &mut SpillDecodeBudget) -> std::io::Result<Vec<f64>> {
-        let n = r_len(r)?;
-        budget.charge_elements::<f64>(n)?;
-        let mut v = Vec::with_capacity(n);
-        for _ in 0..n {
-            v.push(r_f64(r)?);
-        }
-        Ok(v)
-    }
-    fn w_vec_u64<W: Write>(w: &mut W, v: &[u64]) -> std::io::Result<usize> {
-        w.write_all(&(v.len() as u32).to_le_bytes())?;
-        let mut t = 4;
-        for &n in v {
-            t += w_u64(w, n)?;
-        }
-        Ok(t)
-    }
-    fn r_vec_u64<R: Read>(r: &mut R, budget: &mut SpillDecodeBudget) -> std::io::Result<Vec<u64>> {
-        let n = r_len(r)?;
-        budget.charge_elements::<u64>(n)?;
-        let mut v = Vec::with_capacity(n);
-        for _ in 0..n {
-            v.push(r_u64(r)?);
-        }
-        Ok(v)
-    }
-    fn w_vec_option_val<W: Write>(w: &mut W, v: &[Option<Value>]) -> std::io::Result<usize> {
-        w.write_all(&(v.len() as u32).to_le_bytes())?;
-        let mut t = 4;
-        for opt in v {
-            match opt {
-                None => {
-                    w.write_all(&[0u8])?;
-                    t += 1;
-                }
-                Some(val) => {
-                    w.write_all(&[1u8])?;
-                    t += 1 + w_val(w, val)?;
-                }
-            }
-        }
-        Ok(t)
-    }
-    fn r_vec_option_val<R: Read>(
-        r: &mut R,
-        budget: &mut SpillDecodeBudget,
-    ) -> std::io::Result<Vec<Option<Value>>> {
-        let n = r_len(r)?;
-        budget.charge_elements::<Option<Value>>(n)?;
-        let mut v = Vec::with_capacity(n);
-        for _ in 0..n {
-            let tag = r_u8(r)?;
-            v.push(if tag == 0 {
-                None
-            } else {
-                Some(r_val(r, budget)?)
-            });
-        }
-        Ok(v)
-    }
-    fn w_vec_val<W: Write>(w: &mut W, v: &[Value]) -> std::io::Result<usize> {
-        w.write_all(&(v.len() as u32).to_le_bytes())?;
-        let mut t = 4;
-        for val in v {
-            t += w_val(w, val)?;
-        }
-        Ok(t)
-    }
-    fn r_vec_val<R: Read>(
-        r: &mut R,
-        budget: &mut SpillDecodeBudget,
-    ) -> std::io::Result<Vec<Value>> {
-        let n = r_len(r)?;
-        budget.charge_elements::<Value>(n)?;
-        let mut v = Vec::with_capacity(n);
-        for _ in 0..n {
-            v.push(r_val(r, budget)?);
-        }
-        Ok(v)
-    }
-    fn w_vec_vec_f64<W: Write>(w: &mut W, v: &[Vec<f64>]) -> std::io::Result<usize> {
-        w.write_all(&(v.len() as u32).to_le_bytes())?;
-        let mut t = 4;
-        for inner in v {
-            t += w_vec_f64(w, inner)?;
-        }
-        Ok(t)
-    }
-    fn r_vec_vec_f64<R: Read>(
-        r: &mut R,
-        budget: &mut SpillDecodeBudget,
-    ) -> std::io::Result<Vec<Vec<f64>>> {
-        let n = r_len(r)?;
-        budget.charge_elements::<Vec<f64>>(n)?;
-        let mut v = Vec::with_capacity(n);
-        for _ in 0..n {
-            v.push(r_vec_f64(r, budget)?);
-        }
-        Ok(v)
-    }
-    fn w_vec_vec_str<W: Write>(w: &mut W, v: &[Vec<String>]) -> std::io::Result<usize> {
-        w.write_all(&(v.len() as u32).to_le_bytes())?;
-        let mut t = 4;
-        for inner in v {
-            w.write_all(&(inner.len() as u32).to_le_bytes())?;
-            t += 4;
-            for s in inner {
-                t += w_str(w, s)?;
-            }
-        }
-        Ok(t)
-    }
-    fn r_vec_vec_str<R: Read>(
-        r: &mut R,
-        budget: &mut SpillDecodeBudget,
-    ) -> std::io::Result<Vec<Vec<String>>> {
-        let n = r_len(r)?;
-        budget.charge_elements::<Vec<String>>(n)?;
-        let mut v = Vec::with_capacity(n);
-        for _ in 0..n {
-            let m = r_len(r)?;
-            budget.charge_elements::<String>(m)?;
-            let mut inner = Vec::with_capacity(m);
-            for _ in 0..m {
-                inner.push(r_str(r, budget)?);
-            }
-            v.push(inner);
-        }
-        Ok(v)
-    }
-    fn w_vec_vec_val<W: Write>(w: &mut W, v: &[Vec<Value>]) -> std::io::Result<usize> {
-        w.write_all(&(v.len() as u32).to_le_bytes())?;
-        let mut t = 4;
-        for inner in v {
-            t += w_vec_val(w, inner)?;
-        }
-        Ok(t)
-    }
-    fn r_vec_vec_val<R: Read>(
-        r: &mut R,
-        budget: &mut SpillDecodeBudget,
-    ) -> std::io::Result<Vec<Vec<Value>>> {
-        let n = r_len(r)?;
-        budget.charge_elements::<Vec<Value>>(n)?;
-        let mut v = Vec::with_capacity(n);
-        for _ in 0..n {
-            v.push(r_vec_val(r, budget)?);
-        }
-        Ok(v)
-    }
-    fn w_vec_option_set_str<W: Write>(
+    #[inline]
+    fn w_vec<W: Write, T>(
         w: &mut W,
-        v: &[Option<HashSet<String>>],
+        v: &[T],
+        mut f: impl FnMut(&mut W, &T) -> std::io::Result<usize>,
     ) -> std::io::Result<usize> {
         w.write_all(&(v.len() as u32).to_le_bytes())?;
         let mut t = 4;
-        for opt in v {
-            match opt {
-                None => {
-                    w.write_all(&[0u8])?;
-                    t += 1;
-                }
-                Some(set) => {
-                    w.write_all(&[1u8])?;
-                    w.write_all(&(set.len() as u32).to_le_bytes())?;
-                    t += 5;
-                    for s in set {
-                        t += w_str(w, s)?;
-                    }
-                }
-            }
+        for item in v {
+            t += f(w, item)?;
         }
         Ok(t)
     }
-    fn r_vec_option_set_str<R: Read>(
+
+    #[inline]
+    fn r_vec<R: Read, T>(
         r: &mut R,
         budget: &mut SpillDecodeBudget,
-    ) -> std::io::Result<Vec<Option<HashSet<String>>>> {
+        mut f: impl FnMut(&mut R, &mut SpillDecodeBudget) -> std::io::Result<T>,
+    ) -> std::io::Result<Vec<T>> {
         let n = r_len(r)?;
-        budget.charge_elements::<Option<HashSet<String>>>(n)?;
+        budget.charge_elements::<T>(n)?;
         let mut v = Vec::with_capacity(n);
         for _ in 0..n {
-            let tag = r_u8(r)?;
-            if tag == 0 {
-                v.push(None);
-            } else {
-                let m = r_len(r)?;
-                // Hash-table buckets/control bytes, conservatively including rounding.
-                let slots = m
-                    .checked_mul(4)
-                    .and_then(|n| n.checked_add(8))
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::OutOfMemory,
-                            "spill decode allocation limit: hash capacity overflow",
-                        )
-                    })?;
-                if m > 0 {
-                    budget.charge_elements::<(String, u64)>(slots)?;
-                }
-                let mut set = HashSet::with_capacity(m);
-                for _ in 0..m {
-                    set.insert(r_str(r, budget)?);
-                }
-                v.push(Some(set));
-            }
+            v.push(f(r, budget)?);
         }
         Ok(v)
     }
+
+    fn w_opt_val<W: Write>(w: &mut W, opt: &Option<Value>) -> std::io::Result<usize> {
+        match opt {
+            None => {
+                w.write_all(&[0u8])?;
+                Ok(1)
+            }
+            Some(val) => {
+                w.write_all(&[1u8])?;
+                Ok(1 + w_val(w, val)?)
+            }
+        }
+    }
+
+    fn r_opt_val<R: Read>(r: &mut R, budget: &mut SpillDecodeBudget) -> std::io::Result<Option<Value>> {
+        Ok(if r_u8(r)? == 0 { None } else { Some(r_val(r, budget)?) })
+    }
+
+    fn w_opt_set_str<W: Write>(w: &mut W, opt: &Option<HashSet<String>>) -> std::io::Result<usize> {
+        match opt {
+            None => {
+                w.write_all(&[0u8])?;
+                Ok(1)
+            }
+            Some(set) => {
+                w.write_all(&[1u8])?;
+                w.write_all(&(set.len() as u32).to_le_bytes())?;
+                let mut t = 5;
+                for s in set {
+                    t += w_str(w, s)?;
+                }
+                Ok(t)
+            }
+        }
+    }
+
+    fn r_opt_set_str<R: Read>(
+        r: &mut R,
+        budget: &mut SpillDecodeBudget,
+    ) -> std::io::Result<Option<HashSet<String>>> {
+        if r_u8(r)? == 0 {
+            return Ok(None);
+        }
+        let m = r_len(r)?;
+        // Hash-table buckets/control bytes, conservatively including rounding.
+        let slots = m
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(8))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    "spill decode allocation limit: hash capacity overflow",
+                )
+            })?;
+        if m > 0 {
+            budget.charge_elements::<(String, u64)>(slots)?;
+        }
+        let mut set = HashSet::with_capacity(m);
+        for _ in 0..m {
+            set.insert(r_str(r, budget)?);
+        }
+        Ok(Some(set))
+    }
+
     fn r_len<R: Read>(r: &mut R) -> std::io::Result<usize> {
         let mut nb = [0u8; 4];
         r.read_exact(&mut nb)?;
@@ -2367,21 +2162,21 @@ mod agg_spill_codec {
     impl SpillCodec for AggregateGroup {
         fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
             let mut t = 0;
-            t += w_vec_val(w, &self.group_values).map_err(SpillError::Io)?;
+            t += w_vec(w, &self.group_values, |w, v| w_val(w, v)).map_err(SpillError::Io)?;
             let s = &self.state;
             t += w_u64(w, s.count).map_err(SpillError::Io)?;
-            t += w_vec_f64(w, &s.sums).map_err(SpillError::Io)?;
-            t += w_vec_u64(w, &s.sum_agg_counts).map_err(SpillError::Io)?;
-            t += w_vec_f64(w, &s.sum_squares).map_err(SpillError::Io)?;
-            t += w_vec_u64(w, &s.count_only).map_err(SpillError::Io)?;
-            t += w_vec_option_val(w, &s.mins).map_err(SpillError::Io)?;
-            t += w_vec_option_val(w, &s.maxs).map_err(SpillError::Io)?;
-            t += w_vec_vec_f64(w, &s.all_values).map_err(SpillError::Io)?;
-            t += w_vec_vec_str(w, &s.concat_values).map_err(SpillError::Io)?;
-            t += w_vec_option_val(w, &s.first_values).map_err(SpillError::Io)?;
-            t += w_vec_option_val(w, &s.last_values).map_err(SpillError::Io)?;
-            t += w_vec_vec_val(w, &s.array_values).map_err(SpillError::Io)?;
-            t += w_vec_option_set_str(w, &s.distinct_sets).map_err(SpillError::Io)?;
+            t += w_vec(w, &s.sums, |w, &f| w_f64(w, f)).map_err(SpillError::Io)?;
+            t += w_vec(w, &s.sum_agg_counts, |w, &n| w_u64(w, n)).map_err(SpillError::Io)?;
+            t += w_vec(w, &s.sum_squares, |w, &f| w_f64(w, f)).map_err(SpillError::Io)?;
+            t += w_vec(w, &s.count_only, |w, &n| w_u64(w, n)).map_err(SpillError::Io)?;
+            t += w_vec(w, &s.mins, w_opt_val).map_err(SpillError::Io)?;
+            t += w_vec(w, &s.maxs, w_opt_val).map_err(SpillError::Io)?;
+            t += w_vec(w, &s.all_values, |w, inner| w_vec(w, inner, |w, &f| w_f64(w, f))).map_err(SpillError::Io)?;
+            t += w_vec(w, &s.concat_values, |w, inner| w_vec(w, inner, |w, s| w_str(w, s))).map_err(SpillError::Io)?;
+            t += w_vec(w, &s.first_values, w_opt_val).map_err(SpillError::Io)?;
+            t += w_vec(w, &s.last_values, w_opt_val).map_err(SpillError::Io)?;
+            t += w_vec(w, &s.array_values, |w, inner| w_vec(w, inner, |w, v| w_val(w, v))).map_err(SpillError::Io)?;
+            t += w_vec(w, &s.distinct_sets, w_opt_set_str).map_err(SpillError::Io)?;
             t += w_sum_distinct_sets(w, &s.sum_distinct_values)?;
             Ok(t)
         }
@@ -2407,18 +2202,18 @@ mod agg_spill_codec {
                 group_values,
                 state: SlottedAggState {
                     count: r_u64(r).map_err(SpillError::Io)?,
-                    sums: r_vec_f64(r, budget).map_err(SpillError::Io)?,
-                    sum_agg_counts: r_vec_u64(r, budget).map_err(SpillError::Io)?,
-                    sum_squares: r_vec_f64(r, budget).map_err(SpillError::Io)?,
-                    count_only: r_vec_u64(r, budget).map_err(SpillError::Io)?,
-                    mins: r_vec_option_val(r, budget).map_err(SpillError::Io)?,
-                    maxs: r_vec_option_val(r, budget).map_err(SpillError::Io)?,
-                    all_values: r_vec_vec_f64(r, budget).map_err(SpillError::Io)?,
-                    concat_values: r_vec_vec_str(r, budget).map_err(SpillError::Io)?,
-                    first_values: r_vec_option_val(r, budget).map_err(SpillError::Io)?,
-                    last_values: r_vec_option_val(r, budget).map_err(SpillError::Io)?,
-                    array_values: r_vec_vec_val(r, budget).map_err(SpillError::Io)?,
-                    distinct_sets: r_vec_option_set_str(r, budget).map_err(SpillError::Io)?,
+                    sums: r_vec(r, budget, |r, _| r_f64(r)).map_err(SpillError::Io)?,
+                    sum_agg_counts: r_vec(r, budget, |r, _| r_u64(r)).map_err(SpillError::Io)?,
+                    sum_squares: r_vec(r, budget, |r, _| r_f64(r)).map_err(SpillError::Io)?,
+                    count_only: r_vec(r, budget, |r, _| r_u64(r)).map_err(SpillError::Io)?,
+                    mins: r_vec(r, budget, r_opt_val).map_err(SpillError::Io)?,
+                    maxs: r_vec(r, budget, r_opt_val).map_err(SpillError::Io)?,
+                    all_values: r_vec(r, budget, |r, b| r_vec(r, b, |r, _| r_f64(r))).map_err(SpillError::Io)?,
+                    concat_values: r_vec(r, budget, |r, b| r_vec(r, b, |r, b| r_str(r, b))).map_err(SpillError::Io)?,
+                    first_values: r_vec(r, budget, r_opt_val).map_err(SpillError::Io)?,
+                    last_values: r_vec(r, budget, r_opt_val).map_err(SpillError::Io)?,
+                    array_values: r_vec(r, budget, |r, b| r_vec(r, b, |r, b| r_val(r, b))).map_err(SpillError::Io)?,
+                    distinct_sets: r_vec(r, budget, r_opt_set_str).map_err(SpillError::Io)?,
                     sum_distinct_values: r_sum_distinct_sets(r, budget)?,
                 },
             }))
@@ -2812,7 +2607,48 @@ fn try_execute_parallel_single_col_numeric_aggs(
         }
     }
     let output_schema = std::sync::Arc::new(schema_names);
-    let schema_len = output_schema.len();
+    #[inline]
+    fn materialize_fast_record(
+        key: SingleGroupKey,
+        state: &FastNumericGroupState,
+        outputs: &[FastAggOutput],
+        output_slots: &[usize],
+        output_schema: &std::sync::Arc<Vec<std::sync::Arc<str>>>,
+    ) -> UnifiedRecord {
+        let mut group_val = Some(key.into_value());
+        let mut values = vec![Value::Null; output_schema.len()];
+        for (output, &col_idx) in outputs.iter().zip(output_slots.iter()) {
+            values[col_idx] = match output {
+                FastAggOutput::Group { .. } => {
+                    group_val.take().unwrap_or_else(|| values[col_idx].clone())
+                }
+                FastAggOutput::CountStar { .. } => Value::Integer(state.rows as i64),
+                FastAggOutput::Sum { slot, .. } => {
+                    if state.slot_count(*slot) == 0 {
+                        Value::Null
+                    } else {
+                        sum_f64_to_value(state.slot_sum(*slot))
+                    }
+                }
+                FastAggOutput::Avg { slot, .. } => {
+                    let count = state.slot_count(*slot);
+                    if count == 0 {
+                        Value::Null
+                    } else {
+                        Value::Float(state.slot_sum(*slot) / count as f64)
+                    }
+                }
+            };
+        }
+        UnifiedRecord::with_schema(std::sync::Arc::clone(output_schema), values)
+    }
+
+    let make_result = |records: Vec<UnifiedRecord>| UnifiedResult {
+        columns: outputs.iter().map(|o| o.output_name().to_string()).collect(),
+        records,
+        stats: Default::default(),
+        pre_serialized_json: None,
+    };
 
     // Direct single-pass L1/L2-resident fast path for small/medium resident tables
     // (< 65,536 rows): avoids 2-stage radix scatter allocations, OS thread spawning,
@@ -2907,52 +2743,14 @@ fn try_execute_parallel_single_col_numeric_aggs(
                 if let Some(err) = limit_err {
                     return Err(err);
                 }
-                if !bail {
-                    if order_by.is_none() {
-                        let mut records = Vec::with_capacity(map.len());
-                        for (key, state) in map {
-                            let mut group_val = Some(key.into_value());
-                            let mut values = vec![Value::Null; schema_len];
-                            for (output, &col_idx) in outputs.iter().zip(output_slots.iter()) {
-                                values[col_idx] = match output {
-                                    FastAggOutput::Group { .. } => {
-                                        group_val.take().unwrap_or_else(|| values[col_idx].clone())
-                                    }
-                                    FastAggOutput::CountStar { .. } => {
-                                        Value::Integer(state.rows as i64)
-                                    }
-                                    FastAggOutput::Sum { slot, .. } => {
-                                        if state.counts[*slot] == 0 {
-                                            Value::Null
-                                        } else {
-                                            sum_f64_to_value(state.sums[*slot])
-                                        }
-                                    }
-                                    FastAggOutput::Avg { slot, .. } => {
-                                        let count = state.counts[*slot];
-                                        if count == 0 {
-                                            Value::Null
-                                        } else {
-                                            Value::Float(state.sums[*slot] / count as f64)
-                                        }
-                                    }
-                                };
-                            }
-                            records.push(UnifiedRecord::with_schema(
-                                std::sync::Arc::clone(&output_schema),
-                                values,
-                            ));
-                        }
-                        return Ok(Some(UnifiedResult {
-                            columns: outputs
-                                .iter()
-                                .map(|output| output.output_name().to_string())
-                                .collect(),
-                            records,
-                            stats: Default::default(),
-                            pre_serialized_json: None,
-                        }));
-                    }
+                if !bail && order_by.is_none() {
+                    let records = map
+                        .into_iter()
+                        .map(|(k, s)| {
+                            materialize_fast_record(k, &s, &outputs, &output_slots, &output_schema)
+                        })
+                        .collect();
+                    return Ok(Some(make_result(records)));
                 }
             }
         }
@@ -2966,246 +2764,55 @@ fn try_execute_parallel_single_col_numeric_aggs(
         return Ok(None);
     }
 
-    if use_radix && order_by.is_none() {
-        // Maor Kern L1/L2 cache-resident 2-stage radix-partitioned aggregation
-        // with parallel Stage-2 columnar output materialization:
-        // Stage 1: scatter compact entries sequentially into 128 L1-sized partitions.
-        // Stage 2: each worker thread owns a disjoint slice of partitions, aggregates
-        //          in one L1-hot FastHashMap (~18 KiB), and materializes columnar
-        //          UnifiedRecords directly in parallel (zero intermediate Vec copy!).
-        let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
-        let cancel_ref = &cancel;
-        let cancelled_ref = &cancelled_flag;
-        let scattered = manager.scan_fold_parallel_mut(
-            snapshot.as_ref(),
-            RadixScatterAccumulator::new,
-            |local, entity| {
-                if local.unsupported_value {
-                    return;
-                }
-                if cancel_ref.is_active() {
-                    local.scanned = local.scanned.wrapping_add(1);
-                    if (local.scanned & 255) == 0
-                        && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
-                            || cancel_ref.check().is_err())
-                    {
-                        cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
-                        local.unsupported_value = true;
-                        return;
-                    }
-                }
-                let Some(value_cow) = group_accessor.get_value(entity) else {
-                    local.unsupported_value = true;
-                    return;
-                };
-                let Some(key) = SingleGroupKey::from_value(value_cow.as_ref()) else {
-                    local.unsupported_value = true;
-                    return;
-                };
-                let hash = hasher.hash_val(&key);
-                let partition = (hash >> (64 - RADIX_AGG_BITS)) as usize;
-                let mut vals = [0.0f64; INLINE_NUMERIC_SLOTS];
-                let mut valid_mask = 0u8;
-                for output in &outputs {
-                    match output {
-                        FastAggOutput::Sum { slot, accessor, .. }
-                        | FastAggOutput::Avg { slot, accessor, .. } => {
-                            if let Some(v) = accessor.get_value(entity) {
-                                if let Some(num) = super::aggregate_value_to_f64(v.as_ref()) {
-                                    vals[*slot] = num;
-                                    valid_mask |= 1u8 << *slot;
-                                }
-                            }
-                        }
-                        FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
-                    }
-                }
-                local.push(
-                    partition,
-                    RadixAggEntry {
-                        key,
-                        vals,
-                        valid_mask,
-                    },
-                );
-            },
-            |mut a, b| {
-                a.merge(b);
-                a
-            },
-        );
-        if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
-            cancel.check()?;
+    let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
+    let cancel_ref = &cancel;
+    let cancelled_ref = &cancelled_flag;
+    let check_cancel = |scanned: &mut u32| -> bool {
+        if !cancel_ref.is_active() {
+            return false;
         }
-        if scattered.unsupported_value {
-            return Ok(None);
+        *scanned = scanned.wrapping_add(1);
+        if (*scanned & 255) == 0
+            && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                || cancel_ref.check().is_err())
+        {
+            cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+            return true;
         }
-
-        let partitions = scattered.partitions;
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 8);
-        let chunk_size = RADIX_AGG_PARTITIONS.div_ceil(workers);
-        let outputs_ref = &outputs;
-        let output_slots_ref = &output_slots;
-        let output_schema_ref = &output_schema;
-        let mut part_batches: Vec<Vec<UnifiedRecord>> = Vec::with_capacity(workers);
-        let mut total_groups = 0usize;
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for slice in partitions.chunks(chunk_size) {
-                let handle = scope.spawn(move || {
-                    let mut map = crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
-                        512, hasher,
-                    );
-                    let mut out = Vec::new();
-                    for part_chunks in slice {
-                        if cancel_ref.is_active()
-                            && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
-                                || cancel_ref.check().is_err())
-                        {
-                            cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
-                            return out;
-                        }
-                        let total_entries: usize = part_chunks.iter().map(Vec::len).sum();
-                        if total_entries == 0 {
-                            continue;
-                        }
-                        map.clear();
-                        for chunk in part_chunks {
-                            for entry in chunk {
-                                let state = map
-                                    .entry(entry.key.clone())
-                                    .or_insert_with(|| FastNumericGroupState::new(numeric_slots));
-                                state.rows += 1;
-                                let mut mask = entry.valid_mask;
-                                while mask != 0 {
-                                    let slot = mask.trailing_zeros() as usize;
-                                    state.sums[slot] += entry.vals[slot];
-                                    state.counts[slot] += 1;
-                                    mask &= mask - 1;
-                                }
-                            }
-                        }
-                        out.reserve(map.len());
-                        for (key, state) in map.drain() {
-                            let mut group_val = Some(key.into_value());
-                            let mut values = vec![Value::Null; schema_len];
-                            for (output, &col_idx) in
-                                outputs_ref.iter().zip(output_slots_ref.iter())
-                            {
-                                values[col_idx] = match output {
-                                    FastAggOutput::Group { .. } => {
-                                        group_val.take().unwrap_or_else(|| values[col_idx].clone())
-                                    }
-                                    FastAggOutput::CountStar { .. } => {
-                                        Value::Integer(state.rows as i64)
-                                    }
-                                    FastAggOutput::Sum { slot, .. } => {
-                                        if state.counts[*slot] == 0 {
-                                            Value::Null
-                                        } else {
-                                            sum_f64_to_value(state.sums[*slot])
-                                        }
-                                    }
-                                    FastAggOutput::Avg { slot, .. } => {
-                                        let count = state.counts[*slot];
-                                        if count == 0 {
-                                            Value::Null
-                                        } else {
-                                            Value::Float(state.sums[*slot] / count as f64)
-                                        }
-                                    }
-                                };
-                            }
-                            out.push(UnifiedRecord::with_schema(
-                                std::sync::Arc::clone(output_schema_ref),
-                                values,
-                            ));
-                        }
-                    }
-                    out
-                });
-                handles.push(handle);
-            }
-            for handle in handles {
-                if let Ok(part_out) = handle.join() {
-                    total_groups += part_out.len();
-                    part_batches.push(part_out);
-                }
-            }
-        });
-        if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
-            cancel.check()?;
-        }
-
-        crate::runtime::materialization_limit::guard(db, "aggregation", total_groups)?;
-        let mut records = Vec::with_capacity(total_groups);
-        for mut batch in part_batches {
-            records.append(&mut batch);
-        }
-        return Ok(Some(UnifiedResult {
-            columns: outputs
-                .iter()
-                .map(|output| output.output_name().to_string())
-                .collect(),
-            records,
-            stats: Default::default(),
-            pre_serialized_json: None,
-        }));
-    }
+        false
+    };
 
     let mut groups: Vec<(SingleGroupKey, FastNumericGroupState)> = if use_radix {
-        // Maor Kern L1/L2 cache-resident radix-partitioned aggregation:
-        // Stage 1 (consume): parallel workers scatter compact entries sequentially
-        // into 256 radix partitions (zero random HashMap probes in DRAM, zero
-        // giant HashMap merge).
-        let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
-        let cancel_ref = &cancel;
-        let cancelled_ref = &cancelled_flag;
+        // Maor Kern L1/L2 cache-resident 2-stage radix-partitioned aggregation.
         let scattered = manager.scan_fold_parallel_mut(
             snapshot.as_ref(),
             RadixScatterAccumulator::new,
             |local, entity| {
-                if local.unsupported_value {
+                if local.unsupported_value || check_cancel(&mut local.scanned) {
+                    local.unsupported_value = true;
                     return;
                 }
-                if cancel_ref.is_active() {
-                    local.scanned = local.scanned.wrapping_add(1);
-                    if (local.scanned & 255) == 0
-                        && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
-                            || cancel_ref.check().is_err())
-                    {
-                        cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
-                        local.unsupported_value = true;
-                        return;
-                    }
-                }
-                let Some(value_cow) = group_accessor.get_value(entity) else {
+                let Some(key) = group_accessor
+                    .get_value(entity)
+                    .and_then(|v| SingleGroupKey::from_value(v.as_ref()))
+                else {
                     local.unsupported_value = true;
                     return;
                 };
-                let Some(key) = SingleGroupKey::from_value(value_cow.as_ref()) else {
-                    local.unsupported_value = true;
-                    return;
-                };
-                let hash = hasher.hash_val(&key);
-                let partition = (hash >> (64 - RADIX_AGG_BITS)) as usize;
+                let partition = (hasher.hash_val(&key) >> (64 - RADIX_AGG_BITS)) as usize;
                 let mut vals = [0.0f64; INLINE_NUMERIC_SLOTS];
                 let mut valid_mask = 0u8;
                 for output in &outputs {
-                    match output {
-                        FastAggOutput::Sum { slot, accessor, .. }
-                        | FastAggOutput::Avg { slot, accessor, .. } => {
-                            if let Some(v) = accessor.get_value(entity) {
-                                if let Some(num) = super::aggregate_value_to_f64(v.as_ref()) {
-                                    vals[*slot] = num;
-                                    valid_mask |= 1u8 << *slot;
-                                }
-                            }
+                    if let FastAggOutput::Sum { slot, accessor, .. }
+                    | FastAggOutput::Avg { slot, accessor, .. } = output
+                    {
+                        if let Some(num) = accessor
+                            .get_value(entity)
+                            .and_then(|v| super::aggregate_value_to_f64(v.as_ref()))
+                        {
+                            vals[*slot] = num;
+                            valid_mask |= 1u8 << *slot;
                         }
-                        FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
                     }
                 }
                 local.push(
@@ -3229,58 +2836,131 @@ fn try_execute_parallel_single_col_numeric_aggs(
             return Ok(None);
         }
 
-        // Stage 2 (finish): aggregate each partition independently in parallel
-        // using a single reusable L1/L2-hot FastHashMap per worker thread.
         let partitions = scattered.partitions;
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .clamp(1, 8);
         let chunk_size = RADIX_AGG_PARTITIONS.div_ceil(workers);
-        let mut results = Vec::new();
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for slice in partitions.chunks(chunk_size) {
-                let handle = scope.spawn(move || {
-                    let mut map = crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
-                        256, hasher,
-                    );
-                    let mut out = Vec::new();
-                    for part_chunks in slice {
-                        if cancel_ref.is_active()
-                            && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
-                                || cancel_ref.check().is_err())
-                        {
-                            cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
-                            return out;
-                        }
-                        let total_entries: usize = part_chunks.iter().map(Vec::len).sum();
-                        if total_entries == 0 {
-                            continue;
-                        }
-                        map.clear();
-                        for chunk in part_chunks {
-                            for entry in chunk {
-                                let state = map
-                                    .entry(entry.key.clone())
-                                    .or_insert_with(|| FastNumericGroupState::new(numeric_slots));
-                                state.rows += 1;
-                                let mut mask = entry.valid_mask;
-                                while mask != 0 {
-                                    let slot = mask.trailing_zeros() as usize;
-                                    state.sums[slot] += entry.vals[slot];
-                                    state.counts[slot] += 1;
-                                    mask &= mask - 1;
+
+        #[inline]
+        fn fold_radix_partition(
+            part_chunks: &[Vec<RadixAggEntry>],
+            map: &mut crate::runtime::fast_hash::FastHashMap<SingleGroupKey, FastNumericGroupState>,
+            numeric_slots: usize,
+        ) -> bool {
+            if part_chunks.iter().all(Vec::is_empty) {
+                return false;
+            }
+            map.clear();
+            for chunk in part_chunks {
+                for entry in chunk {
+                    let state = map
+                        .entry(entry.key.clone())
+                        .or_insert_with(|| FastNumericGroupState::new(numeric_slots));
+                    state.rows += 1;
+                    let mut mask = entry.valid_mask;
+                    while mask != 0 {
+                        let slot = mask.trailing_zeros() as usize;
+                        state.sums[slot] += entry.vals[slot];
+                        state.counts[slot] += 1;
+                        mask &= mask - 1;
+                    }
+                }
+            }
+            true
+        }
+
+        if order_by.is_none() {
+            let outputs_ref = &outputs;
+            let output_slots_ref = &output_slots;
+            let output_schema_ref = &output_schema;
+            let mut part_batches: Vec<Vec<UnifiedRecord>> = Vec::with_capacity(workers);
+            let mut total_groups = 0usize;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = partitions
+                    .chunks(chunk_size)
+                    .map(|slice| {
+                        scope.spawn(move || {
+                            let mut map =
+                                crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
+                                    512, hasher,
+                                );
+                            let mut out = Vec::new();
+                            for part_chunks in slice {
+                                if cancel_ref.is_active()
+                                    && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                                        || cancel_ref.check().is_err())
+                                {
+                                    cancelled_ref
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                    return out;
+                                }
+                                if !fold_radix_partition(part_chunks, &mut map, numeric_slots) {
+                                    continue;
+                                }
+                                out.reserve(map.len());
+                                for (key, state) in map.drain() {
+                                    out.push(materialize_fast_record(
+                                        key,
+                                        &state,
+                                        outputs_ref,
+                                        output_slots_ref,
+                                        output_schema_ref,
+                                    ));
                                 }
                             }
-                        }
-                        out.reserve(map.len());
-                        out.extend(map.drain());
+                            out
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    if let Ok(part_out) = handle.join() {
+                        total_groups += part_out.len();
+                        part_batches.push(part_out);
                     }
-                    out
-                });
-                handles.push(handle);
+                }
+            });
+            if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+                cancel.check()?;
             }
+            crate::runtime::materialization_limit::guard(db, "aggregation", total_groups)?;
+            let mut records = Vec::with_capacity(total_groups);
+            for mut batch in part_batches {
+                records.append(&mut batch);
+            }
+            return Ok(Some(make_result(records)));
+        }
+
+        let mut results = Vec::new();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = partitions
+                .chunks(chunk_size)
+                .map(|slice| {
+                    scope.spawn(move || {
+                        let mut map =
+                            crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
+                                256, hasher,
+                            );
+                        let mut out = Vec::new();
+                        for part_chunks in slice {
+                            if cancel_ref.is_active()
+                                && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                                    || cancel_ref.check().is_err())
+                            {
+                                cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                                return out;
+                            }
+                            if !fold_radix_partition(part_chunks, &mut map, numeric_slots) {
+                                continue;
+                            }
+                            out.reserve(map.len());
+                            out.extend(map.drain());
+                        }
+                        out
+                    })
+                })
+                .collect();
             for handle in handles {
                 if let Ok(mut part_out) = handle.join() {
                     results.append(&mut part_out);
@@ -3292,9 +2972,6 @@ fn try_execute_parallel_single_col_numeric_aggs(
         }
         results
     } else {
-        let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
-        let cancel_ref = &cancel;
-        let cancelled_ref = &cancelled_flag;
         let acc = manager.scan_fold_parallel_mut(
             snapshot.as_ref(),
             || FastNumericGroupAccumulator {
@@ -3303,25 +2980,14 @@ fn try_execute_parallel_single_col_numeric_aggs(
                 scanned: 0,
             },
             |local, entity| {
-                if local.unsupported_value {
-                    return;
-                }
-                if cancel_ref.is_active() {
-                    local.scanned = local.scanned.wrapping_add(1);
-                    if (local.scanned & 255) == 0
-                        && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
-                            || cancel_ref.check().is_err())
-                    {
-                        cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
-                        local.unsupported_value = true;
-                        return;
-                    }
-                }
-                let Some(value_cow) = group_accessor.get_value(entity) else {
+                if local.unsupported_value || check_cancel(&mut local.scanned) {
                     local.unsupported_value = true;
                     return;
-                };
-                let Some(key) = SingleGroupKey::from_value(value_cow.as_ref()) else {
+                }
+                let Some(key) = group_accessor
+                    .get_value(entity)
+                    .and_then(|v| SingleGroupKey::from_value(v.as_ref()))
+                else {
                     local.unsupported_value = true;
                     return;
                 };
@@ -3332,18 +2998,15 @@ fn try_execute_parallel_single_col_numeric_aggs(
                 group.rows += 1;
 
                 for output in &outputs {
-                    match output {
-                        FastAggOutput::Sum { slot, accessor, .. }
-                        | FastAggOutput::Avg { slot, accessor, .. } => {
-                            let Some(value) = accessor.get_value(entity) else {
-                                continue;
-                            };
-                            let Some(num) = super::aggregate_value_to_f64(value.as_ref()) else {
-                                continue;
-                            };
+                    if let FastAggOutput::Sum { slot, accessor, .. }
+                    | FastAggOutput::Avg { slot, accessor, .. } = output
+                    {
+                        if let Some(num) = accessor
+                            .get_value(entity)
+                            .and_then(|v| super::aggregate_value_to_f64(v.as_ref()))
+                        {
                             group.add_slot(*slot, num);
                         }
-                        FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
                     }
                 }
             },
@@ -3363,7 +3026,6 @@ fn try_execute_parallel_single_col_numeric_aggs(
         if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
             cancel.check()?;
         }
-
         if acc.unsupported_value {
             return Ok(None);
         }
@@ -3373,61 +3035,17 @@ fn try_execute_parallel_single_col_numeric_aggs(
     if let Some((ascending, nulls_first)) = order_by {
         groups.sort_by(|(left, _), (right, _)| {
             let ord = compare_single_group_key(left, right, nulls_first);
-            if ascending {
-                ord
-            } else {
-                ord.reverse()
-            }
+            if ascending { ord } else { ord.reverse() }
         });
     }
 
-    // Issue #769 — same materialization ceiling as the generic path,
-    // enforced on the parallel single-column fast path before we
-    // project the per-group records.
     crate::runtime::materialization_limit::guard(db, "aggregation", groups.len())?;
 
-    let mut records = Vec::with_capacity(groups.len().max(1));
-    for (key, state) in groups {
-        let mut group_value = Some(key.into_value());
-        let mut values = vec![Value::Null; schema_len];
-        for (output, &col_idx) in outputs.iter().zip(output_slots.iter()) {
-            values[col_idx] = match output {
-                FastAggOutput::Group { .. } => group_value
-                    .take()
-                    .unwrap_or_else(|| values[col_idx].clone()),
-                FastAggOutput::CountStar { .. } => Value::Integer(state.rows as i64),
-                FastAggOutput::Sum { slot, .. } => {
-                    if state.slot_count(*slot) == 0 {
-                        Value::Null
-                    } else {
-                        sum_f64_to_value(state.slot_sum(*slot))
-                    }
-                }
-                FastAggOutput::Avg { slot, .. } => {
-                    let count = state.slot_count(*slot);
-                    if count == 0 {
-                        Value::Null
-                    } else {
-                        Value::Float(state.slot_sum(*slot) / count as f64)
-                    }
-                }
-            };
-        }
-        records.push(UnifiedRecord::with_schema(
-            std::sync::Arc::clone(&output_schema),
-            values,
-        ));
-    }
-
-    Ok(Some(UnifiedResult {
-        columns: outputs
-            .iter()
-            .map(|output| output.output_name().to_string())
-            .collect(),
-        records,
-        stats: Default::default(),
-        pre_serialized_json: None,
-    }))
+    let records = groups
+        .into_iter()
+        .map(|(k, s)| materialize_fast_record(k, &s, &outputs, &output_slots, &output_schema))
+        .collect();
+    Ok(Some(make_result(records)))
 }
 
 fn projection_matches_group_col(projection: &Projection, group_col: &str) -> bool {
@@ -3628,48 +3246,28 @@ mod parallel_group_by_tests {
     use reddb_types::Value;
 
     fn mk_runtime() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory())
-            .expect("in-memory runtime should open")
+        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
     }
 
     fn seed_cities(rt: &RedDBRuntime, total: usize, cities: &[&str]) {
-        rt.execute_query("CREATE TABLE users (id INT, name TEXT, city TEXT, age INT)")
-            .unwrap();
+        rt.execute_query("CREATE TABLE users (id INT, name TEXT, city TEXT, age INT)").unwrap();
         for i in 0..total {
             let city = cities[i % cities.len()];
-            rt.execute_query(&format!(
-                "INSERT INTO users (id, name, city, age) VALUES ({i}, 'u{i}', '{city}', {})",
-                20 + (i % 40)
-            ))
-            .unwrap();
+            rt.execute_query(&format!("INSERT INTO users (id, name, city, age) VALUES ({i}, 'u{i}', '{city}', {})", 20 + (i % 40))).unwrap();
         }
     }
 
     fn count_by_city(rt: &RedDBRuntime) -> Vec<(String, u64)> {
-        let r = rt
-            .execute_query("SELECT city, COUNT(*) FROM users GROUP BY city")
-            .expect("group by ok");
-        let mut out: Vec<(String, u64)> = r
-            .result
-            .records
-            .iter()
-            .filter_map(|rec| {
-                let city = match rec.get("city")? {
-                    reddb_types::Value::Text(s) => s.to_string(),
-                    _ => return None,
-                };
-                let count = match rec
-                    .get("COUNT")
-                    .or_else(|| rec.get("COUNT(*)"))
-                    .or_else(|| rec.get("count"))?
-                {
-                    reddb_types::Value::UnsignedInteger(n) => *n,
-                    reddb_types::Value::Integer(n) => *n as u64,
-                    _ => return None,
-                };
-                Some((city, count))
-            })
-            .collect();
+        let r = rt.execute_query("SELECT city, COUNT(*) FROM users GROUP BY city").expect("group by ok");
+        let mut out: Vec<_> = r.result.records.iter().filter_map(|rec| {
+            let Value::Text(city) = rec.get("city")? else { return None };
+            let cnt = match rec.get("COUNT").or_else(|| rec.get("COUNT(*)")).or_else(|| rec.get("count"))? {
+                Value::UnsignedInteger(n) => *n,
+                Value::Integer(n) => *n as u64,
+                _ => return None,
+            };
+            Some((city.to_string(), cnt))
+        }).collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
@@ -3689,9 +3287,7 @@ mod parallel_group_by_tests {
         seed_cities(&rt, 300, &["NYC", "LA", "CHI"]);
         let counts = count_by_city(&rt);
         assert_eq!(counts.len(), 3);
-        for (_, n) in &counts {
-            assert_eq!(*n, 100, "each city should have 100 rows (got {n})");
-        }
+        assert!(counts.iter().all(|(_, n)| *n == 100));
     }
 
     #[test]
@@ -3700,105 +3296,55 @@ mod parallel_group_by_tests {
         seed_cities(&rt, 1000, &["A", "B", "C", "D", "E"]);
         let counts = count_by_city(&rt);
         assert_eq!(counts.len(), 5);
-        for (_, n) in &counts {
-            assert_eq!(*n, 200);
-        }
+        assert!(counts.iter().all(|(_, n)| *n == 200));
     }
 
     #[test]
     fn single_col_count_single_group() {
         let rt = mk_runtime();
         seed_cities(&rt, 50, &["NYC"]);
-        let counts = count_by_city(&rt);
-        assert_eq!(counts, vec![("NYC".to_string(), 50)]);
+        assert_eq!(count_by_city(&rt), vec![("NYC".to_string(), 50)]);
     }
 
     #[test]
     fn single_col_count_avg_sum_ordered_by_group_col() {
         let rt = mk_runtime();
-        rt.execute_query("CREATE TABLE users (id INT, city TEXT, age INT, score INT)")
-            .unwrap();
-        rt.execute_query("INSERT INTO users (id, city, age, score) VALUES (1, 'NYC', 20, 10)")
-            .unwrap();
-        rt.execute_query("INSERT INTO users (id, city, age, score) VALUES (2, 'LA', 40, 5)")
-            .unwrap();
-        rt.execute_query("INSERT INTO users (id, city, age, score) VALUES (3, 'NYC', 30, 30)")
-            .unwrap();
-        rt.execute_query("INSERT INTO users (id, city, age, score) VALUES (4, 'LA', 20, 15)")
-            .unwrap();
-
-        let r = rt
-            .execute_query(
-                "SELECT city, COUNT(*) AS cnt, AVG(age) AS avg_age, SUM(score) AS sum_score \
-                 FROM users GROUP BY city ORDER BY city",
-            )
-            .expect("aggregate group fast path should return results");
-        assert_eq!(
-            r.result.columns,
-            vec!["city", "cnt", "avg_age", "sum_score"]
-        );
+        for sql in [
+            "CREATE TABLE users (id INT, city TEXT, age INT, score INT)",
+            "INSERT INTO users (id, city, age, score) VALUES (1, 'NYC', 20, 10), (2, 'LA', 40, 5), (3, 'NYC', 30, 30), (4, 'LA', 20, 15)",
+        ] {
+            rt.execute_query(sql).unwrap();
+        }
+        let r = rt.execute_query("SELECT city, COUNT(*) AS cnt, AVG(age) AS avg_age, SUM(score) AS sum_score FROM users GROUP BY city ORDER BY city").expect("group fast path");
+        assert_eq!(r.result.columns, vec!["city", "cnt", "avg_age", "sum_score"]);
         assert_eq!(r.result.records.len(), 2);
-
-        let first = &r.result.records[0];
-        assert_eq!(first.get("city"), Some(&Value::text("LA")));
-        assert_eq!(number(first.get("cnt").unwrap()), 2.0);
-        assert_eq!(number(first.get("avg_age").unwrap()), 30.0);
-        assert_eq!(number(first.get("sum_score").unwrap()), 20.0);
-
-        let second = &r.result.records[1];
-        assert_eq!(second.get("city"), Some(&Value::text("NYC")));
-        assert_eq!(number(second.get("cnt").unwrap()), 2.0);
-        assert_eq!(number(second.get("avg_age").unwrap()), 25.0);
-        assert_eq!(number(second.get("sum_score").unwrap()), 40.0);
+        for (rec, (city, cnt, avg, sum)) in r.result.records.iter().zip([("LA", 2.0, 30.0, 20.0), ("NYC", 2.0, 25.0, 40.0)]) {
+            assert_eq!(rec.get("city"), Some(&Value::text(city)));
+            assert_eq!(number(rec.get("cnt").unwrap()), cnt);
+            assert_eq!(number(rec.get("avg_age").unwrap()), avg);
+            assert_eq!(number(rec.get("sum_score").unwrap()), sum);
+        }
     }
 
     #[test]
     fn single_col_count_empty_table() {
         let rt = mk_runtime();
-        rt.execute_query("CREATE TABLE users (id INT, city TEXT)")
-            .unwrap();
-        let r = rt
-            .execute_query("SELECT city, COUNT(*) FROM users GROUP BY city")
-            .unwrap();
-        assert_eq!(r.result.records.len(), 0);
+        rt.execute_query("CREATE TABLE users (id INT, city TEXT)").unwrap();
+        assert_eq!(rt.execute_query("SELECT city, COUNT(*) FROM users GROUP BY city").unwrap().result.records.len(), 0);
     }
 
     #[test]
     fn fallback_when_where_clause_present() {
-        // WHERE isn't supported by the fast path — it must defer to the
-        // generic aggregate loop. Correctness guard: the query still
-        // returns valid results (filtered groups).
         let rt = mk_runtime();
         seed_cities(&rt, 300, &["NYC", "LA", "CHI"]);
-        let r = rt
-            .execute_query("SELECT city, COUNT(*) FROM users WHERE age > 40 GROUP BY city")
-            .expect("with WHERE ok via generic path");
-        // Filter is age > 40; ages cycle 20..59; 19/40 values match; 300×19/40≈142.
-        // The generic path may label the count column differently; accept
-        // any numeric column that isn't the group key as the count.
-        let total: u64 = r
-            .result
-            .records
-            .iter()
-            .filter_map(|rec| {
-                for (k, v) in rec.iter_fields() {
-                    if k.as_ref() == "city" {
-                        continue;
-                    }
-                    match v {
-                        reddb_types::Value::UnsignedInteger(n) => return Some(*n),
-                        reddb_types::Value::Integer(n) => return Some(*n as u64),
-                        _ => {}
-                    }
-                }
-                None
+        let r = rt.execute_query("SELECT city, COUNT(*) FROM users WHERE age > 40 GROUP BY city").expect("with WHERE");
+        let total: u64 = r.result.records.iter().filter_map(|rec| {
+            rec.iter_fields().find_map(|(k, v)| {
+                if k.as_ref() == "city" { return None; }
+                match v { Value::UnsignedInteger(n) => Some(*n), Value::Integer(n) => Some(*n as u64), _ => None }
             })
-            .sum();
-        assert!(
-            !r.result.records.is_empty(),
-            "expected at least one group record"
-        );
-        assert!(total > 0, "expected some rows past filter");
+        }).sum();
+        assert!(!r.result.records.is_empty() && total > 0);
     }
 }
 
@@ -3811,485 +3357,258 @@ mod aggregate_numeric_route_parity_tests {
 
     const PLANNER_SUM_QUERY: &str = "SELECT bucket, SUM(value) FROM samples GROUP BY bucket";
     const PLANNER_AVG_QUERY: &str = "SELECT bucket, AVG(value) FROM samples GROUP BY bucket";
-    // HAVING is deliberately outside the push-down and parallel fast-path
-    // envelopes, so these otherwise equivalent queries force the legacy route.
-    const LEGACY_SUM_QUERY: &str =
-        "SELECT bucket, SUM(value) FROM samples GROUP BY bucket HAVING COUNT(*) > 0";
-    const LEGACY_AVG_QUERY: &str =
-        "SELECT bucket, AVG(value) FROM samples GROUP BY bucket HAVING COUNT(*) > 0";
+    const LEGACY_SUM_QUERY: &str = "SELECT bucket, SUM(value) FROM samples GROUP BY bucket HAVING COUNT(*) > 0";
+    const LEGACY_AVG_QUERY: &str = "SELECT bucket, AVG(value) FROM samples GROUP BY bucket HAVING COUNT(*) > 0";
 
     fn runtime_with_table(value_type: &str) -> RedDBRuntime {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory())
-            .expect("in-memory runtime should open");
-        runtime
-            .execute_query(&format!(
-                "CREATE TABLE samples (bucket TEXT, value {value_type})"
-            ))
-            .expect("table should be created");
-        runtime
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        rt.execute_query(&format!("CREATE TABLE samples (bucket TEXT, value {value_type})")).expect("table");
+        rt
     }
 
-    fn insert(runtime: &RedDBRuntime, bucket: &str, value: Value) {
-        let named = HashMap::from([
-            ("bucket".to_string(), Value::text(bucket)),
-            ("value".to_string(), value),
-        ]);
+    fn insert(rt: &RedDBRuntime, bucket: &str, value: Value) {
+        let named = HashMap::from([("bucket".to_string(), Value::text(bucket)), ("value".to_string(), value)]);
         let entity = UnifiedEntity::new(
             EntityId::new(0),
-            EntityKind::TableRow {
-                table: "samples".into(),
-                row_id: 0,
-            },
-            EntityData::Row(RowData {
-                columns: Vec::new(),
-                named: Some(Box::new(named)),
-                schema: None,
-            }),
+            EntityKind::TableRow { table: "samples".into(), row_id: 0 },
+            EntityData::Row(RowData { columns: Vec::new(), named: Some(Box::new(named)), schema: None }),
         );
-        runtime
-            .db()
-            .store()
-            .insert("samples", entity)
-            .expect("typed aggregate input should be inserted");
+        rt.db().store().insert("samples", entity).expect("insert");
     }
 
-    fn aggregate_rows(runtime: &RedDBRuntime, query: &str) -> Vec<(String, f64)> {
-        let result = runtime
-            .execute_query(query)
-            .expect("aggregate query should run");
-        let aggregate_column = result
-            .result
-            .columns
-            .iter()
-            .find(|column| column.as_str() != "bucket")
-            .expect("aggregate column label")
-            .clone();
-        let mut rows = result
-            .result
-            .records
-            .iter()
-            .map(|record| {
-                let Value::Text(bucket) = record.get("bucket").expect("bucket output") else {
-                    panic!("bucket should be text")
-                };
-                (
-                    bucket.to_string(),
-                    number(record.get(&aggregate_column).expect("aggregate output")),
-                )
-            })
-            .collect::<Vec<_>>();
-        rows.sort_by(|left, right| left.0.cmp(&right.0));
+    fn aggregate_rows(rt: &RedDBRuntime, query: &str) -> Vec<(String, f64)> {
+        let res = rt.execute_query(query).expect(query);
+        let col = res.result.columns.iter().find(|c| c.as_str() != "bucket").expect("agg col").clone();
+        let mut rows: Vec<_> = res.result.records.iter().map(|rec| {
+            let Value::Text(b) = rec.get("bucket").expect("bucket") else { panic!("bucket text") };
+            (b.to_string(), number(rec.get(&col).expect("agg")))
+        }).collect();
+        rows.sort_by(|l, r| l.0.cmp(&r.0));
         rows
     }
 
     fn number(value: &Value) -> f64 {
         match value {
-            Value::Integer(value) => *value as f64,
-            Value::UnsignedInteger(value) => *value as f64,
-            Value::BigInt(value) => *value as f64,
-            Value::Float(value) => *value,
+            Value::Integer(v) => *v as f64,
+            Value::UnsignedInteger(v) => *v as f64,
+            Value::BigInt(v) => *v as f64,
+            Value::Float(v) => *v,
             other => panic!("expected numeric aggregate, got {other:?}"),
         }
     }
 
     #[test]
     fn shared_group_bindings_preserve_aliases_and_output_columns() {
-        let runtime = runtime_with_table("INTEGER");
-        for (bucket, value) in [("red", -10), ("red", 10), ("blue", 20)] {
-            insert(&runtime, bucket, Value::Integer(value));
-        }
-        let grouped = runtime.execute_query("SELECT bucket AS tenant, SUM(value) AS amount FROM samples GROUP BY TENANT HAVING COUNT(*) > 0 ORDER BY tenant ASC").expect("case-insensitive SELECT alias grouping");
+        let rt = runtime_with_table("INTEGER");
+        for (b, v) in [("red", -10), ("red", 10), ("blue", 20)] { insert(&rt, b, Value::Integer(v)); }
+        let grouped = rt.execute_query("SELECT bucket AS tenant, SUM(value) AS amount FROM samples GROUP BY TENANT HAVING COUNT(*) > 0 ORDER BY tenant ASC").expect("alias");
         assert_eq!(grouped.result.columns, ["tenant", "amount"]);
         assert_eq!(grouped.result.records.len(), 2);
-        for (record, (tenant, amount)) in grouped
-            .result
-            .records
-            .iter()
-            .zip([("blue", 20.0), ("red", 0.0)])
-        {
-            assert_eq!(record.get("tenant"), Some(&Value::text(tenant)));
-            assert_eq!(record.get("bucket"), Some(&Value::text(tenant)));
-            assert_eq!(number(record.get("amount").expect("sum alias")), amount);
+        for (rec, (t, amt)) in grouped.result.records.iter().zip([("blue", 20.0), ("red", 0.0)]) {
+            assert_eq!(rec.get("tenant"), Some(&Value::text(t)));
+            assert_eq!(rec.get("bucket"), Some(&Value::text(t)));
+            assert_eq!(number(rec.get("amount").unwrap()), amt);
         }
-        let grouped = runtime.execute_query("SELECT SUM(value) AS amount, bucket AS tenant, ABS(value) AS magnitude FROM samples GROUP BY tenant, magnitude HAVING COUNT(*) > 0 ORDER BY tenant ASC").expect("multiple group aliases including a function");
+        let grouped = rt.execute_query("SELECT SUM(value) AS amount, bucket AS tenant, ABS(value) AS magnitude FROM samples GROUP BY tenant, magnitude HAVING COUNT(*) > 0 ORDER BY tenant ASC").expect("fn alias");
         assert_eq!(grouped.result.columns, ["tenant", "magnitude", "amount"]);
         assert_eq!(grouped.result.records.len(), 2);
-        for (record, (tenant, magnitude, amount)) in grouped
-            .result
-            .records
-            .iter()
-            .zip([("blue", 20.0, 20.0), ("red", 10.0, 0.0)])
-        {
-            assert_eq!(record.get("tenant"), Some(&Value::text(tenant)));
-            assert_eq!(
-                number(record.get("magnitude").expect("function alias")),
-                magnitude
-            );
-            assert_eq!(number(record.get("amount").expect("sum alias")), amount);
+        for (rec, (t, mag, amt)) in grouped.result.records.iter().zip([("blue", 20.0, 20.0), ("red", 10.0, 0.0)]) {
+            assert_eq!(rec.get("tenant"), Some(&Value::text(t)));
+            assert_eq!(number(rec.get("magnitude").unwrap()), mag);
+            assert_eq!(number(rec.get("amount").unwrap()), amt);
         }
-        let error = runtime.execute_query("SELECT bucket AS tenant, SUM(value) FROM samples AS s GROUP BY s.tenant HAVING COUNT(*) > 0").expect_err("qualified name cannot resolve to SELECT alias");
-        assert!(error.to_string().contains("must appear in GROUP BY"));
+        let err = rt.execute_query("SELECT bucket AS tenant, SUM(value) FROM samples AS s GROUP BY s.tenant HAVING COUNT(*) > 0").expect_err("qualified alias");
+        assert!(err.to_string().contains("must appear in GROUP BY"));
     }
 
     #[test]
     fn shared_shape_validation_retains_native_h3_admission() {
-        let runtime = runtime_with_table("BIGINT");
+        let rt = runtime_with_table("BIGINT");
         for sql in [
             "SELECT H3_PARENT(bucket, 16) AS cell, COUNT(*) FROM samples GROUP BY cell",
             "SELECT COUNT(*) FROM samples GROUP BY H3_PARENT(bucket, 16)",
         ] {
-            let error = runtime
-                .execute_query(sql)
-                .expect_err("invalid native H3 resolution");
-            assert!(error
-                .to_string()
-                .contains("H3_PARENT H3 resolution 16 is invalid"));
+            assert!(rt.execute_query(sql).expect_err(sql).to_string().contains("H3_PARENT H3 resolution 16 is invalid"));
         }
     }
 
     #[test]
     fn hidden_aggregate_parameters_and_visible_aliases_do_not_collide() {
-        let runtime = runtime_with_table("BIGINT");
-        for (bucket, values) in [("red", [10, 10, 20, 90]), ("blue", [10, 10, 50, 60])] {
-            for value in values {
-                insert(&runtime, bucket, Value::BigInt(value));
-            }
+        let rt = runtime_with_table("BIGINT");
+        for (b, vals) in [("red", [10, 10, 20, 90]), ("blue", [10, 10, 50, 60])] {
+            for v in vals { insert(&rt, b, Value::BigInt(v)); }
         }
-        let percentiles = runtime.execute_query("SELECT bucket, COUNT(*) AS n FROM samples GROUP BY bucket HAVING PERCENTILE(value, 0.25) = 10 ORDER BY PERCENTILE(value, 0.75) DESC, bucket ASC LIMIT 1 OFFSET 1").expect("independent hidden percentile outputs");
-        assert_eq!(percentiles.result.columns, vec!["bucket", "n"]);
-        assert_eq!(percentiles.result.records.len(), 1);
-        assert_eq!(
-            percentiles.result.records[0].get("bucket"),
-            Some(&Value::text("red"))
-        );
-        assert_eq!(
-            number(
-                percentiles.result.records[0]
-                    .get("n")
-                    .expect("visible count")
-            ),
-            4.0
-        );
-        let alias = runtime.execute_query(r#"SELECT bucket, COUNT(*) AS "sum(value)" FROM samples GROUP BY bucket HAVING SUM(value) >= 15 ORDER BY SUM(value) DESC, bucket ASC LIMIT 1 OFFSET 1"#).expect("hidden sum must not overwrite visible count alias");
-        assert_eq!(alias.result.columns, vec!["bucket", "sum(value)"]);
-        assert_eq!(alias.result.records.len(), 1);
-        assert_eq!(
-            alias.result.records[0].get("bucket"),
-            Some(&Value::text("red"))
-        );
-        assert_eq!(
-            number(
-                alias.result.records[0]
-                    .get("sum(value)")
-                    .expect("visible count alias")
-            ),
-            4.0
-        );
+        for (sql, col) in [
+            ("SELECT bucket, COUNT(*) AS n FROM samples GROUP BY bucket HAVING PERCENTILE(value, 0.25) = 10 ORDER BY PERCENTILE(value, 0.75) DESC, bucket ASC LIMIT 1 OFFSET 1", "n"),
+            (r#"SELECT bucket, COUNT(*) AS "sum(value)" FROM samples GROUP BY bucket HAVING SUM(value) >= 15 ORDER BY SUM(value) DESC, bucket ASC LIMIT 1 OFFSET 1"#, "sum(value)"),
+        ] {
+            let res = rt.execute_query(sql).expect(sql);
+            assert_eq!(res.result.columns, vec!["bucket", col]);
+            assert_eq!(res.result.records.len(), 1);
+            assert_eq!(res.result.records[0].get("bucket"), Some(&Value::text("red")));
+            assert_eq!(number(res.result.records[0].get(col).unwrap()), 4.0);
+        }
     }
 
     #[test]
     fn shared_result_phase_preserves_empty_aggregates_and_wide_pages() {
-        let runtime = runtime_with_table("BIGINT");
-        for (bucket, value) in [("red", 10), ("red", 20), ("blue", 5), ("blue", 10)] {
-            insert(&runtime, bucket, Value::BigInt(value));
-        }
+        let rt = runtime_with_table("BIGINT");
+        for (b, v) in [("red", 10), ("red", 20), ("blue", 5), ("blue", 10)] { insert(&rt, b, Value::BigInt(v)); }
         for limit in [1u64 << 32, (1u64 << 32) + 1, i64::MAX as u64] {
-            let sql = format!("SELECT bucket, SUM(value) AS amount FROM samples GROUP BY bucket HAVING MAX(value) > 0 ORDER BY SUM(value) DESC LIMIT {limit}");
-            let result = runtime.execute_query(&sql).expect("wide aggregate page");
-            assert_eq!(result.result.columns, vec!["bucket", "amount"]);
-            assert_eq!(result.result.records.len(), 2);
-            assert_eq!(
-                result.result.records[0].get("bucket"),
-                Some(&Value::text("red"))
-            );
+            let res = rt.execute_query(&format!("SELECT bucket, SUM(value) AS amount FROM samples GROUP BY bucket HAVING MAX(value) > 0 ORDER BY SUM(value) DESC LIMIT {limit}")).expect("wide page");
+            assert_eq!(res.result.columns, vec!["bucket", "amount"]);
+            assert_eq!(res.result.records.len(), 2);
+            assert_eq!(res.result.records[0].get("bucket"), Some(&Value::text("red")));
         }
-        let result = runtime.execute_query("SELECT bucket, SUM(value) AS amount FROM samples GROUP BY bucket HAVING MAX(value) > 0 ORDER BY SUM(value) DESC LIMIT 1 OFFSET 4294967296").expect("wide aggregate offset");
-        assert!(result.result.records.is_empty());
-        // MEDIAN keeps this outside the basic count/sum pushdown envelope.
-        let empty = runtime.execute_query("SELECT COUNT(*) AS n, SUM(value) AS amount, MEDIAN(value) AS middle FROM samples WHERE value > 1000").expect("empty scalar aggregate result");
+        assert!(rt.execute_query("SELECT bucket, SUM(value) AS amount FROM samples GROUP BY bucket HAVING MAX(value) > 0 ORDER BY SUM(value) DESC LIMIT 1 OFFSET 4294967296").expect("wide offset").result.records.is_empty());
+        let empty = rt.execute_query("SELECT COUNT(*) AS n, SUM(value) AS amount, MEDIAN(value) AS middle FROM samples WHERE value > 1000").expect("empty scalar");
         assert_eq!(empty.result.records.len(), 1);
-        assert_eq!(
-            number(empty.result.records[0].get("n").expect("empty count")),
-            0.0
-        );
+        assert_eq!(number(empty.result.records[0].get("n").unwrap()), 0.0);
         assert_eq!(empty.result.records[0].get("amount"), Some(&Value::Null));
         assert_eq!(empty.result.records[0].get("middle"), Some(&Value::Null));
-        let empty = runtime.execute_query("SELECT bucket, COUNT(*) AS n FROM samples WHERE value > 1000 GROUP BY bucket HAVING MAX(value) > 0").expect("empty grouped aggregate result");
-        assert!(empty.result.records.is_empty());
+        assert!(rt.execute_query("SELECT bucket, COUNT(*) AS n FROM samples WHERE value > 1000 GROUP BY bucket HAVING MAX(value) > 0").expect("empty grouped").result.records.is_empty());
     }
 
     #[test]
     fn shared_planning_reuses_aliases_and_hidden_aggregates() {
-        let runtime = runtime_with_table("BIGINT");
-        for (bucket, value) in [("red", 10), ("red", 20), ("blue", 5), ("blue", 10)] {
-            insert(&runtime, bucket, Value::BigInt(value));
+        let rt = runtime_with_table("BIGINT");
+        for (b, v) in [("red", 10), ("red", 20), ("blue", 5), ("blue", 10)] { insert(&rt, b, Value::BigInt(v)); }
+        let vis = rt.execute_query("SELECT bucket, SUM(value) AS amount FROM samples GROUP BY bucket HAVING SUM(value) >= 10 ORDER BY SUM(value) DESC, bucket ASC").expect("visible");
+        assert_eq!(vis.result.columns, vec!["bucket", "amount"]);
+        assert_eq!(vis.result.records.len(), 2);
+        for (rec, (b, amt)) in vis.result.records.iter().zip([("red", 30.0), ("blue", 15.0)]) {
+            assert_eq!(rec.get("bucket"), Some(&Value::text(b)));
+            assert_eq!(number(rec.get("amount").unwrap()), amt);
         }
-        let visible = runtime.execute_query("SELECT bucket, SUM(value) AS amount FROM samples GROUP BY bucket HAVING SUM(value) >= 10 ORDER BY SUM(value) DESC, bucket ASC").expect("visible aggregate alias references");
-        assert_eq!(visible.result.columns, vec!["bucket", "amount"]);
-        assert_eq!(visible.result.records.len(), 2);
-        for (record, (bucket, amount)) in visible
-            .result
-            .records
-            .iter()
-            .zip([("red", 30.0), ("blue", 15.0)])
-        {
-            assert_eq!(record.get("bucket"), Some(&Value::text(bucket)));
-            assert_eq!(
-                number(record.get("amount").expect("aggregate alias")),
-                amount
-            );
-        }
-        let hidden = runtime.execute_query("SELECT bucket, COUNT(*) AS n FROM samples GROUP BY bucket HAVING SUM(value) >= 10 ORDER BY SUM(value) DESC, bucket ASC LIMIT 1 OFFSET 1").expect("hidden HAVING/ORDER BY aggregate references");
-        assert_eq!(hidden.result.columns, vec!["bucket", "n"]);
-        assert_eq!(hidden.result.records.len(), 1);
-        assert_eq!(
-            hidden.result.records[0].get("bucket"),
-            Some(&Value::text("blue"))
-        );
-        assert_eq!(
-            number(hidden.result.records[0].get("n").expect("count")),
-            2.0
-        );
+        let hid = rt.execute_query("SELECT bucket, COUNT(*) AS n FROM samples GROUP BY bucket HAVING SUM(value) >= 10 ORDER BY SUM(value) DESC, bucket ASC LIMIT 1 OFFSET 1").expect("hidden");
+        assert_eq!(hid.result.columns, vec!["bucket", "n"]);
+        assert_eq!(hid.result.records.len(), 1);
+        assert_eq!(hid.result.records[0].get("bucket"), Some(&Value::text("blue")));
+        assert_eq!(number(hid.result.records[0].get("n").unwrap()), 2.0);
     }
 
     #[test]
     fn shared_numeric_slots_accumulate_each_row_once() {
-        let runtime = runtime_with_table("BIGINT");
-        insert(&runtime, "all", Value::BigInt(10));
-        insert(&runtime, "all", Value::BigInt(20));
-        for select in [
+        let rt = runtime_with_table("BIGINT");
+        for v in [10, 20] { insert(&rt, "all", Value::BigInt(v)); }
+        for sel in [
             "SUM(value) AS total, AVG(value) AS mean, VARIANCE(value) AS variance, STDDEV(value) AS deviation",
             "STDDEV(value) AS deviation, VARIANCE(value) AS variance, AVG(value) AS mean, SUM(value) AS total",
         ] {
-            let sql = format!("SELECT bucket, {select} FROM samples GROUP BY bucket HAVING COUNT(*) > 0");
-            let result = runtime.execute_query(&sql).expect("generic shared aggregate slots");
-            assert_eq!(result.result.records.len(), 1);
-            let record = &result.result.records[0];
-            for (name, expected) in [("total", 30.0), ("mean", 15.0), ("variance", 25.0), ("deviation", 5.0)] {
-                assert_eq!(number(record.get(name).expect("aggregate output")), expected);
+            let res = rt.execute_query(&format!("SELECT bucket, {sel} FROM samples GROUP BY bucket HAVING COUNT(*) > 0")).expect("slots");
+            assert_eq!(res.result.records.len(), 1);
+            for (name, exp) in [("total", 30.0), ("mean", 15.0), ("variance", 25.0), ("deviation", 5.0)] {
+                assert_eq!(number(res.result.records[0].get(name).unwrap()), exp);
             }
         }
     }
 
     #[test]
     fn sum_and_avg_bigint_agree_on_planner_and_legacy_routes() {
-        let runtime = runtime_with_table("BIGINT");
-        insert(&runtime, "all", Value::BigInt(10));
-        insert(&runtime, "all", Value::BigInt(20));
-
-        let expected_sum = vec![("all".to_string(), 30.0)];
-        let expected_avg = vec![("all".to_string(), 15.0)];
-        assert_eq!(aggregate_rows(&runtime, PLANNER_SUM_QUERY), expected_sum);
-        assert_eq!(aggregate_rows(&runtime, LEGACY_SUM_QUERY), expected_sum);
-        assert_eq!(aggregate_rows(&runtime, PLANNER_AVG_QUERY), expected_avg);
-        assert_eq!(aggregate_rows(&runtime, LEGACY_AVG_QUERY), expected_avg);
+        let rt = runtime_with_table("BIGINT");
+        for v in [10, 20] { insert(&rt, "all", Value::BigInt(v)); }
+        assert_eq!(aggregate_rows(&rt, PLANNER_SUM_QUERY), vec![("all".into(), 30.0)]);
+        assert_eq!(aggregate_rows(&rt, LEGACY_SUM_QUERY), vec![("all".into(), 30.0)]);
+        assert_eq!(aggregate_rows(&rt, PLANNER_AVG_QUERY), vec![("all".into(), 15.0)]);
+        assert_eq!(aggregate_rows(&rt, LEGACY_AVG_QUERY), vec![("all".into(), 15.0)]);
     }
 
     #[test]
     fn sum_boolean_counts_true_values_on_planner_and_legacy_routes() {
-        let runtime = runtime_with_table("BOOLEAN");
-        insert(&runtime, "all", Value::Boolean(true));
-        insert(&runtime, "all", Value::Boolean(false));
-        insert(&runtime, "all", Value::Boolean(true));
-
-        let planner = aggregate_rows(&runtime, PLANNER_SUM_QUERY);
-        let legacy = aggregate_rows(&runtime, LEGACY_SUM_QUERY);
-        assert_eq!(planner[0].1, 2.0);
-        assert_eq!(legacy[0].1, 2.0);
+        let rt = runtime_with_table("BOOLEAN");
+        for v in [true, false, true] { insert(&rt, "all", Value::Boolean(v)); }
+        assert_eq!(aggregate_rows(&rt, PLANNER_SUM_QUERY)[0].1, 2.0);
+        assert_eq!(aggregate_rows(&rt, LEGACY_SUM_QUERY)[0].1, 2.0);
     }
 
     #[test]
     fn nonfinite_float_propagates_on_planner_and_legacy_routes() {
-        let runtime = runtime_with_table("FLOAT");
-        insert(&runtime, "infinity", Value::Float(1.0));
-        insert(&runtime, "infinity", Value::Float(f64::INFINITY));
-        insert(&runtime, "nan", Value::Float(1.0));
-        insert(&runtime, "nan", Value::Float(f64::NAN));
-
-        for query in [PLANNER_SUM_QUERY, LEGACY_SUM_QUERY] {
-            let rows = aggregate_rows(&runtime, query);
-            assert_eq!(rows[0].0, "infinity");
-            assert_eq!(rows[0].1, f64::INFINITY);
+        let rt = runtime_with_table("FLOAT");
+        for (b, v) in [("infinity", 1.0), ("infinity", f64::INFINITY), ("nan", 1.0), ("nan", f64::NAN)] {
+            insert(&rt, b, Value::Float(v));
+        }
+        for q in [PLANNER_SUM_QUERY, LEGACY_SUM_QUERY] {
+            let rows = aggregate_rows(&rt, q);
+            assert_eq!(rows[0], ("infinity".into(), f64::INFINITY));
             assert_eq!(rows[1].0, "nan");
             assert!(rows[1].1.is_nan());
         }
     }
 }
 
-/// Issue #769 (S10) — `stream.executor.max_materialized_rows` ceiling
-/// on the aggregating executors. These drive real SQL through the
-/// runtime so they cover whichever aggregation sub-path (push-down,
-/// parallel, generic+spill) the planner picks for the shape.
+/// Issue #769 (S10) — `stream.executor.max_materialized_rows` ceiling on aggregating/sorting/windowing executors.
 #[cfg(test)]
 mod materialization_limit_tests {
     use crate::api::RedDBError;
     use crate::{RedDBOptions, RedDBRuntime};
 
-    fn mk_runtime() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory())
-            .expect("in-memory runtime should open")
-    }
+    const AGG_SQL: &str = "SELECT COUNT(*), city FROM big_table GROUP BY city";
+    const SORT_SQL: &str = "SELECT * FROM big_table ORDER BY name";
+    const WIN_SQL: &str = "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM big_table";
 
-    /// Seed `distinct` rows, each with a unique city, so a `GROUP BY
-    /// city` materializes exactly `distinct` groups and a `SELECT *`
-    /// materializes exactly `distinct` rows.
-    fn seed_distinct(rt: &RedDBRuntime, distinct: usize) {
-        rt.execute_query("CREATE TABLE big_table (id INT, name TEXT, city TEXT)")
-            .unwrap();
+    fn seeded(distinct: usize, limit: Option<u64>) -> RedDBRuntime {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        rt.execute_query("CREATE TABLE big_table (id INT, name TEXT, city TEXT)").unwrap();
         for i in 0..distinct {
-            rt.execute_query(&format!(
-                "INSERT INTO big_table (id, name, city) VALUES ({i}, 'n{i}', 'c{i}')"
-            ))
-            .unwrap();
+            rt.execute_query(&format!("INSERT INTO big_table (id, name, city) VALUES ({i}, 'n{i}', 'c{i}')")).unwrap();
         }
+        if let Some(lim) = limit { set_limit(&rt, lim); }
+        rt
     }
 
     fn set_limit(rt: &RedDBRuntime, limit: u64) {
-        rt.execute_query(&format!(
-            "SET CONFIG stream.executor.max_materialized_rows = {limit}"
-        ))
-        .expect("set config ok");
+        rt.execute_query(&format!("SET CONFIG stream.executor.max_materialized_rows = {limit}")).expect("set config");
     }
 
-    #[test]
-    fn aggregation_over_limit_terminates_with_named_error() {
-        let rt = mk_runtime();
-        seed_distinct(&rt, 25);
-        set_limit(&rt, 10);
-        let err = rt
-            .execute_query("SELECT COUNT(*), city FROM big_table GROUP BY city")
-            .expect_err("aggregation past the ceiling must terminate");
-        match err {
-            RedDBError::MaterializationLimitExceeded {
-                executor,
-                limit,
-                current,
-            } => {
-                assert_eq!(executor, "aggregation");
+    fn assert_over_limit(sql: &str, expected_exec: &str) {
+        let rt = seeded(25, Some(10));
+        match rt.execute_query(sql).expect_err(sql) {
+            RedDBError::MaterializationLimitExceeded { executor, limit, current } => {
+                assert_eq!(executor, expected_exec);
                 assert_eq!(limit, 10);
-                assert!(current > 10, "current ({current}) should exceed the limit");
+                assert!(current > 10, "current ({current}) should exceed 10");
             }
             other => panic!("expected MaterializationLimitExceeded, got {other:?}"),
         }
     }
 
     #[test]
-    fn sort_over_limit_terminates_with_named_error() {
-        let rt = mk_runtime();
-        seed_distinct(&rt, 25);
-        set_limit(&rt, 10);
-        let err = rt
-            .execute_query("SELECT * FROM big_table ORDER BY name")
-            .expect_err("sort past the ceiling must terminate");
-        match err {
-            RedDBError::MaterializationLimitExceeded {
-                executor,
-                limit,
-                current,
-            } => {
-                assert_eq!(executor, "sort");
-                assert_eq!(limit, 10);
-                assert!(current > 10, "current ({current}) should exceed the limit");
-            }
-            other => panic!("expected MaterializationLimitExceeded, got {other:?}"),
-        }
-    }
+    fn aggregation_over_limit_terminates_with_named_error() { assert_over_limit(AGG_SQL, "aggregation"); }
+
+    #[test]
+    fn sort_over_limit_terminates_with_named_error() { assert_over_limit(SORT_SQL, "sort"); }
 
     #[test]
     fn aggregation_within_limit_returns_full_result() {
-        let rt = mk_runtime();
-        seed_distinct(&rt, 25);
-        set_limit(&rt, 1000);
-        let result = rt
-            .execute_query("SELECT COUNT(*), city FROM big_table GROUP BY city")
-            .expect("within-limit aggregation should succeed");
-        assert_eq!(
-            result.result.records.len(),
-            25,
-            "every distinct group should be present when under the ceiling"
-        );
+        assert_eq!(seeded(25, Some(1000)).execute_query(AGG_SQL).expect("ok").result.records.len(), 25);
     }
 
     #[test]
     fn sort_within_limit_returns_full_result() {
-        let rt = mk_runtime();
-        seed_distinct(&rt, 25);
-        set_limit(&rt, 1000);
-        let result = rt
-            .execute_query("SELECT * FROM big_table ORDER BY name")
-            .expect("within-limit sort should succeed");
-        assert_eq!(result.result.records.len(), 25);
+        assert_eq!(seeded(25, Some(1000)).execute_query(SORT_SQL).expect("ok").result.records.len(), 25);
     }
 
     #[test]
     fn default_ceiling_leaves_small_queries_untouched() {
-        // No SET CONFIG — the 10⁶ default must not perturb ordinary
-        // queries (acceptance: within-limit results identical).
-        let rt = mk_runtime();
-        seed_distinct(&rt, 25);
-        let agg = rt
-            .execute_query("SELECT COUNT(*), city FROM big_table GROUP BY city")
-            .expect("group by under default ceiling");
-        assert_eq!(agg.result.records.len(), 25);
-        let sorted = rt
-            .execute_query("SELECT * FROM big_table ORDER BY name")
-            .expect("sort under default ceiling");
-        assert_eq!(sorted.result.records.len(), 25);
+        let rt = seeded(25, None);
+        assert_eq!(rt.execute_query(AGG_SQL).expect("agg").result.records.len(), 25);
+        assert_eq!(rt.execute_query(SORT_SQL).expect("sort").result.records.len(), 25);
     }
 
     #[test]
-    fn window_over_limit_terminates_with_named_error() {
-        let rt = mk_runtime();
-        seed_distinct(&rt, 25);
-        set_limit(&rt, 10);
-        let err = rt
-            .execute_query("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM big_table")
-            .expect_err("window past the ceiling must terminate");
-        match err {
-            RedDBError::MaterializationLimitExceeded {
-                executor,
-                limit,
-                current,
-            } => {
-                assert_eq!(executor, "window");
-                assert_eq!(limit, 10);
-                assert!(current > 10, "current ({current}) should exceed the limit");
-            }
-            other => panic!("expected MaterializationLimitExceeded, got {other:?}"),
-        }
-    }
+    fn window_over_limit_terminates_with_named_error() { assert_over_limit(WIN_SQL, "window"); }
 
     #[test]
     fn window_within_limit_returns_full_result() {
-        let rt = mk_runtime();
-        seed_distinct(&rt, 25);
-        set_limit(&rt, 1000);
-        let result = rt
-            .execute_query("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM big_table")
-            .expect("within-limit window should succeed");
-        assert_eq!(result.result.records.len(), 25);
+        assert_eq!(seeded(25, Some(1000)).execute_query(WIN_SQL).expect("ok").result.records.len(), 25);
     }
 
     #[test]
     fn config_hot_reload_affects_new_queries_only() {
-        let rt = mk_runtime();
-        seed_distinct(&rt, 25);
-
-        // Tight ceiling — the GROUP BY now blows it.
-        set_limit(&rt, 5);
-        assert!(matches!(
-            rt.execute_query("SELECT COUNT(*), city FROM big_table GROUP BY city"),
-            Err(RedDBError::MaterializationLimitExceeded { .. })
-        ));
-
-        // Raise it — the very next query reads the fresh value and
-        // succeeds. The limit is consulted per query, so the change
-        // takes effect for new queries without a restart.
+        let rt = seeded(25, Some(5));
+        assert!(matches!(rt.execute_query(AGG_SQL), Err(RedDBError::MaterializationLimitExceeded { .. })));
         set_limit(&rt, 1000);
-        let after = rt
-            .execute_query("SELECT COUNT(*), city FROM big_table GROUP BY city")
-            .expect("raised ceiling should let the same query through");
-        assert_eq!(after.result.records.len(), 25);
+        assert_eq!(rt.execute_query(AGG_SQL).expect("raised ceiling").result.records.len(), 25);
     }
 }
 
@@ -4300,234 +3619,117 @@ mod shared_kernel_spill_tests {
 
     #[test]
     fn native_spill_prefixes_do_not_treat_truncation_as_clean_eof() {
-        assert!(AggregateGroupKey::decode(&mut &[][..])
-            .expect("clean EOF")
-            .is_none());
-        assert!(AggregateGroup::decode(&mut &[][..])
-            .expect("clean EOF")
-            .is_none());
-        for length in 1..4 {
-            assert!(
-                AggregateGroupKey::decode(&mut &vec![0_u8; length][..]).is_err(),
-                "truncated native group key {length}"
-            );
-            assert!(
-                AggregateGroup::decode(&mut &vec![0_u8; length][..]).is_err(),
-                "truncated native state {length}"
-            );
+        assert!(AggregateGroupKey::decode(&mut &[][..]).expect("EOF").is_none());
+        assert!(AggregateGroup::decode(&mut &[][..]).expect("EOF").is_none());
+        for len in 1..4 {
+            assert!(AggregateGroupKey::decode(&mut &vec![0_u8; len][..]).is_err());
+            assert!(AggregateGroup::decode(&mut &vec![0_u8; len][..]).is_err());
         }
     }
 
     #[test]
     fn shared_state_round_trips_the_native_spill_codec_and_merges() {
-        let projections = [
-            "SUM",
-            "AVG",
-            "VARIANCE",
-            "STDDEV",
-            "FIRST",
-            "LAST",
-            "ARRAY_AGG",
-            "COUNT_DISTINCT",
-            "SUM_DISTINCT",
-        ]
-        .map(|name| Projection::Function(name.into(), vec![Projection::Column("value".into())]));
-        let plan = CompiledAggPlan::compile(&projections).expect("bounded spill plan");
+        let projections = ["SUM", "AVG", "VARIANCE", "STDDEV", "FIRST", "LAST", "ARRAY_AGG", "COUNT_DISTINCT", "SUM_DISTINCT"]
+            .map(|n| Projection::Function(n.into(), vec![Projection::Column("value".into())]));
+        let plan = CompiledAggPlan::compile(&projections).expect("plan");
         let group = |values: &[Value]| {
             let mut state = SlottedAggState::new(&plan);
-            for value in values {
+            for v in values {
                 state.count += 1;
-                for slot in &plan.proj_slots {
-                    state.accumulate(&NativeAggregateHost, slot, value.clone());
-                }
+                for slot in &plan.proj_slots { state.accumulate(&NativeAggregateHost, slot, v.clone()); }
             }
-            AggregateGroup {
-                group_values: vec![Value::text("fixture")],
-                state,
-            }
+            AggregateGroup { group_values: vec![Value::text("fixture")], state }
         };
-        let source = [
-            Value::Null,
-            Value::Integer(10),
-            Value::Integer(10),
-            Value::Integer(20),
-            Value::Integer(30),
-        ];
+        let source = [Value::Null, Value::Integer(10), Value::Integer(10), Value::Integer(20), Value::Integer(30)];
         let expected = group(&source);
-        let first = group(&source[..2]);
         let mut encoded = Vec::new();
-        first.encode(&mut encoded).expect("native spill encode");
+        group(&source[..2]).encode(&mut encoded).expect("encode");
         let mut input = encoded.as_slice();
-        let mut decoded = AggregateGroup::decode(&mut input)
-            .expect("native spill decode")
-            .expect("one native group");
-        assert!(input.is_empty(), "codec consumes the complete native group");
+        let mut decoded = AggregateGroup::decode(&mut input).expect("decode").expect("group");
+        assert!(input.is_empty());
         decoded.merge(group(&source[2..]));
         assert_eq!(decoded.group_values, expected.group_values);
         assert_eq!(decoded.state.count, expected.state.count);
-        for projection in &projections {
+        for p in &projections {
             assert_eq!(
-                reddb_engine::query::runtime::aggregation::aggregate_projection_result_with_host(
-                    &NativeAggregateHost,
-                    projection,
-                    &decoded.state,
-                    &plan
-                ),
-                reddb_engine::query::runtime::aggregation::aggregate_projection_result_with_host(
-                    &NativeAggregateHost,
-                    projection,
-                    &expected.state,
-                    &plan
-                )
+                reddb_engine::query::runtime::aggregation::aggregate_projection_result_with_host(&NativeAggregateHost, p, &decoded.state, &plan),
+                reddb_engine::query::runtime::aggregation::aggregate_projection_result_with_host(&NativeAggregateHost, p, &expected.state, &plan)
             );
         }
     }
 
     #[test]
     fn sum_distinct_spill_charges_the_root_node_for_a_single_value() {
-        let projection = Projection::Function("SUM_DISTINCT".into(), vec![Projection::column("n")]);
-        let plan = CompiledAggPlan::compile(&[projection]).expect("SUM DISTINCT plan");
+        let proj = Projection::Function("SUM_DISTINCT".into(), vec![Projection::column("n")]);
+        let plan = CompiledAggPlan::compile(&[proj]).expect("plan");
         let mut state = SlottedAggState::new(&plan);
-        state.accumulate(
-            &NativeAggregateHost,
-            &plan.proj_slots[0],
-            Value::Integer(42),
-        );
-        let group = AggregateGroup {
-            group_values: Vec::new(),
-            state,
-        };
+        state.accumulate(&NativeAggregateHost, &plan.proj_slots[0], Value::Integer(42));
+        let group = AggregateGroup { group_values: Vec::new(), state };
         let mut encoded = Vec::new();
-        group
-            .encode(&mut encoded)
-            .expect("encode SUM DISTINCT state");
-
-        let small_budget = 8 * std::mem::size_of::<reddb_types::CanonicalKey>();
-        assert!(encoded.len() < small_budget);
-        let decoded = AggregateGroup::decode_with_budget(
-            &mut encoded.as_slice(),
-            &mut SpillDecodeBudget::new(small_budget),
-        );
-        assert!(decoded.is_err(), "decoding must admit the root allocation");
-        let decoded = AggregateGroup::decode_with_budget(
-            &mut encoded.as_slice(),
-            &mut SpillDecodeBudget::new(4096),
-        )
-        .expect("enough room to decode SUM DISTINCT state")
-        .expect("group");
-        assert_eq!(
-            decoded.state.sum_distinct_values,
-            group.state.sum_distinct_values
-        );
+        group.encode(&mut encoded).expect("encode");
+        let small = 8 * std::mem::size_of::<reddb_types::CanonicalKey>();
+        assert!(encoded.len() < small);
+        assert!(AggregateGroup::decode_with_budget(&mut encoded.as_slice(), &mut SpillDecodeBudget::new(small)).is_err());
+        let decoded = AggregateGroup::decode_with_budget(&mut encoded.as_slice(), &mut SpillDecodeBudget::new(4096)).expect("decode").expect("group");
+        assert_eq!(decoded.state.sum_distinct_values, group.state.sum_distinct_values);
     }
 }
 
 #[cfg(test)]
 mod bounded_spill_decode_tests {
     use super::*;
-    use crate::storage::query::executors::agg_spill::{
-        SpillCodec, SpillDecodeBudget, SpilledHashAgg,
-    };
+    use crate::storage::query::executors::agg_spill::{SpillCodec, SpillDecodeBudget, SpilledHashAgg};
 
     fn drain_values(values: Vec<Value>, limit: usize) -> Result<Vec<Value>, String> {
-        let directory = tempfile::tempdir().expect("private compressed spill");
-        let plan = CompiledAggPlan::compile(&[]).expect("empty aggregate slots");
-        let group = AggregateGroup {
-            group_values: values,
-            state: SlottedAggState::new(&plan),
-        };
-        let mut aggregation =
-            SpilledHashAgg::<AggregateGroupKey, AggregateGroup>::new(directory.path(), limit, 1);
-        aggregation
-            .accumulate(Vec::new(), group)
-            .map_err(|error| error.to_string())?;
-        aggregation
-            .spill_partition()
-            .map_err(|error| error.to_string())?;
-        assert!(
-            aggregation.total_spilled_bytes < 1024,
-            "the allocation test must fit encoded file admission"
-        );
-        let mut result = aggregation.drain().map_err(|error| error.to_string())?;
-        assert_eq!(result.len(), 1);
-        Ok(result
-            .remove(&Vec::new())
-            .expect("original empty group key")
-            .group_values)
+        let dir = tempfile::tempdir().expect("spill dir");
+        let plan = CompiledAggPlan::compile(&[]).expect("plan");
+        let group = AggregateGroup { group_values: values, state: SlottedAggState::new(&plan) };
+        let mut agg = SpilledHashAgg::<AggregateGroupKey, AggregateGroup>::new(dir.path(), limit, 1);
+        agg.accumulate(Vec::new(), group).map_err(|e| e.to_string())?;
+        agg.spill_partition().map_err(|e| e.to_string())?;
+        assert!(agg.total_spilled_bytes < 1024);
+        let mut res = agg.drain().map_err(|e| e.to_string())?;
+        assert_eq!(res.len(), 1);
+        Ok(res.remove(&Vec::new()).expect("key").group_values)
     }
 
     #[test]
     fn spill_decode_respects_expanded_state_allocation_limit() {
         let values = vec![Value::Array(vec![Value::text("x".repeat(32 * 1024))])];
-        let result = drain_values(values.clone(), 4096);
-        assert!(
-            result.is_err(),
-            "a sub-1-KiB spill expanded to 32 KiB inside a 4-KiB allowance"
-        );
-        assert!(result.expect_err("allocation denial").contains("limit"));
-        assert_eq!(
-            drain_values(values.clone(), 128 * 1024).expect("admitted larger state"),
-            values
-        );
+        let err = drain_values(values.clone(), 4096).expect_err("denied");
+        assert!(err.contains("limit"));
+        assert_eq!(drain_values(values.clone(), 128 * 1024).expect("admitted"), values);
     }
 
     #[test]
     fn spill_decode_shares_the_allocation_allowance_across_state_values() {
         let value = Value::Array(vec![Value::Blob(vec![b'x'; 2400])]);
-        assert_eq!(
-            drain_values(vec![value.clone()], 4096).expect("one value fits"),
-            vec![value.clone()]
-        );
+        assert_eq!(drain_values(vec![value.clone()], 4096).expect("fits"), vec![value.clone()]);
         let values = vec![value.clone(), value.clone(), value];
-        assert!(
-            drain_values(values.clone(), 4096).is_err(),
-            "individually small values must share one allowance"
-        );
-        assert_eq!(
-            drain_values(values.clone(), 128 * 1024).expect("all values admitted"),
-            values
-        );
+        assert!(drain_values(values.clone(), 4096).is_err());
+        assert_eq!(drain_values(values.clone(), 128 * 1024).expect("admitted"), values);
     }
 
     #[test]
     fn spill_decode_shares_the_allowance_between_key_and_state() {
         let key = vec![GroupKeyPart::Rendered("k".repeat(1500))];
         let values = vec![Value::Array(vec![Value::Blob(vec![b'x'; 2400])])];
-        let plan = CompiledAggPlan::compile(&[]).expect("empty aggregate slots");
-        let group = AggregateGroup {
-            group_values: values.clone(),
-            state: SlottedAggState::new(&plan),
-        };
+        let plan = CompiledAggPlan::compile(&[]).expect("plan");
+        let group = AggregateGroup { group_values: values.clone(), state: SlottedAggState::new(&plan) };
         let mut key_bytes = Vec::new();
-        key.encode(&mut key_bytes).expect("encoded key");
-        AggregateGroupKey::decode_with_budget(
-            &mut key_bytes.as_slice(),
-            &mut SpillDecodeBudget::new(4096),
-        )
-        .expect("key fits individually");
-        assert_eq!(
-            drain_values(values.clone(), 4096).expect("state fits individually"),
-            values
-        );
+        key.encode(&mut key_bytes).expect("key");
+        AggregateGroupKey::decode_with_budget(&mut key_bytes.as_slice(), &mut SpillDecodeBudget::new(4096)).expect("key fits");
+        assert_eq!(drain_values(values.clone(), 4096).expect("state fits"), values);
         for limit in [4096, 128 * 1024] {
-            let directory = tempfile::tempdir().expect("private key/state spill");
-            let mut aggregation = SpilledHashAgg::new(directory.path(), limit, 1);
-            aggregation
-                .accumulate(key.clone(), group.clone())
-                .expect("accumulate");
-            aggregation.spill_partition().expect("spill");
-            assert!(aggregation.total_spilled_bytes < limit as u64);
-            match aggregation.drain() {
-                Err(error) if limit == 4096 => {
-                    assert!(error.to_string().contains("limit"), "{error}");
-                }
-                Ok(mut groups) if limit > 4096 => {
-                    assert_eq!(
-                        groups.remove(&key).expect("original key").group_values,
-                        values
-                    );
-                }
-                _ => panic!("key and state must share the configured decode allowance"),
+            let dir = tempfile::tempdir().expect("spill dir");
+            let mut agg = SpilledHashAgg::new(dir.path(), limit, 1);
+            agg.accumulate(key.clone(), group.clone()).expect("acc");
+            agg.spill_partition().expect("spill");
+            assert!(agg.total_spilled_bytes < limit as u64);
+            match agg.drain() {
+                Err(e) if limit == 4096 => assert!(e.to_string().contains("limit"), "{e}"),
+                Ok(mut g) if limit > 4096 => assert_eq!(g.remove(&key).expect("key").group_values, values),
+                _ => panic!("key and state must share decode allowance"),
             }
         }
     }
@@ -4536,23 +3738,12 @@ mod bounded_spill_decode_tests {
     fn hostile_vector_lengths_fail_admission_before_allocation_or_body_reads() {
         let prefix = 100_000_u32.to_le_bytes();
         let mut budget = SpillDecodeBudget::new(4096);
-        let error = AggregateGroupKey::decode_with_budget(&mut &prefix[..], &mut budget)
-            .map(|_| ())
-            .expect_err("key slots must be admitted before reading their bodies");
-        assert!(error.to_string().contains("allocation limit"), "{error}");
-        let error = AggregateGroup::decode_with_budget(&mut &prefix[..], &mut budget)
-            .map(|_| ())
-            .expect_err("group slots must be admitted before reading their bodies");
-        assert!(error.to_string().contains("allocation limit"), "{error}");
-
-        // Empty group values, scalar count, then the first nested state vector.
+        assert!(AggregateGroupKey::decode_with_budget(&mut &prefix[..], &mut budget).map(|_| ()).expect_err("key").to_string().contains("allocation limit"));
+        assert!(AggregateGroup::decode_with_budget(&mut &prefix[..], &mut budget).map(|_| ()).expect_err("group").to_string().contains("allocation limit"));
         let mut state = Vec::from(0_u32.to_le_bytes());
         state.extend_from_slice(&0_u64.to_le_bytes());
         state.extend_from_slice(&prefix);
-        let error = AggregateGroup::decode_with_budget(&mut state.as_slice(), &mut budget)
-            .map(|_| ())
-            .expect_err("nested state slots must be admitted before reading their bodies");
-        assert!(error.to_string().contains("allocation limit"), "{error}");
+        assert!(AggregateGroup::decode_with_budget(&mut state.as_slice(), &mut budget).map(|_| ()).expect_err("nested").to_string().contains("allocation limit"));
         assert_eq!(budget.remaining_bytes(), 4096);
     }
 
@@ -4564,86 +3755,47 @@ mod bounded_spill_decode_tests {
         bytes.push(255);
         bytes.extend_from_slice(&(canonical.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&canonical);
-        let error = AggregateGroup::decode(&mut bytes.as_slice())
-            .map(|_| ())
-            .expect_err("canonical frame with trailing bytes must not be accepted");
-        assert!(error.to_string().contains("trailing bytes"), "{error}");
-
+        assert!(AggregateGroup::decode(&mut bytes.as_slice()).map(|_| ()).expect_err("trailing").to_string().contains("trailing bytes"));
         let mut unknown = Vec::from(1_u32.to_le_bytes());
         unknown.push(254);
-        let error = AggregateGroup::decode(&mut unknown.as_slice())
-            .map(|_| ())
-            .expect_err("unknown scalar tags must not turn into NULL");
-        assert!(
-            error.to_string().contains("unknown spill value tag"),
-            "{error}"
-        );
+        assert!(AggregateGroup::decode(&mut unknown.as_slice()).map(|_| ()).expect_err("tag").to_string().contains("unknown spill value tag"));
     }
+
     #[test]
     fn spill_decode_shares_the_allowance_across_every_group_in_a_batch() {
-        let projection =
-            Projection::Function("ARRAY_AGG".into(), vec![Projection::Column("value".into())]);
-        let plan = CompiledAggPlan::compile(std::slice::from_ref(&projection))
-            .expect("array aggregation plan");
+        let proj = Projection::Function("ARRAY_AGG".into(), vec![Projection::Column("value".into())]);
+        let plan = CompiledAggPlan::compile(std::slice::from_ref(&proj)).expect("plan");
         let value = Value::Array(vec![Value::Blob(vec![b'x'; 2400])]);
         for limit in [4096, 128 * 1024] {
-            let directory = tempfile::tempdir().expect("private multi-group spill");
-            let mut aggregation = SpilledHashAgg::new(directory.path(), limit, 1);
-            for index in 0..3 {
+            let dir = tempfile::tempdir().expect("spill dir");
+            let mut agg = SpilledHashAgg::new(dir.path(), limit, 1);
+            for idx in 0..3 {
                 let mut state = SlottedAggState::new(&plan);
                 state.count = 1;
-                for slot in &plan.proj_slots {
-                    state.accumulate(&NativeAggregateHost, slot, value.clone());
-                }
-                let group = AggregateGroup {
-                    group_values: vec![Value::Integer(index)],
-                    state,
-                };
-                let mut encoded = Vec::new();
-                group
-                    .encode(&mut encoded)
-                    .expect("encoded individual group");
-                AggregateGroup::decode_with_budget(
-                    &mut encoded.as_slice(),
-                    &mut SpillDecodeBudget::new(4096),
-                )
-                .map(|_| ())
-                .expect("each group's state fits individually");
-                aggregation
-                    .accumulate(build_aggregate_group_key(&group.group_values), group)
-                    .expect("accumulate distinct group");
+                for slot in &plan.proj_slots { state.accumulate(&NativeAggregateHost, slot, value.clone()); }
+                let group = AggregateGroup { group_values: vec![Value::Integer(idx)], state };
+                let mut enc = Vec::new();
+                group.encode(&mut enc).expect("encode");
+                AggregateGroup::decode_with_budget(&mut enc.as_slice(), &mut SpillDecodeBudget::new(4096)).map(|_| ()).expect("fits individually");
+                agg.accumulate(build_aggregate_group_key(&group.group_values), group).expect("acc");
             }
-            aggregation
-                .spill_partition()
-                .expect("spill all three groups in one batch");
-            assert_eq!(aggregation.spilled_batch_count(), 1);
-            assert!(aggregation.total_spilled_bytes < 1024);
-            match aggregation.drain() {
-                Err(error) if limit == 4096 => {
-                    assert!(error.to_string().contains("limit"), "{error}");
-                }
+            agg.spill_partition().expect("spill");
+            assert_eq!(agg.spilled_batch_count(), 1);
+            assert!(agg.total_spilled_bytes < 1024);
+            match agg.drain() {
+                Err(e) if limit == 4096 => assert!(e.to_string().contains("limit"), "{e}"),
                 Ok(groups) if limit > 4096 => {
                     assert_eq!(groups.len(), 3);
-                    for index in 0..3 {
-                        let key = build_aggregate_group_key(&[Value::Integer(index)]);
-                        let group = &groups[&key];
-                        let (_, result) = reddb_engine::query::runtime::aggregation::aggregate_projection_result_with_host(
-                            &NativeAggregateHost, &projection, &group.state, &plan,
-                        ).expect("original array aggregation result");
-                        assert_eq!(result, Value::Array(vec![value.clone()]));
-                        assert_eq!(group.group_values, vec![Value::Integer(index)]);
+                    for idx in 0..3 {
+                        let g = &groups[&build_aggregate_group_key(&[Value::Integer(idx)])];
+                        let (_, res) = reddb_engine::query::runtime::aggregation::aggregate_projection_result_with_host(&NativeAggregateHost, &proj, &g.state, &plan).expect("res");
+                        assert_eq!(res, Value::Array(vec![value.clone()]));
+                        assert_eq!(g.group_values, vec![Value::Integer(idx)]);
                     }
                 }
-                _ => panic!(
-                    "individually admissible groups must share the batch allocation allowance"
-                ),
+                _ => panic!("batch allocation allowance"),
             }
-            assert_eq!(
-                std::fs::read_dir(directory.path())
-                    .expect("private spill files")
-                    .count(),
-                0
-            );
+            assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 0);
         }
     }
 }
@@ -4656,88 +3808,48 @@ mod streaming_group_memory_tests {
     use reddb_types::Value;
 
     fn grouped_runtime() -> RedDBRuntime {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory())
-            .expect("in-memory aggregate fixture");
-        runtime
-            .execute_query("CREATE TABLE grouped_rows (cohort INTEGER, amount INTEGER)")
-            .expect("declared aggregate schema");
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("fixture");
+        rt.execute_query("CREATE TABLE grouped_rows (cohort INTEGER, amount INTEGER)").expect("schema");
         let fields = vec!["cohort".to_string(), "amount".to_string()];
-        runtime
-            .db()
-            .store()
-            .bulk_insert(
-                "grouped_rows",
-                (0..8192)
-                    .map(|_| {
-                        let mut entity =
-                            UnifiedEntity::table_row(EntityId::new(0), "grouped_rows", 0, vec![]);
-                        entity.data =
-                            EntityData::Row(crate::storage::unified::entity::RowData::with_names(
-                                vec![Value::Integer(1), Value::Integer(2)],
-                                fields.clone(),
-                            ));
-                        entity
-                    })
-                    .collect(),
-            )
-            .expect("aggregate input rows");
-        runtime
+        rt.db().store().bulk_insert("grouped_rows", (0..8192).map(|_| {
+            let mut e = UnifiedEntity::table_row(EntityId::new(0), "grouped_rows", 0, vec![]);
+            e.data = EntityData::Row(crate::storage::unified::entity::RowData::with_names(vec![Value::Integer(1), Value::Integer(2)], fields.clone()));
+            e
+        }).collect()).expect("rows");
+        rt
     }
 
     #[test]
     fn grouped_sql_shares_output_schema_and_preserves_nullable_slots() {
-        let runtime = RedDBRuntime::in_memory().expect("in-memory server");
+        let rt = RedDBRuntime::in_memory().expect("rt");
         for sql in [
             "SET CONFIG runtime.result_cache.enabled = false",
             "CREATE TABLE events (g INTEGER, v INTEGER)",
             "INSERT INTO events (g, v) VALUES (NULL, NULL), (7, 3), (7, NULL)",
-        ] {
-            runtime.execute_query(sql).expect("group fixture");
-        }
-        let output = runtime
-            .execute_query("SELECT g, COUNT(*), COUNT(v), SUM(v) FROM events GROUP BY g")
-            .expect("grouped SQL")
-            .result;
-        assert_eq!(output.columns, ["g", "COUNT(*)", "COUNT(v)", "SUM(v)"]);
-        assert_eq!(output.records.len(), 2);
-        let null = output
-            .records
-            .iter()
-            .find(|r| r.get("g") == Some(&Value::Null))
-            .unwrap();
-        let seven = output
-            .records
-            .iter()
-            .find(|r| r.get("g") == Some(&Value::Integer(7)))
-            .unwrap();
-        assert!(std::sync::Arc::ptr_eq(
-            null.columnar_schema().unwrap(),
-            seven.columnar_schema().unwrap()
-        ));
-        for (row, count, non_null, sum) in
-            [(null, 1, 0, Value::Null), (seven, 2, 1, Value::Integer(3))]
-        {
-            assert_eq!(row.get("COUNT(*)"), Some(&Value::Integer(count)));
-            assert_eq!(row.get("COUNT(v)"), Some(&Value::Integer(non_null)));
+        ] { rt.execute_query(sql).expect(sql); }
+        let out = rt.execute_query("SELECT g, COUNT(*), COUNT(v), SUM(v) FROM events GROUP BY g").expect("sql").result;
+        assert_eq!(out.columns, ["g", "COUNT(*)", "COUNT(v)", "SUM(v)"]);
+        assert_eq!(out.records.len(), 2);
+        let null = out.records.iter().find(|r| r.get("g") == Some(&Value::Null)).unwrap();
+        let seven = out.records.iter().find(|r| r.get("g") == Some(&Value::Integer(7))).unwrap();
+        assert!(std::sync::Arc::ptr_eq(null.columnar_schema().unwrap(), seven.columnar_schema().unwrap()));
+        for (row, cnt, nn, sum) in [(null, 1, 0, Value::Null), (seven, 2, 1, Value::Integer(3))] {
+            assert_eq!(row.get("COUNT(*)"), Some(&Value::Integer(cnt)));
+            assert_eq!(row.get("COUNT(v)"), Some(&Value::Integer(nn)));
             assert_eq!(row.get("SUM(v)"), Some(&sum));
         }
     }
 
     #[test]
     fn count_star_between_column_aggregates_keeps_their_inputs_aligned() {
-        let runtime = RedDBRuntime::in_memory().expect("in-memory server");
+        let rt = RedDBRuntime::in_memory().expect("rt");
         for sql in [
             "CREATE TABLE events (g INTEGER, amount INTEGER, stamp INTEGER)",
             "INSERT INTO events (g, amount, stamp) VALUES (4, 7, NULL), (4, 12, 1)",
-        ] {
-            runtime.execute_query(sql).expect("mixed aggregate fixture");
-        }
-        let result = runtime
-            .execute_query("SELECT g, SUM(amount), COUNT(*), COUNT(stamp) FROM events GROUP BY g")
-            .expect("grouped SQL")
-            .result;
-        assert_eq!(result.records.len(), 1);
-        let row = &result.records[0];
+        ] { rt.execute_query(sql).expect(sql); }
+        let res = rt.execute_query("SELECT g, SUM(amount), COUNT(*), COUNT(stamp) FROM events GROUP BY g").expect("sql").result;
+        assert_eq!(res.records.len(), 1);
+        let row = &res.records[0];
         assert_eq!(row.get("SUM(amount)"), Some(&Value::Integer(19)));
         assert_eq!(row.get("COUNT(*)"), Some(&Value::Integer(2)));
         assert_eq!(row.get("COUNT(stamp)"), Some(&Value::Integer(1)));
@@ -4745,84 +3857,38 @@ mod streaming_group_memory_tests {
 
     #[test]
     fn aggregate_output_keeps_last_value_for_colliding_column_names() {
-        let runtime = RedDBRuntime::in_memory().expect("in-memory server");
-        for sql in [
-            r#"CREATE TABLE events ("COUNT(*)" INTEGER)"#,
-            r#"INSERT INTO events ("COUNT(*)") VALUES (7), (7)"#,
-        ] {
-            runtime.execute_query(sql).expect("collision fixture");
+        let rt = RedDBRuntime::in_memory().expect("rt");
+        for sql in [r#"CREATE TABLE events ("COUNT(*)" INTEGER)"#, r#"INSERT INTO events ("COUNT(*)") VALUES (7), (7)"#] {
+            rt.execute_query(sql).expect(sql);
         }
-        let result = runtime
-            .execute_query(r#"SELECT "COUNT(*)", COUNT(*) FROM events GROUP BY "COUNT(*)""#)
-            .expect("grouped SQL")
-            .result;
-        assert_eq!(result.columns, ["COUNT(*)", "COUNT(*)"]);
-        assert_eq!(result.records.len(), 1);
-        assert_eq!(result.records[0].get("COUNT(*)"), Some(&Value::Integer(2)));
+        let res = rt.execute_query(r#"SELECT "COUNT(*)", COUNT(*) FROM events GROUP BY "COUNT(*)""#).expect("sql").result;
+        assert_eq!(res.columns, ["COUNT(*)", "COUNT(*)"]);
+        assert_eq!(res.records.len(), 1);
+        assert_eq!(res.records[0].get("COUNT(*)"), Some(&Value::Integer(2)));
     }
 
     #[test]
     fn group_by_one_group_does_not_buffer_every_input_row() {
-        let runtime = grouped_runtime();
-        runtime
-            .execute_query("SET CONFIG stream.executor.max_materialized_rows = 1")
-            .expect("existing group remains admissible at the ceiling");
-        // Cache persistence may checkpoint the resident fixture and allocate a
-        // cold page read buffer. This test measures aggregation workspace.
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("isolate aggregation allocations");
-        let (result, allocation) = measure_allocations(|| {
-            runtime.execute_query(
-                "SELECT cohort, COUNT(*), SUM(amount) FROM grouped_rows GROUP BY cohort",
-            )
-        });
-        let result = result.expect("streamed grouped SQL");
-        assert_eq!(result.result.records.len(), 1);
-        assert_eq!(
-            result.result.records[0].get("COUNT(*)"),
-            Some(&Value::Integer(8192))
-        );
-        assert_eq!(
-            result.result.records[0].get("SUM(amount)"),
-            Some(&Value::Integer(16384))
-        );
-        assert!(
-            allocation.largest_allocation_bytes <= 64 * 1024,
-            "one aggregate group must not allocate an input-sized row buffer: {allocation:?}"
-        );
+        let rt = grouped_runtime();
+        rt.execute_query("SET CONFIG stream.executor.max_materialized_rows = 1").expect("cfg");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false").expect("cfg");
+        let (res, alloc) = measure_allocations(|| rt.execute_query("SELECT cohort, COUNT(*), SUM(amount) FROM grouped_rows GROUP BY cohort"));
+        let res = res.expect("streamed");
+        assert_eq!(res.result.records.len(), 1);
+        assert_eq!(res.result.records[0].get("COUNT(*)"), Some(&Value::Integer(8192)));
+        assert_eq!(res.result.records[0].get("SUM(amount)"), Some(&Value::Integer(16384)));
+        assert!(alloc.largest_allocation_bytes <= 64 * 1024, "{alloc:?}");
     }
 
     #[test]
     fn group_by_rejects_next_group_before_scanning_remaining_rows() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory())
-            .expect("in-memory group limit fixture");
-        runtime
-            .execute_query("CREATE TABLE grouped_many (cohort INTEGER)")
-            .expect("declared group schema");
-        for id in 0..25 {
-            runtime
-                .execute_query(&format!("INSERT INTO grouped_many (cohort) VALUES ({id})"))
-                .expect("group row");
-        }
-        runtime
-            .execute_query("SET CONFIG stream.executor.max_materialized_rows = 10")
-            .expect("group ceiling");
-        let error = runtime
-            .execute_query("SELECT cohort, COUNT(*) FROM grouped_many GROUP BY cohort")
-            .expect_err("reject the first group beyond the ceiling");
-        match error {
-            crate::RedDBError::MaterializationLimitExceeded {
-                executor,
-                limit,
-                current,
-            } => {
-                assert_eq!(executor, "aggregation");
-                assert_eq!(limit, 10);
-                assert_eq!(
-                    current, 11,
-                    "stop admitting groups at the ceiling, not after the full scan"
-                );
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt");
+        rt.execute_query("CREATE TABLE grouped_many (cohort INTEGER)").expect("schema");
+        for id in 0..25 { rt.execute_query(&format!("INSERT INTO grouped_many (cohort) VALUES ({id})")).expect("row"); }
+        rt.execute_query("SET CONFIG stream.executor.max_materialized_rows = 10").expect("cfg");
+        match rt.execute_query("SELECT cohort, COUNT(*) FROM grouped_many GROUP BY cohort").expect_err("limit") {
+            crate::RedDBError::MaterializationLimitExceeded { executor, limit, current } => {
+                assert_eq!((executor.as_str(), limit, current), ("aggregation", 10, 11));
             }
             other => panic!("expected materialization limit, got {other:?}"),
         }
@@ -4830,39 +3896,25 @@ mod streaming_group_memory_tests {
 
     #[test]
     fn an_absent_integer_still_charges_the_filtered_count_scan() {
-        let runtime = grouped_runtime();
-        let budget =
-            crate::runtime::function_budget::Scope::enter(256, 10_000).expect("bounded scan work");
+        let rt = grouped_runtime();
+        let budget = crate::runtime::function_budget::Scope::enter(256, 10_000).expect("budget");
         let sql = "SELECT COUNT(*) AS n FROM grouped_rows WHERE cohort=99999";
-        let error = runtime
-            .execute_query(sql)
-            .expect_err("charge nonmatching rows");
-        assert!(error.to_string().contains("work_max"), "{error}");
+        assert!(rt.execute_query(sql).expect_err("charge").to_string().contains("work_max"));
         drop(budget);
-        let result = runtime.execute_query(sql).expect("unbudgeted scan");
-        assert_eq!(result.result.records[0].get("n"), Some(&Value::Integer(0)));
+        assert_eq!(rt.execute_query(sql).expect("ok").result.records[0].get("n"), Some(&Value::Integer(0)));
     }
 
     #[test]
     fn interrupted_group_scan_does_not_return_or_cache_partial_aggregates() {
-        let runtime = grouped_runtime();
+        let rt = grouped_runtime();
         let sql = "SELECT cohort, COUNT(*) FROM grouped_rows GROUP BY cohort";
         {
-            let _budget = crate::runtime::function_budget::Scope::enter(256, 10_000)
-                .expect("bounded scan work");
-            let error = runtime
-                .execute_query(sql)
-                .expect_err("abort a partial aggregate");
-            assert!(error.to_string().contains("work_max"), "{error}");
+            let _budget = crate::runtime::function_budget::Scope::enter(256, 10_000).expect("budget");
+            assert!(rt.execute_query(sql).expect_err("abort").to_string().contains("work_max"));
         }
-        let result = runtime
-            .execute_query(sql)
-            .expect("retry after budget cleanup");
-        assert_eq!(result.result.records.len(), 1);
-        assert_eq!(
-            result.result.records[0].get("COUNT(*)"),
-            Some(&Value::Integer(8192))
-        );
+        let res = rt.execute_query(sql).expect("retry");
+        assert_eq!(res.result.records.len(), 1);
+        assert_eq!(res.result.records[0].get("COUNT(*)"), Some(&Value::Integer(8192)));
     }
 }
 
@@ -4876,676 +3928,332 @@ mod indexed_aggregate_tests {
     use std::collections::BTreeMap;
 
     #[derive(Clone)]
-    struct Row {
-        id: String,
-        organization: &'static str,
-        occurred_at: String,
-        item: &'static str,
-        amount: i64,
-    }
+    struct Row { id: String, organization: &'static str, occurred_at: String, item: &'static str, amount: i64 }
 
     const ITEMS: [&str; 4] = ["cpu", "ram", "disk", "net"];
 
-    /// 6,410 rows: `big` has 200 on each of thirty days, `small` 20 on each
-    /// of twenty, and ten rows carry an item of their own. An index may name
-    /// 200 of them (one in 32) for an aggregate.
+    fn exec(rt: &RedDBRuntime, sql: &str) -> crate::RuntimeQueryResult { rt.execute_query(sql).expect(sql) }
+
     fn ledger() -> Vec<Row> {
-        let at = |day: usize, k: usize| {
-            format!(
-                "2026-11-{day:02}T{:02}:{:02}:00.000Z",
-                k * 7 / 60,
-                k * 7 % 60
-            )
-        };
+        let at = |day: usize, k: usize| format!("2026-11-{day:02}T{:02}:{:02}:00.000Z", k * 7 / 60, k * 7 % 60);
         let mut rows = Vec::new();
         for day in 1..=30 {
             for k in 0..200 {
-                rows.push(Row {
-                    id: format!("b-{day:02}-{k:03}"),
-                    organization: "big",
-                    occurred_at: at(day, k),
-                    item: ITEMS[k % 4],
-                    amount: (day * 1000 + k) as i64,
-                });
+                rows.push(Row { id: format!("b-{day:02}-{k:03}"), organization: "big", occurred_at: at(day, k), item: ITEMS[k % 4], amount: (day * 1000 + k) as i64 });
             }
         }
         for day in 1..=20 {
             for k in 0..20 {
-                rows.push(Row {
-                    id: format!("s-{day:02}-{k:03}"),
-                    organization: "small",
-                    occurred_at: at(day, k),
-                    item: ITEMS[k % 4],
-                    amount: (day * 10 + k) as i64,
-                });
+                rows.push(Row { id: format!("s-{day:02}-{k:03}"), organization: "small", occurred_at: at(day, k), item: ITEMS[k % 4], amount: (day * 10 + k) as i64 });
             }
         }
         for k in 0..10 {
-            rows.push(Row {
-                id: format!("x-{k:03}"),
-                organization: "small",
-                occurred_at: at(25, k),
-                item: "rare",
-                amount: 7,
-            });
+            rows.push(Row { id: format!("x-{k:03}"), organization: "small", occurred_at: at(25, k), item: "rare", amount: 7 });
         }
         rows
     }
 
-    fn load(runtime: &RedDBRuntime, rows: &[Row]) {
-        for query in [
-            "CREATE TABLE ledger (id TEXT PRIMARY KEY, environment TEXT, organization_id TEXT, \
-             occurred_at TEXT, item TEXT, amount INTEGER)",
+    fn load(rt: &RedDBRuntime, rows: &[Row]) {
+        for q in [
+            "CREATE TABLE ledger (id TEXT PRIMARY KEY, environment TEXT, organization_id TEXT, occurred_at TEXT, item TEXT, amount INTEGER)",
             "CREATE INDEX ledger_period ON ledger (environment, organization_id, occurred_at)",
             "CREATE INDEX ledger_item ON ledger (item) USING HASH",
-        ] {
-            runtime.execute_query(query).expect("schema");
-        }
+        ] { exec(rt, q); }
         for batch in rows.chunks(250) {
-            let values = batch
-                .iter()
-                .map(|row| {
-                    format!(
-                        "('{}','stg','{}','{}','{}',{})",
-                        row.id, row.organization, row.occurred_at, row.item, row.amount
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO ledger (id, environment, organization_id, occurred_at, item, \
-                     amount) VALUES {values}"
-                ))
-                .expect("rows");
+            let vals = batch.iter().map(|r| format!("('{}','stg','{}','{}','{}',{})", r.id, r.organization, r.occurred_at, r.item, r.amount)).collect::<Vec<_>>().join(",");
+            exec(rt, &format!("INSERT INTO ledger (id, environment, organization_id, occurred_at, item, amount) VALUES {vals}"));
         }
     }
 
-    fn integer(record: &UnifiedRecord, alias: &str, expression: &str) -> Option<i64> {
-        match record.get(alias).or_else(|| record.get(expression))? {
+    fn integer(rec: &UnifiedRecord, alias: &str, expr: &str) -> Option<i64> {
+        match rec.get(alias).or_else(|| rec.get(expr))? {
             Value::Integer(n) => Some(*n),
             Value::UnsignedInteger(n) => Some(*n as i64),
             Value::BigInt(n) => Some(*n),
             Value::Float(n) => Some(*n as i64),
             Value::Null => None,
-            other => panic!("{alias}: expected a number, got {other:?}"),
+            other => panic!("{alias}: expected number, got {other:?}"),
         }
     }
 
-    fn text(record: &UnifiedRecord, alias: &str, expression: &str) -> Option<String> {
-        match record.get(alias).or_else(|| record.get(expression))? {
-            Value::Text(text) => Some(text.to_string()),
+    fn text(rec: &UnifiedRecord, alias: &str, expr: &str) -> Option<String> {
+        match rec.get(alias).or_else(|| rec.get(expr))? {
+            Value::Text(t) => Some(t.to_string()),
             Value::Null => None,
             other => panic!("{alias}: expected text, got {other:?}"),
         }
     }
 
-    fn period(organization: &str, from: &str, to: &str) -> String {
-        format!(
-            "environment = 'stg' AND organization_id = '{organization}' \
-             AND occurred_at >= '{from}' AND occurred_at < '{to}'"
-        )
-    }
-
-    /// What the rows say, and what the engine says, about one period of one
-    /// organization: totals, per item, and per organization and item.
-    fn check(runtime: &RedDBRuntime, rows: &[Row], organization: &str, from: &str, to: &str) {
-        let within = rows
-            .iter()
-            .filter(|row| {
-                row.organization == organization
-                    && row.occurred_at.as_str() >= from
-                    && row.occurred_at.as_str() < to
-            })
-            .collect::<Vec<_>>();
-        let filter = period(organization, from, to);
-
-        let result = runtime
-            .execute_query(&format!(
-                "SELECT COUNT(*) AS n, SUM(amount) AS total, MIN(occurred_at) AS first_at, \
-                 MAX(occurred_at) AS last_at FROM ledger WHERE {filter}"
-            ))
-            .expect("totals");
-        assert_eq!(result.result.records.len(), 1, "{filter}");
-        let record = &result.result.records[0];
-        assert_eq!(
-            integer(record, "n", "COUNT(*)").unwrap_or(0),
-            within.len() as i64,
-            "{filter}"
-        );
-        assert_eq!(
-            integer(record, "total", "SUM(amount)").unwrap_or(0),
-            within.iter().map(|row| row.amount).sum::<i64>(),
-            "{filter}"
-        );
-        assert_eq!(
-            text(record, "first_at", "MIN(occurred_at)"),
-            within.iter().map(|row| row.occurred_at.clone()).min(),
-            "{filter}"
-        );
-        assert_eq!(
-            text(record, "last_at", "MAX(occurred_at)"),
-            within.iter().map(|row| row.occurred_at.clone()).max(),
-            "{filter}"
-        );
+    fn check(rt: &RedDBRuntime, rows: &[Row], org: &str, from: &str, to: &str) {
+        let within: Vec<_> = rows.iter().filter(|r| r.organization == org && r.occurred_at.as_str() >= from && r.occurred_at.as_str() < to).collect();
+        let filter = format!("environment = 'stg' AND organization_id = '{org}' AND occurred_at >= '{from}' AND occurred_at < '{to}'");
+        let res = exec(rt, &format!("SELECT COUNT(*) AS n, SUM(amount) AS total, MIN(occurred_at) AS first_at, MAX(occurred_at) AS last_at FROM ledger WHERE {filter}"));
+        assert_eq!(res.result.records.len(), 1, "{filter}");
+        let rec = &res.result.records[0];
+        assert_eq!(integer(rec, "n", "COUNT(*)").unwrap_or(0), within.len() as i64, "{filter}");
+        assert_eq!(integer(rec, "total", "SUM(amount)").unwrap_or(0), within.iter().map(|r| r.amount).sum::<i64>(), "{filter}");
+        assert_eq!(text(rec, "first_at", "MIN(occurred_at)"), within.iter().map(|r| r.occurred_at.clone()).min(), "{filter}");
+        assert_eq!(text(rec, "last_at", "MAX(occurred_at)"), within.iter().map(|r| r.occurred_at.clone()).max(), "{filter}");
 
         let mut expected = BTreeMap::<String, (i64, i64)>::new();
-        for row in &within {
-            let entry = expected.entry(row.item.to_string()).or_default();
-            entry.0 += 1;
-            entry.1 += row.amount;
+        for r in &within {
+            let e = expected.entry(r.item.to_string()).or_default();
+            e.0 += 1; e.1 += r.amount;
         }
-        for grouping in ["item", "organization_id, item"] {
-            let result = runtime
-                .execute_query(&format!(
-                    "SELECT {grouping}, COUNT(*) AS n, SUM(amount) AS total FROM ledger \
-                     WHERE {filter} GROUP BY {grouping}"
-                ))
-                .expect("groups");
-            let got = result
-                .result
-                .records
-                .iter()
-                .map(|record| {
-                    (
-                        text(record, "item", "item").expect("item"),
-                        (
-                            integer(record, "n", "COUNT(*)").expect("n"),
-                            integer(record, "total", "SUM(amount)").expect("total"),
-                        ),
-                    )
-                })
-                .collect::<BTreeMap<_, _>>();
-            assert_eq!(got, expected, "{filter} GROUP BY {grouping}");
+        for grp in ["item", "organization_id, item"] {
+            let res = exec(rt, &format!("SELECT {grp}, COUNT(*) AS n, SUM(amount) AS total FROM ledger WHERE {filter} GROUP BY {grp}"));
+            let got: BTreeMap<_, _> = res.result.records.iter().map(|rec| (
+                text(rec, "item", "item").expect("item"),
+                (integer(rec, "n", "COUNT(*)").expect("n"), integer(rec, "total", "SUM(amount)").expect("total")),
+            )).collect();
+            assert_eq!(got, expected, "{filter} GROUP BY {grp}");
         }
     }
 
-    fn indexed_aggregates() -> u64 {
-        INDEXED_AGGREGATES.with(|answered| answered.get())
-    }
+    fn indexed_aggregates() -> u64 { INDEXED_AGGREGATES.with(|a| a.get()) }
 
-    fn count(runtime: &RedDBRuntime, filter: &str) -> i64 {
-        let result = runtime
-            .execute_query(&format!("SELECT COUNT(*) AS n FROM ledger WHERE {filter}"))
-            .expect("count");
-        integer(&result.result.records[0], "n", "COUNT(*)").unwrap_or(0)
+    fn count(rt: &RedDBRuntime, filter: &str) -> i64 {
+        integer(&exec(rt, &format!("SELECT COUNT(*) AS n FROM ledger WHERE {filter}")).result.records[0], "n", "COUNT(*)").unwrap_or(0)
     }
 
     #[test]
     fn a_proven_integer_match_does_not_apply_to_the_next_row() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE ledger (bucket INT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO ledger (bucket) VALUES (7),(NULL),(7),(9),(NULL)")
-            .expect("rows");
-        assert_eq!(count(&runtime, "bucket=7"), 2);
-        assert_eq!(count(&runtime, "bucket=9"), 1);
-        assert_eq!(count(&runtime, "bucket=8"), 0);
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt");
+        exec(&rt, "CREATE TABLE ledger (bucket INT)");
+        exec(&rt, "INSERT INTO ledger (bucket) VALUES (7),(NULL),(7),(9),(NULL)");
+        assert_eq!(count(&rt, "bucket=7"), 2);
+        assert_eq!(count(&rt, "bucket=9"), 1);
+        assert_eq!(count(&rt, "bucket=8"), 0);
     }
 
     #[test]
     fn scalar_count_preserves_empty_results_aliases_and_other_aggregate_slots() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE ledger (bucket INT, amount INT)")
-            .expect("table");
-        let query = |sql: &str| runtime.execute_query(sql).expect(sql).result.records;
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt");
+        exec(&rt, "CREATE TABLE ledger (bucket INT, amount INT)");
+        let query = |sql: &str| exec(&rt, sql).result.records;
         let empty = query("SELECT COUNT(*) AS n FROM ledger WHERE bucket=7");
         assert_eq!(empty.len(), 1);
         assert_eq!(empty[0].get("n"), Some(&Value::Integer(0)));
-        runtime
-            .execute_query("INSERT INTO ledger (bucket, amount) VALUES (7,10),(7,NULL),(1,20)")
-            .expect("rows");
+        exec(&rt, "INSERT INTO ledger (bucket, amount) VALUES (7,10),(7,NULL),(1,20)");
         let same = query("SELECT COUNT(*) AS n, COUNT(*) AS total FROM ledger WHERE bucket=7");
-        for alias in ["n", "total"] {
-            assert_eq!(same[0].get(alias), Some(&Value::Integer(2)));
-        }
-        let mixed =
-            query("SELECT COUNT(*) AS n, COUNT(amount) AS present FROM ledger WHERE bucket=7");
+        for alias in ["n", "total"] { assert_eq!(same[0].get(alias), Some(&Value::Integer(2))); }
+        let mixed = query("SELECT COUNT(*) AS n, COUNT(amount) AS present FROM ledger WHERE bucket=7");
         assert_eq!(mixed[0].get("n"), Some(&Value::Integer(2)));
         assert_eq!(mixed[0].get("present"), Some(&Value::Integer(1)));
-        let filtered = query("SELECT COUNT(*) FILTER (WHERE amount=10) AS n FROM ledger");
-        assert_eq!(filtered[0].get("n"), Some(&Value::Integer(1)));
-        let hidden = query("SELECT COUNT(*) AS n FROM ledger WHERE bucket=7 HAVING SUM(amount)=10");
-        assert_eq!(hidden[0].get("n"), Some(&Value::Integer(2)));
-        assert!(
-            query("SELECT COUNT(*) AS n FROM ledger WHERE bucket=8 HAVING COUNT(*)>0").is_empty()
-        );
-        assert!(
-            query("SELECT COUNT(*) AS n FROM ledger WHERE bucket=7 LIMIT 1 OFFSET 1").is_empty()
-        );
+        assert_eq!(query("SELECT COUNT(*) FILTER (WHERE amount=10) AS n FROM ledger")[0].get("n"), Some(&Value::Integer(1)));
+        assert_eq!(query("SELECT COUNT(*) AS n FROM ledger WHERE bucket=7 HAVING SUM(amount)=10")[0].get("n"), Some(&Value::Integer(2)));
+        assert!(query("SELECT COUNT(*) AS n FROM ledger WHERE bucket=8 HAVING COUNT(*)>0").is_empty());
+        assert!(query("SELECT COUNT(*) AS n FROM ledger WHERE bucket=7 LIMIT 1 OFFSET 1").is_empty());
     }
 
     #[test]
     fn filtered_count_ignores_expired_and_deleted_matching_rows() {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt");
         for sql in [
             "CREATE TABLE ledger (entry INT, bucket INT)",
             "INSERT INTO ledger (entry, bucket) VALUES (1,7),(2,7),(3,9)",
             "INSERT INTO ledger (entry, bucket, _expires_at) VALUES (4,7,1)",
             "DELETE FROM ledger WHERE entry=2",
-        ] {
-            runtime.execute_query(sql).expect(sql);
-        }
-        for (bucket, expected) in [(7, 1), (9, 1), (8, 0)] {
-            let sql = format!("SELECT COUNT(*) AS n FROM ledger WHERE bucket={bucket}");
-            let result = runtime.execute_query(&sql).expect("filtered count");
-            assert_eq!(
-                integer(&result.result.records[0], "n", "COUNT(*)"),
-                Some(expected)
-            );
+        ] { exec(&rt, sql); }
+        for (b, exp) in [(7, 1), (9, 1), (8, 0)] {
+            assert_eq!(count(&rt, &format!("bucket={b}")), exp);
         }
     }
 
     #[test]
     fn negative_filter_literals_retain_their_sign_on_one_connection() {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
-        runtime
-            .execute_query("CREATE TABLE ledger (bucket INTEGER)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO ledger (bucket) VALUES (-10),(0),(29),(30),(31)")
-            .expect("rows");
-        for (predicate, expected) in [
-            ("bucket < -2", 1),
-            ("bucket < -30", 0),
-            ("bucket < -2", 1),
-            ("bucket < - 30", 0),
-            ("bucket < 30", 3),
-            ("bucket < -0", 1),
-        ] {
-            let result = runtime
-                .execute_query(&format!(
-                    "SELECT COUNT(*) AS n FROM ledger WHERE {predicate}"
-                ))
-                .expect("count");
-            assert_eq!(
-                integer(&result.result.records[0], "n", "COUNT(*)"),
-                Some(expected),
-                "{predicate}"
-            );
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt");
+        exec(&rt, "CREATE TABLE ledger (bucket INTEGER)");
+        exec(&rt, "INSERT INTO ledger (bucket) VALUES (-10),(0),(29),(30),(31)");
+        for (pred, exp) in [("bucket < -2", 1), ("bucket < -30", 0), ("bucket < -2", 1), ("bucket < - 30", 0), ("bucket < 30", 3), ("bucket < -0", 1)] {
+            assert_eq!(count(&rt, pred), exp, "{pred}");
         }
     }
 
-    fn disk_resident(directory: &tempfile::TempDir) -> RedDBRuntime {
-        let mut runtime = RedDBRuntime::with_options(
-            RedDBOptions::persistent(directory.path().join("ledger.rdb"))
-                .with_memory_budget(256 * 1024 * 1024)
-                .with_bounded_disk_residency(true),
-        )
-        .expect("runtime");
-        drop(runtime.background_tasks.take());
-        runtime
+    fn disk_resident(dir: &tempfile::TempDir) -> RedDBRuntime {
+        let mut rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(dir.path().join("ledger.rdb")).with_memory_budget(256 * 1024 * 1024).with_bounded_disk_residency(true),
+        ).expect("runtime");
+        drop(rt.background_tasks.take());
+        rt
     }
 
-    /// `SELECT organization_id … GROUP BY organization_id ORDER BY
-    /// organization_id LIMIT n`: the organizations of a period, page after
-    /// page, from the published tree and from changes made after it.
     #[test]
     fn the_organizations_of_a_period_are_listed_from_the_groups_of_an_index() {
-        let directory = tempfile::tempdir().expect("directory");
-        let runtime = disk_resident(&directory);
-        for query in [
-            "CREATE TABLE ledger (id TEXT PRIMARY KEY, environment TEXT, organization_id TEXT, \
-             occurred_at TEXT, amount INTEGER)",
-            "CREATE INDEX ledger_period ON ledger (environment, organization_id, occurred_at)",
-        ] {
-            runtime.execute_query(query).expect("schema");
-        }
-        // (id, environment, organization, occurred_at, amount)
+        let dir = tempfile::tempdir().expect("dir");
+        let rt = disk_resident(&dir);
+        exec(&rt, "CREATE TABLE ledger (id TEXT PRIMARY KEY, environment TEXT, organization_id TEXT, occurred_at TEXT, amount INTEGER)");
+        exec(&rt, "CREATE INDEX ledger_period ON ledger (environment, organization_id, occurred_at)");
         let mut rows: Vec<(String, String, String, String, i64)> = Vec::new();
-        for organization in 0..120 {
-            let name = format!("org-{organization:03}");
+        for org in 0..120 {
+            let name = format!("org-{org:03}");
             for k in 0..40 {
-                rows.push((
-                    format!("{name}-o{k:02}"),
-                    "stg".into(),
-                    name.clone(),
-                    format!("2026-10-{:02}T00:{k:02}:00.000Z", 1 + k % 28),
-                    k,
-                ));
+                rows.push((format!("{name}-o{k:02}"), "stg".into(), name.clone(), format!("2026-10-{:02}T00:{k:02}:00.000Z", 1 + k % 28), k));
             }
-            // Four organizations in five have usage in November.
-            if organization % 5 != 3 {
+            if org % 5 != 3 {
                 for k in 0..3 {
-                    rows.push((
-                        format!("{name}-n{k}"),
-                        "stg".into(),
-                        name.clone(),
-                        format!("2026-11-{:02}T0{k}:00:00.000Z", 1 + organization % 28),
-                        k,
-                    ));
+                    rows.push((format!("{name}-n{k}"), "stg".into(), name.clone(), format!("2026-11-{:02}T0{k}:00:00.000Z", 1 + org % 28), k));
                 }
             }
         }
-        for organization in 200..230 {
-            rows.push((
-                format!("prd-{organization}"),
-                "prd".into(),
-                format!("org-{organization:03}"),
-                "2026-11-05T00:00:00.000Z".into(),
-                1,
-            ));
+        for org in 200..230 {
+            rows.push((format!("prd-{org}"), "prd".into(), format!("org-{org:03}"), "2026-11-05T00:00:00.000Z".into(), 1));
         }
         let insert = |batch: &[(String, String, String, String, i64)]| {
-            let values = batch
-                .iter()
-                .map(|(id, environment, organization, at, amount)| {
-                    format!("('{id}','{environment}','{organization}','{at}',{amount})")
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO ledger (id, environment, organization_id, occurred_at, amount) \
-                     VALUES {values}"
-                ))
-                .expect("rows");
+            let vals = batch.iter().map(|(id, env, org, at, amt)| format!("('{id}','{env}','{org}','{at}',{amt})")).collect::<Vec<_>>().join(",");
+            exec(&rt, &format!("INSERT INTO ledger (id, environment, organization_id, occurred_at, amount) VALUES {vals}"));
         };
-        for batch in rows.chunks(250) {
-            insert(batch);
-        }
-        runtime.checkpoint().expect("rows on disk");
+        for batch in rows.chunks(250) { insert(batch); }
+        rt.checkpoint().expect("rows on disk");
 
-        // After the checkpoint: an organization only the overlay knows, one
-        // that loses its November, and a row moved to another organization.
-        let late = (
-            "late-1".to_string(),
-            "stg".to_string(),
-            "org-500".to_string(),
-            "2026-11-20T00:00:00.000Z".to_string(),
-            1,
-        );
+        let late = ("late-1".into(), "stg".into(), "org-500".into(), "2026-11-20T00:00:00.000Z".into(), 1);
         insert(std::slice::from_ref(&late));
         rows.push(late);
-        runtime
-            .execute_query(
-                "DELETE FROM ledger WHERE organization_id = 'org-010' \
-                 AND occurred_at >= '2026-11-01'",
-            )
-            .expect("delete");
-        rows.retain(|row| !(row.2 == "org-010" && row.3.as_str() >= "2026-11-01"));
-        runtime
-            .execute_query("UPDATE ledger SET organization_id = 'org-600' WHERE id = 'org-020-n0'")
-            .expect("update");
-        for row in &mut rows {
-            if row.0 == "org-020-n0" {
-                row.2 = "org-600".into();
-            }
-        }
+        exec(&rt, "DELETE FROM ledger WHERE organization_id = 'org-010' AND occurred_at >= '2026-11-01'");
+        rows.retain(|r| !(r.2 == "org-010" && r.3.as_str() >= "2026-11-01"));
+        exec(&rt, "UPDATE ledger SET organization_id = 'org-600' WHERE id = 'org-020-n0'");
+        for r in &mut rows { if r.0 == "org-020-n0" { r.2 = "org-600".into(); } }
 
         let expected = |cursor: &str, amount: Option<i64>, limit: usize, offset: usize| {
             rows.iter()
-                .filter(|row| {
-                    row.1 == "stg"
-                        && row.3.as_str() >= "2026-11-01"
-                        && row.3.as_str() < "2026-12-01"
-                        && row.2.as_str() > cursor
-                        && amount.is_none_or(|amount| row.4 == amount)
-                })
-                .map(|row| row.2.clone())
+                .filter(|r| r.1 == "stg" && r.3.as_str() >= "2026-11-01" && r.3.as_str() < "2026-12-01" && r.2.as_str() > cursor && amount.is_none_or(|a| r.4 == a))
+                .map(|r| r.2.clone())
                 .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .collect::<Vec<_>>()
+                .into_iter().skip(offset).take(limit).collect::<Vec<_>>()
         };
-        let listed = |sql: &str| {
-            runtime
-                .execute_query(sql)
-                .expect(sql)
-                .result
-                .records
-                .iter()
-                .map(|record| {
-                    text(record, "organization_id", "organization_id").expect("organization")
-                })
-                .collect::<Vec<_>>()
-        };
-        let period = "environment = 'stg' AND occurred_at >= '2026-11-01T00:00:00.000Z' \
-                      AND occurred_at < '2026-12-01T00:00:00.000Z'";
+        let listed = |sql: &str| exec(&rt, sql).result.records.iter().map(|r| text(r, "organization_id", "organization_id").expect("org")).collect::<Vec<_>>();
+        let period = "environment = 'stg' AND occurred_at >= '2026-11-01T00:00:00.000Z' AND occurred_at < '2026-12-01T00:00:00.000Z'";
 
-        let mut cursor = String::new();
-        let mut listed_all = Vec::new();
+        let (mut cursor, mut listed_all) = (String::new(), Vec::new());
         loop {
-            let sql = format!(
-                "SELECT organization_id FROM ledger WHERE {period} AND organization_id > \
-                 '{cursor}' GROUP BY organization_id ORDER BY organization_id LIMIT 25"
-            );
+            let sql = format!("SELECT organization_id FROM ledger WHERE {period} AND organization_id > '{cursor}' GROUP BY organization_id ORDER BY organization_id LIMIT 25");
             let before = indexed_aggregates();
             let page = listed(&sql);
             assert_eq!(page, expected(&cursor, None, 25, 0), "{sql}");
-            assert_eq!(indexed_aggregates(), before + 1, "from the index: {sql}");
-            let Some(last) = page.last() else {
-                break;
-            };
+            assert_eq!(indexed_aggregates(), before + 1, "{sql}");
+            let Some(last) = page.last() else { break };
             cursor = last.clone();
             listed_all.extend(page);
         }
         assert_eq!(listed_all, expected("", None, usize::MAX, 0));
-        assert!(listed_all.contains(&"org-500".to_string()));
-        assert!(listed_all.contains(&"org-600".to_string()));
-        assert!(listed_all.contains(&"org-020".to_string()));
-        assert!(!listed_all.contains(&"org-010".to_string()));
-        assert!(!listed_all.contains(&"org-013".to_string()));
+        for present in ["org-500", "org-600", "org-020"] { assert!(listed_all.contains(&present.to_string())); }
+        for absent in ["org-010", "org-013"] { assert!(!listed_all.contains(&absent.to_string())); }
 
         let before = indexed_aggregates();
-        let sql = format!(
-            "SELECT organization_id FROM ledger WHERE {period} AND organization_id > '' \
-             GROUP BY organization_id ORDER BY organization_id LIMIT 10 OFFSET 30"
-        );
-        assert_eq!(listed(&sql), expected("", None, 10, 30), "{sql}");
-        assert_eq!(indexed_aggregates(), before + 1, "an offset");
-        let sql = format!(
-            "SELECT organization_id FROM ledger WHERE {period} AND organization_id > 'org-100' \
-             GROUP BY organization_id"
-        );
-        let mut every = listed(&sql);
+        assert_eq!(listed(&format!("SELECT organization_id FROM ledger WHERE {period} AND organization_id > '' GROUP BY organization_id ORDER BY organization_id LIMIT 10 OFFSET 30")), expected("", None, 10, 30));
+        assert_eq!(indexed_aggregates(), before + 1);
+        let mut every = listed(&format!("SELECT organization_id FROM ledger WHERE {period} AND organization_id > 'org-100' GROUP BY organization_id"));
         every.sort();
-        assert_eq!(every, expected("org-100", None, usize::MAX, 0), "{sql}");
-        assert_eq!(indexed_aggregates(), before + 2, "no limit");
+        assert_eq!(every, expected("org-100", None, usize::MAX, 0));
+        assert_eq!(indexed_aggregates(), before + 2);
 
-        // A condition the index does not hold, met by a later row of each
-        // group than the walk reads, and an order the index does not give:
-        // both are answered by the walk of the table.
-        let sql = format!(
-            "SELECT organization_id FROM ledger WHERE {period} AND amount = 2 AND \
-             organization_id > '' GROUP BY organization_id ORDER BY organization_id LIMIT 25"
-        );
-        assert_eq!(listed(&sql), expected("", Some(2), 25, 0), "{sql}");
-        let sql = format!(
-            "SELECT organization_id FROM ledger WHERE {period} AND organization_id > '' \
-             GROUP BY organization_id ORDER BY organization_id DESC LIMIT 5"
-        );
+        assert_eq!(listed(&format!("SELECT organization_id FROM ledger WHERE {period} AND amount = 2 AND organization_id > '' GROUP BY organization_id ORDER BY organization_id LIMIT 25")), expected("", Some(2), 25, 0));
         let mut last_five = expected("", None, usize::MAX, 0);
         last_five.reverse();
         last_five.truncate(5);
-        assert_eq!(listed(&sql), last_five, "{sql}");
+        assert_eq!(listed(&format!("SELECT organization_id FROM ledger WHERE {period} AND organization_id > '' GROUP BY organization_id ORDER BY organization_id DESC LIMIT 5")), last_five);
     }
 
     #[test]
     fn an_aggregate_over_a_small_part_of_a_table_reads_the_rows_its_index_names() {
-        let directory = tempfile::tempdir().expect("directory");
-        let runtime = disk_resident(&directory);
+        let dir = tempfile::tempdir().expect("dir");
+        let rt = disk_resident(&dir);
         let rows = ledger();
-        load(&runtime, &rows);
-        runtime.checkpoint().expect("rows on disk");
-
-        // One row by its key, a day of the small organization, a day of the
-        // large one: each within what an index may name.
-        let before = indexed_aggregates();
-        assert_eq!(count(&runtime, "id = 'b-17-042'"), 1);
-        assert_eq!(count(&runtime, "id = 'absent'"), 0);
-        assert_eq!(indexed_aggregates(), before + 2, "a key names its row");
+        load(&rt, &rows);
+        rt.checkpoint().expect("rows on disk");
 
         let before = indexed_aggregates();
-        check(&runtime, &rows, "small", "2026-11-05", "2026-11-06");
-        assert_eq!(indexed_aggregates(), before + 3, "a day of twenty rows");
-        let before = indexed_aggregates();
-        check(&runtime, &rows, "big", "2026-11-17", "2026-11-18");
-        assert_eq!(
-            indexed_aggregates(),
-            before + 3,
-            "a day of two hundred rows"
-        );
-        // A period no row is in.
-        let before = indexed_aggregates();
-        check(&runtime, &rows, "small", "2026-12-01", "2026-12-02");
-        assert_eq!(indexed_aggregates(), before + 3, "an empty period");
+        assert_eq!(count(&rt, "id = 'b-17-042'"), 1);
+        assert_eq!(count(&rt, "id = 'absent'"), 0);
+        assert_eq!(indexed_aggregates(), before + 2);
 
-        // Two days of the large organization are more than one row in 32,
-        // and a month is most of the table: the collection is walked.
+        for (org, from, to) in [("small", "2026-11-05", "2026-11-06"), ("big", "2026-11-17", "2026-11-18"), ("small", "2026-12-01", "2026-12-02")] {
+            let before = indexed_aggregates();
+            check(&rt, &rows, org, from, to);
+            assert_eq!(indexed_aggregates(), before + 3);
+        }
         let before = indexed_aggregates();
-        check(&runtime, &rows, "big", "2026-11-17", "2026-11-19");
-        check(&runtime, &rows, "big", "2026-11-01", "2026-12-01");
-        assert_eq!(indexed_aggregates(), before, "wide periods walk the table");
+        check(&rt, &rows, "big", "2026-11-17", "2026-11-19");
+        check(&rt, &rows, "big", "2026-11-01", "2026-12-01");
+        assert_eq!(indexed_aggregates(), before);
 
-        // An equality that a hash index answers.
         let before = indexed_aggregates();
-        assert_eq!(count(&runtime, "item = 'rare'"), 10);
-        assert_eq!(count(&runtime, "item = 'unknown'"), 0);
-        assert_eq!(
-            indexed_aggregates(),
-            before + 2,
-            "a hash index names its rows"
-        );
-        assert_eq!(count(&runtime, "item = 'cpu'"), 1600);
+        assert_eq!(count(&rt, "item = 'rare'"), 10);
+        assert_eq!(count(&rt, "item = 'unknown'"), 0);
+        assert_eq!(indexed_aggregates(), before + 2);
+        assert_eq!(count(&rt, "item = 'cpu'"), 1600);
     }
 
     #[test]
     fn an_indexed_aggregate_sees_what_a_walk_of_the_table_sees_as_rows_change() {
-        let directory = tempfile::tempdir().expect("directory");
-        let runtime = disk_resident(&directory);
+        let dir = tempfile::tempdir().expect("dir");
+        let rt = disk_resident(&dir);
         let mut rows = ledger();
-        load(&runtime, &rows);
-        runtime.checkpoint().expect("rows on disk");
-        let day = |runtime: &RedDBRuntime, rows: &[Row]| {
-            check(runtime, rows, "small", "2026-11-05", "2026-11-06");
-            check(runtime, rows, "small", "2026-11-06", "2026-11-07");
+        load(&rt, &rows);
+        rt.checkpoint().expect("rows on disk");
+        let day = |rt: &RedDBRuntime, rows: &[Row]| {
+            check(rt, rows, "small", "2026-11-05", "2026-11-06");
+            check(rt, rows, "small", "2026-11-06", "2026-11-07");
         };
-        day(&runtime, &rows);
-
-        // New versions of rows, a row that leaves the period, one that
-        // enters it, one that is deleted and one that is new: first only in
-        // memory, then on disk.
-        let change = |runtime: &RedDBRuntime, rows: &mut Vec<Row>, round: i64| {
-            runtime
-                .execute_query(&format!(
-                    "UPDATE ledger SET amount = amount + {round} WHERE organization_id = 'small' \
-                     AND occurred_at >= '2026-11-05' AND occurred_at < '2026-11-06'"
-                ))
-                .expect("new versions");
-            for row in rows.iter_mut().filter(|row| {
-                row.organization == "small"
-                    && row.occurred_at.as_str() >= "2026-11-05"
-                    && row.occurred_at.as_str() < "2026-11-06"
-            }) {
-                row.amount += round;
+        day(&rt, &rows);
+        let change = |rt: &RedDBRuntime, rows: &mut Vec<Row>, round: i64| {
+            exec(rt, &format!("UPDATE ledger SET amount = amount + {round} WHERE organization_id = 'small' AND occurred_at >= '2026-11-05' AND occurred_at < '2026-11-06'"));
+            for r in rows.iter_mut().filter(|r| r.organization == "small" && r.occurred_at.as_str() >= "2026-11-05" && r.occurred_at.as_str() < "2026-11-06") {
+                r.amount += round;
             }
-            let leaves = format!("s-05-{:03}", round);
-            let enters = format!("s-06-{:03}", round);
-            let moved_out = format!("2026-11-06T23:{:02}:00.000Z", round);
-            let moved_in = format!("2026-11-05T23:{:02}:00.000Z", round);
-            for (id, occurred_at) in [(&leaves, &moved_out), (&enters, &moved_in)] {
-                runtime
-                    .execute_query(&format!(
-                        "UPDATE ledger SET occurred_at = '{occurred_at}' WHERE id = '{id}'"
-                    ))
-                    .expect("moved row");
-                rows.iter_mut()
-                    .find(|row| &row.id == id)
-                    .expect("row")
-                    .occurred_at = occurred_at.clone();
+            for (id, at) in [(format!("s-05-{round:03}"), format!("2026-11-06T23:{round:02}:00.000Z")), (format!("s-06-{round:03}"), format!("2026-11-05T23:{round:02}:00.000Z"))] {
+                exec(rt, &format!("UPDATE ledger SET occurred_at = '{at}' WHERE id = '{id}'"));
+                rows.iter_mut().find(|r| r.id == id).expect("row").occurred_at = at;
             }
             let deleted = format!("s-05-{:03}", 10 + round);
-            runtime
-                .execute_query(&format!("DELETE FROM ledger WHERE id = '{deleted}'"))
-                .expect("deleted row");
-            rows.retain(|row| row.id != deleted);
-            let added = Row {
-                id: format!("n-{round:03}"),
-                organization: "small",
-                occurred_at: format!("2026-11-05T12:{:02}:30.000Z", round),
-                item: "cpu",
-                amount: 5,
-            };
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO ledger (id, environment, organization_id, occurred_at, item, \
-                     amount) VALUES ('{}','stg','small','{}','cpu',5)",
-                    added.id, added.occurred_at
-                ))
-                .expect("new row");
+            exec(rt, &format!("DELETE FROM ledger WHERE id = '{deleted}'"));
+            rows.retain(|r| r.id != deleted);
+            let added = Row { id: format!("n-{round:03}"), organization: "small", occurred_at: format!("2026-11-05T12:{round:02}:30.000Z"), item: "cpu", amount: 5 };
+            exec(rt, &format!("INSERT INTO ledger (id, environment, organization_id, occurred_at, item, amount) VALUES ('{}','stg','small','{}','cpu',5)", added.id, added.occurred_at));
             rows.push(added);
         };
-        change(&runtime, &mut rows, 1);
-        day(&runtime, &rows);
-        runtime.checkpoint().expect("changes on disk");
-        day(&runtime, &rows);
-        change(&runtime, &mut rows, 2);
-        day(&runtime, &rows);
+        change(&rt, &mut rows, 1);
+        day(&rt, &rows);
+        rt.checkpoint().expect("changes on disk");
+        day(&rt, &rows);
+        change(&rt, &mut rows, 2);
+        day(&rt, &rows);
 
-        // A change another connection has not committed is not counted, and
-        // is once it commits.
         set_current_connection_id(11);
-        runtime.execute_query("BEGIN").expect("writer");
-        runtime
-            .execute_query("UPDATE ledger SET amount = amount + 100 WHERE id = 's-05-005'")
-            .expect("pending change");
-        runtime
-            .execute_query(
-                "INSERT INTO ledger (id, environment, organization_id, occurred_at, item, amount) \
-                 VALUES ('pending','stg','small','2026-11-05T13:00:00.000Z','ram',9)",
-            )
-            .expect("pending row");
+        exec(&rt, "BEGIN");
+        exec(&rt, "UPDATE ledger SET amount = amount + 100 WHERE id = 's-05-005'");
+        exec(&rt, "INSERT INTO ledger (id, environment, organization_id, occurred_at, item, amount) VALUES ('pending','stg','small','2026-11-05T13:00:00.000Z','ram',9)");
         set_current_connection_id(12);
-        day(&runtime, &rows);
+        day(&rt, &rows);
 
-        // A reader's transaction keeps what it saw when it began.
         set_current_connection_id(13);
-        runtime.execute_query("BEGIN").expect("reader");
-        day(&runtime, &rows);
+        exec(&rt, "BEGIN");
+        day(&rt, &rows);
         let seen = rows.clone();
         set_current_connection_id(11);
-        runtime.execute_query("COMMIT").expect("writer commits");
-        rows.iter_mut()
-            .find(|row| row.id == "s-05-005")
-            .expect("row")
-            .amount += 100;
-        rows.push(Row {
-            id: "pending".to_string(),
-            organization: "small",
-            occurred_at: "2026-11-05T13:00:00.000Z".to_string(),
-            item: "ram",
-            amount: 9,
-        });
+        exec(&rt, "COMMIT");
+        rows.iter_mut().find(|r| r.id == "s-05-005").expect("row").amount += 100;
+        rows.push(Row { id: "pending".into(), organization: "small", occurred_at: "2026-11-05T13:00:00.000Z".into(), item: "ram", amount: 9 });
         set_current_connection_id(13);
-        day(&runtime, &seen);
-        runtime.execute_query("COMMIT").expect("reader ends");
+        day(&rt, &seen);
+        exec(&rt, "COMMIT");
         set_current_connection_id(12);
-        day(&runtime, &rows);
+        day(&rt, &rows);
 
-        // And after a restart.
-        drop(runtime);
-        let runtime = disk_resident(&directory);
-        day(&runtime, &rows);
+        drop(rt);
+        day(&disk_resident(&dir), &rows);
     }
 
     #[test]
     fn an_indexed_aggregate_agrees_with_the_walk_for_rows_held_in_memory() {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt");
         let rows = ledger();
-        load(&runtime, &rows);
-        check(&runtime, &rows, "small", "2026-11-05", "2026-11-06");
-        check(&runtime, &rows, "big", "2026-11-17", "2026-11-18");
-        check(&runtime, &rows, "big", "2026-11-01", "2026-12-01");
-        assert_eq!(count(&runtime, "id = 'b-17-042'"), 1);
-        assert_eq!(count(&runtime, "item = 'rare'"), 10);
-        assert_eq!(count(&runtime, "item = 'unknown'"), 0);
+        load(&rt, &rows);
+        check(&rt, &rows, "small", "2026-11-05", "2026-11-06");
+        check(&rt, &rows, "big", "2026-11-17", "2026-11-18");
+        check(&rt, &rows, "big", "2026-11-01", "2026-12-01");
+        assert_eq!(count(&rt, "id = 'b-17-042'"), 1);
+        assert_eq!(count(&rt, "item = 'rare'"), 10);
+        assert_eq!(count(&rt, "item = 'unknown'"), 0);
     }
 }

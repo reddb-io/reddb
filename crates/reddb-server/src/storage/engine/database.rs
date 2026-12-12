@@ -163,7 +163,6 @@ pub struct Database {
     /// Background writer handle (P6.T1). `None` when the database
     /// runs in read-only mode or the spawn failed. Dropping the
     /// handle signals the writer thread to exit at the next round.
-    #[allow(dead_code)]
     bgwriter: Option<crate::storage::cache::bgwriter::BgWriterHandle>,
 }
 

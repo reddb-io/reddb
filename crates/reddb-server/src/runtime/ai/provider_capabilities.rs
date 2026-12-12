@@ -510,366 +510,189 @@ impl Registry {
 mod tests {
     use super::*;
 
+    fn caps(c: Capabilities) -> (bool, bool, bool, bool) {
+        (c.supports_citations, c.supports_seed, c.supports_temperature_zero, c.supports_streaming)
+    }
+
+    fn mods(m: Modalities) -> (bool, bool, bool, bool) {
+        (m.embed, m.generate, m.vision, m.moderate)
+    }
+
     #[test]
     fn conservative_defaults_match_ac() {
-        let c = Capabilities::conservative();
-        assert!(!c.supports_citations);
-        assert!(!c.supports_seed);
-        assert!(c.supports_temperature_zero);
-        assert!(!c.supports_streaming);
+        assert_eq!(caps(Capabilities::conservative()), (false, false, true, false));
     }
 
     #[test]
     fn openai_supports_everything() {
-        let c = Capabilities::for_provider("openai");
-        assert!(c.supports_citations);
-        assert!(c.supports_seed);
-        assert!(c.supports_temperature_zero);
-        assert!(c.supports_streaming);
+        assert_eq!(caps(Capabilities::for_provider("openai")), (true, true, true, true));
     }
 
     #[test]
     fn anthropic_no_seed() {
-        let c = Capabilities::for_provider("anthropic");
-        assert!(c.supports_citations);
-        assert!(!c.supports_seed);
-        assert!(c.supports_temperature_zero);
-        assert!(c.supports_streaming);
+        assert_eq!(caps(Capabilities::for_provider("anthropic")), (true, false, true, true));
     }
 
     #[test]
     fn openai_compatible_family_uniform() {
-        for token in ["groq", "together", "openrouter", "venice", "deepseek"] {
-            let c = Capabilities::for_provider(token);
-            assert!(c.supports_citations, "{token} citations");
-            assert!(c.supports_seed, "{token} seed");
-            assert!(c.supports_temperature_zero, "{token} temp0");
-            assert!(c.supports_streaming, "{token} streaming");
+        for t in ["groq", "together", "openrouter", "venice", "deepseek"] {
+            assert_eq!(caps(Capabilities::for_provider(t)), (true, true, true, true), "{t}");
         }
     }
 
     #[test]
     fn ollama_no_citations_but_seed_and_streaming() {
-        let c = Capabilities::for_provider("ollama");
-        assert!(!c.supports_citations);
-        assert!(c.supports_seed);
-        assert!(c.supports_temperature_zero);
-        assert!(c.supports_streaming);
+        assert_eq!(caps(Capabilities::for_provider("ollama")), (false, true, true, true));
     }
 
     #[test]
     fn huggingface_inference_no_seed_no_streaming() {
-        let c = Capabilities::for_provider("huggingface");
-        assert!(!c.supports_citations);
-        assert!(!c.supports_seed);
-        assert!(c.supports_temperature_zero);
-        assert!(!c.supports_streaming);
+        assert_eq!(caps(Capabilities::for_provider("huggingface")), (false, false, true, false));
     }
 
     #[test]
     fn local_backend_has_no_temperature() {
-        let c = Capabilities::for_provider("local");
-        assert!(!c.supports_citations);
-        assert!(!c.supports_seed);
-        assert!(!c.supports_temperature_zero);
-        assert!(!c.supports_streaming);
+        assert_eq!(caps(Capabilities::for_provider("local")), (false, false, false, false));
     }
 
     #[test]
     fn custom_is_conservative() {
-        assert_eq!(
-            Capabilities::for_provider("custom"),
-            Capabilities::conservative()
-        );
+        assert_eq!(Capabilities::for_provider("custom"), Capabilities::conservative());
     }
 
     #[test]
     fn unknown_token_is_conservative() {
-        assert_eq!(
-            Capabilities::for_provider("totally-made-up"),
-            Capabilities::conservative()
-        );
+        assert_eq!(Capabilities::for_provider("totally-made-up"), Capabilities::conservative());
     }
 
     #[test]
     fn token_lookup_is_case_insensitive_via_registry() {
         let r = Registry::new();
-        // Built-in path lower-cases the token before consulting the
-        // match arm, so OPENAI / OpenAI / openai all resolve.
-        assert_eq!(
-            r.capabilities("OPENAI"),
-            Capabilities::for_provider("openai")
-        );
-        assert_eq!(
-            r.capabilities("OpenAi"),
-            Capabilities::for_provider("openai")
-        );
+        assert_eq!(r.capabilities("OPENAI"), Capabilities::for_provider("openai"));
+        assert_eq!(r.capabilities("OpenAi"), Capabilities::for_provider("openai"));
     }
 
     #[test]
     fn override_completely_replaces_builtin_row() {
-        let overridden = Capabilities {
-            supports_citations: false,
-            supports_seed: false,
-            supports_temperature_zero: false,
-            supports_streaming: false,
-        };
-        let r = Registry::new().with_override("openai", overridden);
-        assert_eq!(r.capabilities("openai"), overridden);
-        // Unrelated providers are untouched.
+        let ov = Capabilities { supports_citations: false, supports_seed: false, supports_temperature_zero: false, supports_streaming: false };
+        let r = Registry::new().with_override("openai", ov);
+        assert_eq!(r.capabilities("openai"), ov);
         assert_eq!(r.capabilities("groq"), Capabilities::for_provider("groq"));
     }
 
     #[test]
     fn override_key_is_lowercased() {
-        let custom_caps = Capabilities {
-            supports_citations: true,
-            supports_seed: true,
-            supports_temperature_zero: true,
-            supports_streaming: true,
-        };
-        let r = Registry::new().with_override("CUSTOM-INTERNAL", custom_caps);
-        // Stored lower-cased so lookup with any case finds it.
-        assert_eq!(r.capabilities("custom-internal"), custom_caps);
-        assert_eq!(r.capabilities("Custom-Internal"), custom_caps);
+        let cc = Capabilities { supports_citations: true, supports_seed: true, supports_temperature_zero: true, supports_streaming: true };
+        let r = Registry::new().with_override("CUSTOM-INTERNAL", cc);
+        assert_eq!(r.capabilities("custom-internal"), cc);
+        assert_eq!(r.capabilities("Custom-Internal"), cc);
     }
 
     #[test]
     fn lenient_always_allowed_regardless_of_provider() {
         let r = Registry::new();
-        for token in ["openai", "huggingface", "local", "totally-made-up"] {
-            let outcome = r.evaluate_mode(token, Mode::Lenient);
-            assert_eq!(
-                outcome,
-                ModeOutcome::Allowed {
-                    effective: Mode::Lenient
-                },
-                "lenient should pass through for {token}"
-            );
-            assert!(outcome.warning().is_none());
+        for t in ["openai", "huggingface", "local", "totally-made-up"] {
+            let out = r.evaluate_mode(t, Mode::Lenient);
+            assert_eq!(out, ModeOutcome::Allowed { effective: Mode::Lenient }, "{t}");
+            assert!(out.warning().is_none());
         }
     }
 
     #[test]
     fn strict_allowed_for_citing_provider() {
-        let r = Registry::new();
-        let outcome = r.evaluate_mode("openai", Mode::Strict);
-        assert_eq!(
-            outcome,
-            ModeOutcome::Allowed {
-                effective: Mode::Strict
-            }
-        );
-        assert!(outcome.warning().is_none());
+        let out = Registry::new().evaluate_mode("openai", Mode::Strict);
+        assert_eq!(out, ModeOutcome::Allowed { effective: Mode::Strict });
+        assert!(out.warning().is_none());
     }
 
     #[test]
     fn strict_downgraded_for_non_citing_provider() {
-        let r = Registry::new();
-        let outcome = r.evaluate_mode("huggingface", Mode::Strict);
-        match outcome {
-            ModeOutcome::Fallback {
-                effective,
-                ref warning,
-            } => {
-                assert_eq!(effective, Mode::Lenient);
-                assert_eq!(warning.kind, ModeWarningKind::ModeFallback);
-                assert!(warning.detail.contains("huggingface"));
-                assert!(warning.detail.contains("strict"));
-            }
-            other => panic!("expected Fallback, got {other:?}"),
-        }
-        assert_eq!(outcome.effective(), Mode::Lenient);
-        assert!(outcome.warning().is_some());
+        let out = Registry::new().evaluate_mode("huggingface", Mode::Strict);
+        assert!(matches!(out, ModeOutcome::Fallback { effective: Mode::Lenient, ref warning } if warning.kind == ModeWarningKind::ModeFallback && warning.detail.contains("huggingface") && warning.detail.contains("strict")));
+        assert_eq!(out.effective(), Mode::Lenient);
+        assert!(out.warning().is_some());
     }
 
     #[test]
     fn strict_downgraded_for_unknown_provider() {
-        let r = Registry::new();
-        let outcome = r.evaluate_mode("brand-new-provider", Mode::Strict);
-        assert_eq!(outcome.effective(), Mode::Lenient);
-        match outcome {
-            ModeOutcome::Fallback { warning, .. } => {
-                assert_eq!(warning.kind, ModeWarningKind::ModeFallback);
-                assert!(warning.detail.contains("brand-new-provider"));
-            }
-            other => panic!("expected Fallback, got {other:?}"),
-        }
+        let out = Registry::new().evaluate_mode("brand-new-provider", Mode::Strict);
+        assert_eq!(out.effective(), Mode::Lenient);
+        assert!(matches!(out, ModeOutcome::Fallback { warning, .. } if warning.kind == ModeWarningKind::ModeFallback && warning.detail.contains("brand-new-provider")));
     }
 
     #[test]
     fn override_can_upgrade_non_citing_provider_to_citing() {
-        let r = Registry::new().with_override(
-            "ollama",
-            Capabilities {
-                supports_citations: true,
-                supports_seed: true,
-                supports_temperature_zero: true,
-                supports_streaming: true,
-            },
-        );
-        let outcome = r.evaluate_mode("ollama", Mode::Strict);
-        assert_eq!(
-            outcome,
-            ModeOutcome::Allowed {
-                effective: Mode::Strict
-            }
-        );
+        let r = Registry::new().with_override("ollama", Capabilities { supports_citations: true, supports_seed: true, supports_temperature_zero: true, supports_streaming: true });
+        assert_eq!(r.evaluate_mode("ollama", Mode::Strict), ModeOutcome::Allowed { effective: Mode::Strict });
     }
 
     #[test]
     fn override_can_downgrade_citing_provider_to_non_citing() {
-        let r = Registry::new().with_override(
-            "openai",
-            Capabilities {
-                supports_citations: false,
-                supports_seed: false,
-                supports_temperature_zero: true,
-                supports_streaming: false,
-            },
-        );
-        let outcome = r.evaluate_mode("openai", Mode::Strict);
-        match outcome {
-            ModeOutcome::Fallback {
-                effective,
-                ref warning,
-            } => {
-                assert_eq!(effective, Mode::Lenient);
-                assert_eq!(warning.kind, ModeWarningKind::ModeFallback);
-                assert!(warning.detail.contains("openai"));
-            }
-            other => panic!("expected Fallback, got {other:?}"),
-        }
+        let r = Registry::new().with_override("openai", Capabilities { supports_citations: false, supports_seed: false, supports_temperature_zero: true, supports_streaming: false });
+        assert!(matches!(r.evaluate_mode("openai", Mode::Strict), ModeOutcome::Fallback { effective: Mode::Lenient, ref warning } if warning.kind == ModeWarningKind::ModeFallback && warning.detail.contains("openai")));
     }
 
     #[test]
     fn evaluate_mode_is_deterministic() {
         let r = Registry::new();
         for _ in 0..16 {
-            assert_eq!(
-                r.evaluate_mode("openai", Mode::Strict),
-                ModeOutcome::Allowed {
-                    effective: Mode::Strict
-                }
-            );
-            assert_eq!(
-                r.evaluate_mode("huggingface", Mode::Strict).effective(),
-                Mode::Lenient
-            );
+            assert_eq!(r.evaluate_mode("openai", Mode::Strict), ModeOutcome::Allowed { effective: Mode::Strict });
+            assert_eq!(r.evaluate_mode("huggingface", Mode::Strict).effective(), Mode::Lenient);
         }
     }
 
     #[test]
     fn all_eleven_provider_tokens_have_explicit_rows() {
-        // The registry should have a non-conservative row for every
-        // built-in provider (10 explicit + custom returns conservative
-        // by design). Pin so adding/removing a provider in
-        // `AiProvider` is a deliberate decision.
-        let citing = [
-            "openai",
-            "anthropic",
-            "groq",
-            "together",
-            "openrouter",
-            "venice",
-            "deepseek",
-        ];
-        let non_citing = ["ollama", "huggingface", "local"];
-        for t in citing {
-            assert!(
-                Capabilities::for_provider(t).supports_citations,
-                "{t} should cite"
-            );
+        for t in ["openai", "anthropic", "groq", "together", "openrouter", "venice", "deepseek"] {
+            assert!(Capabilities::for_provider(t).supports_citations, "{t}");
         }
-        for t in non_citing {
-            assert!(
-                !Capabilities::for_provider(t).supports_citations,
-                "{t} should not cite"
-            );
+        for t in ["ollama", "huggingface", "local"] {
+            assert!(!Capabilities::for_provider(t).supports_citations, "{t}");
         }
-        // Custom is the 11th, and explicitly conservative.
-        assert_eq!(
-            Capabilities::for_provider("custom"),
-            Capabilities::conservative()
-        );
+        assert_eq!(Capabilities::for_provider("custom"), Capabilities::conservative());
     }
-
-    // ---- modality matrix -------------------------------------------------
 
     #[test]
     fn modality_token_roundtrips_through_parse() {
-        for m in Modality::ALL {
-            assert_eq!(Modality::parse(m.token()), Some(m), "{m:?}");
+        for m in Modality::ALL { assert_eq!(Modality::parse(m.token()), Some(m), "{m:?}"); }
+        for (tok, exp) in [("EMBEDDING", Some(Modality::Embed)), ("chat", Some(Modality::Generate)), ("image", Some(Modality::Vision)), ("moderation", Some(Modality::Moderate)), ("nonsense", None)] {
+            assert_eq!(Modality::parse(tok), exp);
         }
-        // case-insensitive + common synonyms
-        assert_eq!(Modality::parse("EMBEDDING"), Some(Modality::Embed));
-        assert_eq!(Modality::parse("chat"), Some(Modality::Generate));
-        assert_eq!(Modality::parse("image"), Some(Modality::Vision));
-        assert_eq!(Modality::parse("moderation"), Some(Modality::Moderate));
-        assert_eq!(Modality::parse("nonsense"), None);
     }
 
     #[test]
     fn unknown_provider_gets_conservative_modalities() {
-        // AC: unknown token → conservative defaults (the two universal
-        // text modalities allowed, specialised ones denied).
         let c = Modalities::for_provider("totally-made-up");
         assert_eq!(c, Modalities::conservative());
-        assert!(c.embed);
-        assert!(c.generate);
-        assert!(!c.vision);
-        assert!(!c.moderate);
-        // `custom` shares the conservative row.
-        assert_eq!(
-            Modalities::for_provider("custom"),
-            Modalities::conservative()
-        );
+        assert_eq!(mods(c), (true, true, false, false));
+        assert_eq!(Modalities::for_provider("custom"), Modalities::conservative());
     }
 
     #[test]
     fn openai_serves_every_modality() {
         let c = Modalities::for_provider("openai");
-        for m in Modality::ALL {
-            assert!(c.supports(m), "openai should serve {m:?}");
-        }
+        assert!(Modality::ALL.into_iter().all(|m| c.supports(m)));
     }
 
     #[test]
     fn minimax_serves_embed_generate_vision_not_moderate() {
-        let c = Modalities::for_provider("minimax");
-        assert!(c.supports(Modality::Embed));
-        assert!(c.supports(Modality::Generate));
-        assert!(c.supports(Modality::Vision));
-        assert!(!c.supports(Modality::Moderate));
+        assert_eq!(mods(Modalities::for_provider("minimax")), (true, true, true, false));
     }
 
     #[test]
     fn anthropic_cannot_embed() {
-        // Anthropic has no embeddings product (pinned elsewhere in the
-        // multi-provider contract tests).
-        assert!(!Modalities::for_provider("anthropic").supports(Modality::Embed));
-        assert!(Modalities::for_provider("anthropic").supports(Modality::Generate));
+        let c = Modalities::for_provider("anthropic");
+        assert!(!c.supports(Modality::Embed) && c.supports(Modality::Generate));
     }
 
     #[test]
     fn local_serves_embed_vision_and_moderate() {
-        let c = Modalities::for_provider("local");
-        assert!(c.supports(Modality::Embed));
-        assert!(c.supports(Modality::Vision));
-        // Content moderation (#1274) rides the in-process local backend
-        // alongside vision (#1275).
-        assert!(c.supports(Modality::Moderate));
-        // Generation stays out of scope for the local backend.
-        assert!(!c.supports(Modality::Generate));
+        assert_eq!(mods(Modalities::for_provider("local")), (true, false, true, true));
     }
 
     #[test]
     fn deepseek_is_generate_only() {
-        let c = Modalities::for_provider("deepseek");
-        assert!(c.supports(Modality::Generate));
-        assert!(!c.supports(Modality::Embed));
-        assert!(!c.supports(Modality::Vision));
-        assert!(!c.supports(Modality::Moderate));
+        assert_eq!(mods(Modalities::for_provider("deepseek")), (false, true, false, false));
     }
 
     #[test]
@@ -883,63 +706,33 @@ mod tests {
 
     #[test]
     fn validate_rejects_incapable_provider_modality() {
-        let r = Registry::new();
-        let err = r
-            .validate_policy_modality("local", "all-MiniLM-L6-v2", Modality::Generate)
-            .expect_err("local cannot generate");
-        assert_eq!(err.provider, "local");
-        assert_eq!(err.modality, Modality::Generate);
+        let err = Registry::new().validate_policy_modality("local", "all-MiniLM-L6-v2", Modality::Generate).unwrap_err();
+        assert_eq!((err.provider.as_str(), err.modality), ("local", Modality::Generate));
         let msg = err.to_string();
-        assert!(msg.contains("local"), "{msg}");
-        assert!(msg.contains("generate"), "{msg}");
-        assert!(msg.contains("all-MiniLM-L6-v2"), "{msg}");
+        assert!(msg.contains("local") && msg.contains("generate") && msg.contains("all-MiniLM-L6-v2"), "{msg}");
     }
 
     #[test]
     fn validate_accepts_capable_provider_modality() {
         let r = Registry::new();
-        assert!(r
-            .validate_policy_modality("openai", "text-embedding-3-small", Modality::Embed)
-            .is_ok());
-        assert!(r
-            .validate_policy_modality("minimax", "abab6.5s-chat", Modality::Vision)
-            .is_ok());
+        assert!(r.validate_policy_modality("openai", "text-embedding-3-small", Modality::Embed).is_ok());
+        assert!(r.validate_policy_modality("minimax", "abab6.5s-chat", Modality::Vision).is_ok());
     }
 
     #[test]
     fn modality_override_completely_replaces_builtin_row() {
-        // Operator declares that their pinned DeepSeek deployment also
-        // exposes an embeddings endpoint.
-        let upgraded = Modalities {
-            embed: true,
-            generate: true,
-            vision: false,
-            moderate: false,
-        };
-        let r = Registry::new().with_modality_override("deepseek", upgraded);
-        assert_eq!(r.modalities("deepseek"), upgraded);
-        assert!(r
-            .validate_policy_modality("deepseek", "deepseek-embed", Modality::Embed)
-            .is_ok());
-        // Unrelated providers keep their built-in rows.
+        let up = Modalities { embed: true, generate: true, vision: false, moderate: false };
+        let r = Registry::new().with_modality_override("deepseek", up);
+        assert_eq!(r.modalities("deepseek"), up);
+        assert!(r.validate_policy_modality("deepseek", "deepseek-embed", Modality::Embed).is_ok());
         assert_eq!(r.modalities("openai"), Modalities::for_provider("openai"));
     }
 
     #[test]
     fn modality_override_can_revoke_a_builtin_capability() {
-        // A locked-down OpenAI deployment with vision disabled.
-        let restricted = Modalities {
-            embed: true,
-            generate: true,
-            vision: false,
-            moderate: false,
-        };
-        let r = Registry::new().with_modality_override("OpenAI", restricted);
-        // Stored lower-cased, so any-case lookup finds it.
-        assert_eq!(r.modalities("openai"), restricted);
-        let err = r
-            .validate_policy_modality("openai", "gpt-4o", Modality::Vision)
-            .expect_err("vision revoked by override");
-        assert_eq!(err.modality, Modality::Vision);
+        let res = Modalities { embed: true, generate: true, vision: false, moderate: false };
+        let r = Registry::new().with_modality_override("OpenAI", res);
+        assert_eq!(r.modalities("openai"), res);
+        assert_eq!(r.validate_policy_modality("openai", "gpt-4o", Modality::Vision).unwrap_err().modality, Modality::Vision);
     }
 }

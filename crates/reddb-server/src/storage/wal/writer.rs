@@ -934,16 +934,14 @@ impl<V: Vfs> WalWriter<V> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::reader::WalReader;
     use super::*;
     use std::path::PathBuf;
 
-    struct FileGuard {
-        path: PathBuf,
-    }
-
+    struct FileGuard(PathBuf);
     impl Drop for FileGuard {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(&self.0);
         }
     }
 
@@ -954,996 +952,384 @@ mod tests {
             name,
             std::process::id(),
         );
-        let guard = FileGuard { path: path.clone() };
         let _ = std::fs::remove_file(&path);
-        (guard, path)
+        (FileGuard(path.clone()), path)
+    }
+
+    fn file_len(path: &Path) -> u64 {
+        std::fs::metadata(path).expect("metadata() should succeed").len()
+    }
+
+    fn allocated_bytes(path: &Path) -> u64 {
+        use fs2::FileExt;
+        std::fs::File::open(path).expect("open").allocated_size().expect("allocated_size")
+    }
+
+    fn read_records(path: &Path) -> Vec<WalRecord> {
+        WalReader::open(path).expect("reader").iter().map(|r| r.expect("valid record").1).collect()
     }
 
     #[test]
-    fn test_create_new_wal() {
-        let (_guard, path) = temp_wal("create");
-        let writer = WalWriter::open(&path).expect("open() should succeed");
+    fn test_basic_append_lsn_sync_truncate_and_reopen() {
+        let (_g1, p1) = temp_wal("create");
+        let w = WalWriter::open(&p1).unwrap();
+        assert_eq!((w.current_lsn(), w.durable_lsn()), (8, 8));
+        assert!(p1.exists());
 
-        // Should start at LSN 8 (after 8-byte header)
-        assert_eq!(writer.current_lsn(), 8);
-        assert!(path.exists());
-    }
+        let (_g2, p2) = temp_wal("append_multi");
+        let mut w = WalWriter::open(&p2).unwrap();
+        assert_eq!(w.append(&WalRecord::Begin { tx_id: 1 }).unwrap(), 8);
+        assert_eq!(w.current_lsn(), 8 + 29);
+        assert_eq!(w.append(&WalRecord::Begin { tx_id: 2 }).unwrap(), 8 + 29);
+        assert_eq!(w.append(&WalRecord::Commit { tx_id: 1 }).unwrap(), 8 + 58);
 
-    #[test]
-    fn test_append_record() {
-        let (_guard, path) = temp_wal("append");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
+        let (_g3, p3) = temp_wal("pagewrite");
+        let mut w = WalWriter::open(&p3).unwrap();
+        assert_eq!(w.append(&WalRecord::Begin { tx_id: 1 }).unwrap(), 8);
+        assert_eq!(w.append(&WalRecord::PageWrite { tx_id: 1, page_id: 100, data: vec![1, 2, 3, 4, 5] }).unwrap(), 8 + 29);
+        assert_eq!(w.current_lsn(), 8 + 29 + 42);
 
-        let record = WalRecord::Begin { tx_id: 42 };
-        let lsn = writer.append(&record).expect("append() should succeed");
+        let (_g4, p4) = temp_wal("checkpoint");
+        let mut w = WalWriter::open(&p4).unwrap();
+        assert_eq!(w.append(&WalRecord::Checkpoint { lsn: 12345 }).unwrap(), 8);
+        assert_eq!(w.current_lsn(), 8 + 29);
 
-        // First record starts at LSN 8
-        assert_eq!(lsn, 8);
-
-        // Next record should start after encoded size
-        // Begin record (v3 framing): 1 (type) + 8 (term) + 8 (ownership_epoch)
-        //   + 8 (tx_id) + 4 (checksum) = 29 bytes
-        assert_eq!(writer.current_lsn(), 8 + 29);
-    }
-
-    #[test]
-    fn test_append_multiple_records() {
-        let (_guard, path) = temp_wal("multi");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-
-        let lsn1 = writer
-            .append(&WalRecord::Begin { tx_id: 1 })
-            .expect("append() should succeed");
-        let lsn2 = writer
-            .append(&WalRecord::Begin { tx_id: 2 })
-            .expect("append() should succeed");
-        let lsn3 = writer
-            .append(&WalRecord::Commit { tx_id: 1 })
-            .expect("append() should succeed");
-
-        assert_eq!(lsn1, 8);
-        assert_eq!(lsn2, 8 + 29);
-        assert_eq!(lsn3, 8 + 29 + 29);
-    }
-
-    #[test]
-    fn test_page_write_lsn() {
-        let (_guard, path) = temp_wal("pagewrite");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-
-        // First record
-        let lsn1 = writer
-            .append(&WalRecord::Begin { tx_id: 1 })
-            .expect("append() should succeed");
-        assert_eq!(lsn1, 8);
-
-        // PageWrite record (v3 framing): +8 bytes for ownership_epoch vs v2
-        let data = vec![1, 2, 3, 4, 5];
-        let lsn2 = writer
-            .append(&WalRecord::PageWrite {
-                tx_id: 1,
-                page_id: 100,
-                data: data.clone(),
-            })
-            .expect("value is present");
-
-        assert_eq!(lsn2, 8 + 29); // after Begin
-
-        // Next LSN = lsn2 + (1 + 8 + 8 + 8 + 4 + 4 + 5 + 4) = lsn2 + 42
-        assert_eq!(writer.current_lsn(), 8 + 29 + 42);
-    }
-
-    #[test]
-    fn test_sync() {
-        let (_guard, path) = temp_wal("sync");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-
-        writer
-            .append(&WalRecord::Begin { tx_id: 1 })
-            .expect("append() should succeed");
-        writer.sync().expect("sync() should succeed");
-
-        // File should be synced, just verify no error
-        assert!(path.exists());
-    }
-
-    #[test]
-    fn test_truncate() {
-        let (_guard, path) = temp_wal("truncate");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-
-        // Write some records
-        writer
-            .append(&WalRecord::Begin { tx_id: 1 })
-            .expect("append() should succeed");
-        writer
-            .append(&WalRecord::PageWrite {
-                tx_id: 1,
-                page_id: 0,
-                data: vec![0; 100],
-            })
-            .expect("value is present");
-        writer
-            .append(&WalRecord::Commit { tx_id: 1 })
-            .expect("append() should succeed");
-
-        let lsn_before = writer.current_lsn();
-        assert!(lsn_before > 8);
-
-        // Truncate
-        writer.truncate().expect("truncate() should succeed");
-
-        // LSN should be back to 8
-        assert_eq!(writer.current_lsn(), 8);
-
-        // File should be 8 bytes (just header)
-        let len = std::fs::metadata(&path)
-            .expect("metadata() should succeed")
-            .len();
-        assert_eq!(len, 8);
-    }
-
-    #[test]
-    fn test_reopen_existing() {
-        let (_guard, path) = temp_wal("reopen");
-
-        // Create and write
-        let lsn_after_write;
+        let (_g5, p5) = temp_wal("truncate_reopen");
+        let lsn_after;
         {
-            let mut writer = WalWriter::open(&path).expect("open() should succeed");
-            writer
-                .append(&WalRecord::Begin { tx_id: 1 })
-                .expect("append() should succeed");
-            writer
-                .append(&WalRecord::Commit { tx_id: 1 })
-                .expect("append() should succeed");
-            lsn_after_write = writer.current_lsn();
+            let mut w = WalWriter::open(&p5).unwrap();
+            w.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
+            w.append(&WalRecord::PageWrite { tx_id: 1, page_id: 0, data: vec![0; 100] }).unwrap();
+            w.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
+            assert!(w.current_lsn() > 8);
+            w.sync().unwrap();
+            assert_eq!(w.durable_lsn(), w.current_lsn());
+            w.truncate().unwrap();
+            assert_eq!((w.current_lsn(), w.durable_lsn(), file_len(&p5)), (8, 8, 8));
+            w.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
+            w.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
+            w.sync().unwrap();
+            lsn_after = w.current_lsn();
         }
-
-        // Reopen
-        {
-            let writer = WalWriter::open(&path).expect("open() should succeed");
-            // Should continue from where we left off
-            assert_eq!(writer.current_lsn(), lsn_after_write);
-        }
+        let reopened = WalWriter::open(&p5).unwrap();
+        assert_eq!((reopened.current_lsn(), reopened.durable_lsn()), (lsn_after, lsn_after));
     }
 
     #[test]
-    fn test_checkpoint_record() {
-        let (_guard, path) = temp_wal("checkpoint");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
+    fn test_flush_until_and_sync_methods() {
+        let (_g1, p1) = temp_wal("flush_until");
+        let mut w = WalWriter::open(&p1).unwrap();
+        w.flush_until(0).unwrap();
+        w.flush_until(8).unwrap();
+        assert_eq!(w.durable_lsn(), 8);
+        w.append(&WalRecord::Begin { tx_id: 7 }).unwrap();
+        let lo = w.current_lsn();
+        assert_eq!(w.durable_lsn(), 8);
+        w.flush_until(lo).unwrap();
+        assert_eq!(w.durable_lsn(), lo);
+        w.append(&WalRecord::Commit { tx_id: 7 }).unwrap();
+        let hi = w.current_lsn();
+        w.flush_until(hi).unwrap();
+        assert_eq!(w.durable_lsn(), hi);
+        w.flush_until(lo).unwrap();
+        assert_eq!(w.durable_lsn(), hi);
 
-        // Checkpoint is same size as Begin (v3: 1 + 8 + 8 + 8 + 4 = 29)
-        let lsn = writer
-            .append(&WalRecord::Checkpoint { lsn: 12345 })
-            .expect("value is present");
-        assert_eq!(lsn, 8);
-        assert_eq!(writer.current_lsn(), 8 + 29);
-    }
-
-    // -----------------------------------------------------------------
-    // Target 3: durable_lsn / flush_until tests
-    // -----------------------------------------------------------------
-
-    #[test]
-    fn fresh_wal_has_durable_lsn_at_header_end() {
-        let (_guard, path) = temp_wal("durable_init");
-        let writer = WalWriter::open(&path).expect("open() should succeed");
-        assert_eq!(writer.durable_lsn(), 8);
-        assert_eq!(writer.current_lsn(), 8);
-    }
-
-    #[test]
-    fn flush_until_below_durable_is_noop() {
-        let (_guard, path) = temp_wal("flush_noop");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-        // After open, durable_lsn == 8.
-        let before = writer.durable_lsn();
-        writer.flush_until(0).expect("flush_until() should succeed");
-        writer.flush_until(8).expect("flush_until() should succeed");
-        assert_eq!(writer.durable_lsn(), before);
+        let (_g2, p2) = temp_wal("sync_methods");
+        let mut w = WalWriter::open(&p2).unwrap();
+        w.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
+        w.sync().unwrap();
+        assert_eq!(w.last_sync_method, Some(WalSyncMethod::All));
+        assert!(w.last_synced_size >= w.current_lsn());
+        assert!(!w.prealloc_metadata_dirty);
+        let synced_size = w.last_synced_size;
+        w.sync().unwrap();
+        assert_eq!(w.last_sync_method, Some(WalSyncMethod::Data));
+        assert_eq!(w.last_synced_size, synced_size);
+        assert_eq!(w.durable_lsn(), w.current_lsn());
     }
 
     #[test]
-    fn flush_until_advances_durable_to_current() {
-        let (_guard, path) = temp_wal("flush_advance");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-        writer
-            .append(&WalRecord::Begin { tx_id: 7 })
-            .expect("append() should succeed");
-        writer
-            .append(&WalRecord::Commit { tx_id: 7 })
-            .expect("append() should succeed");
-        let target = writer.current_lsn();
-        // Before flush_until, durable still at the header.
-        assert_eq!(writer.durable_lsn(), 8);
-        writer
-            .flush_until(target)
-            .expect("flush_until() should succeed");
-        assert_eq!(writer.durable_lsn(), target);
-    }
-
-    #[test]
-    fn flush_until_is_monotonic() {
-        let (_guard, path) = temp_wal("flush_monotonic");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-        writer
-            .append(&WalRecord::Begin { tx_id: 1 })
-            .expect("append() should succeed");
-        let lo = writer.current_lsn();
-        writer
-            .flush_until(lo)
-            .expect("flush_until() should succeed");
-        let durable_after_lo = writer.durable_lsn();
-        writer
-            .append(&WalRecord::Commit { tx_id: 1 })
-            .expect("append() should succeed");
-        let hi = writer.current_lsn();
-        writer
-            .flush_until(hi)
-            .expect("flush_until() should succeed");
-        assert!(writer.durable_lsn() >= durable_after_lo);
-        // Calling flush_until(lo) after flush_until(hi) is a no-op.
-        writer
-            .flush_until(lo)
-            .expect("flush_until() should succeed");
-        assert_eq!(writer.durable_lsn(), hi);
-    }
-
-    #[test]
-    fn sync_advances_durable_lsn_too() {
-        let (_guard, path) = temp_wal("sync_durable");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-        writer
-            .append(&WalRecord::Begin { tx_id: 9 })
-            .expect("append() should succeed");
-        let before = writer.durable_lsn();
-        let after_append = writer.current_lsn();
-        assert!(after_append > before);
-        writer.sync().expect("sync() should succeed");
-        assert_eq!(writer.durable_lsn(), after_append);
-    }
-
-    #[test]
-    fn sync_all_is_used_when_wal_size_grew() {
-        let (_guard, path) = temp_wal("sync_all_grew");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-
-        writer
-            .append(&WalRecord::Begin { tx_id: 1 })
-            .expect("append() should succeed");
-        writer.sync().expect("sync() should succeed");
-
-        assert_eq!(writer.last_sync_method, Some(WalSyncMethod::All));
-        assert!(writer.last_synced_size >= writer.current_lsn());
-        assert!(!writer.prealloc_metadata_dirty);
-    }
-
-    #[test]
-    fn sync_all_is_used_for_metadata_only_preallocation() {
-        let (_guard, path) = temp_wal("sync_all_prealloc_metadata");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-        if !writer.prealloc_supported {
+    fn test_prealloc_sync_methods_and_group_sync() {
+        let (_g1, p1) = temp_wal("sync_all_prealloc_metadata");
+        let mut w = WalWriter::open(&p1).unwrap();
+        if !w.prealloc_supported {
             return;
         }
+        assert_eq!(w.current_lsn(), 8);
+        assert!(w.prealloc_metadata_dirty);
+        w.sync().unwrap();
+        assert_eq!(w.last_sync_method, Some(WalSyncMethod::All));
+        assert_eq!(w.last_synced_size, w.preallocated_to);
+        assert!(!w.prealloc_metadata_dirty);
 
-        assert_eq!(writer.current_lsn(), 8);
-        assert!(writer.prealloc_metadata_dirty);
+        w.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
+        w.sync().unwrap();
+        assert_eq!(w.last_sync_method, Some(WalSyncMethod::Data));
+        assert!(w.current_lsn() <= w.last_synced_size);
 
-        writer.sync().expect("sync() should succeed");
-
-        assert_eq!(writer.last_sync_method, Some(WalSyncMethod::All));
-        assert_eq!(writer.last_synced_size, writer.preallocated_to);
-        assert!(!writer.prealloc_metadata_dirty);
-    }
-
-    #[test]
-    fn sync_data_is_used_when_wal_size_is_unchanged() {
-        let (_guard, path) = temp_wal("sync_data_unchanged");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-
-        writer
-            .append(&WalRecord::Begin { tx_id: 1 })
-            .expect("append() should succeed");
-        writer.sync().expect("sync() should succeed");
-        let synced_size = writer.last_synced_size;
-        writer.sync().expect("sync() should succeed");
-
-        assert_eq!(writer.last_sync_method, Some(WalSyncMethod::Data));
-        assert_eq!(writer.last_synced_size, synced_size);
-        assert_eq!(writer.durable_lsn(), writer.current_lsn());
-    }
-
-    #[test]
-    fn sync_data_is_used_for_appends_within_synced_preallocation() {
-        let (_guard, path) = temp_wal("sync_data_preallocated_append");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-        if !writer.prealloc_supported {
-            return;
-        }
-
-        writer
-            .append(&WalRecord::Begin { tx_id: 1 })
-            .expect("append() should succeed");
-        writer.sync().expect("sync() should succeed");
-        assert_eq!(writer.last_sync_method, Some(WalSyncMethod::All));
-
-        writer
-            .append(&WalRecord::Commit { tx_id: 1 })
-            .expect("append() should succeed");
-        writer.sync().expect("sync() should succeed");
-
-        assert_eq!(writer.last_sync_method, Some(WalSyncMethod::Data));
-        assert_eq!(writer.durable_lsn(), writer.current_lsn());
-        assert!(writer.current_lsn() <= writer.last_synced_size);
-    }
-
-    #[test]
-    fn group_sync_uses_sync_data_within_synced_preallocation() {
-        let (_guard, path) = temp_wal("group_sync_data_preallocated_append");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-        if !writer.prealloc_supported {
-            return;
-        }
-
-        writer
-            .append(&WalRecord::Begin { tx_id: 1 })
-            .expect("append() should succeed");
-        writer.sync().expect("sync() should succeed");
-        assert_eq!(writer.last_sync_method, Some(WalSyncMethod::All));
-
-        writer
-            .append(&WalRecord::Commit { tx_id: 1 })
-            .expect("append() should succeed");
-        let sync = writer
-            .drain_for_group_sync()
-            .expect("drain_for_group_sync() should succeed");
+        let (_g2, p2) = temp_wal("group_sync_data_preallocated_append");
+        let mut w = WalWriter::open(&p2).unwrap();
+        w.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
+        w.sync().unwrap();
+        assert_eq!(w.last_sync_method, Some(WalSyncMethod::All));
+        w.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
+        let sync = w.drain_for_group_sync().unwrap();
         assert_eq!(sync.method, WalSyncMethod::Data);
-        sync.sync().expect("sync() should succeed");
-        writer.mark_durable(&sync);
-
-        assert_eq!(writer.last_sync_method, Some(WalSyncMethod::Data));
-        assert_eq!(writer.durable_lsn(), writer.current_lsn());
+        sync.sync().unwrap();
+        w.mark_durable(&sync);
+        assert_eq!(w.last_sync_method, Some(WalSyncMethod::Data));
+        assert_eq!(w.durable_lsn(), w.current_lsn());
     }
 
     #[test]
-    fn truncate_resets_durable_lsn() {
-        let (_guard, path) = temp_wal("truncate_durable");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-        writer
-            .append(&WalRecord::Begin { tx_id: 1 })
-            .expect("append() should succeed");
-        writer.sync().expect("sync() should succeed");
-        assert!(writer.durable_lsn() > 8);
-        writer.truncate().expect("truncate() should succeed");
-        assert_eq!(writer.durable_lsn(), 8);
-        assert_eq!(writer.current_lsn(), 8);
-    }
-
-    #[test]
-    fn reopen_initialises_durable_to_current() {
-        let (_guard, path) = temp_wal("reopen_durable");
-        {
-            let mut writer = WalWriter::open(&path).expect("open() should succeed");
-            writer
-                .append(&WalRecord::Begin { tx_id: 1 })
-                .expect("append() should succeed");
-            writer.sync().expect("sync() should succeed");
-        }
-        let writer = WalWriter::open(&path).expect("open() should succeed");
-        // After reopen, every byte on disk is durable by definition.
-        assert_eq!(writer.durable_lsn(), writer.current_lsn());
-    }
-
-    // -----------------------------------------------------------------
-    // Perf 1.1: BufWriter coalesces small appends until sync
-    // -----------------------------------------------------------------
-
-    #[test]
-    fn bufwriter_coalesces_until_sync() {
-        // Append 100 small records but DO NOT sync. The on-disk file
-        // size must still equal the header (8 bytes) because the
-        // bytes are sitting in the BufWriter, not in the kernel.
-        let (_guard, path) = temp_wal("bufwriter_coalesce");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
+    fn bufwriter_coalescing_drains_and_reopen_contract() {
+        let (_g1, p1) = temp_wal("bufwriter_coalesce");
+        let mut w = WalWriter::open(&p1).unwrap();
         for tx in 0..100u64 {
-            writer
-                .append(&WalRecord::Begin { tx_id: tx })
-                .expect("append() should succeed");
+            w.append(&WalRecord::Begin { tx_id: tx }).unwrap();
         }
-        // current_lsn reflects the in-buffer position. Each v3 Begin record is
-        // 29 bytes: 1 (type) + 8 (term) + 8 (ownership_epoch) + 8 (tx_id)
-        //   + 4 (checksum).
-        assert_eq!(writer.current_lsn(), 8 + 100 * 29);
-        // But the file on disk only has the header.
-        let on_disk = std::fs::metadata(&path)
-            .expect("metadata() should succeed")
-            .len();
-        assert_eq!(on_disk, 8, "BufWriter leaked bytes to disk before sync");
-    }
+        assert_eq!(w.current_lsn(), 8 + 100 * 29);
+        assert_eq!(file_len(&p1), 8, "BufWriter leaked bytes to disk before sync");
+        w.sync().unwrap();
+        assert_eq!(file_len(&p1), w.current_lsn());
+        assert_eq!(w.durable_lsn(), w.current_lsn());
 
-    #[test]
-    fn sync_drains_bufwriter_before_fsync() {
-        // After sync(), the file size must equal current_lsn — the
-        // BufWriter has been flushed and sync_all has hit the kernel.
-        let (_guard, path) = temp_wal("sync_drains");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-        for tx in 0..50u64 {
-            writer
-                .append(&WalRecord::Begin { tx_id: tx })
-                .expect("append() should succeed");
-        }
-        writer.sync().expect("sync() should succeed");
-        let on_disk = std::fs::metadata(&path)
-            .expect("metadata() should succeed")
-            .len();
-        assert_eq!(on_disk, writer.current_lsn());
-        assert_eq!(writer.durable_lsn(), writer.current_lsn());
-    }
-
-    #[test]
-    fn flush_until_drains_bufwriter_too() {
-        // flush_until must drain the BufWriter before calling
-        // sync_all on the underlying file — otherwise pending bytes
-        // never become durable.
-        let (_guard, path) = temp_wal("flush_until_drains");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
+        let (_g2, p2) = temp_wal("flush_until_drains");
+        let mut w = WalWriter::open(&p2).unwrap();
         for tx in 0..30u64 {
-            writer
-                .append(&WalRecord::Begin { tx_id: tx })
-                .expect("append() should succeed");
+            w.append(&WalRecord::Begin { tx_id: tx }).unwrap();
         }
-        let target = writer.current_lsn();
-        writer
-            .flush_until(target)
-            .expect("flush_until() should succeed");
-        let on_disk = std::fs::metadata(&path)
-            .expect("metadata() should succeed")
-            .len();
-        assert_eq!(on_disk, target);
-        assert_eq!(writer.durable_lsn(), target);
-    }
+        let target = w.current_lsn();
+        w.flush_until(target).unwrap();
+        assert_eq!((file_len(&p2), w.durable_lsn()), (target, target));
 
-    #[test]
-    fn truncate_drains_pending_bufwriter_bytes_first() {
-        // If truncate did NOT drain BufWriter first, the pending bytes
-        // would either land in the post-truncate file (corrupting it
-        // with stale records) or be lost. Verify the resulting file
-        // contains only a fresh header.
-        let (_guard, path) = temp_wal("truncate_drain");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-        // Write enough small records to fill some of the 64 KiB buffer
-        // but stay below the auto-flush threshold.
+        let (_g3, p3) = temp_wal("truncate_drain");
+        let mut w = WalWriter::open(&p3).unwrap();
         for tx in 0..200u64 {
-            writer
-                .append(&WalRecord::Begin { tx_id: tx })
-                .expect("append() should succeed");
+            w.append(&WalRecord::Begin { tx_id: tx }).unwrap();
         }
-        // Sanity: bytes are buffered.
-        assert_eq!(
-            std::fs::metadata(&path)
-                .expect("metadata() should succeed")
-                .len(),
-            8
-        );
+        assert_eq!(file_len(&p3), 8);
+        w.truncate().unwrap();
+        assert_eq!((file_len(&p3), w.current_lsn(), w.durable_lsn()), (8, 8, 8));
+        w.append(&WalRecord::Begin { tx_id: 99 }).unwrap();
+        w.sync().unwrap();
+        assert_eq!(file_len(&p3), 8 + 29);
 
-        writer.truncate().expect("truncate() should succeed");
-        // After truncate the file is just the header again.
-        let on_disk = std::fs::metadata(&path)
-            .expect("metadata() should succeed")
-            .len();
-        assert_eq!(on_disk, 8);
-        assert_eq!(writer.current_lsn(), 8);
-        assert_eq!(writer.durable_lsn(), 8);
-
-        // And we can append again successfully.
-        writer
-            .append(&WalRecord::Begin { tx_id: 99 })
-            .expect("append() should succeed");
-        writer.sync().expect("sync() should succeed");
-        assert_eq!(
-            std::fs::metadata(&path)
-                .expect("metadata() should succeed")
-                .len(),
-            8 + 29
-        );
-    }
-
-    #[test]
-    fn reopen_sees_only_synced_records() {
-        // Records that were appended but never sync'd must NOT
-        // survive a reopen — they lived in the BufWriter, never made
-        // it to the kernel, and the previous WalWriter went out of
-        // scope. The new WalWriter reopens the file and reads from
-        // EOF, which reflects only the bytes that hit disk.
-        //
-        // We sync some records, then drop the writer mid-buffer, and
-        // assert the reopen LSN matches only the synced prefix.
-        let (_guard, path) = temp_wal("reopen_synced_only");
+        let (_g4, p4) = temp_wal("reopen_synced_only");
         let synced_lsn;
         {
-            let mut writer = WalWriter::open(&path).expect("open() should succeed");
-            writer
-                .append(&WalRecord::Begin { tx_id: 1 })
-                .expect("append() should succeed");
-            writer.sync().expect("sync() should succeed");
-            synced_lsn = writer.current_lsn();
-            // These records are never sync'd before drop. Drop runs
-            // BufWriter::flush which DOES write them — see note below.
+            let mut w = WalWriter::open(&p4).unwrap();
+            w.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
+            w.sync().unwrap();
+            synced_lsn = w.current_lsn();
             for tx in 100..120u64 {
-                writer
-                    .append(&WalRecord::Begin { tx_id: tx })
-                    .expect("append() should succeed");
+                w.append(&WalRecord::Begin { tx_id: tx }).unwrap();
             }
-            // Without a sync, the in-buffer bytes are still pending.
-            // BufWriter's Drop impl does flush to the file but does
-            // not call sync_all. For reopen-LSN purposes, on-disk
-            // bytes count regardless of fsync, so the reopened LSN
-            // will reflect the dropped writes too.
         }
-        let writer = WalWriter::open(&path).expect("open() should succeed");
-        // The reopen LSN reflects what's physically on disk after
-        // BufWriter::Drop flushes its buffer. That may or may not
-        // include the unsync'd records depending on platform; the
-        // contract we care about is that durable_lsn ≥ synced_lsn.
-        assert!(writer.durable_lsn() >= synced_lsn);
-    }
-
-    // -----------------------------------------------------------------
-    // Issue #893: fallocate-based WAL segment preallocation
-    // -----------------------------------------------------------------
-
-    /// On-disk blocks reserved by `fallocate`, in bytes. Returns the
-    /// allocated size (st_blocks × 512), independent of the logical length.
-    fn allocated_bytes(path: &std::path::Path) -> u64 {
-        use fs2::FileExt;
-        let f = std::fs::File::open(path).expect("open() should succeed");
-        f.allocated_size().expect("allocated_size() should succeed")
+        assert!(WalWriter::open(&p4).unwrap().durable_lsn() >= synced_lsn);
     }
 
     #[test]
-    fn segment_boundary_rounds_strictly_up() {
-        // Always lands one boundary ahead so the reservation stays in front
-        // of the write frontier.
-        assert_eq!(
-            reddb_file::next_main_wal_segment_boundary(0),
-            reddb_file::MAIN_WAL_SEGMENT_BYTES
-        );
-        assert_eq!(
-            reddb_file::next_main_wal_segment_boundary(8),
-            reddb_file::MAIN_WAL_SEGMENT_BYTES
-        );
-        assert_eq!(
-            reddb_file::next_main_wal_segment_boundary(reddb_file::MAIN_WAL_SEGMENT_BYTES - 1),
-            reddb_file::MAIN_WAL_SEGMENT_BYTES
-        );
-        // Exactly on a boundary still advances to the next one.
-        assert_eq!(
-            reddb_file::next_main_wal_segment_boundary(reddb_file::MAIN_WAL_SEGMENT_BYTES),
-            2 * reddb_file::MAIN_WAL_SEGMENT_BYTES
-        );
-        assert_eq!(
-            reddb_file::next_main_wal_segment_boundary(reddb_file::MAIN_WAL_SEGMENT_BYTES + 1),
-            2 * reddb_file::MAIN_WAL_SEGMENT_BYTES
-        );
-    }
-
-    #[test]
-    fn open_preallocates_first_segment() {
-        // A freshly opened WAL must reserve a whole segment up front instead
-        // of growing incrementally (acceptance #1).
-        let (_guard, path) = temp_wal("prealloc_open");
-        let writer = WalWriter::open(&path).expect("open() should succeed");
-        if !writer.prealloc_supported {
-            return; // filesystem without fallocate — feature is a no-op.
+    fn segment_preallocation_bounds_logical_len_truncate_and_recovery() {
+        let seg = reddb_file::MAIN_WAL_SEGMENT_BYTES;
+        for (input, expected) in [(0, seg), (8, seg), (seg - 1, seg), (seg, 2 * seg), (seg + 1, 2 * seg)] {
+            assert_eq!(reddb_file::next_main_wal_segment_boundary(input), expected);
         }
-        assert_eq!(writer.preallocated_to, reddb_file::MAIN_WAL_SEGMENT_BYTES);
-        // The reservation is real on disk, yet the logical file is still just
-        // the 8-byte header.
-        assert!(allocated_bytes(&path) >= reddb_file::MAIN_WAL_SEGMENT_BYTES);
-        assert_eq!(
-            std::fs::metadata(&path)
-                .expect("metadata() should succeed")
-                .len(),
-            8
-        );
-    }
 
-    #[test]
-    fn preallocation_does_not_grow_logical_length() {
-        // The load-bearing invariant for crash recovery: appending records
-        // must NOT inflate the logical file size beyond the real data, or the
-        // EOF scan in WalReader would walk into the reserved tail. Holds on
-        // every filesystem (fallocate keeps i_size pinned; absent fallocate
-        // there is no reservation at all).
-        let (_guard, path) = temp_wal("prealloc_logical");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
+        let (_g1, p1) = temp_wal("prealloc_open_truncate");
+        let mut w = WalWriter::open(&p1).unwrap();
+        if w.prealloc_supported {
+            assert_eq!(w.preallocated_to, seg);
+            assert!(allocated_bytes(&p1) >= seg);
+            assert_eq!(file_len(&p1), 8);
+        }
         for tx in 0..50u64 {
-            writer
-                .append(&WalRecord::Begin { tx_id: tx })
-                .expect("append() should succeed");
+            w.append(&WalRecord::Begin { tx_id: tx }).unwrap();
         }
-        writer.sync().expect("sync() should succeed");
-        let logical = std::fs::metadata(&path)
-            .expect("metadata() should succeed")
-            .len();
-        assert_eq!(logical, 8 + 50 * 29, "preallocation inflated i_size");
-        assert_eq!(writer.current_lsn(), logical);
-    }
+        w.sync().unwrap();
+        assert_eq!(file_len(&p1), 8 + 50 * 29, "preallocation inflated i_size");
+        assert_eq!(w.current_lsn(), file_len(&p1));
 
-    #[test]
-    fn truncate_re_extends_a_fresh_segment() {
-        // After checkpoint truncation the WAL must re-extend rather than grow
-        // unbounded page-by-page (acceptance #2).
-        let (_guard, path) = temp_wal("prealloc_truncate");
-        let mut writer = WalWriter::open(&path).expect("open() should succeed");
-        writer
-            .append(&WalRecord::Begin { tx_id: 1 })
-            .expect("append() should succeed");
-        writer.sync().expect("sync() should succeed");
-
-        writer.truncate().expect("truncate() should succeed");
-
-        assert_eq!(writer.current_lsn(), 8);
-        assert_eq!(
-            std::fs::metadata(&path)
-                .expect("metadata() should succeed")
-                .len(),
-            8
-        );
-        if writer.prealloc_supported {
-            assert_eq!(writer.preallocated_to, reddb_file::MAIN_WAL_SEGMENT_BYTES);
-            assert!(allocated_bytes(&path) >= reddb_file::MAIN_WAL_SEGMENT_BYTES);
+        w.truncate().unwrap();
+        assert_eq!((w.current_lsn(), file_len(&p1)), (8, 8));
+        if w.prealloc_supported {
+            assert_eq!(w.preallocated_to, seg);
+            assert!(allocated_bytes(&p1) >= seg);
         }
-    }
 
-    #[test]
-    fn preallocated_wal_recovers_records_without_trailing_garbage() {
-        // End-to-end: a preallocated WAL must read back exactly the records
-        // written — the reserved (unwritten) tail must be invisible to the
-        // reader, proving crash-recovery is unchanged (acceptance #3).
-        use super::super::reader::WalReader;
-        let (_guard, path) = temp_wal("prealloc_recover");
+        let (_g2, p2) = temp_wal("prealloc_recover");
         {
-            let mut writer = WalWriter::open(&path).expect("open() should succeed");
-            writer
-                .append(&WalRecord::Begin { tx_id: 1 })
-                .expect("append() should succeed");
-            writer
-                .append(&WalRecord::PageWrite {
-                    tx_id: 1,
-                    page_id: 7,
-                    data: vec![1, 2, 3, 4],
-                })
-                .expect("value is present");
-            writer
-                .append(&WalRecord::Commit { tx_id: 1 })
-                .expect("append() should succeed");
-            writer.sync().expect("sync() should succeed");
+            let mut w = WalWriter::open(&p2).unwrap();
+            w.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
+            w.append(&WalRecord::PageWrite { tx_id: 1, page_id: 7, data: vec![1, 2, 3, 4] }).unwrap();
+            w.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
+            w.sync().unwrap();
         }
-        let records: Vec<_> = WalReader::open(&path)
-            .expect("value is present")
-            .iter()
-            .collect::<Result<_, _>>()
-            .expect("reader must stop cleanly at real EOF, not in reserved tail");
+        let records = read_records(&p2);
         assert_eq!(records.len(), 3);
-        assert_eq!(records[0].1, WalRecord::Begin { tx_id: 1 });
-        assert_eq!(records[2].1, WalRecord::Commit { tx_id: 1 });
+        assert_eq!(records[0], WalRecord::Begin { tx_id: 1 });
+        assert_eq!(records[2], WalRecord::Commit { tx_id: 1 });
     }
 
     #[test]
     fn v4_preallocated_wal_round_trip_grow_truncate_and_reopen() {
-        use super::super::reader::WalReader;
         let (_guard, path) = temp_wal("v4_prealloc_roundtrip");
-
-        // 1. Fresh open preallocates initial 256 KiB zeroed file with V4 header.
         let mut expected = Vec::new();
         {
-            let mut writer = WalWriter::open_preallocated(&path).expect("open_preallocated");
-            assert!(writer.preallocated_v4);
-            assert_eq!(
-                std::fs::metadata(&path).expect("meta").len(),
-                reddb_file::PREALLOC_WAL_INITIAL_BYTES
-            );
-            // Cross the 256 KiB -> 1 MiB growth tier with real TxCommitBatch frames.
+            let mut w = WalWriter::open_preallocated(&path).expect("open_preallocated");
+            assert!(w.preallocated_v4);
+            assert_eq!(file_len(&path), reddb_file::PREALLOC_WAL_INITIAL_BYTES);
             for i in 0..90u64 {
-                let rec = WalRecord::TxCommitBatch {
-                    tx_id: i + 1,
-                    actions: vec![vec![(i % 251) as u8; 3_500]],
-                };
-                writer.append(&rec).expect("append");
+                let rec = WalRecord::TxCommitBatch { tx_id: i + 1, actions: vec![vec![(i % 251) as u8; 3_500]] };
+                w.append(&rec).unwrap();
                 expected.push(rec);
             }
-            writer.sync().expect("sync");
+            w.sync().unwrap();
             #[cfg(any(windows, target_os = "linux"))]
-            assert_eq!(
-                writer.last_sync_method,
-                Some(WalSyncMethod::WriteThrough),
-                "V4 preallocated WAL must use OS write-through inside synced VDL"
-            );
-            assert_eq!(
-                std::fs::metadata(&path).expect("meta grown").len(),
-                512 * 1024
-            );
+            assert_eq!(w.last_sync_method, Some(WalSyncMethod::WriteThrough), "V4 preallocated WAL must use OS write-through inside synced VDL");
+            assert_eq!(file_len(&path), 512 * 1024);
         }
-
-        // 2. Reopen via open_preallocated must resume at exact logical end (not 1 MiB).
         {
-            let mut writer = WalWriter::open_preallocated(&path).expect("reopen v4");
-            assert!(writer.current_lsn() < 400_000);
-            let extra = WalRecord::TxCommitBatch {
-                tx_id: 999,
-                actions: vec![b"post-reopen-payload".to_vec()],
-            };
-            writer.append(&extra).expect("append after reopen");
-            writer.sync().expect("sync after reopen");
+            let mut w = WalWriter::open_preallocated(&path).expect("reopen v4");
+            assert!(w.current_lsn() < 400_000);
+            let extra = WalRecord::TxCommitBatch { tx_id: 999, actions: vec![b"post-reopen-payload".to_vec()] };
+            w.append(&extra).unwrap();
+            w.sync().unwrap();
             expected.push(extra);
         }
+        assert_eq!(read_records(&path), expected);
 
-        let read_back: Vec<_> = WalReader::open(&path)
-            .expect("reader open")
-            .iter()
-            .map(|r| r.expect("valid v4 record").1)
-            .collect();
-        assert_eq!(read_back, expected);
-
-        // 3. Truncate clears logical records in-place and re-enables clean appends.
         {
-            let mut writer = WalWriter::open_preallocated(&path).expect("reopen for truncate");
-            writer.truncate().expect("truncate");
-            assert_eq!(writer.current_lsn(), 8);
-            assert_eq!(WalReader::open(&path).expect("reader").iter().count(), 0);
-            let raw = std::fs::read(&path).expect("read truncated v4");
+            let mut w = WalWriter::open_preallocated(&path).expect("reopen for truncate");
+            w.truncate().unwrap();
+            assert_eq!(w.current_lsn(), 8);
+            assert_eq!(WalReader::open(&path).unwrap().iter().count(), 0);
+            let raw = std::fs::read(&path).unwrap();
             assert_eq!(&raw[..8], &reddb_file::encode_wal_file_header_v4());
-            assert!(
-                raw[8..].iter().all(|&b| b == 0),
-                "truncate must zero every byte past header"
-            );
-
-            let fresh = WalRecord::Begin { tx_id: 42 };
-            writer.append(&fresh).expect("append after truncate");
-            writer.sync().expect("sync after truncate");
+            assert!(raw[8..].iter().all(|&b| b == 0), "truncate must zero every byte past header");
+            w.append(&WalRecord::Begin { tx_id: 42 }).unwrap();
+            w.sync().unwrap();
         }
-        let after_trunc: Vec<_> = WalReader::open(&path)
-            .expect("reader after truncate")
-            .iter()
-            .map(|r| r.expect("post-truncate record").1)
-            .collect();
-        assert_eq!(after_trunc, vec![WalRecord::Begin { tx_id: 42 }]);
+        assert_eq!(read_records(&path), vec![WalRecord::Begin { tx_id: 42 }]);
     }
 
     #[test]
     fn v4_preallocated_wal_torn_tail_recovers_while_bitrot_fails_closed() {
-        use super::super::reader::WalReader;
         use std::io::{Seek, Write};
         let (_guard, path) = temp_wal("v4_torn_and_bitrot");
-
-        let valid_lsn;
-        {
-            let mut writer = WalWriter::open_preallocated(&path).expect("open v4");
+        let valid_lsn = {
+            let mut w = WalWriter::open_preallocated(&path).unwrap();
             for tx in 1..=5u64 {
-                writer
-                    .append(&WalRecord::TxCommitBatch {
-                        tx_id: tx,
-                        actions: vec![format!("committed-batch-{tx}").into_bytes()],
-                    })
-                    .expect("append");
+                w.append(&WalRecord::TxCommitBatch { tx_id: tx, actions: vec![format!("committed-batch-{tx}").into_bytes()] }).unwrap();
             }
-            writer.sync().expect("sync");
-            valid_lsn = writer.current_lsn();
-        }
+            w.sync().unwrap();
+            w.current_lsn()
+        };
 
-        // 1. Simulate a power-loss torn write: write only the first half of a 6th
-        //    frame into the pre-zeroed tail, leaving zeros after it.
         let full_6 = WalRecord::TxCommitBatch {
             tx_id: 6,
             actions: vec![b"this-record-will-be-torn-mid-write-on-power-loss".to_vec()],
         }
         .encode();
         {
-            let mut f = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .expect("raw open");
-            f.seek(SeekFrom::Start(valid_lsn)).expect("seek");
-            f.write_all(&full_6[..full_6.len() / 2])
-                .expect("write half frame");
-            f.sync_all().expect("sync");
+            let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            f.seek(SeekFrom::Start(valid_lsn)).unwrap();
+            f.write_all(&full_6[..full_6.len() / 2]).unwrap();
+            f.sync_all().unwrap();
         }
-
         {
-            let mut iter = WalReader::open(&path).expect("reader").iter();
+            let mut iter = WalReader::open(&path).unwrap().iter();
             for tx in 1..=5u64 {
-                let (_, rec) = iter
-                    .next()
-                    .expect("record exists")
-                    .expect("valid committed record");
+                let (_, rec) = iter.next().unwrap().unwrap();
                 assert!(matches!(rec, WalRecord::TxCommitBatch { tx_id, .. } if tx_id == tx));
             }
-            let err = iter
-                .next()
-                .expect("torn tail must surface an error")
-                .expect_err("torn tail must fail");
-            assert_eq!(
-                err.kind(),
-                io::ErrorKind::UnexpectedEof,
-                "torn tail in preallocated V4 WAL must report UnexpectedEof for recovery"
-            );
+            let err = iter.next().unwrap().expect_err("torn tail must fail");
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
             assert_eq!(iter.next_record_lsn(), valid_lsn);
         }
-
-        // Recover torn tail cleanly via truncate_incomplete_tail, then append record #6.
         {
-            let mut writer = WalWriter::open_preallocated(&path).expect("reopen after torn tail");
-            assert_eq!(writer.current_lsn(), valid_lsn);
-            writer
-                .truncate_incomplete_tail(valid_lsn)
-                .expect("zero torn tail");
-            writer
-                .append(&WalRecord::TxCommitBatch {
-                    tx_id: 6,
-                    actions: vec![b"clean-sixth-commit".to_vec()],
-                })
-                .expect("append 6");
-            writer.sync().expect("sync 6");
+            let mut w = WalWriter::open_preallocated(&path).unwrap();
+            assert_eq!(w.current_lsn(), valid_lsn);
+            w.truncate_incomplete_tail(valid_lsn).unwrap();
+            w.append(&WalRecord::TxCommitBatch { tx_id: 6, actions: vec![b"clean-sixth-commit".to_vec()] }).unwrap();
+            w.sync().unwrap();
         }
-        let recovered: Vec<_> = WalReader::open(&path)
-            .expect("reader")
-            .iter()
-            .collect::<Result<_, _>>()
-            .expect("clean recovery after torn tail");
+        let recovered: Vec<_> = WalReader::open(&path).unwrap().iter().collect::<Result<_, _>>().unwrap();
         assert_eq!(recovered.len(), 6);
 
-        // 2. Flip a single bit in the last committed frame (record #6): MUST fail
-        //    closed with InvalidData, NEVER silently truncate committed data!
         let rec6_pos = recovered[5].0;
         {
-            let mut f = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .expect("raw open");
+            let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
             let mut byte = [0u8; 1];
-            f.seek(SeekFrom::Start(rec6_pos + 20)).expect("seek");
-            io::Read::read_exact(&mut f, &mut byte).expect("read");
+            f.seek(SeekFrom::Start(rec6_pos + 20)).unwrap();
+            io::Read::read_exact(&mut f, &mut byte).unwrap();
             byte[0] ^= 0x01;
-            f.seek(SeekFrom::Start(rec6_pos + 20)).expect("seek");
-            f.write_all(&byte).expect("flip bit");
-            f.sync_all().expect("sync");
+            f.seek(SeekFrom::Start(rec6_pos + 20)).unwrap();
+            f.write_all(&byte).unwrap();
+            f.sync_all().unwrap();
         }
-        let err = WalReader::open(&path)
-            .expect("reader")
-            .iter()
-            .collect::<Result<Vec<_>, _>>()
-            .expect_err("bitrot in committed frame must fail closed");
-        assert_eq!(
-            err.kind(),
-            io::ErrorKind::InvalidData,
-            "bitrot must report InvalidData, not UnexpectedEof"
-        );
+        let err = WalReader::open(&path).unwrap().iter().collect::<Result<Vec<_>, _>>().expect_err("bitrot must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
     fn v4_preallocated_open_remains_backward_compatible_with_legacy_v3() {
-        use super::super::reader::WalReader;
         let (_guard, path) = temp_wal("v4_opens_v3");
         {
-            let mut v3 = WalWriter::open(&path).expect("open v3");
-            v3.append(&WalRecord::Begin { tx_id: 1 }).expect("append 1");
-            v3.sync().expect("sync 1");
+            let mut v3 = WalWriter::open(&path).unwrap();
+            v3.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
+            v3.sync().unwrap();
         }
         {
-            let mut reopened = WalWriter::open_preallocated(&path).expect("open legacy v3");
+            let mut reopened = WalWriter::open_preallocated(&path).unwrap();
             assert!(!reopened.preallocated_v4);
-            reopened
-                .append(&WalRecord::Commit { tx_id: 1 })
-                .expect("append 2");
-            reopened.sync().expect("sync 2");
+            reopened.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
+            reopened.sync().unwrap();
         }
-        let recs: Vec<_> = WalReader::open(&path)
-            .expect("reader")
-            .iter()
-            .map(|r| r.expect("record").1)
-            .collect();
-        assert_eq!(
-            recs,
-            vec![
-                WalRecord::Begin { tx_id: 1 },
-                WalRecord::Commit { tx_id: 1 }
-            ]
-        );
+        assert_eq!(read_records(&path), vec![WalRecord::Begin { tx_id: 1 }, WalRecord::Commit { tx_id: 1 }]);
     }
 
     #[test]
     fn v4_wal_adapts_sync_and_prealloc_to_filesystem_profile() {
         #[derive(Clone)]
-        struct ProfiledVfs {
-            profile: reddb_file::FsProfile,
-        }
+        struct ProfiledVfs(reddb_file::FsProfile);
         impl Vfs for ProfiledVfs {
             type File = reddb_file::vfs::StdFile;
-            fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File> {
-                StdVfs.open(path, mode)
-            }
-            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-                StdVfs.rename(from, to)
-            }
-            fn sync_dir(&self, dir: &Path) -> io::Result<()> {
-                StdVfs.sync_dir(dir)
-            }
-            fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
-                StdVfs.create_dir_all(dir)
-            }
-            fn read_dir(&self, dir: &Path) -> io::Result<Vec<reddb_file::vfs::VfsDirEntry>> {
-                StdVfs.read_dir(dir)
-            }
-            fn remove_file(&self, path: &Path) -> io::Result<()> {
-                StdVfs.remove_file(path)
-            }
-            fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
-                StdVfs.remove_dir_all(path)
-            }
-            fn exists(&self, path: &Path) -> bool {
-                StdVfs.exists(path)
-            }
-            fn is_file(&self, path: &Path) -> bool {
-                StdVfs.is_file(path)
-            }
-            fn fs_profile(&self, _path: &Path) -> reddb_file::FsProfile {
-                self.profile.clone()
-            }
+            fn open(&self, p: &Path, m: OpenMode) -> io::Result<Self::File> { StdVfs.open(p, m) }
+            fn rename(&self, a: &Path, b: &Path) -> io::Result<()> { StdVfs.rename(a, b) }
+            fn sync_dir(&self, d: &Path) -> io::Result<()> { StdVfs.sync_dir(d) }
+            fn create_dir_all(&self, d: &Path) -> io::Result<()> { StdVfs.create_dir_all(d) }
+            fn read_dir(&self, d: &Path) -> io::Result<Vec<reddb_file::vfs::VfsDirEntry>> { StdVfs.read_dir(d) }
+            fn remove_file(&self, p: &Path) -> io::Result<()> { StdVfs.remove_file(p) }
+            fn remove_dir_all(&self, p: &Path) -> io::Result<()> { StdVfs.remove_dir_all(p) }
+            fn exists(&self, p: &Path) -> bool { StdVfs.exists(p) }
+            fn is_file(&self, p: &Path) -> bool { StdVfs.is_file(p) }
+            fn fs_profile(&self, _: &Path) -> reddb_file::FsProfile { self.0.clone() }
         }
 
-        // 1. FAT32: disables write-through FUA and grows in 256 KiB steps instead
-        //    of multi-megabyte jumps.
-        {
-            let (_guard, path) = temp_wal("fs_fat32");
-            let vfs = ProfiledVfs {
-                profile: reddb_file::FsProfile::from_kind(reddb_file::FsKind::Fat32, "FAT32", 4096),
-            };
-            let mut w = WalWriter::open_preallocated_with_vfs(vfs, &path).expect("open fat32");
-            assert!(!w.fua_effective, "FAT32 must not enable FUA write-through");
-            let big = WalRecord::TxCommitBatch {
-                tx_id: 1,
-                actions: vec![vec![0xAB; 300 * 1024]],
-            };
-            w.append(&big).expect("append");
-            w.sync().expect("sync");
-            assert_eq!(w.last_sync_method, Some(WalSyncMethod::Data));
-            assert_eq!(
-                std::fs::metadata(&path).expect("meta").len(),
-                512 * 1024,
-                "FAT32 growth must use 256 KiB steps"
-            );
-        }
+        let (_g, path) = temp_wal("fs_fat32");
+        let vfs = ProfiledVfs(reddb_file::FsProfile::from_kind(reddb_file::FsKind::Fat32, "FAT32", 4096));
+        let mut w = WalWriter::open_preallocated_with_vfs(vfs, &path).unwrap();
+        assert!(!w.fua_effective, "FAT32 must not enable FUA write-through");
+        w.append(&WalRecord::TxCommitBatch { tx_id: 1, actions: vec![vec![0xAB; 300 * 1024]] }).unwrap();
+        w.sync().unwrap();
+        assert_eq!(w.last_sync_method, Some(WalSyncMethod::Data));
+        assert_eq!(file_len(&path), 512 * 1024, "FAT32 growth must use 256 KiB steps");
 
-        // 2. NFS & ZFS: disable FUA write-through and use explicit sync_data.
-        for (tag, kind) in [
-            ("fs_nfs", reddb_file::FsKind::Nfs),
-            ("fs_zfs", reddb_file::FsKind::Zfs),
+        for (tag, kind, expected_sync, expect_no_fua) in [
+            ("fs_nfs", reddb_file::FsKind::Nfs, WalSyncMethod::Data, true),
+            ("fs_zfs", reddb_file::FsKind::Zfs, WalSyncMethod::Data, true),
+            ("fs_tmpfs", reddb_file::FsKind::Tmpfs, WalSyncMethod::WriteThrough, false),
         ] {
-            let (_guard, path) = temp_wal(tag);
-            let vfs = ProfiledVfs {
-                profile: reddb_file::FsProfile::from_kind(kind, kind.as_str(), 4096),
-            };
-            let mut w = WalWriter::open_preallocated_with_vfs(vfs, &path).expect("open");
-            assert!(!w.fua_effective, "{tag} must not enable FUA write-through");
-            w.append(&WalRecord::Begin { tx_id: 7 }).expect("append");
-            w.sync().expect("sync");
-            assert_eq!(w.last_sync_method, Some(WalSyncMethod::Data));
-        }
-
-        // 3. tmpfs: volatile RAM disk skips redundant sync barriers.
-        {
-            let (_guard, path) = temp_wal("fs_tmpfs");
-            let vfs = ProfiledVfs {
-                profile: reddb_file::FsProfile::from_kind(reddb_file::FsKind::Tmpfs, "tmpfs", 4096),
-            };
-            let mut w = WalWriter::open_preallocated_with_vfs(vfs, &path).expect("open tmpfs");
-            w.append(&WalRecord::Begin { tx_id: 9 }).expect("append");
-            w.sync().expect("sync");
-            assert_eq!(w.last_sync_method, Some(WalSyncMethod::WriteThrough));
+            let (_g, path) = temp_wal(tag);
+            let vfs = ProfiledVfs(reddb_file::FsProfile::from_kind(kind, kind.as_str(), 4096));
+            let mut w = WalWriter::open_preallocated_with_vfs(vfs, &path).unwrap();
+            if expect_no_fua {
+                assert!(!w.fua_effective, "{tag} must not enable FUA write-through");
+            }
+            w.append(&WalRecord::Begin { tx_id: 7 }).unwrap();
+            w.sync().unwrap();
+            assert_eq!(w.last_sync_method, Some(expected_sync));
         }
     }
 }

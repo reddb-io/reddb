@@ -43,8 +43,8 @@ use reddb_wire::redwire::handshake::{
 };
 use reddb_wire::redwire::{
     build_dispatch_reply_frame, build_error_frame_lossy, build_reply_frame,
-    choose_hello_minor_version, decode_frame, encode_frame, read_frame_async,
-    rewrap_length_prefixed_handler_response, Frame, MessageDirection, MessageKind, REDWIRE_MAGIC,
+    choose_hello_minor_version, encode_frame, read_frame_async,
+    rewrap_length_prefixed_handler_response, Frame, MessageDirection, MessageKind,
 };
 
 enum QueryResponse {
@@ -99,6 +99,172 @@ where
         build_auth_fail_payload(reason),
     )?);
     stream.write_all(&frame).await
+}
+
+async fn refuse_handshake<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    correlation_id: u64,
+    reason: &str,
+) -> io::Result<Option<AuthedSession>> {
+    let fail = encode_frame(&reply_frame_or_io_error(
+        correlation_id,
+        MessageKind::AuthFail,
+        build_auth_fail_payload(reason),
+    )?);
+    let _ = stream.write_all(&fail).await;
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_auth_ok<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    auth_store: Option<&Arc<AuthStore>>,
+    correlation_id: u64,
+    server_features: u32,
+    session_id: String,
+    username: String,
+    role: Role,
+    tenant: Option<String>,
+    browser_login: Option<Arc<VerifiedBrowserCredential>>,
+) -> io::Result<Option<AuthedSession>> {
+    let lease = match acquire_local_connection_lease(auth_store, tenant.as_deref(), &username) {
+        Ok(lease) => lease,
+        Err(reason) => {
+            send_auth_refusal(stream, correlation_id, &reason).await?;
+            return Ok(None);
+        }
+    };
+    let ok_frame = build_auth_ok_frame_from_payload(
+        correlation_id,
+        build_auth_ok(&session_id, &username, role, server_features),
+    )
+    .map_err(|e| io::Error::other(format!("build AuthOk: {e}")))?;
+    stream.write_all(&encode_frame(&ok_frame)).await?;
+    Ok(Some(AuthedSession {
+        username,
+        role,
+        tenant,
+        browser_login,
+        session_id,
+        _lease: lease,
+    }))
+}
+
+fn legacy_or_moved(
+    result: Result<crate::wire::listener::LegacyQueryResponse, reddb_wire::MovedRedirect>,
+    correlation_id: u64,
+) -> QueryResponse {
+    match result {
+        Ok(legacy) => QueryResponse::Legacy(legacy, correlation_id),
+        Err(moved) => {
+            QueryResponse::Frame(reddb_wire::build_moved_redirect_frame(correlation_id, &moved))
+        }
+    }
+}
+
+async fn dispatch_blocking_frame<F>(
+    runtime: &Arc<RedDBRuntime>,
+    out_tx: &super::output_stream::FrameTx,
+    operation_context: OperationContext,
+    role: Role,
+    frame: Frame,
+    f: F,
+) -> io::Result<()>
+where
+    F: FnOnce(&RedDBRuntime, &Frame) -> Frame + Send + 'static,
+{
+    let task_runtime = Arc::clone(runtime);
+    let correlation_id = frame.correlation_id;
+    match redwire_spawn_blocking(runtime.as_ref(), move || {
+        execute_with_redwire_context(&operation_context, role, || f(&task_runtime, &frame))
+    })
+    .await
+    {
+        Ok(response) => queue_send(out_tx, response).await,
+        Err(error) => send_execution_error(out_tx, correlation_id, error).await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_bulk_stream_step<F>(
+    runtime: &Arc<RedDBRuntime>,
+    out_tx: &super::output_stream::FrameTx,
+    operation_context: OperationContext,
+    role: Role,
+    correlation_id: u64,
+    stream_session: &mut Option<crate::wire::listener::BulkStreamSession>,
+    send_if_empty: bool,
+    f: F,
+) -> io::Result<()>
+where
+    F: FnOnce(&RedDBRuntime, &mut Option<crate::wire::listener::BulkStreamSession>) -> Vec<u8>
+        + Send
+        + 'static,
+{
+    let permit = match redwire_execution_permit(runtime.as_ref()).await {
+        Ok(permit) => permit,
+        Err(error) => return send_execution_error(out_tx, correlation_id, error).await,
+    };
+    let task_runtime = Arc::clone(runtime);
+    let task_session = stream_session.take();
+    let result = redwire_spawn_blocking_with_permit(runtime.as_ref(), permit, move || {
+        let mut task_session = task_session;
+        let raw = execute_with_redwire_context(&operation_context, role, || {
+            f(&task_runtime, &mut task_session)
+        });
+        (raw, task_session)
+    })
+    .await;
+    match result {
+        Ok((raw, returned_session)) => {
+            *stream_session = returned_session;
+            if send_if_empty || !raw.is_empty() {
+                queue_send(out_tx, rewrap_length_prefixed_handler_response(&raw, correlation_id))
+                    .await?;
+            }
+            Ok(())
+        }
+        Err(error) => send_execution_error(out_tx, correlation_id, error).await,
+    }
+}
+
+async fn send_input_stream_error(
+    out_tx: &super::output_stream::FrameTx,
+    frame_id: u64,
+    sid: u16,
+    code: &str,
+    message: &str,
+    chunk_seq: u64,
+    recoverable_rid: u64,
+) -> io::Result<()> {
+    let err = super::input_stream::build_input_stream_error_frame(
+        frame_id,
+        sid,
+        code,
+        message,
+        chunk_seq,
+        recoverable_rid,
+    )?;
+    queue_send(out_tx, err).await
+}
+
+async fn send_input_stream_end(
+    out_tx: &super::output_stream::FrameTx,
+    frame_id: u64,
+    sid: u16,
+    state: super::input_stream::InputStreamState,
+    cancelled: bool,
+) -> io::Result<()> {
+    let end = super::input_stream::build_input_stream_end_frame(
+        frame_id,
+        sid,
+        state.row_count,
+        state.chunk_count,
+        state.committed_rid,
+        state.snapshot_lsn,
+        cancelled,
+    )?;
+    queue_send(out_tx, end).await
 }
 
 struct RedWireAuthenticatedSessionPolicy;
@@ -658,35 +824,21 @@ where
                             MessageKind::QueryWithParams => QueryResponse::Frame(
                                 run_query_with_params(&task_runtime, statements.registry(), &frame),
                             ),
-                            MessageKind::QueryBinary => {
-                                match crate::wire::listener::handle_query_binary_or_moved(
+                            MessageKind::QueryBinary => legacy_or_moved(
+                                crate::wire::listener::handle_query_binary_or_moved(
                                     &task_runtime,
                                     &frame.payload,
-                                ) {
-                                    Ok(legacy) => QueryResponse::Legacy(legacy, frame.correlation_id),
-                                    Err(moved) => QueryResponse::Frame(
-                                        reddb_wire::build_moved_redirect_frame(
-                                            frame.correlation_id,
-                                            &moved,
-                                        ),
-                                    ),
-                                }
-                            }
-                            MessageKind::ExecutePrepared => {
-                                match crate::wire::listener::handle_execute_prepared_or_moved(
+                                ),
+                                frame.correlation_id,
+                            ),
+                            MessageKind::ExecutePrepared => legacy_or_moved(
+                                crate::wire::listener::handle_execute_prepared_or_moved(
                                     &task_runtime,
                                     &frame.payload,
                                     &statements,
-                                ) {
-                                    Ok(legacy) => QueryResponse::Legacy(legacy, frame.correlation_id),
-                                    Err(moved) => QueryResponse::Frame(
-                                        reddb_wire::build_moved_redirect_frame(
-                                            frame.correlation_id,
-                                            &moved,
-                                        ),
-                                    ),
-                                }
-                            }
+                                ),
+                                frame.correlation_id,
+                            ),
                             _ => {
                                 unreachable!("only query frames enter the blocking dispatcher")
                             }
@@ -805,82 +957,24 @@ where
             // the same frame kind: payload `payload` = single,
             // payload `payloads` = array.
             MessageKind::BulkInsert => {
-                let task_runtime = Arc::clone(&runtime);
-                let role = session.role;
-                let correlation_id = frame.correlation_id;
-                let result = redwire_spawn_blocking(runtime.as_ref(), move || {
-                    execute_with_redwire_context(&operation_context, role, || {
-                        run_insert_dispatch(&task_runtime, &frame)
-                    })
-                })
-                .await;
-                match result {
-                    Ok(response) => queue_send(&out_tx, response).await?,
-                    Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
-                }
+                dispatch_blocking_frame(&runtime, &out_tx, operation_context, session.role, frame, run_insert_dispatch).await?;
             }
             MessageKind::TypedInsert => {
-                let task_runtime = Arc::clone(&runtime);
-                let role = session.role;
-                let correlation_id = frame.correlation_id;
-                let result = redwire_spawn_blocking(runtime.as_ref(), move || {
-                    execute_with_redwire_context(&operation_context, role, || {
-                        run_typed_insert(&task_runtime, &frame)
-                    })
-                })
-                .await;
-                match result {
-                    Ok(response) => queue_send(&out_tx, response).await?,
-                    Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
-                }
+                dispatch_blocking_frame(&runtime, &out_tx, operation_context, session.role, frame, run_typed_insert).await?;
             }
             MessageKind::BulkInsertBinary => {
-                let task_runtime = Arc::clone(&runtime);
-                let role = session.role;
-                let correlation_id = frame.correlation_id;
-                let result = redwire_spawn_blocking(runtime.as_ref(), move || {
-                    execute_with_redwire_context(&operation_context, role, || {
-                        crate::wire::listener::handle_bulk_insert_binary(
-                            &task_runtime,
-                            &frame.payload,
-                        )
-                    })
+                dispatch_blocking_frame(&runtime, &out_tx, operation_context, session.role, frame, |rt, f| {
+                    let raw = crate::wire::listener::handle_bulk_insert_binary(rt, &f.payload);
+                    rewrap_length_prefixed_handler_response(&raw, f.correlation_id)
                 })
-                .await;
-                match result {
-                    Ok(raw) => {
-                        queue_send(
-                            &out_tx,
-                            rewrap_length_prefixed_handler_response(&raw, correlation_id),
-                        )
-                        .await?
-                    }
-                    Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
-                }
+                .await?;
             }
             MessageKind::BulkInsertPrevalidated => {
-                let task_runtime = Arc::clone(&runtime);
-                let role = session.role;
-                let correlation_id = frame.correlation_id;
-                let result = redwire_spawn_blocking(runtime.as_ref(), move || {
-                    execute_with_redwire_context(&operation_context, role, || {
-                        crate::wire::listener::handle_bulk_insert_binary_prevalidated(
-                            &task_runtime,
-                            &frame.payload,
-                        )
-                    })
+                dispatch_blocking_frame(&runtime, &out_tx, operation_context, session.role, frame, |rt, f| {
+                    let raw = crate::wire::listener::handle_bulk_insert_binary_prevalidated(rt, &f.payload);
+                    rewrap_length_prefixed_handler_response(&raw, f.correlation_id)
                 })
-                .await;
-                match result {
-                    Ok(raw) => {
-                        queue_send(
-                            &out_tx,
-                            rewrap_length_prefixed_handler_response(&raw, correlation_id),
-                        )
-                        .await?
-                    }
-                    Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
-                }
+                .await?;
             }
             // Streaming bulk insert (PG COPY equivalent).
             MessageKind::BulkStreamStart => {
@@ -893,79 +987,31 @@ where
                 .await?;
             }
             MessageKind::BulkStreamRows => {
-                let permit = match redwire_execution_permit(runtime.as_ref()).await {
-                    Ok(permit) => permit,
-                    Err(error) => {
-                        send_execution_error(&out_tx, frame.correlation_id, error).await?;
-                        continue;
-                    }
-                };
-                let task_runtime = Arc::clone(&runtime);
-                let role = session.role;
-                let correlation_id = frame.correlation_id;
-                let task_session = stream_session.take();
-                let result =
-                    redwire_spawn_blocking_with_permit(runtime.as_ref(), permit, move || {
-                        let mut task_session = task_session;
-                        let raw = execute_with_redwire_context(&operation_context, role, || {
-                            crate::wire::listener::handle_stream_rows(
-                                &task_runtime,
-                                &frame.payload,
-                                &mut task_session,
-                            )
-                        });
-                        (raw, task_session)
-                    })
-                    .await;
-                match result {
-                    Ok((raw, returned_session)) => {
-                        stream_session = returned_session;
-                        if !raw.is_empty() {
-                            queue_send(
-                                &out_tx,
-                                rewrap_length_prefixed_handler_response(&raw, correlation_id),
-                            )
-                            .await?;
-                        }
-                    }
-                    Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
-                }
+                let payload = frame.payload;
+                dispatch_bulk_stream_step(
+                    &runtime,
+                    &out_tx,
+                    operation_context,
+                    session.role,
+                    frame.correlation_id,
+                    &mut stream_session,
+                    false,
+                    move |rt, sess| crate::wire::listener::handle_stream_rows(rt, &payload, sess),
+                )
+                .await?;
             }
             MessageKind::BulkStreamCommit => {
-                let permit = match redwire_execution_permit(runtime.as_ref()).await {
-                    Ok(permit) => permit,
-                    Err(error) => {
-                        send_execution_error(&out_tx, frame.correlation_id, error).await?;
-                        continue;
-                    }
-                };
-                let task_runtime = Arc::clone(&runtime);
-                let role = session.role;
-                let correlation_id = frame.correlation_id;
-                let task_session = stream_session.take();
-                let result =
-                    redwire_spawn_blocking_with_permit(runtime.as_ref(), permit, move || {
-                        let mut task_session = task_session;
-                        let raw = execute_with_redwire_context(&operation_context, role, || {
-                            crate::wire::listener::handle_stream_commit(
-                                &task_runtime,
-                                &mut task_session,
-                            )
-                        });
-                        (raw, task_session)
-                    })
-                    .await;
-                match result {
-                    Ok((raw, returned_session)) => {
-                        stream_session = returned_session;
-                        queue_send(
-                            &out_tx,
-                            rewrap_length_prefixed_handler_response(&raw, correlation_id),
-                        )
-                        .await?;
-                    }
-                    Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
-                }
+                dispatch_bulk_stream_step(
+                    &runtime,
+                    &out_tx,
+                    operation_context,
+                    session.role,
+                    frame.correlation_id,
+                    &mut stream_session,
+                    true,
+                    crate::wire::listener::handle_stream_commit,
+                )
+                .await?;
             }
             MessageKind::Prepare => {
                 let raw = execute_with_redwire_context(&operation_context, session.role, || {
@@ -982,34 +1028,10 @@ where
                 .await?;
             }
             MessageKind::Get => {
-                let task_runtime = Arc::clone(&runtime);
-                let role = session.role;
-                let correlation_id = frame.correlation_id;
-                let result = redwire_spawn_blocking(runtime.as_ref(), move || {
-                    execute_with_redwire_context(&operation_context, role, || {
-                        run_get(&task_runtime, &frame)
-                    })
-                })
-                .await;
-                match result {
-                    Ok(response) => queue_send(&out_tx, response).await?,
-                    Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
-                }
+                dispatch_blocking_frame(&runtime, &out_tx, operation_context, session.role, frame, run_get).await?;
             }
             MessageKind::Delete => {
-                let task_runtime = Arc::clone(&runtime);
-                let role = session.role;
-                let correlation_id = frame.correlation_id;
-                let result = redwire_spawn_blocking(runtime.as_ref(), move || {
-                    execute_with_redwire_context(&operation_context, role, || {
-                        run_delete(&task_runtime, &frame)
-                    })
-                })
-                .await;
-                match result {
-                    Ok(response) => queue_send(&out_tx, response).await?,
-                    Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
-                }
+                dispatch_blocking_frame(&runtime, &out_tx, operation_context, session.role, frame, run_delete).await?;
             }
             // Output-stream lifecycle (issue #762 / PRD #759 S3).
             //
@@ -1035,15 +1057,8 @@ where
                     let req = match is::parse_open_input(&frame.payload) {
                         Ok(r) => r,
                         Err(e) => {
-                            let err = is::build_input_stream_error_frame(
-                                frame_id,
-                                sid,
-                                e.code(),
-                                e.message(),
-                                0,
-                                0,
-                            )?;
-                            queue_send(&out_tx, err).await?;
+                            send_input_stream_error(&out_tx, frame_id, sid, e.code(), e.message(), 0, 0)
+                                .await?;
                             continue;
                         }
                     };
@@ -1051,15 +1066,16 @@ where
                     let config = match crate::server::output_stream::StreamConfig::load(&runtime) {
                         Ok(config) => config,
                         Err(error) => {
-                            let err = is::build_input_stream_error_frame(
+                            send_input_stream_error(
+                                &out_tx,
                                 frame_id,
                                 sid,
                                 "stream_config_unavailable",
                                 &error.to_string(),
                                 0,
                                 runtime.cdc_current_lsn(),
-                            )?;
-                            queue_send(&out_tx, err).await?;
+                            )
+                            .await?;
                             continue;
                         }
                     };
@@ -1068,15 +1084,16 @@ where
                     let lease = match is::open_input_lease(config, snapshot_lsn, in_tx, &clock) {
                         Ok(l) => l,
                         Err(e) => {
-                            let err = is::build_input_stream_error_frame(
+                            send_input_stream_error(
+                                &out_tx,
                                 frame_id,
                                 sid,
                                 e.code(),
                                 e.message(),
                                 0,
                                 snapshot_lsn,
-                            )?;
-                            queue_send(&out_tx, err).await?;
+                            )
+                            .await?;
                             continue;
                         }
                     };
@@ -1084,15 +1101,16 @@ where
                     let lease_snapshot = lease.snapshot_lsn;
                     let state = is::InputStreamState::new(lease, req.target, req.columns);
                     if let Err(e) = input_registry.register(sid, state) {
-                        let err = is::build_input_stream_error_frame(
+                        send_input_stream_error(
+                            &out_tx,
                             frame_id,
                             sid,
                             e.code(),
                             e.message(),
                             0,
                             snapshot_lsn,
-                        )?;
-                        queue_send(&out_tx, err).await?;
+                        )
+                        .await?;
                         continue;
                     }
                     let ack =
@@ -1286,17 +1304,16 @@ where
                 let frame_id = frame.correlation_id;
                 let sid = frame.stream_id;
                 if !input_registry.contains(sid) {
-                    // No input stream for this id — protocol violation,
-                    // surfaced as StreamError rather than a drop.
-                    let err = is::build_input_stream_error_frame(
+                    send_input_stream_error(
+                        &out_tx,
                         frame_id,
                         sid,
                         "unknown_stream",
                         "no active input stream for this stream_id",
                         0,
                         0,
-                    )?;
-                    queue_send(&out_tx, err).await?;
+                    )
+                    .await?;
                     continue;
                 }
                 // BEGIN may arrive after OpenStream. Never report a chunk as
@@ -1304,32 +1321,32 @@ where
                 if runtime.connection_in_transaction(connection.id()) {
                     let state = input_registry.remove(sid).expect("stream presence checked");
                     let error = crate::server::output_stream::OpenStreamError::TransactionActive;
-                    let frame = is::build_input_stream_error_frame(
+                    send_input_stream_error(
+                        &out_tx,
                         frame_id,
                         sid,
                         error.code(),
                         error.message(),
                         state.chunk_count,
                         state.committed_rid,
-                    )?;
-                    queue_send(&out_tx, frame).await?;
+                    )
+                    .await?;
                     continue;
                 }
                 let chunk = match is::parse_input_chunk(&frame.payload) {
                     Ok(c) => c,
                     Err(e) => {
-                        let state = input_registry
-                            .remove(sid)
-                            .expect("stream presence checked above");
-                        let err = is::build_input_stream_error_frame(
+                        let state = input_registry.remove(sid).expect("stream presence checked");
+                        send_input_stream_error(
+                            &out_tx,
                             frame_id,
                             sid,
                             e.code(),
                             e.message(),
                             state.chunk_count,
                             state.committed_rid,
-                        )?;
-                        queue_send(&out_tx, err).await?;
+                        )
+                        .await?;
                         continue;
                     }
                 };
@@ -1339,18 +1356,17 @@ where
                         // StreamError is terminal for an input stream. Earlier
                         // chunks remain durable and recoverable_rid identifies
                         // the last successful commit.
-                        let state = input_registry
-                            .remove(sid)
-                            .expect("stream presence checked above");
-                        let err = is::build_input_stream_error_frame(
+                        let state = input_registry.remove(sid).expect("stream presence checked");
+                        send_input_stream_error(
+                            &out_tx,
                             frame_id,
                             sid,
                             error.code(),
                             &error.client_message(),
                             state.chunk_count,
                             state.committed_rid,
-                        )?;
-                        queue_send(&out_tx, err).await?;
+                        )
+                        .await?;
                         continue;
                     }
                 };
@@ -1374,61 +1390,33 @@ where
                 };
                 match commit_result {
                     Err((code, message)) => {
-                        let state = input_registry
-                            .remove(sid)
-                            .expect("stream presence checked above");
-                        let err = is::build_input_stream_error_frame(
+                        let state = input_registry.remove(sid).expect("stream presence checked");
+                        send_input_stream_error(
+                            &out_tx,
                             frame_id,
                             sid,
                             &code,
                             &message,
                             state.chunk_count,
                             state.committed_rid,
-                        )?;
-                        queue_send(&out_tx, err).await?;
+                        )
+                        .await?;
                     }
-                    Ok(()) => {
-                        if chunk.terminal {
-                            let state = input_registry
-                                .remove(sid)
-                                .expect("stream presence checked above");
-                            let end = is::build_input_stream_end_frame(
-                                frame_id,
-                                sid,
-                                state.row_count,
-                                state.chunk_count,
-                                state.committed_rid,
-                                state.snapshot_lsn,
-                                false,
-                            )?;
-                            queue_send(&out_tx, end).await?;
-                        }
+                    Ok(()) if chunk.terminal => {
+                        let state = input_registry.remove(sid).expect("stream presence checked");
+                        send_input_stream_end(&out_tx, frame_id, sid, state, false).await?;
                     }
+                    Ok(()) => {}
                 }
             }
             MessageKind::StreamCancel => {
-                use super::input_stream as is;
                 use super::output_stream as os;
                 let sid = frame.stream_id;
                 if stream_registry.cancel(sid).await {
                     // Output stream cancelled — its worker emits the
                     // terminal StreamEnd(cancelled=true) itself.
                 } else if let Some(state) = input_registry.remove(sid) {
-                    // AC #4 — input-stream cancel: the in-flight (not
-                    // yet committed) chunk is discarded by dropping the
-                    // state; prior per-chunk commits stay durable. Emit
-                    // a terminal StreamEnd with cancelled=true so the
-                    // client can drop its bookkeeping.
-                    let end = is::build_input_stream_end_frame(
-                        frame.correlation_id,
-                        sid,
-                        state.row_count,
-                        state.chunk_count,
-                        state.committed_rid,
-                        state.snapshot_lsn,
-                        true,
-                    )?;
-                    queue_send(&out_tx, end).await?;
+                    send_input_stream_end(&out_tx, frame.correlation_id, sid, state, true).await?;
                 } else {
                     // AC #6: protocol violation surfaces as a
                     // StreamError envelope, not a connection drop.
@@ -1491,49 +1479,20 @@ where
     // Step 2: read the Hello frame.
     let hello = read_frame(stream).await?;
     if hello.kind != MessageKind::Hello {
-        let fail = encode_frame(&reply_frame_or_io_error(
-            hello.correlation_id,
-            MessageKind::AuthFail,
-            build_auth_fail_payload("first frame after magic must be Hello"),
-        )?);
-        let _ = stream.write_all(&fail).await;
-        return Ok(None);
+        return refuse_handshake(stream, hello.correlation_id, "first frame after magic must be Hello").await;
     }
     let hello_msg = match Hello::from_payload(&hello.payload) {
         Ok(h) => h,
-        Err(e) => {
-            let fail = encode_frame(&reply_frame_or_io_error(
-                hello.correlation_id,
-                MessageKind::AuthFail,
-                build_auth_fail_payload(&e),
-            )?);
-            let _ = stream.write_all(&fail).await;
-            return Ok(None);
-        }
+        Err(e) => return refuse_handshake(stream, hello.correlation_id, &e).await,
     };
 
     let Some(chosen_version) = choose_hello_minor_version(&hello_msg.versions) else {
-        let fail = encode_frame(&reply_frame_or_io_error(
-            hello.correlation_id,
-            MessageKind::AuthFail,
-            build_auth_fail_payload("no overlapping protocol version"),
-        )?);
-        let _ = stream.write_all(&fail).await;
-        return Ok(None);
+        return refuse_handshake(stream, hello.correlation_id, "no overlapping protocol version").await;
     };
 
     let server_anon_ok = auth_store.map(|s| !s.is_enabled()).unwrap_or(true);
-    let chosen = match pick_auth_method(&hello_msg.auth_methods, server_anon_ok) {
-        Some(m) => m,
-        None => {
-            let fail = encode_frame(&reply_frame_or_io_error(
-                hello.correlation_id,
-                MessageKind::AuthFail,
-                build_auth_fail_payload("no overlapping auth method"),
-            )?);
-            let _ = stream.write_all(&fail).await;
-            return Ok(None);
-        }
+    let Some(chosen) = pick_auth_method(&hello_msg.auth_methods, server_anon_ok) else {
+        return refuse_handshake(stream, hello.correlation_id, "no overlapping auth method").await;
     };
 
     // Step 3: HelloAck.
@@ -1572,35 +1531,22 @@ where
     let auth_payload = match expect_auth_response_payload(resp.kind, &resp.payload, "AuthResponse")
     {
         Ok(payload) => payload,
-        Err(err) => {
-            let fail = encode_frame(&reply_frame_or_io_error(
-                resp.correlation_id,
-                MessageKind::AuthFail,
-                build_auth_fail_payload(&err.to_string()),
-            )?);
-            let _ = stream.write_all(&fail).await;
-            return Ok(None);
-        }
+        Err(err) => return refuse_handshake(stream, resp.correlation_id, &err.to_string()).await,
     };
 
     // OAuth-JWT branch. The `jwt` field carries either a browser access
     // JWT (the hybrid-token model, issue #936) or a federated IdP token
-    // validated by the configured `OAuthValidator`. The browser access
-    // token is tried *first* and independently of `oauth` being wired, so
-    // a deployment that runs the browser credential layer without any
-    // external OAuth IdP still authenticates. mTLS stays native-only
-    // (ADR 0036) — the browser presents this access JWT and nothing else.
+    // validated by the configured `OAuthValidator`.
     if chosen == "oauth-jwt" {
         let raw = match parse_auth_response_oauth_jwt(auth_payload) {
             Ok(raw) if !raw.is_empty() => raw,
             _ => {
-                let fail = encode_frame(&reply_frame_or_io_error(
+                return refuse_handshake(
+                    stream,
                     resp.correlation_id,
-                    MessageKind::AuthFail,
-                    build_auth_fail_payload("oauth-jwt: AuthResponse missing 'jwt' string"),
-                )?);
-                let _ = stream.write_all(&fail).await;
-                return Ok(None);
+                    "oauth-jwt: AuthResponse missing 'jwt' string",
+                )
+                .await;
             }
         };
 
@@ -1627,95 +1573,54 @@ where
                 }
             };
             if let Some(login) = login {
-                let identity = &login.identity;
-                let lease = match acquire_local_connection_lease(
+                let (username, role, tenant) = (
+                    login.identity.username.clone(),
+                    login.identity.role,
+                    login.identity.tenant.clone(),
+                );
+                return finish_auth_ok(
+                    stream,
                     auth_store,
-                    identity.tenant.as_deref(),
-                    &identity.username,
-                ) {
-                    Ok(lease) => lease,
-                    Err(reason) => {
-                        send_auth_refusal(stream, resp.correlation_id, &reason).await?;
-                        return Ok(None);
-                    }
-                };
-                let session_id = super::auth::new_session_id_for_scram();
-                let ok = encode_frame(&reply_frame_or_io_error(
                     resp.correlation_id,
-                    MessageKind::AuthOk,
-                    build_auth_ok(
-                        &session_id,
-                        &identity.username,
-                        identity.role,
-                        server_features,
-                    ),
-                )?);
-                stream.write_all(&ok).await?;
-                return Ok(Some(AuthedSession {
-                    username: identity.username.clone(),
-                    role: identity.role,
-                    tenant: identity.tenant.clone(),
-                    browser_login: Some(Arc::new(login)),
-                    session_id,
-                    _lease: lease,
-                }));
+                    server_features,
+                    super::auth::new_session_id_for_scram(),
+                    username,
+                    role,
+                    tenant,
+                    Some(Arc::new(login)),
+                )
+                .await;
             }
         }
 
         // 2. Federated OAuth-JWT (RS256/ES256 against a configured IdP).
-        let validator = match oauth {
-            Some(v) => v,
-            None => {
-                let fail = encode_frame(&reply_frame_or_io_error(
-                    resp.correlation_id,
-                    MessageKind::AuthFail,
-                    build_auth_fail_payload(
-                        "oauth-jwt: token rejected (no browser-token authority or OAuth validator accepted it)",
-                    ),
-                )?);
-                let _ = stream.write_all(&fail).await;
-                return Ok(None);
-            }
+        let Some(validator) = oauth else {
+            return refuse_handshake(
+                stream,
+                resp.correlation_id,
+                "oauth-jwt: token rejected (no browser-token authority or OAuth validator accepted it)",
+            )
+            .await;
         };
-        match super::auth::validate_oauth_jwt_full(validator, &raw) {
+        return match super::auth::validate_oauth_jwt_full(validator, &raw) {
             Ok((tenant, username, role)) => {
-                let lease = match acquire_local_connection_lease(
+                finish_auth_ok(
+                    stream,
                     auth_store,
-                    tenant.as_deref(),
-                    &username,
-                ) {
-                    Ok(lease) => lease,
-                    Err(reason) => {
-                        send_auth_refusal(stream, resp.correlation_id, &reason).await?;
-                        return Ok(None);
-                    }
-                };
-                let session_id = super::auth::new_session_id_for_scram();
-                let ok = encode_frame(&reply_frame_or_io_error(
                     resp.correlation_id,
-                    MessageKind::AuthOk,
-                    build_auth_ok(&session_id, &username, role, server_features),
-                )?);
-                stream.write_all(&ok).await?;
-                return Ok(Some(AuthedSession {
+                    server_features,
+                    super::auth::new_session_id_for_scram(),
                     username,
                     role,
                     tenant,
-                    browser_login: None,
-                    session_id,
-                    _lease: lease,
-                }));
+                    None,
+                )
+                .await
             }
             Err(reason) => {
-                let fail = encode_frame(&reply_frame_or_io_error(
-                    resp.correlation_id,
-                    MessageKind::AuthFail,
-                    build_auth_fail_payload(&format!("oauth-jwt: {reason}")),
-                )?);
-                let _ = stream.write_all(&fail).await;
-                return Ok(None);
+                refuse_handshake(stream, resp.correlation_id, &format!("oauth-jwt: {reason}")).await
             }
-        }
+        };
     }
 
     match validate_auth_response(chosen, auth_payload, auth_store.map(AsRef::as_ref)) {
@@ -1725,39 +1630,20 @@ where
             tenant,
             session_id,
         } => {
-            let lease =
-                match acquire_local_connection_lease(auth_store, tenant.as_deref(), &username) {
-                    Ok(lease) => lease,
-                    Err(reason) => {
-                        send_auth_refusal(stream, resp.correlation_id, &reason).await?;
-                        return Ok(None);
-                    }
-                };
-            let ok_frame = build_auth_ok_frame_from_payload(
+            finish_auth_ok(
+                stream,
+                auth_store,
                 resp.correlation_id,
-                build_auth_ok(&session_id, &username, role, server_features),
-            )
-            .map_err(|e| io::Error::other(format!("build AuthOk: {e}")))?;
-            let ok = encode_frame(&ok_frame);
-            stream.write_all(&ok).await?;
-            Ok(Some(AuthedSession {
+                server_features,
+                session_id,
                 username,
                 role,
                 tenant,
-                browser_login: None,
-                session_id,
-                _lease: lease,
-            }))
+                None,
+            )
+            .await
         }
-        AuthOutcome::Refused(reason) => {
-            let fail = encode_frame(&reply_frame_or_io_error(
-                resp.correlation_id,
-                MessageKind::AuthFail,
-                build_auth_fail_payload(&reason),
-            )?);
-            let _ = stream.write_all(&fail).await;
-            Ok(None)
-        }
+        AuthOutcome::Refused(reason) => refuse_handshake(stream, resp.correlation_id, &reason).await,
     }
 }
 
@@ -1778,17 +1664,9 @@ async fn perform_scram_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let store = match auth_store {
-        Some(s) => s,
-        None => {
-            let fail = encode_frame(&reply_frame_or_io_error(
-                initial_correlation,
-                MessageKind::AuthFail,
-                build_auth_fail_payload("scram-sha-256 requires an AuthStore"),
-            )?);
-            let _ = stream.write_all(&fail).await;
-            return Ok(None);
-        }
+    let Some(store) = auth_store else {
+        return refuse_handshake(stream, initial_correlation, "scram-sha-256 requires an AuthStore")
+            .await;
     };
 
     let mut handshake = ScramServerHandshake::new(
@@ -1796,11 +1674,6 @@ where
         crate::auth::store::random_bytes(16),
     );
 
-    // The wire handshake doesn't yet learn
-    // a tenant before the SCRAM exchange completes, so we resolve
-    // against the platform tenant. Tenant-scoped users authenticate
-    // through the JWT path (which carries the tenant claim) or a
-    // future explicit `tenant` extension to the AuthRequest payload.
     let client_first = read_frame(stream).await?;
     let username = match handshake.step(ScramServerInput::ClientMessage {
         correlation_id: client_first.correlation_id,
@@ -1811,21 +1684,11 @@ where
         ScramServerOutput::Failed {
             correlation_id,
             reason,
-        } => {
-            let fail = encode_frame(&reply_frame_or_io_error(
-                correlation_id,
-                MessageKind::AuthFail,
-                build_auth_fail_payload(&reason),
-            )?);
-            let _ = stream.write_all(&fail).await;
-            return Ok(None);
-        }
+        } => return refuse_handshake(stream, correlation_id, &reason).await,
         _ => unreachable!("client-first step must request a verifier or fail"),
     };
     // The failed-login guard runs before the verifier lookup, so a banned
     // source or a delayed account gets no salt and no proof check.
-    // An exchange that errors out or is abandoned drops `attempt`, which
-    // releases it.
     let source = crate::wire::admission::connection_peer();
     let attempt = match store.admit_scram_login(None, &username, source) {
         Ok(attempt) => attempt,
@@ -1877,13 +1740,7 @@ where
                     attempt,
                     &Err(crate::auth::AuthError::InvalidCredentials),
                 );
-                let fail = encode_frame(&reply_frame_or_io_error(
-                    correlation_id,
-                    MessageKind::AuthFail,
-                    build_auth_fail_payload(&reason),
-                )?);
-                let _ = stream.write_all(&fail).await;
-                return Ok(None);
+                return refuse_handshake(stream, correlation_id, &reason).await;
             }
             _ => unreachable!("client-final step must authenticate or fail"),
         };
@@ -2354,10 +2211,8 @@ fn run_delete(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
 mod tests {
     use super::*;
 
-    use crate::runtime::RedDBRuntime;
     use std::cell::Cell;
     use std::sync::{Mutex, OnceLock};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -2365,20 +2220,74 @@ mod tests {
     }
 
     fn all_message_kinds() -> Vec<MessageKind> {
-        (u8::MIN..=u8::MAX)
-            .filter_map(MessageKind::from_u8)
-            .collect()
+        (u8::MIN..=u8::MAX).filter_map(MessageKind::from_u8).collect()
+    }
+
+    fn enabled_auth_store() -> Arc<AuthStore> {
+        Arc::new(AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }))
+    }
+
+    fn parse_reply_json(reply: &Frame) -> JsonValue {
+        serde_json::from_slice(&reply.payload).expect("reply json")
+    }
+
+    fn dispatch_bulk_insert(runtime: &RedDBRuntime, cid: u64, body: impl Into<Vec<u8>>) -> Frame {
+        let frame = reddb_wire::redwire::build_bulk_insert_frame(cid, body.into())
+            .expect("build bulk insert frame");
+        run_insert_dispatch(runtime, &frame)
+    }
+
+    fn run_params_query(
+        runtime: &RedDBRuntime,
+        prepared: &PreparedRegistry,
+        cid: u64,
+        sql: &str,
+        params: &[reddb_wire::query_with_params::ParamValue],
+        commit_policy: Option<&str>,
+    ) -> Frame {
+        let payload = match commit_policy {
+            Some(policy) => reddb_wire::query_with_params::encode_query_with_params_request(
+                sql,
+                params,
+                &reddb_wire::query_with_params::QueryWithParamsOptions {
+                    commit_policy: Some(policy.to_string()),
+                },
+            ),
+            None => reddb_wire::query_with_params::encode_query_with_params(sql, params),
+        }
+        .expect("encode query with params");
+        let frame = reddb_wire::redwire::build_query_with_params_frame(cid, payload)
+            .expect("query-with-params frame");
+        run_query_with_params(runtime, prepared, &frame)
+    }
+
+    fn quorum_primary_runtime() -> RedDBRuntime {
+        RedDBRuntime::with_options(
+            crate::api::RedDBOptions::in_memory().with_replication(
+                crate::replication::ReplicationConfig::primary()
+                    .with_quorum(crate::replication::QuorumConfig::sync(1)),
+            ),
+        )
+        .expect("runtime")
+    }
+
+    fn assert_table_empty(runtime: &RedDBRuntime, table: &str, msg: &str) {
+        let qr = runtime
+            .execute_query(&format!("SELECT * FROM {table}"))
+            .expect("scan");
+        assert!(qr.result.records.is_empty(), "{msg}: {} rows present", qr.result.records.len());
     }
 
     #[tokio::test]
     async fn redwire_execution_refuses_when_shared_runtime_queue_is_full() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime.configure_execution_admission(1, 0, 100);
-        let admission = runtime.execution_admission();
-        let active = admission.acquire().await.expect("active slot");
-
-        let error = redwire_execution_permit(&runtime).await.unwrap_err();
-        assert_eq!(error.code(), "execution_queue_full");
+        let active = runtime.execution_admission().acquire().await.expect("active slot");
+        assert_eq!(redwire_execution_permit(&runtime).await.unwrap_err().code(), "execution_queue_full");
         drop(active);
     }
 
@@ -2386,26 +2295,21 @@ mod tests {
     async fn redwire_execution_reports_queue_deadline_separately() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime.configure_execution_admission(1, 1, 1);
-        let admission = runtime.execution_admission();
-        let active = admission.acquire().await.expect("active slot");
-
-        let error = redwire_execution_permit(&runtime).await.unwrap_err();
-        assert_eq!(error.code(), "execution_queue_timeout");
+        let active = runtime.execution_admission().acquire().await.expect("active slot");
+        assert_eq!(redwire_execution_permit(&runtime).await.unwrap_err().code(), "execution_queue_timeout");
         drop(active);
     }
 
     #[test]
     fn every_redwire_frame_kind_resolves_to_a_catalog_command() {
         let catalog = crate::server::discovered_route_catalog();
-
         for kind in all_message_kinds() {
-            let Some(command_id) = redwire_command_id(kind) else {
-                continue;
-            };
-            assert!(
-                catalog.command(command_id).is_some(),
-                "{kind:?} maps to missing catalog command {command_id}"
-            );
+            if let Some(command_id) = redwire_command_id(kind) {
+                assert!(
+                    catalog.command(command_id).is_some(),
+                    "{kind:?} maps to missing catalog command {command_id}"
+                );
+            }
         }
     }
 
@@ -2414,25 +2318,13 @@ mod tests {
         let matrix = crate::server::route_catalog::render_command_coverage_matrix(
             crate::server::discovered_route_catalog(),
         );
-
-        assert!(
-            matrix.contains("| command | auth requirement | HTTP | gRPC | MCP | stdio | RedWire |")
-        );
-        // Pin this transport's binding column. The stdio column describes
-        // individual local/remote method dispositions, covered by catalog tests.
-        for (command, expected) in [
-            ("query.execute", "served"),
-            ("catalog.snapshot", "undeclared"),
-        ] {
+        assert!(matrix.contains("| command | auth requirement | HTTP | gRPC | MCP | stdio | RedWire |"));
+        for (command, expected) in [("query.execute", "served"), ("catalog.snapshot", "undeclared")] {
             let row = matrix
                 .lines()
                 .find(|line| line.starts_with(&format!("| {command} |")))
                 .expect("catalog command has a coverage row");
-            assert_eq!(
-                row.rsplit('|').nth(1).map(str::trim),
-                Some(expected),
-                "RedWire coverage for {command}: {row}"
-            );
+            assert_eq!(row.rsplit('|').nth(1).map(str::trim), Some(expected), "RedWire coverage for {command}: {row}");
         }
     }
 
@@ -2453,58 +2345,34 @@ mod tests {
     fn redwire_dispatch_consults_catalog_authorization() {
         let policy = DenyAndCountPolicy(Cell::new(0));
         let ctx = OperationContext::read_only("redwire-auth-test").with_principal("reader");
-
         let error = authorize_redwire_frame(&ctx, MessageKind::Query, &policy)
             .expect_err("denying policy must reject the frame");
-
         assert_eq!(policy.0.get(), 1);
         assert_eq!(
             error,
-            crate::server::route_catalog::CommandAuthorizationError::Denied {
-                command_id: "query.execute"
-            }
+            crate::server::route_catalog::CommandAuthorizationError::Denied { command_id: "query.execute" }
         );
     }
 
     #[test]
     fn redwire_local_admission_enforces_expiry_and_connection_limit() {
-        let store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..crate::auth::AuthConfig::default()
-        }));
-        store
-            .create_user("alice", "secret", Role::Read)
-            .expect("user");
+        let store = enabled_auth_store();
+        store.create_user("alice", "secret", Role::Read).expect("user");
         let id = crate::auth::UserId::platform("alice");
         store
-            .set_user_attributes(
-                &id,
-                crate::auth::UserAttributes {
-                    valid_until: Some(1),
-                    ..crate::auth::UserAttributes::default()
-                },
-            )
+            .set_user_attributes(&id, crate::auth::UserAttributes { valid_until: Some(1), ..Default::default() })
             .expect("expired attributes");
         assert!(acquire_local_connection_lease(Some(&store), None, "alice").is_err());
 
         store
-            .set_user_attributes(
-                &id,
-                crate::auth::UserAttributes {
-                    connection_limit: Some(1),
-                    ..crate::auth::UserAttributes::default()
-                },
-            )
+            .set_user_attributes(&id, crate::auth::UserAttributes { connection_limit: Some(1), ..Default::default() })
             .expect("limited attributes");
         let first = acquire_local_connection_lease(Some(&store), None, "alice")
             .expect("first admission")
             .expect("local lease");
         assert!(acquire_local_connection_lease(Some(&store), None, "alice").is_err());
         drop(first);
-        assert!(acquire_local_connection_lease(Some(&store), None, "alice")
-            .expect("slot released")
-            .is_some());
+        assert!(acquire_local_connection_lease(Some(&store), None, "alice").expect("slot released").is_some());
     }
 
     #[test]
@@ -2513,30 +2381,14 @@ mod tests {
         crate::runtime::execution_context::clear_current_auth_identity();
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("CREATE TABLE docs (id INT, tenant_id TEXT)")
-            .expect("create table");
-        runtime
-            .execute_query(
-                "INSERT INTO docs (id, tenant_id) VALUES \
-                 (1, 'acme'), (2, 'acme'), (3, 'globex')",
-            )
-            .expect("seed rows");
-        runtime
-            .execute_query(
-                "CREATE POLICY tenant_read ON docs FOR SELECT \
-                 USING (tenant_id = CURRENT_TENANT())",
-            )
-            .expect("create policy");
-        runtime
-            .execute_query("ALTER TABLE docs ENABLE ROW LEVEL SECURITY")
-            .expect("enable rls");
-
-        let payload =
-            reddb_wire::query_with_params::encode_query_with_params("SELECT id FROM docs", &[])
-                .expect("encode query");
-        let frame = reddb_wire::redwire::build_query_with_params_frame(7, payload)
-            .expect("build query frame");
+        for sql in [
+            "CREATE TABLE docs (id INT, tenant_id TEXT)",
+            "INSERT INTO docs (id, tenant_id) VALUES (1, 'acme'), (2, 'acme'), (3, 'globex')",
+            "CREATE POLICY tenant_read ON docs FOR SELECT USING (tenant_id = CURRENT_TENANT())",
+            "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
 
         let visible_rows = |tenant: &str| {
             let ctx = OperationContextFactory::build(OperationContextInput {
@@ -2546,14 +2398,14 @@ mod tests {
                 ..OperationContextInput::default()
             });
             let reply = execute_with_redwire_context(&ctx, Role::Read, || {
-                run_query_with_params(&runtime, &prepared, &frame)
+                run_params_query(&runtime, &prepared, 7, "SELECT id FROM docs", &[], None)
             });
             assert_eq!(reply.kind, MessageKind::Result);
-            let body: JsonValue = serde_json::from_slice(&reply.payload).expect("result envelope");
-            body.get("result")
-                .and_then(|result| result.get("records"))
+            parse_reply_json(&reply)
+                .get("result")
+                .and_then(|r| r.get("records"))
                 .and_then(JsonValue::as_array)
-                .map_or(0, |records| records.len())
+                .map_or(0, Vec::len)
         };
 
         assert_eq!(visible_rows("acme"), 2);
@@ -2568,12 +2420,9 @@ mod tests {
 
     impl EnvGuard {
         fn set(vars: &[(&'static str, &'static str)]) -> Self {
-            let previous = vars
-                .iter()
-                .map(|(key, _)| (*key, std::env::var(key).ok()))
-                .collect();
-            for (key, value) in vars {
-                std::env::set_var(key, value);
+            let previous = vars.iter().map(|(k, _)| (*k, std::env::var(k).ok())).collect();
+            for (k, v) in vars {
+                std::env::set_var(k, v);
             }
             Self { previous }
         }
@@ -2581,10 +2430,10 @@ mod tests {
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            for (key, value) in self.previous.iter().rev() {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
+            for (k, v) in self.previous.iter().rev() {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
                 }
             }
         }
@@ -2592,18 +2441,9 @@ mod tests {
 
     fn temp_data_path(name: &str) -> std::path::PathBuf {
         let mut path = std::env::temp_dir();
-        path.push(format!(
-            "reddb-redwire-{name}-{}-{}.rdb",
-            std::process::id(),
-            crate::utils::now_unix_millis()
-        ));
+        path.push(format!("reddb-redwire-{name}-{}-{}.rdb", std::process::id(), crate::utils::now_unix_millis()));
         let _ = std::fs::remove_file(&path);
         path
-    }
-
-    fn bulk_insert_frame(correlation_id: u64, payload: Vec<u8>) -> Frame {
-        reddb_wire::redwire::build_bulk_insert_frame(correlation_id, payload)
-            .expect("build bulk insert frame")
     }
 
     fn typed_insert_frame(
@@ -2637,16 +2477,12 @@ mod tests {
         let frame = typed_insert_frame(
             40,
             "redwire_typed_users",
-            vec![
-                ("id", RedWireParamValue::Int(7)),
-                ("name", RedWireParamValue::Text("Ada".into())),
-            ],
+            vec![("id", RedWireParamValue::Int(7)), ("name", RedWireParamValue::Text("Ada".into()))],
         );
 
         let reply = run_typed_insert(&runtime, &frame);
         assert_eq!(reply.kind, MessageKind::BulkOk);
-        let result = reddb_wire::redwire::decode_bulk_ok_payload(&reply.payload)
-            .expect("typed insert result");
+        let result = reddb_wire::redwire::decode_bulk_ok_payload(&reply.payload).expect("typed insert result");
         assert_eq!(result.affected, 1);
         assert_eq!(result.rids.len(), 1);
 
@@ -2654,18 +2490,9 @@ mod tests {
             .execute_query("SELECT id, name, active FROM redwire_typed_users WHERE id = 7")
             .expect("select typed row");
         assert_eq!(selected.result.records.len(), 1);
-        assert_eq!(
-            selected.result.records[0].get("id"),
-            Some(&reddb_types::Value::Integer(7))
-        );
-        assert_eq!(
-            selected.result.records[0].get("name"),
-            Some(&reddb_types::Value::text("Ada"))
-        );
-        assert_eq!(
-            selected.result.records[0].get("active"),
-            Some(&reddb_types::Value::Boolean(true))
-        );
+        assert_eq!(selected.result.records[0].get("id"), Some(&reddb_types::Value::Integer(7)));
+        assert_eq!(selected.result.records[0].get("name"), Some(&reddb_types::Value::text("Ada")));
+        assert_eq!(selected.result.records[0].get("active"), Some(&reddb_types::Value::Boolean(true)));
     }
 
     #[test]
@@ -2677,28 +2504,20 @@ mod tests {
         let frame = typed_insert_frame(
             41,
             "redwire_typed_json",
-            vec![
-                ("id", RedWireParamValue::Int(1)),
-                ("body", RedWireParamValue::Json(b"{".to_vec())),
-            ],
+            vec![("id", RedWireParamValue::Int(1)), ("body", RedWireParamValue::Json(b"{".to_vec()))],
         );
 
         let reply = run_typed_insert(&runtime, &frame);
         assert_eq!(reply.kind, MessageKind::Error);
         assert!(String::from_utf8_lossy(&reply.payload).contains("invalid JSON"));
-        let selected = runtime
-            .execute_query("SELECT id FROM redwire_typed_json")
-            .expect("select after rejected insert");
-        assert!(selected.result.records.is_empty());
+        assert_table_empty(&runtime, "redwire_typed_json", "invalid json must not write");
     }
 
     #[test]
     fn redwire_typed_insert_participates_in_connection_transaction() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("CREATE TABLE redwire_typed_tx (id INTEGER PRIMARY KEY)")
-            .expect("create typed table");
+        runtime.execute_query("CREATE TABLE redwire_typed_tx (id INTEGER PRIMARY KEY)").expect("create typed table");
         let ctx = OperationContextFactory::build(OperationContextInput {
             request_id: Some("redwire-typed-tx".into()),
             connection_id: Some(77),
@@ -2707,43 +2526,19 @@ mod tests {
         });
 
         let begin = reddb_wire::redwire::build_query_frame(42, "BEGIN").expect("begin frame");
-        let insert = typed_insert_frame(
-            43,
-            "redwire_typed_tx",
-            vec![("id", RedWireParamValue::Int(9))],
-        );
-        let rollback =
-            reddb_wire::redwire::build_query_frame(44, "ROLLBACK").expect("rollback frame");
+        let insert = typed_insert_frame(43, "redwire_typed_tx", vec![("id", RedWireParamValue::Int(9))]);
+        let rollback = reddb_wire::redwire::build_query_frame(44, "ROLLBACK").expect("rollback frame");
         execute_with_redwire_context(&ctx, Role::Read, || {
-            assert_eq!(
-                run_query(&runtime, &prepared, &begin).kind,
-                MessageKind::Result
-            );
+            assert_eq!(run_query(&runtime, &prepared, &begin).kind, MessageKind::Result);
+            assert_eq!(run_typed_insert(&runtime, &insert).kind, MessageKind::BulkOk);
+            assert_eq!(run_query(&runtime, &prepared, &rollback).kind, MessageKind::Result);
         });
-        execute_with_redwire_context(&ctx, Role::Read, || {
-            assert_eq!(
-                run_typed_insert(&runtime, &insert).kind,
-                MessageKind::BulkOk
-            );
-        });
-        execute_with_redwire_context(&ctx, Role::Read, || {
-            assert_eq!(
-                run_query(&runtime, &prepared, &rollback).kind,
-                MessageKind::Result
-            );
-        });
-
-        let selected = runtime
-            .execute_query("SELECT id FROM redwire_typed_tx")
-            .expect("select after rollback");
-        assert!(selected.result.records.is_empty());
+        assert_table_empty(&runtime, "redwire_typed_tx", "rolled-back insert must not remain");
     }
 
     fn create_graph_collection(runtime: &RedDBRuntime, name: &str) {
         let db = runtime.db();
-        db.store()
-            .create_collection(name)
-            .expect("create collection");
+        db.store().create_collection(name).expect("create collection");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -2780,7 +2575,6 @@ mod tests {
             retention_duration_ms: None,
             retention_column: None,
             analytical_storage: None,
-
             ai_policy: None,
         })
         .expect("save graph contract");
@@ -2788,7 +2582,7 @@ mod tests {
 
     #[test]
     fn magic_byte_is_0xfe() {
-        assert_eq!(REDWIRE_MAGIC, 0xFE);
+        assert_eq!(reddb_wire::redwire::REDWIRE_MAGIC, 0xFE);
     }
 
     #[test]
@@ -2796,79 +2590,48 @@ mod tests {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         create_graph_collection(&runtime, "network");
 
-        let nodes = bulk_insert_frame(
+        let nodes_reply = dispatch_bulk_insert(
+            &runtime,
             7,
-            br#"{"collection":"network","payloads":[{"label":"Host","name":"app"},{"label":"Host","name":"db"}]}"#.to_vec(),
+            br#"{"collection":"network","payloads":[{"label":"Host","name":"app"},{"label":"Host","name":"db"}]}"#,
         );
-        let nodes_reply = run_insert_dispatch(&runtime, &nodes);
         assert_eq!(nodes_reply.kind, MessageKind::BulkOk);
-        let node_body: JsonValue =
-            serde_json::from_slice(&nodes_reply.payload).expect("nodes json");
-        assert_eq!(
-            node_body.get("affected").and_then(JsonValue::as_u64),
-            Some(2)
-        );
-        let ids = node_body
-            .get("ids")
-            .and_then(JsonValue::as_array)
-            .expect("node ids");
+        let node_body = parse_reply_json(&nodes_reply);
+        assert_eq!(node_body.get("affected").and_then(JsonValue::as_u64), Some(2));
+        let ids = node_body.get("ids").and_then(JsonValue::as_array).expect("node ids");
         assert_eq!(ids.len(), 2);
 
-        let from = ids[0].as_u64().expect("from id");
-        let to = ids[1].as_u64().expect("to id");
-        let edges = bulk_insert_frame(
+        let (from, to) = (ids[0].as_u64().expect("from id"), ids[1].as_u64().expect("to id"));
+        let edges_reply = dispatch_bulk_insert(
+            &runtime,
             8,
             format!(
                 r#"{{"collection":"network","payloads":[{{"label":"connects","from":{from},"to":{to},"role":"primary"}}]}}"#
-            )
-            .into_bytes(),
+            ),
         );
-        let edges_reply = run_insert_dispatch(&runtime, &edges);
         assert_eq!(edges_reply.kind, MessageKind::BulkOk);
-        let edge_body: JsonValue =
-            serde_json::from_slice(&edges_reply.payload).expect("edges json");
-        assert_eq!(
-            edge_body.get("affected").and_then(JsonValue::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            edge_body
-                .get("ids")
-                .and_then(JsonValue::as_array)
-                .map(|ids| ids.len()),
-            Some(1)
-        );
+        let edge_body = parse_reply_json(&edges_reply);
+        assert_eq!(edge_body.get("affected").and_then(JsonValue::as_u64), Some(1));
+        assert_eq!(edge_body.get("ids").and_then(JsonValue::as_array).map(Vec::len), Some(1));
     }
 
     #[test]
     fn bulk_insert_dispatch_surfaces_row_ids() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
 
-        let single = bulk_insert_frame(
-            9,
-            br#"{"collection":"rows_rid","payload":{"name":"eve"}}"#.to_vec(),
-        );
-        let reply = run_insert_dispatch(&runtime, &single);
-        assert_eq!(
-            reply.kind,
-            MessageKind::BulkOk,
-            "body={:?}",
-            String::from_utf8_lossy(&reply.payload)
-        );
-        let body: JsonValue = serde_json::from_slice(&reply.payload).expect("single json");
+        let reply = dispatch_bulk_insert(&runtime, 9, br#"{"collection":"rows_rid","payload":{"name":"eve"}}"#);
+        assert_eq!(reply.kind, MessageKind::BulkOk, "body={:?}", String::from_utf8_lossy(&reply.payload));
+        let body = parse_reply_json(&reply);
         assert_eq!(body.get("affected").and_then(JsonValue::as_u64), Some(1));
-        assert!(
-            body.get("id").and_then(JsonValue::as_u64).is_some(),
-            "single insert must carry the assigned id: {body}"
-        );
+        assert!(body.get("id").and_then(JsonValue::as_u64).is_some(), "single insert must carry id: {body}");
 
-        let batch = bulk_insert_frame(
+        let reply = dispatch_bulk_insert(
+            &runtime,
             10,
-            br#"{"collection":"rows_rid","payloads":[{"name":"a"},{"name":"b"}]}"#.to_vec(),
+            br#"{"collection":"rows_rid","payloads":[{"name":"a"},{"name":"b"}]}"#,
         );
-        let reply = run_insert_dispatch(&runtime, &batch);
         assert_eq!(reply.kind, MessageKind::BulkOk);
-        let body: JsonValue = serde_json::from_slice(&reply.payload).expect("batch json");
+        let body = parse_reply_json(&reply);
         assert_eq!(body.get("affected").and_then(JsonValue::as_u64), Some(2));
         let ids: Vec<u64> = body
             .get("ids")
@@ -2889,165 +2652,94 @@ mod tests {
         use reddb_wire::redwire::{build_delete_frame, build_get_frame};
 
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let insert = bulk_insert_frame(
-            11,
-            br#"{"collection":"rows_rid_del","payload":{"name":"k"}}"#.to_vec(),
-        );
-        let reply = run_insert_dispatch(&runtime, &insert);
+        let reply = dispatch_bulk_insert(&runtime, 11, br#"{"collection":"rows_rid_del","payload":{"name":"k"}}"#);
         assert_eq!(reply.kind, MessageKind::BulkOk);
-        let body: JsonValue = serde_json::from_slice(&reply.payload).expect("insert json");
-        let rid = body
-            .get("id")
-            .and_then(JsonValue::as_u64)
-            .expect("assigned id");
-        let rid = rid.to_string();
+        let rid = parse_reply_json(&reply).get("id").and_then(JsonValue::as_u64).expect("assigned id").to_string();
 
         let get = build_get_frame(12, encode_key_payload("rows_rid_del", &rid)).expect("get");
         let reply = run_get(&runtime, &get);
         assert_eq!(reply.kind, MessageKind::Result);
-        let found = decode_get_result_payload(&reply.payload).expect("get payload");
-        assert_eq!(found.get("found").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(decode_get_result_payload(&reply.payload).expect("get").get("found").and_then(|v| v.as_bool()), Some(true));
 
-        // A non-numeric id names no row: not found / 0 affected, and the
-        // text is never spliced into SQL.
+        // Non-numeric ids name no row: not found / 0 affected, never spliced into SQL.
         for id in ["1 OR 1=1", "'1'", "rid_that_does_not_exist"] {
-            let get = build_get_frame(13, encode_key_payload("rows_rid_del", id)).expect("get");
-            let reply = run_get(&runtime, &get);
+            let reply = run_get(&runtime, &build_get_frame(13, encode_key_payload("rows_rid_del", id)).expect("get"));
             assert_eq!(reply.kind, MessageKind::Result, "{id:?}");
-            let found = decode_get_result_payload(&reply.payload).expect("get payload");
-            assert_eq!(found.get("found").and_then(|v| v.as_bool()), Some(false));
+            assert_eq!(decode_get_result_payload(&reply.payload).expect("get").get("found").and_then(|v| v.as_bool()), Some(false));
 
-            let del = build_delete_frame(13, encode_key_payload("rows_rid_del", id)).expect("del");
-            let reply = run_delete(&runtime, &del);
+            let reply = run_delete(&runtime, &build_delete_frame(13, encode_key_payload("rows_rid_del", id)).expect("del"));
             assert_eq!(reply.kind, MessageKind::DeleteOk, "{id:?}");
-            assert_eq!(
-                decode_delete_ok_affected(&reply.payload).expect("affected"),
-                0
-            );
+            assert_eq!(decode_delete_ok_affected(&reply.payload).expect("affected"), 0);
         }
-        // A collection that is not a bare identifier is refused outright.
-        let del = build_delete_frame(13, encode_key_payload("rows_rid_del WHERE 1=1 --", &rid))
-            .expect("del");
-        let reply = run_delete(&runtime, &del);
-        assert_eq!(reply.kind, MessageKind::Error);
+        // Collection that is not a bare identifier is refused outright.
+        let bad = build_delete_frame(13, encode_key_payload("rows_rid_del WHERE 1=1 --", &rid)).expect("del");
+        assert_eq!(run_delete(&runtime, &bad).kind, MessageKind::Error);
 
         let del = build_delete_frame(14, encode_key_payload("rows_rid_del", &rid)).expect("del");
-        let reply = run_delete(&runtime, &del);
-        assert_eq!(reply.kind, MessageKind::DeleteOk);
-        assert_eq!(
-            decode_delete_ok_affected(&reply.payload).expect("affected"),
-            1
-        );
-
-        let reply = run_delete(&runtime, &del);
-        assert_eq!(reply.kind, MessageKind::DeleteOk);
-        assert_eq!(
-            decode_delete_ok_affected(&reply.payload).expect("affected"),
-            0
-        );
+        for expected in [1u64, 0u64] {
+            let reply = run_delete(&runtime, &del);
+            assert_eq!(reply.kind, MessageKind::DeleteOk);
+            assert_eq!(decode_delete_ok_affected(&reply.payload).expect("affected"), expected);
+        }
     }
 
     #[test]
     fn redwire_query_with_params_preserves_json_columns() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("KV PUT proj.a.b.c.d = 12")
-            .expect("put nested number");
-        runtime
-            .execute_query("KV PUT proj.a.b.e = 'x'")
-            .expect("put nested string");
+        runtime.execute_query("KV PUT proj.a.b.c.d = 12").expect("put nested number");
+        runtime.execute_query("KV PUT proj.a.b.e = 'x'").expect("put nested string");
 
-        let payload =
-            reddb_wire::query_with_params::encode_query_with_params("LIST KV proj AS JSON", &[])
-                .expect("encode query with params");
-        let frame = reddb_wire::redwire::build_query_with_params_frame(99, payload)
-            .expect("query-with-params frame");
-        let reply = run_query_with_params(&runtime, &prepared, &frame);
-
-        assert_eq!(
-            reply.kind,
-            MessageKind::Result,
-            "body={}",
-            String::from_utf8_lossy(&reply.payload)
-        );
-        let body: JsonValue = serde_json::from_slice(&reply.payload).expect("result json");
+        let reply = run_params_query(&runtime, &prepared, 99, "LIST KV proj AS JSON", &[], None);
+        assert_eq!(reply.kind, MessageKind::Result, "body={}", String::from_utf8_lossy(&reply.payload));
+        let body = parse_reply_json(&reply);
         let value = body
             .get("result")
-            .and_then(|result| result.get("records"))
+            .and_then(|r| r.get("records"))
             .and_then(JsonValue::as_array)
-            .and_then(|records| records.first())
-            .and_then(|record| record.get("values"))
-            .and_then(|values| values.get("value"))
+            .and_then(|r| r.first())
+            .and_then(|r| r.get("values"))
+            .and_then(|v| v.get("value"))
             .expect("json value column");
 
-        assert_eq!(
-            value
-                .get("a")
-                .and_then(|a| a.get("b"))
-                .and_then(|b| b.get("c"))
-                .and_then(|c| c.get("d"))
-                .and_then(JsonValue::as_f64),
-            Some(12.0)
-        );
-        assert_eq!(
-            value
-                .get("a")
-                .and_then(|a| a.get("b"))
-                .and_then(|b| b.get("e"))
-                .and_then(JsonValue::as_str),
-            Some("x")
-        );
+        let b = value.get("a").and_then(|a| a.get("b")).expect("a.b");
+        assert_eq!(b.get("c").and_then(|c| c.get("d")).and_then(JsonValue::as_f64), Some(12.0));
+        assert_eq!(b.get("e").and_then(JsonValue::as_str), Some("x"));
     }
 
-    /// The two query frames answer with deliberately different shapes:
-    /// `Query` (0x01) replies with the summary payload the protocol pins,
-    /// `QueryWithParams` (0x28) with the full result envelope. Clients pick
-    /// the frame by the reply they want, so neither may drift into the other.
+    /// `Query` (0x01) replies with the pinned summary payload; `QueryWithParams`
+    /// (0x28) replies with the full result envelope.
     #[test]
     fn redwire_query_replies_summary_and_query_with_params_replies_full_envelope() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
 
-        let query =
-            reddb_wire::redwire::build_query_frame(98, "SELECT 7 AS value").expect("query frame");
+        let query = reddb_wire::redwire::build_query_frame(98, "SELECT 7 AS value").expect("query frame");
         let query_reply = run_query(&runtime, &prepared, &query);
         assert_eq!(query_reply.kind, MessageKind::Result);
-        let summary =
-            reddb_wire::redwire::operations::decode_query_result_payload(&query_reply.payload)
-                .expect("Query replies with the summary payload");
-        assert_eq!(
-            summary.get("statement").and_then(|value| value.as_str()),
-            Some("select")
-        );
-        assert_eq!(
-            summary.get("affected").and_then(|value| value.as_u64()),
-            Some(0),
-            "affected is pinned even when it is 0, got {summary}"
-        );
-        assert!(
-            summary.get("result").is_none(),
-            "Query must not carry the full result envelope, got {summary}"
-        );
+        let summary = reddb_wire::redwire::operations::decode_query_result_payload(&query_reply.payload)
+            .expect("Query replies with the summary payload");
+        assert_eq!(summary.get("statement").and_then(|v| v.as_str()), Some("select"));
+        assert_eq!(summary.get("affected").and_then(|v| v.as_u64()), Some(0), "got {summary}");
+        assert!(summary.get("result").is_none(), "Query must not carry full envelope, got {summary}");
 
-        let payload = reddb_wire::query_with_params::encode_query_with_params(
+        let params_reply = run_params_query(
+            &runtime,
+            &prepared,
+            99,
             "SELECT $1 AS value",
             &[reddb_wire::query_with_params::ParamValue::Int(7)],
-        )
-        .expect("encode query with params");
-        let query_with_params = reddb_wire::redwire::build_query_with_params_frame(99, payload)
-            .expect("query-with-params frame");
-        let params_reply = run_query_with_params(&runtime, &prepared, &query_with_params);
+            None,
+        );
         assert_eq!(params_reply.kind, MessageKind::Result);
-        let body: JsonValue =
-            serde_json::from_slice(&params_reply.payload).expect("full result envelope");
+        let body = parse_reply_json(&params_reply);
         assert_eq!(
             body.get("result")
-                .and_then(|result| result.get("records"))
+                .and_then(|r| r.get("records"))
                 .and_then(JsonValue::as_array)
-                .and_then(|records| records.first())
-                .and_then(|record| record.get("values"))
-                .and_then(|values| values.get("value"))
+                .and_then(|r| r.first())
+                .and_then(|r| r.get("values"))
+                .and_then(|v| v.get("value"))
                 .and_then(JsonValue::as_f64),
             Some(7.0)
         );
@@ -3059,8 +2751,7 @@ mod tests {
         let _env = EnvGuard::set(&[("RED_MAX_CONCURRENT_QUERIES", "1")]);
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
-        let query = reddb_wire::redwire::build_query_frame(100, "SELECT 1 AS healthy")
-            .expect("query frame");
+        let query = reddb_wire::redwire::build_query_frame(100, "SELECT 1 AS healthy").expect("query frame");
 
         let cancellation = crate::runtime::query_budget::RequestCancellation::new();
         let request_scope = cancellation.install();
@@ -3074,48 +2765,33 @@ mod tests {
         );
         drop(request_scope);
 
-        let recovered = run_query(&runtime, &prepared, &query);
         assert_eq!(
-            recovered.kind,
+            run_query(&runtime, &prepared, &query).kind,
             MessageKind::Result,
             "cancelled query must release the only shared admission slot"
         );
     }
 
-    /// Issue #2139 AC1 — the prepared frames run on the connection's shared
-    /// registry, so a prepared id is scoped to the connection that minted it,
-    /// DDL invalidates the shape, and the kill switch closes both frames.
-    /// Driven through the same handler + rewrap the session loop uses, so the
-    /// legacy reply encodings are exercised too.
+    /// Issue #2139 AC1 — prepared id scoping, DDL invalidation, and kill switch.
     #[test]
     fn redwire_prepared_requests_use_connection_registry_guards() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE redwire_prepared (id INTEGER)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO redwire_prepared (id) VALUES (7)")
-            .expect("seed row");
+        runtime.execute_query("CREATE TABLE redwire_prepared (id INTEGER)").expect("create table");
+        runtime.execute_query("INSERT INTO redwire_prepared (id) VALUES (7)").expect("seed row");
         let mut first_connection = crate::wire::listener::PreparedStatements::default();
         let second_connection = crate::wire::listener::PreparedStatements::default();
 
-        let prepare_payload = reddb_wire::redwire::encode_prepare_payload(
-            41,
-            "SELECT * FROM redwire_prepared WHERE id = 7",
-        )
-        .expect("encode prepare");
+        let prepare_payload =
+            reddb_wire::redwire::encode_prepare_payload(41, "SELECT * FROM redwire_prepared WHERE id = 7")
+                .expect("encode prepare");
         let prepared = rewrap_length_prefixed_handler_response(
-            &crate::wire::listener::handle_prepare(
-                &runtime,
-                &prepare_payload,
-                &mut first_connection,
-            ),
+            &crate::wire::listener::handle_prepare(&runtime, &prepare_payload, &mut first_connection),
             100,
         );
         assert_eq!(prepared.kind, MessageKind::PreparedOk);
-        let parameter_count = u16::from_le_bytes([prepared.payload[4], prepared.payload[5]]);
         assert_eq!(
-            parameter_count, 1,
+            u16::from_le_bytes([prepared.payload[4], prepared.payload[5]]),
+            1,
             "the literal `7` is auto-parameterized into one bind"
         );
 
@@ -3124,60 +2800,27 @@ mod tests {
             &[reddb_wire::legacy::WireValue::I64(7)],
         )
         .expect("encode execute prepared");
-        let executed = rewrap_length_prefixed_handler_response(
-            &crate::wire::listener::handle_execute_prepared(
-                &runtime,
-                &execute_payload,
-                &first_connection,
-            ),
-            101,
-        );
-        assert_eq!(executed.kind, MessageKind::Result);
+        let exec = |conns: &crate::wire::listener::PreparedStatements, cid: u64| {
+            rewrap_length_prefixed_handler_response(
+                &crate::wire::listener::handle_execute_prepared(&runtime, &execute_payload, conns),
+                cid,
+            )
+        };
+        assert_eq!(exec(&first_connection, 101).kind, MessageKind::Result);
 
-        let wrong_connection = rewrap_length_prefixed_handler_response(
-            &crate::wire::listener::handle_execute_prepared(
-                &runtime,
-                &execute_payload,
-                &second_connection,
-            ),
-            102,
-        );
+        let wrong_connection = exec(&second_connection, 102);
         assert_eq!(wrong_connection.kind, MessageKind::Error);
-        assert!(
-            String::from_utf8_lossy(&wrong_connection.payload).contains("unknown prepared stmt_id")
-        );
+        assert!(String::from_utf8_lossy(&wrong_connection.payload).contains("unknown prepared stmt_id"));
 
-        runtime
-            .execute_query("CREATE TABLE redwire_prepared_epoch (id INTEGER)")
-            .expect("advance DDL epoch");
-        let stale = rewrap_length_prefixed_handler_response(
-            &crate::wire::listener::handle_execute_prepared(
-                &runtime,
-                &execute_payload,
-                &first_connection,
-            ),
-            103,
-        );
+        runtime.execute_query("CREATE TABLE redwire_prepared_epoch (id INTEGER)").expect("advance DDL epoch");
+        let stale = exec(&first_connection, 103);
         assert_eq!(stale.kind, MessageKind::Error);
-        assert_eq!(
-            String::from_utf8_lossy(&stale.payload),
-            "prepared_needs_replan"
-        );
+        assert_eq!(String::from_utf8_lossy(&stale.payload), "prepared_needs_replan");
 
         first_connection.registry().disable();
-        let disabled = rewrap_length_prefixed_handler_response(
-            &crate::wire::listener::handle_execute_prepared(
-                &runtime,
-                &execute_payload,
-                &first_connection,
-            ),
-            104,
-        );
+        let disabled = exec(&first_connection, 104);
         assert_eq!(disabled.kind, MessageKind::Error);
-        assert_eq!(
-            String::from_utf8_lossy(&disabled.payload),
-            "prepared statements disabled"
-        );
+        assert_eq!(String::from_utf8_lossy(&disabled.payload), "prepared statements disabled");
     }
 
     #[test]
@@ -3196,18 +2839,14 @@ mod tests {
         .expect("runtime");
         let prepared = PreparedRegistry::new();
 
-        let payload = reddb_wire::query_with_params::encode_query_with_params_request(
+        let reply = run_params_query(
+            &runtime,
+            &prepared,
+            100,
             "INSERT INTO redwire_request_ack (id, name) VALUES (1, 'alpha')",
             &[],
-            &reddb_wire::query_with_params::QueryWithParamsOptions {
-                commit_policy: Some("ack_n=1".to_string()),
-            },
-        )
-        .expect("encode query with request policy");
-        let frame = reddb_wire::redwire::build_query_with_params_frame(100, payload)
-            .expect("query-with-params frame");
-        let reply = run_query_with_params(&runtime, &prepared, &frame);
-
+            Some("ack_n=1"),
+        );
         assert_eq!(reply.kind, MessageKind::Error);
         let body = String::from_utf8_lossy(&reply.payload);
         assert!(
@@ -3221,149 +2860,67 @@ mod tests {
     fn redwire_query_with_params_rejects_request_policy_below_floor() {
         let _env_lock = env_lock().lock().expect("env lock");
         let _env = EnvGuard::set(&[("RED_PRIMARY_COMMIT_POLICY", "quorum")]);
-        let runtime = RedDBRuntime::with_options(
-            crate::api::RedDBOptions::in_memory().with_replication(
-                crate::replication::ReplicationConfig::primary()
-                    .with_quorum(crate::replication::QuorumConfig::sync(1)),
-            ),
-        )
-        .expect("runtime");
+        let runtime = quorum_primary_runtime();
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("CREATE TABLE redwire_request_floor (id INTEGER, name TEXT)")
-            .expect("create table");
+        runtime.execute_query("CREATE TABLE redwire_request_floor (id INTEGER, name TEXT)").expect("create table");
 
-        let payload = reddb_wire::query_with_params::encode_query_with_params_request(
+        let reply = run_params_query(
+            &runtime,
+            &prepared,
+            101,
             "INSERT INTO redwire_request_floor (id, name) VALUES (1, 'alpha')",
             &[],
-            &reddb_wire::query_with_params::QueryWithParamsOptions {
-                commit_policy: Some("local".to_string()),
-            },
-        )
-        .expect("encode query with request policy");
-        let frame = reddb_wire::redwire::build_query_with_params_frame(101, payload)
-            .expect("query-with-params frame");
-        let reply = run_query_with_params(&runtime, &prepared, &frame);
-
+            Some("local"),
+        );
         assert_eq!(reply.kind, MessageKind::Error);
         let body = String::from_utf8_lossy(&reply.payload);
-        assert!(
-            body.contains("COMMIT_POLICY_BELOW_FLOOR"),
-            "typed floor violation should be surfaced, got {body}"
-        );
-
-        // Ordering is observable, so pin it: the Request seam rejects a
-        // below-floor policy *before* the write lands. RedWire used to run
-        // the INSERT and then fail the policy check, leaving the row behind.
-        let rows = runtime
-            .execute_query("SELECT id FROM redwire_request_floor")
-            .expect("read back the rejected write");
-        assert!(
-            rows.result.records.is_empty(),
-            "a policy-rejected write must not be visible"
-        );
+        assert!(body.contains("COMMIT_POLICY_BELOW_FLOOR"), "got {body}");
+        assert_table_empty(&runtime, "redwire_request_floor", "a policy-rejected write must not be visible");
     }
 
-    /// The pre-write policy check is for mutations only. A read carrying a
-    /// below-floor policy still returns rows, exactly as it did before the
-    /// Request seam existed.
     #[test]
     fn redwire_query_with_params_read_ignores_request_policy_below_floor() {
         let _env_lock = env_lock().lock().expect("env lock");
         let _env = EnvGuard::set(&[("RED_PRIMARY_COMMIT_POLICY", "quorum")]);
-        let runtime = RedDBRuntime::with_options(
-            crate::api::RedDBOptions::in_memory().with_replication(
-                crate::replication::ReplicationConfig::primary()
-                    .with_quorum(crate::replication::QuorumConfig::sync(1)),
-            ),
-        )
-        .expect("runtime");
+        let runtime = quorum_primary_runtime();
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("CREATE TABLE redwire_request_read (id INTEGER)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO redwire_request_read (id) VALUES (1)")
-            .expect("seed row");
+        runtime.execute_query("CREATE TABLE redwire_request_read (id INTEGER)").expect("create table");
+        runtime.execute_query("INSERT INTO redwire_request_read (id) VALUES (1)").expect("seed row");
 
-        let payload = reddb_wire::query_with_params::encode_query_with_params_request(
+        let reply = run_params_query(
+            &runtime,
+            &prepared,
+            102,
             "SELECT id FROM redwire_request_read",
             &[],
-            &reddb_wire::query_with_params::QueryWithParamsOptions {
-                commit_policy: Some("local".to_string()),
-            },
-        )
-        .expect("encode query with request policy");
-        let frame = reddb_wire::redwire::build_query_with_params_frame(102, payload)
-            .expect("query-with-params frame");
-        let reply = run_query_with_params(&runtime, &prepared, &frame);
-
-        assert_eq!(
-            reply.kind,
-            MessageKind::Result,
-            "body={}",
-            String::from_utf8_lossy(&reply.payload)
+            Some("local"),
         );
+        assert_eq!(reply.kind, MessageKind::Result, "body={}", String::from_utf8_lossy(&reply.payload));
     }
 
     // ── Issue #587 — BatchInsertEndpoint RedWire mirror ──────────────
-    //
-    // The brief carries the rows + idempotency key in the existing
-    // `BulkInsert` (0x04) frame: the presence of `idempotency_key` in
-    // the JSON payload flips the dispatch onto the analytics batch
-    // path (all-or-nothing commit, AnalyticsSchemaRegistry validation,
-    // durable receipt shared with HTTP #582 and gRPC #585). Each
-    // test below maps to one acceptance bullet.
 
-    /// Bullet 1 — wire form: `BulkInsert` payload with
-    /// `idempotency_key` routes to the batch path; success returns a
-    /// `BulkOk` frame carrying `{"ok":true,"count":N}`. Bullet 5 —
-    /// every row commits in submission order (we read them back and
-    /// assert ascending storage order matches insertion order).
     #[test]
     fn redwire_batch_insert_happy_path_returns_bulkok_with_count() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE events_587_ok (id INTEGER, name TEXT)")
-            .expect("create table");
+        runtime.execute_query("CREATE TABLE events_587_ok (id INTEGER, name TEXT)").expect("create table");
 
-        let frame = bulk_insert_frame(
+        let reply = dispatch_bulk_insert(
+            &runtime,
             100,
-            br#"{
-                "collection":"events_587_ok",
-                "idempotency_key":"k-ok",
-                "payloads":[
-                    {"fields":{"id":1,"name":"a"}},
-                    {"fields":{"id":2,"name":"b"}},
-                    {"fields":{"id":3,"name":"c"}}
-                ]
-            }"#
-            .to_vec(),
+            br#"{"collection":"events_587_ok","idempotency_key":"k-ok","payloads":[{"fields":{"id":1,"name":"a"}},{"fields":{"id":2,"name":"b"}},{"fields":{"id":3,"name":"c"}}]}"#,
         );
-        let reply = run_insert_dispatch(&runtime, &frame);
-        assert_eq!(
-            reply.kind,
-            MessageKind::BulkOk,
-            "body={:?}",
-            String::from_utf8_lossy(&reply.payload)
-        );
-        let body: JsonValue = serde_json::from_slice(&reply.payload).expect("ok body json");
+        assert_eq!(reply.kind, MessageKind::BulkOk, "body={:?}", String::from_utf8_lossy(&reply.payload));
+        let body = parse_reply_json(&reply);
         assert_eq!(body.get("ok").and_then(JsonValue::as_bool), Some(true));
         assert_eq!(body.get("count").and_then(JsonValue::as_u64), Some(3));
 
-        // Submission-order commit — every row landed and the scan can
-        // see them all. (CDC ordering is a property of
-        // `create_rows_batch`, which the shared
-        // `process_batch_insert` re-uses; we pin the user-observable
-        // surface here.)
-        let qr = runtime
-            .execute_query("SELECT name FROM events_587_ok ORDER BY id ASC")
-            .expect("scan");
+        let qr = runtime.execute_query("SELECT name FROM events_587_ok ORDER BY id ASC").expect("scan");
         let names: Vec<String> = qr
             .result
             .records
             .iter()
-            .filter_map(|record| match record.get("name") {
+            .filter_map(|r| match r.get("name") {
                 Some(reddb_types::Value::Text(s)) => Some(s.to_string()),
                 _ => None,
             })
@@ -3371,190 +2928,80 @@ mod tests {
         assert_eq!(names, vec!["a", "b", "c"]);
     }
 
-    /// Bullet 3 — row K's failure rolls back the whole batch; the
-    /// reply is an `Error` frame whose JSON body carries the failing
-    /// `row_index` so the client can pinpoint the broken row without
-    /// re-uploading.
     #[test]
     fn redwire_batch_insert_row_failure_rolls_back_with_row_index() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE events_587_rollback (id INTEGER, name TEXT)")
-            .expect("create table");
+        runtime.execute_query("CREATE TABLE events_587_rollback (id INTEGER, name TEXT)").expect("create table");
 
-        // Row index 1 omits the required `fields` envelope — the parse
-        // step rejects before any commit fires.
-        let frame = bulk_insert_frame(
+        let reply = dispatch_bulk_insert(
+            &runtime,
             101,
-            br#"{
-                "collection":"events_587_rollback",
-                "idempotency_key":"k-rollback",
-                "payloads":[
-                    {"fields":{"id":1,"name":"a"}},
-                    {"not_fields":{"id":2}},
-                    {"fields":{"id":3,"name":"c"}}
-                ]
-            }"#
-            .to_vec(),
+            br#"{"collection":"events_587_rollback","idempotency_key":"k-rollback","payloads":[{"fields":{"id":1,"name":"a"}},{"not_fields":{"id":2}},{"fields":{"id":3,"name":"c"}}]}"#,
         );
-        let reply = run_insert_dispatch(&runtime, &frame);
         assert_eq!(reply.kind, MessageKind::Error);
-        let body: JsonValue = serde_json::from_slice(&reply.payload).expect("err body json");
+        let body = parse_reply_json(&reply);
         assert_eq!(body.get("ok").and_then(JsonValue::as_bool), Some(false));
-        assert_eq!(
-            body.get("code").and_then(JsonValue::as_str),
-            Some("RowParseFailure")
-        );
+        assert_eq!(body.get("code").and_then(JsonValue::as_str), Some("RowParseFailure"));
         assert_eq!(body.get("row_index").and_then(JsonValue::as_u64), Some(1));
-
-        // Storage untouched — row 0 was never committed even though
-        // it would have parsed cleanly on its own.
-        let qr = runtime
-            .execute_query("SELECT name FROM events_587_rollback")
-            .expect("scan");
-        assert!(
-            qr.result.records.is_empty(),
-            "row 0 leaked despite row 1 rejection: {} rows present",
-            qr.result.records.len()
-        );
+        assert_table_empty(&runtime, "events_587_rollback", "row 0 leaked despite row 1 rejection");
     }
 
-    /// Bullet 2 — `idempotency_key` carried in the frame; the
-    /// durable receipt (shared with HTTP slice 4) replays a
-    /// previous success byte-for-byte even when the retry's body
-    /// differs from the original. The HTTP slice 4 already pins the
-    /// cross-call behaviour at its boundary; this test pins the
-    /// RedWire boundary plus the cross-transport sharing (a retry on
-    /// the same key via HTTP returns the body RedWire just produced).
     #[test]
     fn redwire_batch_insert_idempotency_key_replays_committed_result() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE events_587_dedup (id INTEGER, name TEXT)")
-            .expect("create table");
+        runtime.execute_query("CREATE TABLE events_587_dedup (id INTEGER, name TEXT)").expect("create table");
 
-        // Use a process-unique key so this test doesn't trample
-        // (or get trampled by) the HTTP-side dedup test that shares
-        // the global cache.
         let key = format!(
             "redwire-587-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         );
-
-        let frame1 = bulk_insert_frame(
+        let reply1 = dispatch_bulk_insert(
+            &runtime,
             200,
-            format!(
-                r#"{{
-                    "collection":"events_587_dedup",
-                    "idempotency_key":"{key}",
-                    "payloads":[{{"fields":{{"id":1,"name":"first"}}}}]
-                }}"#
-            )
-            .into_bytes(),
+            format!(r#"{{"collection":"events_587_dedup","idempotency_key":"{key}","payloads":[{{"fields":{{"id":1,"name":"first"}}}}]}}"#),
         );
-        let reply1 = run_insert_dispatch(&runtime, &frame1);
         assert_eq!(reply1.kind, MessageKind::BulkOk);
-        let body1 = reply1.payload.clone();
 
-        // Replay with the same key + DIFFERENT body — the cache
-        // returns the original bytes verbatim and the second row is
-        // not committed.
-        let frame2 = bulk_insert_frame(
+        // Replay with same key + different body returns original bytes verbatim.
+        let reply2 = dispatch_bulk_insert(
+            &runtime,
             201,
-            format!(
-                r#"{{
-                    "collection":"events_587_dedup",
-                    "idempotency_key":"{key}",
-                    "payloads":[{{"fields":{{"id":2,"name":"second"}}}}]
-                }}"#
-            )
-            .into_bytes(),
+            format!(r#"{{"collection":"events_587_dedup","idempotency_key":"{key}","payloads":[{{"fields":{{"id":2,"name":"second"}}}}]}}"#),
         );
-        let reply2 = run_insert_dispatch(&runtime, &frame2);
         assert_eq!(reply2.kind, MessageKind::BulkOk);
-        assert_eq!(
-            reply2.payload, body1,
-            "replay must return committed body byte-for-byte"
-        );
+        assert_eq!(reply2.payload, reply1.payload, "replay must return committed body byte-for-byte");
 
-        let qr = runtime
-            .execute_query("SELECT name FROM events_587_dedup")
-            .expect("scan");
-        assert_eq!(
-            qr.result.records.len(),
-            1,
-            "replay re-executed and committed the second row"
-        );
+        let qr = runtime.execute_query("SELECT name FROM events_587_dedup").expect("scan");
+        assert_eq!(qr.result.records.len(), 1, "replay re-executed and committed the second row");
     }
 
-    /// Bullet 4 — schema-validation failure mirrors the other
-    /// transports: a row that the `AnalyticsSchemaRegistry` rejects
-    /// surfaces as `RowSchemaRejected` with the offending `row_index`,
-    /// and the batch leaves the collection untouched.
     #[test]
     fn redwire_batch_insert_schema_validation_rejects_unknown_field() {
         use crate::runtime::analytics_schema_registry as reg;
 
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE events_587_schema (event_name TEXT, payload TEXT)")
-            .expect("create table");
-
-        let schema =
-            r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#;
+        runtime.execute_query("CREATE TABLE events_587_schema (event_name TEXT, payload TEXT)").expect("create table");
+        let schema = r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#;
         reg::register(runtime.db().store().as_ref(), "click_587", schema).expect("register schema");
 
-        let frame = bulk_insert_frame(
+        let reply = dispatch_bulk_insert(
+            &runtime,
             400,
-            br#"{
-                "collection":"events_587_schema",
-                "idempotency_key":"k-schema",
-                "payloads":[
-                    {"fields":{"event_name":"click_587","payload":"{\"url\":\"/a\"}"}},
-                    {"fields":{"event_name":"click_587","payload":"{\"url\":\"/b\",\"extra\":1}"}}
-                ]
-            }"#
-            .to_vec(),
+            br#"{"collection":"events_587_schema","idempotency_key":"k-schema","payloads":[{"fields":{"event_name":"click_587","payload":"{\"url\":\"/a\"}"}},{"fields":{"event_name":"click_587","payload":"{\"url\":\"/b\",\"extra\":1}"}}]}"#,
         );
-        let reply = run_insert_dispatch(&runtime, &frame);
         assert_eq!(reply.kind, MessageKind::Error);
-        let body: JsonValue = serde_json::from_slice(&reply.payload).expect("err body json");
-        assert_eq!(
-            body.get("code").and_then(JsonValue::as_str),
-            Some("RowSchemaRejected")
-        );
+        let body = parse_reply_json(&reply);
+        assert_eq!(body.get("code").and_then(JsonValue::as_str), Some("RowSchemaRejected"));
         assert_eq!(body.get("row_index").and_then(JsonValue::as_u64), Some(1));
-
-        let qr = runtime
-            .execute_query("SELECT event_name FROM events_587_schema")
-            .expect("scan");
-        assert!(
-            qr.result.records.is_empty(),
-            "row 0 leaked despite row 1 schema rejection"
-        );
+        assert_table_empty(&runtime, "events_587_schema", "row 0 leaked despite row 1 schema rejection");
     }
 
-    /// Bullet 4 (cont.) — oversize fails with `BatchTooLarge` and a
-    /// 413-equivalent status; the storage is never touched.
-    ///
-    /// Build one row past the default ceiling rather than mutating
-    /// `RED_BATCH_MAX_ROWS`. The env var is process-wide and the
-    /// `cargo test` runner schedules tests in parallel; a `set_var`
-    /// here leaks into sibling tests in this crate (e.g. the
-    /// row-failure case sees its 3-row batch flagged as oversize).
-    /// The HTTP slice 4 test takes the same "build past the default"
-    /// route for the same reason.
     #[test]
     fn redwire_batch_insert_oversize_returns_error_before_storage() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE events_587_oversize (id INTEGER, name TEXT)")
-            .expect("create table");
+        runtime.execute_query("CREATE TABLE events_587_oversize (id INTEGER, name TEXT)").expect("create table");
 
-        // Default `red.batch.max_rows = 10_000`; submit one more.
+        // Default `red.batch.max_rows = 10_000`; submit one more without mutating env.
         let max = 10_000usize;
         let mut payloads = String::with_capacity(max * 32);
         payloads.push('[');
@@ -3565,30 +3012,18 @@ mod tests {
             payloads.push_str(&format!(r#"{{"fields":{{"id":{i},"name":"x"}}}}"#));
         }
         payloads.push(']');
-        let frame_body = format!(
-            r#"{{"collection":"events_587_oversize","idempotency_key":"k-oversize-587","payloads":{payloads}}}"#
+        let reply = dispatch_bulk_insert(
+            &runtime,
+            500,
+            format!(r#"{{"collection":"events_587_oversize","idempotency_key":"k-oversize-587","payloads":{payloads}}}"#),
         );
-        let frame = bulk_insert_frame(500, frame_body.into_bytes());
-        let reply = run_insert_dispatch(&runtime, &frame);
-
         assert_eq!(reply.kind, MessageKind::Error);
-        let body: JsonValue = serde_json::from_slice(&reply.payload).expect("err body json");
-        assert_eq!(
-            body.get("code").and_then(JsonValue::as_str),
-            Some("BatchTooLarge")
-        );
-        let qr = runtime
-            .execute_query("SELECT name FROM events_587_oversize")
-            .expect("scan");
-        assert!(
-            qr.result.records.is_empty(),
-            "oversize batch leaked rows into storage"
-        );
+        assert_eq!(parse_reply_json(&reply).get("code").and_then(JsonValue::as_str), Some("BatchTooLarge"));
+        assert_table_empty(&runtime, "events_587_oversize", "oversize batch leaked rows into storage");
     }
 
     /// Drive one RedWire SCRAM login from `peer`. `Ok(true)` on AuthOk,
-    /// `Ok(false)` on a refused proof, `Err(reason)` when the server refused
-    /// before sending its challenge (no salt, no proof check).
+    /// `Ok(false)` on a refused proof, `Err(reason)` when refused before challenge.
     async fn redwire_scram_login(
         runtime: Arc<RedDBRuntime>,
         store: Arc<AuthStore>,
@@ -3598,18 +3033,13 @@ mod tests {
     ) -> Result<bool, String> {
         use reddb_wire::redwire::scram::{ScramClientHandshake, ScramClientOutput};
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
-        let server = tokio::spawn(crate::wire::admission::with_connection_peer(
-            Some(peer),
-            async move {
-                let _ = handle_session(server_io, runtime, Some(store), None).await;
-            },
-        ));
+        let server = tokio::spawn(crate::wire::admission::with_connection_peer(Some(peer), async move {
+            let _ = handle_session(server_io, runtime, Some(store), None).await;
+        }));
         client.write_all(&[1u8]).await.unwrap();
-        let hello =
-            reddb_wire::redwire::build_client_hello_frame(1, ["scram-sha-256"], 0, None).unwrap();
+        let hello = reddb_wire::redwire::build_client_hello_frame(1, ["scram-sha-256"], 0, None).unwrap();
         client.write_all(&encode_frame(&hello)).await.unwrap();
-        let ack = read_frame_async(&mut client).await.unwrap();
-        assert_eq!(ack.kind, MessageKind::HelloAck);
+        assert_eq!(read_frame_async(&mut client).await.unwrap().kind, MessageKind::HelloAck);
         let mut scram = ScramClientHandshake::new(username, password, "clientnonce").unwrap();
         let ScramClientOutput::Response(first) = scram.start().unwrap() else {
             panic!("client-first");
@@ -3622,9 +3052,7 @@ mod tests {
             return Err(String::from_utf8_lossy(&challenge.payload).into_owned());
         }
         assert_eq!(challenge.kind, MessageKind::AuthRequest);
-        let ScramClientOutput::Response(last) =
-            scram.step(challenge.kind, &challenge.payload).unwrap()
-        else {
+        let ScramClientOutput::Response(last) = scram.step(challenge.kind, &challenge.payload).unwrap() else {
             panic!("client-final");
         };
         let frame = reddb_wire::redwire::build_auth_response_frame(3, last).unwrap();
@@ -3635,26 +3063,17 @@ mod tests {
         Ok(outcome.kind == MessageKind::AuthOk)
     }
 
-    /// Reviewer finding on #3270: RedWire SCRAM had no throttle at all.
     #[tokio::test]
     async fn redwire_scram_failures_ban_the_source_and_delay_the_account() {
         use crate::auth::login_guard::{
-            AccountGuardConfig, LoginGuard, LoginGuardConfig, SourceBanConfig,
+            AccountGuardConfig, LoginGuard, LoginGuardConfig, LoginGuardCounter as C, SourceBanConfig,
         };
         let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
-        let store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..crate::auth::AuthConfig::default()
-        }));
+        let store = enabled_auth_store();
         store.create_user("alice", "secret", Role::Read).unwrap();
         store.create_user("bob", "secret", Role::Read).unwrap();
         store.set_login_guard(LoginGuard::new(LoginGuardConfig {
-            source: SourceBanConfig {
-                enabled: true,
-                max_retry: 3,
-                ..SourceBanConfig::default()
-            },
+            source: SourceBanConfig { enabled: true, max_retry: 3, ..SourceBanConfig::default() },
             account: AccountGuardConfig {
                 delay_threshold: 2,
                 min_delay: std::time::Duration::from_secs(60),
@@ -3669,28 +3088,19 @@ mod tests {
             redwire_scram_login(runtime.clone(), store.clone(), peer, user, password)
         };
 
-        // Successful logins are never counted.
         for _ in 0..5 {
             assert_eq!(login(attacker, "bob", "secret").await, Ok(true));
         }
-        // Two failed proofs on alice from the attacker's address start the
-        // delay of (alice, that address): its next attempt is refused before
-        // the challenge, even with the right password...
         assert_eq!(login(attacker, "alice", "guess-1").await, Ok(false));
         assert_eq!(login(attacker, "alice", "guess-2").await, Ok(false));
         let refused = login(attacker, "alice", "secret").await.unwrap_err();
         assert!(refused.contains("too many login attempts"), "{refused}");
-        // ...while alice from her own address gets in.
         assert_eq!(login(other, "alice", "secret").await, Ok(true));
-        // A third failure from the attacker's address (an unknown account,
-        // indistinguishable from a known one) bans the source for everyone.
         assert_eq!(login(attacker, "nobody", "guess-3").await, Ok(false));
         let refused = login(attacker, "bob", "secret").await.unwrap_err();
         assert!(refused.contains("too many login attempts"), "{refused}");
-        // Bob from another address is fine.
         assert_eq!(login(other, "bob", "secret").await, Ok(true));
         let guard = store.login_guard();
-        use crate::auth::login_guard::LoginGuardCounter as C;
         assert_eq!(guard.counter(C::Failures), 3);
         assert_eq!(guard.counter(C::SourceBans), 1);
     }

@@ -1,5 +1,4 @@
 use super::*;
-use crate::application::entity::metadata_to_json;
 use reddb_rql::ast::{CreateTreeQuery, DropTreeQuery, TreeCommand, TreeNodeSpec, TreePosition};
 
 fn api_tree_query(label: &str, collection: &str, tree: &str) -> String {

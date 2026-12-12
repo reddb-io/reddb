@@ -148,6 +148,17 @@ pub struct ActionEntry {
     pub gates_description: &'static str,
 }
 
+macro_rules! act {
+    ($name:literal, $cat:ident, $desc:literal) => {
+        ActionEntry {
+            name: $name,
+            category: ActionCategory::$cat,
+            lifecycle_state: LifecycleState::Active,
+            gates_description: $desc,
+        }
+    };
+}
+
 /// Canonical action catalog. Order matters: the control-capabilities
 /// virtual table emits rows in this order, so tests that assert
 /// row-order parity with the prior hand-rolled slice depend on it.
@@ -157,345 +168,68 @@ pub struct ActionEntry {
 /// delete the row. To remove one: change it to `Removed` (and only
 /// delete after a release cycle).
 pub const ACTIONS: &[ActionEntry] = &[
-    ActionEntry {
-        name: "cache:read",
-        category: ActionCategory::Other,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "read or probe a native Blob Cache namespace",
-    },
-    ActionEntry {
-        name: "cache:write",
-        category: ActionCategory::Other,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "write values to a native Blob Cache namespace",
-    },
-    ActionEntry {
-        name: "cache:invalidate",
-        category: ActionCategory::Other,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "invalidate or flush a native Blob Cache namespace",
-    },
+    act!("cache:read", Other, "read or probe a native Blob Cache namespace"),
+    act!("cache:write", Other, "write values to a native Blob Cache namespace"),
+    act!("cache:invalidate", Other, "invalidate or flush a native Blob Cache namespace"),
     // -- DML / DDL / privilege management --------------------------------
-    ActionEntry {
-        name: "select",
-        category: ActionCategory::Dml,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "read rows from a collection",
-    },
-    ActionEntry {
-        name: "write",
-        category: ActionCategory::Dml,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any mutating DML (insert/update/delete)",
-    },
-    ActionEntry {
-        name: "insert",
-        category: ActionCategory::Dml,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "insert rows into a collection",
-    },
-    ActionEntry {
-        name: "update",
-        category: ActionCategory::Dml,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "update rows in a collection",
-    },
-    ActionEntry {
-        name: "delete",
-        category: ActionCategory::Dml,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "delete rows from a collection",
-    },
-    ActionEntry {
-        name: "truncate",
-        category: ActionCategory::Dml,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "truncate a collection",
-    },
-    ActionEntry {
-        name: "references",
-        category: ActionCategory::Schema,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "declare a foreign key referencing a table",
-    },
-    ActionEntry {
-        name: "execute",
-        category: ActionCategory::Function,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "execute a stored function",
-    },
-    ActionEntry {
-        name: "usage",
-        category: ActionCategory::Schema,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "use a schema namespace",
-    },
-    ActionEntry {
-        name: "grant",
-        category: ActionCategory::Mgmt,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "grant privileges to another principal",
-    },
-    ActionEntry {
-        name: "revoke",
-        category: ActionCategory::Mgmt,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "revoke privileges from another principal",
-    },
-    ActionEntry {
-        name: "create",
-        category: ActionCategory::Ddl,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "create a database object",
-    },
-    ActionEntry {
-        name: "drop",
-        category: ActionCategory::Ddl,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "drop a database object",
-    },
-    ActionEntry {
-        name: "alter",
-        category: ActionCategory::Ddl,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "alter a database object",
-    },
-    // Hybrid DDL fallback verbs (#753). The specific `create`/`drop`/
-    // `alter` entries above remain the preferred targets for fine-grained
-    // policies; `schema:write` covers grouped DDL that does not have an
-    // obvious per-collection target (foreign tables, migration steps),
-    // and `schema:admin` covers namespace-level operations (CREATE
-    // SCHEMA, CREATE SERVER). Both surface stable action names through
-    // `red.policy.actions` so Red UI can gate toolbar visibility without
-    // waiting on a perfect DDL taxonomy.
-    ActionEntry {
-        name: "schema:write",
-        category: ActionCategory::Schema,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "grouped DDL on the current schema namespace (foreign table, migration)",
-    },
-    ActionEntry {
-        name: "schema:admin",
-        category: ActionCategory::Admin,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "namespace-level DDL (CREATE SCHEMA, CREATE SERVER)",
-    },
+    act!("select", Dml, "read rows from a collection"),
+    act!("write", Dml, "any mutating DML (insert/update/delete)"),
+    act!("insert", Dml, "insert rows into a collection"),
+    act!("update", Dml, "update rows in a collection"),
+    act!("delete", Dml, "delete rows from a collection"),
+    act!("truncate", Dml, "truncate a collection"),
+    act!("references", Schema, "declare a foreign key referencing a table"),
+    act!("execute", Function, "execute a stored function"),
+    act!("usage", Schema, "use a schema namespace"),
+    act!("grant", Mgmt, "grant privileges to another principal"),
+    act!("revoke", Mgmt, "revoke privileges from another principal"),
+    act!("create", Ddl, "create a database object"),
+    act!("drop", Ddl, "drop a database object"),
+    act!("alter", Ddl, "alter a database object"),
+    // Hybrid DDL fallback verbs (#753).
+    act!("schema:write", Schema, "grouped DDL on the current schema namespace (foreign table, migration)"),
+    act!("schema:admin", Admin, "namespace-level DDL (CREATE SCHEMA, CREATE SERVER)"),
     // -- Policy lifecycle ------------------------------------------------
-    ActionEntry {
-        name: "policy:put",
-        category: ActionCategory::Policy,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "create or update a managed policy document",
-    },
-    ActionEntry {
-        name: "policy:drop",
-        category: ActionCategory::Policy,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "delete a managed policy document",
-    },
-    ActionEntry {
-        name: "policy:attach",
-        category: ActionCategory::Policy,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "attach a policy to a principal",
-    },
-    ActionEntry {
-        name: "policy:detach",
-        category: ActionCategory::Policy,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "detach a policy from a principal",
-    },
-    ActionEntry {
-        name: "policy:simulate",
-        category: ActionCategory::Policy,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "run the policy simulator",
-    },
+    act!("policy:put", Policy, "create or update a managed policy document"),
+    act!("policy:drop", Policy, "delete a managed policy document"),
+    act!("policy:attach", Policy, "attach a policy to a principal"),
+    act!("policy:detach", Policy, "detach a policy from a principal"),
+    act!("policy:simulate", Policy, "run the policy simulator"),
     // -- User lifecycle --------------------------------------------------
-    ActionEntry {
-        name: "user:create",
-        category: ActionCategory::User,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "create an auth user",
-    },
-    ActionEntry {
-        name: "user:update",
-        category: ActionCategory::User,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "update non-credential user metadata",
-    },
-    ActionEntry {
-        name: "user:disable",
-        category: ActionCategory::User,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "disable an auth user",
-    },
-    ActionEntry {
-        name: "user:delete",
-        category: ActionCategory::User,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "delete an auth user and revoke their sessions/API keys",
-    },
-    ActionEntry {
-        name: "user:password:change",
-        category: ActionCategory::User,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "change an auth user's password",
-    },
-    ActionEntry {
-        name: "user:role:update",
-        category: ActionCategory::User,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "change an auth user's role",
-    },
-    ActionEntry {
-        name: "user:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any user lifecycle verb",
-    },
-    ActionEntry {
-        name: "tenant:assume",
-        category: ActionCategory::Admin,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "assume or clear a tenant routing scope",
-    },
-    ActionEntry {
-        name: "identity:assume",
-        category: ActionCategory::Admin,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "project another user or role into statement scope",
-    },
-    ActionEntry {
-        name: "metrics:cross-tenant",
-        category: ActionCategory::Admin,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "read or write Prometheus data for another tenant",
-    },
+    act!("user:create", User, "create an auth user"),
+    act!("user:update", User, "update non-credential user metadata"),
+    act!("user:disable", User, "disable an auth user"),
+    act!("user:delete", User, "delete an auth user and revoke their sessions/API keys"),
+    act!("user:password:change", User, "change an auth user's password"),
+    act!("user:role:update", User, "change an auth user's role"),
+    act!("user:*", Wildcard, "any user lifecycle verb"),
+    act!("tenant:assume", Admin, "assume or clear a tenant routing scope"),
+    act!("identity:assume", Admin, "project another user or role into statement scope"),
+    act!("metrics:cross-tenant", Admin, "read or write Prometheus data for another tenant"),
     // -- KV --------------------------------------------------------------
-    ActionEntry {
-        name: "kv:invalidate",
-        category: ActionCategory::Other,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "invalidate cached KV entries",
-    },
-    ActionEntry {
-        name: "kv:read",
-        category: ActionCategory::Other,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "read user-managed plain KV entries via $kv.*",
-    },
-    ActionEntry {
-        name: "kv:write",
-        category: ActionCategory::Other,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "write or delete user-managed plain KV entries",
-    },
+    act!("kv:invalidate", Other, "invalidate cached KV entries"),
+    act!("kv:read", Other, "read user-managed plain KV entries via $kv.*"),
+    act!("kv:write", Other, "write or delete user-managed plain KV entries"),
     // -- Admin -----------------------------------------------------------
-    ActionEntry {
-        name: "admin:bootstrap",
-        category: ActionCategory::Admin,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "execute the bootstrap workflow",
-    },
-    ActionEntry {
-        name: "admin:audit-read",
-        category: ActionCategory::Admin,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "read the platform audit log",
-    },
-    ActionEntry {
-        name: "admin:reload",
-        category: ActionCategory::Admin,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "reload runtime configuration",
-    },
-    ActionEntry {
-        name: "admin:lease-promote",
-        category: ActionCategory::Admin,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "promote a standby instance via lease handoff",
-    },
+    act!("admin:bootstrap", Admin, "execute the bootstrap workflow"),
+    act!("admin:audit-read", Admin, "read the platform audit log"),
+    act!("admin:reload", Admin, "reload runtime configuration"),
+    act!("admin:lease-promote", Admin, "promote a standby instance via lease handoff"),
     // -- Runtime config --------------------------------------------------
-    ActionEntry {
-        name: "config:read",
-        category: ActionCategory::Config,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "read runtime configuration values",
-    },
-    ActionEntry {
-        name: "config:write",
-        category: ActionCategory::Config,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "mutate runtime configuration values",
-    },
-    ActionEntry {
-        name: "config:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any runtime configuration verb",
-    },
+    act!("config:read", Config, "read runtime configuration values"),
+    act!("config:write", Config, "mutate runtime configuration values"),
+    act!("config:*", Wildcard, "any runtime configuration verb"),
     // -- Vault -----------------------------------------------------------
-    ActionEntry {
-        name: "vault:read_metadata",
-        category: ActionCategory::Vault,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "read vault entry metadata (no plaintext)",
-    },
-    ActionEntry {
-        name: "vault:use",
-        category: ActionCategory::Vault,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "use a secret inside query evaluation without revealing its value",
-    },
-    ActionEntry {
-        name: "vault:reveal",
-        category: ActionCategory::Vault,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "explicitly reveal vault entry plaintext",
-    },
-    ActionEntry {
-        name: "vault:reveal_history",
-        category: ActionCategory::Vault,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "explicitly reveal historical vault entry plaintext",
-    },
-    ActionEntry {
-        name: "vault:read",
-        category: ActionCategory::Vault,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "compatibility alias for vault:reveal",
-    },
-    ActionEntry {
-        name: "vault:write",
-        category: ActionCategory::Vault,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "write or rotate vault entries",
-    },
-    ActionEntry {
-        name: "secret:read",
-        category: ActionCategory::Vault,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "compatibility alias for vault:use on default-vault SQL secrets",
-    },
-    ActionEntry {
-        name: "secret:write",
-        category: ActionCategory::Vault,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "compatibility alias for vault:write on default-vault SQL secrets",
-    },
-    ActionEntry {
-        name: "secret:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any user-managed SQL vault secret verb",
-    },
-    ActionEntry {
-        name: "vault:unseal",
-        category: ActionCategory::Vault,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "unseal the vault master key for this session",
-    },
+    act!("vault:read_metadata", Vault, "read vault entry metadata (no plaintext)"),
+    act!("vault:use", Vault, "use a secret inside query evaluation without revealing its value"),
+    act!("vault:reveal", Vault, "explicitly reveal vault entry plaintext"),
+    act!("vault:reveal_history", Vault, "explicitly reveal historical vault entry plaintext"),
+    act!("vault:read", Vault, "compatibility alias for vault:reveal"),
+    act!("vault:write", Vault, "write or rotate vault entries"),
+    act!("secret:read", Vault, "compatibility alias for vault:use on default-vault SQL secrets"),
+    act!("secret:write", Vault, "compatibility alias for vault:write on default-vault SQL secrets"),
+    act!("secret:*", Wildcard, "any user-managed SQL vault secret verb"),
+    act!("vault:unseal", Vault, "unseal the vault master key for this session"),
     // Previous historical reveal capability, retained for existing policies.
     ActionEntry {
         name: "vault:unseal_history",
@@ -506,420 +240,74 @@ pub const ACTIONS: &[ActionEntry] = &[
         },
         gates_description: "compatibility alias for vault:reveal_history",
     },
-    ActionEntry {
-        name: "vault:purge",
-        category: ActionCategory::Vault,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "purge (destructively remove) vault entries",
-    },
+    act!("vault:purge", Vault, "purge (destructively remove) vault entries"),
     // -- Evidence --------------------------------------------------------
-    ActionEntry {
-        name: "evidence:export",
-        category: ActionCategory::Other,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "export evidence bundles",
-    },
-    ActionEntry {
-        name: "evidence:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any evidence-pipeline verb",
-    },
+    act!("evidence:export", Other, "export evidence bundles"),
+    act!("evidence:*", Wildcard, "any evidence-pipeline verb"),
     // -- Registry --------------------------------------------------------
-    ActionEntry {
-        name: "red.registry:register",
-        category: ActionCategory::Other,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "register a new managed-config schema",
-    },
-    ActionEntry {
-        name: "red.registry:supersede",
-        category: ActionCategory::Other,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "supersede an existing managed-config schema",
-    },
-    ActionEntry {
-        name: "red.registry:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any registry verb",
-    },
+    act!("red.registry:register", Other, "register a new managed-config schema"),
+    act!("red.registry:supersede", Other, "supersede an existing managed-config schema"),
+    act!("red.registry:*", Wildcard, "any registry verb"),
     // -- AI provider gate (S3 / #711) ------------------------------------
-    // The `ai:provider:<token>` namespace lets operators express "role X
-    // cannot use AI provider Y" without denying `insert` on entire
-    // collections. The gate runs at the SQL planner before the AI
-    // credential resolver — see `runtime::ai::provider_gate`. Tokens
-    // mirror `AiProvider::token()` exactly.
-    ActionEntry {
-        name: "ai:provider:openai",
-        category: ActionCategory::Ai,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "use the OpenAI provider for ASK / AUTO EMBED / SEARCH SIMILAR",
-    },
-    ActionEntry {
-        name: "ai:provider:anthropic",
-        category: ActionCategory::Ai,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "use the Anthropic provider for ASK / AUTO EMBED / SEARCH SIMILAR",
-    },
-    ActionEntry {
-        name: "ai:provider:groq",
-        category: ActionCategory::Ai,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "use the Groq provider for ASK / AUTO EMBED / SEARCH SIMILAR",
-    },
-    ActionEntry {
-        name: "ai:provider:openrouter",
-        category: ActionCategory::Ai,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "use the OpenRouter provider for ASK / AUTO EMBED / SEARCH SIMILAR",
-    },
-    ActionEntry {
-        name: "ai:provider:together",
-        category: ActionCategory::Ai,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "use the Together provider for ASK / AUTO EMBED / SEARCH SIMILAR",
-    },
-    ActionEntry {
-        name: "ai:provider:venice",
-        category: ActionCategory::Ai,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "use the Venice provider for ASK / AUTO EMBED / SEARCH SIMILAR",
-    },
-    ActionEntry {
-        name: "ai:provider:ollama",
-        category: ActionCategory::Ai,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "use the Ollama provider for ASK / AUTO EMBED / SEARCH SIMILAR",
-    },
-    ActionEntry {
-        name: "ai:provider:deepseek",
-        category: ActionCategory::Ai,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "use the DeepSeek provider for ASK / AUTO EMBED / SEARCH SIMILAR",
-    },
-    ActionEntry {
-        name: "ai:provider:huggingface",
-        category: ActionCategory::Ai,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "use the HuggingFace provider for ASK / AUTO EMBED / SEARCH SIMILAR",
-    },
-    ActionEntry {
-        name: "ai:provider:local",
-        category: ActionCategory::Ai,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "use the local (in-process) embedding provider",
-    },
-    ActionEntry {
-        name: "ai:provider:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "use any AI provider (provider-gate wildcard)",
-    },
-    ActionEntry {
-        name: "ai:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any AI-namespace verb",
-    },
+    act!("ai:provider:openai", Ai, "use the OpenAI provider for ASK / AUTO EMBED / SEARCH SIMILAR"),
+    act!("ai:provider:anthropic", Ai, "use the Anthropic provider for ASK / AUTO EMBED / SEARCH SIMILAR"),
+    act!("ai:provider:groq", Ai, "use the Groq provider for ASK / AUTO EMBED / SEARCH SIMILAR"),
+    act!("ai:provider:openrouter", Ai, "use the OpenRouter provider for ASK / AUTO EMBED / SEARCH SIMILAR"),
+    act!("ai:provider:together", Ai, "use the Together provider for ASK / AUTO EMBED / SEARCH SIMILAR"),
+    act!("ai:provider:venice", Ai, "use the Venice provider for ASK / AUTO EMBED / SEARCH SIMILAR"),
+    act!("ai:provider:ollama", Ai, "use the Ollama provider for ASK / AUTO EMBED / SEARCH SIMILAR"),
+    act!("ai:provider:deepseek", Ai, "use the DeepSeek provider for ASK / AUTO EMBED / SEARCH SIMILAR"),
+    act!("ai:provider:huggingface", Ai, "use the HuggingFace provider for ASK / AUTO EMBED / SEARCH SIMILAR"),
+    act!("ai:provider:local", Ai, "use the local (in-process) embedding provider"),
+    act!("ai:provider:*", Wildcard, "use any AI provider (provider-gate wildcard)"),
+    act!("ai:*", Wildcard, "any AI-namespace verb"),
     // -- Ephemeral notifications (#720 / PRD #718) -----------------------
-    // RedDB-native pub/sub primitive. `notify` gates publish/subscribe
-    // inside the principal's own tenant; `notify:cross-tenant` is the
-    // explicit capability required to address another tenant's channel
-    // or the platform-global namespace. See `crate::notifications`.
-    ActionEntry {
-        name: "notify",
-        category: ActionCategory::Notification,
-        lifecycle_state: LifecycleState::Active,
-        gates_description:
-            "publish to / subscribe to ephemeral notification channels in the principal's own tenant",
-    },
-    ActionEntry {
-        name: "notify:cross-tenant",
-        category: ActionCategory::Notification,
-        lifecycle_state: LifecycleState::Active,
-        gates_description:
-            "address ephemeral notification channels in another tenant or the global namespace",
-    },
-    ActionEntry {
-        name: "notify:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any ephemeral notification verb",
-    },
+    act!("notify", Notification, "publish to / subscribe to ephemeral notification channels in the principal's own tenant"),
+    act!("notify:cross-tenant", Notification, "address ephemeral notification channels in another tenant or the global namespace"),
+    act!("notify:*", Wildcard, "any ephemeral notification verb"),
     // -- Durable streams (#721 / PRD #718) -------------------------------
-    // RedDB-native append-only event-log primitive. `stream` gates
-    // append / read / offset save inside the principal's own tenant;
-    // `stream:cross-tenant` is the explicit capability required to
-    // address another tenant's stream or the platform-global
-    // namespace. See `crate::streams`.
-    ActionEntry {
-        name: "stream",
-        category: ActionCategory::Stream,
-        lifecycle_state: LifecycleState::Active,
-        gates_description:
-            "append, read, and offset-save on durable streams in the principal's own tenant",
-    },
-    ActionEntry {
-        name: "stream:cross-tenant",
-        category: ActionCategory::Stream,
-        lifecycle_state: LifecycleState::Active,
-        gates_description:
-            "address durable streams in another tenant or the global namespace",
-    },
-    ActionEntry {
-        name: "stream:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any durable stream verb",
-    },
+    act!("stream", Stream, "append, read, and offset-save on durable streams in the principal's own tenant"),
+    act!("stream:cross-tenant", Stream, "address durable streams in another tenant or the global namespace"),
+    act!("stream:*", Wildcard, "any durable stream verb"),
     // -- Queue operations (#755 / PRD #735) ------------------------------
-    // Red UI needs to grant queue toolbar actions independently —
-    // producer, consumer, ack lifecycle, DLQ admin, destructive purge,
-    // and consumer-presence reads each fall under their own verb so
-    // dangerous operations are not over-granted by a single broad
-    // `queue:write`. Wired at the SQL runtime (`check_query_privilege`)
-    // for `QueueCommand` / `QueueSelect` variants.
-    ActionEntry {
-        name: "queue:enqueue",
-        category: ActionCategory::Queue,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "push / produce a message onto a queue",
-    },
-    ActionEntry {
-        name: "queue:read",
-        category: ActionCategory::Queue,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "destructive read: pop, group-read, claim",
-    },
-    ActionEntry {
-        name: "queue:peek",
-        category: ActionCategory::Queue,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "non-destructive read: peek, len, pending, select",
-    },
-    ActionEntry {
-        name: "queue:ack",
-        category: ActionCategory::Queue,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "acknowledge a delivered queue message",
-    },
-    ActionEntry {
-        name: "queue:nack",
-        category: ActionCategory::Queue,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "negative-acknowledge / requeue a delivered queue message",
-    },
-    ActionEntry {
-        name: "queue:retry",
-        category: ActionCategory::Queue,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "override retry policy (e.g. per-failure NACK delay)",
-    },
-    ActionEntry {
-        name: "queue:dlq:move",
-        category: ActionCategory::Queue,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "move / replay messages between a queue and its DLQ",
-    },
-    ActionEntry {
-        name: "queue:purge",
-        category: ActionCategory::Queue,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "destructively purge all messages from a queue",
-    },
-    ActionEntry {
-        name: "queue:presence:read",
-        category: ActionCategory::Queue,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "read consumer presence / heartbeat snapshots",
-    },
-    ActionEntry {
-        name: "queue:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any queue verb",
-    },
+    act!("queue:enqueue", Queue, "push / produce a message onto a queue"),
+    act!("queue:read", Queue, "destructive read: pop, group-read, claim"),
+    act!("queue:peek", Queue, "non-destructive read: peek, len, pending, select"),
+    act!("queue:ack", Queue, "acknowledge a delivered queue message"),
+    act!("queue:nack", Queue, "negative-acknowledge / requeue a delivered queue message"),
+    act!("queue:retry", Queue, "override retry policy (e.g. per-failure NACK delay)"),
+    act!("queue:dlq:move", Queue, "move / replay messages between a queue and its DLQ"),
+    act!("queue:purge", Queue, "destructively purge all messages from a queue"),
+    act!("queue:presence:read", Queue, "read consumer presence / heartbeat snapshots"),
+    act!("queue:*", Wildcard, "any queue verb"),
     // -- Graph operations (#757 / PRD #735) ------------------------------
-    // Red UI needs to grant graph explorer toolbar actions
-    // independently — metadata/property reads, pattern/path traversal,
-    // and analytics algorithm execution each fall under their own verb.
-    // Gated at the SQL runtime (`check_query_privilege`) for
-    // `QueryExpr::Graph` (MATCH), `QueryExpr::Path`, and
-    // `QueryExpr::GraphCommand` variants. The resource is
-    // `graph:<name>` scoped to the current tenant — the runtime today
-    // operates on a singleton graph so the name is `*`, matched by a
-    // `graph:*` policy resource pattern.
-    ActionEntry {
-        name: "graph:read",
-        category: ActionCategory::Graph,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "read graph node/edge metadata and graph-wide properties",
-    },
-    ActionEntry {
-        name: "graph:traverse",
-        category: ActionCategory::Graph,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "execute pattern match / neighborhood / path traversal queries",
-    },
-    ActionEntry {
-        name: "graph:algorithm:run",
-        category: ActionCategory::Graph,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "run a graph analytics algorithm (centrality, community, components, ...)",
-    },
-    ActionEntry {
-        name: "graph:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any graph verb",
-    },
+    act!("graph:read", Graph, "read graph node/edge metadata and graph-wide properties"),
+    act!("graph:traverse", Graph, "execute pattern match / neighborhood / path traversal queries"),
+    act!("graph:algorithm:run", Graph, "run a graph analytics algorithm (centrality, community, components, ...)"),
+    act!("graph:*", Wildcard, "any graph verb"),
     // -- Operational reads (#758 / PRD #735) -----------------------------
-    // Scoped read levels so Red UI's cluster, security, and observability
-    // pages expose only the operational state the current principal is
-    // allowed to inspect. The scope tokens (`self`, `tenant`, `cluster`,
-    // `admin`) deliberately mirror the visibility radius of the read:
-    //   * `ops:read:self`    — single-instance health / lifecycle for the
-    //     principal's own surface (no cross-tenant or cross-node data).
-    //   * `ops:read:tenant`  — tenant-aggregate observability (metrics
-    //     scoped to caller's tenant, not the platform).
-    //   * `ops:read:cluster` — full cluster topology / replication /
-    //     backup / metrics exposition.
-    //   * `ops:admin`        — security-sensitive operational reads
-    //     (audit log, vault posture, IAM-config snapshots).
-    // Wired at the HTTP layer in `crate::server::handlers_ops_policy`.
-    ActionEntry {
-        name: "ops:read:self",
-        category: ActionCategory::Ops,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "read single-instance health / lifecycle state",
-    },
-    ActionEntry {
-        name: "ops:read:tenant",
-        category: ActionCategory::Ops,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "read tenant-scoped operational metrics / aggregates",
-    },
-    ActionEntry {
-        name: "ops:read:cluster",
-        category: ActionCategory::Ops,
-        lifecycle_state: LifecycleState::Active,
-        gates_description:
-            "read cluster topology / replication / backup / full metrics exposition",
-    },
-    ActionEntry {
-        name: "ops:admin",
-        category: ActionCategory::Ops,
-        lifecycle_state: LifecycleState::Active,
-        gates_description:
-            "read security-sensitive operational state (audit log, vault posture)",
-    },
-    ActionEntry {
-        name: "ops:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any operational read verb",
-    },
+    act!("ops:read:self", Ops, "read single-instance health / lifecycle state"),
+    act!("ops:read:tenant", Ops, "read tenant-scoped operational metrics / aggregates"),
+    act!("ops:read:cluster", Ops, "read cluster topology / replication / backup / full metrics exposition"),
+    act!("ops:admin", Ops, "read security-sensitive operational state (audit log, vault posture)"),
+    act!("ops:*", Wildcard, "any operational read verb"),
     // -- Replication control (#820 / PRD #819) ---------------------------
-    // Dedicated replication capabilities. These are intentionally not
-    // covered by generic data reads: WAL streaming exposes the change set,
-    // and replica acks can move synchronous-commit watermarks.
-    ActionEntry {
-        name: "cluster:replication:stream",
-        category: ActionCategory::Other,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "stream primary WAL records and replication snapshots to a replica",
-    },
-    ActionEntry {
-        name: "cluster:replication:ack",
-        category: ActionCategory::Other,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "acknowledge replica LSN progress to the primary",
-    },
-    ActionEntry {
-        name: "cluster:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any cluster-scoped capability",
-    },
+    act!("cluster:replication:stream", Other, "stream primary WAL records and replication snapshots to a replica"),
+    act!("cluster:replication:ack", Other, "acknowledge replica LSN progress to the primary"),
+    act!("cluster:*", Wildcard, "any cluster-scoped capability"),
     // -- Vector operations (#756 / PRD #735) -----------------------------
-    // Red UI needs to grant vector toolbar actions independently —
-    // metadata / data reads, similarity / text / hybrid search,
-    // operational artifact introspection, rebuild / status, and
-    // clustering / admin operations each fall under their own verb so a
-    // single broad `vector:write` cannot over-grant artifact rebuilds
-    // or destructive admin surfaces. Wired at the SQL runtime
-    // (`check_query_privilege`) for `QueryExpr::Vector` and
-    // `QueryExpr::Hybrid` today; the remaining entries (artifact /
-    // admin) are advertised through the catalog for /auth/can probing
-    // and will be enforced as their HTTP / SQL surfaces land.
-    ActionEntry {
-        name: "vector:read",
-        category: ActionCategory::Vector,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "read vector metadata / data (non-search reads on a vector collection)",
-    },
-    ActionEntry {
-        name: "vector:search",
-        category: ActionCategory::Vector,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "similarity / text / hybrid search against a vector collection",
-    },
-    ActionEntry {
-        name: "vector:artifact:read",
-        category: ActionCategory::Vector,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "introspect operational vector index artifacts (pages, status)",
-    },
-    ActionEntry {
-        name: "vector:artifact:rebuild",
-        category: ActionCategory::Vector,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "rebuild / warmup vector index artifacts",
-    },
-    ActionEntry {
-        name: "vector:admin",
-        category: ActionCategory::Vector,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "admin operations on a vector collection (clustering, maintenance)",
-    },
-    ActionEntry {
-        name: "vector:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any vector verb",
-    },
+    act!("vector:read", Vector, "read vector metadata / data (non-search reads on a vector collection)"),
+    act!("vector:search", Vector, "similarity / text / hybrid search against a vector collection"),
+    act!("vector:artifact:read", Vector, "introspect operational vector index artifacts (pages, status)"),
+    act!("vector:artifact:rebuild", Vector, "rebuild / warmup vector index artifacts"),
+    act!("vector:admin", Vector, "admin operations on a vector collection (clustering, maintenance)"),
+    act!("vector:*", Wildcard, "any vector verb"),
     // -- Wildcards (kept last for legacy ordering) -----------------------
-    ActionEntry {
-        name: "*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any action (escape hatch — audit usage carefully)",
-    },
-    ActionEntry {
-        name: "admin:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any admin verb",
-    },
-    ActionEntry {
-        name: "vault:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any vault verb",
-    },
-    ActionEntry {
-        name: "kv:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any KV verb",
-    },
-    ActionEntry {
-        name: "policy:*",
-        category: ActionCategory::Wildcard,
-        lifecycle_state: LifecycleState::Active,
-        gates_description: "any policy lifecycle verb",
-    },
+    act!("*", Wildcard, "any action (escape hatch — audit usage carefully)"),
+    act!("admin:*", Wildcard, "any admin verb"),
+    act!("vault:*", Wildcard, "any vault verb"),
+    act!("kv:*", Wildcard, "any KV verb"),
+    act!("policy:*", Wildcard, "any policy lifecycle verb"),
 ];
 
 /// Returns `true` if `name` is recognised by the catalog and is not in
@@ -946,54 +334,15 @@ mod tests {
     /// `Removed` entries) so existing policies that used to validate
     /// continue to validate.
     const HISTORICAL_ALLOWLIST: &[&str] = &[
-        "select",
-        "write",
-        "insert",
-        "update",
-        "delete",
-        "truncate",
-        "references",
-        "execute",
-        "usage",
-        "grant",
-        "revoke",
-        "create",
-        "drop",
-        "alter",
-        "policy:put",
-        "policy:drop",
-        "policy:attach",
-        "policy:detach",
-        "policy:simulate",
-        "kv:invalidate",
-        "kv:read",
-        "kv:write",
-        "admin:bootstrap",
-        "admin:audit-read",
-        "admin:reload",
-        "admin:lease-promote",
-        "config:read",
-        "config:write",
-        "config:*",
-        "vault:read_metadata",
-        "vault:read",
-        "vault:write",
-        "secret:read",
-        "secret:write",
-        "secret:*",
-        "vault:unseal",
-        "vault:unseal_history",
-        "vault:purge",
-        "evidence:export",
-        "evidence:*",
-        "red.registry:register",
-        "red.registry:supersede",
-        "red.registry:*",
-        "*",
-        "admin:*",
-        "vault:*",
-        "kv:*",
-        "policy:*",
+        "select", "write", "insert", "update", "delete", "truncate", "references", "execute",
+        "usage", "grant", "revoke", "create", "drop", "alter", "policy:put", "policy:drop",
+        "policy:attach", "policy:detach", "policy:simulate", "kv:invalidate", "kv:read",
+        "kv:write", "admin:bootstrap", "admin:audit-read", "admin:reload", "admin:lease-promote",
+        "config:read", "config:write", "config:*", "vault:read_metadata", "vault:read",
+        "vault:write", "secret:read", "secret:write", "secret:*", "vault:unseal",
+        "vault:unseal_history", "vault:purge", "evidence:export", "evidence:*",
+        "red.registry:register", "red.registry:supersede", "red.registry:*", "*", "admin:*",
+        "vault:*", "kv:*", "policy:*",
     ];
 
     #[test]

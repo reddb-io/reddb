@@ -3,9 +3,8 @@
 //! These passes complete the crate's contract — **text in → typed logical
 //! plan out** — by owning the half of query planning that consumes nothing
 //! from storage: multi-pass AST rewriting ([`rewriter`]) and the pluggable
-//! optimization-pass pipeline ([`optimizer`]), plus the two pure planner
-//! companions they lean on — projection routing ([`projections`]) and pathkey
-//! / sort-order reasoning ([`pathkeys`]).
+//! optimization-pass pipeline ([`optimizer`]), plus the pure planner companion
+//! for pathkey / sort-order reasoning ([`pathkeys`]).
 //!
 //! The cut line is the typed logical plan. Anything that consumes storage
 //! statistics, index metadata, or executor capabilities — cost estimation,
@@ -20,7 +19,6 @@
 pub mod claim_gate;
 pub mod optimizer;
 pub mod pathkeys;
-pub mod projections;
 pub mod rewriter;
 
 pub use claim_gate::{

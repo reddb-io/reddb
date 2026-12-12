@@ -20,57 +20,43 @@ impl UnifiedStore {
             if root == 0 {
                 continue;
             }
+            let io_err = |msg: String| StoreError::Io(std::io::Error::other(msg));
             if manager.backing_count_at_root(root).is_none() {
-                return Err(StoreError::Io(std::io::Error::other(
-                    "physical recovery cannot verify the collection backing",
-                )));
+                return Err(io_err(
+                    "physical recovery cannot verify the collection backing".into(),
+                ));
             }
-            if manager.backing_count_at_root(root).is_some() {
-                let pages = tree
-                    .retired_pages()
-                    .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
-                let pager = self.pager.as_ref().ok_or_else(|| {
-                    StoreError::Io(std::io::Error::other("recovered pager missing"))
-                })?;
-                let mut leaves = Vec::new();
-                let mut count = 0u64;
-                for id in pages.into_iter().rev() {
-                    let page = pager.read_page(id).map_err(|error| {
-                        StoreError::Io(std::io::Error::other(error.to_string()))
-                    })?;
-                    if page
-                        .page_type()
-                        .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?
-                        == crate::storage::engine::PageType::BTreeLeaf
-                    {
-                        let next = u32::from_le_bytes(
-                            page.content()[4..8].try_into().expect("leaf header"),
-                        );
-                        count =
-                            count
-                                .checked_add(u64::from(page.cell_count()))
-                                .ok_or_else(|| {
-                                    StoreError::Io(std::io::Error::other(
-                                        "recovered count overflow",
-                                    ))
-                                })?;
-                        leaves.push((id, next));
-                    }
-                }
-                if leaves.is_empty()
-                    || leaves.iter().enumerate().any(|(index, (_, next))| {
-                        *next != leaves.get(index + 1).map_or(0, |leaf| leaf.0)
-                    })
+            let pages = tree.retired_pages().map_err(|e| io_err(e.to_string()))?;
+            let pager = self
+                .pager
+                .as_ref()
+                .ok_or_else(|| io_err("recovered pager missing".into()))?;
+            let mut leaves = Vec::new();
+            let mut count = 0u64;
+            for id in pages.into_iter().rev() {
+                let page = pager.read_page(id).map_err(|e| io_err(e.to_string()))?;
+                if page.page_type().map_err(|e| io_err(e.to_string()))?
+                    == crate::storage::engine::PageType::BTreeLeaf
                 {
-                    return Err(StoreError::Io(std::io::Error::other(
-                        "recovered leaf chain differs from tree ownership",
-                    )));
+                    let next =
+                        u32::from_le_bytes(page.content()[4..8].try_into().expect("leaf header"));
+                    count = count
+                        .checked_add(u64::from(page.cell_count()))
+                        .ok_or_else(|| io_err("recovered count overflow".into()))?;
+                    leaves.push((id, next));
                 }
-                if !manager.set_recovered_backing_count(root, count) {
-                    return Err(StoreError::Io(std::io::Error::other(
-                        "recovered backing changed",
-                    )));
-                }
+            }
+            if leaves.is_empty()
+                || leaves.iter().enumerate().any(|(index, (_, next))| {
+                    *next != leaves.get(index + 1).map_or(0, |leaf| leaf.0)
+                })
+            {
+                return Err(io_err(
+                    "recovered leaf chain differs from tree ownership".into(),
+                ));
+            }
+            if !manager.set_recovered_backing_count(root, count) {
+                return Err(io_err("recovered backing changed".into()));
             }
         }
         let previous = std::mem::take(&mut *self.key_indices.write());

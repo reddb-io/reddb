@@ -10,10 +10,7 @@ impl RedDBServer {
     pub(crate) fn handle_admin_status(&self) -> HttpResponse {
         let lifecycle = self.runtime.lifecycle();
         let phase = lifecycle.phase();
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = crate::auth::now_ms();
         let uptime_secs = (now_ms.saturating_sub(lifecycle.started_at_ms()) as f64) / 1000.0;
         let read_only = self.runtime.write_gate().is_read_only();
         let role = match self.runtime.write_gate().role() {
@@ -33,157 +30,67 @@ impl RedDBServer {
             .as_ref()
             .map(|b| b.name().to_string());
 
-        let mut object = Map::new();
-        object.insert(
-            "version".to_string(),
-            JsonValue::String(env!("CARGO_PKG_VERSION").to_string()),
-        );
-        object.insert(
-            "phase".to_string(),
-            JsonValue::String(phase.as_str().to_string()),
-        );
-        object.insert(
-            "uptime_secs".to_string(),
-            JsonValue::Number((uptime_secs * 1000.0).round() / 1000.0),
-        );
-        object.insert(
-            "started_at_unix_ms".to_string(),
-            JsonValue::Number(lifecycle.started_at_ms() as f64),
-        );
-        if let Some(ready_at) = lifecycle.ready_at_ms() {
-            object.insert(
-                "ready_at_unix_ms".to_string(),
-                JsonValue::Number(ready_at as f64),
-            );
-        }
-        object.insert(
-            "db_size_bytes".to_string(),
-            JsonValue::Number(db_size_bytes as f64),
-        );
-        object.insert("read_only".to_string(), JsonValue::Bool(read_only));
-        object.insert(
-            "replication_role".to_string(),
-            JsonValue::String(role.to_string()),
-        );
-        object.insert(
-            "writer_lease".to_string(),
-            JsonValue::String(self.runtime.write_gate().lease_state().label().to_string()),
-        );
-
-        // PLAN.md Phase 6.3 — surface encryption-at-rest configuration
-        // so dashboards / `red doctor` can flag a misconfigured key
-        // (Err on parse) before it silently leaves data plaintext.
         let (enc_state, enc_error) = self.runtime.encryption_at_rest_status();
-        let mut enc_obj = Map::new();
-        enc_obj.insert(
-            "state".to_string(),
-            JsonValue::String(enc_state.to_string()),
-        );
+        let JsonValue::Object(mut enc_obj) = crate::json!({ "state": enc_state }) else {
+            unreachable!()
+        };
         if let Some(err) = enc_error {
             enc_obj.insert("error".to_string(), JsonValue::String(err));
         }
-        object.insert("encryption_at_rest".to_string(), JsonValue::Object(enc_obj));
 
-        // Backup posture (PLAN.md Phase 5.1). `last_backup` carries
-        // the same shape /metrics emits so dashboards and alert rules
-        // share a single contract.
         let backup = self.runtime.backup_status();
-        let mut backup_obj = Map::new();
+        let JsonValue::Object(mut backup_obj) = crate::json!({
+            "total_successes": backup.total_backups,
+            "total_failures": backup.total_failures,
+            "interval_secs": backup.interval_secs,
+        }) else {
+            unreachable!()
+        };
         if let Some(last) = backup.last_backup.as_ref() {
-            backup_obj.insert(
-                "last_success_unix_ms".to_string(),
-                JsonValue::Number(last.timestamp as f64),
-            );
-            backup_obj.insert(
-                "last_duration_ms".to_string(),
-                JsonValue::Number(last.duration_ms as f64),
-            );
+            backup_obj.insert("last_success_unix_ms".to_string(), JsonValue::Number(last.timestamp as f64));
+            backup_obj.insert("last_duration_ms".to_string(), JsonValue::Number(last.duration_ms as f64));
             backup_obj.insert(
                 "age_seconds".to_string(),
                 JsonValue::Number(((now_ms.saturating_sub(last.timestamp)) as f64) / 1000.0),
             );
         }
-        backup_obj.insert(
-            "total_successes".to_string(),
-            JsonValue::Number(backup.total_backups as f64),
-        );
-        backup_obj.insert(
-            "total_failures".to_string(),
-            JsonValue::Number(backup.total_failures as f64),
-        );
-        backup_obj.insert(
-            "interval_secs".to_string(),
-            JsonValue::Number(backup.interval_secs as f64),
-        );
-        object.insert("backup".to_string(), JsonValue::Object(backup_obj));
 
-        // WAL archive lag.
         let (current_lsn, last_archived_lsn) = self.runtime.wal_archive_progress();
-        let mut wal_obj = Map::new();
-        wal_obj.insert(
-            "current_lsn".to_string(),
-            JsonValue::Number(current_lsn as f64),
-        );
-        wal_obj.insert(
-            "last_archived_lsn".to_string(),
-            JsonValue::Number(last_archived_lsn as f64),
-        );
-        wal_obj.insert(
-            "archive_lag_records".to_string(),
-            JsonValue::Number(current_lsn.saturating_sub(last_archived_lsn) as f64),
-        );
-        object.insert("wal".to_string(), JsonValue::Object(wal_obj));
+        let wal_obj = crate::json!({
+            "current_lsn": current_lsn,
+            "last_archived_lsn": last_archived_lsn,
+            "archive_lag_records": current_lsn.saturating_sub(last_archived_lsn),
+        });
 
-        // PLAN.md Phase 11.5 — replica apply health + counters.
-        // Always emit so dashboards have a stable shape; missing
-        // health label means this isn't a replica or no apply has
-        // happened yet.
-        let mut replica_obj = Map::new();
-        if let Some(health) = self.runtime.replica_apply_health() {
-            replica_obj.insert("apply_health".to_string(), JsonValue::String(health));
-        }
         let mut errors_obj = Map::new();
         for (kind, count) in self.runtime.replica_apply_error_counts() {
             errors_obj.insert(kind.label().to_string(), JsonValue::Number(count as f64));
         }
-        replica_obj.insert("apply_errors".to_string(), JsonValue::Object(errors_obj));
-        // Issue #1243 (PRD #1237 Phase B) — primary<->replica reconnects
-        // since process start, fed to the red-ui status read model so it
-        // can explain link instability instead of a last-error snapshot.
-        // Privacy: a count only, never the primary's address (ADR 0060 §5).
-        replica_obj.insert(
-            "reconnects_total".to_string(),
-            JsonValue::Number(self.runtime.replication_reconnects_count() as f64),
-        );
-
-        // Per-replica array (primary view). Empty on replica/standalone.
+        let JsonValue::Object(mut replica_obj) = crate::json!({
+            "apply_errors": JsonValue::Object(errors_obj),
+            "reconnects_total": self.runtime.replication_reconnects_count(),
+            "commit_policy": self.runtime.commit_policy().label(),
+        }) else {
+            unreachable!()
+        };
+        if let Some(health) = self.runtime.replica_apply_health() {
+            replica_obj.insert("apply_health".to_string(), JsonValue::String(health));
+        }
         let snaps = self.runtime.primary_replica_snapshots();
         if !snaps.is_empty() {
             let arr: Vec<JsonValue> = snaps
                 .iter()
                 .map(|r| {
-                    let mut o = Map::new();
-                    o.insert("id".to_string(), JsonValue::String(r.id.clone()));
-                    o.insert(
-                        "last_acked_lsn".to_string(),
-                        JsonValue::Number(r.last_acked_lsn as f64),
-                    );
-                    o.insert(
-                        "last_sent_lsn".to_string(),
-                        JsonValue::Number(r.last_sent_lsn as f64),
-                    );
-                    o.insert(
-                        "last_durable_lsn".to_string(),
-                        JsonValue::Number(r.last_durable_lsn as f64),
-                    );
-                    o.insert(
-                        "last_seen_at_unix_ms".to_string(),
-                        JsonValue::Number(r.last_seen_at_unix_ms as f64),
-                    );
-                    o.insert(
-                        "lag_records".to_string(),
-                        JsonValue::Number(current_lsn.saturating_sub(r.last_acked_lsn) as f64),
-                    );
+                    let JsonValue::Object(mut o) = crate::json!({
+                        "id": r.id,
+                        "last_acked_lsn": r.last_acked_lsn,
+                        "last_sent_lsn": r.last_sent_lsn,
+                        "last_durable_lsn": r.last_durable_lsn,
+                        "last_seen_at_unix_ms": r.last_seen_at_unix_ms as f64,
+                        "lag_records": current_lsn.saturating_sub(r.last_acked_lsn),
+                    }) else {
+                        unreachable!()
+                    };
                     if let Some(region) = &r.region {
                         o.insert("region".to_string(), JsonValue::String(region.clone()));
                     }
@@ -192,82 +99,64 @@ impl RedDBServer {
                 .collect();
             replica_obj.insert("primary_view".to_string(), JsonValue::Array(arr));
         }
-        replica_obj.insert(
-            "commit_policy".to_string(),
-            JsonValue::String(self.runtime.commit_policy().label().to_string()),
-        );
-
-        // PLAN.md Phase 11.4 — durable-LSN map per replica for
-        // ack_n debugging. Empty until at least one ack lands.
         let durable = self.runtime.commit_waiter_snapshot();
         if !durable.is_empty() {
-            let arr: Vec<JsonValue> = durable
+            let arr = durable
                 .into_iter()
-                .map(|(id, lsn)| {
-                    let mut o = Map::new();
-                    o.insert("replica_id".to_string(), JsonValue::String(id));
-                    o.insert("durable_lsn".to_string(), JsonValue::Number(lsn as f64));
-                    JsonValue::Object(o)
-                })
+                .map(|(id, lsn)| crate::json!({ "replica_id": id, "durable_lsn": lsn }))
                 .collect();
             replica_obj.insert("durable_view".to_string(), JsonValue::Array(arr));
         }
-        object.insert("replica".to_string(), JsonValue::Object(replica_obj));
+
+        let limits = self.runtime.resource_limits();
+        let mut limits_obj = Map::new();
+        for (k, v) in [
+            ("max_db_size_bytes", limits.max_db_size_bytes.map(|v| v as f64)),
+            ("max_connections", limits.max_connections.map(|v| v as f64)),
+            ("max_qps", limits.max_qps.map(|v| v as f64)),
+            ("max_batch_size", limits.max_batch_size.map(|v| v as f64)),
+            ("max_memory_bytes", limits.max_memory_bytes.map(|v| v as f64)),
+            ("max_query_duration_ms", limits.max_query_duration.map(|d| d.as_millis() as f64)),
+            ("max_result_bytes", limits.max_result_bytes.map(|v| v as f64)),
+            ("max_concurrent_queries", limits.max_concurrent_queries.map(|v| v as f64)),
+        ] {
+            if let Some(v) = v {
+                limits_obj.insert(k.to_string(), JsonValue::Number(v));
+            }
+        }
+
+        let JsonValue::Object(mut object) = crate::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "phase": phase.as_str(),
+            "uptime_secs": (uptime_secs * 1000.0).round() / 1000.0,
+            "started_at_unix_ms": lifecycle.started_at_ms(),
+            "db_size_bytes": db_size_bytes,
+            "read_only": read_only,
+            "replication_role": role,
+            "writer_lease": self.runtime.write_gate().lease_state().label(),
+            "encryption_at_rest": JsonValue::Object(enc_obj),
+            "backup": JsonValue::Object(backup_obj),
+            "wal": wal_obj,
+            "replica": JsonValue::Object(replica_obj),
+            "limits": JsonValue::Object(limits_obj),
+        }) else {
+            unreachable!()
+        };
+        if let Some(ready_at) = lifecycle.ready_at_ms() {
+            object.insert("ready_at_unix_ms".to_string(), JsonValue::Number(ready_at as f64));
+        }
         if let Some(backend) = backend_kind {
             object.insert("remote_backend".to_string(), JsonValue::String(backend));
         }
-
-        // PLAN.md Phase 4.1 — operator-imposed limits surface so
-        // external dashboards can show headroom alongside usage.
-        let limits = self.runtime.resource_limits();
-        let mut limits_obj = Map::new();
-        if let Some(v) = limits.max_db_size_bytes {
-            limits_obj.insert("max_db_size_bytes".to_string(), JsonValue::Number(v as f64));
-        }
-        if let Some(v) = limits.max_connections {
-            limits_obj.insert("max_connections".to_string(), JsonValue::Number(v as f64));
-        }
-        if let Some(v) = limits.max_qps {
-            limits_obj.insert("max_qps".to_string(), JsonValue::Number(v as f64));
-        }
-        if let Some(v) = limits.max_batch_size {
-            limits_obj.insert("max_batch_size".to_string(), JsonValue::Number(v as f64));
-        }
-        if let Some(v) = limits.max_memory_bytes {
-            limits_obj.insert("max_memory_bytes".to_string(), JsonValue::Number(v as f64));
-        }
-        if let Some(d) = limits.max_query_duration {
-            limits_obj.insert(
-                "max_query_duration_ms".to_string(),
-                JsonValue::Number(d.as_millis() as f64),
-            );
-        }
-        if let Some(v) = limits.max_result_bytes {
-            limits_obj.insert("max_result_bytes".to_string(), JsonValue::Number(v as f64));
-        }
-        if let Some(value) = limits.max_concurrent_queries {
-            limits_obj.insert(
-                "max_concurrent_queries".to_string(),
-                JsonValue::Number(value as f64),
-            );
-        }
-        object.insert("limits".to_string(), JsonValue::Object(limits_obj));
-
         if let Some(report) = lifecycle.shutdown_report() {
-            let mut shutdown_obj = Map::new();
-            shutdown_obj.insert(
-                "duration_ms".to_string(),
-                JsonValue::Number(report.duration_ms as f64),
+            object.insert(
+                "shutdown".to_string(),
+                crate::json!({
+                    "duration_ms": report.duration_ms,
+                    "flushed_wal": report.flushed_wal,
+                    "backup_uploaded": report.backup_uploaded,
+                }),
             );
-            shutdown_obj.insert(
-                "flushed_wal".to_string(),
-                JsonValue::Bool(report.flushed_wal),
-            );
-            shutdown_obj.insert(
-                "backup_uploaded".to_string(),
-                JsonValue::Bool(report.backup_uploaded),
-            );
-            object.insert("shutdown".to_string(), JsonValue::Object(shutdown_obj));
         }
         json_response(200, JsonValue::Object(object))
     }
@@ -291,10 +180,7 @@ impl RedDBServer {
 
         let lifecycle = self.runtime.lifecycle();
         let phase = lifecycle.phase();
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = crate::auth::now_ms();
         let uptime_secs = (now_ms.saturating_sub(lifecycle.started_at_ms()) as f64) / 1000.0;
 
         let role_view = match self.runtime.write_gate().role() {

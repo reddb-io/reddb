@@ -132,70 +132,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn initial_connect_is_not_a_reconnect() {
-        let metrics = ReplicaLinkMetrics::default();
-        // Startup: the loop persists `connecting` while it waits for the
-        // primary, then `healthy` once the first pull lands.
-        metrics.observe_state("connecting");
-        metrics.observe_state("healthy");
-        assert_eq!(metrics.reconnects_total(), 0);
-    }
-
-    #[test]
-    fn drop_and_restore_counts_one_reconnect() {
-        let metrics = ReplicaLinkMetrics::default();
-        metrics.observe_state("connecting");
-        metrics.observe_state("healthy");
-        // Link drops (a failed pull) then restores.
-        metrics.observe_state("connecting");
-        metrics.observe_state("healthy");
-        assert_eq!(metrics.reconnects_total(), 1);
-    }
-
-    #[test]
-    fn repeated_connecting_during_one_outage_counts_once() {
-        let metrics = ReplicaLinkMetrics::default();
-        metrics.observe_state("healthy");
-        // A multi-poll outage persists `connecting` several times.
-        metrics.observe_state("connecting");
-        metrics.observe_state("connecting");
-        metrics.observe_state("connecting");
-        metrics.observe_state("healthy");
-        assert_eq!(metrics.reconnects_total(), 1);
-    }
-
-    #[test]
-    fn multiple_outages_accumulate() {
-        let metrics = ReplicaLinkMetrics::default();
-        metrics.observe_state("healthy");
-        for _ in 0..5 {
-            metrics.observe_state("connecting");
-            metrics.observe_state("healthy");
+    fn link_metrics_tracks_only_post_healthy_outage_recoveries() {
+        let cases: &[(&[&str], u64)] = &[
+            (&["connecting", "healthy"], 0),
+            (&["connecting", "healthy", "connecting", "healthy"], 1),
+            (&["healthy", "connecting", "connecting", "connecting", "healthy"], 1),
+            (&["healthy", "apply_error", "divergence", "relay_error", "ack_error", "healthy"], 0),
+            (&["healthy", "connecting", "apply_error", "healthy"], 1),
+        ];
+        for (states, expected) in cases {
+            let m = ReplicaLinkMetrics::default();
+            for s in *states {
+                m.observe_state(s);
+            }
+            assert_eq!(m.reconnects_total(), *expected, "states={states:?}");
         }
-        assert_eq!(metrics.reconnects_total(), 5);
-    }
 
-    #[test]
-    fn apply_errors_are_not_reconnects() {
-        let metrics = ReplicaLinkMetrics::default();
-        metrics.observe_state("healthy");
-        // The stream is still up; these are apply-side, not link drops.
-        metrics.observe_state("apply_error");
-        metrics.observe_state("divergence");
-        metrics.observe_state("relay_error");
-        metrics.observe_state("ack_error");
-        metrics.observe_state("healthy");
-        assert_eq!(metrics.reconnects_total(), 0);
-    }
-
-    #[test]
-    fn apply_error_during_outage_does_not_disarm_reconnect() {
-        let metrics = ReplicaLinkMetrics::default();
-        metrics.observe_state("healthy");
-        metrics.observe_state("connecting");
-        // An interleaved non-link state must not clear the armed drop.
-        metrics.observe_state("apply_error");
-        metrics.observe_state("healthy");
-        assert_eq!(metrics.reconnects_total(), 1);
+        let m = ReplicaLinkMetrics::default();
+        m.observe_state("healthy");
+        for _ in 0..5 {
+            m.observe_state("connecting");
+            m.observe_state("healthy");
+        }
+        assert_eq!(m.reconnects_total(), 5);
     }
 }

@@ -7,9 +7,12 @@
 //! the trait compiles, the fake passes its own contract tests, and no
 //! production code consumes it yet.
 
+#[cfg(test)]
 use std::collections::HashMap;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -60,6 +63,7 @@ pub(crate) type Result<T> = std::result::Result<T, QueueStoreError>;
 /// adapters route the same call through the runtime's pending-tombstones
 /// map (see `RedDBRuntime::record_pending_tombstone`); the field shape is
 /// kept narrow on purpose — only the public surface ADR-0020 calls out.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TombstoneRecord {
     pub(crate) queue: QueueId,
@@ -97,6 +101,7 @@ pub(crate) trait QueueTxnContext: Send + Sync {
 /// drives the MVCC retire against the caller's transaction instead of
 /// discarding the record.
 pub(crate) struct QueueTxn {
+    #[cfg(test)]
     tombstones: Mutex<Vec<TombstoneRecord>>,
     /// Live runtime connection context. `None` for the stub used by
     /// in-memory unit tests; `Some` once a production caller binds the
@@ -107,6 +112,7 @@ pub(crate) struct QueueTxn {
 }
 
 impl QueueTxn {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self {
             tombstones: Mutex::new(Vec::new()),
@@ -119,6 +125,7 @@ impl QueueTxn {
     /// runtime MVCC retire in addition to logging the tombstone.
     pub(crate) fn with_context(context: Arc<dyn QueueTxnContext>) -> Self {
         Self {
+            #[cfg(test)]
             tombstones: Mutex::new(Vec::new()),
             context: Some(context),
         }
@@ -139,6 +146,7 @@ impl QueueTxn {
     /// attached, the underlying message is retired through the real MVCC
     /// path here; otherwise this only appends to the observable log.
     pub(crate) fn record_pending_tombstone(&self, queue: &str, message_id: MessageId) {
+        #[cfg(test)]
         self.tombstones
             .lock()
             .expect("queue txn poisoned")
@@ -153,11 +161,13 @@ impl QueueTxn {
 
     /// Snapshot of every tombstone recorded against this txn — used by
     /// in-memory tests asserting on the ack-and-delete flow.
+    #[cfg(test)]
     pub(crate) fn recorded_tombstones(&self) -> Vec<TombstoneRecord> {
         self.tombstones.lock().expect("queue txn poisoned").clone()
     }
 }
 
+#[cfg(test)]
 impl Default for QueueTxn {
     fn default() -> Self {
         Self::new()
@@ -426,6 +436,7 @@ pub(crate) struct PendingDeliveryView {
     pub(crate) deadline: Instant,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct PendingDelivery {
     queue: QueueId,
@@ -454,6 +465,7 @@ pub(crate) struct BumpedAttempt {
 /// dep.
 pub(crate) const DEFAULT_READ_MAX_ATTEMPTS: u32 = 3;
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct DlqRecord {
     pub target: DlqTarget,
@@ -461,6 +473,7 @@ pub(crate) struct DlqRecord {
     pub ordering_key: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct State {
     /// All known messages per queue, ordered by insertion (acts as the
@@ -491,6 +504,7 @@ struct State {
     dlq: Vec<DlqRecord>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct DedupEntry {
     message_id: MessageId,
@@ -502,12 +516,14 @@ struct DedupEntry {
 /// not fast. Cloneable so the same backing state can be handed to two
 /// `QueueLifecycle` instances (used by the crash-safety test that
 /// recreates the Module against an existing store).
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct InMemoryQueueStore {
     state: Arc<Mutex<State>>,
     counter: Arc<AtomicU64>,
 }
 
+#[cfg(test)]
 impl InMemoryQueueStore {
     pub(crate) fn new() -> Self {
         Self {
@@ -570,6 +586,7 @@ impl InMemoryQueueStore {
     }
 }
 
+#[cfg(test)]
 impl QueueStore for InMemoryQueueStore {
     fn available_messages(&self, queue: &str, side: QueueSide) -> Vec<MessageId> {
         let state = self.state.lock().expect("state poisoned");
@@ -1099,6 +1116,7 @@ impl QueueStore for InMemoryQueueStore {
 
 /// RFC 4648 base32 (lowercase, no padding). Hand-rolled — no `base32`
 /// crate in workspace deps, and the alphabet is trivial.
+#[cfg(test)]
 fn base32_lower(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
@@ -1129,411 +1147,131 @@ mod tests {
         Instant::now() + Duration::from_millis(ms)
     }
 
-    fn txn() -> QueueTxn {
-        QueueTxn::new()
+    fn seeded(queue: &str, ids: &[u64]) -> (InMemoryQueueStore, QueueTxn) {
+        let store = InMemoryQueueStore::new();
+        store.seed_queue(queue, ids.to_vec());
+        for &id in ids {
+            store.seed_payload(queue, id, Value::Null);
+        }
+        (store, QueueTxn::new())
     }
 
     #[test]
-    fn pop_available_drains_and_records_tombstones() {
-        let store = InMemoryQueueStore::new();
-        store.seed_queue("q", vec![10, 20, 30]);
-        for &id in &[10u64, 20, 30] {
-            store.seed_payload("q", id, Value::Null);
-        }
-        let t = txn();
+    fn pop_delete_move_and_tombstone_recording() {
+        let (store, t) = seeded("q", &[10, 20, 30]);
         let popped = store.pop_available(&t, "q", QueueSide::Left, 2).unwrap();
-        assert_eq!(
-            popped.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            vec![10, 20]
-        );
-        // Remaining available is the un-popped id.
+        assert_eq!(popped.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![10, 20]);
         assert_eq!(store.available_messages("q", QueueSide::Left), vec![30]);
-        // Tombstones recorded in pop order.
-        let stones = t.recorded_tombstones();
-        assert_eq!(stones.len(), 2);
-        assert_eq!(stones[0].message_id, 10);
-        assert_eq!(stones[1].message_id, 20);
-    }
+        assert_eq!(t.recorded_tombstones().iter().map(|r| r.message_id).collect::<Vec<_>>(), vec![10, 20]);
 
-    #[test]
-    fn pop_available_skips_pending_messages() {
-        let store = InMemoryQueueStore::new();
-        store.seed_queue("q", vec![10, 20]);
-        for &id in &[10u64, 20] {
-            store.seed_payload("q", id, Value::Null);
-        }
-        let t = txn();
-        // Lock id=10 as pending — pop must skip it.
-        store
-            .mark_pending(&t, "q", 10, "g", "c", deadline_in(1000))
-            .unwrap();
-        let popped = store.pop_available(&t, "q", QueueSide::Left, 10).unwrap();
-        assert_eq!(
-            popped.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            vec![20]
-        );
-    }
+        let (store, t) = seeded("q", &[10, 20]);
+        store.mark_pending(&t, "q", 10, "g", "c", deadline_in(1000)).unwrap();
+        assert_eq!(store.pop_available(&t, "q", QueueSide::Left, 10).unwrap().iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![20]);
 
-    #[test]
-    fn delete_with_state_retires_and_records_tombstone() {
-        let store = InMemoryQueueStore::new();
-        store.seed_queue("q", vec![10, 20]);
-        store.seed_payload("q", 10, Value::Null);
-        store.seed_payload("q", 20, Value::Null);
-        let t = txn();
+        let (store, t) = seeded("q", &[10, 20]);
         store.delete_with_state(&t, "q", 10).unwrap();
         assert_eq!(store.available_messages("q", QueueSide::Left), vec![20]);
-        let stones = t.recorded_tombstones();
-        assert_eq!(stones.len(), 1);
-        assert_eq!(stones[0].message_id, 10);
-        // Idempotent: delete of an already-retired id is a silent no-op
-        // (no extra tombstone recorded).
+        assert_eq!(t.recorded_tombstones().len(), 1);
+        assert_eq!(t.recorded_tombstones()[0].message_id, 10);
         store.delete_with_state(&t, "q", 10).unwrap();
         assert_eq!(t.recorded_tombstones().len(), 1);
-    }
 
-    #[test]
-    fn move_to_queue_transfers_payloads_and_retires_source() {
         let store = InMemoryQueueStore::new();
         store.seed_queue("src", vec![100, 200]);
         store.seed_payload("src", 100, Value::Boolean(true));
         store.seed_payload("src", 200, Value::Boolean(false));
-        let t = txn();
-        let moved = store
-            .move_to_queue(&t, "src", "dst", QueueSide::Left, 5)
-            .unwrap();
-        assert_eq!(moved, 2);
-        // Source drained, dest carries two new ids (counter-allocated).
+        let t = QueueTxn::new();
+        assert_eq!(store.move_to_queue(&t, "src", "dst", QueueSide::Left, 5).unwrap(), 2);
         assert!(store.available_messages("src", QueueSide::Left).is_empty());
         let dst_ids = store.available_messages("dst", QueueSide::Left);
         assert_eq!(dst_ids.len(), 2);
-        // Payloads survived the move in order.
-        assert_eq!(
-            store.read_message("dst", dst_ids[0]),
-            Some(Value::Boolean(true))
-        );
-        assert_eq!(
-            store.read_message("dst", dst_ids[1]),
-            Some(Value::Boolean(false))
-        );
-        // Tombstone recorded for each source id.
-        let stones = t.recorded_tombstones();
-        assert_eq!(stones.len(), 2);
+        assert_eq!(store.read_message("dst", dst_ids[0]), Some(Value::Boolean(true)));
+        assert_eq!(store.read_message("dst", dst_ids[1]), Some(Value::Boolean(false)));
+        assert_eq!(t.recorded_tombstones().len(), 2);
     }
 
     #[test]
-    fn dedup_key_lookup_survives_message_retirement_until_window_expires() {
+    fn dedup_dlq_and_max_attempts() {
         let store = InMemoryQueueStore::new();
         store.seed_queue("q", vec![10]);
         store.seed_payload("q", 10, Value::text("first"));
-        let t = txn();
-
-        store
-            .record_dedup(&t, "q", "retry-1", 10, 2_000)
-            .expect("record dedup");
-        assert_eq!(
-            store
-                .find_dedup("q", "retry-1", 1_000)
-                .expect("dedup lookup"),
-            Some(10)
-        );
-
-        let delivery = store
-            .mark_pending(&t, "q", 10, "workers", "alice", deadline_in(1000))
-            .expect("mark pending");
-        store.ack_pending(&t, &delivery).expect("ack original");
-        assert_eq!(
-            store
-                .find_dedup("q", "retry-1", 1_500)
-                .expect("dedup lookup"),
-            Some(10),
-            "consuming the original message must not remove the dedup outcome",
-        );
-
+        let t = QueueTxn::new();
+        store.record_dedup(&t, "q", "retry-1", 10, 2_000).unwrap();
+        assert_eq!(store.find_dedup("q", "retry-1", 1_000).unwrap(), Some(10));
+        let delivery = store.mark_pending(&t, "q", 10, "workers", "alice", deadline_in(1000)).unwrap();
+        store.ack_pending(&t, &delivery).unwrap();
+        assert_eq!(store.find_dedup("q", "retry-1", 1_500).unwrap(), Some(10));
         assert_eq!(store.reclaim_expired_dedup(&t, "q", 2_000).unwrap(), 1);
-        assert_eq!(
-            store
-                .find_dedup("q", "retry-1", 2_001)
-                .expect("dedup lookup"),
-            None
-        );
+        assert_eq!(store.find_dedup("q", "retry-1", 2_001).unwrap(), None);
+
+        assert_eq!((store.read_max_attempts("q", 1), DEFAULT_READ_MAX_ATTEMPTS), (3, 3));
+        store.seed_max_attempts("q", 1, 7);
+        store.seed_max_attempts("q", 2, 1);
+        assert_eq!((store.read_max_attempts("q", 1), store.read_max_attempts("q", 2), store.read_max_attempts("other", 1)), (7, 1, 3));
+
+        store.enqueue_dlq(&t, "orders.dlq", Value::text("payload-1"), Some("account-7")).unwrap();
+        store.enqueue_dlq(&t, "orders.dlq", Value::Integer(42), None).unwrap();
+        let snap = store.dlq_snapshot();
+        assert_eq!(snap.len(), 2);
+        assert_eq!((snap[0].target.as_str(), &snap[0].original, snap[0].ordering_key.as_deref()), ("orders.dlq", &Value::text("payload-1"), Some("account-7")));
+        assert_eq!((&snap[1].original, snap[1].ordering_key.as_deref()), (&Value::Integer(42), None));
     }
 
     #[test]
-    fn delivery_id_is_opaque_base32() {
-        let store = InMemoryQueueStore::new();
-        store.seed_queue("q", vec![1]);
-        let t = txn();
-        let id = store
-            .mark_pending(&t, "q", 1, "g", "c", deadline_in(1000))
-            .expect("mark");
-        assert!(!id.is_empty(), "delivery_id is empty");
-        assert!(
-            id.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')),
-            "delivery_id {id} not base32-lower"
-        );
-    }
-
-    #[test]
-    fn delivery_ids_are_unique() {
-        let store = InMemoryQueueStore::new();
-        store.seed_queue("q", vec![1, 2]);
-        let t = txn();
-        let a = store
-            .mark_pending(&t, "q", 1, "g", "c", deadline_in(1000))
-            .unwrap();
-        let b = store
-            .mark_pending(&t, "q", 2, "g", "c", deadline_in(1000))
-            .unwrap();
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn mark_pending_is_idempotent_on_same_key() {
-        let store = InMemoryQueueStore::new();
-        store.seed_queue("q", vec![1]);
-        let t = txn();
-        let a = store
-            .mark_pending(&t, "q", 1, "g", "c", deadline_in(1000))
-            .unwrap();
-        let b = store
-            .mark_pending(&t, "q", 1, "g", "c", deadline_in(2000))
-            .unwrap();
-        assert_eq!(
-            a, b,
-            "same (queue, msg, group) should return same delivery_id"
-        );
-    }
-
-    #[test]
-    fn release_pending_is_noop_on_unknown_id() {
-        let store = InMemoryQueueStore::new();
-        let t = txn();
+    fn pending_lifecycle_idempotency_attempts_deadlines_and_base32() {
+        let (store, t) = seeded("q", &[1, 2, 3]);
         assert!(store.release_pending(&t, "does-not-exist").is_ok());
-    }
+        assert!(matches!(store.bump_attempt(&t, "nope"), Err(QueueStoreError::UnknownDelivery(_))));
+        assert!(matches!(store.mark_pending(&t, "missing", 1, "g", "c", deadline_in(1000)), Err(QueueStoreError::UnknownQueue(_))));
 
-    #[test]
-    fn bump_attempt_returns_new_count() {
-        let store = InMemoryQueueStore::new();
-        store.seed_queue("q", vec![1]);
-        let t = txn();
-        let id = store
-            .mark_pending(&t, "q", 1, "g", "c", deadline_in(1000))
-            .unwrap();
-        let first = store.bump_attempt(&t, &id).unwrap();
-        assert_eq!(first.attempts, 1);
-        assert_eq!(first.queue, "q");
-        assert_eq!(first.message_id, 1);
-        assert_eq!(store.bump_attempt(&t, &id).unwrap().attempts, 2);
-        assert_eq!(store.bump_attempt(&t, &id).unwrap().attempts, 3);
+        let d1 = deadline_in(1000);
+        let d2 = deadline_in(5000);
+        let a = store.mark_pending(&t, "q", 1, "g", "c", d1).unwrap();
+        assert!(!a.is_empty() && a.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')));
+        assert_eq!(store.read_lock_deadline(&a), Some(d1));
+        assert_eq!(store.mark_pending(&t, "q", 1, "g", "c", d2).unwrap(), a);
+        assert_eq!(store.read_lock_deadline(&a), Some(d2));
+
+        let b = store.mark_pending(&t, "q", 2, "g", "c", d1).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(store.available_messages("q", QueueSide::Left), vec![3]);
+        store.release_pending(&t, &a).unwrap();
+        assert_eq!(store.read_lock_deadline(&a), None);
+        assert_eq!(store.available_messages("q", QueueSide::Left), vec![1, 3]);
+        assert_eq!(store.available_messages("q", QueueSide::Right), vec![3, 1]);
+
+        let first = store.bump_attempt(&t, &b).unwrap();
+        assert_eq!((first.attempts, first.queue.as_str(), first.message_id), (1, "q", 2));
+        assert_eq!(store.bump_attempt(&t, &b).unwrap().attempts, 2);
+        assert_eq!(store.bump_attempt(&t, &b).unwrap().attempts, 3);
+
+        let s = base32_lower(&[0u8; 15]);
+        assert_eq!(s.len(), 24);
+        assert!(s.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')));
     }
 
     #[test]
     fn ack_and_delete_records_one_pending_tombstone_per_call() {
-        // Acceptance criterion (issue #601): the ack-and-delete flow on
-        // `InMemoryQueueStore` must observe a `record_pending_tombstone`
-        // call for the message it tombstoned. Two seeded messages, two
-        // mark_pending + ack_pending pairs → exactly two tombstones in
-        // the order acked. Mutations that are *not* delete-shaped
-        // (release_pending, retire_for_group, mark_pending,
-        // bump_attempt, reclaim_expired) must record nothing.
-        let store = InMemoryQueueStore::new();
-        store.seed_queue("q", vec![1, 2, 3]);
-        store.seed_payload("q", 1, Value::text("p1"));
-        store.seed_payload("q", 2, Value::text("p2"));
-        store.seed_payload("q", 3, Value::text("p3"));
-        let t = txn();
+        let (store, t) = seeded("q", &[1, 2, 3]);
+        let d1 = store.mark_pending(&t, "q", 1, "g", "c", deadline_in(1000)).unwrap();
+        let d2 = store.mark_pending(&t, "q", 2, "g", "c", deadline_in(1000)).unwrap();
+        let d3 = store.mark_pending(&t, "q", 3, "g", "c", deadline_in(1000)).unwrap();
+        assert!(t.recorded_tombstones().is_empty());
 
-        // mark_pending alone does not tombstone.
-        let d1 = store
-            .mark_pending(&t, "q", 1, "g", "c", deadline_in(1000))
-            .unwrap();
-        let d2 = store
-            .mark_pending(&t, "q", 2, "g", "c", deadline_in(1000))
-            .unwrap();
-        let d3 = store
-            .mark_pending(&t, "q", 3, "g", "c", deadline_in(1000))
-            .unwrap();
-        assert!(
-            t.recorded_tombstones().is_empty(),
-            "mark_pending must not record tombstones"
-        );
-
-        // ack_pending tombstones the underlying message.
         store.ack_pending(&t, &d1).unwrap();
         store.ack_pending(&t, &d2).unwrap();
         assert_eq!(
             t.recorded_tombstones(),
             vec![
-                TombstoneRecord {
-                    queue: "q".to_string(),
-                    message_id: 1
-                },
-                TombstoneRecord {
-                    queue: "q".to_string(),
-                    message_id: 2
-                },
-            ],
-            "each ack_pending must record exactly one tombstone, in order",
+                TombstoneRecord { queue: "q".into(), message_id: 1 },
+                TombstoneRecord { queue: "q".into(), message_id: 2 },
+            ]
         );
-
-        // release_pending, bump_attempt, retire_for_group, reclaim_expired
-        // are not delete-shaped — none of them must add tombstones.
         store.release_pending(&t, &d3).unwrap();
-        assert_eq!(
-            t.recorded_tombstones().len(),
-            2,
-            "release_pending must not record"
-        );
-        let d3 = store
-            .mark_pending(&t, "q", 3, "g", "c", deadline_in(1000))
-            .unwrap();
+        let d3 = store.mark_pending(&t, "q", 3, "g", "c", deadline_in(1000)).unwrap();
         store.bump_attempt(&t, &d3).unwrap();
-        assert_eq!(
-            t.recorded_tombstones().len(),
-            2,
-            "bump_attempt must not record"
-        );
         store.retire_for_group(&t, &d3).unwrap();
-        assert_eq!(
-            t.recorded_tombstones().len(),
-            2,
-            "retire_for_group must not record"
-        );
-        store
-            .reclaim_expired(&t, "q", Instant::now() + Duration::from_secs(60))
-            .unwrap();
-        assert_eq!(
-            t.recorded_tombstones().len(),
-            2,
-            "reclaim_expired must not record"
-        );
-    }
-
-    #[test]
-    fn read_max_attempts_defaults_to_three_when_not_seeded() {
-        let store = InMemoryQueueStore::new();
-        assert_eq!(
-            store.read_max_attempts("q", 1),
-            DEFAULT_READ_MAX_ATTEMPTS,
-            "unseeded message must return the crate-wide default",
-        );
-        assert_eq!(DEFAULT_READ_MAX_ATTEMPTS, 3);
-    }
-
-    #[test]
-    fn seed_max_attempts_overrides_default_per_message() {
-        let store = InMemoryQueueStore::new();
-        store.seed_max_attempts("q", 1, 7);
-        store.seed_max_attempts("q", 2, 1);
-        assert_eq!(store.read_max_attempts("q", 1), 7);
-        assert_eq!(store.read_max_attempts("q", 2), 1);
-        // Different queue, same id — not affected by the seed above.
-        assert_eq!(
-            store.read_max_attempts("other", 1),
-            DEFAULT_READ_MAX_ATTEMPTS
-        );
-    }
-
-    #[test]
-    fn bump_attempt_unknown_id_errors() {
-        let store = InMemoryQueueStore::new();
-        let t = txn();
-        let err = store.bump_attempt(&t, "nope").unwrap_err();
-        assert!(matches!(err, QueueStoreError::UnknownDelivery(_)));
-    }
-
-    #[test]
-    fn enqueue_dlq_records_original() {
-        let store = InMemoryQueueStore::new();
-        let t = txn();
-        store
-            .enqueue_dlq(
-                &t,
-                "orders.dlq",
-                Value::text("payload-1"),
-                Some("account-7"),
-            )
-            .unwrap();
-        store
-            .enqueue_dlq(&t, "orders.dlq", Value::Integer(42), None)
-            .unwrap();
-        let snap = store.dlq_snapshot();
-        assert_eq!(snap.len(), 2);
-        assert_eq!(snap[0].target, "orders.dlq");
-        assert_eq!(snap[0].original, Value::text("payload-1"));
-        assert_eq!(snap[0].ordering_key.as_deref(), Some("account-7"));
-        assert_eq!(snap[1].original, Value::Integer(42));
-        assert_eq!(snap[1].ordering_key, None);
-    }
-
-    #[test]
-    fn available_messages_skips_pending() {
-        let store = InMemoryQueueStore::new();
-        store.seed_queue("q", vec![1, 2, 3]);
-        let t = txn();
-        let _ = store
-            .mark_pending(&t, "q", 2, "g", "c", deadline_in(1000))
-            .unwrap();
-        let avail = store.available_messages("q", QueueSide::Left);
-        assert_eq!(avail, vec![1, 3]);
-        let avail_right = store.available_messages("q", QueueSide::Right);
-        assert_eq!(avail_right, vec![3, 1]);
-    }
-
-    #[test]
-    fn release_returns_message_to_available() {
-        let store = InMemoryQueueStore::new();
-        store.seed_queue("q", vec![1]);
-        let t = txn();
-        let id = store
-            .mark_pending(&t, "q", 1, "g", "c", deadline_in(1000))
-            .unwrap();
-        assert!(store.available_messages("q", QueueSide::Left).is_empty());
-        store.release_pending(&t, &id).unwrap();
-        assert_eq!(store.available_messages("q", QueueSide::Left), vec![1]);
-    }
-
-    #[test]
-    fn read_lock_deadline_reflects_pending_state() {
-        let store = InMemoryQueueStore::new();
-        store.seed_queue("q", vec![1]);
-        let t = txn();
-        let dl = deadline_in(1000);
-        let id = store.mark_pending(&t, "q", 1, "g", "c", dl).unwrap();
-        assert_eq!(store.read_lock_deadline(&id), Some(dl));
-        store.release_pending(&t, &id).unwrap();
-        assert_eq!(store.read_lock_deadline(&id), None);
-    }
-
-    #[test]
-    fn mark_pending_refreshes_deadline_on_repeat() {
-        let store = InMemoryQueueStore::new();
-        store.seed_queue("q", vec![1]);
-        let t = txn();
-        let d1 = deadline_in(1000);
-        let d2 = deadline_in(5000);
-        let id = store.mark_pending(&t, "q", 1, "g", "c", d1).unwrap();
-        let id2 = store.mark_pending(&t, "q", 1, "g", "c", d2).unwrap();
-        assert_eq!(id, id2);
-        assert_eq!(store.read_lock_deadline(&id), Some(d2));
-    }
-
-    #[test]
-    fn mark_pending_unknown_queue_errors() {
-        let store = InMemoryQueueStore::new();
-        let t = txn();
-        let err = store
-            .mark_pending(&t, "missing", 1, "g", "c", deadline_in(1000))
-            .unwrap_err();
-        assert!(matches!(err, QueueStoreError::UnknownQueue(_)));
-    }
-
-    #[test]
-    fn base32_lower_roundtrip_shape() {
-        // 15 bytes -> ceil(120/5) = 24 chars
-        let s = base32_lower(&[0u8; 15]);
-        assert_eq!(s.len(), 24);
-        assert!(s.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')));
+        store.reclaim_expired(&t, "q", Instant::now() + Duration::from_secs(60)).unwrap();
+        assert_eq!(t.recorded_tombstones().len(), 2);
     }
 }

@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use super::cost::{ColumnStats, TableStats};
+use super::cost::{column_value_from, ColumnStats, TableStats};
 use super::histogram::{Bucket, ColumnValue, Histogram, MostCommonValues};
 use crate::api::CatalogSnapshot;
 use crate::storage::unified::entity::{EntityId, RowData};
@@ -166,6 +166,7 @@ fn analyze_schema_collection(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn analyze_entity_fields(
     table: &str,
     entities: &[(EntityId, Vec<(String, Value)>)],
@@ -223,38 +224,12 @@ pub(crate) fn persist_table_stats(store: &UnifiedStore, stats: &AnalyzedTableSta
     );
 
     for column in &stats.columns {
-        let hist_bounds = column
-            .histogram
-            .as_ref()
-            .map(histogram_bounds)
-            .unwrap_or_default();
         let hist_total = column
             .histogram
             .as_ref()
             .map(|hist| hist.total_count)
             .unwrap_or(0);
-        let (mcv_values, mcv_freqs) = column
-            .mcv
-            .as_ref()
-            .map(mcv_arrays)
-            .unwrap_or_else(|| (Vec::new(), Vec::new()));
-
-        // Cap each array to a per-array byte budget so the serialised
-        // stats row never exceeds the B-tree's `MAX_VALUE_SIZE`. Wide
-        // columns (long TEXT MCVs, JSON histogram bounds) used to
-        // overflow on bulk rebuild — see the storage engine's
-        // `B-tree bulk rebuild error: Value too large`. Truncating
-        // is loss-tolerant: planner accuracy degrades gracefully but
-        // the engine stays sound.
-        const PER_ARRAY_BYTE_BUDGET: usize = 256;
-        let hist_bounds = truncate_array_values_to_fit(hist_bounds, PER_ARRAY_BYTE_BUDGET);
-        let mcv_values = truncate_array_values_to_fit(mcv_values, PER_ARRAY_BYTE_BUDGET);
-        // mcv_freqs stays in lock-step with mcv_values — drop the same tail.
-        let mcv_freqs = if mcv_freqs.len() > mcv_values.len() {
-            mcv_freqs.into_iter().take(mcv_values.len()).collect()
-        } else {
-            mcv_freqs
-        };
+        let (hist_bounds, mcv_values, mcv_freqs) = bounded_column_stat_arrays(column);
 
         insert_stats_row(
             store,
@@ -375,6 +350,7 @@ pub(crate) fn load_persisted_stats(
     loaded
 }
 
+#[cfg(test)]
 fn analyze_column(
     column: &str,
     entities: &[(EntityId, Vec<(String, Value)>)],
@@ -543,6 +519,7 @@ fn analyze_column_values(
     analyzer.finish()
 }
 
+#[cfg(test)]
 fn average_row_size(entities: &[(EntityId, Vec<(String, Value)>)]) -> u64 {
     if entities.is_empty() {
         return 0;
@@ -592,6 +569,7 @@ fn for_each_entity_field(entity: &UnifiedEntity, mut visit: impl FnMut(&str, &Va
     }
 }
 
+#[cfg(test)]
 fn field_value<'a>(fields: &'a [(String, Value)], column: &str) -> Option<&'a Value> {
     fields
         .iter()
@@ -599,34 +577,32 @@ fn field_value<'a>(fields: &'a [(String, Value)], column: &str) -> Option<&'a Va
         .map(|(_, value)| value)
 }
 
+fn bounded_column_stat_arrays(
+    column: &AnalyzedColumnStats,
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    // Cap each array to a per-array byte budget so the serialised stats row
+    // never exceeds the B-tree's `MAX_VALUE_SIZE`.
+    const PER_ARRAY_BYTE_BUDGET: usize = 256;
+    let hist_bounds = truncate_array_values_to_fit(
+        column
+            .histogram
+            .as_ref()
+            .map(histogram_bounds)
+            .unwrap_or_default(),
+        PER_ARRAY_BYTE_BUDGET,
+    );
+    let (mcv_values, mut mcv_freqs) = column
+        .mcv
+        .as_ref()
+        .map(mcv_arrays)
+        .unwrap_or_else(|| (Vec::new(), Vec::new()));
+    let mcv_values = truncate_array_values_to_fit(mcv_values, PER_ARRAY_BYTE_BUDGET);
+    mcv_freqs.truncate(mcv_values.len());
+    (hist_bounds, mcv_values, mcv_freqs)
+}
+
 fn value_to_histogram_value(value: &Value) -> Option<ColumnValue> {
-    match value {
-        Value::Integer(v)
-        | Value::BigInt(v)
-        | Value::Timestamp(v)
-        | Value::Duration(v)
-        | Value::Decimal(v)
-        | Value::TimestampMs(v) => Some(ColumnValue::Int(*v)),
-        Value::UnsignedInteger(v) => Some(ColumnValue::Int(*v as i64)),
-        Value::Phone(v) => Some(ColumnValue::Int(*v as i64)),
-        Value::Semver(v) => Some(ColumnValue::Int(i64::from(*v))),
-        Value::Port(v) => Some(ColumnValue::Int(i64::from(*v))),
-        Value::PageRef(v) => Some(ColumnValue::Int(i64::from(*v))),
-        Value::EnumValue(v) => Some(ColumnValue::Int(i64::from(*v))),
-        Value::Date(v) => Some(ColumnValue::Int(i64::from(*v))),
-        Value::Time(v) => Some(ColumnValue::Int(i64::from(*v))),
-        Value::Latitude(v) => Some(ColumnValue::Int(i64::from(*v))),
-        Value::Longitude(v) => Some(ColumnValue::Int(i64::from(*v))),
-        Value::Float(v) if v.is_finite() => Some(ColumnValue::Float(*v)),
-        Value::Text(v) => Some(ColumnValue::Text(v.to_string())),
-        Value::Email(v)
-        | Value::Url(v)
-        | Value::NodeRef(v)
-        | Value::EdgeRef(v)
-        | Value::TableRef(v)
-        | Value::Password(v) => Some(ColumnValue::Text(v.clone())),
-        _ => None,
-    }
+    column_value_from(value)
 }
 
 fn histogram_bounds(histogram: &Histogram) -> Vec<Value> {
@@ -757,31 +733,8 @@ fn persisted_table_stats_match(store: &UnifiedStore, stats: &AnalyzedTableStats)
                     all_match = false;
                     return false;
                 }
-                const PER_ARRAY_BYTE_BUDGET: usize = 256;
-                let expected_hist_bounds = truncate_array_values_to_fit(
-                    expected
-                        .histogram
-                        .as_ref()
-                        .map(histogram_bounds)
-                        .unwrap_or_default(),
-                    PER_ARRAY_BYTE_BUDGET,
-                );
-                let (mcv_values, mcv_freqs) = expected
-                    .mcv
-                    .as_ref()
-                    .map(mcv_arrays)
-                    .unwrap_or_else(|| (Vec::new(), Vec::new()));
-                let expected_mcv_values =
-                    truncate_array_values_to_fit(mcv_values, PER_ARRAY_BYTE_BUDGET);
-                let expected_mcv_freqs: Vec<Value> = if mcv_freqs.len() > expected_mcv_values.len()
-                {
-                    mcv_freqs
-                        .into_iter()
-                        .take(expected_mcv_values.len())
-                        .collect()
-                } else {
-                    mcv_freqs
-                };
+                let (expected_hist_bounds, expected_mcv_values, expected_mcv_freqs) =
+                    bounded_column_stat_arrays(expected);
                 if row.get_field("hist_bounds") != Some(&Value::Array(expected_hist_bounds))
                     || row.get_field("mcv_values") != Some(&Value::Array(expected_mcv_values))
                     || row.get_field("mcv_freqs") != Some(&Value::Array(expected_mcv_freqs))

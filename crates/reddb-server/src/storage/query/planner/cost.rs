@@ -252,97 +252,7 @@ impl CostEstimator {
             QueryExpr::Hybrid(hq) => self.estimate_hybrid(hq),
             QueryExpr::Explain(explain) => self.estimate(&explain.inner),
             // DML/DDL statements have minimal query cost
-            QueryExpr::Insert(_)
-            | QueryExpr::Update(_)
-            | QueryExpr::Delete(_)
-            | QueryExpr::Function(_)
-            | QueryExpr::CreateTable(_)
-            | QueryExpr::CreateCollection(_)
-            | QueryExpr::CreateVector(_)
-            | QueryExpr::DropTable(_)
-            | QueryExpr::DropGraph(_)
-            | QueryExpr::DropVector(_)
-            | QueryExpr::DropDocument(_)
-            | QueryExpr::DropKv(_)
-            | QueryExpr::DropCollection(_)
-            | QueryExpr::Truncate(_)
-            | QueryExpr::AlterTable(_)
-            | QueryExpr::CreateVcsRef(_)
-            | QueryExpr::DropVcsRef(_)
-            | QueryExpr::ForkStore(_)
-            | QueryExpr::PromoteFork(_)
-            | QueryExpr::DropFork(_)
-            | QueryExpr::VcsCommand(_)
-            | QueryExpr::GraphCommand(_)
-            | QueryExpr::SearchCommand(_)
-            | QueryExpr::CreateIndex(_)
-            | QueryExpr::DropIndex(_)
-            | QueryExpr::ProbabilisticCommand(_)
-            | QueryExpr::Ask(_)
-            | QueryExpr::SetConfig { .. }
-            | QueryExpr::ShowConfig { .. }
-            | QueryExpr::Scrub { .. }
-            | QueryExpr::SetSecret { .. }
-            | QueryExpr::DeleteSecret { .. }
-            | QueryExpr::SetKv { .. }
-            | QueryExpr::DeleteKv { .. }
-            | QueryExpr::ShowSecrets { .. }
-            | QueryExpr::SetTenant(_)
-            | QueryExpr::ShowTenant
-            | QueryExpr::CreateTimeSeries(_)
-            | QueryExpr::CreateMetric(_)
-            | QueryExpr::AlterMetric(_)
-            | QueryExpr::CreateSlo(_)
-            | QueryExpr::DropTimeSeries(_)
-            | QueryExpr::CreateQueue(_)
-            | QueryExpr::AlterQueue(_)
-            | QueryExpr::DropQueue(_)
-            | QueryExpr::QueueSelect(_)
-            | QueryExpr::QueueCommand(_)
-            | QueryExpr::KvCommand(_)
-            | QueryExpr::ConfigCommand(_)
-            | QueryExpr::CreateTree(_)
-            | QueryExpr::DropTree(_)
-            | QueryExpr::TreeCommand(_)
-            | QueryExpr::ExplainAlter(_)
-            | QueryExpr::TransactionControl(_)
-            | QueryExpr::MaintenanceCommand(_)
-            | QueryExpr::CreateSchema(_)
-            | QueryExpr::DropSchema(_)
-            | QueryExpr::CreateSequence(_)
-            | QueryExpr::DropSequence(_)
-            | QueryExpr::CopyFrom(_)
-            | QueryExpr::CreateView(_)
-            | QueryExpr::DropView(_)
-            | QueryExpr::RefreshMaterializedView(_)
-            | QueryExpr::CreatePolicy(_)
-            | QueryExpr::DropPolicy(_)
-            | QueryExpr::CreateServer(_)
-            | QueryExpr::DropServer(_)
-            | QueryExpr::CreateForeignTable(_)
-            | QueryExpr::DropForeignTable(_)
-            | QueryExpr::Grant(_)
-            | QueryExpr::Revoke(_)
-            | QueryExpr::AlterUser(_)
-            | QueryExpr::CreateUser(_)
-            | QueryExpr::CreateIamPolicy { .. }
-            | QueryExpr::DropIamPolicy { .. }
-            | QueryExpr::AttachPolicy { .. }
-            | QueryExpr::DetachPolicy { .. }
-            | QueryExpr::ShowPolicies { .. }
-            | QueryExpr::ShowEffectivePermissions { .. }
-            | QueryExpr::RankOf(_)
-            | QueryExpr::ApproxRankOf(_)
-            | QueryExpr::RankRange(_)
-            | QueryExpr::SimulatePolicy { .. }
-            | QueryExpr::LintPolicy { .. }
-            | QueryExpr::MigratePolicyMode { .. }
-            | QueryExpr::CreateMigration(_)
-            | QueryExpr::ApplyMigration(_)
-            | QueryExpr::RollbackMigration(_)
-            | QueryExpr::ExplainMigration(_)
-            | QueryExpr::EventsBackfill(_)
-            | QueryExpr::EventsBackfillStatus { .. } => PlanCost::new(1.0, 1.0, 0.0),
+            _ => PlanCost::new(1.0, 1.0, 0.0),
         }
     }
 
@@ -357,97 +267,7 @@ impl CostEstimator {
             QueryExpr::Hybrid(hq) => self.estimate_hybrid_cardinality(hq),
             QueryExpr::Explain(explain) => self.estimate_cardinality(&explain.inner),
             // DML/DDL/Command statements return affected-row count or nothing
-            QueryExpr::Insert(_)
-            | QueryExpr::Update(_)
-            | QueryExpr::Delete(_)
-            | QueryExpr::Function(_)
-            | QueryExpr::CreateTable(_)
-            | QueryExpr::CreateCollection(_)
-            | QueryExpr::CreateVector(_)
-            | QueryExpr::DropTable(_)
-            | QueryExpr::DropGraph(_)
-            | QueryExpr::DropVector(_)
-            | QueryExpr::DropDocument(_)
-            | QueryExpr::DropKv(_)
-            | QueryExpr::DropCollection(_)
-            | QueryExpr::Truncate(_)
-            | QueryExpr::AlterTable(_)
-            | QueryExpr::CreateVcsRef(_)
-            | QueryExpr::DropVcsRef(_)
-            | QueryExpr::ForkStore(_)
-            | QueryExpr::PromoteFork(_)
-            | QueryExpr::DropFork(_)
-            | QueryExpr::VcsCommand(_)
-            | QueryExpr::GraphCommand(_)
-            | QueryExpr::SearchCommand(_)
-            | QueryExpr::CreateIndex(_)
-            | QueryExpr::DropIndex(_)
-            | QueryExpr::ProbabilisticCommand(_)
-            | QueryExpr::Ask(_)
-            | QueryExpr::SetConfig { .. }
-            | QueryExpr::ShowConfig { .. }
-            | QueryExpr::Scrub { .. }
-            | QueryExpr::SetSecret { .. }
-            | QueryExpr::DeleteSecret { .. }
-            | QueryExpr::SetKv { .. }
-            | QueryExpr::DeleteKv { .. }
-            | QueryExpr::ShowSecrets { .. }
-            | QueryExpr::SetTenant(_)
-            | QueryExpr::ShowTenant
-            | QueryExpr::CreateTimeSeries(_)
-            | QueryExpr::CreateMetric(_)
-            | QueryExpr::AlterMetric(_)
-            | QueryExpr::CreateSlo(_)
-            | QueryExpr::DropTimeSeries(_)
-            | QueryExpr::CreateQueue(_)
-            | QueryExpr::AlterQueue(_)
-            | QueryExpr::DropQueue(_)
-            | QueryExpr::QueueSelect(_)
-            | QueryExpr::QueueCommand(_)
-            | QueryExpr::KvCommand(_)
-            | QueryExpr::ConfigCommand(_)
-            | QueryExpr::CreateTree(_)
-            | QueryExpr::DropTree(_)
-            | QueryExpr::TreeCommand(_)
-            | QueryExpr::ExplainAlter(_)
-            | QueryExpr::TransactionControl(_)
-            | QueryExpr::MaintenanceCommand(_)
-            | QueryExpr::CreateSchema(_)
-            | QueryExpr::DropSchema(_)
-            | QueryExpr::CreateSequence(_)
-            | QueryExpr::DropSequence(_)
-            | QueryExpr::CopyFrom(_)
-            | QueryExpr::CreateView(_)
-            | QueryExpr::DropView(_)
-            | QueryExpr::RefreshMaterializedView(_)
-            | QueryExpr::CreatePolicy(_)
-            | QueryExpr::DropPolicy(_)
-            | QueryExpr::CreateServer(_)
-            | QueryExpr::DropServer(_)
-            | QueryExpr::CreateForeignTable(_)
-            | QueryExpr::DropForeignTable(_)
-            | QueryExpr::Grant(_)
-            | QueryExpr::Revoke(_)
-            | QueryExpr::AlterUser(_)
-            | QueryExpr::CreateUser(_)
-            | QueryExpr::CreateIamPolicy { .. }
-            | QueryExpr::DropIamPolicy { .. }
-            | QueryExpr::AttachPolicy { .. }
-            | QueryExpr::DetachPolicy { .. }
-            | QueryExpr::ShowPolicies { .. }
-            | QueryExpr::ShowEffectivePermissions { .. }
-            | QueryExpr::RankOf(_)
-            | QueryExpr::ApproxRankOf(_)
-            | QueryExpr::RankRange(_)
-            | QueryExpr::SimulatePolicy { .. }
-            | QueryExpr::LintPolicy { .. }
-            | QueryExpr::MigratePolicyMode { .. }
-            | QueryExpr::CreateMigration(_)
-            | QueryExpr::ApplyMigration(_)
-            | QueryExpr::RollbackMigration(_)
-            | QueryExpr::ExplainMigration(_)
-            | QueryExpr::EventsBackfill(_)
-            | QueryExpr::EventsBackfillStatus { .. } => CardinalityEstimate::new(1.0, 1.0),
+            _ => CardinalityEstimate::new(1.0, 1.0),
         }
     }
 
@@ -512,7 +332,7 @@ impl CostEstimator {
         // Apply filter selectivity (stats-aware when provider has index
         // stats on the compared column).
         if let Some(filter) = reddb_rql::sql_lowering::effective_table_filter(query) {
-            let selectivity = self.filter_selectivity(&filter, &query.table);
+            let selectivity = self.filter_selectivity(&filter, Some(&query.table));
             estimate = estimate.with_filter(selectivity);
         }
 
@@ -536,65 +356,52 @@ impl CostEstimator {
     /// `src/backend/utils/adt/selfuncs.c`. Histogram + MCV data
     /// structures already live in `super::histogram`; this method is
     /// where we finally consume them on the hot planner path.
-    fn filter_selectivity(&self, filter: &AstFilter, table: &str) -> f64 {
+    fn filter_selectivity(&self, filter: &AstFilter, table: Option<&str>) -> f64 {
+        let resolve_col = |field: &FieldRef| table.and_then(|t| column_name_for_table(field, t).map(|c| (t, c)));
         match filter {
             AstFilter::Compare { field, op, value } => {
-                let column = column_name_for_table(field, table);
+                let col = resolve_col(field);
                 match op {
-                    CompareOp::Eq => self.eq_selectivity(table, column, value),
-                    CompareOp::Ne => 1.0 - self.eq_selectivity(table, column, value),
-                    CompareOp::Lt | CompareOp::Le => {
-                        self.range_selectivity(table, column, None, Some(value))
-                    }
-                    CompareOp::Gt | CompareOp::Ge => {
-                        self.range_selectivity(table, column, Some(value), None)
-                    }
+                    CompareOp::Eq => self.eq_selectivity(col, value),
+                    CompareOp::Ne => 1.0 - self.eq_selectivity(col, value),
+                    CompareOp::Lt | CompareOp::Le => self.range_selectivity(col, None, Some(value)),
+                    CompareOp::Gt | CompareOp::Ge => self.range_selectivity(col, Some(value), None),
                 }
             }
             AstFilter::Between {
                 field, low, high, ..
-            } => {
-                let column = column_name_for_table(field, table);
-                self.range_selectivity(table, column, Some(low), Some(high))
-            }
+            } => self.range_selectivity(resolve_col(field), Some(low), Some(high)),
             AstFilter::In { field, values, .. } => {
-                let column = column_name_for_table(field, table);
-                // If we have an MCV list, sum the per-value frequencies
-                // for values that are actually in the list, plus the
-                // residual estimate for the rest.
-                if let Some(c) = column {
-                    if let Some(mcv) = self.stats.column_mcv(table, c) {
-                        let mut hits: f64 = 0.0;
+                if let Some((t, c)) = resolve_col(field) {
+                    if let Some(mcv) = self.stats.column_mcv(t, c) {
+                        let mut hits = 0.0;
                         let mut residual_count = 0usize;
                         for v in values {
-                            if let Some(cv) = column_value_from(v) {
-                                if let Some(freq) = mcv.frequency_of(&cv) {
-                                    hits += freq;
-                                } else {
-                                    residual_count += 1;
-                                }
+                            if let Some(freq) = column_value_from(v).and_then(|cv| mcv.frequency_of(&cv)) {
+                                hits += freq;
                             } else {
                                 residual_count += 1;
                             }
                         }
-                        let total = mcv.total_frequency();
-                        let distinct = self.stats.distinct_values(table, c).unwrap_or(100);
+                        let distinct = self.stats.distinct_values(t, c).unwrap_or(100);
                         let non_mcv_distinct =
                             distinct.saturating_sub(mcv.values.len() as u64).max(1);
-                        let per_residual = (1.0 - total) / non_mcv_distinct as f64;
-                        let estimate = hits + (residual_count as f64) * per_residual;
-                        return estimate.clamp(0.0, 1.0).min(0.5);
+                        let per_residual = (1.0 - mcv.total_frequency()) / non_mcv_distinct as f64;
+                        return (hits + (residual_count as f64) * per_residual)
+                            .clamp(0.0, 1.0)
+                            .min(0.5);
                     }
-                    if let Some(s) = self.stats.index_stats(table, c) {
+                    if let Some(s) = self.stats.index_stats(t, c) {
                         return (s.point_selectivity() * values.len() as f64).min(0.5);
                     }
                 }
                 (values.len() as f64 * 0.01).min(0.5)
             }
-            AstFilter::Like { .. } => 0.1,
-            AstFilter::StartsWith { .. } => 0.15,
-            AstFilter::EndsWith { .. } => 0.15,
-            AstFilter::Contains { .. } => 0.1,
+            AstFilter::Like { .. }
+            | AstFilter::Contains { .. }
+            | AstFilter::CompareFields { .. }
+            | AstFilter::CompareExpr { .. } => 0.1,
+            AstFilter::StartsWith { .. } | AstFilter::EndsWith { .. } => 0.15,
             AstFilter::IsNull { .. } => 0.01,
             AstFilter::IsNotNull { .. } => 0.99,
             AstFilter::And(left, right) => {
@@ -606,18 +413,6 @@ impl CostEstimator {
                 s1 + s2 - (s1 * s2)
             }
             AstFilter::Not(inner) => 1.0 - self.filter_selectivity(inner, table),
-            AstFilter::CompareFields { .. } => {
-                // Column-to-column predicates lack histogram leverage
-                // — assume moderate selectivity. Histogram/MCV hooks
-                // only help literal-valued filters.
-                0.1
-            }
-            AstFilter::CompareExpr { .. } => {
-                // Expression-shaped predicates: conservative 0.1 until
-                // the planner learns to walk Expr trees. Matches the
-                // CompareFields default.
-                0.1
-            }
         }
     }
 
@@ -652,7 +447,7 @@ impl CostEstimator {
 
         // Apply filter
         if let Some(ref filter) = query.filter {
-            let selectivity = Self::estimate_filter_selectivity(filter);
+            let selectivity = self.filter_selectivity(filter, None);
             estimate = estimate.with_filter(selectivity);
         }
 
@@ -813,119 +608,52 @@ impl CostEstimator {
 
         CardinalityEstimate::new(rows, 0.2)
     }
-
-    // =========================================================================
-    // Filter Selectivity
-    // =========================================================================
-
-    fn estimate_filter_selectivity(filter: &AstFilter) -> f64 {
-        match filter {
-            AstFilter::Compare { op, .. } => {
-                match op {
-                    CompareOp::Eq => 0.01, // Equality is very selective
-                    CompareOp::Ne => 0.99, // Inequality is not selective
-                    CompareOp::Lt | CompareOp::Le => 0.3,
-                    CompareOp::Gt | CompareOp::Ge => 0.3,
-                }
-            }
-            AstFilter::Between { .. } => 0.25,
-            AstFilter::In { values, .. } => {
-                // Each value adds 1% selectivity
-                (values.len() as f64 * 0.01).min(0.5)
-            }
-            AstFilter::Like { .. } => 0.1,
-            AstFilter::StartsWith { .. } => 0.15,
-            AstFilter::EndsWith { .. } => 0.15,
-            AstFilter::Contains { .. } => 0.1,
-            AstFilter::IsNull { .. } => 0.01,
-            AstFilter::IsNotNull { .. } => 0.99,
-            AstFilter::And(left, right) => {
-                Self::estimate_filter_selectivity(left) * Self::estimate_filter_selectivity(right)
-            }
-            AstFilter::Or(left, right) => {
-                let s1 = Self::estimate_filter_selectivity(left);
-                let s2 = Self::estimate_filter_selectivity(right);
-                s1 + s2 - (s1 * s2) // Inclusion-exclusion
-            }
-            AstFilter::Not(inner) => 1.0 - Self::estimate_filter_selectivity(inner),
-            AstFilter::CompareFields { .. } => 0.1,
-            AstFilter::CompareExpr { .. } => 0.1,
-        }
-    }
 }
 
 impl CostEstimator {
     /// Equality selectivity for `column = value`.
     ///
-    /// Resolution order:
-    /// 1. MCV list — exact frequency for tracked values, residual
-    ///    formula for untracked values.
-    /// 2. `index_stats.point_selectivity()` — `1 / distinct_keys`.
-    /// 3. Heuristic constant `0.01`.
-    fn eq_selectivity(&self, table: &str, column: Option<&str>, value: &Value) -> f64 {
-        if let Some(col) = column {
-            // 1. Most-common-values lookup.
+    /// Resolution order: MCV list -> index stats -> heuristic `0.01`.
+    fn eq_selectivity(&self, col: Option<(&str, &str)>, value: &Value) -> f64 {
+        if let Some((table, col)) = col {
             if let Some(mcv) = self.stats.column_mcv(table, col) {
                 if let Some(cv) = column_value_from(value) {
                     if let Some(freq) = mcv.frequency_of(&cv) {
                         return freq;
                     }
-                    // Untracked value: residual / non_mcv_distinct.
-                    let total = mcv.total_frequency();
                     let distinct = self.stats.distinct_values(table, col).unwrap_or(100);
                     let non_mcv_distinct = distinct.saturating_sub(mcv.values.len() as u64).max(1);
-                    return ((1.0 - total) / non_mcv_distinct as f64).clamp(0.0, 1.0);
+                    return ((1.0 - mcv.total_frequency()) / non_mcv_distinct as f64).clamp(0.0, 1.0);
                 }
             }
-            // 2. Index stats fallback.
             if let Some(s) = self.stats.index_stats(table, col) {
                 return s.point_selectivity();
             }
         }
-        // 3. Heuristic.
         0.01
     }
 
-    /// Range selectivity for `lo <= column <= hi`. Either bound may
-    /// be `None` to express an open side. Used by `<`, `<=`, `>`,
-    /// `>=`, and `BETWEEN`.
+    /// Range selectivity for `lo <= column <= hi`.
     ///
-    /// Resolution order:
-    /// 1. Histogram — `Histogram::range_selectivity` with bounds
-    ///    converted via `column_value_from`.
-    /// 2. `index_stats.point_selectivity() * (distinct_keys / 2)`
-    ///    capped at the legacy heuristic.
-    /// 3. Heuristic `0.3` for one-sided, `0.25` for two-sided.
+    /// Resolution order: histogram -> index stats -> heuristic `0.25` / `0.3`.
     fn range_selectivity(
         &self,
-        table: &str,
-        column: Option<&str>,
+        col: Option<(&str, &str)>,
         lo: Option<&Value>,
         hi: Option<&Value>,
     ) -> f64 {
-        if let Some(col) = column {
-            // 1. Histogram bucket arithmetic.
+        let cap = if lo.is_some() && hi.is_some() { 0.25 } else { 0.3 };
+        if let Some((table, col)) = col {
             if let Some(h) = self.stats.column_histogram(table, col) {
                 let lo_cv = lo.and_then(column_value_from);
                 let hi_cv = hi.and_then(column_value_from);
                 return h.range_selectivity(lo_cv.as_ref(), hi_cv.as_ref());
             }
-            // 2. Index stats fallback.
             if let Some(s) = self.stats.index_stats(table, col) {
-                let cap = if lo.is_some() && hi.is_some() {
-                    0.25
-                } else {
-                    0.3
-                };
                 return (s.point_selectivity() * (s.distinct_keys as f64 / 2.0)).min(cap);
             }
         }
-        // 3. Heuristic.
-        if lo.is_some() && hi.is_some() {
-            0.25
-        } else {
-            0.3
-        }
+        cap
     }
 }
 
@@ -937,14 +665,26 @@ impl Default for CostEstimator {
 
 /// Convert a query AST `Value` into a histogram-comparable
 /// [`super::histogram::ColumnValue`]. Returns `None` for value types
-/// that histograms don't support (Bool, Null, Bytes, etc.) — callers
-/// fall through to the heuristic path.
-fn column_value_from(v: &reddb_types::Value) -> Option<super::histogram::ColumnValue> {
+/// that histograms don't support (Bool, Null, Bytes, etc.).
+pub(super) fn column_value_from(v: &reddb_types::Value) -> Option<super::histogram::ColumnValue> {
     use super::histogram::ColumnValue;
     use reddb_types::Value;
     match v {
-        Value::Integer(i) | Value::BigInt(i) => Some(ColumnValue::Int(*i)),
-        Value::UnsignedInteger(u) => Some(ColumnValue::Int(*u as i64)),
+        Value::Integer(i)
+        | Value::BigInt(i)
+        | Value::Timestamp(i)
+        | Value::Duration(i)
+        | Value::TimestampMs(i)
+        | Value::Decimal(i) => Some(ColumnValue::Int(*i)),
+        Value::UnsignedInteger(u) | Value::Phone(u) => Some(ColumnValue::Int(*u as i64)),
+        Value::Semver(v) | Value::PageRef(v) | Value::Time(v) => {
+            Some(ColumnValue::Int(i64::from(*v)))
+        }
+        Value::Date(v) | Value::Latitude(v) | Value::Longitude(v) => {
+            Some(ColumnValue::Int(i64::from(*v)))
+        }
+        Value::Port(v) => Some(ColumnValue::Int(i64::from(*v))),
+        Value::EnumValue(v) => Some(ColumnValue::Int(i64::from(*v))),
         Value::Float(f) if f.is_finite() => Some(ColumnValue::Float(*f)),
         Value::Text(s) => Some(ColumnValue::Text(s.to_string())),
         Value::Email(s)
@@ -953,23 +693,6 @@ fn column_value_from(v: &reddb_types::Value) -> Option<super::histogram::ColumnV
         | Value::EdgeRef(s)
         | Value::TableRef(s)
         | Value::Password(s) => Some(ColumnValue::Text(s.clone())),
-        Value::Timestamp(t) => Some(ColumnValue::Int(*t)),
-        Value::Duration(d) => Some(ColumnValue::Int(*d)),
-        Value::TimestampMs(t) => Some(ColumnValue::Int(*t)),
-        Value::Decimal(d) => Some(ColumnValue::Int(*d)),
-        Value::Date(d) => Some(ColumnValue::Int(i64::from(*d))),
-        Value::Time(t) => Some(ColumnValue::Int(i64::from(*t))),
-        Value::Phone(p) => Some(ColumnValue::Int(*p as i64)),
-        Value::Semver(v) => Some(ColumnValue::Int(i64::from(*v))),
-        Value::Port(v) => Some(ColumnValue::Int(i64::from(*v))),
-        Value::PageRef(v) => Some(ColumnValue::Int(i64::from(*v))),
-        Value::EnumValue(v) => Some(ColumnValue::Int(i64::from(*v))),
-        Value::Latitude(v) => Some(ColumnValue::Int(i64::from(*v))),
-        Value::Longitude(v) => Some(ColumnValue::Int(i64::from(*v))),
-        // Other variants (Null, Blob, Boolean, IpAddr, MacAddr,
-        // Vector, Json, Uuid, NodeRef, EdgeRef, vector ref...) are
-        // not orderable in a histogram-meaningful way; the planner
-        // falls through to the heuristic for these.
         _ => None,
     }
 }
@@ -1002,21 +725,26 @@ fn column_name_for_table<'a>(field: &'a FieldRef, table: &str) -> Option<&'a str
 
 #[cfg(test)]
 mod tests {
+    use super::super::histogram::{ColumnValue, Histogram, MostCommonValues};
     use super::super::stats_provider::StaticProvider;
     use super::*;
     use crate::storage::index::{IndexKind, IndexStats};
     use reddb_rql::ast::{FieldRef, Projection};
     use reddb_types::Value;
 
-    fn eq_filter(table: &str, column: &str, value: i64) -> AstFilter {
-        AstFilter::Compare {
-            field: FieldRef::column(table, column),
-            op: CompareOp::Eq,
-            value: Value::Integer(value),
-        }
+    fn cmp(table: &str, column: &str, op: CompareOp, value: Value) -> AstFilter {
+        AstFilter::Compare { field: FieldRef::column(table, column), op, value }
     }
-
-    fn table_query(name: &str, filter: Option<AstFilter>) -> TableQuery {
+    fn eq_filter(table: &str, column: &str, value: i64) -> AstFilter {
+        cmp(table, column, CompareOp::Eq, Value::Integer(value))
+    }
+    fn tbl_stats(row_count: u64, avg_row_size: usize, page_count: u64) -> TableStats {
+        TableStats { row_count, avg_row_size, page_count, columns: vec![] }
+    }
+    fn idx_stats(entries: u64, distinct_keys: u64, kind: IndexKind, has_bloom: bool) -> IndexStats {
+        IndexStats { entries, distinct_keys, approx_bytes: 0, kind, has_bloom, index_correlation: 0.0 }
+    }
+    fn table_query(name: &str, filter: Option<AstFilter>, limit: Option<usize>) -> TableQuery {
         TableQuery {
             table: name.to_string(),
             source: None,
@@ -1030,7 +758,7 @@ mod tests {
             having_expr: None,
             having: None,
             order_by: vec![],
-            limit: None,
+            limit,
             limit_param: None,
             offset: None,
             offset_param: None,
@@ -1042,537 +770,113 @@ mod tests {
             grouping_sets: Vec::new(),
         }
     }
-
-    #[test]
-    fn injected_row_count_overrides_default() {
-        let provider = Arc::new(StaticProvider::new().with_table(
-            "users",
-            TableStats {
-                row_count: 50_000,
-                avg_row_size: 256,
-                page_count: 500,
-                columns: vec![],
-            },
-        ));
-        let estimator = CostEstimator::with_stats(provider);
-        let q = table_query("users", None);
-        let card = estimator.estimate_table_cardinality(&q);
-        // Default would be 1000; provider says 50_000.
-        assert_eq!(card.rows, 50_000.0);
+    fn plan_cost(cpu: f64, io: f64, memory: f64, startup_cost: f64, total: f64) -> PlanCost {
+        PlanCost { cpu, io, network: 0.0, memory, startup_cost, total }
     }
-
-    #[test]
-    fn stats_aware_eq_selectivity_beats_default() {
-        let provider = Arc::new(
-            StaticProvider::new()
-                .with_table(
-                    "users",
-                    TableStats {
-                        row_count: 1_000_000,
-                        avg_row_size: 256,
-                        page_count: 10_000,
-                        columns: vec![],
-                    },
-                )
-                .with_index(
-                    "users",
-                    "email",
-                    IndexStats {
-                        entries: 1_000_000,
-                        distinct_keys: 1_000_000,
-                        approx_bytes: 0,
-                        kind: IndexKind::Hash,
-                        has_bloom: true,
-                        index_correlation: 0.0,
-                    },
-                ),
-        );
-        let estimator = CostEstimator::with_stats(provider);
-        let q = table_query("users", Some(eq_filter("users", "email", 0)));
-        let card = estimator.estimate_table_cardinality(&q);
-        // 1M rows × (1 / 1M distinct) ≈ 1 row
-        assert!(card.rows < 2.0, "expected ~1 row, got {}", card.rows);
-    }
-
-    #[test]
-    fn fallback_when_no_index_stats() {
-        let provider = Arc::new(StaticProvider::new().with_table(
-            "users",
-            TableStats {
-                row_count: 1_000_000,
-                avg_row_size: 256,
-                page_count: 10_000,
-                columns: vec![],
-            },
-        ));
-        let estimator = CostEstimator::with_stats(provider);
-        let q = table_query("users", Some(eq_filter("users", "email", 0)));
-        let card = estimator.estimate_table_cardinality(&q);
-        // Heuristic 0.01 on 1M rows = 10_000
-        assert!((card.rows - 10_000.0).abs() < 1.0);
-    }
-
-    #[test]
-    fn null_provider_keeps_legacy_behaviour() {
-        let estimator = CostEstimator::new();
-        let q = table_query("whatever", Some(eq_filter("whatever", "id", 1)));
-        let card = estimator.estimate_table_cardinality(&q);
-        // Default 1000 rows × 0.01 eq selectivity = 10
-        assert!((card.rows - 10.0).abs() < 1.0);
-    }
-
-    #[test]
-    fn and_combines_stats_selectivities() {
-        let provider = Arc::new(
-            StaticProvider::new()
-                .with_table(
-                    "t",
-                    TableStats {
-                        row_count: 100_000,
-                        avg_row_size: 64,
-                        page_count: 100,
-                        columns: vec![],
-                    },
-                )
-                .with_index(
-                    "t",
-                    "a",
-                    IndexStats {
-                        entries: 100_000,
-                        distinct_keys: 10,
-                        approx_bytes: 0,
-                        kind: IndexKind::BTree,
-                        has_bloom: false,
-                        index_correlation: 0.0,
-                    },
-                )
-                .with_index(
-                    "t",
-                    "b",
-                    IndexStats {
-                        entries: 100_000,
-                        distinct_keys: 1000,
-                        approx_bytes: 0,
-                        kind: IndexKind::BTree,
-                        has_bloom: false,
-                        index_correlation: 0.0,
-                    },
-                ),
-        );
-        let estimator = CostEstimator::with_stats(provider);
-        let filter = AstFilter::And(
-            Box::new(eq_filter("t", "a", 1)),
-            Box::new(eq_filter("t", "b", 1)),
-        );
-        let q = table_query("t", Some(filter));
-        let card = estimator.estimate_table_cardinality(&q);
-        // 100_000 × (1/10) × (1/1000) = 10
-        assert!(card.rows < 15.0, "got {}", card.rows);
-    }
-
-    #[test]
-    fn test_table_cost_estimation() {
-        let estimator = CostEstimator::new();
-
-        let query = QueryExpr::Table(TableQuery {
-            table: "hosts".to_string(),
-            source: None,
-            alias: None,
-            select_items: Vec::new(),
-            columns: vec![Projection::All],
-            where_expr: None,
-            filter: None,
-            group_by_exprs: Vec::new(),
-            group_by: Vec::new(),
-            having_expr: None,
-            having: None,
-            order_by: vec![],
-            limit: None,
-            limit_param: None,
-            offset: None,
-            offset_param: None,
-            expand: None,
-            as_of: None,
-            sessionize: None,
-            distinct: false,
-            distinct_on: Vec::new(),
-            grouping_sets: Vec::new(),
-        });
-
-        let cost = estimator.estimate(&query);
-        assert!(cost.cpu > 0.0);
-        assert!(cost.total > 0.0);
-    }
-
-    #[test]
-    fn test_filter_selectivity() {
-        let eq_filter = AstFilter::Compare {
-            field: FieldRef::column("hosts", "id"),
-            op: CompareOp::Eq,
-            value: Value::Integer(1),
-        };
-        assert!(CostEstimator::estimate_filter_selectivity(&eq_filter) < 0.1);
-
-        let ne_filter = AstFilter::Compare {
-            field: FieldRef::column("hosts", "id"),
-            op: CompareOp::Ne,
-            value: Value::Integer(1),
-        };
-        assert!(CostEstimator::estimate_filter_selectivity(&ne_filter) > 0.9);
-    }
-
-    #[test]
-    fn test_and_selectivity() {
-        let and_filter = AstFilter::And(
-            Box::new(AstFilter::Compare {
-                field: FieldRef::column("hosts", "a"),
-                op: CompareOp::Eq,
-                value: Value::Integer(1),
-            }),
-            Box::new(AstFilter::Compare {
-                field: FieldRef::column("hosts", "b"),
-                op: CompareOp::Eq,
-                value: Value::Integer(2),
-            }),
-        );
-
-        let selectivity = CostEstimator::estimate_filter_selectivity(&and_filter);
-        assert!(selectivity < 0.01); // AND should be very selective
-    }
-
-    #[test]
-    fn test_cardinality_with_limit() {
-        let estimator = CostEstimator::new();
-
-        let query = TableQuery {
-            table: "hosts".to_string(),
-            source: None,
-            alias: None,
-            select_items: Vec::new(),
-            columns: vec![Projection::All],
-            where_expr: None,
-            filter: None,
-            group_by_exprs: Vec::new(),
-            group_by: Vec::new(),
-            having_expr: None,
-            having: None,
-            order_by: vec![],
-            limit: Some(10),
-            limit_param: None,
-            offset: None,
-            offset_param: None,
-            expand: None,
-            as_of: None,
-            sessionize: None,
-            distinct: false,
-            distinct_on: Vec::new(),
-            grouping_sets: Vec::new(),
-        };
-
-        let card = estimator.estimate_table_cardinality(&query);
-        assert!(card.rows <= 10.0);
-    }
-
-    // ---------------------------------------------------------------
-    // Target 2: startup_cost vs total_cost split
-    // ---------------------------------------------------------------
-
-    #[test]
-    fn startup_zero_for_full_scan() {
-        // estimate_table is implemented as a streaming sequential scan
-        // (no startup cost — the first row is producible as soon as the
-        // first page is read).
-        let estimator = CostEstimator::new();
-        let q = table_query("any_table", None);
-        let cost = estimator.estimate(&QueryExpr::Table(q));
-        assert_eq!(cost.startup_cost, 0.0, "full scan must have zero startup");
-        assert!(cost.total > 0.0);
-    }
-
-    #[test]
-    fn startup_nonzero_for_blocking_combine() {
-        // combine_blocking models a sort or hash build: the input must
-        // be fully consumed before the blocker can emit its first row.
-        let input = PlanCost::new(100.0, 10.0, 50.0); // cost = 100 + 100 + 5 = 205
-        let blocker = PlanCost::new(20.0, 0.0, 10.0); // cost = 20 + 0 + 1 = 21
-        let composed = input.combine_blocking(&blocker);
-        // Blocking startup absorbs all of input.total
-        assert_eq!(composed.startup_cost, input.total);
-        // Total is input.total + blocker.total
-        assert_eq!(composed.total, input.total + blocker.total);
-        assert!(composed.startup_cost > 0.0);
-    }
-
-    #[test]
-    fn pipelined_combine_adds_startup_directly() {
-        let upstream = PlanCost::with_startup(50.0, 5.0, 10.0, 30.0);
-        let downstream = PlanCost::with_startup(20.0, 0.0, 0.0, 5.0);
-        let composed = upstream.combine_pipelined(&downstream);
-        assert_eq!(composed.startup_cost, 30.0 + 5.0);
-        assert_eq!(composed.total, upstream.total + downstream.total);
-    }
-
-    #[test]
-    fn cost_prefers_low_startup_when_limit_small() {
-        // Two plans with the same total but different startup. With a
-        // small LIMIT, the planner must pick the low-startup plan.
-        let fast_first = PlanCost {
-            cpu: 100.0,
-            io: 10.0,
-            network: 0.0,
-            memory: 50.0,
-            startup_cost: 5.0,
-            total: 200.0,
-        };
-        let slow_first = PlanCost {
-            cpu: 100.0,
-            io: 10.0,
-            network: 0.0,
-            memory: 50.0,
-            startup_cost: 150.0,
-            total: 200.0,
-        };
-        // Cardinality 10_000, LIMIT 10 → 10 < 0.1 * 10_000 = 1000 → use startup.
-        assert_eq!(
-            fast_first.prefer_over(&slow_first, Some(10), 10_000.0),
-            std::cmp::Ordering::Less
-        );
-    }
-
-    #[test]
-    fn cost_prefers_low_total_when_no_limit() {
-        // Same two plans, no LIMIT — total wins.
-        let low_total = PlanCost {
-            cpu: 50.0,
-            io: 5.0,
-            network: 0.0,
-            memory: 0.0,
-            startup_cost: 30.0,
-            total: 100.0,
-        };
-        let high_total = PlanCost {
-            cpu: 100.0,
-            io: 10.0,
-            network: 0.0,
-            memory: 0.0,
-            startup_cost: 5.0,
-            total: 200.0,
-        };
-        assert_eq!(
-            low_total.prefer_over(&high_total, None, 10_000.0),
-            std::cmp::Ordering::Less
-        );
-    }
-
-    #[test]
-    fn limit_threshold_falls_back_to_total_when_limit_large() {
-        // LIMIT 5000 vs cardinality 10_000 → 5000 > 1000 → use total.
-        let low_total = PlanCost {
-            cpu: 50.0,
-            io: 5.0,
-            network: 0.0,
-            memory: 0.0,
-            startup_cost: 30.0,
-            total: 100.0,
-        };
-        let low_startup = PlanCost {
-            cpu: 100.0,
-            io: 10.0,
-            network: 0.0,
-            memory: 0.0,
-            startup_cost: 5.0,
-            total: 200.0,
-        };
-        assert_eq!(
-            low_total.prefer_over(&low_startup, Some(5000), 10_000.0),
-            std::cmp::Ordering::Less
-        );
-    }
-
-    #[test]
-    fn hash_join_startup_includes_build_cost() {
-        // Direct combine_blocking semantics: a hash join must drain the
-        // left input and build the hash table before producing the first
-        // probe result.
-        let left = PlanCost::new(80.0, 8.0, 100.0); // table scan
-        let build = PlanCost::with_startup(50.0, 0.0, 200.0, 50.0); // build op
-        let after_build = left.combine_blocking(&build);
-        assert!(
-            after_build.startup_cost >= left.total,
-            "after-build startup ({}) must absorb left.total ({})",
-            after_build.startup_cost,
-            left.total
-        );
-        assert!(after_build.total >= after_build.startup_cost);
-    }
-
-    #[test]
-    fn vector_search_reports_nonzero_startup() {
-        // estimate_vector now uses with_startup so HNSW descent shows
-        // up as startup_cost > 0 (and < total — subsequent neighbours
-        // are essentially free).
-        let estimator = CostEstimator::new();
-        // We can't easily build a VectorQuery without the AST helpers,
-        // so test the direct cost surface with_startup uses.
-        let v = PlanCost::with_startup(150.0, 20.0, 1320.0, 50.0);
-        assert!(v.startup_cost > 0.0);
-        assert!(v.startup_cost < v.total);
-        let _ = estimator; // suppress unused
-    }
-
-    #[test]
-    fn with_startup_clamps_total_below_startup() {
-        // If a caller asks for total < startup, with_startup raises total.
-        let cost = PlanCost::with_startup(1.0, 0.0, 0.0, 100.0);
-        assert!(cost.total >= cost.startup_cost);
-    }
-
-    #[test]
-    fn default_plancost_has_zero_startup() {
-        let c = PlanCost::default();
-        assert_eq!(c.startup_cost, 0.0);
-        assert_eq!(c.total, 0.0);
-    }
-
-    // ---------------------------------------------------------------
-    // Perf 1.3: histogram + MCV plug-in into filter_selectivity
-    // ---------------------------------------------------------------
-
-    use super::super::histogram::{ColumnValue, Histogram, MostCommonValues};
 
     fn provider_with_skew() -> Arc<StaticProvider> {
-        // Build a histogram where 80 of 100 values fall in [0, 9]
-        // and the rest spread sparsely up to 1000. range_selectivity
-        // for `<= 9` should be ~0.8, vastly beating the heuristic 0.3.
-        let mut sample: Vec<ColumnValue> = Vec::new();
-        for i in 0..80 {
-            sample.push(ColumnValue::Int(i % 10));
-        }
-        for i in 0..20 {
-            sample.push(ColumnValue::Int(10 + i * 50));
-        }
+        let sample: Vec<ColumnValue> = (0..80)
+            .map(|i| ColumnValue::Int(i % 10))
+            .chain((0..20).map(|i| ColumnValue::Int(10 + i * 50)))
+            .collect();
         let h = Histogram::equi_depth_from_sample(sample, 10);
-
         let mcv = MostCommonValues::new(vec![
-            (ColumnValue::Text("boss".to_string()), 0.5),
-            (ColumnValue::Text("intern".to_string()), 0.05),
+            (ColumnValue::Text("boss".into()), 0.5),
+            (ColumnValue::Text("intern".into()), 0.05),
         ]);
-
         Arc::new(
             StaticProvider::new()
-                .with_table(
-                    "people",
-                    TableStats {
-                        row_count: 100_000,
-                        avg_row_size: 64,
-                        page_count: 100,
-                        columns: vec![],
-                    },
-                )
+                .with_table("people", tbl_stats(100_000, 64, 100))
                 .with_histogram("people", "score", h)
                 .with_mcv("people", "role", mcv),
         )
     }
 
     #[test]
-    fn eq_uses_mcv_when_value_is_tracked() {
-        let provider = provider_with_skew();
-        let estimator = CostEstimator::with_stats(provider);
-        let filter = AstFilter::Compare {
-            field: FieldRef::column("people", "role"),
-            op: CompareOp::Eq,
-            value: Value::text("boss".to_string()),
-        };
-        // MCV says "boss" is 50% of the table → selectivity 0.5,
-        // not the 0.01 heuristic.
-        let s = estimator.filter_selectivity(&filter, "people");
-        assert!(
-            (s - 0.5).abs() < 1e-9,
-            "MCV-tracked equality should report exact frequency, got {s}"
-        );
-    }
+    fn stats_cardinality_and_selectivity_estimation() {
+        let e1 = CostEstimator::with_stats(Arc::new(StaticProvider::new().with_table("users", tbl_stats(50_000, 256, 500))));
+        assert_eq!(e1.estimate_table_cardinality(&table_query("users", None, None)).rows, 50_000.0);
 
-    #[test]
-    fn eq_uses_residual_for_non_mcv_value() {
-        let provider = provider_with_skew();
-        let estimator = CostEstimator::with_stats(provider);
-        let filter = AstFilter::Compare {
-            field: FieldRef::column("people", "role"),
-            op: CompareOp::Eq,
-            value: Value::text("staff".to_string()),
-        };
-        // 1 - 0.55 (mcv totals) = 0.45 spread across (distinct - 2)
-        // distinct values. We don't have an exact distinct count, so
-        // the planner uses the default 100 → 0.45 / 98 ≈ 0.0046.
-        let s = estimator.filter_selectivity(&filter, "people");
-        assert!(s > 0.0 && s < 0.01, "residual eq should be tiny, got {s}");
-    }
-
-    #[test]
-    fn ne_is_one_minus_eq_under_mcv() {
-        let provider = provider_with_skew();
-        let estimator = CostEstimator::with_stats(provider);
-        let filter = AstFilter::Compare {
-            field: FieldRef::column("people", "role"),
-            op: CompareOp::Ne,
-            value: Value::text("boss".to_string()),
-        };
-        let s = estimator.filter_selectivity(&filter, "people");
-        // 1 - 0.5 == 0.5
-        assert!((s - 0.5).abs() < 1e-9, "Ne selectivity = 0.5, got {s}");
-    }
-
-    #[test]
-    fn range_uses_histogram_when_present() {
-        let provider = provider_with_skew();
-        let estimator = CostEstimator::with_stats(provider);
-        let filter = AstFilter::Compare {
-            field: FieldRef::column("people", "score"),
-            op: CompareOp::Le,
-            value: Value::Integer(9),
-        };
-        // Histogram says ~80% of values are in [0, 9], heuristic
-        // would have said 0.3.
-        let s = estimator.filter_selectivity(&filter, "people");
-        assert!(
-            s > 0.5,
-            "histogram-based range selectivity should beat 0.3, got {s}"
-        );
-    }
-
-    #[test]
-    fn between_uses_histogram() {
-        let provider = provider_with_skew();
-        let estimator = CostEstimator::with_stats(provider);
-        let filter = AstFilter::Between {
-            field: FieldRef::column("people", "score"),
-            low: Value::Integer(0),
-            high: Value::Integer(9),
-        };
-        let s = estimator.filter_selectivity(&filter, "people");
-        assert!(s > 0.5, "BETWEEN should use histogram too, got {s}");
-    }
-
-    #[test]
-    fn graceful_fallback_when_histogram_absent() {
-        // Provider has no histogram on `unknown_col` — must fall
-        // through to the 0.3 heuristic without panicking.
-        let provider = Arc::new(StaticProvider::new().with_table(
-            "people",
-            TableStats {
-                row_count: 1000,
-                avg_row_size: 64,
-                page_count: 10,
-                columns: vec![],
-            },
+        let e2 = CostEstimator::with_stats(Arc::new(
+            StaticProvider::new()
+                .with_table("users", tbl_stats(1_000_000, 256, 10_000))
+                .with_index("users", "email", idx_stats(1_000_000, 1_000_000, IndexKind::Hash, true)),
         ));
-        let estimator = CostEstimator::with_stats(provider);
-        let filter = AstFilter::Compare {
-            field: FieldRef::column("people", "unknown_col"),
-            op: CompareOp::Lt,
-            value: Value::Integer(50),
-        };
-        let s = estimator.filter_selectivity(&filter, "people");
-        assert!((s - 0.3).abs() < 1e-9, "fallback heuristic 0.3, got {s}");
+        let card = e2.estimate_table_cardinality(&table_query("users", Some(eq_filter("users", "email", 0)), None));
+        assert!(card.rows < 2.0, "expected ~1 row, got {}", card.rows);
+
+        let e3 = CostEstimator::with_stats(Arc::new(StaticProvider::new().with_table("users", tbl_stats(1_000_000, 256, 10_000))));
+        assert!((e3.estimate_table_cardinality(&table_query("users", Some(eq_filter("users", "email", 0)), None)).rows - 10_000.0).abs() < 1.0);
+
+        let default_est = CostEstimator::new();
+        assert!((default_est.estimate_table_cardinality(&table_query("whatever", Some(eq_filter("whatever", "id", 1)), None)).rows - 10.0).abs() < 1.0);
+        assert!(default_est.estimate_table_cardinality(&table_query("hosts", None, Some(10))).rows <= 10.0);
+
+        let e4 = CostEstimator::with_stats(Arc::new(
+            StaticProvider::new()
+                .with_table("t", tbl_stats(100_000, 64, 100))
+                .with_index("t", "a", idx_stats(100_000, 10, IndexKind::BTree, false))
+                .with_index("t", "b", idx_stats(100_000, 1000, IndexKind::BTree, false)),
+        ));
+        let and_f = AstFilter::And(Box::new(eq_filter("t", "a", 1)), Box::new(eq_filter("t", "b", 1)));
+        assert!(e4.estimate_table_cardinality(&table_query("t", Some(and_f), None)).rows < 15.0);
+
+        let cost = default_est.estimate(&QueryExpr::Table(table_query("hosts", None, None)));
+        assert!(cost.cpu > 0.0 && cost.total > 0.0 && cost.startup_cost == 0.0);
+        assert!(CostEstimator::estimate_filter_selectivity(&eq_filter("hosts", "id", 1)) < 0.1);
+        assert!(CostEstimator::estimate_filter_selectivity(&cmp("hosts", "id", CompareOp::Ne, Value::Integer(1))) > 0.9);
+        assert!(CostEstimator::estimate_filter_selectivity(&AstFilter::And(Box::new(eq_filter("hosts", "a", 1)), Box::new(eq_filter("hosts", "b", 2)))) < 0.01);
+    }
+
+    #[test]
+    fn startup_cost_composition_and_preference_ordering() {
+        let input = PlanCost::new(100.0, 10.0, 50.0);
+        let blocker = PlanCost::new(20.0, 0.0, 10.0);
+        let composed = input.combine_blocking(&blocker);
+        assert_eq!((composed.startup_cost, composed.total), (input.total, input.total + blocker.total));
+        assert!(composed.startup_cost > 0.0);
+
+        let up = PlanCost::with_startup(50.0, 5.0, 10.0, 30.0);
+        let down = PlanCost::with_startup(20.0, 0.0, 0.0, 5.0);
+        let pipe = up.combine_pipelined(&down);
+        assert_eq!((pipe.startup_cost, pipe.total), (35.0, up.total + down.total));
+
+        let fast_first = plan_cost(100.0, 10.0, 50.0, 5.0, 200.0);
+        let slow_first = plan_cost(100.0, 10.0, 50.0, 150.0, 200.0);
+        assert_eq!(fast_first.prefer_over(&slow_first, Some(10), 10_000.0), std::cmp::Ordering::Less);
+
+        let low_total = plan_cost(50.0, 5.0, 0.0, 30.0, 100.0);
+        let low_startup = plan_cost(100.0, 10.0, 0.0, 5.0, 200.0);
+        assert_eq!(low_total.prefer_over(&low_startup, None, 10_000.0), std::cmp::Ordering::Less);
+        assert_eq!(low_total.prefer_over(&low_startup, Some(5000), 10_000.0), std::cmp::Ordering::Less);
+
+        let left = PlanCost::new(80.0, 8.0, 100.0);
+        let build = PlanCost::with_startup(50.0, 0.0, 200.0, 50.0);
+        let after_build = left.combine_blocking(&build);
+        assert!(after_build.startup_cost >= left.total && after_build.total >= after_build.startup_cost);
+
+        let vec_cost = PlanCost::with_startup(150.0, 20.0, 1320.0, 50.0);
+        assert!(vec_cost.startup_cost > 0.0 && vec_cost.startup_cost < vec_cost.total);
+        let clamped = PlanCost::with_startup(1.0, 0.0, 0.0, 100.0);
+        assert!(clamped.total >= clamped.startup_cost);
+        assert_eq!((PlanCost::default().startup_cost, PlanCost::default().total), (0.0, 0.0));
+    }
+
+    #[test]
+    fn histogram_and_mcv_selectivity_with_fallback() {
+        let est = CostEstimator::with_stats(provider_with_skew());
+        let boss_eq = est.filter_selectivity(&cmp("people", "role", CompareOp::Eq, Value::text("boss")), "people");
+        assert!((boss_eq - 0.5).abs() < 1e-9, "got {boss_eq}");
+        let staff_eq = est.filter_selectivity(&cmp("people", "role", CompareOp::Eq, Value::text("staff")), "people");
+        assert!(staff_eq > 0.0 && staff_eq < 0.01, "got {staff_eq}");
+        let boss_ne = est.filter_selectivity(&cmp("people", "role", CompareOp::Ne, Value::text("boss")), "people");
+        assert!((boss_ne - 0.5).abs() < 1e-9, "got {boss_ne}");
+        assert!(est.filter_selectivity(&cmp("people", "score", CompareOp::Le, Value::Integer(9)), "people") > 0.5);
+        let between = AstFilter::Between { field: FieldRef::column("people", "score"), low: Value::Integer(0), high: Value::Integer(9) };
+        assert!(est.filter_selectivity(&between, "people") > 0.5);
+
+        let no_hist = CostEstimator::with_stats(Arc::new(StaticProvider::new().with_table("people", tbl_stats(1000, 64, 10))));
+        let fallback = no_hist.filter_selectivity(&cmp("people", "unknown_col", CompareOp::Lt, Value::Integer(50)), "people");
+        assert!((fallback - 0.3).abs() < 1e-9, "got {fallback}");
     }
 }

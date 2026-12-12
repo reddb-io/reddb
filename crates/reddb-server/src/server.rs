@@ -1,47 +1,34 @@
 //! Minimal HTTP server for RedDB management and remote access.
 
 pub(crate) use crate::application::json_input::{
-    json_bool_field, json_f32_field, json_string_field, json_usize_field,
+    json_bool_field, json_string_field, json_usize_field,
 };
 pub(crate) use crate::application::{
-    AdminUseCases, CreateDocumentInput, CreateEdgeInput, CreateEntityOutput, CreateKvInput,
-    CreateNodeEmbeddingInput, CreateNodeGraphLinkInput, CreateNodeInput, CreateNodeTableLinkInput,
-    CreateRowInput, CreateVectorInput, DeleteEntityInput, EntityUseCases, ExecuteQueryInput,
-    ExplainQueryInput, GraphCentralityInput, GraphClusteringInput, GraphCommunitiesInput,
-    GraphComponentsInput, GraphCyclesInput, GraphHitsInput, GraphNeighborhoodInput,
-    GraphPersonalizedPageRankInput, GraphShortestPathInput, GraphTopologicalSortInput,
-    GraphTraversalInput, GraphUseCases, InspectNativeArtifactInput, NativeUseCases,
-    PatchEntityInput, PatchEntityOperation, PatchEntityOperationType, SearchHybridInput,
-    SearchIvfInput, SearchMultimodalInput, SearchSimilarInput, SearchTextInput, TreeUseCases,
+    AdminUseCases, CreateDocumentInput, CreateRowInput, CreateVectorInput, DeleteEntityInput,
+    EntityUseCases, ExecuteQueryInput, ExplainQueryInput, GraphUseCases, InspectNativeArtifactInput,
+    NativeUseCases, PatchEntityInput, PatchEntityOperation, PatchEntityOperationType, TreeUseCases,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
+#[cfg(test)]
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::Instant;
 
 use crate::api::{RedDBError, RedDBOptions, RedDBResult};
 use crate::auth::store::AuthStore;
-use crate::catalog::{CatalogModelSnapshot, CollectionDescriptor, CollectionModel, SchemaMode};
-use crate::health::{HealthProvider, HealthReport, HealthState};
+use crate::catalog::CollectionModel;
+use crate::health::HealthReport;
 use crate::json::{parse_json, to_vec as json_to_vec, Map, Value as JsonValue};
-use crate::runtime::{
-    RedDBRuntime, RuntimeFilter, RuntimeFilterValue, RuntimeGraphCentralityAlgorithm,
-    RuntimeGraphCentralityResult, RuntimeGraphClusteringResult, RuntimeGraphCommunityAlgorithm,
-    RuntimeGraphCommunityResult, RuntimeGraphComponentsMode, RuntimeGraphComponentsResult,
-    RuntimeGraphCyclesResult, RuntimeGraphDirection, RuntimeGraphHitsResult,
-    RuntimeGraphNeighborhoodResult, RuntimeGraphPathAlgorithm, RuntimeGraphPathResult,
-    RuntimeGraphPattern, RuntimeGraphProjection, RuntimeGraphTopologicalSortResult,
-    RuntimeGraphTraversalResult, RuntimeGraphTraversalStrategy, RuntimeIvfSearchResult,
-    RuntimeQueryWeights, RuntimeStats, ScanCursor, ScanPage,
-};
-use crate::storage::unified::devx::refs::{NodeRef, TableRef, VectorRef};
-use crate::storage::unified::dsl::{MatchComponents, QueryResult as DslQueryResult};
-use crate::storage::unified::{MetadataValue, RefTarget, SparseVector};
-use crate::storage::{CrossRef, EntityData, EntityId, EntityKind, SimilarResult, UnifiedEntity};
+use crate::runtime::{RedDBRuntime, RuntimeGraphProjection, ScanCursor};
+use crate::storage::unified::devx::refs::{NodeRef, TableRef};
+use crate::storage::unified::MetadataValue;
+use crate::storage::{EntityData, EntityId, EntityKind, UnifiedEntity};
 use crate::transport::execution_admission::ExecutionAdmission;
 use reddb_types::Value;
 
@@ -197,10 +184,14 @@ use self::handlers_keyed::*;
 use self::handlers_metrics::*;
 use self::handlers_ops::*;
 use self::handlers_query::*;
+#[cfg(test)]
+use self::http_connection_limiter::HandlerDeadline;
 use self::http_connection_limiter::{
-    HandlerDeadline, HttpConnectionLimiter, MonotonicClock, SystemMonotonicClock,
+    HttpConnectionLimiter, MonotonicClock, SystemMonotonicClock,
 };
-use self::http_handler_metrics::{HttpHandlerMetrics, HttpRejectReason, HttpTransport};
+use self::http_handler_metrics::{HttpHandlerMetrics, HttpTransport};
+#[cfg(test)]
+use self::http_handler_metrics::HttpRejectReason;
 pub use self::http_limits::{
     HttpLimitsCliInput, HttpLimitsResolved, DEFAULT_HANDLER_TIMEOUT_MS, DEFAULT_RETRY_AFTER_SECS,
 };
@@ -781,276 +772,116 @@ impl RedDBServer {
     }
 
     fn transport_readiness_json(&self) -> JsonValue {
-        let active = self
+        let active: Vec<JsonValue> = self
             .options
             .transport_readiness
             .active
             .iter()
-            .map(|listener| {
-                let mut object = Map::new();
-                object.insert(
-                    "transport".to_string(),
-                    JsonValue::String(listener.transport.clone()),
-                );
-                object.insert(
-                    "bind_addr".to_string(),
-                    JsonValue::String(listener.bind_addr.clone()),
-                );
-                object.insert("explicit".to_string(), JsonValue::Bool(listener.explicit));
-                JsonValue::Object(object)
+            .map(|l| {
+                crate::json!({
+                    "transport": l.transport,
+                    "bind_addr": l.bind_addr,
+                    "explicit": l.explicit,
+                })
             })
             .collect();
-        let failed = self
+        let failed: Vec<JsonValue> = self
             .options
             .transport_readiness
             .failed
             .iter()
-            .map(|listener| {
-                let mut object = Map::new();
-                object.insert(
-                    "transport".to_string(),
-                    JsonValue::String(listener.transport.clone()),
-                );
-                object.insert(
-                    "bind_addr".to_string(),
-                    JsonValue::String(listener.bind_addr.clone()),
-                );
-                object.insert("explicit".to_string(), JsonValue::Bool(listener.explicit));
-                object.insert(
-                    "reason".to_string(),
-                    JsonValue::String(listener.reason.clone()),
-                );
-                JsonValue::Object(object)
+            .map(|l| {
+                crate::json!({
+                    "transport": l.transport,
+                    "bind_addr": l.bind_addr,
+                    "explicit": l.explicit,
+                    "reason": l.reason,
+                })
             })
             .collect();
-
-        let mut object = Map::new();
-        object.insert("active".to_string(), JsonValue::Array(active));
-        object.insert("failed".to_string(), JsonValue::Array(failed));
-        JsonValue::Object(object)
+        crate::json!({ "active": active, "failed": failed })
     }
 
     fn handle_grpc_discovery(&self) -> HttpResponse {
-        let mut methods = Map::new();
-        methods.insert(
-            "query".to_string(),
-            JsonValue::String("reddb.v1.RedDB/Query".to_string()),
-        );
-        methods.insert(
-            "batch_query".to_string(),
-            JsonValue::String("reddb.v1.RedDB/BatchQuery".to_string()),
-        );
-        methods.insert(
-            "health".to_string(),
-            JsonValue::String("reddb.v1.RedDB/Health".to_string()),
-        );
-        methods.insert(
-            "prepare".to_string(),
-            JsonValue::String("reddb.v1.RedDB/Prepare".to_string()),
-        );
-        methods.insert(
-            "execute_prepared".to_string(),
-            JsonValue::String("reddb.v1.RedDB/ExecutePrepared".to_string()),
-        );
-
-        let mut examples = Map::new();
-        examples.insert(
-            "query".to_string(),
-            JsonValue::String(
-                "grpcurl -plaintext -d '{\"query\":\"SELECT 1\"}' 127.0.0.1:5000 reddb.v1.RedDB/Query"
-                    .to_string(),
-            ),
-        );
-        examples.insert(
-            "query_with_params".to_string(),
-            JsonValue::String(
-                "grpcurl -plaintext -d '{\"query\":\"SELECT $1 AS value\",\"params\":[{\"intValue\":42}]}' 127.0.0.1:5000 reddb.v1.RedDB/Query"
-                    .to_string(),
-            ),
-        );
-        examples.insert(
-            "health".to_string(),
-            JsonValue::String(
-                "grpcurl -plaintext -d '{}' 127.0.0.1:5000 reddb.v1.RedDB/Health".to_string(),
-            ),
-        );
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "service".to_string(),
-            JsonValue::String("reddb.v1.RedDB".to_string()),
-        );
-        object.insert(
-            "package".to_string(),
-            JsonValue::String("reddb.v1".to_string()),
-        );
-        object.insert(
-            "proto".to_string(),
-            JsonValue::String("crates/reddb-grpc-proto/proto/reddb.proto".to_string()),
-        );
-        object.insert("methods".to_string(), JsonValue::Object(methods));
-        object.insert("examples".to_string(), JsonValue::Object(examples));
-        object.insert(
-            "transport_listeners".to_string(),
-            self.transport_readiness_json(),
-        );
-        object.insert(
-            "hint".to_string(),
-            JsonValue::String(
-                "If grpcurl cannot list services, pass the proto file with -import-path crates/reddb-grpc-proto/proto -proto reddb.proto."
-                    .to_string(),
-            ),
-        );
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "service": "reddb.v1.RedDB",
+                "package": "reddb.v1",
+                "proto": "crates/reddb-grpc-proto/proto/reddb.proto",
+                "methods": crate::json!({
+                    "query": "reddb.v1.RedDB/Query",
+                    "batch_query": "reddb.v1.RedDB/BatchQuery",
+                    "health": "reddb.v1.RedDB/Health",
+                    "prepare": "reddb.v1.RedDB/Prepare",
+                    "execute_prepared": "reddb.v1.RedDB/ExecutePrepared",
+                }),
+                "examples": crate::json!({
+                    "query": "grpcurl -plaintext -d '{\"query\":\"SELECT 1\"}' 127.0.0.1:5000 reddb.v1.RedDB/Query",
+                    "query_with_params": "grpcurl -plaintext -d '{\"query\":\"SELECT $1 AS value\",\"params\":[{\"intValue\":42}]}' 127.0.0.1:5000 reddb.v1.RedDB/Query",
+                    "health": "grpcurl -plaintext -d '{}' 127.0.0.1:5000 reddb.v1.RedDB/Health",
+                }),
+                "transport_listeners": self.transport_readiness_json(),
+                "hint": "If grpcurl cannot list services, pass the proto file with -import-path crates/reddb-grpc-proto/proto -proto reddb.proto.",
+            }),
+        )
     }
 
     fn handle_query_contract(&self) -> HttpResponse {
-        let mut examples = Map::new();
-        examples.insert(
-            "raw_sql".to_string(),
-            JsonValue::String("curl -sS http://127.0.0.1:5000/query -d 'SELECT 1'".to_string()),
-        );
-        examples.insert(
-            "json_query".to_string(),
-            JsonValue::String(
-                "curl -sS http://127.0.0.1:5000/query -H 'content-type: application/json' -d '{\"query\":\"SELECT 1\"}'"
-                    .to_string(),
-            ),
-        );
-        examples.insert(
-            "json_query_with_params".to_string(),
-            JsonValue::String(
-                "curl -sS http://127.0.0.1:5000/query -H 'content-type: application/json' -d '{\"query\":\"SELECT $1 AS value\",\"params\":[42]}'"
-                    .to_string(),
-            ),
-        );
-
-        let mut request_body = Map::new();
-        request_body.insert(
-            "query".to_string(),
-            JsonValue::String("required string".to_string()),
-        );
-        request_body.insert(
-            "params".to_string(),
-            JsonValue::String("optional array".to_string()),
-        );
-
-        let mut response_shape = Map::new();
-        response_shape.insert(
-            "columns".to_string(),
-            JsonValue::String("projected column names".to_string()),
-        );
-        response_shape.insert(
-            "records[].values".to_string(),
-            JsonValue::String("only projected values".to_string()),
-        );
-        response_shape.insert(
-            "records[].meta".to_string(),
-            JsonValue::String("internal metadata when present".to_string()),
-        );
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(false));
-        object.insert(
-            "code".to_string(),
-            JsonValue::String("method_not_allowed".to_string()),
-        );
-        object.insert(
-            "message".to_string(),
-            JsonValue::String("/query accepts POST requests".to_string()),
-        );
-        object.insert(
-            "hint".to_string(),
-            JsonValue::String(
-                "Send raw SQL in the body, or JSON with a string 'query' field.".to_string(),
-            ),
-        );
-        object.insert("method".to_string(), JsonValue::String("POST".to_string()));
-        object.insert("path".to_string(), JsonValue::String("/query".to_string()));
-        object.insert("request_body".to_string(), JsonValue::Object(request_body));
-        object.insert(
-            "response_shape".to_string(),
-            JsonValue::Object(response_shape),
-        );
-        object.insert("examples".to_string(), JsonValue::Object(examples));
-        object.insert(
-            "docs".to_string(),
-            JsonValue::String("https://reddb.io/docs/query".to_string()),
-        );
-
-        json_response(405, JsonValue::Object(object))
-            .with_header("Allow", http::HeaderValue::from_static("POST"))
+        json_response(
+            405,
+            crate::json!({
+                "ok": false,
+                "code": "method_not_allowed",
+                "message": "/query accepts POST requests",
+                "hint": "Send raw SQL in the body, or JSON with a string 'query' field.",
+                "method": "POST",
+                "path": "/query",
+                "request_body": crate::json!({
+                    "query": "required string",
+                    "params": "optional array",
+                }),
+                "response_shape": crate::json!({
+                    "columns": "projected column names",
+                    "records[].values": "only projected values",
+                    "records[].meta": "internal metadata when present",
+                }),
+                "examples": crate::json!({
+                    "raw_sql": "curl -sS http://127.0.0.1:5000/query -d 'SELECT 1'",
+                    "json_query": "curl -sS http://127.0.0.1:5000/query -H 'content-type: application/json' -d '{\"query\":\"SELECT 1\"}'",
+                    "json_query_with_params": "curl -sS http://127.0.0.1:5000/query -H 'content-type: application/json' -d '{\"query\":\"SELECT $1 AS value\",\"params\":[42]}'",
+                }),
+                "docs": "https://reddb.io/docs/query",
+            }),
+        )
+        .with_header("Allow", http::HeaderValue::from_static("POST"))
     }
 
     fn handle_root_discovery(&self) -> HttpResponse {
-        let mut endpoints = Map::new();
-        endpoints.insert(
-            "health".to_string(),
-            JsonValue::String("GET /health".to_string()),
-        );
-        endpoints.insert(
-            "ready".to_string(),
-            JsonValue::String("GET /ready".to_string()),
-        );
-        endpoints.insert(
-            "query".to_string(),
-            JsonValue::String("POST /query".to_string()),
-        );
-        endpoints.insert(
-            "query_readiness".to_string(),
-            JsonValue::String("GET /ready/query".to_string()),
-        );
-        endpoints.insert(
-            "catalog".to_string(),
-            JsonValue::String("GET /catalog".to_string()),
-        );
-        endpoints.insert(
-            "deployment_profiles".to_string(),
-            JsonValue::String("GET /deployment/profiles".to_string()),
-        );
-
-        let mut examples = Map::new();
-        examples.insert(
-            "http_raw_sql".to_string(),
-            JsonValue::String("curl -sS http://127.0.0.1:5000/query -d 'SELECT 1'".to_string()),
-        );
-        examples.insert(
-            "http_json_query".to_string(),
-            JsonValue::String(
-                "curl -sS http://127.0.0.1:5000/query -H 'content-type: application/json' -d '{\"query\":\"SELECT 1\"}'"
-                    .to_string(),
-            ),
-        );
-        examples.insert(
-            "http_json_query_with_params".to_string(),
-            JsonValue::String(
-                "curl -sS http://127.0.0.1:5000/query -H 'content-type: application/json' -d '{\"query\":\"SELECT $1 AS value\",\"params\":[42]}'"
-                    .to_string(),
-            ),
-        );
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "service".to_string(),
-            JsonValue::String("reddb".to_string()),
-        );
-        object.insert(
-            "version".to_string(),
-            JsonValue::String(env!("CARGO_PKG_VERSION").to_string()),
-        );
-        object.insert("endpoints".to_string(), JsonValue::Object(endpoints));
-        object.insert("examples".to_string(), JsonValue::Object(examples));
-        object.insert(
-            "docs".to_string(),
-            JsonValue::String("https://reddb.io/docs".to_string()),
-        );
-        object.insert(
-            "transport_listeners".to_string(),
-            self.transport_readiness_json(),
-        );
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "service": "reddb",
+                "version": env!("CARGO_PKG_VERSION"),
+                "endpoints": crate::json!({
+                    "health": "GET /health",
+                    "ready": "GET /ready",
+                    "query": "POST /query",
+                    "query_readiness": "GET /ready/query",
+                    "catalog": "GET /catalog",
+                    "deployment_profiles": "GET /deployment/profiles",
+                }),
+                "examples": crate::json!({
+                    "http_raw_sql": "curl -sS http://127.0.0.1:5000/query -d 'SELECT 1'",
+                    "http_json_query": "curl -sS http://127.0.0.1:5000/query -H 'content-type: application/json' -d '{\"query\":\"SELECT 1\"}'",
+                    "http_json_query_with_params": "curl -sS http://127.0.0.1:5000/query -H 'content-type: application/json' -d '{\"query\":\"SELECT $1 AS value\",\"params\":[42]}'",
+                }),
+                "docs": "https://reddb.io/docs",
+                "transport_listeners": self.transport_readiness_json(),
+            }),
+        )
     }
 
     fn health_json_with_transport(&self, report: &HealthReport) -> JsonValue {
@@ -1157,6 +988,7 @@ impl RedDBServer {
         })
     }
 
+    #[cfg(test)]
     fn handle_connection(&self, stream: TcpStream) -> io::Result<()> {
         let started = Instant::now();
         let result = self.handle_connection_inner(stream);
@@ -1166,6 +998,7 @@ impl RedDBServer {
         result
     }
 
+    #[cfg(test)]
     fn handle_connection_inner(&self, mut stream: TcpStream) -> io::Result<()> {
         stream.set_read_timeout(Some(Duration::from_millis(self.options.read_timeout_ms)))?;
         stream.set_write_timeout(Some(Duration::from_millis(self.options.write_timeout_ms)))?;
@@ -1217,6 +1050,7 @@ impl RedDBServer {
     /// already exceeded its budget, so we do not propagate write
     /// errors. Permit drop happens on the handler thread's normal
     /// exit path.
+    #[cfg(test)]
     fn write_handler_timeout_503<S: Write>(stream: &mut S) {
         const RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
             Connection: close\r\n\

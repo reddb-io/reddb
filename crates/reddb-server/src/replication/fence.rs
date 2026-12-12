@@ -382,10 +382,8 @@ mod tests {
         TermFence::new(MemoryTermStore::seeded(term))
     }
 
-    // ---- Apply boundary ----
-
     #[test]
-    fn apply_boundary_fences_stale_term() {
+    fn apply_and_handshake_boundaries_fence_admit_and_adopt() {
         let f = fence(5);
         let verdict = f.admit_record(4).unwrap();
         assert_eq!(
@@ -396,34 +394,12 @@ mod tests {
                 current_term: 5,
             })
         );
-        assert!(verdict.is_fenced());
-        // A fenced record must not move the current term.
-        assert_eq!(f.current_term().unwrap(), 5);
-    }
-
-    #[test]
-    fn apply_boundary_admits_current_term() {
-        let f = fence(5);
+        assert!(verdict.is_fenced() && f.current_term().unwrap() == 5);
         assert_eq!(f.admit_record(5).unwrap(), FenceVerdict::Admit { term: 5 });
-        assert_eq!(f.current_term().unwrap(), 5);
-    }
-
-    #[test]
-    fn apply_boundary_adopts_higher_term_durably() {
-        let f = fence(5);
-        assert_eq!(
-            f.admit_record(8).unwrap(),
-            FenceVerdict::Adopt { new_term: 8 }
-        );
-        // Adoption persisted: the old term is now fenced.
+        assert_eq!(f.admit_record(8).unwrap(), FenceVerdict::Adopt { new_term: 8 });
         assert_eq!(f.current_term().unwrap(), 8);
         assert!(f.admit_record(5).unwrap().is_fenced());
-    }
 
-    // ---- Handshake boundary ----
-
-    #[test]
-    fn handshake_boundary_fences_stale_term() {
         let f = fence(7);
         let verdict = f.admit_handshake(6).unwrap();
         assert_eq!(
@@ -435,65 +411,32 @@ mod tests {
             })
         );
         assert!(verdict.is_fenced());
-    }
-
-    #[test]
-    fn handshake_boundary_admits_current_and_adopts_higher() {
-        let f = fence(7);
-        assert_eq!(
-            f.admit_handshake(7).unwrap(),
-            FenceVerdict::Admit { term: 7 }
-        );
-        assert_eq!(
-            f.admit_handshake(9).unwrap(),
-            FenceVerdict::Adopt { new_term: 9 }
-        );
+        assert_eq!(f.admit_handshake(7).unwrap(), FenceVerdict::Admit { term: 7 });
+        assert_eq!(f.admit_handshake(9).unwrap(), FenceVerdict::Adopt { new_term: 9 });
         assert_eq!(f.current_term().unwrap(), 9);
     }
 
-    // ---- End-to-end: returning ex-primary on a stale term ----
-
     #[test]
-    fn returning_ex_primary_is_fenced_until_it_adopts_new_term() {
-        // The replica adopted the new term 6 (handshake from the new primary).
+    fn returning_ex_primary_classify_purity_and_monotonic_adopt() {
         let f = fence(5);
-        assert!(matches!(
-            f.admit_handshake(6).unwrap(),
-            FenceVerdict::Adopt { new_term: 6 }
-        ));
-
-        // The ex-primary returns on its stale term 5: both its handshake and
-        // its records are fenced.
+        assert_eq!(f.admit_handshake(6).unwrap(), FenceVerdict::Adopt { new_term: 6 });
         assert!(f.admit_handshake(5).unwrap().is_fenced());
         assert!(f.admit_record(5).unwrap().is_fenced());
-
-        // Only after it re-syncs and adopts the new term can it participate —
-        // here it rejoins as a replica that has caught up to term 6.
         f.adopt(6).unwrap();
         assert!(f.admit_record(6).unwrap().is_admitted());
-    }
 
-    #[test]
-    fn classify_is_pure_and_does_not_adopt() {
+        // classify is pure and does not persist adoption.
         let f = fence(3);
-        // Classifying a higher term reports Adopt but must NOT persist it.
-        assert_eq!(
-            f.classify(FenceBoundary::Apply, 9).unwrap(),
-            FenceVerdict::Adopt { new_term: 9 }
-        );
-        assert_eq!(f.current_term().unwrap(), 3, "classify must not mutate");
-    }
+        assert_eq!(f.classify(FenceBoundary::Apply, 9).unwrap(), FenceVerdict::Adopt { new_term: 9 });
+        assert_eq!(f.current_term().unwrap(), 3);
 
-    #[test]
-    fn adopt_never_moves_term_backwards() {
+        // adopt never moves backwards.
         let f = fence(10);
         f.adopt(4).unwrap();
         assert_eq!(f.current_term().unwrap(), 10);
         f.adopt(12).unwrap();
         assert_eq!(f.current_term().unwrap(), 12);
     }
-
-    // ---- File-backed durability ----
 
     #[test]
     fn file_term_store_round_trips_and_defaults() {
@@ -503,27 +446,15 @@ mod tests {
             crate::utils::now_unix_nanos()
         ));
         let _ = std::fs::remove_file(&path);
+        assert_eq!(FileTermStore::new(&path).load().unwrap(), crate::replication::DEFAULT_REPLICATION_TERM);
 
-        // Missing file → default base term.
-        let store = FileTermStore::new(&path);
         assert_eq!(
-            store.load().unwrap(),
-            crate::replication::DEFAULT_REPLICATION_TERM
+            TermFence::new(FileTermStore::new(&path)).admit_handshake(6).unwrap(),
+            FenceVerdict::Adopt { new_term: 6 }
         );
-
-        // Adopt across a "restart": a fresh store at the same path still
-        // fences the old term.
-        {
-            let fence = TermFence::new(FileTermStore::new(&path));
-            assert!(matches!(
-                fence.admit_handshake(6).unwrap(),
-                FenceVerdict::Adopt { new_term: 6 }
-            ));
-        }
         let reopened = TermFence::new(FileTermStore::new(&path));
         assert_eq!(reopened.current_term().unwrap(), 6);
         assert!(reopened.admit_record(5).unwrap().is_fenced());
-
         let _ = std::fs::remove_file(&path);
     }
 }

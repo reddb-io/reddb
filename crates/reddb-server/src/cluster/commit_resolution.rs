@@ -369,234 +369,80 @@ mod tests {
         [CollectionDataModel::Ephemeral, CollectionDataModel::Cache];
 
     #[test]
-    fn data_model_durability_partition() {
+    fn data_model_partition_local_ack_ha_parse_and_labels() {
         for m in DURABLE {
-            assert!(m.is_durable(), "{} should be durable", m.label());
-            assert!(!m.allows_ephemeral_local());
+            assert!(m.is_durable() && !m.allows_ephemeral_local(), "{}", m.label());
         }
         for m in LOCAL_ELIGIBLE {
-            assert!(!m.is_durable(), "{} should not be durable", m.label());
-            assert!(m.allows_ephemeral_local());
+            assert!(!m.is_durable() && m.allows_ephemeral_local(), "{}", m.label());
         }
-    }
-
-    #[test]
-    fn is_local_ack_treats_ack0_as_local() {
-        assert!(is_local_ack(CommitPolicy::Local));
-        assert!(is_local_ack(CommitPolicy::AckN(0)));
-        assert!(!is_local_ack(CommitPolicy::AckN(1)));
-        assert!(!is_local_ack(CommitPolicy::Quorum));
-        assert!(!is_local_ack(CommitPolicy::RemoteWal));
-    }
-
-    // AC: default quorum behavior — cluster default applies with no override.
-    #[test]
-    fn cluster_default_quorum_applies_without_override() {
-        let r = resolve_commit_policy(
-            CommitPolicy::Quorum,
-            None,
-            CollectionDataModel::Transactional,
-            HaIntent::Declared,
-        )
-        .expect("quorum default is durable under HA");
-        assert_eq!(r.effective, CommitPolicy::Quorum);
-        assert_eq!(r.source, ResolutionSource::ClusterDefault);
-        assert_eq!(r.guardrail, GuardrailDisposition::Satisfied);
-        assert_eq!(
-            r.failover_eligibility(),
-            FailoverEligibility::RequiresWatermarkCoverage
-        );
-    }
-
-    // AC: collection override — a stricter/looser override beats the default.
-    #[test]
-    fn collection_override_beats_cluster_default() {
-        let r = resolve_commit_policy(
-            CommitPolicy::AckN(1),
-            Some(CommitPolicy::Quorum),
-            CollectionDataModel::Audit,
-            HaIntent::Declared,
-        )
-        .expect("override quorum is durable");
-        assert_eq!(r.effective, CommitPolicy::Quorum);
-        assert_eq!(r.source, ResolutionSource::CollectionOverride);
-        assert_eq!(r.guardrail, GuardrailDisposition::Satisfied);
-    }
-
-    #[test]
-    fn request_override_can_strengthen_above_resolved_floor() {
-        let floor = resolve_commit_policy(
-            CommitPolicy::Local,
-            None,
-            CollectionDataModel::Transactional,
-            HaIntent::None,
-        )
-        .expect("non-HA local floor resolves");
-
-        let r = resolve_request_commit_policy(floor, Some(CommitPolicy::Quorum))
-            .expect("request may strengthen local floor to quorum");
-        assert_eq!(r.effective, CommitPolicy::Quorum);
-        assert_eq!(r.source, ResolutionSource::RequestOverride);
-    }
-
-    #[test]
-    fn request_override_rejects_weaker_than_resolved_floor() {
-        let floor = resolve_commit_policy(
-            CommitPolicy::Quorum,
-            None,
-            CollectionDataModel::Transactional,
-            HaIntent::Declared,
-        )
-        .expect("quorum floor resolves");
-
-        let err = resolve_request_commit_policy(floor, Some(CommitPolicy::AckN(1)))
-            .expect_err("request may not weaken quorum floor");
-        assert_eq!(
-            err,
-            CommitPolicyViolation::RequestBelowResolvedFloor {
-                floor: CommitPolicy::Quorum,
-                requested: CommitPolicy::AckN(1),
-            }
-        );
-        assert_eq!(err.code(), "COMMIT_POLICY_BELOW_FLOOR");
-    }
-
-    // AC: local commit allowed for ephemeral/cache-like data under HA intent.
-    #[test]
-    fn local_commit_allowed_for_ephemeral_cache_under_ha() {
-        for m in LOCAL_ELIGIBLE {
-            // via cluster default
-            let r = resolve_commit_policy(CommitPolicy::Local, None, m, HaIntent::Declared)
-                .unwrap_or_else(|e| panic!("{} local should be allowed: {e}", m.label()));
-            assert_eq!(r.effective, CommitPolicy::Local);
-            assert_eq!(r.guardrail, GuardrailDisposition::EphemeralLocalAllowed);
-            assert_eq!(
-                r.failover_eligibility(),
-                FailoverEligibility::LocalAckDataLossWindow
-            );
-            assert!(!r.requires_durable_watermark());
-
-            // via explicit override, and the AckN(0) degenerate form
-            let r = resolve_commit_policy(
-                CommitPolicy::Quorum,
-                Some(CommitPolicy::AckN(0)),
-                m,
-                HaIntent::Declared,
-            )
-            .expect("ack_n=0 is local-eligible for ephemeral/cache");
-            assert_eq!(r.guardrail, GuardrailDisposition::EphemeralLocalAllowed);
+        assert!(is_local_ack(CommitPolicy::Local) && is_local_ack(CommitPolicy::AckN(0)));
+        for p in [CommitPolicy::AckN(1), CommitPolicy::Quorum, CommitPolicy::RemoteWal] {
+            assert!(!is_local_ack(p));
         }
-    }
-
-    // AC: local commit rejected for durable models under HA intent.
-    #[test]
-    fn local_commit_rejected_for_durable_models_under_ha() {
-        for m in DURABLE {
-            // via cluster default
-            let err = resolve_commit_policy(CommitPolicy::Local, None, m, HaIntent::Declared)
-                .expect_err("durable local must be rejected under HA");
-            assert_eq!(
-                err,
-                CommitPolicyViolation::DurableLocalUnderHa {
-                    model: m,
-                    source: ResolutionSource::ClusterDefault,
-                }
-            );
-            assert!(err.message().contains(m.label()));
-
-            // via override, including the AckN(0) degenerate form
-            let err = resolve_commit_policy(
-                CommitPolicy::Quorum,
-                Some(CommitPolicy::AckN(0)),
-                m,
-                HaIntent::Declared,
-            )
-            .expect_err("durable ack_n=0 override must be rejected under HA");
-            assert_eq!(
-                err,
-                CommitPolicyViolation::DurableLocalUnderHa {
-                    model: m,
-                    source: ResolutionSource::CollectionOverride,
-                }
-            );
+        for s in ["true", "1", "YES", "declared"] {
+            assert_eq!(HaIntent::parse(s), HaIntent::Declared);
         }
-    }
-
-    // Guardrail only bites under declared HA intent: a non-HA deployment may use
-    // local commit for any model.
-    #[test]
-    fn local_commit_allowed_for_durable_when_ha_not_declared() {
-        for m in DURABLE {
-            let r = resolve_commit_policy(CommitPolicy::Local, None, m, HaIntent::None)
-                .expect("guardrail off without HA intent");
-            assert_eq!(r.effective, CommitPolicy::Local);
-            assert_eq!(r.guardrail, GuardrailDisposition::NotApplicable);
+        for s in ["false", "", "nonsense"] {
+            assert_eq!(HaIntent::parse(s), HaIntent::None);
         }
-    }
-
-    // AC: failover watermark implications follow the resolved policy.
-    #[test]
-    fn failover_watermark_implications_track_resolved_policy() {
-        // Durable resolved policy → promotion gated on watermark coverage.
-        let durable = resolve_commit_policy(
-            CommitPolicy::AckN(2),
-            None,
-            CollectionDataModel::Queue,
-            HaIntent::Declared,
-        )
-        .unwrap();
-        assert!(durable.requires_durable_watermark());
-        assert_eq!(
-            durable.failover_eligibility(),
-            FailoverEligibility::RequiresWatermarkCoverage
-        );
-
-        // Local resolved policy (ephemeral) → explicit data-loss window.
-        let local = resolve_commit_policy(
-            CommitPolicy::Local,
-            None,
-            CollectionDataModel::Cache,
-            HaIntent::Declared,
-        )
-        .unwrap();
-        assert!(!local.requires_durable_watermark());
-        assert_eq!(
-            local.failover_eligibility(),
-            FailoverEligibility::LocalAckDataLossWindow
-        );
-    }
-
-    #[test]
-    fn resolution_is_deterministic() {
-        let inputs = (
-            CommitPolicy::AckN(1),
-            Some(CommitPolicy::Quorum),
-            CollectionDataModel::Vault,
-            HaIntent::Declared,
-        );
-        let a = resolve_commit_policy(inputs.0, inputs.1, inputs.2, inputs.3);
-        let b = resolve_commit_policy(inputs.0, inputs.1, inputs.2, inputs.3);
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn ha_intent_parse() {
-        assert_eq!(HaIntent::parse("true"), HaIntent::Declared);
-        assert_eq!(HaIntent::parse("1"), HaIntent::Declared);
-        assert_eq!(HaIntent::parse("YES"), HaIntent::Declared);
-        assert_eq!(HaIntent::parse("declared"), HaIntent::Declared);
-        assert_eq!(HaIntent::parse("false"), HaIntent::None);
-        assert_eq!(HaIntent::parse(""), HaIntent::None);
-        assert_eq!(HaIntent::parse("nonsense"), HaIntent::None);
         assert_eq!(HaIntent::default(), HaIntent::None);
+        assert_eq!(ResolutionSource::ClusterDefault.label(), "cluster_default");
+        assert_eq!(ResolutionSource::CollectionOverride.label(), "collection_override");
     }
 
     #[test]
-    fn source_and_disposition_labels() {
-        assert_eq!(ResolutionSource::ClusterDefault.label(), "cluster_default");
+    fn commit_policy_resolution_guardrails_overrides_and_failover_implications() {
+        // Cluster default, collection override, determinism, and failover eligibility.
+        let def = resolve_commit_policy(CommitPolicy::Quorum, None, CollectionDataModel::Transactional, HaIntent::Declared).unwrap();
         assert_eq!(
-            ResolutionSource::CollectionOverride.label(),
-            "collection_override"
+            (def.effective, def.source, def.guardrail, def.failover_eligibility()),
+            (CommitPolicy::Quorum, ResolutionSource::ClusterDefault, GuardrailDisposition::Satisfied, FailoverEligibility::RequiresWatermarkCoverage)
         );
+        let ov = resolve_commit_policy(CommitPolicy::AckN(1), Some(CommitPolicy::Quorum), CollectionDataModel::Audit, HaIntent::Declared).unwrap();
+        assert_eq!((ov.effective, ov.source, ov.guardrail), (CommitPolicy::Quorum, ResolutionSource::CollectionOverride, GuardrailDisposition::Satisfied));
+        assert_eq!(
+            resolve_commit_policy(CommitPolicy::AckN(1), Some(CommitPolicy::Quorum), CollectionDataModel::Vault, HaIntent::Declared),
+            resolve_commit_policy(CommitPolicy::AckN(1), Some(CommitPolicy::Quorum), CollectionDataModel::Vault, HaIntent::Declared)
+        );
+
+        let durable = resolve_commit_policy(CommitPolicy::AckN(2), None, CollectionDataModel::Queue, HaIntent::Declared).unwrap();
+        assert!(durable.requires_durable_watermark() && durable.failover_eligibility() == FailoverEligibility::RequiresWatermarkCoverage);
+
+        // Request override may strengthen floor but rejects weakening.
+        let local_floor = resolve_commit_policy(CommitPolicy::Local, None, CollectionDataModel::Transactional, HaIntent::None).unwrap();
+        let strengthened = resolve_request_commit_policy(local_floor, Some(CommitPolicy::Quorum)).unwrap();
+        assert_eq!((strengthened.effective, strengthened.source), (CommitPolicy::Quorum, ResolutionSource::RequestOverride));
+
+        let weak_err = resolve_request_commit_policy(def, Some(CommitPolicy::AckN(1))).unwrap_err();
+        assert_eq!(
+            weak_err,
+            CommitPolicyViolation::RequestBelowResolvedFloor { floor: CommitPolicy::Quorum, requested: CommitPolicy::AckN(1) }
+        );
+        assert_eq!(weak_err.code(), "COMMIT_POLICY_BELOW_FLOOR");
+
+        // Ephemeral/cache models allow Local & AckN(0) under HA with documented loss window.
+        for m in LOCAL_ELIGIBLE {
+            let r = resolve_commit_policy(CommitPolicy::Local, None, m, HaIntent::Declared).unwrap();
+            assert_eq!(
+                (r.effective, r.guardrail, r.failover_eligibility(), r.requires_durable_watermark()),
+                (CommitPolicy::Local, GuardrailDisposition::EphemeralLocalAllowed, FailoverEligibility::LocalAckDataLossWindow, false)
+            );
+            let r0 = resolve_commit_policy(CommitPolicy::Quorum, Some(CommitPolicy::AckN(0)), m, HaIntent::Declared).unwrap();
+            assert_eq!(r0.guardrail, GuardrailDisposition::EphemeralLocalAllowed);
+        }
+
+        // Durable models reject Local & AckN(0) under HA, but allow them when HA is not declared.
+        for m in DURABLE {
+            let e_def = resolve_commit_policy(CommitPolicy::Local, None, m, HaIntent::Declared).unwrap_err();
+            assert_eq!(e_def, CommitPolicyViolation::DurableLocalUnderHa { model: m, source: ResolutionSource::ClusterDefault });
+            assert!(e_def.message().contains(m.label()));
+            assert_eq!(
+                resolve_commit_policy(CommitPolicy::Quorum, Some(CommitPolicy::AckN(0)), m, HaIntent::Declared).unwrap_err(),
+                CommitPolicyViolation::DurableLocalUnderHa { model: m, source: ResolutionSource::CollectionOverride }
+            );
+            let non_ha = resolve_commit_policy(CommitPolicy::Local, None, m, HaIntent::None).unwrap();
+            assert_eq!((non_ha.effective, non_ha.guardrail), (CommitPolicy::Local, GuardrailDisposition::NotApplicable));
+        }
     }
 }

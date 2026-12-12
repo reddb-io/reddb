@@ -13,11 +13,7 @@ impl ServerlessBootIndexEntry {
         relative_path: impl Into<PathBuf>,
         required_first: bool,
     ) -> Self {
-        Self {
-            kind,
-            relative_path: relative_path.into(),
-            required_first,
-        }
+        Self { kind, relative_path: relative_path.into(), required_first }
     }
 }
 
@@ -29,41 +25,28 @@ pub struct ServerlessBootIndex {
 
 impl ServerlessBootIndex {
     pub fn from_plan(plan: &ServerlessFilePlan) -> Self {
-        let mut entries = Vec::new();
-        for path in plan.cold_start_order() {
-            entries.push(ServerlessBootIndexEntry::new(
-                kind_for_artifact_path(&path),
-                relative_to_generation_dir(&path),
-                true,
-            ));
-        }
-        for path in ServerlessBootPlan::cold(plan).lazy_after_open {
-            entries.push(ServerlessBootIndexEntry::new(
-                kind_for_artifact_path(&path),
-                relative_to_generation_dir(&path),
-                false,
-            ));
-        }
-        Self {
-            generation: plan.generation,
-            entries,
-        }
+        let entries = plan
+            .cold_start_order()
+            .into_iter()
+            .map(|p| (p, true))
+            .chain(ServerlessBootPlan::cold(plan).lazy_after_open.into_iter().map(|p| (p, false)))
+            .map(|(path, required_first)| {
+                ServerlessBootIndexEntry::new(
+                    kind_for_artifact_path(&path),
+                    relative_to_generation_dir(&path),
+                    required_first,
+                )
+            })
+            .collect();
+        Self { generation: plan.generation, entries }
     }
 
     pub fn required_first(&self) -> Vec<PathBuf> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.required_first)
-            .map(|entry| entry.relative_path.clone())
-            .collect()
+        self.entries.iter().filter(|e| e.required_first).map(|e| e.relative_path.clone()).collect()
     }
 
     pub fn lazy_after_open(&self) -> Vec<PathBuf> {
-        self.entries
-            .iter()
-            .filter(|entry| !entry.required_first)
-            .map(|entry| entry.relative_path.clone())
-            .collect()
+        self.entries.iter().filter(|e| !e.required_first).map(|e| e.relative_path.clone()).collect()
     }
 
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
@@ -75,9 +58,7 @@ impl ServerlessBootIndex {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(SERVERLESS_BOOT_INDEX_MAGIC);
-        put_u16(&mut out, SERVERLESS_ARTIFACT_VERSION);
+        let mut out = begin_frame(SERVERLESS_BOOT_INDEX_MAGIC);
         put_u64(&mut out, self.generation);
         put_u32(&mut out, self.entries.len() as u32);
         for entry in &self.entries {
@@ -85,38 +66,22 @@ impl ServerlessBootIndex {
             out.push(u8::from(entry.required_first));
             put_string(&mut out, &entry.relative_path.to_string_lossy());
         }
-        let checksum = crc32(&out);
-        put_u32(&mut out, checksum);
-        out
+        finish_frame(out)
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        verify_checksum(bytes)?;
-        let mut cursor = 0usize;
-        expect_magic(bytes, &mut cursor, SERVERLESS_BOOT_INDEX_MAGIC)?;
-        let version = take_u16(bytes, &mut cursor)?;
-        if version != SERVERLESS_ARTIFACT_VERSION {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "unsupported serverless boot-index version {version}"
-            )));
-        }
+        let mut cursor = decode_frame_header(bytes, SERVERLESS_BOOT_INDEX_MAGIC, "serverless boot-index")?;
         let generation = take_u64(bytes, &mut cursor)?;
         let count = take_u32(bytes, &mut cursor)? as usize;
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
-            let kind = ServerlessPackKind::try_from(take_u8(bytes, &mut cursor)?)?;
-            let required_first = take_u8(bytes, &mut cursor)? != 0;
-            let relative_path = PathBuf::from(take_string(bytes, &mut cursor)?);
             entries.push(ServerlessBootIndexEntry {
-                kind,
-                relative_path,
-                required_first,
+                kind: ServerlessPackKind::try_from(take_u8(bytes, &mut cursor)?)?,
+                required_first: take_u8(bytes, &mut cursor)? != 0,
+                relative_path: PathBuf::from(take_string(bytes, &mut cursor)?),
             });
         }
         reject_trailing_bytes(bytes, cursor)?;
-        Ok(Self {
-            generation,
-            entries,
-        })
+        Ok(Self { generation, entries })
     }
 }

@@ -211,26 +211,18 @@ fn read_pages(
     Ok((pages, offset))
 }
 
+fn read_fixed<const N: usize>(data: &[u8], offset: usize, reason: &'static str) -> Result<[u8; N], GraphStoreFrameError> {
+    let end = offset.checked_add(N).ok_or(GraphStoreFrameError::Malformed { offset, reason })?;
+    let slice = data.get(offset..end).ok_or(GraphStoreFrameError::Malformed { offset, reason })?;
+    Ok(slice.try_into().expect("checked length"))
+}
+
 fn read_u32(data: &[u8], offset: usize, reason: &'static str) -> Result<u32, GraphStoreFrameError> {
-    if data.len() < offset + 4 {
-        return Err(GraphStoreFrameError::Malformed { offset, reason });
-    }
-    Ok(u32::from_le_bytes(
-        data[offset..offset + 4]
-            .try_into()
-            .expect("u32 length checked"),
-    ))
+    Ok(u32::from_le_bytes(read_fixed(data, offset, reason)?))
 }
 
 fn read_u64(data: &[u8], offset: usize, reason: &'static str) -> Result<u64, GraphStoreFrameError> {
-    if data.len() < offset + 8 {
-        return Err(GraphStoreFrameError::Malformed { offset, reason });
-    }
-    Ok(u64::from_le_bytes(
-        data[offset..offset + 8]
-            .try_into()
-            .expect("u64 length checked"),
-    ))
+    Ok(u64::from_le_bytes(read_fixed(data, offset, reason)?))
 }
 
 #[cfg(test)]
@@ -247,10 +239,7 @@ mod tests {
             node_pages: vec![vec![10; 8], vec![11; 8]],
             edge_pages: vec![vec![20; 8]],
         };
-
-        let encoded = encode_graph_store_frame(&frame).unwrap();
-        let decoded = decode_graph_store_frame(&encoded, 8).unwrap();
-        assert_eq!(decoded, frame);
+        assert_eq!(decode_graph_store_frame(&encode_graph_store_frame(&frame).unwrap(), 8).unwrap(), frame);
     }
 
     #[test]
@@ -263,21 +252,13 @@ mod tests {
             node_pages: vec![vec![10; 8]],
             edge_pages: vec![vec![20; 8]],
         };
-
-        let encoded = encode_graph_store_frame(&frame).unwrap();
-        let decoded = decode_graph_store_frame(&encoded, 8).unwrap();
-        assert_eq!(decoded.registry_bytes, None);
-        assert_eq!(decoded.node_pages.len(), 1);
-        assert_eq!(decoded.edge_pages.len(), 1);
+        let decoded = decode_graph_store_frame(&encode_graph_store_frame(&frame).unwrap(), 8).unwrap();
+        assert_eq!((decoded.registry_bytes, decoded.node_pages.len(), decoded.edge_pages.len()), (None, 1, 1));
     }
 
     #[test]
     fn graph_store_frame_rejects_truncated_input() {
-        assert!(matches!(
-            decode_graph_store_frame(&[1, 2, 3], 8),
-            Err(GraphStoreFrameError::Malformed { .. })
-        ));
-
+        assert!(matches!(decode_graph_store_frame(&[1, 2, 3], 8), Err(GraphStoreFrameError::Malformed { .. })));
         let frame = GraphStoreFrame {
             version: GRAPH_STORE_VERSION_V2,
             node_count: 1,
@@ -287,9 +268,6 @@ mod tests {
             edge_pages: vec![],
         };
         let encoded = encode_graph_store_frame(&frame).unwrap();
-        assert!(matches!(
-            decode_graph_store_frame(&encoded[..encoded.len() - 1], 8),
-            Err(GraphStoreFrameError::Malformed { .. })
-        ));
+        assert!(matches!(decode_graph_store_frame(&encoded[..encoded.len() - 1], 8), Err(GraphStoreFrameError::Malformed { .. })));
     }
 }

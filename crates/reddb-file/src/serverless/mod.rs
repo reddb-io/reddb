@@ -9,6 +9,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use serde_json::{Map as JsonMap, Value as JsonValue};
+
 use crate::embedded::{RdbFileError, RdbFileResult};
 
 mod boot;
@@ -85,9 +87,7 @@ impl TryFrom<u8> for ServerlessPackKind {
             6 => Ok(Self::CollectionData),
             7 => Ok(Self::SecondaryIndex),
             8 => Ok(Self::ColdArchive),
-            other => Err(RdbFileError::InvalidOperation(format!(
-                "unknown serverless pack kind {other}"
-            ))),
+            other => Err(invalid(format!("unknown serverless pack kind {other}"))),
         }
     }
 }
@@ -122,6 +122,33 @@ impl ServerlessContentHash {
     }
 }
 
+fn invalid(msg: impl Into<String>) -> RdbFileError {
+    RdbFileError::InvalidOperation(msg.into())
+}
+
+fn json_req_str(object: &JsonMap<String, JsonValue>, field: &str) -> RdbFileResult<String> {
+    object
+        .get(field)
+        .and_then(JsonValue::as_str)
+        .map(ToString::to_string)
+        .ok_or_else(|| invalid(format!("missing {field}")))
+}
+
+fn json_req_u64(object: &JsonMap<String, JsonValue>, field: &str) -> RdbFileResult<u64> {
+    object
+        .get(field)
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| invalid(format!("missing {field}")))
+}
+
+fn remove_file_if_exists(path: impl AsRef<Path>) -> RdbFileResult<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn kind_for_artifact_path(path: &Path) -> ServerlessPackKind {
     match path.file_stem().and_then(|stem| stem.to_str()) {
         Some("manifest") => ServerlessPackKind::Manifest,
@@ -131,7 +158,6 @@ fn kind_for_artifact_path(path: &Path) -> ServerlessPackKind {
         Some("wal-tail") => ServerlessPackKind::WalTail,
         Some("collection-data") => ServerlessPackKind::CollectionData,
         Some("secondary-index") => ServerlessPackKind::SecondaryIndex,
-        Some("cold-archive") => ServerlessPackKind::ColdArchive,
         _ => ServerlessPackKind::ColdArchive,
     }
 }
@@ -142,7 +168,7 @@ fn relative_to_generation_dir(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-fn write_bytes(path: impl AsRef<Path>, bytes: &[u8]) -> RdbFileResult<()> {
+fn write_atomic_bytes(path: impl AsRef<Path>, bytes: &[u8], points: [&str; 4]) -> RdbFileResult<()> {
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -155,68 +181,131 @@ fn write_bytes(path: impl AsRef<Path>, bytes: &[u8]) -> RdbFileResult<()> {
             .write(true)
             .open(&tmp_path)?;
         file.write_all(bytes)?;
-        crash_inject("serverless_pack_after_tmp_write");
+        crash_inject(points[0]);
         file.sync_all()?;
-        crash_inject("serverless_pack_after_tmp_sync");
+        crash_inject(points[1]);
     }
     fs::rename(&tmp_path, path)?;
-    crash_inject("serverless_pack_after_rename");
+    crash_inject(points[2]);
     if let Some(parent) = path.parent() {
         if let Ok(dir) = File::open(parent) {
             let _ = dir.sync_all();
         }
     }
-    crash_inject("serverless_pack_after_dir_sync");
+    crash_inject(points[3]);
     Ok(())
+}
+
+fn write_bytes(path: impl AsRef<Path>, bytes: &[u8]) -> RdbFileResult<()> {
+    write_atomic_bytes(
+        path,
+        bytes,
+        [
+            "serverless_pack_after_tmp_write",
+            "serverless_pack_after_tmp_sync",
+            "serverless_pack_after_rename",
+            "serverless_pack_after_dir_sync",
+        ],
+    )
 }
 
 fn write_current_pointer_bytes(path: impl AsRef<Path>, bytes: &[u8]) -> RdbFileResult<()> {
-    let path = path.as_ref();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp_path = crate::layout::atomic_temp_path(path);
-    {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        crash_inject("current_pointer_after_tmp_write");
-        file.sync_all()?;
-        crash_inject("current_pointer_after_tmp_sync");
-    }
-    fs::rename(&tmp_path, path)?;
-    crash_inject("current_pointer_after_rename");
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    crash_inject("current_pointer_after_dir_sync");
-    Ok(())
+    write_atomic_bytes(
+        path,
+        bytes,
+        [
+            "current_pointer_after_tmp_write",
+            "current_pointer_after_tmp_sync",
+            "current_pointer_after_rename",
+            "current_pointer_after_dir_sync",
+        ],
+    )
 }
 
 fn crash_inject(point: &str) {
-    if std::env::var(SERVERLESS_CRASH_INJECT_ENV).ok().as_deref() == Some(point) {
-        std::process::exit(173);
-    }
-    if crate::buggify!(SERVERLESS_CRASH_INJECT_ENV, point) {
+    if std::env::var(SERVERLESS_CRASH_INJECT_ENV).ok().as_deref() == Some(point)
+        || crate::buggify!(SERVERLESS_CRASH_INJECT_ENV, point)
+    {
         std::process::exit(173);
     }
 }
 
+fn validate_relative_path(path: &Path, label: &str) -> RdbFileResult<()> {
+    if path.is_absolute() {
+        return Err(invalid(format!("{label} must be relative")));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(invalid(format!(
+            "{label} must not contain parent components"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_payload_integrity(
+    label: &str,
+    payload: &[u8],
+    expected_bytes: u64,
+    expected_crc: u32,
+    expected_hash: ServerlessContentHash,
+    allow_zero_hash: bool,
+) -> RdbFileResult<()> {
+    if payload.len() as u64 != expected_bytes {
+        return Err(invalid(format!(
+            "{label} has {} bytes, expected {expected_bytes}",
+            payload.len()
+        )));
+    }
+    let computed_crc = crc32(payload);
+    if computed_crc != expected_crc {
+        return Err(invalid(format!(
+            "{label} checksum mismatch: stored {expected_crc:#010x}, computed {computed_crc:#010x}"
+        )));
+    }
+    if (!allow_zero_hash || !expected_hash.is_zero())
+        && ServerlessContentHash::from_bytes(payload) != expected_hash
+    {
+        return Err(invalid(format!("{label} content hash mismatch")));
+    }
+    Ok(())
+}
+
+fn begin_frame(magic: &[u8; 8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(magic);
+    put_u16(&mut out, SERVERLESS_ARTIFACT_VERSION);
+    out
+}
+
+fn finish_frame(mut out: Vec<u8>) -> Vec<u8> {
+    let checksum = crc32(&out);
+    put_u32(&mut out, checksum);
+    out
+}
+
+fn decode_frame_header(bytes: &[u8], magic: &[u8; 8], label: &str) -> RdbFileResult<usize> {
+    verify_checksum(bytes)?;
+    let mut cursor = 0usize;
+    expect_magic(bytes, &mut cursor, magic)?;
+    let version = take_u16(bytes, &mut cursor)?;
+    if version != SERVERLESS_ARTIFACT_VERSION {
+        return Err(invalid(format!("unsupported {label} version {version}")));
+    }
+    Ok(cursor)
+}
+
 fn verify_checksum(bytes: &[u8]) -> RdbFileResult<()> {
-    let Some(checksum_offset) = bytes.len().checked_sub(CHECKSUM_LEN) else {
-        return Err(RdbFileError::InvalidOperation(
-            "serverless artifact too short".into(),
-        ));
-    };
+    let checksum_offset = bytes
+        .len()
+        .checked_sub(CHECKSUM_LEN)
+        .ok_or_else(|| invalid("serverless artifact too short"))?;
     let stored = u32::from_le_bytes(bytes[checksum_offset..].try_into().unwrap());
     let computed = crc32(&bytes[..checksum_offset]);
     if stored != computed {
-        return Err(RdbFileError::InvalidOperation(format!(
+        return Err(invalid(format!(
             "serverless artifact checksum mismatch: stored {stored:#010x}, computed {computed:#010x}"
         )));
     }
@@ -224,17 +313,12 @@ fn verify_checksum(bytes: &[u8]) -> RdbFileResult<()> {
 }
 
 fn crc32(data: &[u8]) -> u32 {
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(data);
-    hasher.finalize()
+    crc32fast::hash(data)
 }
 
 fn expect_magic(bytes: &[u8], cursor: &mut usize, magic: &[u8]) -> RdbFileResult<()> {
-    let actual = take_bytes(bytes, cursor, magic.len())?;
-    if actual != magic {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid serverless artifact magic".into(),
-        ));
+    if take_bytes(bytes, cursor, magic.len())? != magic {
+        return Err(invalid("invalid serverless artifact magic"));
     }
     Ok(())
 }
@@ -252,8 +336,7 @@ fn put_u64(out: &mut Vec<u8>, value: u64) {
 }
 
 fn put_string(out: &mut Vec<u8>, value: &str) {
-    put_u32(out, value.len() as u32);
-    out.extend_from_slice(value.as_bytes());
+    put_bytes(out, value.as_bytes());
 }
 
 fn put_bytes(out: &mut Vec<u8>, value: &[u8]) {
@@ -268,11 +351,9 @@ fn put_content_hash(out: &mut Vec<u8>, value: ServerlessContentHash) {
 fn take_bytes<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> RdbFileResult<&'a [u8]> {
     let end = cursor
         .checked_add(len)
-        .ok_or_else(|| RdbFileError::InvalidOperation("serverless cursor overflow".into()))?;
+        .ok_or_else(|| invalid("serverless cursor overflow"))?;
     if end > bytes.len().saturating_sub(CHECKSUM_LEN) {
-        return Err(RdbFileError::InvalidOperation(
-            "serverless artifact truncated".into(),
-        ));
+        return Err(invalid("serverless artifact truncated"));
     }
     let value = &bytes[*cursor..end];
     *cursor = end;
@@ -281,9 +362,7 @@ fn take_bytes<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> RdbFileRes
 
 fn reject_trailing_bytes(bytes: &[u8], cursor: usize) -> RdbFileResult<()> {
     if cursor != bytes.len().saturating_sub(CHECKSUM_LEN) {
-        return Err(RdbFileError::InvalidOperation(
-            "serverless artifact has trailing bytes".into(),
-        ));
+        return Err(invalid("serverless artifact has trailing bytes"));
     }
     Ok(())
 }
@@ -293,29 +372,22 @@ fn take_u8(bytes: &[u8], cursor: &mut usize) -> RdbFileResult<u8> {
 }
 
 fn take_u16(bytes: &[u8], cursor: &mut usize) -> RdbFileResult<u16> {
-    Ok(u16::from_le_bytes(
-        take_bytes(bytes, cursor, 2)?.try_into().unwrap(),
-    ))
+    Ok(u16::from_le_bytes(take_bytes(bytes, cursor, 2)?.try_into().unwrap()))
 }
 
 fn take_u32(bytes: &[u8], cursor: &mut usize) -> RdbFileResult<u32> {
-    Ok(u32::from_le_bytes(
-        take_bytes(bytes, cursor, 4)?.try_into().unwrap(),
-    ))
+    Ok(u32::from_le_bytes(take_bytes(bytes, cursor, 4)?.try_into().unwrap()))
 }
 
 fn take_u64(bytes: &[u8], cursor: &mut usize) -> RdbFileResult<u64> {
-    Ok(u64::from_le_bytes(
-        take_bytes(bytes, cursor, 8)?.try_into().unwrap(),
-    ))
+    Ok(u64::from_le_bytes(take_bytes(bytes, cursor, 8)?.try_into().unwrap()))
 }
 
 fn take_string(bytes: &[u8], cursor: &mut usize) -> RdbFileResult<String> {
     let len = take_u32(bytes, cursor)? as usize;
-    let raw = take_bytes(bytes, cursor, len)?;
-    std::str::from_utf8(raw)
-        .map(|value| value.to_string())
-        .map_err(|err| RdbFileError::InvalidOperation(format!("invalid utf-8 string: {err}")))
+    std::str::from_utf8(take_bytes(bytes, cursor, len)?)
+        .map(ToString::to_string)
+        .map_err(|err| invalid(format!("invalid utf-8 string: {err}")))
 }
 
 fn take_vec_bytes(bytes: &[u8], cursor: &mut usize) -> RdbFileResult<Vec<u8>> {
@@ -324,58 +396,91 @@ fn take_vec_bytes(bytes: &[u8], cursor: &mut usize) -> RdbFileResult<Vec<u8>> {
 }
 
 fn take_content_hash(bytes: &[u8], cursor: &mut usize) -> RdbFileResult<ServerlessContentHash> {
-    let raw = take_bytes(bytes, cursor, CONTENT_HASH_LEN)?;
-    let mut hash = [0u8; CONTENT_HASH_LEN];
-    hash.copy_from_slice(raw);
-    Ok(ServerlessContentHash(hash))
+    Ok(ServerlessContentHash(
+        take_bytes(bytes, cursor, CONTENT_HASH_LEN)?.try_into().unwrap(),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn ext(coll: &str, start: &[u8], end: &[u8], path: &str, off: u64, payload: &[u8], hot: bool) -> ServerlessExtentRef {
+        ServerlessExtentRef::new(coll, start.to_vec(), end.to_vec(), path, off, payload, hot).expect("extent")
+    }
+
+    fn idx(generation: u64, extents: Vec<ServerlessExtentRef>) -> ServerlessExtentIndex {
+        let mut index = ServerlessExtentIndex::new(generation);
+        for e in extents {
+            index.push(e);
+        }
+        index
+    }
+
+    fn ptr(ns: &str, generation: u64, rel: &str, bytes: &[u8]) -> ServerlessGenerationPointer {
+        ServerlessGenerationPointer {
+            namespace: ns.to_string(),
+            generation,
+            manifest_relative_path: PathBuf::from(rel),
+            manifest_bytes: bytes.len() as u64,
+            manifest_checksum: crc32(bytes),
+            manifest_content_hash: ServerlessContentHash::from_bytes(bytes),
+        }
+    }
+
+    fn single_published(generation: u64) -> (tempfile::TempDir, ServerlessFilePlan, ServerlessGenerationPointer) {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = ServerlessFilePlan::new(dir.path(), "db", generation);
+        let index = idx(generation, vec![ext("events", b"a", b"z", "collection-data.redpack", 0, b"collection-bytes", true)]);
+        let pointer = plan
+            .publish_core_generation(&index, b"collection-bytes", b"secondary-bytes")
+            .expect("publish complete generation");
+        (dir, plan, pointer)
+    }
+
     #[test]
-    fn serverless_paths_are_generation_scoped_and_deterministic() {
+    fn serverless_paths_and_boot_plans_are_deterministic() {
         let plan = ServerlessFilePlan::new("/tmp/reddb", "tenant-a/db", 42);
-        assert_eq!(
-            plan.manifest_path(),
-            PathBuf::from("/tmp/reddb/tenant-a/db/g00000000000000000042/manifest.redpack")
-        );
-        assert_eq!(
-            plan.boot_index_path(),
-            PathBuf::from("/tmp/reddb/tenant-a/db/g00000000000000000042/boot-index.redpack")
-        );
-        assert!(ServerlessFilePlan::is_generation_dir(Path::new(
-            "g00000000000000000042"
-        )));
+        assert_eq!(plan.manifest_path(), PathBuf::from("/tmp/reddb/tenant-a/db/g00000000000000000042/manifest.redpack"));
+        assert_eq!(plan.boot_index_path(), PathBuf::from("/tmp/reddb/tenant-a/db/g00000000000000000042/boot-index.redpack"));
+        assert!(ServerlessFilePlan::is_generation_dir(Path::new("g00000000000000000042")));
         assert!(!ServerlessFilePlan::is_generation_dir(Path::new("g42")));
-    }
 
-    #[test]
-    fn cold_start_fetches_manifest_boot_snapshot_then_wal_tail() {
-        let plan = ServerlessFilePlan::new("/tmp/reddb", "db", 7);
-        let boot = ServerlessBootPlan::cold(&plan);
-        assert_eq!(boot.required_first[0], plan.manifest_path());
-        assert_eq!(boot.required_first[1], plan.boot_index_path());
-        assert_eq!(boot.required_first[2], plan.extent_index_path());
-        assert_eq!(boot.required_first[3], plan.hot_snapshot_path());
-        assert_eq!(boot.required_first[4], plan.wal_tail_path());
+        let p7 = ServerlessFilePlan::new("/tmp/reddb", "db", 7);
+        let boot = ServerlessBootPlan::cold(&p7);
+        assert_eq!(
+            boot.required_first,
+            vec![p7.manifest_path(), p7.boot_index_path(), p7.extent_index_path(), p7.hot_snapshot_path(), p7.wal_tail_path()]
+        );
         assert_eq!(boot.lazy_after_open.len(), 3);
+
+        let p9 = ServerlessFilePlan::new("/tmp/reddb", "db", 9);
+        let bi = ServerlessBootIndex::from_plan(&p9);
+        assert_eq!(
+            bi.required_first(),
+            ["manifest.redpack", "boot-index.redpack", "extent-index.redpack", "hot-snapshot.redpack", "wal-tail.redpack"]
+                .map(PathBuf::from)
+        );
+        assert_eq!(
+            bi.lazy_after_open(),
+            ["collection-data.redpack", "secondary-index.redpack", "cold-archive.redpack"]
+                .map(PathBuf::from)
+        );
+        assert_eq!(ServerlessBootIndex::decode(&bi.encode()).expect("decode boot index"), bi);
+
+        let payload = b"collection snapshot bytes";
+        let extent = p9.collection_data_extent_ref("events", 12, payload, true).expect("extent ref");
+        assert_eq!(
+            (extent.collection.as_str(), extent.relative_path.as_path(), extent.offset, extent.bytes, extent.hot),
+            ("events", Path::new("collection-data.redpack"), 12, payload.len() as u64, true)
+        );
     }
 
     #[test]
-    fn manifest_round_trips_with_crc_checked_binary_codec() {
+    fn manifest_and_pointer_codecs_verify_crc_and_trailing_bytes() {
         let mut manifest = ServerlessManifest::new("tenant/db", 11);
-        manifest.push(ServerlessManifestEntry::from_bytes(
-            ServerlessPackKind::WalTail,
-            "wal-tail.redpack",
-            b"wal tail payload",
-        ));
-        manifest.push(ServerlessManifestEntry::from_bytes(
-            ServerlessPackKind::BootIndex,
-            "boot-index.redpack",
-            b"boot index payload",
-        ));
+        manifest.push(ServerlessManifestEntry::from_bytes(ServerlessPackKind::WalTail, "wal-tail.redpack", b"wal tail payload"));
+        manifest.push(ServerlessManifestEntry::from_bytes(ServerlessPackKind::BootIndex, "boot-index.redpack", b"boot index payload"));
 
         let encoded = manifest.encode();
         let decoded = ServerlessManifest::decode(&encoded).expect("decode manifest");
@@ -385,1104 +490,291 @@ mod tests {
         let mut corrupt = encoded;
         let last_payload_byte = corrupt.len() - CHECKSUM_LEN - 1;
         corrupt[last_payload_byte] ^= 0x01;
-        let err = ServerlessManifest::decode(&corrupt).expect_err("checksum catches corruption");
-        assert!(err.to_string().contains("checksum mismatch"), "{err}");
-    }
+        assert!(ServerlessManifest::decode(&corrupt).unwrap_err().to_string().contains("checksum mismatch"));
 
-    #[test]
-    fn boot_index_round_trips_and_preserves_coldstart_order() {
-        let plan = ServerlessFilePlan::new("/tmp/reddb", "db", 9);
-        let index = ServerlessBootIndex::from_plan(&plan);
+        let mut trailing = ServerlessManifest::new("tenant/db", 11).encode();
+        trailing.truncate(trailing.len() - CHECKSUM_LEN);
+        trailing.push(0xAA);
+        let c = crc32(&trailing);
+        put_u32(&mut trailing, c);
+        assert!(ServerlessManifest::decode(&trailing).unwrap_err().to_string().contains("trailing bytes"));
 
-        assert_eq!(
-            index.required_first(),
-            vec![
-                PathBuf::from("manifest.redpack"),
-                PathBuf::from("boot-index.redpack"),
-                PathBuf::from("extent-index.redpack"),
-                PathBuf::from("hot-snapshot.redpack"),
-                PathBuf::from("wal-tail.redpack"),
-            ]
-        );
-        assert_eq!(
-            index.lazy_after_open(),
-            vec![
-                PathBuf::from("collection-data.redpack"),
-                PathBuf::from("secondary-index.redpack"),
-                PathBuf::from("cold-archive.redpack"),
-            ]
-        );
-
-        let decoded = ServerlessBootIndex::decode(&index.encode()).expect("decode boot index");
-        assert_eq!(decoded, index);
-    }
-
-    #[test]
-    fn collection_data_extent_ref_uses_canonical_pack_path() {
-        let plan = ServerlessFilePlan::new("/tmp/reddb", "db", 9);
-        let payload = b"collection snapshot bytes";
-        let extent = plan
-            .collection_data_extent_ref("events", 12, payload, true)
-            .expect("extent ref");
-
-        assert_eq!(extent.collection, "events");
-        assert_eq!(
-            extent.relative_path,
-            PathBuf::from("collection-data.redpack")
-        );
-        assert_eq!(extent.offset, 12);
-        assert_eq!(extent.bytes, payload.len() as u64);
-        assert!(extent.hot);
-    }
-
-    #[test]
-    fn manifest_rejects_trailing_payload_bytes() {
-        let manifest = ServerlessManifest::new("tenant/db", 11);
-        let mut encoded = manifest.encode();
-        encoded.truncate(encoded.len() - CHECKSUM_LEN);
-        encoded.push(0xAA);
-        let checksum = crc32(&encoded);
-        put_u32(&mut encoded, checksum);
-
-        let err = ServerlessManifest::decode(&encoded).expect_err("trailing bytes rejected");
-        assert!(err.to_string().contains("trailing bytes"), "{err}");
-    }
-
-    #[test]
-    fn generation_pointer_round_trips_and_points_to_immutable_manifest() {
         let plan = ServerlessFilePlan::new("/tmp/reddb", "tenant/db", 19);
-        let mut manifest = ServerlessManifest::new("tenant/db", 19);
-        manifest.push(ServerlessManifestEntry::from_bytes(
-            ServerlessPackKind::HotSnapshot,
-            "hot-snapshot.redpack",
-            b"snapshot",
-        ));
-
-        let pointer = ServerlessGenerationPointer::from_manifest(&plan, &manifest);
+        let mut m19 = ServerlessManifest::new("tenant/db", 19);
+        m19.push(ServerlessManifestEntry::from_bytes(ServerlessPackKind::HotSnapshot, "hot-snapshot.redpack", b"snapshot"));
+        let pointer = ServerlessGenerationPointer::from_manifest(&plan, &m19);
         assert_eq!(pointer.generation, 19);
-        assert_eq!(
-            pointer.manifest_relative_path,
-            PathBuf::from("g00000000000000000019/manifest.redpack")
-        );
+        assert_eq!(pointer.manifest_relative_path, PathBuf::from("g00000000000000000019/manifest.redpack"));
         assert!(!pointer.manifest_content_hash.is_zero());
-
-        let decoded =
-            ServerlessGenerationPointer::decode(&pointer.encode()).expect("decode pointer");
-        assert_eq!(decoded, pointer);
+        assert_eq!(ServerlessGenerationPointer::decode(&pointer.encode()).expect("decode pointer"), pointer);
     }
 
     #[test]
-    fn extent_index_finds_key_ranges_and_hot_prefetch_paths() {
-        let mut index = ServerlessExtentIndex::new(21);
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"a".to_vec(),
-                b"m".to_vec(),
-                "orders-000.redpack",
-                0,
-                b"orders-a-m",
-                true,
-            )
-            .expect("extent"),
-        );
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"m".to_vec(),
-                b"z".to_vec(),
-                "orders-001.redpack",
-                0,
-                b"orders-m-z",
-                false,
-            )
-            .expect("extent"),
-        );
-
+    fn extent_and_secondary_indexes_build_key_range_hot_and_collection_plans() {
+        let index = idx(21, vec![
+            ext("orders", b"a", b"m", "orders-000.redpack", 0, b"orders-a-m", true),
+            ext("orders", b"m", b"z", "orders-001.redpack", 0, b"orders-m-z", false),
+        ]);
         let matches = index.extents_for_key("orders", b"b");
         assert_eq!(matches.len(), 1);
-        assert_eq!(
-            matches[0].relative_path,
-            PathBuf::from("orders-000.redpack")
-        );
-        assert_eq!(
-            index.hot_prefetch_paths(),
-            vec![PathBuf::from("orders-000.redpack")]
-        );
+        assert_eq!(matches[0].relative_path, PathBuf::from("orders-000.redpack"));
+        assert_eq!(index.hot_prefetch_paths(), vec![PathBuf::from("orders-000.redpack")]);
+        assert_eq!(ServerlessExtentIndex::decode(&index.encode()).expect("decode extent index"), index);
 
-        let decoded = ServerlessExtentIndex::decode(&index.encode()).expect("decode extent index");
-        assert_eq!(decoded, index);
-    }
-
-    #[test]
-    fn hydration_plan_uses_only_matching_extents() {
-        let mut index = ServerlessExtentIndex::new(22);
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"a".to_vec(),
-                b"m".to_vec(),
-                "orders-000.redpack",
-                64,
-                b"orders-a-m",
-                true,
-            )
-            .expect("extent"),
-        );
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"m".to_vec(),
-                b"z".to_vec(),
-                "orders-001.redpack",
-                128,
-                b"orders-m-z",
-                false,
-            )
-            .expect("extent"),
-        );
-
-        let plan = index.hydration_plan_for_key("orders", b"n");
+        let idx22 = idx(22, vec![
+            ext("orders", b"a", b"m", "orders-000.redpack", 64, b"orders-a-m", true),
+            ext("orders", b"m", b"z", "orders-001.redpack", 128, b"orders-m-z", false),
+        ]);
+        let plan = idx22.hydration_plan_for_key("orders", b"n");
         assert_eq!(plan.requests.len(), 1);
-        assert_eq!(
-            plan.requests[0].relative_path,
-            PathBuf::from("orders-001.redpack")
-        );
-        assert_eq!(plan.requests[0].offset, 128);
-        assert_eq!(plan.total_bytes(), b"orders-m-z".len() as u64);
-
-        let hot = index.hot_hydration_plan();
+        assert_eq!((plan.requests[0].relative_path.as_path(), plan.requests[0].offset, plan.total_bytes()),
+            (Path::new("orders-001.redpack"), 128, b"orders-m-z".len() as u64));
+        let hot = idx22.hot_hydration_plan();
         assert_eq!(hot.requests.len(), 1);
+        assert_eq!(hot.requests[0].relative_path, PathBuf::from("orders-000.redpack"));
+
+        let idx27 = idx(27, vec![
+            ext("orders", b"a", b"f", "orders-000.redpack", 0, b"orders-a-f", true),
+            ext("orders", b"f", b"p", "orders-001.redpack", 64, b"orders-f-p", false),
+            ext("orders", b"p", b"z", "orders-002.redpack", 128, b"orders-p-z", false),
+            ext("users", b"a", b"z", "users-000.redpack", 0, b"users-a-z", false),
+        ]);
+        let rplan = idx27.hydration_plan_for_range("orders", b"e", b"q").expect("range plan");
         assert_eq!(
-            hot.requests[0].relative_path,
-            PathBuf::from("orders-000.redpack")
+            rplan.requests.iter().map(|r| r.relative_path.clone()).collect::<Vec<_>>(),
+            ["orders-000.redpack", "orders-001.redpack", "orders-002.redpack"].map(PathBuf::from)
         );
-    }
+        assert!(idx27.hydration_plan_for_range("orders", b"q", b"e").unwrap_err().to_string().contains("range_start"));
 
-    #[test]
-    fn hydration_plan_for_range_uses_overlapping_extents() {
-        let mut index = ServerlessExtentIndex::new(27);
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"a".to_vec(),
-                b"f".to_vec(),
-                "orders-000.redpack",
-                0,
-                b"orders-a-f",
-                true,
-            )
-            .expect("extent"),
-        );
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"f".to_vec(),
-                b"p".to_vec(),
-                "orders-001.redpack",
-                64,
-                b"orders-f-p",
-                false,
-            )
-            .expect("extent"),
-        );
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"p".to_vec(),
-                b"z".to_vec(),
-                "orders-002.redpack",
-                128,
-                b"orders-p-z",
-                false,
-            )
-            .expect("extent"),
-        );
-        index.push(
-            ServerlessExtentRef::new(
-                "users",
-                b"a".to_vec(),
-                b"z".to_vec(),
-                "users-000.redpack",
-                0,
-                b"users-a-z",
-                false,
-            )
-            .expect("extent"),
-        );
-
-        let plan = index
-            .hydration_plan_for_range("orders", b"e", b"q")
-            .expect("range plan");
-        assert_eq!(plan.requests.len(), 3);
-        assert_eq!(
-            plan.requests
-                .iter()
-                .map(|request| request.relative_path.clone())
-                .collect::<Vec<_>>(),
-            vec![
-                PathBuf::from("orders-000.redpack"),
-                PathBuf::from("orders-001.redpack"),
-                PathBuf::from("orders-002.redpack"),
-            ]
-        );
-
-        let err = index
-            .hydration_plan_for_range("orders", b"q", b"e")
-            .expect_err("invalid range rejected");
-        assert!(err.to_string().contains("range_start"), "{err}");
-    }
-
-    #[test]
-    fn secondary_index_round_trips_and_builds_collection_hydration_plan() {
-        let mut extent_index = ServerlessExtentIndex::new(29);
-        extent_index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"a".to_vec(),
-                b"m".to_vec(),
-                "collection-data.redpack",
-                0,
-                b"orders-left",
-                true,
-            )
-            .expect("orders left"),
-        );
-        extent_index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"m".to_vec(),
-                b"z".to_vec(),
-                "collection-data.redpack",
-                11,
-                b"orders-right",
-                false,
-            )
-            .expect("orders right"),
-        );
-        extent_index.push(
-            ServerlessExtentRef::new(
-                "users",
-                b"a".to_vec(),
-                b"z".to_vec(),
-                "collection-data.redpack",
-                23,
-                b"users",
-                false,
-            )
-            .expect("users"),
-        );
-
-        let secondary = ServerlessSecondaryIndex::from_extent_index(&extent_index);
-        let decoded =
-            ServerlessSecondaryIndex::decode(&secondary.encode()).expect("decode secondary index");
+        let idx29 = idx(29, vec![
+            ext("orders", b"a", b"m", "collection-data.redpack", 0, b"orders-left", true),
+            ext("orders", b"m", b"z", "collection-data.redpack", 11, b"orders-right", false),
+            ext("users", b"a", b"z", "collection-data.redpack", 23, b"users", false),
+        ]);
+        let secondary = ServerlessSecondaryIndex::from_extent_index(&idx29);
+        let decoded = ServerlessSecondaryIndex::decode(&secondary.encode()).expect("decode secondary index");
         assert_eq!(decoded, secondary);
-
         let hydration = decoded.hydration_plan_for_collection("orders");
-        assert_eq!(hydration.generation, 29);
-        assert_eq!(hydration.requests.len(), 2);
-        assert_eq!(hydration.total_bytes(), 23);
+        assert_eq!((hydration.generation, hydration.requests.len(), hydration.total_bytes()), (29, 2, 23));
         assert!(hydration.requests[0].content_hash != ServerlessContentHash::ZERO);
     }
 
     #[test]
-    fn hydrate_local_plan_reads_only_requested_byte_ranges() {
-        let root = temp_root("serverless-hydrate-range");
-        let plan = ServerlessFilePlan::new(&root, "db", 23);
-        let collection_payload = b"aaaabbbbcccc";
-        let mut index = ServerlessExtentIndex::new(23);
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"a".to_vec(),
-                b"m".to_vec(),
-                "collection-data.redpack",
-                4,
-                b"bbbb",
-                true,
-            )
-            .expect("extent"),
-        );
-        plan.publish_core_generation(&index, collection_payload, b"secondary")
-            .expect("publish generation");
-
+    fn hydrate_local_plan_reads_validates_and_prefetches_hot_extents() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = ServerlessFilePlan::new(dir.path(), "db", 23);
+        let index = idx(23, vec![ext("orders", b"a", b"m", "collection-data.redpack", 4, b"bbbb", true)]);
+        plan.publish_core_generation(&index, b"aaaabbbbcccc", b"secondary").unwrap();
         let hydration = index.hydration_plan_for_key("orders", b"b");
-        let hydrated = plan
-            .hydrate_local_plan(&hydration)
-            .expect("hydrate local range");
+        let hydrated = plan.hydrate_local_plan(&hydration).unwrap();
         assert_eq!(hydrated.len(), 1);
-        assert_eq!(hydrated[0].payload, b"bbbb");
-        assert_eq!(hydrated[0].request.offset, 4);
-        assert_eq!(hydrated[0].request.bytes, 4);
+        assert_eq!((hydrated[0].payload.as_slice(), hydrated[0].request.offset, hydrated[0].request.bytes), (&b"bbbb"[..], 4, 4));
 
-        let _ = std::fs::remove_dir_all(root);
+        fs::write(plan.collection_data_path(), b"aaaaBBBBcccc").unwrap();
+        assert!(plan.hydrate_local_plan(&hydration).unwrap_err().to_string().contains("checksum mismatch"));
+        let mut oob = hydration;
+        oob.requests[0].offset = 11;
+        assert!(plan.hydrate_local_plan(&oob).unwrap_err().to_string().contains("exceeds pack"));
+
+        let plan25 = ServerlessFilePlan::new(dir.path(), "db2", 25);
+        let idx25 = idx(25, vec![
+            ext("orders", b"a", b"m", "collection-data.redpack", 0, b"hot!", true),
+            ext("orders", b"m", b"z", "collection-data.redpack", 4, b"cold", false),
+        ]);
+        plan25.publish_core_generation(&idx25, b"hot!cold", b"secondary").unwrap();
+        let hot = plan25.prefetch_hot_extents(&idx25).unwrap();
+        assert_eq!(hot.len(), 1);
+        assert_eq!(hot[0].payload, b"hot!");
     }
 
     #[test]
-    fn hydrate_local_plan_rejects_corrupt_or_out_of_bounds_ranges() {
-        let root = temp_root("serverless-hydrate-corrupt");
-        let plan = ServerlessFilePlan::new(&root, "db", 24);
-        let mut index = ServerlessExtentIndex::new(24);
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"a".to_vec(),
-                b"m".to_vec(),
-                "collection-data.redpack",
-                4,
-                b"bbbb",
-                true,
-            )
-            .expect("extent"),
-        );
-        plan.publish_core_generation(&index, b"aaaabbbbcccc", b"secondary")
-            .expect("publish generation");
-        std::fs::write(plan.collection_data_path(), b"aaaaBBBBcccc").expect("corrupt pack");
+    fn cached_hydration_repairs_corrupt_cache_and_enforces_eviction_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = ServerlessFilePlan::new(dir.path(), "db", 29);
+        let cache = ServerlessLocalCache::new(dir.path().join("cache"), 29);
+        let index = idx(29, vec![
+            ext("orders", b"a", b"m", "collection-data.redpack", 0, b"hot!", true),
+            ext("orders", b"m", b"z", "collection-data.redpack", 4, b"cold", false),
+        ]);
+        plan.publish_core_generation(&index, b"hot!cold", b"secondary").unwrap();
+        let hot_req = index.hydration_plan_for_key("orders", b"b").requests[0].clone();
+        let cold_req = index.hydration_plan_for_key("orders", b"n").requests[0].clone();
+        let prefetched = plan.prefetch_hot_extents_cached(&index, &cache).unwrap();
+        assert_eq!(prefetched.len(), 1);
+        assert_eq!(prefetched[0].payload, b"hot!");
+        assert_eq!(fs::read(cache.path_for_request(&hot_req)).unwrap(), b"hot!");
+        assert!(!cache.path_for_request(&cold_req).exists());
 
-        let hydration = index.hydration_plan_for_key("orders", b"b");
-        let err = plan
-            .hydrate_local_plan(&hydration)
-            .expect_err("corrupt range rejected");
-        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+        // Repair corrupt cache entry from pack.
+        let cache_path = cache.path_for_request(&hot_req);
+        fs::write(&cache_path, b"xxxx").unwrap();
+        let repaired = plan.hydrate_local_request_cached(&hot_req, &cache).unwrap();
+        assert_eq!(repaired.payload, b"hot!");
+        assert_eq!(fs::read(&cache_path).unwrap(), b"hot!");
 
-        let mut out_of_bounds = hydration.clone();
-        out_of_bounds.requests[0].offset = 11;
-        let err = plan
-            .hydrate_local_plan(&out_of_bounds)
-            .expect_err("out of bounds rejected");
-        assert!(err.to_string().contains("exceeds pack"), "{err}");
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn prefetch_hot_extents_hydrates_only_hot_ranges() {
-        let root = temp_root("serverless-hot-prefetch");
-        let plan = ServerlessFilePlan::new(&root, "db", 25);
-        let mut index = ServerlessExtentIndex::new(25);
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"a".to_vec(),
-                b"m".to_vec(),
-                "collection-data.redpack",
-                0,
-                b"hot!",
-                true,
-            )
-            .expect("hot extent"),
-        );
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"m".to_vec(),
-                b"z".to_vec(),
-                "collection-data.redpack",
-                4,
-                b"cold",
-                false,
-            )
-            .expect("cold extent"),
-        );
-        plan.publish_core_generation(&index, b"hot!cold", b"secondary")
-            .expect("publish generation");
-
-        let hydrated = plan.prefetch_hot_extents(&index).expect("prefetch hot");
-        assert_eq!(hydrated.len(), 1);
-        assert_eq!(hydrated[0].payload, b"hot!");
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn prefetch_hot_extents_cached_populates_only_hot_cache_entries() {
-        let root = temp_root("serverless-hot-prefetch-cache");
-        let plan = ServerlessFilePlan::new(&root, "db", 29);
-        let cache = ServerlessLocalCache::new(root.join("cache"), 29);
-        let mut index = ServerlessExtentIndex::new(29);
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"a".to_vec(),
-                b"m".to_vec(),
-                "collection-data.redpack",
-                0,
-                b"hot!",
-                true,
-            )
-            .expect("hot extent"),
-        );
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"m".to_vec(),
-                b"z".to_vec(),
-                "collection-data.redpack",
-                4,
-                b"cold",
-                false,
-            )
-            .expect("cold extent"),
-        );
-        plan.publish_core_generation(&index, b"hot!cold", b"secondary")
-            .expect("publish generation");
-
-        let hot_request = index.hydration_plan_for_key("orders", b"b").requests[0].clone();
-        let cold_request = index.hydration_plan_for_key("orders", b"n").requests[0].clone();
-
-        let hydrated = plan
-            .prefetch_hot_extents_cached(&index, &cache)
-            .expect("prefetch hot into cache");
-        assert_eq!(hydrated.len(), 1);
-        assert_eq!(hydrated[0].payload, b"hot!");
-        assert_eq!(
-            std::fs::read(cache.path_for_request(&hot_request)).expect("read hot cache"),
-            b"hot!"
-        );
-        assert!(
-            !cache.path_for_request(&cold_request).exists(),
-            "cold extent should not be prefetched into cache"
-        );
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn hydrate_local_request_cached_validates_and_repairs_corrupt_cache() {
-        let root = temp_root("serverless-hydrate-cache");
-        let plan = ServerlessFilePlan::new(&root, "db", 26);
-        let cache = ServerlessLocalCache::new(root.join("cache"), 26);
-        let mut index = ServerlessExtentIndex::new(26);
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"a".to_vec(),
-                b"z".to_vec(),
-                "collection-data.redpack",
-                4,
-                b"bbbb",
-                true,
-            )
-            .expect("extent"),
-        );
-        plan.publish_core_generation(&index, b"aaaabbbbcccc", b"secondary")
-            .expect("publish generation");
-        let request = index.hydration_plan_for_key("orders", b"m").requests[0].clone();
-
-        let first = plan
-            .hydrate_local_request_cached(&request, &cache)
-            .expect("hydrate and cache");
-        assert_eq!(first.payload, b"bbbb");
-        let cache_path = cache.path_for_request(&request);
-        assert_eq!(std::fs::read(&cache_path).expect("read cache"), b"bbbb");
-
-        std::fs::write(&cache_path, b"xxxx").expect("corrupt cache");
-        let repaired = plan
-            .hydrate_local_request_cached(&request, &cache)
-            .expect("repair corrupt cache from pack");
-        assert_eq!(repaired.payload, b"bbbb");
-        assert_eq!(
-            std::fs::read(&cache_path).expect("read repaired cache"),
-            b"bbbb"
-        );
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn hydrate_local_plan_cached_populates_multiple_range_entries() {
-        let root = temp_root("serverless-hydrate-plan-cache");
-        let plan = ServerlessFilePlan::new(&root, "db", 28);
-        let cache = ServerlessLocalCache::new(root.join("cache"), 28);
-        let mut index = ServerlessExtentIndex::new(28);
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"a".to_vec(),
-                b"m".to_vec(),
-                "collection-data.redpack",
-                0,
-                b"left",
-                true,
-            )
-            .expect("left extent"),
-        );
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"m".to_vec(),
-                b"z".to_vec(),
-                "collection-data.redpack",
-                4,
-                b"right",
-                false,
-            )
-            .expect("right extent"),
-        );
-        plan.publish_core_generation(&index, b"leftright", b"secondary")
-            .expect("publish generation");
-
-        let hydration = index
-            .hydration_plan_for_range("orders", b"b", b"y")
-            .expect("range hydration plan");
-        let hydrated = plan
-            .hydrate_local_plan_cached(&hydration, &cache)
-            .expect("hydrate cached plan");
-        assert_eq!(hydrated.len(), 2);
-        assert_eq!(hydrated[0].payload, b"left");
-        assert_eq!(hydrated[1].payload, b"right");
-        for range in hydrated {
-            assert!(cache.path_for_request(&range.request).exists());
+        // Multi-range cached hydration + budget enforcement.
+        let plan28 = ServerlessFilePlan::new(dir.path(), "db28", 28);
+        let cache28 = ServerlessLocalCache::new(dir.path().join("cache28"), 28);
+        let idx28 = idx(28, vec![
+            ext("orders", b"a", b"m", "collection-data.redpack", 0, b"left", true),
+            ext("orders", b"m", b"z", "collection-data.redpack", 4, b"right", false),
+        ]);
+        plan28.publish_core_generation(&idx28, b"leftright", b"secondary").unwrap();
+        let h28 = idx28.hydration_plan_for_range("orders", b"b", b"y").unwrap();
+        let res28 = plan28.hydrate_local_plan_cached(&h28, &cache28).unwrap();
+        assert_eq!((res28.len(), res28[0].payload.as_slice(), res28[1].payload.as_slice()), (2, &b"left"[..], &b"right"[..]));
+        for r in res28 {
+            assert!(cache28.path_for_request(&r.request).exists());
         }
 
-        let _ = std::fs::remove_dir_all(root);
+        let budgeted = ServerlessFilePlan::new(dir.path(), "db-budget", 29)
+            .with_cache_policy(ServerlessCachePolicy { max_hot_bytes: 5, ..ServerlessCachePolicy::default() });
+        let bcache = ServerlessLocalCache::new(dir.path().join("bcache"), 29);
+        let bidx = idx(29, vec![
+            ext("orders", b"a", b"m", "collection-data.redpack", 0, b"left", true),
+            ext("orders", b"m", b"z", "collection-data.redpack", 4, b"right", true),
+        ]);
+        budgeted.publish_core_generation(&bidx, b"leftright", b"secondary").unwrap();
+        let bh = bidx.hydration_plan_for_range("orders", b"a", b"z").unwrap();
+        let bres = budgeted.hydrate_local_plan_cached(&bh, &bcache).unwrap();
+        assert_eq!((bres.len(), bres[0].payload.as_slice(), bres[1].payload.as_slice()), (2, &b"left"[..], &b"right"[..]));
+        let cached_bytes: u64 = bcache.cached_entries().unwrap().iter().map(|e| e.bytes).sum();
+        assert!(cached_bytes <= 5, "got {cached_bytes}");
+
+        let evict = ServerlessCacheEvictionPlan::plan(
+            &[
+                ServerlessCacheEntry::new("cold-old.redpack", 100, false, 10),
+                ServerlessCacheEntry::new("hot-old.redpack", 100, true, 1),
+                ServerlessCacheEntry::new("cold-new.redpack", 100, false, 20),
+            ],
+            150,
+        );
+        assert_eq!(evict.evict, [PathBuf::from("cold-old.redpack"), PathBuf::from("cold-new.redpack")]);
+        assert_eq!(evict.bytes_after_eviction, 100);
     }
 
     #[test]
-    fn cached_hydration_enforces_max_hot_bytes_after_writes() {
-        let root = temp_root("serverless-hydrate-cache-budget");
-        let plan =
-            ServerlessFilePlan::new(&root, "db", 29).with_cache_policy(ServerlessCachePolicy {
-                max_hot_bytes: 5,
-                ..ServerlessCachePolicy::default()
-            });
-        let cache = ServerlessLocalCache::new(root.join("cache"), 29);
-        let mut index = ServerlessExtentIndex::new(29);
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"a".to_vec(),
-                b"m".to_vec(),
-                "collection-data.redpack",
-                0,
-                b"left",
-                true,
-            )
-            .expect("left extent"),
-        );
-        index.push(
-            ServerlessExtentRef::new(
-                "orders",
-                b"m".to_vec(),
-                b"z".to_vec(),
-                "collection-data.redpack",
-                4,
-                b"right",
-                true,
-            )
-            .expect("right extent"),
-        );
-        plan.publish_core_generation(&index, b"leftright", b"secondary")
-            .expect("publish generation");
+    fn disk_roundtrips_and_publish_core_generation_validate_packs() {
+        let dir = tempfile::tempdir().unwrap();
+        let p5 = ServerlessFilePlan::new(dir.path(), "db5", 5);
+        let ei = idx(5, vec![ext("events", b"2026-01", b"2026-02", "events-2026-01.redpack", 128, b"payload", true)]);
+        ei.write_to_path(p5.extent_index_path()).unwrap();
+        assert_eq!(ServerlessExtentIndex::read_from_path(p5.extent_index_path()).unwrap(), ei);
 
-        let hydration = index
-            .hydration_plan_for_range("orders", b"a", b"z")
-            .expect("range hydration plan");
-        let hydrated = plan
-            .hydrate_local_plan_cached(&hydration, &cache)
-            .expect("hydrate cached plan");
-        assert_eq!(hydrated.len(), 2);
-        assert_eq!(hydrated[0].payload, b"left");
-        assert_eq!(hydrated[1].payload, b"right");
+        let p1 = ServerlessFilePlan::new(dir.path(), "db1", 1);
+        let mut m = ServerlessManifest::new("db1", 1);
+        m.push(ServerlessManifestEntry::new(ServerlessPackKind::Manifest, "manifest.redpack", 128, 0xCAFE_BABE));
+        m.write_to_path(p1.manifest_path()).unwrap();
+        let bi = ServerlessBootIndex::from_plan(&p1);
+        bi.write_to_path(p1.boot_index_path()).unwrap();
+        assert_eq!(ServerlessManifest::read_from_path(p1.manifest_path()).unwrap(), m);
+        assert_eq!(ServerlessBootIndex::read_from_path(p1.boot_index_path()).unwrap(), bi);
 
-        let entries = cache.cached_entries().expect("cache entries");
-        let cached_bytes: u64 = entries.iter().map(|entry| entry.bytes).sum();
-        assert!(
-            cached_bytes <= 5,
-            "cache should stay within max_hot_bytes, got {cached_bytes}"
-        );
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn cache_eviction_prefers_cold_old_entries() {
-        let entries = vec![
-            ServerlessCacheEntry::new("cold-old.redpack", 100, false, 10),
-            ServerlessCacheEntry::new("hot-old.redpack", 100, true, 1),
-            ServerlessCacheEntry::new("cold-new.redpack", 100, false, 20),
-        ];
-
-        let plan = ServerlessCacheEvictionPlan::plan(&entries, 150);
-        assert_eq!(
-            plan.evict,
-            vec![
-                PathBuf::from("cold-old.redpack"),
-                PathBuf::from("cold-new.redpack"),
-            ]
-        );
-        assert_eq!(plan.bytes_after_eviction, 100);
-    }
-
-    #[test]
-    fn extent_index_writes_and_reads_from_disk() {
-        let root = temp_root("serverless-extent-index");
-        let plan = ServerlessFilePlan::new(&root, "db", 5);
-        let mut index = ServerlessExtentIndex::new(5);
-        index.push(
-            ServerlessExtentRef::new(
-                "events",
-                b"2026-01".to_vec(),
-                b"2026-02".to_vec(),
-                "events-2026-01.redpack",
-                128,
-                b"payload",
-                true,
-            )
-            .expect("extent"),
-        );
-
-        index
-            .write_to_path(plan.extent_index_path())
-            .expect("write extent index");
-        assert_eq!(
-            ServerlessExtentIndex::read_from_path(plan.extent_index_path())
-                .expect("read extent index"),
-            index
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn manifest_and_boot_index_write_and_read_from_disk() {
-        let root = temp_root("serverless-manifest");
-        let plan = ServerlessFilePlan::new(&root, "db", 1);
-
-        let mut manifest = ServerlessManifest::new("db", 1);
-        manifest.push(ServerlessManifestEntry::new(
-            ServerlessPackKind::Manifest,
-            "manifest.redpack",
-            128,
-            0xCAFE_BABE,
-        ));
-        manifest
-            .write_to_path(plan.manifest_path())
-            .expect("write manifest");
-
-        let boot_index = ServerlessBootIndex::from_plan(&plan);
-        boot_index
-            .write_to_path(plan.boot_index_path())
-            .expect("write boot index");
-
-        assert_eq!(
-            ServerlessManifest::read_from_path(plan.manifest_path()).expect("read manifest"),
-            manifest
-        );
-        assert_eq!(
-            ServerlessBootIndex::read_from_path(plan.boot_index_path()).expect("read boot index"),
-            boot_index
-        );
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn publish_core_generation_writes_required_packs_before_current_pointer() {
-        let root = temp_root("serverless-publish-core");
-        let plan = ServerlessFilePlan::new(&root, "db", 12);
-        let mut extent_index = ServerlessExtentIndex::new(12);
-        extent_index.push(
-            ServerlessExtentRef::new(
-                "events",
-                b"a".to_vec(),
-                b"z".to_vec(),
-                "collection-data.redpack",
-                0,
-                b"collection-bytes",
-                true,
-            )
-            .expect("extent"),
-        );
-
-        let pointer = plan
-            .publish_core_generation(&extent_index, b"collection-bytes", b"secondary-bytes")
-            .expect("publish core generation");
-        assert_eq!(pointer.generation, 12);
-        assert_eq!(plan.read_current_pointer().expect("read current"), pointer);
-        assert_eq!(
-            plan.read_current_pointer_verified()
-                .expect("read verified current"),
-            pointer
-        );
-        assert!(plan.boot_index_path().exists());
-        assert!(plan.extent_index_path().exists());
-        assert!(plan.collection_data_path().exists());
-        assert!(plan.secondary_index_path().exists());
-
-        let manifest =
-            ServerlessManifest::read_from_path(plan.manifest_path()).expect("read manifest");
-        plan.validate_complete_generation(&manifest)
-            .expect("complete generation validates");
-        assert!(manifest
-            .entries
-            .iter()
-            .any(|entry| entry.kind == ServerlessPackKind::ExtentIndex));
-        assert!(manifest
-            .entries
-            .iter()
-            .any(|entry| entry.kind == ServerlessPackKind::CollectionData));
-        assert!(manifest
-            .entries
-            .iter()
-            .any(|entry| entry.kind == ServerlessPackKind::SecondaryIndex));
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn verified_current_pointer_rejects_missing_or_corrupt_generation() {
-        let root = temp_root("serverless-current-verified");
-        let plan = ServerlessFilePlan::new(&root, "db", 14);
-        let mut extent_index = ServerlessExtentIndex::new(14);
-        extent_index.push(
-            ServerlessExtentRef::new(
-                "events",
-                b"a".to_vec(),
-                b"z".to_vec(),
-                "collection-data.redpack",
-                0,
-                b"collection-bytes",
-                true,
-            )
-            .expect("extent"),
-        );
-        let pointer = plan
-            .publish_core_generation(&extent_index, b"collection-bytes", b"secondary-bytes")
-            .expect("publish complete generation");
-        assert_eq!(
-            plan.read_current_pointer_verified()
-                .expect("verified pointer before corruption"),
-            pointer
-        );
-
-        std::fs::remove_file(plan.collection_data_path()).expect("remove required pack");
-        let err = plan
-            .read_current_pointer_verified()
-            .expect_err("verified pointer must reject missing required pack");
-        // Assert the error *kind*, not the OS message: the prose is
-        // platform-specific (POSIX says "No such file or directory",
-        // Windows says "The system cannot find the file specified") and
-        // localised. The kind is the thing the caller actually branches on.
-        assert!(
-            matches!(&err, RdbFileError::Io(io) if io.kind() == std::io::ErrorKind::NotFound),
-            "{err}"
-        );
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn verified_current_pointer_rejects_manifest_hash_mismatch() {
-        let root = temp_root("serverless-current-manifest-hash");
-        let plan = ServerlessFilePlan::new(&root, "db", 15);
-        let mut extent_index = ServerlessExtentIndex::new(15);
-        extent_index.push(
-            ServerlessExtentRef::new(
-                "events",
-                b"a".to_vec(),
-                b"z".to_vec(),
-                "collection-data.redpack",
-                0,
-                b"collection-bytes",
-                true,
-            )
-            .expect("extent"),
-        );
-        plan.publish_core_generation(&extent_index, b"collection-bytes", b"secondary-bytes")
-            .expect("publish complete generation");
-
-        std::fs::write(plan.manifest_path(), b"corrupt-manifest").expect("corrupt manifest");
-        let err = plan
-            .read_current_pointer_verified()
-            .expect_err("verified pointer must reject manifest hash mismatch");
-        assert!(
-            err.to_string().contains("manifest")
-                && (err.to_string().contains("bytes")
-                    || err.to_string().contains("checksum")
-                    || err.to_string().contains("hash")),
-            "{err}"
-        );
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn publish_pointer_rejects_incomplete_or_corrupt_generation() {
-        let root = temp_root("serverless-publish-rejects");
-        let plan = ServerlessFilePlan::new(&root, "db", 13);
-        let mut manifest = ServerlessManifest::new("db", 13);
-        manifest.push(ServerlessManifestEntry::from_bytes(
-            ServerlessPackKind::BootIndex,
-            "boot-index.redpack",
-            b"boot",
-        ));
-        manifest
-            .write_to_path(plan.manifest_path())
-            .expect("write incomplete manifest");
-
-        let err = plan
-            .publish_generation_pointer(&manifest)
-            .expect_err("incomplete generation rejected");
-        assert!(err.to_string().contains("missing required"), "{err}");
-        assert!(!plan.current_pointer_path().exists());
-
-        let mut extent_index = ServerlessExtentIndex::new(13);
-        extent_index.push(
-            ServerlessExtentRef::new(
-                "events",
-                b"a".to_vec(),
-                b"z".to_vec(),
-                "collection-data.redpack",
-                0,
-                b"collection-bytes",
-                true,
-            )
-            .expect("extent"),
-        );
-        plan.publish_core_generation(&extent_index, b"collection-bytes", b"secondary-bytes")
-            .expect("publish complete generation");
-        std::fs::write(plan.collection_data_path(), b"collection-ByTes")
-            .expect("corrupt collection pack");
-        let manifest =
-            ServerlessManifest::read_from_path(plan.manifest_path()).expect("read manifest");
-        let err = plan
-            .publish_generation_pointer(&manifest)
-            .expect_err("corrupt generation rejected");
-        assert!(err.to_string().contains("checksum mismatch"), "{err}");
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn incomplete_generation_publish_preserves_existing_current_pointer() {
-        let root = temp_root("serverless-current-preserved");
-        let first = ServerlessFilePlan::new(&root, "db", 1);
-        let mut first_index = ServerlessExtentIndex::new(1);
-        first_index.push(
-            ServerlessExtentRef::new(
-                "events",
-                b"a".to_vec(),
-                b"z".to_vec(),
-                "collection-data.redpack",
-                0,
-                b"first",
-                true,
-            )
-            .expect("extent"),
-        );
-        let first_pointer = first
-            .publish_core_generation(&first_index, b"first", b"secondary")
-            .expect("publish first generation");
-
-        let second = ServerlessFilePlan::new(&root, "db", 2);
-        let mut incomplete = ServerlessManifest::new("db", 2);
-        incomplete.push(ServerlessManifestEntry::from_bytes(
-            ServerlessPackKind::BootIndex,
-            "boot-index.redpack",
-            b"boot",
-        ));
-        incomplete
-            .write_to_path(second.manifest_path())
-            .expect("write incomplete manifest");
-        let err = second
-            .publish_generation_pointer(&incomplete)
-            .expect_err("incomplete generation rejected");
-        assert!(err.to_string().contains("missing required"), "{err}");
-
-        assert_eq!(
-            first.read_current_pointer().expect("read current"),
-            first_pointer
-        );
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn file_plan_derives_cache_generation_and_hot_boot_paths() {
-        let plan = ServerlessFilePlan::for_data_path("/tmp/reddb/main.rdb", 41);
-        assert_eq!(plan.root, PathBuf::from("/tmp/reddb/main.serverless"));
-        assert_eq!(plan.namespace, "main");
-
-        let next = plan
-            .for_generation(42)
-            .with_cache_policy(ServerlessCachePolicy {
-                keep_boot_index_local: true,
-                keep_hot_snapshot_local: true,
-                max_hot_bytes: 4096,
-            });
-        assert_eq!(next.root, plan.root);
-        assert_eq!(next.namespace, plan.namespace);
-        assert_eq!(next.generation, 42);
-
-        let cache = next.local_cache();
-        assert_eq!(
-            cache.root,
-            PathBuf::from("/tmp/reddb/main.serverless/main/cache")
-        );
-        assert_eq!(cache.generation, 42);
-
-        let hot = ServerlessBootPlan::hot(&next);
-        assert_eq!(
-            hot.required_first,
-            vec![
-                next.boot_index_path(),
-                next.hot_snapshot_path(),
-                next.wal_tail_path(),
-            ]
-        );
-        assert_eq!(
-            hot.lazy_after_open,
-            vec![
-                next.manifest_path(),
-                next.collection_data_path(),
-                next.secondary_index_path(),
-            ]
-        );
-    }
-
-    #[test]
-    fn publish_generation_pointer_rejects_manifest_identity_mismatch() {
-        let root = temp_root("serverless-pointer-identity");
-        let plan = ServerlessFilePlan::new(&root, "db", 10);
-
-        let wrong_namespace = ServerlessManifest::new("other", 10);
-        let err = plan
-            .publish_generation_pointer(&wrong_namespace)
-            .expect_err("namespace mismatch rejected before publish");
-        assert!(err.to_string().contains("namespace"), "{err}");
-
-        let wrong_generation = ServerlessManifest::new("db", 11);
-        let err = plan
-            .publish_generation_pointer(&wrong_generation)
-            .expect_err("generation mismatch rejected before publish");
-        assert!(err.to_string().contains("generation"), "{err}");
-
-        assert!(!plan.current_pointer_path().exists());
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn verified_current_pointer_rejects_pointer_shape_and_manifest_identity() {
-        let root = temp_root("serverless-current-pointer-shape");
-        let plan = ServerlessFilePlan::new(&root, "db", 10);
-        let manifest = ServerlessManifest::new("db", 10);
-        let manifest_bytes = manifest.encode();
-
-        let namespace_mismatch = ServerlessGenerationPointer {
-            namespace: "other".to_string(),
-            generation: 10,
-            manifest_relative_path: PathBuf::from("g00000000000000000010/manifest.redpack"),
-            manifest_bytes: manifest_bytes.len() as u64,
-            manifest_checksum: crc32(&manifest_bytes),
-            manifest_content_hash: ServerlessContentHash::from_bytes(&manifest_bytes),
-        };
-        namespace_mismatch
-            .write_to_path(plan.current_pointer_path())
-            .expect("write namespace mismatch pointer");
-        let err = plan
-            .read_current_pointer_verified()
-            .expect_err("pointer namespace mismatch rejected");
-        assert!(err.to_string().contains("namespace"), "{err}");
-
-        let path_mismatch = ServerlessGenerationPointer {
-            namespace: "db".to_string(),
-            generation: 10,
-            manifest_relative_path: PathBuf::from("g00000000000000000010/boot-index.redpack"),
-            manifest_bytes: manifest_bytes.len() as u64,
-            manifest_checksum: crc32(&manifest_bytes),
-            manifest_content_hash: ServerlessContentHash::from_bytes(&manifest_bytes),
-        };
-        path_mismatch
-            .write_to_path(plan.current_pointer_path())
-            .expect("write path mismatch pointer");
-        let err = plan
-            .read_current_pointer_verified()
-            .expect_err("pointer manifest path mismatch rejected");
-        assert!(err.to_string().contains("manifest path"), "{err}");
-
-        let wrong_manifest_namespace = ServerlessManifest::new("other", 10);
-        wrong_manifest_namespace
-            .write_to_path(plan.manifest_path())
-            .expect("write namespace mismatched manifest");
-        let pointer = ServerlessGenerationPointer::from_manifest(&plan, &wrong_manifest_namespace);
-        pointer
-            .write_to_path(plan.current_pointer_path())
-            .expect("write pointer");
-        let err = plan
-            .read_current_pointer_verified()
-            .expect_err("manifest namespace mismatch rejected");
-        assert!(err.to_string().contains("manifest namespace"), "{err}");
-
-        let wrong_generation_manifest = ServerlessManifest::new("db", 11);
-        let wrong_generation_bytes = wrong_generation_manifest.encode();
-        std::fs::write(plan.manifest_path(), &wrong_generation_bytes).expect("write manifest");
-        let generation_mismatch = ServerlessGenerationPointer {
-            namespace: "db".to_string(),
-            generation: 10,
-            manifest_relative_path: PathBuf::from("g00000000000000000010/manifest.redpack"),
-            manifest_bytes: wrong_generation_bytes.len() as u64,
-            manifest_checksum: crc32(&wrong_generation_bytes),
-            manifest_content_hash: ServerlessContentHash::from_bytes(&wrong_generation_bytes),
-        };
-        generation_mismatch
-            .write_to_path(plan.current_pointer_path())
-            .expect("write generation mismatch pointer");
-        let err = plan
-            .read_current_pointer_verified()
-            .expect_err("manifest generation mismatch rejected");
-        assert!(err.to_string().contains("manifest generation"), "{err}");
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn validate_complete_generation_rejects_pack_and_manifest_metadata_mismatch() {
-        let root = temp_root("serverless-validate-metadata");
-        let plan = ServerlessFilePlan::new(&root, "db", 16);
-        let mut extent_index = ServerlessExtentIndex::new(16);
-        extent_index.push(
-            ServerlessExtentRef::new(
-                "events",
-                b"a".to_vec(),
-                b"z".to_vec(),
-                "collection-data.redpack",
-                0,
-                b"collection-bytes",
-                true,
-            )
-            .expect("extent"),
-        );
-        plan.publish_core_generation(&extent_index, b"collection-bytes", b"secondary-bytes")
-            .expect("publish complete generation");
-        let manifest =
-            ServerlessManifest::read_from_path(plan.manifest_path()).expect("read manifest");
+        let (_d12, p12, ptr12) = single_published(12);
+        assert_eq!(ptr12.generation, 12);
+        assert_eq!(p12.read_current_pointer().unwrap(), ptr12);
+        assert_eq!(p12.read_current_pointer_verified().unwrap(), ptr12);
+        for p in [p12.boot_index_path(), p12.extent_index_path(), p12.collection_data_path(), p12.secondary_index_path()] {
+            assert!(p.exists());
+        }
+        let manifest = ServerlessManifest::read_from_path(p12.manifest_path()).unwrap();
+        p12.validate_complete_generation(&manifest).unwrap();
+        for kind in [ServerlessPackKind::ExtentIndex, ServerlessPackKind::CollectionData, ServerlessPackKind::SecondaryIndex] {
+            assert!(manifest.entries.iter().any(|e| e.kind == kind));
+        }
 
         let mut wrong_bytes = manifest.clone();
         wrong_bytes.entries[0].bytes += 1;
-        let err = plan
-            .validate_complete_generation(&wrong_bytes)
-            .expect_err("pack byte length mismatch rejected");
-        assert!(err.to_string().contains("expected"), "{err}");
-
+        assert!(p12.validate_complete_generation(&wrong_bytes).unwrap_err().to_string().contains("expected"));
         let mut wrong_hash = manifest.clone();
         wrong_hash.entries[0].content_hash = ServerlessContentHash([1; CONTENT_HASH_LEN]);
-        let err = plan
-            .validate_complete_generation(&wrong_hash)
-            .expect_err("pack content hash mismatch rejected");
-        assert!(err.to_string().contains("content hash mismatch"), "{err}");
-
-        let mut manifest_mismatch = manifest.clone();
-        manifest_mismatch.namespace = "other".to_string();
-        let err = plan
-            .validate_complete_generation(&manifest_mismatch)
-            .expect_err("manifest-on-disk mismatch rejected");
-        assert!(err.to_string().contains("manifest on disk"), "{err}");
-
-        let _ = std::fs::remove_dir_all(root);
+        assert!(p12.validate_complete_generation(&wrong_hash).unwrap_err().to_string().contains("content hash mismatch"));
+        let mut wrong_ns = manifest;
+        wrong_ns.namespace = "other".to_string();
+        assert!(p12.validate_complete_generation(&wrong_ns).unwrap_err().to_string().contains("manifest on disk"));
     }
 
     #[test]
-    fn writer_lease_json_round_trips_and_preserves_fencing_token() {
+    fn current_pointer_verification_rejects_corruption_incompleteness_and_identity_mismatch() {
+        let (_d14, p14, ptr14) = single_published(14);
+        assert_eq!(p14.read_current_pointer_verified().unwrap(), ptr14);
+        fs::remove_file(p14.collection_data_path()).unwrap();
+        let err = p14.read_current_pointer_verified().unwrap_err();
+        assert!(matches!(&err, RdbFileError::Io(io) if io.kind() == std::io::ErrorKind::NotFound), "{err}");
+
+        let (_d15, p15, _) = single_published(15);
+        fs::write(p15.manifest_path(), b"corrupt-manifest").unwrap();
+        let err = p15.read_current_pointer_verified().unwrap_err().to_string();
+        assert!(err.contains("manifest") && (err.contains("bytes") || err.contains("checksum") || err.contains("hash")), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let p13 = ServerlessFilePlan::new(dir.path(), "db", 13);
+        let mut incomplete = ServerlessManifest::new("db", 13);
+        incomplete.push(ServerlessManifestEntry::from_bytes(ServerlessPackKind::BootIndex, "boot-index.redpack", b"boot"));
+        incomplete.write_to_path(p13.manifest_path()).unwrap();
+        assert!(p13.publish_generation_pointer(&incomplete).unwrap_err().to_string().contains("missing required"));
+        assert!(!p13.current_pointer_path().exists());
+
+        let i13 = idx(13, vec![ext("events", b"a", b"z", "collection-data.redpack", 0, b"collection-bytes", true)]);
+        let first_ptr = p13.publish_core_generation(&i13, b"collection-bytes", b"secondary-bytes").unwrap();
+        fs::write(p13.collection_data_path(), b"collection-ByTes").unwrap();
+        let m13 = ServerlessManifest::read_from_path(p13.manifest_path()).unwrap();
+        assert!(p13.publish_generation_pointer(&m13).unwrap_err().to_string().contains("checksum mismatch"));
+
+        // Incomplete next generation preserves existing pointer.
+        let p14_next = p13.for_generation(14);
+        let mut inc2 = ServerlessManifest::new("db", 14);
+        inc2.push(ServerlessManifestEntry::from_bytes(ServerlessPackKind::BootIndex, "boot-index.redpack", b"boot"));
+        inc2.write_to_path(p14_next.manifest_path()).unwrap();
+        assert!(p14_next.publish_generation_pointer(&inc2).unwrap_err().to_string().contains("missing required"));
+        assert_eq!(p13.read_current_pointer().unwrap(), first_ptr);
+
+        // Identity mismatches before publish and during verified read.
+        let p10 = ServerlessFilePlan::new(dir.path(), "db10", 10);
+        assert!(p10.publish_generation_pointer(&ServerlessManifest::new("other", 10)).unwrap_err().to_string().contains("namespace"));
+        assert!(p10.publish_generation_pointer(&ServerlessManifest::new("db10", 11)).unwrap_err().to_string().contains("generation"));
+        assert!(!p10.current_pointer_path().exists());
+
+        let m10_bytes = ServerlessManifest::new("db10", 10).encode();
+        for (bad_ptr, expected) in [
+            (ptr("other", 10, "g00000000000000000010/manifest.redpack", &m10_bytes), "namespace"),
+            (ptr("db10", 10, "g00000000000000000010/boot-index.redpack", &m10_bytes), "manifest path"),
+        ] {
+            bad_ptr.write_to_path(p10.current_pointer_path()).unwrap();
+            assert!(p10.read_current_pointer_verified().unwrap_err().to_string().contains(expected));
+        }
+
+        let wrong_ns_m = ServerlessManifest::new("other", 10);
+        wrong_ns_m.write_to_path(p10.manifest_path()).unwrap();
+        ServerlessGenerationPointer::from_manifest(&p10, &wrong_ns_m).write_to_path(p10.current_pointer_path()).unwrap();
+        assert!(p10.read_current_pointer_verified().unwrap_err().to_string().contains("manifest namespace"));
+
+        let wrong_gen_bytes = ServerlessManifest::new("db10", 11).encode();
+        fs::write(p10.manifest_path(), &wrong_gen_bytes).unwrap();
+        ptr("db10", 10, "g00000000000000000010/manifest.redpack", &wrong_gen_bytes)
+            .write_to_path(p10.current_pointer_path())
+            .unwrap();
+        assert!(p10.read_current_pointer_verified().unwrap_err().to_string().contains("manifest generation"));
+    }
+
+    #[test]
+    fn file_plan_derives_cache_generation_hot_boot_and_writer_lease_contracts() {
+        let plan = ServerlessFilePlan::for_data_path("/tmp/reddb/main.rdb", 41);
+        assert_eq!((plan.root.as_path(), plan.namespace.as_str()), (Path::new("/tmp/reddb/main.serverless"), "main"));
+
+        let next = plan.for_generation(42).with_cache_policy(ServerlessCachePolicy {
+            keep_boot_index_local: true,
+            keep_hot_snapshot_local: true,
+            max_hot_bytes: 4096,
+        });
+        assert_eq!((&next.root, &next.namespace, next.generation), (&plan.root, &plan.namespace, 42));
+        let cache = next.local_cache();
+        assert_eq!((cache.root.as_path(), cache.generation), (Path::new("/tmp/reddb/main.serverless/main/cache"), 42));
+
+        let hot = ServerlessBootPlan::hot(&next);
+        assert_eq!(hot.required_first, vec![next.boot_index_path(), next.hot_snapshot_path(), next.wal_tail_path()]);
+        assert_eq!(hot.lazy_after_open, vec![next.manifest_path(), next.collection_data_path(), next.secondary_index_path()]);
+
         let lease = ServerlessWriterLease {
             database_key: "main".to_string(),
             holder_id: "writer-a".to_string(),
@@ -1491,75 +783,29 @@ mod tests {
             acquired_at_ms: 100,
             expires_at_ms: 200,
         };
-
-        let decoded = decode_serverless_writer_lease_json(
-            &encode_serverless_writer_lease_json(&lease).expect("encode lease"),
-        )
-        .expect("decode lease");
-
+        let decoded = decode_serverless_writer_lease_json(&encode_serverless_writer_lease_json(&lease).unwrap()).unwrap();
         assert_eq!(decoded, lease);
         assert_eq!(decoded.fencing_token(), (7, 3));
         assert!(!decoded.is_expired(199));
         assert!(decoded.is_expired(200));
         assert!(decoded.fenced_by_term(8));
-    }
 
-    #[test]
-    fn writer_lease_json_decodes_legacy_missing_term_as_base_term() {
-        let decoded = decode_serverless_writer_lease_json(
-            br#"{
-                "database_key": "main",
-                "holder_id": "writer-a",
-                "generation": 3,
-                "acquired_at_ms": 100,
-                "expires_at_ms": 200
-            }"#,
+        let legacy = decode_serverless_writer_lease_json(
+            br#"{"database_key":"main","holder_id":"writer-a","generation":3,"acquired_at_ms":100,"expires_at_ms":200}"#,
         )
-        .expect("decode legacy lease");
+        .unwrap();
+        assert_eq!(legacy.term, SERVERLESS_WRITER_LEASE_DEFAULT_TERM);
 
-        assert_eq!(decoded.term, SERVERLESS_WRITER_LEASE_DEFAULT_TERM);
-    }
-
-    #[test]
-    fn writer_lease_artifact_names_are_deterministic() {
+        assert_eq!(serverless_writer_lease_key("leases/", "main"), "leases/main.lease.json");
         assert_eq!(
-            serverless_writer_lease_key("leases/", "main"),
-            "leases/main.lease.json"
-        );
-        assert_eq!(
-            serverless_writer_lease_temp_path("write", 10, 20, 30)
-                .file_name()
-                .and_then(|name| name.to_str()),
+            serverless_writer_lease_temp_path("write", 10, 20, 30).file_name().and_then(|n| n.to_str()),
             Some("reddb-lease-write-10-20-30.json")
         );
-    }
-
-    #[test]
-    fn writer_lease_temp_file_round_trips_and_cleans_up() {
         let temp = ServerlessWriterLeaseTempFile::with_clock("write", 10, 20, 30);
-        assert_eq!(
-            temp.path().file_name().and_then(|name| name.to_str()),
-            Some("reddb-lease-write-10-20-30.json")
-        );
-
-        temp.write_bytes(b"{\"lease\":true}")
-            .expect("write lease temp");
-        assert_eq!(
-            temp.read_bytes().expect("read lease temp"),
-            b"{\"lease\":true}"
-        );
-        temp.cleanup().expect("cleanup lease temp");
+        assert_eq!(temp.path().file_name().and_then(|n| n.to_str()), Some("reddb-lease-write-10-20-30.json"));
+        temp.write_bytes(b"{\"lease\":true}").unwrap();
+        assert_eq!(temp.read_bytes().unwrap(), b"{\"lease\":true}");
+        temp.cleanup().unwrap();
         assert!(!temp.path().exists());
-    }
-
-    fn temp_root(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "reddb-file-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
     }
 }

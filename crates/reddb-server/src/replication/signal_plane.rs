@@ -279,53 +279,36 @@ pub struct SharedSignalTransport {
 }
 
 impl SharedSignalTransport {
+    fn lock(&self) -> std::sync::MutexGuard<'_, IntraClusterSignalBus> {
+        self.bus.lock().expect("signal transport mutex poisoned")
+    }
+
     pub fn set_limits(&self, limits: SignalPlaneLimits) {
-        self.bus
-            .lock()
-            .expect("signal transport mutex poisoned")
-            .set_limits(limits);
+        self.lock().set_limits(limits);
     }
 
     pub fn set_admitted_members(&self, members: Vec<MemberId>) {
-        self.bus
-            .lock()
-            .expect("signal transport mutex poisoned")
-            .set_admitted_members(members);
+        self.lock().set_admitted_members(members);
     }
 
     pub fn register_endpoint(&self, member: MemberId) {
-        self.bus
-            .lock()
-            .expect("signal transport mutex poisoned")
-            .register_endpoint(member);
+        self.lock().register_endpoint(member);
     }
 
     pub fn unregister_endpoint(&self, member: &MemberId) {
-        self.bus
-            .lock()
-            .expect("signal transport mutex poisoned")
-            .unregister_endpoint(member);
+        self.lock().unregister_endpoint(member);
     }
 
     pub fn send(&self, frame: SignalFrame) -> Result<(), SignalTransportError> {
-        self.bus
-            .lock()
-            .expect("signal transport mutex poisoned")
-            .send(frame)
+        self.lock().send(frame)
     }
 
     pub fn drain(&self, member: MemberId) -> Vec<SignalFrame> {
-        self.bus
-            .lock()
-            .expect("signal transport mutex poisoned")
-            .drain(member)
+        self.lock().drain(member)
     }
 
     pub fn metrics(&self) -> SignalPlaneMetrics {
-        self.bus
-            .lock()
-            .expect("signal transport mutex poisoned")
-            .metrics()
+        self.lock().metrics()
     }
 }
 
@@ -530,21 +513,21 @@ impl SignalPlaneSchedule {
         });
     }
 
-    fn is_dropped(&self, round: u64, from: &MemberId, to: &MemberId) -> bool {
-        self.dropped.contains(&ScheduledLink {
+    fn link(round: u64, from: &MemberId, to: &MemberId) -> ScheduledLink {
+        ScheduledLink {
             round,
             from: from.clone(),
             to: to.clone(),
-        })
+        }
+    }
+
+    fn is_dropped(&self, round: u64, from: &MemberId, to: &MemberId) -> bool {
+        self.dropped.contains(&Self::link(round, from, to))
     }
 
     fn delay(&self, round: u64, from: &MemberId, to: &MemberId) -> u64 {
         self.delays
-            .get(&ScheduledLink {
-                round,
-                from: from.clone(),
-                to: to.clone(),
-            })
+            .get(&Self::link(round, from, to))
             .copied()
             .unwrap_or(0)
     }
@@ -710,14 +693,14 @@ struct PendingSignal {
 mod tests {
     use super::*;
 
-    fn member(id: &str) -> MemberId {
-        id.to_string()
+    fn members(ids: &[&str]) -> Vec<MemberId> {
+        ids.iter().map(|id| (*id).to_string()).collect()
     }
 
     fn liveness(observer: &str, observed: &str) -> SignalPlaneMessage {
         SignalPlaneMessage::LivenessObservation(LivenessObservation {
-            observer: member(observer),
-            observed: member(observed),
+            observer: observer.into(),
+            observed: observed.into(),
             incarnation: 1,
             status: LivenessStatus::Alive,
         })
@@ -726,21 +709,16 @@ mod tests {
     #[test]
     fn message_set_is_closed_over_signal_plane_only() {
         let messages = [
-            SignalPlaneMessage::LivenessObservation(LivenessObservation {
-                observer: member("a"),
-                observed: member("b"),
-                incarnation: 1,
-                status: LivenessStatus::Alive,
-            }),
+            liveness("a", "b"),
             SignalPlaneMessage::MemberHealthInput(MemberHealthInput {
-                member: member("a"),
+                member: "a".into(),
                 error_count: 0,
                 replication_lag_records: 0,
                 read_only: false,
                 self_fenced: false,
             }),
             SignalPlaneMessage::LoadMetricSample(LoadMetricSample {
-                member: member("a"),
+                member: "a".into(),
                 disk_pressure: LoadBucket::Low,
                 cpu_pressure: LoadBucket::Medium,
                 range_hotness: LoadBucket::High,
@@ -748,19 +726,18 @@ mod tests {
                 read_throughput_bucket: 3,
             }),
             SignalPlaneMessage::CatalogVersionHint(CatalogVersionHint {
-                member: member("a"),
+                member: "a".into(),
                 ownership_catalog_version: 7,
                 topology_generation: 8,
                 placement_generation: 9,
             }),
             SignalPlaneMessage::TopologyHint(TopologyHint {
-                member: member("a"),
-                endpoint: "redb://a".to_string(),
-                region: "local".to_string(),
-                failure_domain: "rack-1".to_string(),
+                member: "a".into(),
+                endpoint: "redb://a".into(),
+                region: "local".into(),
+                failure_domain: "rack-1".into(),
             }),
         ];
-
         for message in messages {
             match message {
                 SignalPlaneMessage::LivenessObservation(_)
@@ -772,6 +749,7 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct FakeSignalPlane {
         members: Vec<MemberId>,
         inbox: Vec<ReceivedSignal>,
@@ -781,174 +759,122 @@ mod tests {
         fn set_members(&mut self, members: Vec<MemberId>) {
             self.members = members;
         }
-
         fn publish(&mut self, from: MemberId, message: SignalPlaneMessage) {
-            for member in &self.members {
-                if member != &from {
+            for to in &self.members {
+                if to != &from {
                     self.inbox.push(ReceivedSignal {
                         from: from.clone(),
-                        to: member.clone(),
+                        to: to.clone(),
                         message: message.clone(),
                     });
                 }
             }
         }
-
         fn drain_received(&mut self, member: &MemberId) -> Vec<ReceivedSignal> {
-            let mut drained = Vec::new();
-            self.inbox.retain(|signal| {
-                if &signal.to == member {
-                    drained.push(signal.clone());
-                    false
-                } else {
-                    true
-                }
-            });
+            let (drained, remaining) = std::mem::take(&mut self.inbox)
+                .into_iter()
+                .partition(|s| &s.to == member);
+            self.inbox = remaining;
             drained
         }
     }
 
     #[test]
     fn fake_signal_plane_exercises_the_narrow_trait() {
-        let mut plane = FakeSignalPlane {
-            members: Vec::new(),
-            inbox: Vec::new(),
-        };
-        plane.set_members(vec![member("a"), member("b")]);
-
-        plane.publish(member("a"), liveness("a", "b"));
-
-        assert!(plane.drain_received(&member("a")).is_empty());
-        assert_eq!(plane.drain_received(&member("b")).len(), 1);
+        let mut plane = FakeSignalPlane::default();
+        plane.set_members(members(&["a", "b"]));
+        plane.publish("a".into(), liveness("a", "b"));
+        assert!(plane.drain_received(&"a".to_string()).is_empty());
+        assert_eq!(plane.drain_received(&"b".to_string()).len(), 1);
     }
 
     #[test]
     fn simulated_peers_converge_with_loss_delay_and_temporary_partition() {
-        let mut plane =
-            SimulatedSignalPlane::new(vec![member("a"), member("b"), member("c"), member("d")]);
-        plane
-            .schedule_mut()
-            .drop_delivery(0, member("a"), member("c"));
-        plane
-            .schedule_mut()
-            .delay_delivery(1, member("b"), member("d"), 1);
-        plane
-            .schedule_mut()
-            .partition_between(0, 1, member("a"), member("d"));
+        let mut plane = SimulatedSignalPlane::new(members(&["a", "b", "c", "d"]));
+        plane.schedule_mut().drop_delivery(0, "a".into(), "c".into());
+        plane.schedule_mut().delay_delivery(1, "b".into(), "d".into(), 1);
+        plane.schedule_mut().partition_between(0, 1, "a".into(), "d".into());
 
-        let observation = liveness("a", "b");
-        plane.publish(member("a"), observation.clone());
-
+        let obs = liveness("a", "b");
+        plane.publish("a".into(), obs.clone());
         let bound = 6;
         for _ in 0..bound {
-            if plane.members_with_signal(&observation).len() == 4 {
+            if plane.members_with_signal(&obs).len() == 4 {
                 break;
             }
             plane.advance_round();
         }
-
-        assert_eq!(plane.members_with_signal(&observation).len(), 4);
-        assert!(
-            plane.round() <= bound,
-            "liveness observation did not converge within {bound} rounds"
-        );
+        assert_eq!(plane.members_with_signal(&obs).len(), 4);
+        assert!(plane.round() <= bound);
     }
 
     #[test]
     fn simulated_partition_limits_convergence_to_connected_members() {
-        let mut plane =
-            SimulatedSignalPlane::new(vec![member("a"), member("b"), member("c"), member("d")]);
-        plane
-            .schedule_mut()
-            .partition_between(0, 10, member("c"), member("d"));
-        plane
-            .schedule_mut()
-            .partition_between(0, 10, member("a"), member("d"));
-        plane
-            .schedule_mut()
-            .partition_between(0, 10, member("b"), member("d"));
-
-        let observation = liveness("a", "b");
-        plane.publish(member("a"), observation.clone());
-
+        let mut plane = SimulatedSignalPlane::new(members(&["a", "b", "c", "d"]));
+        for peer in ["a", "b", "c"] {
+            plane.schedule_mut().partition_between(0, 10, peer.into(), "d".into());
+        }
+        let obs = liveness("a", "b");
+        plane.publish("a".into(), obs.clone());
         for _ in 0..4 {
             plane.advance_round();
         }
-
-        assert_eq!(
-            plane.members_with_signal(&observation),
-            vec![member("a"), member("b"), member("c")]
-        );
+        assert_eq!(plane.members_with_signal(&obs), members(&["a", "b", "c"]));
     }
 
     #[test]
     fn secured_transport_rejects_signal_from_unadmitted_peer_before_delivery() {
         let mut bus = IntraClusterSignalBus::new(SignalPlaneLimits::default());
-        bus.set_admitted_members(vec![member("a"), member("b")]);
-        bus.register_endpoint(member("a"));
-        bus.register_endpoint(member("b"));
-
+        bus.set_admitted_members(members(&["a", "b"]));
+        bus.register_endpoint("a".into());
+        bus.register_endpoint("b".into());
         let err = bus
             .send(SignalFrame {
-                authenticated_peer: member("stranger"),
-                from: member("stranger"),
-                to: member("a"),
+                authenticated_peer: "stranger".into(),
+                from: "stranger".into(),
+                to: "a".into(),
                 messages: vec![liveness("stranger", "a")],
             })
             .expect_err("unadmitted sender must be rejected");
-
-        assert_eq!(
-            err,
-            SignalTransportError::SenderNotAdmitted(member("stranger"))
-        );
-        assert_eq!(bus.drain(member("a")).len(), 0);
+        assert_eq!(err, SignalTransportError::SenderNotAdmitted("stranger".into()));
+        assert_eq!(bus.drain("a".into()).len(), 0);
         assert_eq!(bus.metrics().rejected_frames_total, 1);
     }
 
     #[test]
     fn three_node_gossip_converges_over_secured_transport_with_one_member_down() {
         let transport = SharedSignalTransport::default();
-        let limits = SignalPlaneLimits {
-            fanout: 1,
-            max_payload_messages: 2,
-        };
-        let members = vec![member("a"), member("b"), member("c")];
+        let limits = SignalPlaneLimits { fanout: 1, max_payload_messages: 2 };
+        let roster = members(&["a", "b", "c"]);
+        let mut nodes: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|id| {
+                let mut n = TransportSignalPlane::new(id.into(), transport.clone(), limits);
+                n.set_members(roster.clone());
+                n
+            })
+            .collect();
+        transport.unregister_endpoint(&"c".to_string());
 
-        let mut node_a = TransportSignalPlane::new(member("a"), transport.clone(), limits);
-        let mut node_b = TransportSignalPlane::new(member("b"), transport.clone(), limits);
-        let mut node_c = TransportSignalPlane::new(member("c"), transport.clone(), limits);
-
-        node_a.set_members(members.clone());
-        node_b.set_members(members.clone());
-        node_c.set_members(members);
-        transport.unregister_endpoint(&member("c"));
-
-        let observation = SignalPlaneMessage::LivenessObservation(LivenessObservation {
-            observer: member("a"),
-            observed: member("c"),
+        let obs = SignalPlaneMessage::LivenessObservation(LivenessObservation {
+            observer: "a".into(),
+            observed: "c".into(),
             incarnation: 2,
             status: LivenessStatus::Unreachable,
         });
-        node_a.publish(member("a"), observation.clone());
+        nodes[0].publish("a".into(), obs.clone());
 
-        let bound = 6;
-        for _ in 0..bound {
-            node_a.advance_round();
-            node_b.advance_round();
-            node_c.advance_round();
-            if node_a.knows(&observation) && node_b.knows(&observation) {
+        for _ in 0..6 {
+            for node in &mut nodes {
+                node.advance_round();
+            }
+            if nodes[0].knows(&obs) && nodes[1].knows(&obs) {
                 break;
             }
         }
-
-        assert!(node_a.knows(&observation));
-        assert!(node_b.knows(&observation));
-        assert!(!node_c.knows(&observation));
-
-        let metrics = node_a.metrics();
-        assert!(metrics.sent_frames_total > 0);
-        assert!(metrics.sent_messages_total > 0);
-        assert!(metrics.fanout_cap >= 1);
-        assert!(metrics.payload_cap >= 2);
+        assert!(nodes[0].knows(&obs) && nodes[1].knows(&obs) && !nodes[2].knows(&obs));
+        let metrics = nodes[0].metrics();
+        assert!(metrics.sent_frames_total > 0 && metrics.sent_messages_total > 0);
+        assert!(metrics.fanout_cap >= 1 && metrics.payload_cap >= 2);
     }
 }

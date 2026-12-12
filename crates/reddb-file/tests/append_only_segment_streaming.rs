@@ -4,59 +4,49 @@ use reddb_file::{
     AppendOnlySegmentRow, OpenMode, StdVfs, Vfs,
 };
 
-fn read_in_steps(
-    codec: AppendOnlySegmentCodec,
-    rows: &[AppendOnlySegmentRow],
-    file_budget: usize,
-    plain_budget: usize,
-    row_budget: usize,
-) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("segment.raos");
-    let bytes = encode_append_only_segment(codec, rows).unwrap();
-    std::fs::write(&path, &bytes).unwrap();
-    let file = StdVfs.open(&path, OpenMode::read_only()).unwrap();
-    let mut reader = StreamingAppendOnlySegment::new(
-        file,
-        append_only_segment_chunk_checksums(&bytes),
-        1024 * 1024,
-    )
-    .unwrap();
+fn row(key: &[u8], payload: &[u8]) -> AppendOnlySegmentRow {
+    AppendOnlySegmentRow { primary_key: key.to_vec(), payload: payload.to_vec() }
+}
+
+fn open_reader(bytes: &[u8], checksums: Vec<reddb_file::AppendOnlySegmentChunkChecksum>, row_limit: usize) -> (tempfile::TempDir, StreamingAppendOnlySegment<<StdVfs as Vfs>::File>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("segment.raos");
+    std::fs::write(&path, bytes).expect("write segment");
+    let file = StdVfs.open(&path, OpenMode::read_only()).expect("open");
+    let reader = StreamingAppendOnlySegment::new(file, checksums, row_limit).expect("reader");
+    (dir, reader)
+}
+
+fn frame_segment(magic: &[u8], header: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut bytes = magic.to_vec();
+    bytes.extend_from_slice(&u32::try_from(header.len()).expect("header length").to_le_bytes());
+    bytes.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&crc32fast::hash(header).to_le_bytes());
+    bytes.extend_from_slice(&crc32fast::hash(body).to_le_bytes());
+    bytes.extend_from_slice(header);
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+fn read_in_steps(codec: AppendOnlySegmentCodec, rows: &[AppendOnlySegmentRow], file_budget: usize, plain_budget: usize, row_budget: usize) {
+    let bytes = encode_append_only_segment(codec, rows).expect("encode");
+    let (_dir, mut reader) = open_reader(&bytes, append_only_segment_chunk_checksums(&bytes), 1024 * 1024);
     let mut actual = Vec::new();
     for _ in 0..1_000_000 {
-        let progress = reader
-            .step(file_budget, plain_budget, row_budget, |row| {
-                actual.push(row);
-                Ok(())
-            })
-            .unwrap();
-        assert!(progress.file_bytes <= file_budget);
-        assert!(progress.plain_bytes <= plain_budget);
-        assert!(progress.rows <= row_budget);
-        if progress.complete {
+        let p = reader.step(file_budget, plain_budget, row_budget, |r| { actual.push(r); Ok(()) }).expect("step");
+        assert!(p.file_bytes <= file_budget && p.plain_bytes <= plain_budget && p.rows <= row_budget);
+        if p.complete {
             assert_eq!(actual, rows);
             return;
         }
-        assert!(
-            progress.file_bytes > 0 || progress.plain_bytes > 0 || progress.rows > 0,
-            "stream stalled"
-        );
+        assert!(p.file_bytes > 0 || p.plain_bytes > 0 || p.rows > 0, "stream stalled");
     }
     panic!("stream did not complete");
 }
 
 #[test]
 fn incremental_segment_reader_handles_single_byte_ticks() {
-    let rows = vec![
-        AppendOnlySegmentRow {
-            primary_key: vec![1],
-            payload: b"first".to_vec(),
-        },
-        AppendOnlySegmentRow {
-            primary_key: vec![2],
-            payload: b"second".to_vec(),
-        },
-    ];
+    let rows = vec![row(&[1], b"first"), row(&[2], b"second")];
     for codec in [AppendOnlySegmentCodec::None, AppendOnlySegmentCodec::Zstd] {
         read_in_steps(codec, &rows, 1, 1, 1);
     }
@@ -65,7 +55,7 @@ fn incremental_segment_reader_handles_single_byte_ticks() {
 #[test]
 fn incremental_segment_reader_reaches_rows_in_large_compressed_files() {
     let mut random = 0x1234_5678_9abc_def0_u64;
-    let rows = (0_u64..12_000)
+    let rows: Vec<_> = (0_u64..12_000)
         .map(|id| {
             let payload = (0..128)
                 .map(|_| {
@@ -75,85 +65,45 @@ fn incremental_segment_reader_reaches_rows_in_large_compressed_files() {
                     random as u8
                 })
                 .collect();
-            AppendOnlySegmentRow {
-                primary_key: id.to_be_bytes().to_vec(),
-                payload,
-            }
+            AppendOnlySegmentRow { primary_key: id.to_be_bytes().to_vec(), payload }
         })
-        .collect::<Vec<_>>();
-    let bytes = encode_append_only_segment(AppendOnlySegmentCodec::Zstd, &rows).unwrap();
-    assert!(
-        bytes.len() > 1024 * 1024,
-        "fixture exceeds the previous compressed-file limit"
-    );
+        .collect();
+    let bytes = encode_append_only_segment(AppendOnlySegmentCodec::Zstd, &rows).expect("encode");
+    assert!(bytes.len() > 1024 * 1024, "fixture exceeds the previous compressed-file limit");
     read_in_steps(AppendOnlySegmentCodec::Zstd, &rows, 8192, 8192, 9);
 }
 
 #[test]
 fn incremental_segment_reader_never_completes_on_corruption() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("segment.raos");
-    let rows = vec![AppendOnlySegmentRow {
-        primary_key: b"1".to_vec(),
-        payload: b"old".to_vec(),
-    }];
-    let mut bytes = encode_append_only_segment(AppendOnlySegmentCodec::Zstd, &rows).unwrap();
+    let mut bytes = encode_append_only_segment(AppendOnlySegmentCodec::Zstd, &[row(b"1", b"old")]).expect("encode");
     let checksums = append_only_segment_chunk_checksums(&bytes);
-    let last = bytes.len() - 1;
-    bytes[last] ^= 1;
-    std::fs::write(&path, bytes).unwrap();
-    let file = StdVfs.open(&path, OpenMode::read_only()).unwrap();
-    let mut reader = StreamingAppendOnlySegment::new(file, checksums, 1024).unwrap();
+    *bytes.last_mut().expect("non-empty") ^= 1;
+    let (_dir, mut reader) = open_reader(&bytes, checksums, 1024);
     let result = loop {
         match reader.step(17, 31, 1, |_| Ok(())) {
-            Ok(progress) if !progress.complete => continue,
+            Ok(p) if !p.complete => continue,
             other => break other,
         }
     };
-    assert!(
-        result.is_err(),
-        "corruption must not produce a verified stream"
-    );
+    assert!(result.is_err(), "corruption must not produce a verified stream");
 }
 
 fn replace_uncompressed_body(original: &[u8], body: &[u8]) -> Vec<u8> {
-    let header_len = u32::from_le_bytes(original[8..12].try_into().unwrap()) as usize;
-    let mut header: serde_json::Value =
-        serde_json::from_slice(&original[28..28 + header_len]).unwrap();
+    let header_len = u32::from_le_bytes(original[8..12].try_into().expect("header len")) as usize;
+    let mut header: serde_json::Value = serde_json::from_slice(&original[28..28 + header_len]).expect("header");
     header["uncompressed_len"] = serde_json::Value::from(body.len() as u64);
-    header["chunk_checksums"] =
-        serde_json::to_value(append_only_segment_chunk_checksums(body)).unwrap();
-    let header = serde_json::to_vec(&header).unwrap();
-    let mut bytes = original[..8].to_vec();
-    bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&(body.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&crc32fast::hash(&header).to_le_bytes());
-    bytes.extend_from_slice(&crc32fast::hash(body).to_le_bytes());
-    bytes.extend_from_slice(&header);
-    bytes.extend_from_slice(body);
-    bytes
+    header["chunk_checksums"] = serde_json::to_value(append_only_segment_chunk_checksums(body)).expect("checksums");
+    frame_segment(&original[..8], &serde_json::to_vec(&header).expect("encode header"), body)
 }
 
 fn assert_stream_rejects(bytes: &[u8], row_limit: usize) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("bad.raos");
-    std::fs::write(&path, bytes).unwrap();
-    let file = StdVfs.open(&path, OpenMode::read_only()).unwrap();
-    let mut reader = StreamingAppendOnlySegment::new(
-        file,
-        append_only_segment_chunk_checksums(bytes),
-        row_limit,
-    )
-    .unwrap();
+    let (_dir, mut reader) = open_reader(bytes, append_only_segment_chunk_checksums(bytes), row_limit);
     for _ in 0..100_000 {
         match reader.step(7, 11, 1, |_| Ok(())) {
             Err(_) => return,
-            Ok(progress) => {
-                assert!(
-                    !progress.complete,
-                    "malformed input must never become verified"
-                );
-                assert!(progress.file_bytes > 0 || progress.plain_bytes > 0 || progress.rows > 0);
+            Ok(p) => {
+                assert!(!p.complete, "malformed input must never become verified");
+                assert!(p.file_bytes > 0 || p.plain_bytes > 0 || p.rows > 0);
             }
         }
     }
@@ -162,11 +112,7 @@ fn assert_stream_rejects(bytes: &[u8], row_limit: usize) {
 
 #[test]
 fn incremental_segment_reader_rejects_malformed_json_and_oversized_rows() {
-    let row = AppendOnlySegmentRow {
-        primary_key: b"1".to_vec(),
-        payload: vec![42; 100],
-    };
-    let original = encode_append_only_segment(AppendOnlySegmentCodec::None, &[row]).unwrap();
+    let original = encode_append_only_segment(AppendOnlySegmentCodec::None, &[row(b"1", &[42; 100])]).expect("encode");
     for body in [
         b"[\x0b{\"primary_key_hex\":\"31\",\"payload_hex\":\"00\"}]".as_slice(),
         b"[{\"primary_key_hex\":\"31\",\"payload_hex\":\"00\"},]".as_slice(),
@@ -179,13 +125,8 @@ fn incremental_segment_reader_rejects_malformed_json_and_oversized_rows() {
 
 #[test]
 fn incremental_segment_reader_checks_frame_crc_even_when_outer_checksums_match() {
-    let row = AppendOnlySegmentRow {
-        primary_key: b"1".to_vec(),
-        payload: b"payload".to_vec(),
-    };
-    let mut bytes = encode_append_only_segment(AppendOnlySegmentCodec::None, &[row]).unwrap();
-    let last = bytes.len() - 1;
-    bytes[last] ^= 1;
+    let mut bytes = encode_append_only_segment(AppendOnlySegmentCodec::None, &[row(b"1", b"payload")]).expect("encode");
+    *bytes.last_mut().expect("non-empty") ^= 1;
     assert_stream_rejects(&bytes, 1024);
 }
 
@@ -215,19 +156,9 @@ fn header_row_and_zstd_window_above_old_limits_resume_with_bounded_reads() {
     }))
     .expect("large header");
     assert!(header.len() > 16 * 1024 * 1024);
-    let mut bytes = b"RDBAOS01".to_vec();
-    bytes.extend_from_slice(
-        &u32::try_from(header.len())
-            .expect("header length")
-            .to_le_bytes(),
-    );
-    bytes.extend_from_slice(&(body.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&crc32fast::hash(&header).to_le_bytes());
-    bytes.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
-    bytes.extend_from_slice(&header);
-    bytes.extend_from_slice(&body);
-    let directory = tempfile::tempdir().expect("temp");
-    let path = directory.path().join("large.raos");
+    let bytes = frame_segment(b"RDBAOS01", &header, &body);
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("large.raos");
     std::fs::write(&path, &bytes).expect("segment");
     // Drop in the middle of the header, then reopen as a cold boot would.
     for interrupted in [true, false] {
@@ -238,31 +169,28 @@ fn header_row_and_zstd_window_above_old_limits_resume_with_bounded_reads() {
             2 * reddb_file::BTREE_VALUE_MAX_SIZE + 1024,
         )
         .expect("reader");
-        let mut rows = 0;
-        let mut completed = false;
+        let (mut rows, mut completed) = (0, false);
         for _ in 0..100 {
-            let progress = reader
-                .step(1024 * 1024, 1024 * 1024, 1, |row| {
-                    assert_eq!(row.primary_key, [1]);
-                    assert_eq!(row.payload, payload);
+            let p = reader
+                .step(1024 * 1024, 1024 * 1024, 1, |r| {
+                    assert_eq!(r.primary_key, [1]);
+                    assert_eq!(r.payload, payload);
                     rows += 1;
                     Ok(())
                 })
                 .expect("bounded validation");
-            assert!(progress.file_bytes <= 1024 * 1024);
-            assert!(progress.plain_bytes <= 1024 * 1024);
+            assert!(p.file_bytes <= 1024 * 1024 && p.plain_bytes <= 1024 * 1024);
             if interrupted {
-                assert!(!progress.complete);
+                assert!(!p.complete);
                 break;
             }
-            if progress.complete {
+            if p.complete {
                 completed = true;
                 break;
             }
         }
         if !interrupted {
-            assert!(completed);
-            assert_eq!(rows, 1);
+            assert!(completed && rows == 1);
         }
     }
 }

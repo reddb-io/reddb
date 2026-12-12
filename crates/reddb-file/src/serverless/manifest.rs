@@ -54,21 +54,12 @@ pub struct ServerlessManifest {
 
 impl ServerlessManifest {
     pub fn new(namespace: impl Into<String>, generation: u64) -> Self {
-        Self {
-            namespace: namespace.into(),
-            generation,
-            entries: Vec::new(),
-        }
+        Self { namespace: namespace.into(), generation, entries: Vec::new() }
     }
 
     pub fn push(&mut self, entry: ServerlessManifestEntry) {
         self.entries.push(entry);
-        self.entries.sort_by_key(|entry| {
-            (
-                u8::from(entry.kind),
-                entry.relative_path.to_string_lossy().to_string(),
-            )
-        });
+        self.entries.sort_by_key(|e| (u8::from(e.kind), e.relative_path.to_string_lossy().to_string()));
     }
 
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
@@ -80,9 +71,7 @@ impl ServerlessManifest {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(SERVERLESS_MANIFEST_MAGIC);
-        put_u16(&mut out, SERVERLESS_ARTIFACT_VERSION);
+        let mut out = begin_frame(SERVERLESS_MANIFEST_MAGIC);
         put_u64(&mut out, self.generation);
         put_string(&mut out, &self.namespace);
         put_u32(&mut out, self.entries.len() as u32);
@@ -93,44 +82,25 @@ impl ServerlessManifest {
             put_u32(&mut out, entry.checksum);
             put_content_hash(&mut out, entry.content_hash);
         }
-        let checksum = crc32(&out);
-        put_u32(&mut out, checksum);
-        out
+        finish_frame(out)
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        verify_checksum(bytes)?;
-        let mut cursor = 0usize;
-        expect_magic(bytes, &mut cursor, SERVERLESS_MANIFEST_MAGIC)?;
-        let version = take_u16(bytes, &mut cursor)?;
-        if version != SERVERLESS_ARTIFACT_VERSION {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "unsupported serverless manifest version {version}"
-            )));
-        }
+        let mut cursor = decode_frame_header(bytes, SERVERLESS_MANIFEST_MAGIC, "serverless manifest")?;
         let generation = take_u64(bytes, &mut cursor)?;
         let namespace = take_string(bytes, &mut cursor)?;
         let count = take_u32(bytes, &mut cursor)? as usize;
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
-            let kind = ServerlessPackKind::try_from(take_u8(bytes, &mut cursor)?)?;
-            let relative_path = PathBuf::from(take_string(bytes, &mut cursor)?);
-            let bytes_len = take_u64(bytes, &mut cursor)?;
-            let checksum = take_u32(bytes, &mut cursor)?;
-            let content_hash = take_content_hash(bytes, &mut cursor)?;
             entries.push(ServerlessManifestEntry {
-                kind,
-                relative_path,
-                bytes: bytes_len,
-                checksum,
-                content_hash,
+                kind: ServerlessPackKind::try_from(take_u8(bytes, &mut cursor)?)?,
+                relative_path: PathBuf::from(take_string(bytes, &mut cursor)?),
+                bytes: take_u64(bytes, &mut cursor)?,
+                checksum: take_u32(bytes, &mut cursor)?,
+                content_hash: take_content_hash(bytes, &mut cursor)?,
             });
         }
         reject_trailing_bytes(bytes, cursor)?;
-        Ok(Self {
-            namespace,
-            generation,
-            entries,
-        })
+        Ok(Self { namespace, generation, entries })
     }
 }

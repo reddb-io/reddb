@@ -63,6 +63,32 @@ fn with_set_cookie(response: HttpResponse, cookie: &str) -> HttpResponse {
     }
 }
 
+fn browser_token_response(
+    authority: &BrowserTokenAuthority,
+    access_token: &str,
+    refresh_token: &str,
+    expires_in: f64,
+    identity: &BrowserIdentity,
+) -> HttpResponse {
+    let JsonValue::Object(mut object) = crate::json!({
+        "ok": true,
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "expires_in": expires_in,
+        "username": identity.username,
+        "role": identity.role.to_string(),
+    }) else {
+        unreachable!()
+    };
+    if let Some(t) = &identity.tenant {
+        object.insert("tenant_id".to_string(), JsonValue::String(t.clone()));
+    }
+    with_set_cookie(
+        json_response(200, JsonValue::Object(object)),
+        &authority.refresh_cookie(refresh_token),
+    )
+}
+
 impl RedDBServer {
     /// Resolve the browser-token authority or a 501 if the browser
     /// credential layer is not enabled on this server.
@@ -163,31 +189,13 @@ impl RedDBServer {
             "browser login ok"
         );
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "access_token".to_string(),
-            JsonValue::String(tokens.access_token),
-        );
-        object.insert("token_type".to_string(), JsonValue::String("Bearer".into()));
-        object.insert(
-            "expires_in".to_string(),
-            JsonValue::Number(tokens.access_expires_in as f64),
-        );
-        object.insert(
-            "username".to_string(),
-            JsonValue::String(identity.username.clone()),
-        );
-        object.insert(
-            "role".to_string(),
-            JsonValue::String(identity.role.to_string()),
-        );
-        if let Some(t) = &identity.tenant {
-            object.insert("tenant_id".to_string(), JsonValue::String(t.clone()));
-        }
-
-        let response = json_response(200, JsonValue::Object(object));
-        with_set_cookie(response, &authority.refresh_cookie(&tokens.refresh_token))
+        browser_token_response(
+            &authority,
+            &tokens.access_token,
+            &tokens.refresh_token,
+            tokens.access_expires_in as f64,
+            &identity,
+        )
     }
 
     /// POST /auth/browser/refresh
@@ -256,31 +264,13 @@ impl RedDBServer {
             }
             Err(_) => return json_error(401, "invalid or expired refresh token"),
         };
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "access_token".to_string(),
-            JsonValue::String(tokens.access_token),
-        );
-        object.insert("token_type".to_string(), JsonValue::String("Bearer".into()));
-        object.insert(
-            "expires_in".to_string(),
-            JsonValue::Number(authority.access_ttl_secs() as f64),
-        );
-        if let Some(t) = &identity.tenant {
-            object.insert("tenant_id".to_string(), JsonValue::String(t.clone()));
-        }
-        object.insert(
-            "username".to_string(),
-            JsonValue::String(identity.username.clone()),
-        );
-        object.insert(
-            "role".to_string(),
-            JsonValue::String(identity.role.to_string()),
-        );
-
-        let response = json_response(200, JsonValue::Object(object));
-        with_set_cookie(response, &authority.refresh_cookie(&tokens.refresh_token))
+        browser_token_response(
+            &authority,
+            &tokens.access_token,
+            &tokens.refresh_token,
+            authority.access_ttl_secs() as f64,
+            &identity,
+        )
     }
 
     /// POST /auth/browser/logout

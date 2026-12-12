@@ -6,8 +6,7 @@ use std::sync::{Condvar, Mutex};
 use crate::api::{RedDBError, RedDBResult};
 use crate::application::entity::metadata_from_json;
 use crate::replication::cdc::{
-    change_record_from_entity, wire_json_to_server_json, ChangeOperation, ChangeRecord,
-    RangeAdmitError, RangeAuthority,
+    wire_json_to_server_json, ChangeOperation, ChangeRecord, RangeAdmitError, RangeAuthority,
 };
 use crate::replication::fence::{FenceVerdict, SharedTermStore, TermFence};
 use crate::storage::unified::DeferredStoreWalActions;
@@ -211,75 +210,71 @@ pub enum ApplyMode {
 pub struct ReplicaApplyMetrics {
     #[cfg(test)]
     transaction_member_barrier: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
-    pub gap_total: std::sync::atomic::AtomicU64,
-    pub divergence_total: std::sync::atomic::AtomicU64,
-    pub apply_error_total: std::sync::atomic::AtomicU64,
-    pub decode_error_total: std::sync::atomic::AtomicU64,
+    pub gap_total: AtomicU64,
+    pub divergence_total: AtomicU64,
+    pub apply_error_total: AtomicU64,
+    pub decode_error_total: AtomicU64,
     /// Issue #814 — a delete (or other apply) that found no target on the
     /// replica: a missing collection or a missing entity. Non-fatal (the
     /// LSN chain still advances so idempotent re-pull converges, see
     /// #813), but recorded so a missed delete that drives collection-count
     /// drift leaves a trail instead of being swallowed by `let _ =`.
-    pub apply_miss_total: std::sync::atomic::AtomicU64,
+    pub apply_miss_total: AtomicU64,
     /// Issue #835 — a record carrying a term *behind* the replica's current
     /// term was fenced at the apply boundary (a returning ex-primary on a
     /// stale term). Fail-closed: the record is rejected and the LSN/term
     /// chain does not advance, so the deposed primary cannot move any
     /// watermark until it re-syncs under the new term.
-    pub fenced_total: std::sync::atomic::AtomicU64,
+    pub fenced_total: AtomicU64,
     /// Issue #1242 — entity-payload bytes from successfully applied WAL
     /// records (entity_bytes for insert/update, refresh payload for
     /// refresh; deletes carry no payload and contribute 0). Monotonic
     /// within one process lifetime; reset-aware for readers after restart.
     /// Surfaced via `reddb_replication_apply_bytes_total`.
-    pub bytes_applied_total: std::sync::atomic::AtomicU64,
+    pub bytes_applied_total: AtomicU64,
     /// Issue #1242 — count of WAL records successfully applied (Applied
     /// outcome only; Idempotent and Skipped are excluded). Monotonic
     /// within one process lifetime. Surfaced via
     /// `reddb_replication_apply_records_total`.
-    pub records_applied_total: std::sync::atomic::AtomicU64,
+    pub records_applied_total: AtomicU64,
 }
 
 impl ReplicaApplyMetrics {
     pub fn record(&self, kind: ApplyErrorKind) {
-        use std::sync::atomic::Ordering::Relaxed;
-        match kind {
-            ApplyErrorKind::Gap => {
-                self.gap_total.fetch_add(1, Relaxed);
-            }
-            ApplyErrorKind::Divergence => {
-                self.divergence_total.fetch_add(1, Relaxed);
-            }
-            ApplyErrorKind::Apply => {
-                self.apply_error_total.fetch_add(1, Relaxed);
-            }
-            ApplyErrorKind::Decode => {
-                self.decode_error_total.fetch_add(1, Relaxed);
-            }
-            ApplyErrorKind::Miss => {
-                self.apply_miss_total.fetch_add(1, Relaxed);
-            }
-            ApplyErrorKind::Fenced => {
-                self.fenced_total.fetch_add(1, Relaxed);
-            }
-        }
+        let counter = match kind {
+            ApplyErrorKind::Gap => &self.gap_total,
+            ApplyErrorKind::Divergence => &self.divergence_total,
+            ApplyErrorKind::Apply => &self.apply_error_total,
+            ApplyErrorKind::Decode => &self.decode_error_total,
+            ApplyErrorKind::Miss => &self.apply_miss_total,
+            ApplyErrorKind::Fenced => &self.fenced_total,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> [(ApplyErrorKind, u64); 6] {
-        use std::sync::atomic::Ordering::Relaxed;
         [
-            (ApplyErrorKind::Gap, self.gap_total.load(Relaxed)),
+            (ApplyErrorKind::Gap, self.gap_total.load(Ordering::Relaxed)),
             (
                 ApplyErrorKind::Divergence,
-                self.divergence_total.load(Relaxed),
+                self.divergence_total.load(Ordering::Relaxed),
             ),
-            (ApplyErrorKind::Apply, self.apply_error_total.load(Relaxed)),
+            (
+                ApplyErrorKind::Apply,
+                self.apply_error_total.load(Ordering::Relaxed),
+            ),
             (
                 ApplyErrorKind::Decode,
-                self.decode_error_total.load(Relaxed),
+                self.decode_error_total.load(Ordering::Relaxed),
             ),
-            (ApplyErrorKind::Miss, self.apply_miss_total.load(Relaxed)),
-            (ApplyErrorKind::Fenced, self.fenced_total.load(Relaxed)),
+            (
+                ApplyErrorKind::Miss,
+                self.apply_miss_total.load(Ordering::Relaxed),
+            ),
+            (
+                ApplyErrorKind::Fenced,
+                self.fenced_total.load(Ordering::Relaxed),
+            ),
         ]
     }
 
@@ -288,10 +283,9 @@ impl ReplicaApplyMetrics {
     /// lifetime and zero after restart, so callers that track rate must
     /// detect a reset (new value < prior value) and treat it as a restart.
     pub fn snapshot_throughput(&self) -> (u64, u64) {
-        use std::sync::atomic::Ordering::Relaxed;
         (
-            self.bytes_applied_total.load(Relaxed),
-            self.records_applied_total.load(Relaxed),
+            self.bytes_applied_total.load(Ordering::Relaxed),
+            self.records_applied_total.load(Ordering::Relaxed),
         )
     }
 }
@@ -495,7 +489,7 @@ impl std::error::Error for BookmarkWaitError {}
 /// detected explicitly.
 pub struct LogicalChangeApplier {
     last_applied_term: AtomicU64,
-    term_fence: TermFence<crate::replication::fence::SharedTermStore>,
+    term_fence: TermFence<SharedTermStore>,
     last_applied_lsn: AtomicU64,
     received_frontier_lsn: AtomicU64,
     last_payload_hash: Mutex<Option<[u8; 32]>>,
@@ -540,7 +534,7 @@ impl LogicalChangeApplier {
         Self::with_watermark_and_term_store(
             starting_lsn,
             starting_term,
-            crate::replication::fence::SharedTermStore::memory(starting_term),
+            SharedTermStore::memory(starting_term),
             metrics,
         )
     }
@@ -548,7 +542,7 @@ impl LogicalChangeApplier {
     pub(crate) fn with_watermark_and_term_store(
         starting_lsn: u64,
         starting_term: u64,
-        term_store: crate::replication::fence::SharedTermStore,
+        term_store: SharedTermStore,
         metrics: std::sync::Arc<ReplicaApplyMetrics>,
     ) -> Self {
         let effective_term = starting_term.max(term_store.cached_term());
@@ -671,6 +665,38 @@ impl LogicalChangeApplier {
         self.apply_fenced_with_progress(db, record, mode, range_fence, None)
     }
 
+    fn check_fences(
+        &self,
+        record: &ChangeRecord,
+        range_fence: Option<&RangeAuthority>,
+    ) -> Result<(), LogicalApplyError> {
+        // Per-range authority fence (issue #991) runs before global term fence.
+        if let Some(fence) = range_fence {
+            if let Err(reason) = fence.admit(record) {
+                self.metrics.record(ApplyErrorKind::Fenced);
+                return Err(LogicalApplyError::RangeFenced {
+                    range_id: fence.range_id,
+                    lsn: record.lsn,
+                    reason,
+                });
+            }
+        }
+        // Stale-term fence (issue #835, ADR 0030) fails closed and adopts higher terms.
+        if let FenceVerdict::Fenced(rejection) = self
+            .term_fence
+            .admit_record(record.term)
+            .expect("in-memory term store")
+        {
+            self.metrics.record(ApplyErrorKind::Fenced);
+            return Err(LogicalApplyError::StaleTermFenced {
+                record_term: rejection.incoming_term,
+                current_term: rejection.current_term,
+                lsn: record.lsn,
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply_fenced_with_progress(
         &self,
         db: &RedDB,
@@ -685,37 +711,7 @@ impl LogicalChangeApplier {
         let last = self.last_applied_lsn.load(Ordering::Acquire);
         let last_term = self.last_applied_term.load(Ordering::Acquire);
 
-        // Per-range authority fence (issue #991). Runs before the global
-        // term fence so a stale ownership epoch is rejected even when the
-        // record's term is otherwise current. Only records stamped for the
-        // fence's range are gated; the rest fall through.
-        if let Some(fence) = range_fence {
-            if let Err(reason) = fence.admit(record) {
-                self.metrics.record(ApplyErrorKind::Fenced);
-                return Err(LogicalApplyError::RangeFenced {
-                    range_id: fence.range_id,
-                    lsn: record.lsn,
-                    reason,
-                });
-            }
-        }
-
-        // Stale-term fence (issue #835, ADR 0030). Run the shared primitive
-        // before the LSN state machine so a stale ex-primary can neither
-        // apply nor advance the chain/watermark. TermFence also adopts a
-        // higher term before admitting its record.
-        if let FenceVerdict::Fenced(rejection) = self
-            .term_fence
-            .admit_record(record.term)
-            .expect("in-memory term store")
-        {
-            self.metrics.record(ApplyErrorKind::Fenced);
-            return Err(LogicalApplyError::StaleTermFenced {
-                record_term: rejection.incoming_term,
-                current_term: rejection.current_term,
-                lsn: record.lsn,
-            });
-        }
+        self.check_fences(record, range_fence)?;
 
         let payload_hash = record_payload_hash(record);
         self.received_frontier_lsn
@@ -805,29 +801,7 @@ impl LogicalChangeApplier {
         let mut to_apply: Vec<&ChangeRecord> = Vec::with_capacity(records.len());
 
         for record in records {
-            if let Some(fence) = range_fence {
-                if let Err(reason) = fence.admit(record) {
-                    self.metrics.record(ApplyErrorKind::Fenced);
-                    return Err(LogicalApplyError::RangeFenced {
-                        range_id: fence.range_id,
-                        lsn: record.lsn,
-                        reason,
-                    });
-                }
-            }
-            if let FenceVerdict::Fenced(rejection) = self
-                .term_fence
-                .admit_record(record.term)
-                .expect("in-memory term store")
-            {
-                self.metrics.record(ApplyErrorKind::Fenced);
-                return Err(LogicalApplyError::StaleTermFenced {
-                    record_term: rejection.incoming_term,
-                    current_term: rejection.current_term,
-                    lsn: record.lsn,
-                });
-            }
-
+            self.check_fences(record, range_fence)?;
             self.received_frontier_lsn
                 .fetch_max(record.lsn, Ordering::AcqRel);
 
@@ -877,106 +851,76 @@ impl LogicalChangeApplier {
         let store = db.store();
         let last_rec = *to_apply.last().expect("non-empty batch");
         let last_hash = expected_hash.unwrap_or_else(|| record_payload_hash(last_rec));
-        let all_members_plain = to_apply.iter().all(|rec| {
-            rec.operation != ChangeOperation::Transaction && !rec.operation.is_catalog_create()
-        });
-        if all_members_plain {
-            let runtime = db
-                .runtime
-                .get()
-                .and_then(crate::runtime::WeakRuntime::upgrade);
-            let indexes = runtime.as_ref().map(|rt| rt.index_store_ref());
-            let _publication = indexes.map(|idx| idx.begin_unscoped_indexed_mutation());
-            let mut collections: Vec<&str> =
-                to_apply.iter().map(|r| r.collection.as_str()).collect();
-            collections.sort_unstable();
-            collections.dedup();
-            let topology: Vec<_> = indexes
-                .map(|idx| {
-                    collections
-                        .iter()
-                        .map(|c| idx.collection_topology_lock(c))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let _topology: Vec<_> = topology.iter().map(|lock| lock.read_recursive()).collect();
-            let _storage_publication = store.vault_publication_lock.lock();
-            let indexed_collections: Vec<(&str, bool)> = collections
-                .iter()
-                .map(|&c| {
-                    (
-                        c,
-                        indexes.is_some_and(|idx| idx.has_any_index_for_collection(c)),
-                    )
-                })
-                .collect();
-            let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
-            if let Some(rt) = &runtime {
-                for &coll in &collections {
-                    rt.invalidate_result_cache_for_table(coll);
-                }
-            }
-            let apply_res = (|| -> Result<(), LogicalApplyError> {
-                for rec in &to_apply {
-                    let has_idx = indexed_collections
-                        .binary_search_by_key(&rec.collection.as_str(), |(c, _)| *c)
-                        .map(|i| indexed_collections[i].1)
-                        .unwrap_or(false);
-                    Self::apply_member_inner(
-                        db,
-                        rec,
-                        &self.metrics,
-                        None,
-                        None,
-                        Some((runtime.as_ref(), has_idx)),
-                    )
-                    .map_err(|source| LogicalApplyError::Apply {
-                        lsn: rec.lsn,
-                        source,
-                    })?;
-                }
-                Ok(())
-            })();
-            let wal_actions = capture.finish();
-            if let Err(err) = apply_res {
-                if let Some(rt) = &runtime {
-                    for &coll in &collections {
-                        rt.invalidate_result_cache_for_table(coll);
-                    }
-                }
-                return Err(err);
-            }
-            store
-                .append_deferred_store_wal_actions(wal_actions)
-                .map_err(|error| LogicalApplyError::Apply {
-                    lsn: last_rec.lsn,
-                    source: RedDBError::Internal(error.to_string()),
-                })?;
-            if let Some(rt) = &runtime {
-                for &coll in &collections {
-                    rt.invalidate_result_cache_for_table(coll);
-                }
-            }
-            self.publish_applied(last_rec, last_hash);
-            return Ok(to_apply.len());
-        }
-
+        let runtime = db
+            .runtime
+            .get()
+            .and_then(crate::runtime::WeakRuntime::upgrade);
+        let indexes = runtime.as_ref().map(|rt| rt.index_store_ref());
+        let _publication = indexes.map(|idx| idx.begin_unscoped_indexed_mutation());
+        let mut collections: Vec<&str> = to_apply.iter().map(|r| r.collection.as_str()).collect();
+        collections.sort_unstable();
+        collections.dedup();
+        let topology: Vec<_> = indexes
+            .map(|idx| {
+                collections
+                    .iter()
+                    .map(|c| idx.collection_topology_lock(c))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let _topology: Vec<_> = topology.iter().map(|lock| lock.read_recursive()).collect();
         let _storage_publication = store.vault_publication_lock.lock();
+        let indexed_collections: Vec<(&str, bool)> = collections
+            .iter()
+            .map(|&c| {
+                (
+                    c,
+                    indexes.is_some_and(|idx| idx.has_any_index_for_collection(c)),
+                )
+            })
+            .collect();
+        let invalidate_tables = || {
+            if let Some(rt) = &runtime {
+                for &coll in &collections {
+                    rt.invalidate_result_cache_for_table(coll);
+                }
+            }
+        };
         let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
-        for rec in &to_apply {
-            Self::apply_record_with_metrics(db, rec, mode, &self.metrics).map_err(|source| {
-                LogicalApplyError::Apply {
+        invalidate_tables();
+        let apply_res = (|| -> Result<(), LogicalApplyError> {
+            for rec in &to_apply {
+                let has_idx = indexed_collections
+                    .binary_search_by_key(&rec.collection.as_str(), |(c, _)| *c)
+                    .map(|i| indexed_collections[i].1)
+                    .unwrap_or(false);
+                Self::apply_member_inner(
+                    db,
+                    rec,
+                    &self.metrics,
+                    None,
+                    None,
+                    Some((runtime.as_ref(), has_idx)),
+                )
+                .map_err(|source| LogicalApplyError::Apply {
                     lsn: rec.lsn,
                     source,
-                }
-            })?;
+                })?;
+            }
+            Ok(())
+        })();
+        let wal_actions = capture.finish();
+        if let Err(err) = apply_res {
+            invalidate_tables();
+            return Err(err);
         }
         store
-            .append_deferred_store_wal_actions(capture.finish())
+            .append_deferred_store_wal_actions(wal_actions)
             .map_err(|error| LogicalApplyError::Apply {
                 lsn: last_rec.lsn,
                 source: RedDBError::Internal(error.to_string()),
             })?;
+        invalidate_tables();
         self.publish_applied(last_rec, last_hash);
         Ok(to_apply.len())
     }
@@ -1747,182 +1691,31 @@ fn hex_digest(bytes: &[u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::replication::cdc::ChangeOperation;
-    use crate::storage::{EntityData, EntityId, EntityKind, RedDB, RowData, UnifiedEntity};
+    use crate::replication::cdc::change_record_from_entity;
+    use crate::storage::{EntityData, RowData, UnifiedEntity};
     use reddb_types::Value;
     use std::sync::Arc;
 
-    #[test]
-    fn transaction_members_become_visible_together() {
+    struct TestDb {
+        db: RedDB,
+        _dir: tempfile::TempDir,
+    }
+
+    fn open_db() -> TestDb {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = RedDB::open(&dir.path().join("logical.rdb")).unwrap();
+        TestDb { db, _dir: dir }
+    }
+
+    fn in_memory_replica(ddl: &str) -> crate::RedDBRuntime {
         let replica =
             crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("replica");
+        replica.execute_query(ddl).expect("ddl");
         replica
-            .execute_query("CREATE TABLE users (id INT, payload BLOB)")
-            .expect("schema");
-        // Initialize the durable result-cache format before the test pauses a
-        // transaction while holding the publication lock. A real transaction
-        // completes without this test-only barrier; letting the first read
-        // create cache metadata inside the pause would deadlock the harness
-        // rather than exercise transaction visibility.
-        assert!(replica
-            .execute_query("SELECT id FROM users")
-            .expect("initialize read metadata")
-            .result
-            .records
-            .is_empty());
-        let applier = Arc::new(LogicalChangeApplier::new(0));
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        *applier
-            .metrics()
-            .transaction_member_barrier
-            .lock()
-            .expect("barrier mutex") = Some(barrier.clone());
-        let transaction =
-            ChangeRecord::for_transaction(1, 1, vec![record(1, b"a"), record(2, b"b")]);
-        let writer = replica.clone();
-        let worker = std::thread::spawn(move || {
-            applier.apply(writer.db().as_ref(), &transaction, ApplyMode::Replica)
-        });
-        barrier.wait();
-        let during = replica.execute_query("SELECT id FROM users");
-        barrier.wait();
-        worker
-            .join()
-            .expect("apply worker")
-            .expect("apply transaction");
-        assert!(during.expect("concurrent query").result.records.is_empty());
-        assert_eq!(
-            replica
-                .execute_query("SELECT id FROM users")
-                .expect("query")
-                .result
-                .records
-                .len(),
-            2
-        );
     }
 
-    #[test]
-    fn transaction_retry_supersedes_versions_from_aborted_apply() {
-        let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory replica should open");
-        replica
-            .execute_query("CREATE TABLE users (id INT, payload BLOB)")
-            .expect("users table should be created");
-        let applier = LogicalChangeApplier::new(0);
-        applier
-            .apply(
-                replica.db().as_ref(),
-                &record(1, b"old"),
-                ApplyMode::Replica,
-            )
-            .expect("initial record should apply");
-        let mut update = record(2, b"new");
-        let mut entity = UnifiedStore::deserialize_entity(
-            update
-                .entity_bytes
-                .as_ref()
-                .expect("update record should contain an entity"),
-            crate::api::REDDB_FORMAT_VERSION,
-        )
-        .expect("update entity should deserialize");
-        entity.set_logical_id(EntityId::new(1));
-        update.entity_bytes = Some(UnifiedStore::serialize_entity(
-            &entity,
-            replica.db().store().format_version(),
-        ));
-        update.operation = ChangeOperation::Update;
-        let transaction = ChangeRecord::for_transaction(2, 1, vec![update]);
-        replica
-            .db()
-            .store()
-            .test_fail_deferred_wal_append
-            .store(true, Ordering::Release);
-        assert!(applier
-            .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
-            .is_err());
-        assert_eq!(
-            replica
-                .execute_query("SELECT * FROM users")
-                .expect("users query should succeed after failed apply")
-                .result
-                .records
-                .len(),
-            1
-        );
-        applier
-            .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
-            .expect("transaction retry should apply");
-        let versions = replica
-            .db()
-            .store()
-            .get_collection("users")
-            .expect("users collection should exist")
-            .query_all(|_| true);
-        assert_eq!(
-            replica
-                .execute_query("SELECT * FROM users")
-                .expect("users query should succeed after retry")
-                .result
-                .records
-                .len(),
-            1,
-            "versions: {:?}",
-            versions
-                .iter()
-                .map(|row| (row.id, row.logical_id(), row.xmin, row.xmax))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(applier.last_applied_lsn(), 2);
-    }
-
-    #[test]
-    fn failed_replay_cannot_hide_an_already_committed_transaction() {
-        let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory replica should open");
-        replica
-            .execute_query("CREATE TABLE users (id INT, payload BLOB)")
-            .expect("users table should be created");
-        let transaction =
-            ChangeRecord::for_transaction(1, 1, vec![record(1, b"a"), record(2, b"b")]);
-        LogicalChangeApplier::new(0)
-            .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
-            .expect("transaction should apply initially");
-        replica
-            .db()
-            .store()
-            .test_fail_deferred_wal_append
-            .store(true, Ordering::Release);
-        assert!(LogicalChangeApplier::new(0)
-            .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
-            .is_err());
-        assert_eq!(
-            replica
-                .execute_query("SELECT * FROM users")
-                .expect("users query should succeed after failed replay")
-                .result
-                .records
-                .len(),
-            2
-        );
-    }
-
-    fn open_db() -> (RedDB, std::path::PathBuf) {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "reddb_logical_apply_{}_{}_{}",
-            std::process::id(),
-            seq,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("logical.rdb");
-        let db = RedDB::open(&path).unwrap();
-        (db, path)
+    fn query_len(rt: &crate::RedDBRuntime, sql: &str) -> usize {
+        rt.execute_query(sql).expect("query").result.records.len()
     }
 
     fn record(lsn: u64, payload: &[u8]) -> ChangeRecord {
@@ -1990,222 +1783,244 @@ mod tests {
         entity
     }
 
-    // Issue #814 — a delete against a missing collection must record an
-    // apply miss (not a silent no-op) and still return Ok so the LSN
-    // chain advances (idempotent re-pull, #813).
     #[test]
-    fn delete_against_missing_collection_records_apply_miss() {
-        let (db, path) = open_db();
-        let metrics = ReplicaApplyMetrics::default();
-        let before = metrics.apply_miss_total.load(Ordering::Relaxed);
+    fn transaction_members_become_visible_together() {
+        let replica = in_memory_replica("CREATE TABLE users (id INT, payload BLOB)");
+        assert_eq!(query_len(&replica, "SELECT id FROM users"), 0);
+        let applier = Arc::new(LogicalChangeApplier::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        *applier
+            .metrics()
+            .transaction_member_barrier
+            .lock()
+            .expect("barrier mutex") = Some(barrier.clone());
+        let transaction =
+            ChangeRecord::for_transaction(1, 1, vec![record(1, b"a"), record(2, b"b")]);
+        let writer = replica.clone();
+        let worker = std::thread::spawn(move || {
+            applier.apply(writer.db().as_ref(), &transaction, ApplyMode::Replica)
+        });
+        barrier.wait();
+        let during = replica.execute_query("SELECT id FROM users");
+        barrier.wait();
+        worker.join().expect("worker").expect("apply transaction");
+        assert!(during.expect("concurrent query").result.records.is_empty());
+        assert_eq!(query_len(&replica, "SELECT id FROM users"), 2);
+    }
 
+    #[test]
+    fn transaction_retry_supersedes_versions_from_aborted_apply() {
+        let replica = in_memory_replica("CREATE TABLE users (id INT, payload BLOB)");
+        let applier = LogicalChangeApplier::new(0);
+        applier
+            .apply(replica.db().as_ref(), &record(1, b"old"), ApplyMode::Replica)
+            .expect("initial record");
+        let mut update = record(2, b"new");
+        let mut entity = UnifiedStore::deserialize_entity(
+            update.entity_bytes.as_ref().expect("entity bytes"),
+            crate::api::REDDB_FORMAT_VERSION,
+        )
+        .expect("deserialize");
+        entity.set_logical_id(EntityId::new(1));
+        update.entity_bytes = Some(UnifiedStore::serialize_entity(
+            &entity,
+            replica.db().store().format_version(),
+        ));
+        update.operation = ChangeOperation::Update;
+        let transaction = ChangeRecord::for_transaction(2, 1, vec![update]);
+        replica
+            .db()
+            .store()
+            .test_fail_deferred_wal_append
+            .store(true, Ordering::Release);
+        assert!(applier
+            .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
+            .is_err());
+        assert_eq!(query_len(&replica, "SELECT * FROM users"), 1);
+        applier
+            .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
+            .expect("transaction retry");
+        assert_eq!(query_len(&replica, "SELECT * FROM users"), 1);
+        assert_eq!(applier.last_applied_lsn(), 2);
+    }
+
+    #[test]
+    fn failed_replay_cannot_hide_an_already_committed_transaction() {
+        let replica = in_memory_replica("CREATE TABLE users (id INT, payload BLOB)");
+        let transaction =
+            ChangeRecord::for_transaction(1, 1, vec![record(1, b"a"), record(2, b"b")]);
+        LogicalChangeApplier::new(0)
+            .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
+            .expect("initial apply");
+        replica
+            .db()
+            .store()
+            .test_fail_deferred_wal_append
+            .store(true, Ordering::Release);
+        assert!(LogicalChangeApplier::new(0)
+            .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
+            .is_err());
+        assert_eq!(query_len(&replica, "SELECT * FROM users"), 2);
+    }
+
+    #[test]
+    fn delete_apply_miss_and_present_target_metrics() {
+        // Missing collection -> apply_miss = 1, non-fatal.
+        let t1 = open_db();
+        let m1 = ReplicaApplyMetrics::default();
         LogicalChangeApplier::apply_record_with_metrics(
-            &db,
+            &t1.db,
             &delete_record(1, "no_such_collection", 42),
             ApplyMode::Replica,
-            &metrics,
+            &m1,
         )
-        .expect("missing-target delete is non-fatal");
+        .expect("missing-collection delete");
+        assert_eq!(m1.apply_miss_total.load(Ordering::Relaxed), 1);
 
-        assert_eq!(
-            metrics.apply_miss_total.load(Ordering::Relaxed),
-            before + 1,
-            "delete against a missing collection must bump the apply-miss signal"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    // Issue #814 — a delete against an existing collection but absent
-    // entity is likewise a recorded miss, not a swallowed no-op.
-    #[test]
-    fn delete_against_missing_entity_records_apply_miss() {
-        let (db, path) = open_db();
-        let _ = db.store().get_or_create_collection("users");
-        let metrics = ReplicaApplyMetrics::default();
-
+        // Existing collection, missing entity -> apply_miss = 1, non-fatal.
+        let t2 = open_db();
+        let _ = t2.db.store().get_or_create_collection("users");
+        let m2 = ReplicaApplyMetrics::default();
         LogicalChangeApplier::apply_record_with_metrics(
-            &db,
+            &t2.db,
             &delete_record(1, "users", 9999),
             ApplyMode::Replica,
-            &metrics,
+            &m2,
         )
-        .expect("missing-entity delete is non-fatal");
+        .expect("missing-entity delete");
+        assert_eq!(m2.apply_miss_total.load(Ordering::Relaxed), 1);
 
-        assert_eq!(
-            metrics.apply_miss_total.load(Ordering::Relaxed),
-            1,
-            "delete of an absent entity must bump the apply-miss signal"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    // Issue #814 — the normal path (target present) deletes without
-    // firing the miss signal. No behavioral regression.
-    #[test]
-    fn delete_of_present_target_records_no_apply_miss() {
-        let (db, path) = open_db();
-        let store = db.store();
+        // Present target -> deletes cleanly, apply_miss = 0.
+        let t3 = open_db();
+        let store = t3.db.store();
         let _ = store.get_or_create_collection("users");
-        let id = store
-            .insert_auto("users", table_row_entity(1))
-            .expect("insert entity");
-        let metrics = ReplicaApplyMetrics::default();
-
+        let id = store.insert_auto("users", table_row_entity(1)).expect("insert");
+        let m3 = ReplicaApplyMetrics::default();
         LogicalChangeApplier::apply_record_with_metrics(
-            &db,
+            &t3.db,
             &delete_record(1, "users", id.raw()),
             ApplyMode::Replica,
-            &metrics,
+            &m3,
         )
-        .expect("present-target delete applies");
+        .expect("present-target delete");
+        assert_eq!(m3.apply_miss_total.load(Ordering::Relaxed), 0);
+        assert!(store.get("users", id).is_none());
 
-        assert_eq!(
-            metrics.apply_miss_total.load(Ordering::Relaxed),
-            0,
-            "deleting a present target must not fire the apply-miss signal"
-        );
-        assert!(
-            store.get("users", id).is_none(),
-            "the entity must actually be removed on the normal path"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    // Issue #814 — the shared-metrics handle on the stateful applier
-    // surfaces the miss so `/metrics` (which reads the same Arc) sees it.
-    #[test]
-    fn stateful_apply_surfaces_delete_miss_via_metrics_handle() {
-        let (db, path) = open_db();
+        // Stateful applier surfaces miss via shared metrics handle and advances LSN.
+        let t4 = open_db();
         let applier =
             LogicalChangeApplier::with_metrics(0, Arc::new(ReplicaApplyMetrics::default()));
-
         applier
-            .apply(&db, &delete_record(1, "ghost", 7), ApplyMode::Replica)
-            .expect("missing-target delete advances the chain");
-
-        assert_eq!(
-            applier.metrics().apply_miss_total.load(Ordering::Relaxed),
-            1,
-            "the applier's shared metrics handle must record the miss"
-        );
-        assert_eq!(
-            applier.last_applied_lsn(),
-            1,
-            "a non-fatal miss still advances the LSN chain"
-        );
-        let _ = std::fs::remove_file(path);
+            .apply(&t4.db, &delete_record(1, "ghost", 7), ApplyMode::Replica)
+            .expect("stateful delete miss");
+        assert_eq!(applier.metrics().apply_miss_total.load(Ordering::Relaxed), 1);
+        assert_eq!(applier.last_applied_lsn(), 1);
     }
 
-    // Issue #1242 — bytes_applied_total and records_applied_total must
-    // reflect observed apply throughput: Applied increments both, Idempotent
-    // and Skipped increment neither, and deletes contribute 0 bytes but 1
-    // record.
     #[test]
     fn throughput_counters_reflect_applied_bytes_and_records() {
-        let (db, path) = open_db();
+        let t = open_db();
         let metrics = Arc::new(ReplicaApplyMetrics::default());
         let applier = LogicalChangeApplier::with_metrics(0, Arc::clone(&metrics));
-
-        // Three insert records with payloads of different sizes.
-        let r1 = record(1, b"hello");
-        let r2 = record(2, b"world-longer-payload");
-        let r3 = record(3, b"x");
-
-        // Compute expected bytes from the serialized entity_bytes (not the raw
-        // payload, which goes through entity serialization before it lands in
-        // entity_bytes).
-        let expected_bytes: u64 = [&r1, &r2, &r3]
+        let recs = [
+            record(1, b"hello"),
+            record(2, b"world-longer-payload"),
+            record(3, b"x"),
+        ];
+        let expected_bytes: u64 = recs
             .iter()
-            .map(|r| r.entity_bytes.as_ref().map(|b| b.len() as u64).unwrap_or(0))
+            .map(|r| r.entity_bytes.as_ref().map_or(0, |b| b.len() as u64))
             .sum();
-        assert!(expected_bytes > 0, "test records must carry entity payload");
-
-        for r in [&r1, &r2, &r3] {
+        assert!(expected_bytes > 0);
+        for r in &recs {
             assert_eq!(
-                applier.apply(&db, r, ApplyMode::Replica).unwrap(),
+                applier.apply(&t.db, r, ApplyMode::Replica).unwrap(),
                 ApplyOutcome::Applied
             );
         }
-
+        assert_eq!(metrics.snapshot_throughput(), (expected_bytes, 3));
         assert_eq!(
-            metrics.records_applied_total.load(Ordering::Relaxed),
-            3,
-            "three applied records must increment records counter by 3"
-        );
-        assert_eq!(
-            metrics.bytes_applied_total.load(Ordering::Relaxed),
-            expected_bytes,
-            "bytes counter must match the sum of entity_bytes across applied records"
-        );
-
-        // Idempotent replay must not increment either counter.
-        assert_eq!(
-            applier.apply(&db, &r3, ApplyMode::Replica).unwrap(),
+            applier.apply(&t.db, &recs[2], ApplyMode::Replica).unwrap(),
             ApplyOutcome::Idempotent
         );
-        assert_eq!(
-            metrics.records_applied_total.load(Ordering::Relaxed),
-            3,
-            "idempotent replay must not increment the records counter"
-        );
-        assert_eq!(
-            metrics.bytes_applied_total.load(Ordering::Relaxed),
-            expected_bytes,
-            "idempotent replay must not increment the bytes counter"
-        );
-
-        // A delete-miss (non-fatal) increments records by 1 but contributes
-        // 0 bytes — deletes carry no entity payload.
-        let del = delete_record(4, "ghost_collection", 999);
+        assert_eq!(metrics.snapshot_throughput(), (expected_bytes, 3));
         applier
-            .apply(&db, &del, ApplyMode::Replica)
-            .expect("delete miss is non-fatal and still advances the chain");
-        assert_eq!(
-            metrics.records_applied_total.load(Ordering::Relaxed),
-            4,
-            "a delete (including a miss) must increment the records counter"
-        );
-        assert_eq!(
-            metrics.bytes_applied_total.load(Ordering::Relaxed),
-            expected_bytes,
-            "a delete contributes 0 bytes to the bytes counter"
-        );
-
-        let _ = std::fs::remove_file(path);
+            .apply(
+                &t.db,
+                &delete_record(4, "ghost_collection", 999),
+                ApplyMode::Replica,
+            )
+            .expect("delete miss");
+        assert_eq!(metrics.snapshot_throughput(), (expected_bytes, 4));
     }
 
     #[test]
-    fn apply_advances_on_monotonic_lsn() {
-        let (db, path) = open_db();
+    fn apply_lsn_state_machine_monotonic_idempotent_skip_gap_and_divergence() {
+        // Monotonic advance, skip older, and gap fail-closed.
+        let t = open_db();
         let applier = LogicalChangeApplier::new(0);
         assert_eq!(
-            applier
-                .apply(&db, &record(1, b"a"), ApplyMode::Replica)
-                .unwrap(),
+            applier.apply(&t.db, &record(1, b"a"), ApplyMode::Replica).unwrap(),
             ApplyOutcome::Applied
         );
-        assert_eq!(applier.last_applied_lsn(), 1);
         assert_eq!(
-            applier
-                .apply(&db, &record(2, b"b"), ApplyMode::Replica)
-                .unwrap(),
+            applier.apply(&t.db, &record(2, b"b"), ApplyMode::Replica).unwrap(),
             ApplyOutcome::Applied
         );
         assert_eq!(applier.last_applied_lsn(), 2);
-        let _ = std::fs::remove_file(path);
+        assert_eq!(
+            applier.apply(&t.db, &record(1, b"a"), ApplyMode::Replica).unwrap(),
+            ApplyOutcome::Skipped
+        );
+        assert_eq!(applier.last_applied_lsn(), 2);
+        let gap = applier.apply(&t.db, &record(5, b"e"), ApplyMode::Replica).unwrap_err();
+        assert!(matches!(gap, LogicalApplyError::Gap { last: 2, next: 5 }), "got {gap:?}");
+        assert_eq!(applier.last_applied_lsn(), 2);
+
+        // Idempotent duplicate LSN with same payload.
+        let t2 = open_db();
+        let a2 = LogicalChangeApplier::new(0);
+        let r5 = record(5, b"same");
+        a2.apply(&t2.db, &r5, ApplyMode::Replica).unwrap();
+        assert_eq!(a2.apply(&t2.db, &r5, ApplyMode::Replica).unwrap(), ApplyOutcome::Idempotent);
+        assert_eq!(a2.last_applied_lsn(), 5);
+
+        // Collision on same LSN with different payload -> Divergence.
+        let t3 = open_db();
+        let a3 = LogicalChangeApplier::new(0);
+        a3.apply(&t3.db, &record(7, b"first"), ApplyMode::Replica).unwrap();
+        let err = a3.apply(&t3.db, &record(7, b"different"), ApplyMode::Replica).unwrap_err();
+        assert!(matches!(err, LogicalApplyError::Divergence { lsn: 7, .. }), "got {err:?}");
+
+        // Same LSN with different term -> Divergence; term/lsn do not advance.
+        let t4 = open_db();
+        let a4 = LogicalChangeApplier::new(0);
+        a4.apply(&t4.db, &record(7, b"same").with_term(1), ApplyMode::Replica).unwrap();
+        let err = a4.apply(&t4.db, &record(7, b"same").with_term(2), ApplyMode::Replica).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LogicalApplyError::Divergence {
+                    lsn: 7,
+                    expected_term: 1,
+                    got_term: 2,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!((a4.last_applied_term(), a4.last_applied_lsn()), (1, 7));
     }
 
     #[test]
     fn replay_publication_error_discards_the_prepared_insert_for_retry() {
-        let directory = tempfile::tempdir().expect("temporary replica directory");
+        let directory = tempfile::tempdir().expect("tempdir");
         let db = RedDB::open_with_options(&crate::RedDBOptions::persistent(
             directory.path().join("replica.rdb"),
         ))
         .expect("open native replica");
         let store = db.store();
-        store
-            .create_collection("users")
-            .expect("create target table");
+        store.create_collection("users").expect("create table");
         let applier = LogicalChangeApplier::new(0);
         let mut change = record(1, b"row for retry");
         change.metadata = Some(crate::replication::cdc::server_json_to_wire_json(
@@ -2240,7 +2055,7 @@ mod tests {
                     None,
                     Some(&mut publish)
                 )
-                .expect("retry the same WAL record"),
+                .expect("retry"),
             ApplyOutcome::Applied
         );
         assert_eq!(applier.last_applied_lsn(), 1);
@@ -2254,9 +2069,9 @@ mod tests {
 
     #[test]
     fn bookmark_timeout_does_not_wait_for_inflight_apply_lock() {
-        let applier = std::sync::Arc::new(LogicalChangeApplier::new(0));
+        let applier = Arc::new(LogicalChangeApplier::new(0));
         let apply = applier.apply_lock.lock().expect("inflight apply");
-        let reader = std::sync::Arc::clone(&applier);
+        let reader = Arc::clone(&applier);
         let (send, receive) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             send.send(reader.wait_for_bookmark(
@@ -2269,90 +2084,18 @@ mod tests {
         drop(apply);
         thread.join().expect("waiter");
         assert!(matches!(
-            result.expect("bookmark respects its deadline during apply"),
+            result.expect("bookmark deadline"),
             Err(BookmarkWaitError::Timeout { .. })
         ));
     }
 
     #[test]
-    fn apply_idempotent_on_duplicate_lsn_same_payload() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        let r = record(5, b"same");
-        applier.apply(&db, &r, ApplyMode::Replica).unwrap();
-        assert_eq!(
-            applier.apply(&db, &r, ApplyMode::Replica).unwrap(),
-            ApplyOutcome::Idempotent
-        );
-        assert_eq!(applier.last_applied_lsn(), 5);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn apply_fails_closed_on_lsn_collision_diff_payload() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        applier
-            .apply(&db, &record(7, b"first"), ApplyMode::Replica)
-            .unwrap();
-        let err = applier
-            .apply(&db, &record(7, b"different"), ApplyMode::Replica)
-            .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::Divergence { lsn: 7, .. }),
-            "got {err:?}"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn apply_fails_closed_on_same_lsn_different_term() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        applier
-            .apply(&db, &record(7, b"same").with_term(1), ApplyMode::Replica)
-            .unwrap();
-        let err = applier
-            .apply(&db, &record(7, b"same").with_term(2), ApplyMode::Replica)
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                LogicalApplyError::Divergence {
-                    lsn: 7,
-                    expected_term: 1,
-                    got_term: 2,
-                    ..
-                }
-            ),
-            "got {err:?}"
-        );
-        assert_eq!(applier.last_applied_term(), 1);
-        assert_eq!(applier.last_applied_lsn(), 7);
-        let _ = std::fs::remove_file(path);
-    }
-
-    // Issue #835 — a record from a term behind the replica's adopted term
-    // is fenced at the apply boundary: rejected, counted, and crucially the
-    // LSN/term chain does NOT advance, so a returning ex-primary on a stale
-    // term cannot move any watermark.
-    #[test]
-    fn apply_fences_stale_term_record() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-
-        // Replica adopts term 5 from the legitimate primary at lsn 1.
-        applier
-            .apply(&db, &record(1, b"a").with_term(5), ApplyMode::Replica)
-            .unwrap();
-        assert_eq!(applier.last_applied_term(), 5);
-        assert_eq!(applier.last_applied_lsn(), 1);
-
-        // A returning ex-primary streams the next record on the old term 4.
-        let before = applier.metrics().fenced_total.load(Ordering::Relaxed);
-        let err = applier
-            .apply(&db, &record(2, b"b").with_term(4), ApplyMode::Replica)
-            .unwrap_err();
+    fn apply_term_fence_blocks_stale_and_adopts_higher_term() {
+        let t1 = open_db();
+        let a1 = LogicalChangeApplier::new(0);
+        a1.apply(&t1.db, &record(1, b"a").with_term(5), ApplyMode::Replica).unwrap();
+        assert_eq!((a1.last_applied_term(), a1.last_applied_lsn()), (5, 1));
+        let err = a1.apply(&t1.db, &record(2, b"b").with_term(4), ApplyMode::Replica).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -2365,74 +2108,28 @@ mod tests {
             "got {err:?}"
         );
         assert_eq!(err.kind(), ApplyErrorKind::Fenced);
-        assert_eq!(
-            applier.metrics().fenced_total.load(Ordering::Relaxed),
-            before + 1,
-            "the fence must leave a metrics trail"
-        );
-        // The fenced record advanced nothing — no apply, no watermark move.
-        assert_eq!(applier.last_applied_lsn(), 1, "watermark must not advance");
-        assert_eq!(applier.last_applied_term(), 5);
-        assert_eq!(
-            applier.received_frontier_lsn(),
-            1,
-            "a fenced record must not even advance the received frontier"
-        );
-        let _ = std::fs::remove_file(path);
+        assert_eq!(a1.metrics().fenced_total.load(Ordering::Relaxed), 1);
+        assert_eq!((a1.last_applied_lsn(), a1.last_applied_term(), a1.received_frontier_lsn()), (1, 5, 1));
+
+        let t2 = open_db();
+        let a2 = LogicalChangeApplier::new(0);
+        a2.apply(&t2.db, &record(1, b"a").with_term(3), ApplyMode::Replica).unwrap();
+        a2.apply(&t2.db, &record(2, b"b").with_term(3), ApplyMode::Replica).unwrap();
+        assert_eq!(a2.last_applied_term(), 3);
+        a2.apply(&t2.db, &record(3, b"c").with_term(7), ApplyMode::Replica).unwrap();
+        assert_eq!((a2.last_applied_term(), a2.last_applied_lsn()), (7, 3));
+        let err = a2.apply(&t2.db, &record(4, b"d").with_term(3), ApplyMode::Replica).unwrap_err();
+        assert!(matches!(err, LogicalApplyError::StaleTermFenced { .. }), "got {err:?}");
     }
 
-    // The fence only bites a *behind* term. A record on the same term
-    // applies normally, and a record on a higher term is the new primary's
-    // timeline — adopted on apply.
     #[test]
-    fn apply_admits_same_term_and_adopts_higher_term() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-
-        applier
-            .apply(&db, &record(1, b"a").with_term(3), ApplyMode::Replica)
-            .unwrap();
-        // Same term → admitted.
-        applier
-            .apply(&db, &record(2, b"b").with_term(3), ApplyMode::Replica)
-            .unwrap();
-        assert_eq!(applier.last_applied_term(), 3);
-        // Higher term → adopted.
-        applier
-            .apply(&db, &record(3, b"c").with_term(7), ApplyMode::Replica)
-            .unwrap();
-        assert_eq!(applier.last_applied_term(), 7);
-        assert_eq!(applier.last_applied_lsn(), 3);
-
-        // Now a record back on term 3 is fenced.
-        let err = applier
-            .apply(&db, &record(4, b"d").with_term(3), ApplyMode::Replica)
-            .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::StaleTermFenced { .. }),
-            "got {err:?}"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    // Issue #991 — a record stamped for the target range but carrying an
-    // ownership epoch behind the range's accepted epoch is a write from a
-    // deposed owner. It is fenced at the apply boundary: rejected, counted on
-    // the Fenced lane, and the LSN/term chain does not advance.
-    #[test]
-    fn apply_fenced_rejects_stale_ownership_epoch() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        let fence = RangeAuthority {
-            range_id: 7,
-            min_term: 1,
-            min_ownership_epoch: 5,
-        };
-
-        let stale = record(1, b"a").with_range_authority(7, 4);
-        let before = applier.metrics().fenced_total.load(Ordering::Relaxed);
-        let err = applier
-            .apply_fenced(&db, &stale, ApplyMode::Replica, Some(&fence))
+    fn apply_range_fence_enforces_epoch_and_term_and_ignores_other_ranges() {
+        // Stale ownership epoch rejected on Replica.
+        let t1 = open_db();
+        let a1 = LogicalChangeApplier::new(0);
+        let f7 = RangeAuthority { range_id: 7, min_term: 1, min_ownership_epoch: 5 };
+        let err = a1
+            .apply_fenced(&t1.db, &record(1, b"a").with_range_authority(7, 4), ApplyMode::Replica, Some(&f7))
             .unwrap_err();
         assert!(
             matches!(
@@ -2440,111 +2137,50 @@ mod tests {
                 LogicalApplyError::RangeFenced {
                     range_id: 7,
                     lsn: 1,
-                    reason: RangeAdmitError::StaleOwnershipEpoch {
-                        record_epoch: 4,
-                        accepted_epoch: 5,
-                    },
+                    reason: RangeAdmitError::StaleOwnershipEpoch { record_epoch: 4, accepted_epoch: 5 },
                 }
             ),
             "got {err:?}"
         );
         assert_eq!(err.kind(), ApplyErrorKind::Fenced);
-        assert_eq!(
-            applier.metrics().fenced_total.load(Ordering::Relaxed),
-            before + 1
-        );
-        assert_eq!(applier.last_applied_lsn(), 0, "watermark must not advance");
-        assert_eq!(
-            applier.received_frontier_lsn(),
-            0,
-            "a range-fenced record must not advance the received frontier"
-        );
-        let _ = std::fs::remove_file(path);
-    }
+        assert_eq!(a1.metrics().fenced_total.load(Ordering::Relaxed), 1);
+        assert_eq!((a1.last_applied_lsn(), a1.received_frontier_lsn()), (0, 0));
 
-    // Issue #991 — the same fence applies on the recovery/restore path: a
-    // record on a stale term for the target range is rejected there too.
-    #[test]
-    fn apply_fenced_rejects_stale_range_term_on_restore() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        let fence = RangeAuthority {
-            range_id: 3,
-            min_term: 6,
-            min_ownership_epoch: 1,
-        };
-
-        let stale = record(1, b"a").with_term(4).with_range_authority(3, 9);
-        let err = applier
-            .apply_fenced(&db, &stale, ApplyMode::Restore, Some(&fence))
+        // Stale range term rejected on Restore.
+        let t2 = open_db();
+        let a2 = LogicalChangeApplier::new(0);
+        let f3 = RangeAuthority { range_id: 3, min_term: 6, min_ownership_epoch: 1 };
+        let err = a2
+            .apply_fenced(&t2.db, &record(1, b"a").with_term(4).with_range_authority(3, 9), ApplyMode::Restore, Some(&f3))
             .unwrap_err();
         assert!(
             matches!(
                 err,
                 LogicalApplyError::RangeFenced {
                     range_id: 3,
-                    reason: RangeAdmitError::StaleTerm {
-                        record_term: 4,
-                        accepted_term: 6,
-                    },
+                    reason: RangeAdmitError::StaleTerm { record_term: 4, accepted_term: 6 },
                     ..
                 }
             ),
             "got {err:?}"
         );
-        let _ = std::fs::remove_file(path);
+
+        // Current epoch applies and different range bypasses fence.
+        let t3 = open_db();
+        let a3 = LogicalChangeApplier::new(0);
+        a3.apply_fenced(&t3.db, &record(1, b"a").with_range_authority(7, 5), ApplyMode::Replica, Some(&f7))
+            .expect("current applies");
+        a3.apply_fenced(&t3.db, &record(2, b"b").with_range_authority(99, 1), ApplyMode::Replica, Some(&f7))
+            .expect("other range bypasses");
+        assert_eq!(a3.last_applied_lsn(), 2);
     }
 
-    // Issue #991 — a record current for the range applies through the fence,
-    // and a record for a *different* range is not gated by this fence.
-    #[test]
-    fn apply_fenced_admits_current_and_ignores_other_ranges() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        let fence = RangeAuthority {
-            range_id: 7,
-            min_term: 1,
-            min_ownership_epoch: 5,
-        };
-
-        // Current epoch for the fenced range → applies and advances.
-        applier
-            .apply_fenced(
-                &db,
-                &record(1, b"a").with_range_authority(7, 5),
-                ApplyMode::Replica,
-                Some(&fence),
-            )
-            .expect("current record applies");
-        assert_eq!(applier.last_applied_lsn(), 1);
-
-        // A record stamped for a different (stale-looking) range is not this
-        // fence's concern and still applies.
-        applier
-            .apply_fenced(
-                &db,
-                &record(2, b"b").with_range_authority(99, 1),
-                ApplyMode::Replica,
-                Some(&fence),
-            )
-            .expect("other-range record bypasses this fence");
-        assert_eq!(applier.last_applied_lsn(), 2);
-        let _ = std::fs::remove_file(path);
-    }
-
-    // Issue #992 — end-to-end range-indexed catch-up over the single physical
-    // WAL: a follower plans its range's work out of the shared stream, then
-    // applies exactly that work through the same `apply_fenced` gate. The other
-    // range's records and a deposed-owner write never reach apply.
     #[test]
     fn range_catchup_plan_applies_only_its_range_through_the_fence() {
         use crate::replication::cdc::{plan_range_catchup, RangeStreamPosition, RangeStreamReject};
 
-        let (db, path) = open_db();
+        let t = open_db();
         let applier = LogicalChangeApplier::new(0);
-
-        // One sequential WAL slice: range 7 at LSN 1..3 (epoch 5), range 9 at
-        // 4..5, and a returning ex-owner of range 7 at LSN 6 on a stale epoch.
         let stream = vec![
             record(1, b"a").with_range_authority(7, 5),
             record(2, b"b").with_range_authority(7, 5),
@@ -2553,164 +2189,72 @@ mod tests {
             record(5, b"e").with_range_authority(9, 2),
             record(6, b"f").with_range_authority(7, 4),
         ];
-
-        // Range-7 follower resumes from origin, already knowing owner epoch 5.
         let position = RangeStreamPosition::new(7, 0, 1, 5);
         let plan = plan_range_catchup(&position, &stream);
-
-        // Only range 7's current records were selected; the stale-epoch write
-        // is rejected, not selected.
         assert_eq!(plan.apply, vec![0, 1, 2]);
         assert_eq!(
             plan.rejected,
             vec![RangeStreamReject {
                 lsn: 6,
-                error: RangeAdmitError::StaleOwnershipEpoch {
-                    record_epoch: 4,
-                    accepted_epoch: 5,
-                },
+                error: RangeAdmitError::StaleOwnershipEpoch { record_epoch: 4, accepted_epoch: 5 },
             }]
         );
         assert_eq!(plan.resume.applied_lsn, 3);
 
-        // Apply exactly the planned records through the per-range fence.
         let fence = position.authority();
         for index in &plan.apply {
             applier
-                .apply_fenced(&db, &stream[*index], ApplyMode::Replica, Some(&fence))
-                .expect("planned record applies through the fence");
+                .apply_fenced(&t.db, &stream[*index], ApplyMode::Replica, Some(&fence))
+                .expect("planned record applies");
         }
         assert_eq!(applier.last_applied_lsn(), 3);
-
-        // The deposed-owner record the plan refused is exactly what the apply
-        // fence would also reject, never advancing the chain.
-        let stale = &stream[5];
         let err = applier
-            .apply_fenced(&db, stale, ApplyMode::Replica, Some(&fence))
+            .apply_fenced(&t.db, &stream[5], ApplyMode::Replica, Some(&fence))
             .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::RangeFenced { range_id: 7, .. }),
-            "got {err:?}"
-        );
-        assert_eq!(
-            applier.last_applied_lsn(),
-            3,
-            "stale write must not advance"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn apply_skips_older_lsn() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        applier
-            .apply(&db, &record(1, b"a"), ApplyMode::Replica)
-            .unwrap();
-        applier
-            .apply(&db, &record(2, b"b"), ApplyMode::Replica)
-            .unwrap();
-        assert_eq!(
-            applier
-                .apply(&db, &record(1, b"a"), ApplyMode::Replica)
-                .unwrap(),
-            ApplyOutcome::Skipped
-        );
-        assert_eq!(applier.last_applied_lsn(), 2);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn apply_returns_gap_on_future_lsn() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        applier
-            .apply(&db, &record(1, b"a"), ApplyMode::Replica)
-            .unwrap();
-        let err = applier
-            .apply(&db, &record(5, b"e"), ApplyMode::Replica)
-            .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::Gap { last: 1, next: 5 }),
-            "got {err:?}"
-        );
-        assert_eq!(applier.last_applied_lsn(), 1);
-        let _ = std::fs::remove_file(path);
+        assert!(matches!(err, LogicalApplyError::RangeFenced { range_id: 7, .. }), "got {err:?}");
+        assert_eq!(applier.last_applied_lsn(), 3);
     }
 
     #[test]
     fn apply_fenced_batch_commits_atomically_and_enforces_fencing_and_gaps() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("batch.rdb");
-        let db = RedDB::open(&path).expect("open db");
+        let t = open_db();
         let applier = LogicalChangeApplier::new(0);
-        let fence = RangeAuthority {
-            range_id: 4,
-            min_term: 2,
-            min_ownership_epoch: 3,
-        };
+        let fence = RangeAuthority { range_id: 4, min_term: 2, min_ownership_epoch: 3 };
         let stamped = |lsn: u64, term: u64, epoch: u64, payload: &[u8]| {
-            let mut rec = record(lsn, payload);
-            rec.term = term;
-            rec.range_id = Some(4);
-            rec.ownership_epoch = Some(epoch);
-            rec
+            record(lsn, payload).with_term(term).with_range_authority(4, epoch)
         };
 
-        // Valid 5-record batch commits in one durable WAL flush.
-        let batch = vec![
-            stamped(1, 2, 3, b"r1"),
-            stamped(2, 2, 3, b"r2"),
-            stamped(3, 2, 3, b"r3"),
-            stamped(4, 2, 3, b"r4"),
-            stamped(5, 2, 3, b"r5"),
-        ];
-        let applied = applier
-            .apply_fenced_batch(&db, &batch, ApplyMode::Replica, Some(&fence))
-            .expect("valid batch applies");
-        assert_eq!(applied, 5);
+        let batch: Vec<_> = (1..=5)
+            .map(|i| stamped(i, 2, 3, format!("r{i}").as_bytes()))
+            .collect();
+        assert_eq!(applier.apply_fenced_batch(&t.db, &batch, ApplyMode::Replica, Some(&fence)).unwrap(), 5);
+        assert_eq!(applier.last_applied_lsn(), 5);
+        assert_eq!(applier.apply_fenced_batch(&t.db, &batch, ApplyMode::Replica, Some(&fence)).unwrap(), 0);
         assert_eq!(applier.last_applied_lsn(), 5);
 
-        // Idempotent replay of already-applied batch applies 0 and stays at LSN 5.
-        let replayed = applier
-            .apply_fenced_batch(&db, &batch, ApplyMode::Replica, Some(&fence))
-            .expect("idempotent batch replay");
-        assert_eq!(replayed, 0);
-        assert_eq!(applier.last_applied_lsn(), 5);
-
-        // Batch containing a stale-epoch record is rejected fail-closed BEFORE applying any row.
         let poisoned = vec![stamped(6, 2, 3, b"r6"), stamped(7, 2, 2, b"stale")];
-        let err = applier
-            .apply_fenced_batch(&db, &poisoned, ApplyMode::Replica, Some(&fence))
-            .unwrap_err();
-        assert!(matches!(err, LogicalApplyError::RangeFenced { range_id: 4, .. }));
+        assert!(matches!(
+            applier.apply_fenced_batch(&t.db, &poisoned, ApplyMode::Replica, Some(&fence)),
+            Err(LogicalApplyError::RangeFenced { range_id: 4, .. })
+        ));
         assert_eq!(applier.last_applied_lsn(), 5);
 
-        // Batch with an LSN gap is rejected fail-closed without partial progress.
         let gapped = vec![stamped(6, 2, 3, b"r6"), stamped(8, 2, 3, b"gap")];
-        let err = applier
-            .apply_fenced_batch(&db, &gapped, ApplyMode::Replica, Some(&fence))
-            .unwrap_err();
-        assert!(matches!(err, LogicalApplyError::Gap { last: 6, next: 8 }));
+        assert!(matches!(
+            applier.apply_fenced_batch(&t.db, &gapped, ApplyMode::Replica, Some(&fence)),
+            Err(LogicalApplyError::Gap { last: 6, next: 8 })
+        ));
         assert_eq!(applier.last_applied_lsn(), 5);
     }
 
     #[test]
     fn apply_fenced_batch_fresh_inserts_skip_mvcc_scan_updates_supersede_and_lazy_hash_catches_divergence()
     {
-        let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory replica");
-        replica
-            .execute_query("CREATE TABLE metrics (id INT, val INT)")
-            .expect("create table");
+        let replica = in_memory_replica("CREATE TABLE metrics (id INT, val INT)");
         let db = replica.db();
         let format_version = db.store().format_version();
         let applier = LogicalChangeApplier::new(0);
-        let fence = RangeAuthority {
-            range_id: 9,
-            min_term: 1,
-            min_ownership_epoch: 1,
-        };
+        let fence = RangeAuthority { range_id: 9, min_term: 1, min_ownership_epoch: 1 };
 
         let make_row_record =
             |lsn: u64, op: ChangeOperation, entity_id: u64, logical_id: u64, val: i64| {
@@ -2726,113 +2270,58 @@ mod tests {
                     )),
                 );
                 row.set_logical_id(EntityId::new(logical_id));
-                let mut rec = change_record_from_entity(
-                    lsn,
-                    100 + lsn,
-                    op,
-                    "metrics",
-                    "row",
-                    &row,
-                    format_version,
-                    None,
-                );
-                rec.term = 1;
-                rec.range_id = Some(9);
-                rec.ownership_epoch = Some(1);
-                rec
+                change_record_from_entity(lsn, 100 + lsn, op, "metrics", "row", &row, format_version, None)
+                    .with_term(1)
+                    .with_range_authority(9, 1)
             };
 
-        // 1. Fresh monotonic INSERT batch (logical_id == entity_id) takes the O(1) fast path.
-        let inserts: Vec<ChangeRecord> = (1..=64)
+        let inserts: Vec<_> = (1..=64)
             .map(|i| make_row_record(i, ChangeOperation::Insert, i, i, i as i64 * 10))
             .collect();
-        let applied = applier
-            .apply_fenced_batch(db.as_ref(), &inserts, ApplyMode::Replica, Some(&fence))
-            .expect("fresh insert batch applies");
-        assert_eq!(applied, 64);
-        assert_eq!(applier.last_applied_lsn(), 64);
         assert_eq!(
-            replica
-                .execute_query("SELECT id FROM metrics")
-                .expect("query metrics")
-                .result
-                .records
-                .len(),
+            applier.apply_fenced_batch(db.as_ref(), &inserts, ApplyMode::Replica, Some(&fence)).unwrap(),
             64
         );
+        assert_eq!(applier.last_applied_lsn(), 64);
+        assert_eq!(query_len(&replica, "SELECT id FROM metrics"), 64);
 
-        // 2. Lazy hashing still catches cross-batch divergence at the batch tail LSN (64).
-        let divergent_cross = vec![make_row_record(
-            64,
-            ChangeOperation::Insert,
-            64,
-            64,
-            999_999,
-        )];
         let err = applier
             .apply_fenced_batch(
                 db.as_ref(),
-                &divergent_cross,
+                &[make_row_record(64, ChangeOperation::Insert, 64, 64, 999_999)],
                 ApplyMode::Replica,
                 Some(&fence),
             )
             .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::Divergence { lsn: 64, .. }),
-            "expected cross-batch divergence at LSN 64, got {err:?}"
-        );
+        assert!(matches!(err, LogicalApplyError::Divergence { lsn: 64, .. }), "got {err:?}");
 
-        // 3. Lazy hashing still catches in-batch duplicate LSN divergence before mutating storage.
-        let divergent_in_batch = vec![
-            make_row_record(65, ChangeOperation::Insert, 65, 65, 650),
-            make_row_record(65, ChangeOperation::Insert, 65, 65, 651),
-        ];
         let err = applier
             .apply_fenced_batch(
                 db.as_ref(),
-                &divergent_in_batch,
+                &[
+                    make_row_record(65, ChangeOperation::Insert, 65, 65, 650),
+                    make_row_record(65, ChangeOperation::Insert, 65, 65, 651),
+                ],
                 ApplyMode::Replica,
                 Some(&fence),
             )
             .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::Divergence { lsn: 65, .. }),
-            "expected in-batch divergence at LSN 65, got {err:?}"
-        );
+        assert!(matches!(err, LogicalApplyError::Divergence { lsn: 65, .. }), "got {err:?}");
         assert_eq!(applier.last_applied_lsn(), 64);
 
-        // 4. Versioned MVCC UPDATE (new physical entity_id=1001, logical_id=1) MUST still
-        // supersede the prior physical row (entity_id=1) so only 64 live rows remain.
-        let update_batch = vec![make_row_record(
-            65,
-            ChangeOperation::Update,
-            1001,
-            1,
-            42_000,
-        )];
-        let applied_upd = applier
-            .apply_fenced_batch(db.as_ref(), &update_batch, ApplyMode::Replica, Some(&fence))
-            .expect("mvcc update applies");
-        assert_eq!(applied_upd, 1);
+        assert_eq!(
+            applier
+                .apply_fenced_batch(
+                    db.as_ref(),
+                    &[make_row_record(65, ChangeOperation::Update, 1001, 1, 42_000)],
+                    ApplyMode::Replica,
+                    Some(&fence),
+                )
+                .unwrap(),
+            1
+        );
         assert_eq!(applier.last_applied_lsn(), 65);
-        let live_after = replica
-            .execute_query("SELECT id, val FROM metrics WHERE id = 1")
-            .expect("select updated row")
-            .result
-            .records;
-        assert_eq!(
-            live_after.len(),
-            1,
-            "MVCC update must supersede old physical version, leaving exactly 1 live row for id=1"
-        );
-        assert_eq!(
-            replica
-                .execute_query("SELECT id FROM metrics")
-                .expect("count all live rows")
-                .result
-                .records
-                .len(),
-            64
-        );
+        assert_eq!(query_len(&replica, "SELECT id, val FROM metrics WHERE id = 1"), 1);
+        assert_eq!(query_len(&replica, "SELECT id FROM metrics"), 64);
     }
 }
