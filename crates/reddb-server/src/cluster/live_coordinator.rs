@@ -1618,6 +1618,9 @@ impl LiveClusterCoordinator {
         .clamp(1, usize::from(PRODUCTION_HASH_SLOT_COUNT));
         let rf = self.config.replication_factor.clamp(1, member_count);
 
+        // Continue the round robin across collections so the remainder of
+        // every uneven split does not always land on the same data members.
+        let first_owner = self.catalog.read().range_count() % member_count;
         let mut wire_ranges = Vec::with_capacity(num_ranges);
         for idx in 0..num_ranges {
             let slot_start = ((idx as u32 * u32::from(PRODUCTION_HASH_SLOT_COUNT))
@@ -1628,7 +1631,7 @@ impl LiveClusterCoordinator {
                 (((idx + 1) as u32 * u32::from(PRODUCTION_HASH_SLOT_COUNT)) / num_ranges as u32)
                     as u16
             };
-            let owner_idx = idx % member_count;
+            let owner_idx = (first_owner + idx) % member_count;
             let owner_id = data_peers[owner_idx].node_id.clone();
             let mut replicas = Vec::with_capacity(rf.saturating_sub(1));
             for offset in 1..rf {
@@ -1713,29 +1716,37 @@ impl LiveClusterCoordinator {
 
         self.sync_from_supervisor_log();
         let dead_identity = node_identity_for_id(dead_node_id);
-        let peer_wms = self.supervisor.peer_range_watermarks();
-        let local_wms = self.range_watermarks.read().clone();
+        // Once the batch has committed, later heartbeats for the same
+        // missing peer need no copies of the catalog or range watermarks.
+        let mut scratch = {
+            let catalog = self.catalog.read();
+            if !catalog.entries().any(|r| r.owner() == &dead_identity) {
+                return 0;
+            }
+            catalog.clone()
+        };
         let live_peers = self.supervisor.recently_seen_peers(Duration::from_millis(
             self.config.failover_unreachable_ms,
         ));
-
-        let owned_ranges: Vec<RangeOwnership> = self
-            .catalog
-            .read()
-            .entries()
-            .filter(|r| r.owner() == &dead_identity)
-            .cloned()
-            .collect();
-
-        if owned_ranges.is_empty() {
+        if live_peers.contains(dead_node_id) {
             return 0;
+        }
+        let peer_wms = self.supervisor.peer_range_watermarks();
+        let local_wms = self.range_watermarks.read().clone();
+        let mut owner_load = BTreeMap::<NodeIdentity, usize>::new();
+        let mut owned_ranges = Vec::new();
+        for range in scratch.entries() {
+            if range.owner() == &dead_identity {
+                owned_ranges.push(range.clone());
+            } else {
+                *owner_load.entry(range.owner().clone()).or_default() += 1;
+            }
         }
 
         // Plan and apply ALL promotions for `dead_node_id` into one scratch
         // catalog, then commit them in ONE atomic `FailoverRanges` quorum
         // proposal + 1 `fsync` + 1 immediate heartbeat push (instead of N
         // sequential proposals and waiting for the next heartbeat tick).
-        let mut scratch = self.catalog.read().clone();
         let mut promoted_wire: Vec<WireRangeOwnership> = Vec::with_capacity(owned_ranges.len());
         let mut promoted_logs: Vec<(String, u64, String, String, u64, u64)> =
             Vec::with_capacity(owned_ranges.len());
@@ -1779,10 +1790,6 @@ impl LiveClusterCoordinator {
             if candidates.is_empty() {
                 continue;
             }
-            // Prefer the most caught-up live hot-mirror candidate.
-            candidates.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)).then_with(|| a.0.cmp(&b.0)));
-            let chosen = candidates[0].0.clone();
-
             let watermark = CommitWatermark {
                 term: max_term,
                 lsn: max_lsn,
@@ -1815,7 +1822,14 @@ impl LiveClusterCoordinator {
                     continue;
                 }
             };
-            match execute_hot_mirror_failover(&mut scratch, &plan, &chosen) {
+            // Only equally caught-up mirrors may compete on load. Include
+            // promotions already planned for other collections in this batch.
+            let Some(chosen) = plan.eligible_candidates().iter().min_by_key(|id| {
+                (owner_load.get(*id).copied().unwrap_or(0), *id)
+            }) else {
+                continue;
+            };
+            match execute_hot_mirror_failover(&mut scratch, &plan, chosen) {
                 Ok(evidence) => {
                     let Some(updated) =
                         scratch.range(range.collection(), range.range_id()).cloned()
@@ -1823,6 +1837,7 @@ impl LiveClusterCoordinator {
                         continue;
                     };
                     promoted_wire.push(WireRangeOwnership::from_range(&updated));
+                    *owner_load.entry(chosen.clone()).or_default() += 1;
                     promoted_logs.push((
                         coll_name,
                         rid,
@@ -1859,8 +1874,9 @@ impl LiveClusterCoordinator {
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
             .await;
         if matches!(reply, Ok(ref r) if r.committed) {
+            // The supervisor already broadcasts the committed index before
+            // replying. A third round would wait on the same unavailable peer.
             self.sync_from_supervisor_log();
-            self.supervisor.broadcast_heartbeat_once().await;
             for (coll_name, rid, prev, next, old_ep, new_ep) in promoted_logs {
                 tracing::info!(
                     target: "reddb::cluster",
