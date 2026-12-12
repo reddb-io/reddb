@@ -1867,7 +1867,8 @@ mod tests {
         )
         .expect("runtime");
         let db = runtime.db();
-        let pager = db.store().pager().expect("pager");
+        let store = db.store();
+        let pager = store.pager().expect("pager");
         let auth = Arc::new(
             AuthStore::with_vault_certificate(
                 AuthConfig::default(),

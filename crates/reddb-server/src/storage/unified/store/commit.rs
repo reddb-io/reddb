@@ -3397,7 +3397,7 @@ mod tests {
     use std::time::SystemTime;
 
     fn open_coord(path: impl AsRef<Path>, mode: DurabilityMode) -> StoreCommitCoordinator {
-        StoreCommitCoordinator::open(path, mode, GroupCommitOptions::default())
+        StoreCommitCoordinator::open(path.as_ref(), mode, GroupCommitOptions::default())
             .expect("open coordinator")
     }
 
@@ -4494,7 +4494,7 @@ mod tests {
         else {
             panic!("expected page integrity error");
         };
-        assert_eq!((integrity.zone, integrity.detail), ("page", "missing published tree generation proof"));
+        assert_eq!((integrity.zone.as_str(), integrity.detail.as_str()), ("page", "missing published tree generation proof"));
         let retained = format!("experimental retained released root {}", integrity.id);
         assert!(stderr.lines().any(|line| line == retained), "{integrity:?}");
         assert_eq!(std::fs::read(&path).unwrap(), original);

@@ -737,7 +737,7 @@ fn push_column_profile_stats(
     rows: &mut Vec<UnifiedRecord>,
     schema: &Arc<Vec<Arc<str>>>,
     collection: &str,
-    column: &crate::storage::query::planner::ColumnStats,
+    column: &crate::storage::query::planner::stats_catalog::AnalyzedColumnStats,
 ) {
     for (metric, value) in [
         ("null_count", Value::UnsignedInteger(column.null_count)),

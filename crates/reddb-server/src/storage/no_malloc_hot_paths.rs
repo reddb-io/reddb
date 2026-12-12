@@ -13,7 +13,7 @@ use super::query::planner::cache::{CachedPlan, PlanCache};
 use super::query::planner::cost::PlanCost;
 use super::query::planner::QueryPlan;
 use super::unified::hash_index::HashIndex;
-use super::unified::segment::GrowingSegment;
+use super::unified::segment::{GrowingSegment, UnifiedSegment};
 use super::unified::{EntityId, UnifiedEntity};
 use super::wal::WalRecord;
 use reddb_rql::ast::{Projection, QueryExpr, TableQuery};

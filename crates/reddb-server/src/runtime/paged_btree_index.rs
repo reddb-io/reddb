@@ -2065,7 +2065,7 @@ mod tests {
     }
 
     fn paged_options(path: impl AsRef<Path>) -> RedDBOptions {
-        RedDBOptions::persistent(path)
+        RedDBOptions::persistent(path.as_ref())
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection())
             .expect("profile")
@@ -2445,7 +2445,7 @@ mod tests {
         use crate::storage::unified::hash_index::DeferredRows;
         let mut overlay = super::OverlayBtree::default();
         let ids = [1, 2, 3, 4, 5].map(EntityId::new);
-        for id in ids[..3] {
+        for &id in &ids[..3] {
             overlay.insert(vec![1], id);
         }
         let cut = overlay.revision;

@@ -255,7 +255,7 @@ impl RedDBRuntime {
         self.collect_join_projection_columns(join, &projections, &mut by_table)?;
 
         for (table, columns) in by_table {
-            let mut query = TableQuery::new(table);
+            let mut query = TableQuery::new(&table);
             query.columns = columns.into_iter().map(Projection::Column).collect();
             self.check_table_column_projection_authz(&query, frame)?;
         }

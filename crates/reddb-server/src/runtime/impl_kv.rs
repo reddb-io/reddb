@@ -3205,7 +3205,24 @@ impl RedDBRuntime {
         since_lsn: u64,
         max_count: usize,
     ) -> Vec<crate::replication::cdc::KvWatchEvent> {
-        self.kv_watch_events_since(collection, key, since_lsn, max_count)
+        self.visible_vault_events(self.kv_watch_events_since(collection, key, since_lsn, max_count))
+    }
+
+    pub fn vault_watch_events_since_prefix(
+        &self,
+        collection: &str,
+        prefix: &str,
+        since_lsn: u64,
+        max_count: usize,
+    ) -> Vec<crate::replication::cdc::KvWatchEvent> {
+        self.visible_vault_events(self.kv_watch_events_since_prefix(collection, prefix, since_lsn, max_count))
+    }
+
+    fn visible_vault_events(
+        &self,
+        events: Vec<crate::replication::cdc::KvWatchEvent>,
+    ) -> Vec<crate::replication::cdc::KvWatchEvent> {
+        events
             .into_iter()
             .filter(|event| {
                 vault_watch_in_scope(event, current_tenant().as_deref())

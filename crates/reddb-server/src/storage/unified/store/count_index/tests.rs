@@ -32,12 +32,12 @@ fn bulk_rows(store: &UnifiedStore, count: u64, make: impl Fn(u64) -> UnifiedEnti
     store.get_collection("rows").unwrap().bulk_insert((1..=count).map(make).collect()).unwrap();
 }
 
-fn start_deferred(store: &UnifiedStore) -> CountIndexBuild {
+fn start_deferred(store: &UnifiedStore) -> CountBuild {
     store.register_count_index_deferred("rows").unwrap();
     store.start_count_build("rows").unwrap().unwrap()
 }
 
-fn finish_build(build: &mut CountIndexBuild, store: &UnifiedStore) {
+fn finish_build(build: &mut CountBuild, store: &UnifiedStore) {
     while !build.step(store).unwrap() {}
 }
 

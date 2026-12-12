@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn out_of_range_emits_citation_and_warning() {
         let r = parse("see [^5] and [^1]", 2);
-        assert_eq!((r.citations.len(), r.warnings.len(), r.warnings[0].kind, r.citations[0].marker, r.citations[0].source_index), (2, 1, CitationWarningKind::OutOfRange, 5, 4));
+        assert_eq!((r.citations.len(), r.warnings.len(), &r.warnings[0].kind, r.citations[0].marker, r.citations[0].source_index), (2, 1, &CitationWarningKind::OutOfRange, 5, 4));
     }
 
     #[test]

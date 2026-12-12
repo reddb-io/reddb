@@ -2715,7 +2715,7 @@ mod tests {
 
     #[test]
     fn replication_and_ws_allowed_origins_parsers() {
-        use crate::replication::QuorumMode;
+        use crate::replication::quorum::QuorumMode;
         assert_eq!(parse_replication_term(None).expect("default"), crate::replication::DEFAULT_REPLICATION_TERM);
         assert_eq!(parse_replication_term(Some("8")).expect("explicit"), 8);
         for raw in ["", "0", "-1", "abc"] {

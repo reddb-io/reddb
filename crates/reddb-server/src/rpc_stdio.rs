@@ -2024,7 +2024,7 @@ mod tests {
             let rt = make_runtime();
             let bound = handle(&rt, &query_request_with_params(1, "SELECT ? AS v", vec![value.clone()]));
             let inlined = handle(&rt, &query_request(2, &format!("SELECT {} AS v", sql_literal_for_json(&value))));
-            prop_assert_eq!(result_rows(&bound), result_rows(&inlined), "bound={bound}, inlined={inlined}");
+            prop_assert_eq!(result_rows(&bound), result_rows(&inlined), "bound={}, inlined={}", bound, inlined);
         }
     }
 

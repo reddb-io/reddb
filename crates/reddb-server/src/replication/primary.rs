@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reddb_file::{ReplicationSlot, ReplicationSlotInvalidationCause};
@@ -20,13 +20,6 @@ use slots::{
     load_replication_slot_catalog, load_replication_slots, persist_replication_slot_catalog,
     persist_replication_slots,
 };
-
-fn wal_spool_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 fn term_from_payload(payload: &[u8]) -> u64 {
     crate::replication::cdc::ChangeRecord::decode(payload)
@@ -311,15 +304,6 @@ impl LogicalWalSpoolState {
         }
     }
 
-    fn record_appended(&mut self, lsn: u64, frame_len: usize) {
-        self.current_lsn = self.current_lsn.max(lsn);
-        let record_start = self.write_offset;
-        let ordinal = self.record_count;
-        self.note_record(ordinal, lsn, record_start);
-        self.write_offset = record_start + frame_len as u64;
-        self.record_count = ordinal + 1;
-    }
-
     /// Byte offset to start a forward scan from when resuming at
     /// `since_lsn` (exclusive). Returns the offset of the latest
     /// checkpoint whose LSN is `<= since_lsn`, or `0` when no such
@@ -401,25 +385,12 @@ impl LogicalWalSpool {
         state.writer = None;
     }
 
-    fn write_and_sync_locked(
-        path: &Path,
-        state: &mut LogicalWalSpoolState,
-        bytes: &[u8],
-    ) -> io::Result<()> {
-        let res = {
-            let file = Self::ensure_writer(path, state)?;
-            // PLAN.md Phase 2 mandates `sync_all` for logical WAL durability.
-            file.write_all(bytes).and_then(|()| file.sync_all())
-        };
-        if let Err(err) = res {
-            state.writer = None;
-            return Err(err);
-        }
-        Ok(())
-    }
-
     pub fn append(&self, lsn: u64, data: &[u8]) -> io::Result<()> {
-        self.append_with_timestamp(lsn, wal_spool_now_ms(), data)
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.append_with_timestamp(lsn, timestamp_ms, data)
     }
 
     /// Append a batch of logical WAL records with a single `write_all` and a
@@ -428,7 +399,10 @@ impl LogicalWalSpool {
         if records.is_empty() {
             return Ok(());
         }
-        let timestamp_ms = wal_spool_now_ms();
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         let mut encoded = Vec::with_capacity(records.len());
         let mut total_bytes = 0usize;
         for &(lsn, data) in records {
@@ -460,16 +434,43 @@ impl LogicalWalSpool {
         }
 
         if let Some((lsn, frame)) = single_frame {
-            Self::write_and_sync_locked(&self.path, &mut state, &frame)?;
-            state.record_appended(lsn, frame.len());
+            let write_result = {
+                let file = Self::ensure_writer(&self.path, &mut state)?;
+                file.write_all(&frame).and_then(|()| file.sync_all())
+            };
+            if let Err(err) = write_result {
+                state.writer = None;
+                return Err(err);
+            }
+            state.current_lsn = state.current_lsn.max(lsn);
+            let record_start = state.write_offset;
+            let ordinal = state.record_count;
+            state.note_record(ordinal, lsn, record_start);
+            state.write_offset = record_start + frame.len() as u64;
+            state.record_count = ordinal + 1;
             return Ok(());
         }
+
         if pending.is_empty() {
             return Ok(());
         }
-        Self::write_and_sync_locked(&self.path, &mut state, &joined)?;
+
+        let write_result = {
+            let file = Self::ensure_writer(&self.path, &mut state)?;
+            file.write_all(&joined).and_then(|()| file.sync_all())
+        };
+        if let Err(err) = write_result {
+            state.writer = None;
+            return Err(err);
+        }
+
         for (lsn, frame_len) in pending {
-            state.record_appended(lsn, frame_len);
+            state.current_lsn = state.current_lsn.max(lsn);
+            let record_start = state.write_offset;
+            let ordinal = state.record_count;
+            state.note_record(ordinal, lsn, record_start);
+            state.write_offset = record_start + frame_len as u64;
+            state.record_count = ordinal + 1;
         }
         Ok(())
     }
@@ -506,11 +507,34 @@ impl LogicalWalSpool {
         timestamp_ms: u64,
         data: &[u8],
     ) -> io::Result<()> {
+        // Encode before taking the lock, then retain exclusive file/index
+        // ownership through the durability barrier. Open after locking: a
+        // concurrent prune must not replace the inode we are about to append.
         let frame =
             reddb_file::encode_logical_wal_v3(term, ownership_epoch, lsn, timestamp_ms, data)?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::write_and_sync_locked(&self.path, &mut state, &frame)?;
-        state.record_appended(lsn, frame.len());
+        let write_result = {
+            let file = Self::ensure_writer(&self.path, &mut state)?;
+            // PLAN.md Phase 2 mandates `sync_all` for logical WAL durability.
+            // `flush()` only drains the std::io userspace buffer; without
+            // `sync_all` the kernel page cache may still be dirty when an
+            // acknowledged write supposedly committed.
+            file.write_all(&frame).and_then(|()| file.sync_all())
+        };
+        if let Err(err) = write_result {
+            state.writer = None;
+            return Err(err);
+        }
+
+        state.current_lsn = state.current_lsn.max(lsn);
+        // The record we just wrote starts at the prior end-of-file.
+        // Checkpoint it into the seek index if it lands on an interval
+        // boundary, then advance the tracked write offset.
+        let record_start = state.write_offset;
+        let ordinal = state.record_count;
+        state.note_record(ordinal, lsn, record_start);
+        state.write_offset = record_start + frame.len() as u64;
+        state.record_count = ordinal + 1;
         Ok(())
     }
 
@@ -607,9 +631,15 @@ impl LogicalWalSpool {
             // record didn't carry one — downstream consumers that need
             // the operation's logical timestamp continue to use the
             // payload's own ChangeRecord::timestamp field.
-            if entry.timestamp_ms == 0 {
-                entry.timestamp_ms = wal_spool_now_ms();
-            }
+            let timestamp_ms = if entry.timestamp_ms > 0 {
+                entry.timestamp_ms
+            } else {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0)
+            };
+            entry.timestamp_ms = timestamp_ms;
         }
         let current_lsn =
             reddb_file::rewrite_logical_wal_entries(&self.path, &temp_path, &retained)?;
@@ -699,7 +729,7 @@ pub struct PrimaryReplication {
     pub logical_wal_spool: Option<Arc<LogicalWalSpool>>,
     pub replicas: RwLock<Vec<ReplicaState>>,
     pub(crate) routing_endpoints: RwLock<BTreeMap<String, reddb_wire::routing::RoutingEndpoints>>,
-    wal_published_lsn: std::sync::atomic::AtomicU64,
+    wal_appended: (Mutex<u64>, Condvar),
     wal_published: tokio::sync::Notify,
     demoted: std::sync::atomic::AtomicBool,
     // Serving a replica must make progress while every query worker waits for its ACK.
@@ -933,7 +963,7 @@ impl PrimaryReplication {
             logical_wal_spool,
             replicas: RwLock::new(Vec::new()),
             routing_endpoints: RwLock::new(BTreeMap::new()),
-            wal_published_lsn: std::sync::atomic::AtomicU64::new(current_lsn),
+            wal_appended: (Mutex::new(current_lsn), Condvar::new()),
             wal_published: tokio::sync::Notify::new(),
             demoted: std::sync::atomic::AtomicBool::new(false),
             wal_read_admission: crate::transport::execution_admission::ExecutionAdmission::for_host(
@@ -1149,11 +1179,11 @@ impl PrimaryReplication {
                 }
             }
         }
-        if self
-            .wal_published_lsn
-            .fetch_max(last_lsn, std::sync::atomic::Ordering::AcqRel)
-            < last_lsn
-        {
+        let (lock, cvar) = &self.wal_appended;
+        let mut latest = lock.lock().unwrap_or_else(|error| error.into_inner());
+        if last_lsn > *latest {
+            *latest = last_lsn;
+            cvar.notify_all();
             self.wal_published.notify_waiters();
         }
         Ok(())
@@ -1183,6 +1213,8 @@ impl PrimaryReplication {
             pinned.clear();
         }
         self.commit_waiter.cancel_all();
+        let (_lock, cvar) = &self.wal_appended;
+        cvar.notify_all();
         self.wal_published.notify_waiters();
     }
 
@@ -1199,6 +1231,30 @@ impl PrimaryReplication {
             }
         };
         let _ = tokio::time::timeout(timeout, wait).await;
+    }
+
+    pub fn wait_for_logical_lsn_after(&self, since_lsn: u64, timeout: Duration) -> bool {
+        if self.current_logical_lsn() > since_lsn {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &self.wal_appended;
+        let mut latest = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *latest <= since_lsn {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, result) = cvar
+                .wait_timeout(latest, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            latest = guard;
+            if result.timed_out() && *latest <= since_lsn {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn register_replica(&self, id: String) -> u64 {
@@ -1586,7 +1642,47 @@ impl PrimaryReplication {
         true
     }
 
-    fn spool_prune_target(&self, fork_lsns: &[u64]) -> io::Result<Option<u64>> {
+    pub(crate) fn spool_prune_candidate(&self) -> bool {
+        let Some(spool) = &self.logical_wal_spool else {
+            return false;
+        };
+        let Some(floor) = self.retention_floor_lsn() else {
+            return false;
+        };
+        let keep_tail = std::env::var("RED_PRIMARY_WAL_PRUNE_KEEP_TAIL")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1_024);
+        let stride = std::env::var("RED_PRIMARY_WAL_PRUNE_STRIDE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2_048)
+            .max(1);
+        let target = floor.saturating_sub(keep_tail);
+        if target == 0 {
+            return false;
+        }
+        let prev_pruned = self
+            .last_spool_pruned_lsn
+            .load(std::sync::atomic::Ordering::Acquire);
+        if target <= prev_pruned {
+            return false;
+        }
+        let Ok(Some(oldest)) = spool.oldest_lsn() else {
+            return false;
+        };
+        target >= oldest.saturating_add(stride)
+    }
+
+    /// Bounded automatic pruning of `logical_wal_spool` + `wal_buffer` once
+    /// every active replica slot, pg slot, and fork has safely moved past a
+    /// stride + safety tail. Controlled optionally by
+    /// `RED_PRIMARY_WAL_PRUNE_KEEP_TAIL` (default 1024) and
+    /// `RED_PRIMARY_WAL_PRUNE_STRIDE` (default 2048).
+    pub(crate) fn maybe_prune_logical_wal_spool(
+        &self,
+        fork_lsns: &[u64],
+    ) -> io::Result<Option<u64>> {
         let Some(spool) = &self.logical_wal_spool else {
             return Ok(None);
         };
@@ -1606,36 +1702,21 @@ impl PrimaryReplication {
             .unwrap_or(2_048)
             .max(1);
         let target = floor.saturating_sub(keep_tail);
-        if target == 0
-            || target
-                <= self
-                    .last_spool_pruned_lsn
-                    .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if target == 0 {
             return Ok(None);
         }
         let Some(oldest) = spool.oldest_lsn()? else {
             return Ok(None);
         };
-        Ok((target >= oldest.saturating_add(stride)).then_some(target))
-    }
-
-    pub(crate) fn spool_prune_candidate(&self) -> bool {
-        matches!(self.spool_prune_target(&[]), Ok(Some(_)))
-    }
-
-    /// Bounded automatic pruning of `logical_wal_spool` + `wal_buffer` once
-    /// every active replica slot, pg slot, and fork has safely moved past a
-    /// stride + safety tail. Controlled optionally by
-    /// `RED_PRIMARY_WAL_PRUNE_KEEP_TAIL` (default 1024) and
-    /// `RED_PRIMARY_WAL_PRUNE_STRIDE` (default 2048).
-    pub(crate) fn maybe_prune_logical_wal_spool(
-        &self,
-        fork_lsns: &[u64],
-    ) -> io::Result<Option<u64>> {
-        let Some(target) = self.spool_prune_target(fork_lsns)? else {
+        if target < oldest.saturating_add(stride) {
             return Ok(None);
-        };
+        }
+        let prev_pruned = self
+            .last_spool_pruned_lsn
+            .load(std::sync::atomic::Ordering::Acquire);
+        if target <= prev_pruned {
+            return Ok(None);
+        }
         // Persist any buffered slot advances BEFORE pruning WAL so restart
         // recovery never sees a slot floor older than the pruned spool.
         self.flush_dirty_slots();
@@ -1777,35 +1858,6 @@ impl PrimaryReplication {
         restart_lsn
     }
 
-    fn update_slot_lsns(
-        slots: &mut BTreeMap<String, ReplicationSlot>,
-        slot_timeline: reddb_file::TimelineId,
-        id: &str,
-        confirmed_lsn: u64,
-        restart_lsn: u64,
-        now_ms: u128,
-    ) -> Option<(bool, bool, u64)> {
-        let existed = slots.contains_key(id);
-        let slot = slots.entry(id.to_string()).or_insert_with(|| {
-            let mut slot = ReplicationSlot::new(id.to_string(), slot_timeline, 0);
-            slot.last_seen_at_unix_ms = now_ms;
-            slot
-        });
-        if slot.invalidation_reason.is_some() {
-            return None;
-        }
-        let prev_restart = slot.restart_lsn;
-        let prev_confirmed = slot.confirmed_write_lsn;
-        slot.confirmed_write_lsn = slot.confirmed_lsn().max(confirmed_lsn).max(restart_lsn);
-        slot.restart_lsn = slot.restart_lsn.max(restart_lsn);
-        slot.confirmed_flush_lsn = slot.confirmed_flush_lsn.max(slot.restart_lsn);
-        slot.confirmed_apply_lsn = slot.confirmed_apply_lsn.max(slot.restart_lsn);
-        slot.last_seen_at_unix_ms = now_ms;
-        let advanced =
-            !existed || slot.restart_lsn > prev_restart || slot.confirmed_write_lsn > prev_confirmed;
-        Some((existed, advanced, slot.restart_lsn))
-    }
-
     fn advance_slot(
         &self,
         id: &str,
@@ -1817,20 +1869,30 @@ impl PrimaryReplication {
         const SLOT_PERSIST_STRIDE_LSN: u64 = 256;
         const SLOT_PERSIST_INTERVAL_MS: u64 = 1_000;
 
+        let now_u64 = u64::try_from(now_ms).unwrap_or(u64::MAX);
         if !persist_immediately {
-            let now_u64 = u64::try_from(now_ms).unwrap_or(u64::MAX);
-            let need_persist = {
+            let mut need_persist = false;
+            {
                 let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
-                let Some((existed, advanced, slot_restart_lsn)) = Self::update_slot_lsns(
-                    &mut slots,
-                    self.slot_timeline,
-                    id,
-                    confirmed_lsn,
-                    restart_lsn,
-                    now_ms,
-                ) else {
+                let existed = slots.contains_key(id);
+                let slot = slots.entry(id.to_string()).or_insert_with(|| {
+                    let mut slot = ReplicationSlot::new(id.to_string(), self.slot_timeline, 0);
+                    slot.last_seen_at_unix_ms = now_ms;
+                    slot
+                });
+                if slot.invalidation_reason.is_some() {
                     return;
-                };
+                }
+                let prev_restart = slot.restart_lsn;
+                let prev_confirmed = slot.confirmed_write_lsn;
+                slot.confirmed_write_lsn = slot.confirmed_lsn().max(confirmed_lsn).max(restart_lsn);
+                slot.restart_lsn = slot.restart_lsn.max(restart_lsn);
+                slot.confirmed_flush_lsn = slot.confirmed_flush_lsn.max(slot.restart_lsn);
+                slot.confirmed_apply_lsn = slot.confirmed_apply_lsn.max(slot.restart_lsn);
+                slot.last_seen_at_unix_ms = now_ms;
+                let advanced = !existed
+                    || slot.restart_lsn > prev_restart
+                    || slot.confirmed_write_lsn > prev_confirmed;
                 if advanced {
                     self.slots_dirty
                         .store(true, std::sync::atomic::Ordering::Release);
@@ -1840,13 +1902,14 @@ impl PrimaryReplication {
                     let last_ms = self
                         .slots_last_persisted_unix_ms
                         .load(std::sync::atomic::Ordering::Acquire);
-                    !existed
-                        || slot_restart_lsn.saturating_sub(last_lsn) >= SLOT_PERSIST_STRIDE_LSN
+                    if !existed
+                        || slot.restart_lsn.saturating_sub(last_lsn) >= SLOT_PERSIST_STRIDE_LSN
                         || now_u64.saturating_sub(last_ms) >= SLOT_PERSIST_INTERVAL_MS
-                } else {
-                    false
+                    {
+                        need_persist = true;
+                    }
                 }
-            };
+            }
             if need_persist {
                 self.flush_dirty_slots();
             }
@@ -1858,18 +1921,20 @@ impl PrimaryReplication {
             .as_ref()
             .map(|store| store.vault_publication_lock.lock());
         let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
-        if Self::update_slot_lsns(
-            &mut slots,
-            self.slot_timeline,
-            id,
-            confirmed_lsn,
-            restart_lsn,
-            now_ms,
-        )
-        .is_some()
-        {
-            self.persist_slots_locked(&slots);
+        let slot = slots.entry(id.to_string()).or_insert_with(|| {
+            let mut slot = ReplicationSlot::new(id.to_string(), self.slot_timeline, 0);
+            slot.last_seen_at_unix_ms = now_ms;
+            slot
+        });
+        if slot.invalidation_reason.is_some() {
+            return;
         }
+        slot.confirmed_write_lsn = slot.confirmed_lsn().max(confirmed_lsn).max(restart_lsn);
+        slot.restart_lsn = slot.restart_lsn.max(restart_lsn);
+        slot.confirmed_flush_lsn = slot.confirmed_flush_lsn.max(slot.restart_lsn);
+        slot.confirmed_apply_lsn = slot.confirmed_apply_lsn.max(slot.restart_lsn);
+        slot.last_seen_at_unix_ms = now_ms;
+        self.persist_slots_locked(&slots);
     }
 
     fn touch_slot_in_memory(&self, id: &str, now_ms: u128) {

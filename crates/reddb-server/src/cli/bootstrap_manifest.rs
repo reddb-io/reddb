@@ -956,7 +956,7 @@ mod tests {
         write(&path, basic);
         assert_eq!(apply_manifest_file(&rt, &auth, &rt.config_registry(), &path).expect("apply"), "ops");
         assert!(auth.get_user(None, "ops").is_some());
-        assert_eq!(rt.db().store().get_config("app.feature.x"), Some(Value::text("on".into())));
+        assert_eq!(rt.db().store().get_config("app.feature.x"), Some(Value::text("on")));
         let dup = apply_manifest_file(&rt, &auth, &rt.config_registry(), &path).expect_err("dup");
         assert!(dup.contains("already exists"), "got: {dup}");
 
@@ -971,10 +971,10 @@ mod tests {
 
         // write-if-absent preserves existing operator value
         let (rt3, auth3, _dir3, path3) = manifest_env();
-        super::insert_config_value(&rt3, "app.feature.x", Value::text("operator".into())).expect("seed");
+        super::insert_config_value(&rt3, "app.feature.x", Value::text("operator")).expect("seed");
         write(&path3, r#"{"users":[{"username":"ops","password":"hunter2","role":"admin"}],"config":[{"key":"app.feature.x","value":"manifest"}]}"#);
         apply_manifest_file(&rt3, &auth3, &rt3.config_registry(), &path3).expect("apply");
-        assert_eq!(rt3.db().store().get_config("app.feature.x"), Some(Value::text("operator".into())));
+        assert_eq!(rt3.db().store().get_config("app.feature.x"), Some(Value::text("operator")));
     }
 
     #[test]

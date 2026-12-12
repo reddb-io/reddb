@@ -302,7 +302,8 @@ mod tests {
         assert_eq!(db.read_causal(), Err(RebootstrapInProgress));
 
         let old = db.complete_rebootstrap(vec![9, 9, 9, 9]);
-        assert_eq!((*old, *pre), (vec![1, 2, 3], vec![1, 2, 3]));
+        assert_eq!(*old, vec![1, 2, 3]);
+        assert_eq!(*pre, *old);
         assert!(!db.is_rebootstrapping());
         assert_eq!(*db.read_noncausal(), vec![9, 9, 9, 9]);
         assert_eq!(*db.read_causal().expect("causal ok"), vec![9, 9, 9, 9]);

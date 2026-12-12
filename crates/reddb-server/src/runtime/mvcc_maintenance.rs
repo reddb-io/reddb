@@ -168,19 +168,19 @@ mod tests {
         }
     }
 
-    fn bounded_opts(path: &Path, mb: usize) -> RedDBOptions {
+    fn bounded_opts(path: &Path, mb: u64) -> RedDBOptions {
         RedDBOptions::persistent(path)
             .with_memory_budget(mb * 1024 * 1024)
             .with_bounded_disk_residency(true)
     }
 
-    fn open_bounded(path: &Path, mb: usize) -> RedDBRuntime {
+    fn open_bounded(path: &Path, mb: u64) -> RedDBRuntime {
         let mut rt = RedDBRuntime::with_options(bounded_opts(path, mb)).expect("runtime");
         drop(rt.background_tasks.take());
         rt
     }
 
-    fn temp_bounded(file: &str, mb: usize) -> (tempfile::TempDir, RedDBRuntime) {
+    fn temp_bounded(file: &str, mb: u64) -> (tempfile::TempDir, RedDBRuntime) {
         let dir = tempfile::tempdir().unwrap();
         let rt = open_bounded(&dir.path().join(file), mb);
         (dir, rt)

@@ -996,7 +996,8 @@ impl RedDBRuntime {
                 .db
                 .snapshot()
                 .save_collection_contract(queue_collection_contract(name, priority, ttl_ms))
-                .map_err(|err| RedDBError::Internal(err.to_string()))
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            Ok(())
         };
         init_queue(&query.name, query.priority, query.ttl_ms)?;
         save_queue_config(

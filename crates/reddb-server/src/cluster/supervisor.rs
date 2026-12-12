@@ -723,7 +723,7 @@ mod tests {
                 ShardKeyMode::Hash,
                 RangeBounds::full(),
                 ident(owner),
-                replicas.iter().map(|r| ident(r)).collect(),
+                replicas.iter().map(|r| ident(r)),
                 PlacementMetadata::with_replication_factor(3),
             ))
             .unwrap();

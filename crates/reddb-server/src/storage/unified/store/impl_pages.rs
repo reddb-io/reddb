@@ -4930,9 +4930,14 @@ mod checkpoint_work_tests {
                 store.register_secondary_index(FIXTURE_LEGACY_SOURCE, "by_id", index_identity.clone(), Arc::new(SystemNameProjection)).unwrap();
             }
             store.persist().unwrap();
+            let key_root = store
+                .key_indices
+                .read()
+                .get(FIXTURE_LEGACY_SOURCE)
+                .map(|i| i.tree.root_page_id());
             (
                 store.collection_root_page(FIXTURE_LEGACY_SOURCE),
-                store.key_indices.read().get(FIXTURE_LEGACY_SOURCE).map(|i| i.tree.root_page_id()),
+                key_root,
                 index_legacy.then(|| store.secondary_index(FIXTURE_LEGACY_SOURCE, "by_id", &index_identity).unwrap().root_page_id()),
             )
         };

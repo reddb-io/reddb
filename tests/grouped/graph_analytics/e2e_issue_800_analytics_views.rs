@@ -327,4 +327,3 @@ fn clique(rt: &RedDBRuntime, collection: &str, nodes: &[String]) {
         }
     }
 }
-

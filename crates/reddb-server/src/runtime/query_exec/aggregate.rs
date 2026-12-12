@@ -3888,7 +3888,7 @@ mod streaming_group_memory_tests {
         rt.execute_query("SET CONFIG stream.executor.max_materialized_rows = 10").expect("cfg");
         match rt.execute_query("SELECT cohort, COUNT(*) FROM grouped_many GROUP BY cohort").expect_err("limit") {
             crate::RedDBError::MaterializationLimitExceeded { executor, limit, current } => {
-                assert_eq!((executor.as_str(), limit, current), ("aggregation", 10, 11));
+                assert_eq!((executor, limit, current), ("aggregation", 10, 11));
             }
             other => panic!("expected materialization limit, got {other:?}"),
         }

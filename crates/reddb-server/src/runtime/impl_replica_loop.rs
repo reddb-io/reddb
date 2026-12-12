@@ -231,7 +231,7 @@ fn report_replica_apply_error(
     err: &crate::replication::logical::LogicalApplyError,
     since_lsn: u64,
     change: &ChangeRecord,
-    range_authority: Option<crate::runtime::write_gate::RangeAuthority>,
+    range_authority: Option<crate::replication::cdc::RangeAuthority>,
 ) -> &'static str {
     use crate::replication::logical::LogicalApplyError as E;
     use crate::telemetry::operator_event::OperatorEvent;

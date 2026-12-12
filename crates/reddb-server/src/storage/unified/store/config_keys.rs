@@ -447,7 +447,7 @@ pub(crate) mod tests {
         assert!(stored_config_keys(&store).is_empty());
 
         let err = store
-            .prepare_and_publish_rows(|_, _| {
+            .prepare_and_publish_rows(move |_, _| {
                 Ok((
                     RowPublication {
                         versioned_update: None,

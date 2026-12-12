@@ -1047,7 +1047,7 @@ mod tests {
     fn injection_corpus_is_blocked_in_context_blocks() {
         let (tmpl, red) = (stub_tmpl("{system}\n{context}\n{user_question}"), SecretRedactor::new());
         for p in injection_corpus() {
-            let err = tmpl.render(slots("be helpful", "ok", vec![ContextBlock::new(ContextSource::AskPipelineRow, p.into())]), &red).unwrap_err();
+            let err = tmpl.render(slots("be helpful", "ok", vec![ContextBlock::new(ContextSource::AskPipelineRow, p)]), &red).unwrap_err();
             assert!(matches!(err, TemplateError::InjectionDetected { ref slot, .. } if slot == "context"), "{p}");
         }
     }

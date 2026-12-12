@@ -28,7 +28,8 @@ use reddb_grpc_proto::supervisor::{
     ClusterArchiveShardStoreRequest, ClusterBackfillRangeReply, ClusterBackfillRangeRequest,
     ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
     ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest, ClusterForwardReply,
-    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest,
+    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterTopologyReply,
+    ClusterTopologyRequest,
     SupervisorControlPlaneEntry, SupervisorControlPlaneProposal, SupervisorControlPlaneReply,
     SupervisorHeartbeatReply, SupervisorHeartbeatRequest, SupervisorSignalFrame,
     SupervisorSignalMessage, SupervisorSignalReply, SupervisorStatusReply,
@@ -2117,6 +2118,7 @@ impl SupervisorNode {
     supervisor_peer_rpc!(pub send_fetch_archive_shard_rpc(ClusterArchiveShardFetchRequest => ClusterArchiveShardFetchReply) => large fetch_archive_shard, "fetch_archive_shard");
     supervisor_peer_rpc!(pub send_delete_archive_shard_rpc(ClusterArchiveShardDeleteRequest => ClusterArchiveShardDeleteReply) => delete_archive_shard, "delete_archive_shard");
     supervisor_peer_rpc!(pub send_export_range_archive_rpc(ClusterExportRangeArchiveRequest => ClusterExportRangeArchiveReply) => large export_range_archive, "export_range_archive");
+    supervisor_peer_rpc!(pub send_get_cluster_topology_rpc(ClusterTopologyRequest => ClusterTopologyReply) => get_cluster_topology, "get_cluster_topology");
 }
 
 impl Drop for SupervisorNode {

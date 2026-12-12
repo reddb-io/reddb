@@ -1267,7 +1267,7 @@ mod tests {
             captured_snapshot: None,
             tenant: Some("acme".into()),
             identity: Some(("alice".into(), Role::Read)),
-            auth_principal: Some(crate::auth::UserId::platform("alice".into())),
+            auth_principal: Some(crate::auth::UserId::platform("alice")),
             snapshot: rt.current_snapshot(),
             visible_collections: Some(visible.iter().map(|s| (*s).to_string()).collect()),
         }

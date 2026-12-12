@@ -10,7 +10,7 @@ use super::super::*;
 use super::policy_columns::*;
 
 fn grant_object_resource(
-    kind: reddb_rql::ast::GrantObjectKind,
+    kind: &reddb_rql::ast::GrantObjectKind,
     obj: &reddb_rql::ast::GrantObject,
 ) -> crate::auth::privileges::Resource {
     use crate::auth::privileges::Resource;
@@ -125,7 +125,7 @@ impl RedDBRuntime {
 
         let mut applied = 0usize;
         for obj in &stmt.objects {
-            let resource = grant_object_resource(stmt.object_kind, obj);
+            let resource = grant_object_resource(&stmt.object_kind, obj);
             for principal in &stmt.principals {
                 let p = grant_principal_from_ast(principal);
                 let tenant = granter.tenant.clone();
@@ -209,7 +209,7 @@ impl RedDBRuntime {
 
         let mut total_removed = 0usize;
         for obj in &stmt.objects {
-            let resource = grant_object_resource(stmt.object_kind, obj);
+            let resource = grant_object_resource(&stmt.object_kind, obj);
             for principal in &stmt.principals {
                 let p = grant_principal_from_ast(principal);
                 let removed = auth_store

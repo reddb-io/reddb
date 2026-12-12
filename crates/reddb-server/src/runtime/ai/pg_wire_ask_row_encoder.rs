@@ -273,7 +273,8 @@ mod tests {
 
     #[test]
     fn validation_empty_arrays_are_present_not_null() {
-        let s = cell_str(&encode(&fixture()), 11);
+        let cells = encode(&fixture());
+        let s = cell_str(&cells, 11);
         assert!(s.contains("\"errors\":[]") && s.contains("\"warnings\":[]"), "got {s}");
     }
 

@@ -322,7 +322,7 @@ mod tests {
     fn create_and_fill(rt: &RedDBRuntime, table: &str) {
         exec(rt, &format!("CREATE TABLE {table} (id TEXT PRIMARY KEY, environment TEXT, park_id TEXT, completed_at TEXT, streamed_at TEXT, window_start TEXT, reconcile_after TEXT, attempts INTEGER, note TEXT)"));
         let rows: Vec<_> = (0..400).map(|i| {
-            let opt_s = |v: Option<String>| v.map_or_else(|| "NULL".into(), |s| format!("'{s}'"));
+            let opt_s = |v: Option<&str>| v.map_or_else(|| "NULL".into(), |s| format!("'{s}'"));
             let env = if i % 7 == 0 { "prd" } else { "stg" };
             let comp = (i % 3 != 0).then(|| format!("2026-11-{:02}T00:00:00Z", 1 + i % 28));
             let strm = (i % 4 != 1).then(|| format!("2026-11-{:02}T01:00:00Z", 1 + i % 27));
@@ -330,7 +330,7 @@ mod tests {
             let rec = match (i / 5) % 5 { 0 => None, 1 => Some(""), 2 => Some("2026-10-01T00:00:00Z"), 3 => Some("2026-12-31T00:00:00Z"), _ => Some("2026-11-15T00:00:00Z") };
             let att = if i % 6 == 0 { "NULL".into() } else { (i % 4).to_string() };
             let note = match (i / 25) % 4 { 0 => None, 1 => Some("hello"), 2 => Some("HeLLo"), _ => Some("other") };
-            format!("('job-{i:04}','{env}','p{}',{},{},'{win}',{},{att},{})", i % 5, opt_s(comp), opt_s(strm), opt_s(rec.map(str::into)), opt_s(note.map(str::into)))
+            format!("('job-{i:04}','{env}','p{}',{},{},'{win}',{},{att},{})", i % 5, opt_s(comp.as_deref()), opt_s(strm.as_deref()), opt_s(rec), opt_s(note))
         }).collect();
         for batch in rows.chunks(100) {
             exec(rt, &format!("INSERT INTO {table} (id, environment, park_id, completed_at, streamed_at, window_start, reconcile_after, attempts, note) VALUES {}", batch.join(", ")));

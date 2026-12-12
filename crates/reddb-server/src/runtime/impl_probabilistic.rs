@@ -861,7 +861,7 @@ impl RedDBRuntime {
         kind: u8,
         prefix: &str,
         map: &RwLock<HashMap<String, T>>,
-        replayed: &parking_lot::Mutex<std::collections::HashSet<(u8, String)>>,
+        replayed: &parking_lot::Mutex<std::collections::BTreeSet<(u8, String)>>,
         name: &str,
         if_exists: bool,
         persist_legacy: bool,

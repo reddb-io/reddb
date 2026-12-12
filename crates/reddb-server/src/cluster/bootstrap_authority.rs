@@ -400,7 +400,7 @@ mod tests {
         );
         let reopened = Vault::with_certificate(&pager, &owner.certificate_hex()).unwrap();
         let loaded = reopened.load(&pager).unwrap().unwrap();
-        assert!(loaded.bootstrapped && loaded.master_secret == Some(owner.master_secret));
+        assert!(loaded.bootstrapped && loaded.master_secret.as_ref() == Some(&owner.master_secret));
 
         let scratch = KeyPair::generate();
         let scratch_vault = Vault::with_certificate_bytes(&pager, &scratch.certificate).unwrap();

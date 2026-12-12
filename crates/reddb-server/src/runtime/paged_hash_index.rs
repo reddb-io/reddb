@@ -1059,7 +1059,7 @@ mod tests {
     }
 
     fn paged_options(path: impl AsRef<Path>, budget_mb: u64) -> RedDBOptions {
-        RedDBOptions::persistent(path)
+        RedDBOptions::persistent(path.as_ref())
             .with_memory_budget(budget_mb * 1024 * 1024)
             .with_storage_profile(crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection())
             .expect("profile")

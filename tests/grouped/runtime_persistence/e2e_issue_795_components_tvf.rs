@@ -107,4 +107,3 @@ fn make_edge(rt: &RedDBRuntime, collection: &str, from: &str, to: &str) {
     ))
     .unwrap_or_else(|err| panic!("insert edge {from}->{to}: {err:?}"));
 }
-

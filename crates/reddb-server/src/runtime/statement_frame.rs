@@ -1419,7 +1419,7 @@ mod tests {
         rt: &RedDBRuntime,
         frame: &StatementExecutionFrame,
         sql: &str,
-    ) -> Vec<reddb_types::Record> {
+    ) -> Vec<crate::storage::query::UnifiedRecord> {
         let query = parse_table_query(sql);
         let _guards = frame.install(rt);
         super::super::query_exec::table::execute_runtime_canonical_table_query_indexed(

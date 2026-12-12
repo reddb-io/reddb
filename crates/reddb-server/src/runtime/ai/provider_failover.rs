@@ -269,7 +269,8 @@ mod tests {
                 _ => panic!("anthropic must not be called"),
             }
         }).expect_err("fail");
-        assert_eq!((*calls.borrow(), ex.attempts.len()), (vec!["groq".to_string(), "openai".into()], 2));
+        assert_eq!(calls.borrow().as_slice(), ["groq", "openai"]);
+        assert_eq!(ex.attempts.len(), 2);
     }
 
     #[test]

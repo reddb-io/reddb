@@ -4039,7 +4039,7 @@ mod tests {
         names.iter().map(|s| (*s).to_string()).collect()
     }
 
-    fn skey(value: &Value) -> SortedKey {
+    fn skey(value: &Value) -> CanonicalKey {
         value_to_sorted_key(value).unwrap()
     }
 

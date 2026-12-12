@@ -2709,7 +2709,8 @@ mod tests {
             .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
             .expect("serverless storage profile should expose pager");
         let rt = RedDBRuntime::with_options(options).expect("runtime opens");
-        let pager = rt.db().store().pager().expect("persistent runtime has pager");
+        let store = rt.db().store();
+        let pager = store.pager().expect("persistent runtime has pager");
         const TEST_CERTIFICATE: &str =
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
         let auth = Arc::new(

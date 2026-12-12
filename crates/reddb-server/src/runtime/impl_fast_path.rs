@@ -399,7 +399,7 @@ fn compare_range_winner(
 }
 
 fn resolve_declared_col_type(
-    contract: &crate::catalog::CollectionContract,
+    contract: &crate::physical::CollectionContract,
     col_name: &str,
 ) -> Option<DataType> {
     contract
@@ -673,7 +673,7 @@ impl RedDBRuntime {
     fn resolve_fast_table_schema(
         &self,
         tq: &reddb_rql::ast::TableQuery,
-    ) -> Option<Result<(Arc<crate::catalog::CollectionContract>, Arc<Vec<String>>), ()>> {
+    ) -> Option<Result<(Arc<crate::physical::CollectionContract>, Arc<Vec<String>>), ()>> {
         if tq.select_items.iter().any(|item| {
             matches!(
                 item,

@@ -2405,7 +2405,7 @@ mod tests {
                 .get("result")
                 .and_then(|r| r.get("records"))
                 .and_then(JsonValue::as_array)
-                .map_or(0, Vec::len)
+                .map_or(0, |ids| ids.len())
         };
 
         assert_eq!(visible_rows("acme"), 2);
@@ -2612,7 +2612,7 @@ mod tests {
         assert_eq!(edges_reply.kind, MessageKind::BulkOk);
         let edge_body = parse_reply_json(&edges_reply);
         assert_eq!(edge_body.get("affected").and_then(JsonValue::as_u64), Some(1));
-        assert_eq!(edge_body.get("ids").and_then(JsonValue::as_array).map(Vec::len), Some(1));
+        assert_eq!(edge_body.get("ids").and_then(JsonValue::as_array).map(|ids| ids.len()), Some(1));
     }
 
     #[test]
