@@ -8,11 +8,12 @@ use reddb_grpc_proto::supervisor::red_db_supervisor_server::{
     RedDbSupervisor, RedDbSupervisorServer,
 };
 use reddb_grpc_proto::supervisor::{
-    ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
-    ClusterForwardReply, ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest,
-    ClusterTopologyReply, ClusterTopologyRequest, SupervisorControlPlaneProposal,
-    SupervisorControlPlaneReply, SupervisorHeartbeatReply, SupervisorHeartbeatRequest,
-    SupervisorSignalFrame, SupervisorSignalReply, SupervisorStatusReply, SupervisorStatusRequest,
+    ClusterBackfillRangeReply, ClusterBackfillRangeRequest, ClusterBulkForwardReply,
+    ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest, ClusterForwardReply,
+    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterTopologyReply,
+    ClusterTopologyRequest, SupervisorControlPlaneProposal, SupervisorControlPlaneReply,
+    SupervisorHeartbeatReply, SupervisorHeartbeatRequest, SupervisorSignalFrame,
+    SupervisorSignalReply, SupervisorStatusReply, SupervisorStatusRequest,
     SupervisorSwitchoverReply, SupervisorSwitchoverRequest, SupervisorVoteReply,
     SupervisorVoteRequest,
 };
@@ -223,6 +224,24 @@ impl RedDbSupervisor for GrpcSupervisorService {
         let reply = tokio::task::spawn_blocking(move || coord.handle_replicate_range_ddl(req))
             .await
             .map_err(|err| Status::internal(format!("replicate_range_ddl task failed: {err}")))?;
+        Ok(Response::new(reply))
+    }
+
+    async fn backfill_range(
+        &self,
+        request: Request<ClusterBackfillRangeRequest>,
+    ) -> Result<Response<ClusterBackfillRangeReply>, Status> {
+        self.ensure_running()?;
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let req = request.into_inner();
+        let reply = coord.handle_backfill_range(req).await;
         Ok(Response::new(reply))
     }
 }

@@ -52,6 +52,10 @@ service RedDbSupervisor {
 
   // Zero-SQL-parse binary bulk insert forwarding to the owning cluster node.
   rpc ForwardBulkInsert(ClusterBulkForwardRequest) returns (ClusterBulkForwardReply);
+
+  // Ask a range's owner (or live hot-mirror) to stream a fenced range snapshot
+  // to a joining, rebalanced, or recovering replica node.
+  rpc BackfillRange(ClusterBackfillRangeRequest) returns (ClusterBackfillRangeReply);
 }
 
 message SupervisorVoteRequest {
@@ -269,8 +273,21 @@ message ClusterRangeBatchRequest {
   uint64 term = 3;
   uint64 ownership_epoch = 4;
   string owner_id = 5;
-  // Wire JSON-encoded `reddb_wire::replication::ChangeRecord` payloads.
+  // Legacy wire JSON-encoded `reddb_wire::replication::ChangeRecord` payloads.
   repeated bytes change_records_json = 6;
+  // Compact framed binary `RDCB` batch (optionally zstd-compressed) carrying
+  // `ChangeRecord` payloads without JSON/hex overhead.
+  bytes change_records_binary = 7;
+  // When true, this batch belongs to a full fenced range snapshot backfill.
+  bool is_range_snapshot = 8;
+  // When true (first chunk of a range snapshot), evict stale local rows in this
+  // range before applying snapshot records so deleted keys never resurrect.
+  bool reset_range_before_apply = 9;
+  // When true (final chunk of a range snapshot), advance the mirror's applied
+  // LSN watermark to `snapshot_watermark_lsn` and drain queued post-snapshot LSNs.
+  bool snapshot_final = 10;
+  // Owner range LSN watermark captured atomically when the snapshot began.
+  uint64 snapshot_watermark_lsn = 11;
 }
 
 message ClusterRangeBatchReply {
@@ -305,4 +322,18 @@ message ClusterBulkForwardReply {
   uint64 inserted = 2;
   string error = 3;
   bytes moved_json = 4;
+}
+
+message ClusterBackfillRangeRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  string target_node_id = 3;
+  string target_grpc_addr = 4;
+}
+
+message ClusterBackfillRangeReply {
+  bool ok = 1;
+  uint64 records_sent = 2;
+  uint64 snapshot_lsn = 3;
+  string error = 4;
 }

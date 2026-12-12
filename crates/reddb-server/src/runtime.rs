@@ -1722,6 +1722,16 @@ impl RedDBRuntime {
             .store(true, AtomicOrdering::Release);
     }
 
+    /// Detach the live sharded cluster coordinator on shutdown, breaking the
+    /// `RedDBRuntime <-> LiveClusterCoordinator` reference cycle so file locks
+    /// and storage handles release cleanly.
+    pub fn detach_cluster_coordinator(&self) {
+        self.inner
+            .has_cluster_coordinator
+            .store(false, AtomicOrdering::Release);
+        *self.inner.cluster_coordinator.write() = None;
+    }
+
     /// Return the attached live sharded cluster coordinator, if running in
     /// multi-writer cluster mode.
     #[inline]
