@@ -60,39 +60,23 @@ impl Resource {
 /// Outcome of a `try_acquire` — `Granted` / `Upgraded` fall through to
 /// the guard, the rest bubble up as an error the caller can log or
 /// retry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AcquireError {
+    #[error("deadlock detected (cycle: {0:?})")]
     Deadlock(Vec<TxnId>),
+    #[error("lock acquire timed out")]
     Timeout,
+    #[error("per-txn lock limit exceeded")]
     LockLimitExceeded,
     /// Requested mode isn't compatible with a mode this guard already
     /// holds on the same resource and can't be upgraded there.
+    #[error("cannot escalate lock on {resource:?}: held={held:?} requested={requested:?}")]
     IncompatibleEscalation {
         resource: Resource,
         held: LockMode,
         requested: LockMode,
     },
 }
-
-impl std::fmt::Display for AcquireError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Deadlock(cycle) => write!(f, "deadlock detected (cycle: {cycle:?})"),
-            Self::Timeout => f.write_str("lock acquire timed out"),
-            Self::LockLimitExceeded => f.write_str("per-txn lock limit exceeded"),
-            Self::IncompatibleEscalation {
-                resource,
-                held,
-                requested,
-            } => write!(
-                f,
-                "cannot escalate lock on {resource:?}: held={held:?} requested={requested:?}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for AcquireError {}
 
 /// Monotonic per-process TxnId allocator. Deadlock detection needs
 /// acquirer uniqueness, not connection identity, so a plain counter

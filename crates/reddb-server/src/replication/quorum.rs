@@ -113,10 +113,12 @@ impl Default for QuorumConfig {
 /// on the primary WAL — these errors signal that replica acknowledgement
 /// did not reach quorum and the caller must decide whether to surface
 /// the failure or continue anyway.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum QuorumError {
     /// Timed out waiting for enough acks. Includes the set of regions
     /// that had replied (for observability / fallback routing).
+    #[error("quorum timeout after {elapsed_ms}ms waiting for lsn {target_lsn} \
+                 (acked by regions: {acked_regions:?})")]
     Timeout {
         target_lsn: u64,
         elapsed_ms: u128,
@@ -125,45 +127,14 @@ pub enum QuorumError {
     /// Not enough replicas are currently connected to ever satisfy the
     /// configured quorum. Returned immediately (no wait) so the caller
     /// can fail fast instead of hanging on a timeout.
+    #[error("quorum requires {required} replicas but only {connected} connected")]
     InsufficientReplicas { required: usize, connected: usize },
     /// Required-regions mode is configured but one or more regions have
     /// zero connected replicas. Reported up front so the health-check
     /// layer can alert on "regional partition" before writes stall.
+    #[error("required regions with no connected replicas: {missing:?}")]
     MissingRegions { missing: Vec<String> },
 }
-
-impl std::fmt::Display for QuorumError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            QuorumError::Timeout {
-                target_lsn,
-                elapsed_ms,
-                acked_regions,
-            } => write!(
-                f,
-                "quorum timeout after {elapsed_ms}ms waiting for lsn {target_lsn} \
-                 (acked by regions: {:?})",
-                acked_regions
-            ),
-            QuorumError::InsufficientReplicas {
-                required,
-                connected,
-            } => write!(
-                f,
-                "quorum requires {required} replicas but only {connected} connected"
-            ),
-            QuorumError::MissingRegions { missing } => {
-                write!(
-                    f,
-                    "required regions with no connected replicas: {:?}",
-                    missing
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for QuorumError {}
 
 /// Tracks per-replica region bindings and pairs them with the primary's
 /// ack map. `PrimaryReplication` owns the WAL buffer + `ReplicaState`

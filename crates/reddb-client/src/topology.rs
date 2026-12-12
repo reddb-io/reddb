@@ -148,58 +148,31 @@ impl ClusterMembership {
 /// and fall back to URI-only routing (ADR 0008 §4). The structural
 /// variants (truncated, bad UTF-8, oversize strings) indicate a
 /// genuinely broken peer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConsumeError {
     /// Buffer shorter than the 5-byte version+length header.
+    #[error("topology blob truncated")]
     Truncated,
     /// Header declared more body bytes than the buffer carries.
+    #[error("topology body length mismatch (declared {declared}, available {available})")]
     BodyLengthMismatch { declared: u32, available: usize },
     /// A length-prefixed string field was not valid UTF-8.
+    #[error("topology string field is not valid UTF-8")]
     InvalidUtf8,
     /// A length-prefixed string declared more bytes than the body
     /// has remaining.
+    #[error("topology string length {declared} exceeds remaining body {remaining}")]
     StringTooLong { declared: u32, remaining: usize },
     /// Recognised header but the version tag is past
     /// [`wire::MAX_KNOWN_TOPOLOGY_VERSION`]. Recoverable: drop the
     /// advertisement, fall back to URI-only routing.
+    #[error("topology wire version tag past MAX_KNOWN_TOPOLOGY_VERSION; falling back to URI-only routing")]
     UnknownVersion,
     /// HelloAck `topology` field was not valid base64. Recoverable
     /// in the same way as [`Self::UnknownVersion`].
+    #[error("topology envelope (HelloAck base64) is malformed; falling back to URI-only routing")]
     MalformedEnvelope,
 }
-
-impl std::fmt::Display for ConsumeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Truncated => write!(f, "topology blob truncated"),
-            Self::BodyLengthMismatch {
-                declared,
-                available,
-            } => write!(
-                f,
-                "topology body length mismatch (declared {declared}, available {available})"
-            ),
-            Self::InvalidUtf8 => write!(f, "topology string field is not valid UTF-8"),
-            Self::StringTooLong {
-                declared,
-                remaining,
-            } => write!(
-                f,
-                "topology string length {declared} exceeds remaining body {remaining}"
-            ),
-            Self::UnknownVersion => write!(
-                f,
-                "topology wire version tag past MAX_KNOWN_TOPOLOGY_VERSION; falling back to URI-only routing"
-            ),
-            Self::MalformedEnvelope => write!(
-                f,
-                "topology envelope (HelloAck base64) is malformed; falling back to URI-only routing"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ConsumeError {}
 
 impl ConsumeError {
     /// True when the caller should downgrade to URI-only routing

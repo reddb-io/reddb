@@ -491,34 +491,17 @@ pub struct PagedDwbEntry {
     pub page: [u8; PAGED_PAGE_SIZE],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PagedDwbFrameError {
+    #[error("DWB frame too short: got {got} bytes")]
     ShortHeader { got: usize },
+    #[error("invalid DWB frame magic")]
     InvalidMagic,
+    #[error("incomplete DWB frame: expected {expected} bytes, got {got}")]
     IncompleteFrame { expected: usize, got: usize },
+    #[error("DWB frame checksum mismatch: expected {expected}, actual {actual}")]
     ChecksumMismatch { expected: u32, actual: u32 },
 }
-
-impl fmt::Display for PagedDwbFrameError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ShortHeader { got } => write!(f, "DWB frame too short: got {got} bytes"),
-            Self::InvalidMagic => write!(f, "invalid DWB frame magic"),
-            Self::IncompleteFrame { expected, got } => {
-                write!(
-                    f,
-                    "incomplete DWB frame: expected {expected} bytes, got {got}"
-                )
-            }
-            Self::ChecksumMismatch { expected, actual } => write!(
-                f,
-                "DWB frame checksum mismatch: expected {expected}, actual {actual}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for PagedDwbFrameError {}
 
 pub fn encode_paged_dwb_header(count: u32, checksum: u32) -> [u8; PAGED_DWB_HEADER_SIZE] {
     let mut header = [0; PAGED_DWB_HEADER_SIZE];
@@ -709,39 +692,19 @@ pub struct PhysicalFileHeader {
     pub vector_artifact_checksum: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DatabaseHeaderError {
+    #[error("database header page too short: need {need} bytes, got {got}")]
     ShortPage { need: usize, got: usize },
+    #[error("invalid database header magic")]
     InvalidMagic,
+    #[error("Unsupported page size: {0}")]
     UnsupportedPageSize(u32),
+    #[error("Unsupported database version: file version {file_version} is newer than supported {supported}")]
     UnsupportedDatabaseVersion { file_version: u32, supported: u32 },
+    #[error("Unsupported required database capabilities: {0:#018x}")]
     UnsupportedRequiredCapabilities(u64),
 }
-
-impl fmt::Display for DatabaseHeaderError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ShortPage { need, got } => {
-                write!(f, "database header page too short: need {need} bytes, got {got}")
-            }
-            Self::InvalidMagic => write!(f, "invalid database header magic"),
-            Self::UnsupportedPageSize(size) => write!(f, "Unsupported page size: {size}"),
-            Self::UnsupportedDatabaseVersion {
-                file_version,
-                supported,
-            } => write!(
-                f,
-                "Unsupported database version: file version {file_version} is newer than supported {supported}"
-            ),
-            Self::UnsupportedRequiredCapabilities(bits) => write!(
-                f,
-                "Unsupported required database capabilities: {bits:#018x}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for DatabaseHeaderError {}
 
 /// Errors in the independently published catalog and recovery extensions.
 /// Keeping these separate preserves exhaustive matches on `DatabaseHeaderError`.

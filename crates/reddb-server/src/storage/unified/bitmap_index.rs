@@ -22,25 +22,11 @@ use roaring::RoaringBitmap;
 
 use super::entity::EntityId;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BitmapIndexError {
+    #[error("bitmap index for column '{column}' was not found in collection '{collection}'")]
     MissingIndex { collection: String, column: String },
 }
-
-impl std::fmt::Display for BitmapIndexError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MissingIndex { collection, column } => {
-                write!(
-                    f,
-                    "bitmap index for column '{column}' was not found in collection '{collection}'"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for BitmapIndexError {}
 
 /// A bitmap index for a single column.
 ///

@@ -242,22 +242,13 @@ impl JsonlImporter {
 }
 
 /// JSONL import error
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum JsonlError {
+    #[error("I/O error: {0}")]
     Io(String),
+    #[error("Parse error: {0}")]
     Parse(String),
 }
-
-impl std::fmt::Display for JsonlError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            JsonlError::Io(s) => write!(f, "I/O error: {}", s),
-            JsonlError::Parse(s) => write!(f, "Parse error: {}", s),
-        }
-    }
-}
-
-impl std::error::Error for JsonlError {}
 
 // ============================================================================
 // Simple JSON Parser (no external dependencies)

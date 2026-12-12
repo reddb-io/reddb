@@ -24,27 +24,15 @@ impl ValueFlag {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ValueCodecError {
+    #[error("unknown value codec flag: {0}")]
     UnknownFlag(u8),
+    #[error("compressed payload truncated: need at least 4 bytes for length header")]
     TruncatedHeader,
+    #[error("lz4 decode failed: {0}")]
     Lz4Decode(String),
 }
-
-impl std::fmt::Display for ValueCodecError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ValueCodecError::UnknownFlag(b) => write!(f, "unknown value codec flag: {}", b),
-            ValueCodecError::TruncatedHeader => write!(
-                f,
-                "compressed payload truncated: need at least 4 bytes for length header"
-            ),
-            ValueCodecError::Lz4Decode(msg) => write!(f, "lz4 decode failed: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for ValueCodecError {}
 
 /// Encode `input` for storage. Returns the flag and stored bytes.
 ///

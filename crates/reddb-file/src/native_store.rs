@@ -110,9 +110,7 @@ const PAGED_OWNERSHIP_EPOCH_MAGIC: &[u8; 4] = b"RDOE";
 /// Callers must fence the mandatory file version in both superblocks before
 /// publishing a catalog that relies on this extension.
 pub fn encode_native_paged_ownership_epoch(out: &mut Vec<u8>, epoch: u64) -> RdbFileResult<()> {
-    if epoch == 0 {
-        return Err(invalid("invalid ownership epoch"));
-    }
+    invalid_if!(epoch == 0, "invalid ownership epoch");
     out.extend_from_slice(PAGED_OWNERSHIP_EPOCH_MAGIC);
     out.extend_from_slice(&epoch.to_le_bytes());
     Ok(())
@@ -129,9 +127,7 @@ pub fn decode_native_paged_ownership_epoch(
     }
     *pos += 4;
     let epoch = read_native_u64(data, pos, "truncated ownership epoch")?;
-    if epoch == 0 {
-        return Err(invalid("invalid ownership epoch"));
-    }
+    invalid_if!(epoch == 0, "invalid ownership epoch");
     Ok(Some(epoch))
 }
 
@@ -175,9 +171,7 @@ pub fn encode_native_paged_retired_trees(out: &mut Vec<u8>, roots: &[u32]) -> Rd
     out.extend_from_slice(PAGED_RETIRED_TREES_MAGIC);
     out.extend_from_slice(&count.to_le_bytes());
     for root in roots {
-        if *root == 0 {
-            return Err(invalid("zero retired tree root"));
-        }
+        invalid_if!(*root == 0, "zero retired tree root");
         out.extend_from_slice(&root.to_le_bytes());
     }
     Ok(())
@@ -189,16 +183,15 @@ pub fn decode_native_paged_retired_trees(data: &[u8], pos: &mut usize) -> RdbFil
     }
     *pos += 4;
     let count = read_native_u32(data, pos, "truncated retired tree count")? as usize;
-    if count > data.len().saturating_sub(*pos) / 4 {
-        return Err(invalid("truncated retired tree roots"));
-    }
+    invalid_if!(
+        count > data.len().saturating_sub(*pos) / 4,
+        "truncated retired tree roots"
+    );
     let mut roots = Vec::with_capacity(count);
     let mut seen = std::collections::HashSet::with_capacity(count);
     for _ in 0..count {
         let root = read_native_u32(data, pos, "truncated retired tree root")?;
-        if root == 0 || !seen.insert(root) {
-            return Err(invalid("invalid retired tree root"));
-        }
+        invalid_if!(root == 0 || !seen.insert(root), "invalid retired tree root");
         roots.push(root);
     }
     Ok(roots)
@@ -338,11 +331,10 @@ pub fn encode_native_metadata_overflow_continuation_header(
     out: &mut [u8],
     header: NativeMetadataOverflowContinuationHeader,
 ) -> RdbFileResult<()> {
-    if out.len() < METADATA_OVERFLOW_CONTINUATION_HEADER_BYTES {
-        return Err(invalid(
-            "metadata overflow continuation header buffer too small",
-        ));
-    }
+    invalid_if!(
+        out.len() < METADATA_OVERFLOW_CONTINUATION_HEADER_BYTES,
+        "metadata overflow continuation header buffer too small"
+    );
     out[0..4].copy_from_slice(&header.next_overflow_page_id.to_le_bytes());
     out[4..8].copy_from_slice(&header.chunk_bytes.to_le_bytes());
     Ok(())
@@ -594,21 +586,20 @@ pub fn encode_native_store_header(version: u32) -> Vec<u8> {
 }
 
 pub fn decode_native_store_header(bytes: &[u8]) -> RdbFileResult<u32> {
-    if bytes.len() < 8 {
-        return Err(invalid("File too small"));
-    }
-    if &bytes[0..4] != STORE_MAGIC {
-        return Err(invalid("Invalid magic bytes - expected RDST"));
-    }
+    invalid_if!(bytes.len() < 8, "File too small");
+    invalid_if!(
+        &bytes[0..4] != STORE_MAGIC,
+        "Invalid magic bytes - expected RDST"
+    );
     let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    if !is_supported_store_version(version)
-        && !matches!(
-            version,
-            COMPACT_SNAPSHOT_VERSION | FOREIGN_KEY_SNAPSHOT_VERSION
-        )
-    {
-        return Err(invalid(format!("Unsupported version: {version}")));
-    }
+    invalid_if!(
+        !is_supported_store_version(version)
+            && !matches!(
+                version,
+                COMPACT_SNAPSHOT_VERSION | FOREIGN_KEY_SNAPSHOT_VERSION
+            ),
+        format!("Unsupported version: {version}")
+    );
     Ok(version)
 }
 
@@ -627,14 +618,13 @@ pub fn native_store_payload(bytes: &[u8], version: u32) -> RdbFileResult<&[u8]> 
     if version < STORE_VERSION_V3 {
         return Ok(bytes);
     }
-    if bytes.len() < 12 {
-        return Err(invalid("File too small for CRC32 verification"));
-    }
+    invalid_if!(bytes.len() < 12, "File too small for CRC32 verification");
     let footer_at = bytes.len() - 4;
     let stored_crc = u32::from_le_bytes(bytes[footer_at..].try_into().unwrap());
-    if stored_crc != native_store_dump_crc32(&bytes[..footer_at]) {
-        return Err(invalid("Binary store CRC32 mismatch — file corrupted"));
-    }
+    invalid_if!(
+        stored_crc != native_store_dump_crc32(&bytes[..footer_at]),
+        "Binary store CRC32 mismatch — file corrupted"
+    );
     Ok(&bytes[..footer_at])
 }
 
@@ -686,24 +676,23 @@ pub fn native_store_payload_decoded(
             .and_then(|slice| slice.try_into().ok())
             .ok_or_else(|| invalid("truncated compressed snapshot length"))?;
         let orig_len = u32::from_le_bytes(len_bytes) as usize;
-        if orig_len > SNAPSHOT_ZSTD_MAX_DECOMPRESS_BYTES {
-            return Err(invalid(format!(
-                "compressed snapshot claims {orig_len} bytes above safety cap"
-            )));
-        }
+        invalid_if!(
+            orig_len > SNAPSHOT_ZSTD_MAX_DECOMPRESS_BYTES,
+            format!("compressed snapshot claims {orig_len} bytes above safety cap")
+        );
         let zstd_body = &payload[20..];
         let frame_size = zstd::zstd_safe::get_frame_content_size(zstd_body)
             .map_err(|_| invalid("invalid zstd snapshot frame header"))?;
-        if frame_size != Some(orig_len as u64) {
-            return Err(invalid(
-                "compressed snapshot frame size does not match declared length",
-            ));
-        }
+        invalid_if!(
+            frame_size != Some(orig_len as u64),
+            "compressed snapshot frame size does not match declared length"
+        );
         let decompressed = zstd::bulk::decompress(zstd_body, orig_len)
             .map_err(|err| invalid(format!("failed to decompress snapshot: {err}")))?;
-        if decompressed.len() != orig_len {
-            return Err(invalid("decompressed snapshot length mismatch"));
-        }
+        invalid_if!(
+            decompressed.len() != orig_len,
+            "decompressed snapshot length mismatch"
+        );
         let mut out = Vec::with_capacity(8 + orig_len);
         out.extend_from_slice(&payload[..8]);
         out.extend_from_slice(&decompressed);
@@ -764,9 +753,7 @@ pub(crate) fn read_native_varu32(
     let mut result = 0u32;
     for shift in (0..35).step_by(7) {
         let byte = read_native_u8(data, pos, err)?;
-        if shift == 28 && byte > 15 {
-            return Err(invalid("native varu32 overflow"));
-        }
+        invalid_if!(shift == 28 && byte > 15, "native varu32 overflow");
         result |= ((byte & 0x7f) as u32) << shift;
         if byte & 0x80 == 0 {
             return Ok(result);
@@ -783,9 +770,7 @@ pub(crate) fn read_native_varu64(
     let mut result = 0u64;
     for shift in (0..70).step_by(7) {
         let byte = read_native_u8(data, pos, err)?;
-        if shift == 63 && byte > 1 {
-            return Err(invalid("native varu64 overflow"));
-        }
+        invalid_if!(shift == 63 && byte > 1, "native varu64 overflow");
         result |= ((byte & 0x7f) as u64) << shift;
         if byte & 0x80 == 0 {
             return Ok(result);
@@ -1589,9 +1574,7 @@ fn check_page_magic(
     magic: &[u8; 4],
     err: &'static str,
 ) -> RdbFileResult<()> {
-    if content.len() < min_len || &content[..4] != magic {
-        return Err(invalid(err));
-    }
+    invalid_if!(content.len() < min_len || &content[..4] != magic, err);
     Ok(())
 }
 
@@ -1663,9 +1646,7 @@ fn push_native_string(data: &mut Vec<u8>, value: &str) {
 }
 
 fn read_native_string(content: &[u8], pos: &mut usize) -> RdbFileResult<String> {
-    if *pos + 2 > content.len() {
-        return Err(invalid("truncated native string length"));
-    }
+    invalid_if!(*pos + 2 > content.len(), "truncated native string length");
     let len = read_u16(content, pos) as usize;
     let end = pos
         .checked_add(len)
@@ -1719,18 +1700,14 @@ fn read_flagged_string(content: &[u8], pos: &mut usize) -> RdbFileResult<Option<
 
 fn read_flagged_u64(content: &[u8], pos: &mut usize, label: &str) -> RdbFileResult<Option<u64>> {
     read_flagged(content, pos, |c, p| {
-        if *p + 8 > c.len() {
-            return Err(invalid(format!("truncated {label}")));
-        }
+        invalid_if!(*p + 8 > c.len(), format!("truncated {label}"));
         Ok(read_u64(c, p))
     })
 }
 
 fn read_flagged_u128(content: &[u8], pos: &mut usize, label: &str) -> RdbFileResult<Option<u128>> {
     read_flagged(content, pos, |c, p| {
-        if *p + 16 > c.len() {
-            return Err(invalid(format!("truncated {label}")));
-        }
+        invalid_if!(*p + 16 > c.len(), format!("truncated {label}"));
         Ok(read_u128(c, p))
     })
 }

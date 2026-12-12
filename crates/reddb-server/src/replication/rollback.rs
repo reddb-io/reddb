@@ -200,13 +200,15 @@ impl RollbackOutcome {
 }
 
 /// Why an auto-rollback could not complete.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RollbackError {
     /// The common point is below the commit watermark, so recovering to it
     /// would roll back committed data. Refused — nothing was changed. This
     /// should never happen given the election vote rule (ADR 0030); if it
     /// does, the cluster has a deeper consistency fault that needs an
     /// operator, not a silent data loss.
+    #[error("auto-rollback refused: common point {common_point} is below the commit watermark \
+                 {commit_watermark}; recovering to it would roll back committed data")]
     WatermarkViolation {
         common_point: u64,
         commit_watermark: u64,
@@ -214,40 +216,17 @@ pub enum RollbackError {
     /// The divergent tail could not be persisted to a rollback file.
     /// Recovery aborted **before** removing anything: rollback is never
     /// silent, so if the tail cannot be preserved it is not discarded.
+    #[error("auto-rollback aborted: could not persist divergent tail to a rollback file \
+                 ({reason}); nothing was rolled back")]
     TailPersistFailed { reason: String },
     /// The recover-to-LSN over the MVCC history store failed. The tail was
     /// already preserved to a rollback file, but the live timeline was not
     /// rolled back; the node must not rejoin until an operator resolves it.
+    #[error("auto-rollback failed: recover-to-LSN {target_lsn} over the MVCC history store \
+                 failed ({reason}); the divergent tail was preserved but the timeline was not \
+                 rolled back")]
     RecoverFailed { target_lsn: u64, reason: String },
 }
-
-impl std::fmt::Display for RollbackError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RollbackError::WatermarkViolation {
-                common_point,
-                commit_watermark,
-            } => write!(
-                f,
-                "auto-rollback refused: common point {common_point} is below the commit watermark \
-                 {commit_watermark}; recovering to it would roll back committed data",
-            ),
-            RollbackError::TailPersistFailed { reason } => write!(
-                f,
-                "auto-rollback aborted: could not persist divergent tail to a rollback file \
-                 ({reason}); nothing was rolled back",
-            ),
-            RollbackError::RecoverFailed { target_lsn, reason } => write!(
-                f,
-                "auto-rollback failed: recover-to-LSN {target_lsn} over the MVCC history store \
-                 failed ({reason}); the divergent tail was preserved but the timeline was not \
-                 rolled back",
-            ),
-        }
-    }
-}
-
-impl std::error::Error for RollbackError {}
 
 /// Side effects the rollback coordinator drives, injected so the state
 /// machine stays pure and deterministically testable.

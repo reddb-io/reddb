@@ -88,31 +88,18 @@ impl Namespace {
 }
 
 /// Errors returned by [`LabelRegistry`] operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LabelRegistryError {
     /// Label exceeds [`MAX_LABEL_LEN`] bytes.
+    #[error("label too long: {} bytes (max {})", len, max)]
     LabelTooLong { len: usize, max: usize },
     /// Decoding hit malformed bytes at the given offset.
+    #[error("malformed registry at offset {}: {}", offset, reason)]
     Malformed { offset: usize, reason: &'static str },
     /// Internal lock was poisoned (process should treat this as fatal).
+    #[error("label registry lock poisoned")]
     LockPoisoned,
 }
-
-impl std::fmt::Display for LabelRegistryError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::LabelTooLong { len, max } => {
-                write!(f, "label too long: {} bytes (max {})", len, max)
-            }
-            Self::Malformed { offset, reason } => {
-                write!(f, "malformed registry at offset {}: {}", offset, reason)
-            }
-            Self::LockPoisoned => write!(f, "label registry lock poisoned"),
-        }
-    }
-}
-
-impl std::error::Error for LabelRegistryError {}
 
 /// Hard cap on label string length. Matches `MAX_LABEL_SIZE` in `graph_store.rs`.
 pub const MAX_LABEL_LEN: usize = reddb_file::GRAPH_LABEL_REGISTRY_MAX_LABEL_LEN;

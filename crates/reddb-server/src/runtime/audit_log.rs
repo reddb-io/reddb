@@ -283,39 +283,14 @@ pub struct AuditEventBuilder {
 }
 
 impl AuditEventBuilder {
-    pub fn principal(mut self, principal: impl Into<String>) -> Self {
-        self.inner.principal = Some(principal.into());
-        self
-    }
-
-    pub fn principal_opt(mut self, principal: Option<String>) -> Self {
-        self.inner.principal = principal;
-        self
-    }
-
-    pub fn source(mut self, source: AuditAuthSource) -> Self {
-        self.inner.source = source;
-        self
-    }
-
-    pub fn tenant(mut self, tenant: impl Into<String>) -> Self {
-        self.inner.tenant = Some(tenant.into());
-        self
-    }
-
-    pub fn resource(mut self, resource: impl Into<String>) -> Self {
-        self.inner.resource = Some(resource.into());
-        self
-    }
-
-    pub fn outcome(mut self, outcome: Outcome) -> Self {
-        self.inner.outcome = outcome;
-        self
-    }
-
-    pub fn detail(mut self, detail: JsonValue) -> Self {
-        self.inner.detail = detail;
-        self
+    builder_methods! {
+        principal(principal: impl Into<String>) => inner.principal = Some(principal.into());
+        principal_opt(principal: Option<String>) => inner.principal = principal;
+        source(source: AuditAuthSource) => inner.source = source;
+        tenant(tenant: impl Into<String>) => inner.tenant = Some(tenant.into());
+        resource(resource: impl Into<String>) => inner.resource = Some(resource.into());
+        outcome(outcome: Outcome) => inner.outcome = outcome;
+        detail(detail: JsonValue) => inner.detail = detail;
     }
 
     /// Add a single typed audit field to the detail object. Goes

@@ -232,29 +232,12 @@ impl ClusterConfig {
         }
     }
 
-    pub fn with_replication_factor(mut self, rf: usize) -> Self {
-        self.replication_factor = rf.max(1);
-        self
-    }
-
-    pub fn with_ranges_per_collection(mut self, count: usize) -> Self {
-        self.ranges_per_collection = count;
-        self
-    }
-
-    pub fn with_routing_policy(mut self, policy: RoutingPolicy) -> Self {
-        self.routing_policy = policy;
-        self
-    }
-
-    pub fn with_default_commit_policy(mut self, policy: CommitPolicy) -> Self {
-        self.default_commit_policy = policy;
-        self
-    }
-
-    pub fn with_failover_unreachable_ms(mut self, ms: u64) -> Self {
-        self.failover_unreachable_ms = ms.max(120);
-        self
+    builder_methods! {
+        with_replication_factor(rf: usize) => replication_factor = rf.max(1);
+        with_ranges_per_collection(count: usize) => ranges_per_collection = count;
+        with_routing_policy(policy: RoutingPolicy) => routing_policy = policy;
+        with_default_commit_policy(policy: CommitPolicy) => default_commit_policy = policy;
+        with_failover_unreachable_ms(ms: u64) => failover_unreachable_ms = ms.max(120);
     }
 
     /// Resolve a live [`ClusterConfig`] from environment variables when

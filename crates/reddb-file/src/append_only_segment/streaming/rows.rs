@@ -100,9 +100,10 @@ impl RowParser {
                     .row_bytes
                     .checked_add(1)
                     .ok_or_else(|| invalid("segment row size overflow"))?;
-                if self.row_bytes > self.max_row_bytes {
-                    return Err(invalid("segment row exceeds validation memory limit"));
-                }
+                invalid_if!(
+                    self.row_bytes > self.max_row_bytes,
+                    "segment row exceeds validation memory limit"
+                );
             }
             match self.state {
                 State::Start if json_whitespace(byte) => {}
@@ -123,9 +124,7 @@ impl RowParser {
                     self.state = State::KeyString;
                 }
                 State::KeyString => {
-                    if self.key.len() >= 128 {
-                        return Err(invalid("invalid segment row field"));
-                    }
+                    invalid_if!(self.key.len() >= 128, "invalid segment row field");
                     self.key.push(byte);
                     if self.key_escaped {
                         self.key_escaped = false;
@@ -169,9 +168,7 @@ impl RowParser {
                     }
                     _ if byte == b'\\' => self.escape = 1,
                     _ if byte == b'"' => {
-                        if self.high.is_some() {
-                            return Err(invalid("odd hexadecimal string length"));
-                        }
+                        invalid_if!(self.high.is_some(), "odd hexadecimal string length");
                         let value = Some(std::mem::take(&mut self.current));
                         if self.is_primary {
                             self.primary = value;

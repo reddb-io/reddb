@@ -63,28 +63,19 @@ pub fn parse_multi(input: &str) -> Result<QueryExpr, MultiParseError> {
 }
 
 /// Error type for multi-mode parsing
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum MultiParseError {
+    #[error("Parse error: {0}")]
     Parse(String),
+    #[error("Gremlin error: {0}")]
     Gremlin(String),
+    #[error("SPARQL error: {0}")]
     Sparql(String),
+    #[error("Natural language error: {0}")]
     Natural(String),
+    #[error("Unknown query mode for: {0}")]
     UnknownMode(String),
 }
-
-impl std::fmt::Display for MultiParseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Parse(e) => write!(f, "Parse error: {}", e),
-            Self::Gremlin(e) => write!(f, "Gremlin error: {}", e),
-            Self::Sparql(e) => write!(f, "SPARQL error: {}", e),
-            Self::Natural(e) => write!(f, "Natural language error: {}", e),
-            Self::UnknownMode(q) => write!(f, "Unknown query mode for: {}", q),
-        }
-    }
-}
-
-impl std::error::Error for MultiParseError {}
 
 impl From<gremlin::GremlinError> for MultiParseError {
     fn from(e: gremlin::GremlinError) -> Self {

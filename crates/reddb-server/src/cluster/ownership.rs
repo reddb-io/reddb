@@ -216,15 +216,18 @@ impl CollectionGroupAuthority {
 }
 
 /// Why a Placement Authority assignment was rejected.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlacementAuthorityError {
     /// A group assignment must publish at least one collection in its catalog
     /// slice.
+    #[error("collection group {group} has an empty catalog slice")]
     EmptyCatalogSlice { group: CollectionGroupId },
     /// The group already has exactly one Placement Authority.
+    #[error("collection group {group} already has a placement authority")]
     DuplicateCollectionGroup { group: CollectionGroupId },
     /// Two Placement Authority assignments would own the same collection-catalog
     /// slice.
+    #[error("placement authority {attempted_authority} for group {attempted_group} overlaps placement authority {existing_authority} for group {existing_group} on {collection}{overlap}")]
     OverlappingCatalogSlice {
         collection: CollectionId,
         existing_group: CollectionGroupId,
@@ -234,35 +237,6 @@ pub enum PlacementAuthorityError {
         overlap: RangeBounds,
     },
 }
-
-impl std::fmt::Display for PlacementAuthorityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::EmptyCatalogSlice { group } => {
-                write!(f, "collection group {group} has an empty catalog slice")
-            }
-            Self::DuplicateCollectionGroup { group } => {
-                write!(
-                    f,
-                    "collection group {group} already has a placement authority"
-                )
-            }
-            Self::OverlappingCatalogSlice {
-                collection,
-                existing_group,
-                existing_authority,
-                attempted_group,
-                attempted_authority,
-                overlap,
-            } => write!(
-                f,
-                "placement authority {attempted_authority} for group {attempted_group} overlaps placement authority {existing_authority} for group {existing_group} on {collection}{overlap}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for PlacementAuthorityError {}
 
 /// Placement Authority assignments keyed by Collection group.
 #[derive(Debug, Clone, Default)]
@@ -811,36 +785,15 @@ impl RangeOwnership {
         }
     }
 
-    pub fn collection(&self) -> &CollectionId {
-        &self.collection
-    }
-
-    pub fn collection_group(&self) -> &CollectionGroupId {
-        &self.collection_group
-    }
-
-    pub fn placement_authority(&self) -> &PlacementAuthorityId {
-        &self.placement_authority
-    }
-
-    pub fn range_id(&self) -> RangeId {
-        self.range_id
-    }
-
-    pub fn shard_key_mode(&self) -> ShardKeyMode {
-        self.shard_key_mode
-    }
-
-    pub fn bounds(&self) -> &RangeBounds {
-        &self.bounds
-    }
-
-    pub fn owner(&self) -> &NodeIdentity {
-        &self.owner
-    }
-
-    pub fn replicas(&self) -> &[NodeIdentity] {
-        &self.replicas
+    accessors! {
+        collection: &CollectionId,
+        collection_group: &CollectionGroupId,
+        placement_authority: &PlacementAuthorityId,
+        range_id: RangeId,
+        shard_key_mode: ShardKeyMode,
+        bounds: &RangeBounds,
+        owner: &NodeIdentity,
+        replicas: &[NodeIdentity],
     }
 
     /// Promotable hot mirrors for this range. These are caught-up copies that
@@ -857,16 +810,10 @@ impl RangeOwnership {
         &self.compressed_archive_replicas
     }
 
-    pub fn epoch(&self) -> OwnershipEpoch {
-        self.epoch
-    }
-
-    pub fn version(&self) -> CatalogVersion {
-        self.version
-    }
-
-    pub fn placement(&self) -> &PlacementMetadata {
-        &self.placement
+    accessors! {
+        epoch: OwnershipEpoch,
+        version: CatalogVersion,
+        placement: &PlacementMetadata,
     }
 
     /// The catalog key for this entry: `(collection, range_id)`.
@@ -1131,11 +1078,12 @@ pub enum UpdateOutcome {
 }
 
 /// Why a catalog update was rejected.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CatalogError {
     /// The update's version did not strictly advance the range's current
     /// version — a stale or out-of-order write. Carries both versions so the
     /// caller (or a replica) can see how far behind it was.
+    #[error("stale catalog update for {collection}/{range_id}: current version {current}, attempted {attempted}")]
     StaleVersion {
         collection: CollectionId,
         range_id: RangeId,
@@ -1144,6 +1092,7 @@ pub enum CatalogError {
     },
     /// The entry's shard key mode disagrees with the collection's declared mode.
     /// A collection is hash- *or* ordered-partitioned, never both.
+    #[error("collection {collection} is declared {declared:?} but range uses {attempted:?}")]
     ShardKeyModeMismatch {
         collection: CollectionId,
         declared: ShardKeyMode,
@@ -1151,6 +1100,7 @@ pub enum CatalogError {
     },
     /// Creating this range would overlap an existing range of the same
     /// collection, which would make routing ambiguous.
+    #[error("range {attempted} overlaps existing range {existing} of collection {collection}")]
     OverlappingRange {
         collection: CollectionId,
         existing: RangeId,
@@ -1158,52 +1108,12 @@ pub enum CatalogError {
     },
     /// The owner was also listed as a non-owner replica, or one node appeared in
     /// more than one replica role. That would blur the single-writer invariant.
+    #[error("range {range_id} of collection {collection} has invalid replica role metadata")]
     InvalidReplicaRoles {
         collection: CollectionId,
         range_id: RangeId,
     },
 }
-
-impl std::fmt::Display for CatalogError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::StaleVersion {
-                collection,
-                range_id,
-                current,
-                attempted,
-            } => write!(
-                f,
-                "stale catalog update for {collection}/{range_id}: current version {current}, attempted {attempted}"
-            ),
-            Self::ShardKeyModeMismatch {
-                collection,
-                declared,
-                attempted,
-            } => write!(
-                f,
-                "collection {collection} is declared {declared:?} but range uses {attempted:?}"
-            ),
-            Self::OverlappingRange {
-                collection,
-                existing,
-                attempted,
-            } => write!(
-                f,
-                "range {attempted} overlaps existing range {existing} of collection {collection}"
-            ),
-            Self::InvalidReplicaRoles {
-                collection,
-                range_id,
-            } => write!(
-                f,
-                "range {range_id} of collection {collection} has invalid replica role metadata"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for CatalogError {}
 
 /// Why an ownership-aware *public* write was rejected (issue #990).
 ///
@@ -1214,10 +1124,11 @@ impl std::error::Error for CatalogError {}
 /// not the authority for *this range* — route to the owner". Crucially, none of
 /// these rejections fall back to the privileged internal replica-apply path; a
 /// public write that is not for this node's owned range never reaches storage.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RangeWriteReject {
     /// No range of the collection covers the routed key, so the write cannot be
     /// placed. The caller must (re)resolve routing against a fresher catalog.
+    #[error("no range of collection {collection} covers the routed key — re-resolve routing")]
     NoRange { collection: CollectionId },
     /// This node holds the range but is not its owner (a [`Replica`]), or holds
     /// no copy at all ([`NoCopy`]). Either way a public write must be routed to
@@ -1225,6 +1136,10 @@ pub enum RangeWriteReject {
     ///
     /// [`Replica`]: RangeRole::Replica
     /// [`NoCopy`]: RangeRole::NoCopy
+    #[error(
+        "this node is {} of {collection}/{range_id}, not its owner — route the write to {owner}",
+        role.label()
+    )]
     NotOwner {
         collection: CollectionId,
         range_id: RangeId,
@@ -1235,6 +1150,7 @@ pub enum RangeWriteReject {
     /// ownership epoch that no longer matches the catalog — a write fenced out
     /// because ownership has since moved (its epoch advanced). Carries both
     /// epochs so the caller can see how far the routing decision was behind.
+    #[error("stale ownership epoch for {collection}/{range_id}: write authorised under epoch {expected}, current is {current}")]
     StaleEpoch {
         collection: CollectionId,
         range_id: RangeId,
@@ -1242,38 +1158,6 @@ pub enum RangeWriteReject {
         current: OwnershipEpoch,
     },
 }
-
-impl std::fmt::Display for RangeWriteReject {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoRange { collection } => write!(
-                f,
-                "no range of collection {collection} covers the routed key — re-resolve routing"
-            ),
-            Self::NotOwner {
-                collection,
-                range_id,
-                role,
-                owner,
-            } => write!(
-                f,
-                "this node is {} of {collection}/{range_id}, not its owner — route the write to {owner}",
-                role.label()
-            ),
-            Self::StaleEpoch {
-                collection,
-                range_id,
-                expected,
-                current,
-            } => write!(
-                f,
-                "stale ownership epoch for {collection}/{range_id}: write authorised under epoch {expected}, current is {current}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for RangeWriteReject {}
 
 /// The global shard ownership catalog held by every data member.
 ///

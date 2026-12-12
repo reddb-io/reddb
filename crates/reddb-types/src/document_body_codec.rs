@@ -86,27 +86,40 @@ const KEY_KIND_INLINE: u8 = 0x01;
 pub type DictEntry = (u8, u32, u32);
 
 /// Errors produced by the document body codec.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum DocBodyError {
     /// Buffer is too short to hold the header or offset table.
+    #[error("document body: truncated data")]
     TruncatedData,
     /// First 4 bytes do not match `b"RDOC"`.
+    #[error("document body: bad magic bytes (expected RDOC)")]
     BadMagic,
     /// Version byte is not a version this codec understands.
+    #[error("document body: unsupported version {0}")]
     UnsupportedVersion(u8),
     /// Version byte is from a pre-lossless-integer format that must not be reinterpreted.
+    #[error("document body: format version {0} is superseded by version {VERSION} for the \
+                 lossless-integer clean break (#1768). Pre-bump bodies stored numbers as f64, \
+                 so they are refused rather than silently reinterpreted; re-insert the document \
+                 to rewrite it in the current format.")]
     SupersededVersion(u8),
     /// A field name or value points outside the container buffer.
+    #[error("document body: offset points outside buffer")]
     OffsetOutOfBounds,
     /// A field name is not valid UTF-8.
+    #[error("document body: field name is not valid UTF-8")]
     InvalidFieldName,
     /// The document has more than 65 535 fields, or a field name exceeds 65 535 bytes.
+    #[error("document body: field or key-length limit exceeded")]
     FieldLimitExceeded,
     /// A dictionary key-id in the body is absent from the supplied dictionary.
+    #[error("document body: key-id {0} not found in dictionary")]
     UnknownKeyId(u32),
     /// A v2 offset-table entry carried an unrecognised key-kind tag.
+    #[error("document body: unrecognised key kind {0:#04x}")]
     BadKeyKind(u8),
     /// The underlying value codec rejected a value.
+    #[error("document body: value codec error: {0}")]
     ValueCodecError(crate::types::ValueError),
 }
 
@@ -115,35 +128,6 @@ impl From<crate::types::ValueError> for DocBodyError {
         DocBodyError::ValueCodecError(e)
     }
 }
-
-impl std::fmt::Display for DocBodyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TruncatedData => write!(f, "document body: truncated data"),
-            Self::BadMagic => write!(f, "document body: bad magic bytes (expected RDOC)"),
-            Self::UnsupportedVersion(v) => write!(f, "document body: unsupported version {v}"),
-            Self::SupersededVersion(v) => write!(
-                f,
-                "document body: format version {v} is superseded by version {VERSION} for the \
-                 lossless-integer clean break (#1768). Pre-bump bodies stored numbers as f64, \
-                 so they are refused rather than silently reinterpreted; re-insert the document \
-                 to rewrite it in the current format."
-            ),
-            Self::OffsetOutOfBounds => write!(f, "document body: offset points outside buffer"),
-            Self::InvalidFieldName => write!(f, "document body: field name is not valid UTF-8"),
-            Self::FieldLimitExceeded => {
-                write!(f, "document body: field or key-length limit exceeded")
-            }
-            Self::UnknownKeyId(id) => {
-                write!(f, "document body: key-id {id} not found in dictionary")
-            }
-            Self::BadKeyKind(k) => write!(f, "document body: unrecognised key kind {k:#04x}"),
-            Self::ValueCodecError(e) => write!(f, "document body: value codec error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for DocBodyError {}
 
 /// Encode `fields` as a document body container, appending bytes to `out`.
 ///

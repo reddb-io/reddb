@@ -62,28 +62,15 @@ impl SimilarityQuery {
         }
     }
 
-    /// Set distance metric
-    pub fn with_distance(mut self, distance: DistanceMetric) -> Self {
-        self.distance = distance;
-        self
-    }
-
-    /// Set pre-filter
-    pub fn with_filter(mut self, filter: Filter) -> Self {
-        self.filter = Some(filter);
-        self
-    }
-
-    /// Set number of IVF probes
-    pub fn with_probes(mut self, n_probes: usize) -> Self {
-        self.n_probes = Some(n_probes);
-        self
-    }
-
-    /// Set distance threshold for range query
-    pub fn with_threshold(mut self, threshold: f32) -> Self {
-        self.distance_threshold = Some(threshold);
-        self
+    builder_methods! {
+        /// Set distance metric
+        with_distance(distance: DistanceMetric) => distance = distance;
+        /// Set pre-filter
+        with_filter(filter: Filter) => filter = Some(filter);
+        /// Set number of IVF probes
+        with_probes(n_probes: usize) => n_probes = Some(n_probes);
+        /// Set distance threshold for range query
+        with_threshold(threshold: f32) => distance_threshold = Some(threshold);
     }
 }
 

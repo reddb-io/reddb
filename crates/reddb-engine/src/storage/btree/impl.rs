@@ -140,16 +140,14 @@ impl<P: PageStore> BTree<P> {
         root_page_id: u32,
         proof: reddb_file::page_proof::PageProofRoot,
     ) -> BTreeResult<Self> {
-        if root_page_id != 0 && proof.reference.page_id == 0 {
-            return Err(BTreeError::Corrupted(
-                "missing published page generation proof".into(),
-            ));
-        }
-        if root_page_id == 0 && proof.reference.page_id != 0 {
-            return Err(BTreeError::Corrupted(
-                "empty tree retains a published page generation proof".into(),
-            ));
-        }
+        corrupt_if(
+            root_page_id != 0 && proof.reference.page_id == 0,
+            "missing published page generation proof",
+        )?;
+        corrupt_if(
+            root_page_id == 0 && proof.reference.page_id != 0,
+            "empty tree retains a published page generation proof",
+        )?;
         Ok(Self {
             retirement_pin: Arc::new(()),
             pager: Arc::new(super::page_proofs::TreePageStore::verified(pager, proof)?),
@@ -1162,9 +1160,7 @@ impl<P: PageStore> BTree<P> {
         let capacity = PAGE_SIZE - LEAF_SLOT_ARRAY_OFFSET;
         if old_next == 0 && cell_count >= 1 {
             let (last_key, _) = read_leaf_cell_borrowed(page, cell_count - 1)?;
-            if new_key > last_key
-                && reference_dictionary::full_enough(page, (capacity * 3) / 4)?
-            {
+            if new_key > last_key && reference_dictionary::full_enough(page, (capacity * 3) / 4)? {
                 let mut new_page = self.pager.allocate_page(PageType::BTreeLeaf)?;
                 init_leaf_links(&mut new_page, page.page_id(), 0);
                 set_next_leaf(page, new_page.page_id());
@@ -1231,9 +1227,10 @@ impl<P: PageStore> BTree<P> {
             // Splitting a non-rightmost leaf inserts a new predecessor for the
             // old successor. Keep its backlink coherent with the forward chain.
             let mut successor = self.pager.read_page(old_next)?;
-            if successor.page_type()? != PageType::BTreeLeaf {
-                return Err(BTreeError::Corrupted("invalid split successor type".into()));
-            }
+            corrupt_if(
+                successor.page_type()? != PageType::BTreeLeaf,
+                "invalid split successor type",
+            )?;
             set_prev_leaf(&mut successor, new_page_id);
             self.save_page(old_next, successor)?;
         }

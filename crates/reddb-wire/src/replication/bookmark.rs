@@ -6,24 +6,15 @@ pub struct CausalBookmark {
     commit_lsn: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BookmarkDecodeError {
+    #[error("invalid causal bookmark prefix")]
     InvalidPrefix,
+    #[error("invalid causal bookmark length")]
     InvalidLength,
+    #[error("invalid causal bookmark hex payload")]
     InvalidHex,
 }
-
-impl std::fmt::Display for BookmarkDecodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidPrefix => write!(f, "invalid causal bookmark prefix"),
-            Self::InvalidLength => write!(f, "invalid causal bookmark length"),
-            Self::InvalidHex => write!(f, "invalid causal bookmark hex payload"),
-        }
-    }
-}
-
-impl std::error::Error for BookmarkDecodeError {}
 
 impl CausalBookmark {
     pub fn new(term: u64, commit_lsn: u64) -> Self {

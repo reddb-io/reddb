@@ -12,7 +12,7 @@ fn canonical_key(legacy: &str) -> Option<&str> {
         .filter(|key| !key.is_empty())
 }
 
-pub(super) fn validate_config_key(key: &str) -> Result<(), StoreError> {
+pub(super) fn validate_config_key(key: &str) -> StoreResult<()> {
     #[cfg(test)]
     if ALLOW_LEGACY_CONFIG_KEYS.with(std::cell::Cell::get) {
         return Ok(());
@@ -25,10 +25,7 @@ pub(super) fn validate_config_key(key: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-pub(super) fn validate_config_entity(
-    collection: &str,
-    entity: &UnifiedEntity,
-) -> Result<(), StoreError> {
+pub(super) fn validate_config_entity(collection: &str, entity: &UnifiedEntity) -> StoreResult<()> {
     if UnifiedStore::canonical_collection(collection) != "red.config" {
         return Ok(());
     }
@@ -39,7 +36,7 @@ pub(super) fn validate_config_entity(
 }
 
 impl UnifiedStore {
-    pub(crate) fn legacy_red_config_key_count(&self) -> Result<usize, StoreError> {
+    pub(crate) fn legacy_red_config_key_count(&self) -> StoreResult<usize> {
         let Some(manager) = self.get_collection("red.config") else {
             return Ok(0);
         };
@@ -59,7 +56,7 @@ impl UnifiedStore {
         Ok(keys.len())
     }
 
-    pub(crate) fn require_normalized_red_config_keys(&self) -> Result<(), StoreError> {
+    pub(crate) fn require_normalized_red_config_keys(&self) -> StoreResult<()> {
         let legacy = self.legacy_red_config_key_count()?;
         if legacy > 0 {
             return Err(StoreError::Internal(format!(
@@ -75,7 +72,7 @@ impl UnifiedStore {
     /// When legacy spellings collide, the spelling with the newest physical row wins and its
     /// complete history is cloned. Every insert and legacy-row deletion is published in one store
     /// batch so a failed WAL publication restores the pre-migration state.
-    pub(crate) fn normalize_red_config_keys(&self) -> Result<usize, StoreError> {
+    pub(crate) fn normalize_red_config_keys(&self) -> StoreResult<usize> {
         let Some(manager) = self.get_collection("red.config") else {
             return Ok(0);
         };

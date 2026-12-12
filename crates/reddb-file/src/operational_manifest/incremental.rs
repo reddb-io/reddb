@@ -56,9 +56,7 @@ impl<V: Vfs> OperationalManifest<V> {
 
 impl<V: Vfs> IncrementalManifest<V> {
     pub fn step(&mut self, byte_budget: usize) -> io::Result<ManifestReadStep> {
-        if self.invalidated {
-            return Err(invalid_data("manifest snapshot was invalidated"));
-        }
+        invalid_data_if!(self.invalidated, "manifest snapshot was invalidated");
         if self.manifest.is_some() {
             return Ok(ManifestReadStep {
                 bytes_read: 0,
@@ -87,9 +85,10 @@ impl<V: Vfs> IncrementalManifest<V> {
             read_total += read;
         }
         if self.bytes.len() as u64 == self.source_len && self.head.is_none() {
-            if self.file.file_len()? != self.source_len {
-                return Err(invalid_data("manifest changed during incremental read"));
-            }
+            invalid_data_if!(
+                self.file.file_len()? != self.source_len,
+                "manifest changed during incremental read"
+            );
             self.head = super::journal::Head::decode(&self.bytes)?;
             let cache = self.owner.lock_cache()?;
             if let Some(cached) = cache.as_ref().filter(|cached| cached.head == self.bytes) {

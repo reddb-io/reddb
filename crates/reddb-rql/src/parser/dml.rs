@@ -418,12 +418,19 @@ impl<'a> Parser<'a> {
     }
 
     /// Expect a case-insensitive identifier (error if not found)
-    pub(super) fn expect_ident_ci(&mut self, expected: &str) -> Result<(), ParseError> {
+    pub(crate) fn expect_ident_ci(&mut self, expected: &str) -> Result<(), ParseError> {
         if self.consume_ident_ci(expected)? {
             Ok(())
         } else {
             Err(self.expected(vec![expected]))
         }
+    }
+
+    pub(crate) fn expect_keyword(&mut self, token: Token, name: &str) -> Result<(), ParseError> {
+        if !self.consume(&token)? {
+            self.expect_ident_ci(name)?;
+        }
+        Ok(())
     }
 
     /// Parse an absolute expiration timestamp (unix ms or string date)

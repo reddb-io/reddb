@@ -5,7 +5,7 @@ impl UnifiedStore {
         &self,
         existing_page: Option<u32>,
         data: &[u8],
-    ) -> Result<(u32, u64), StoreError> {
+    ) -> StoreResult<(u32, u64)> {
         let Some(pager) = &self.pager else {
             return Ok((0, 0));
         };
@@ -33,11 +33,7 @@ impl UnifiedStore {
         Ok((page_id, checksum))
     }
 
-    pub(super) fn read_native_meta_page(
-        &self,
-        page_id: u32,
-        label: &str,
-    ) -> Result<Vec<u8>, StoreError> {
+    pub(super) fn read_native_meta_page(&self, page_id: u32, label: &str) -> StoreResult<Vec<u8>> {
         let Some(pager) = &self.pager else {
             return Err(StoreError::Serialization(format!(
                 "{label} requires paged mode"

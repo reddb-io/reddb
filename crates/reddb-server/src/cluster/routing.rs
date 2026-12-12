@@ -121,20 +121,11 @@ impl RoutedRequest {
         self
     }
 
-    pub fn collection(&self) -> &CollectionId {
-        &self.collection
-    }
-
-    pub fn key(&self) -> &[u8] {
-        &self.key
-    }
-
-    pub fn operation(&self) -> RequestOperation {
-        self.operation
-    }
-
-    pub fn payload_len(&self) -> usize {
-        self.payload_len
+    accessors! {
+        collection: &CollectionId,
+        key: &[u8],
+        operation: RequestOperation,
+        payload_len: usize,
     }
 }
 
@@ -177,45 +168,23 @@ impl RoutingPolicy {
         }
     }
 
-    /// Override the maximum payload eligible for internal forwarding.
-    pub fn with_max_forward_payload(mut self, max_forward_payload: usize) -> Self {
-        self.max_forward_payload = max_forward_payload;
-        self
+    builder_methods! {
+        /// Override the maximum payload eligible for internal forwarding.
+        with_max_forward_payload(max_forward_payload: usize) =>
+            max_forward_payload = max_forward_payload;
+        with_max_forward_hops(max_forward_hops: u8) => max_forward_hops = max_forward_hops;
+        with_forward_in_flight_limit(forward_in_flight_limit: usize) =>
+            forward_in_flight_limit = forward_in_flight_limit;
+        with_forward_per_hop_budget_ms(forward_per_hop_budget_ms: u64) =>
+            forward_per_hop_budget_ms = forward_per_hop_budget_ms;
     }
 
-    pub fn with_max_forward_hops(mut self, max_forward_hops: u8) -> Self {
-        self.max_forward_hops = max_forward_hops;
-        self
-    }
-
-    pub fn with_forward_in_flight_limit(mut self, forward_in_flight_limit: usize) -> Self {
-        self.forward_in_flight_limit = forward_in_flight_limit;
-        self
-    }
-
-    pub fn with_forward_per_hop_budget_ms(mut self, forward_per_hop_budget_ms: u64) -> Self {
-        self.forward_per_hop_budget_ms = forward_per_hop_budget_ms;
-        self
-    }
-
-    pub fn forwarding_enabled(&self) -> bool {
-        self.forwarding_enabled
-    }
-
-    pub fn max_forward_payload(&self) -> usize {
-        self.max_forward_payload
-    }
-
-    pub fn max_forward_hops(&self) -> u8 {
-        self.max_forward_hops
-    }
-
-    pub fn forward_in_flight_limit(&self) -> usize {
-        self.forward_in_flight_limit
-    }
-
-    pub fn forward_per_hop_budget_ms(&self) -> u64 {
-        self.forward_per_hop_budget_ms
+    accessors! {
+        forwarding_enabled: bool,
+        max_forward_payload: usize,
+        max_forward_hops: u8,
+        forward_in_flight_limit: usize,
+        forward_per_hop_budget_ms: u64,
     }
 }
 
@@ -225,41 +194,17 @@ impl Default for RoutingPolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ForwardError {
+    #[error("request was not selected for forwarding")]
     NotForwarded,
+    #[error("forward hop {attempted_hop} exceeds the {max_hops}-hop guard")]
     HopLimitExceeded { attempted_hop: u8, max_hops: u8 },
+    #[error("forward hop needs {required_ms}ms but only {remaining_ms}ms remains")]
     BudgetExhausted { required_ms: u64, remaining_ms: u64 },
+    #[error("forward path overloaded: {in_flight} in-flight requests at limit {limit}")]
     Overloaded { in_flight: usize, limit: usize },
 }
-
-impl std::fmt::Display for ForwardError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotForwarded => write!(f, "request was not selected for forwarding"),
-            Self::HopLimitExceeded {
-                attempted_hop,
-                max_hops,
-            } => write!(
-                f,
-                "forward hop {attempted_hop} exceeds the {max_hops}-hop guard"
-            ),
-            Self::BudgetExhausted {
-                required_ms,
-                remaining_ms,
-            } => write!(
-                f,
-                "forward hop needs {required_ms}ms but only {remaining_ms}ms remains"
-            ),
-            Self::Overloaded { in_flight, limit } => write!(
-                f,
-                "forward path overloaded: {in_flight} in-flight requests at limit {limit}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ForwardError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardContext {
@@ -270,20 +215,11 @@ pub struct ForwardContext {
 }
 
 impl ForwardContext {
-    pub fn hop(&self) -> u8 {
-        self.hop
-    }
-
-    pub fn target_owner(&self) -> &NodeIdentity {
-        &self.target_owner
-    }
-
-    pub fn range_id(&self) -> RangeId {
-        self.range_id
-    }
-
-    pub fn budget_ms(&self) -> u64 {
-        self.budget_ms
+    accessors! {
+        hop: u8,
+        target_owner: &NodeIdentity,
+        range_id: RangeId,
+        budget_ms: u64,
     }
 }
 
@@ -307,24 +243,12 @@ impl ForwardMetadata {
         }
     }
 
-    pub fn hop(&self) -> u8 {
-        self.hop
-    }
-
-    pub fn target_owner(&self) -> &NodeIdentity {
-        &self.target_owner
-    }
-
-    pub fn range_id(&self) -> RangeId {
-        self.range_id
-    }
-
-    pub fn budget_ms(&self) -> u64 {
-        self.budget_ms
-    }
-
-    pub fn payload_len(&self) -> usize {
-        self.payload_len
+    accessors! {
+        hop: u8,
+        target_owner: &NodeIdentity,
+        range_id: RangeId,
+        budget_ms: u64,
+        payload_len: usize,
     }
 }
 
@@ -338,24 +262,12 @@ pub struct ForwardMetricsSnapshot {
 }
 
 impl ForwardMetricsSnapshot {
-    pub fn attempted(&self) -> u64 {
-        self.attempted
-    }
-
-    pub fn succeeded(&self) -> u64 {
-        self.succeeded
-    }
-
-    pub fn shed_overloaded(&self) -> u64 {
-        self.shed_overloaded
-    }
-
-    pub fn shed_hop_limit(&self) -> u64 {
-        self.shed_hop_limit
-    }
-
-    pub fn shed_budget(&self) -> u64 {
-        self.shed_budget
+    accessors! {
+        attempted: u64,
+        succeeded: u64,
+        shed_overloaded: u64,
+        shed_hop_limit: u64,
+        shed_budget: u64,
     }
 }
 
@@ -533,24 +445,12 @@ impl RoutingHint {
         }
     }
 
-    pub fn collection(&self) -> &CollectionId {
-        &self.collection
-    }
-
-    pub fn range_id(&self) -> RangeId {
-        self.range_id
-    }
-
-    pub fn owner(&self) -> &NodeIdentity {
-        &self.owner
-    }
-
-    pub fn epoch(&self) -> OwnershipEpoch {
-        self.epoch
-    }
-
-    pub fn version(&self) -> CatalogVersion {
-        self.version
+    accessors! {
+        collection: &CollectionId,
+        range_id: RangeId,
+        owner: &NodeIdentity,
+        epoch: OwnershipEpoch,
+        version: CatalogVersion,
     }
 
     pub fn to_moved_redirect(

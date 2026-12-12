@@ -467,6 +467,8 @@ pub struct RuntimeQueryResult {
     pub notice: Option<String>,
 }
 
+pub(crate) type CommandResult = RedDBResult<RuntimeQueryResult>;
+
 impl RuntimeQueryResult {
     /// Pure materialized results can receive late read-budget admission.
     /// Command acknowledgements must preserve already committed side effects.
@@ -1758,19 +1760,17 @@ impl CausalSession {
 impl RedDBRuntime {
     pub(crate) fn require_fresh_causal_snapshot(&self, read: &str) -> RedDBResult<()> {
         let connection = execution_context::current_connection_id();
-        if self
-            .inner
-            .transaction_state
-            .context(connection)
-            .is_some_and(|context| {
-                context.isolation != crate::storage::transaction::IsolationLevel::ReadCommitted
-            })
-            || has_causal_historical_source(read)
-        {
-            return Err(RedDBError::InvalidOperation(
-                "causal reads require a fresh snapshot".to_string(),
-            ));
-        }
+        reject_if!(
+            self.inner
+                .transaction_state
+                .context(connection)
+                .is_some_and(|context| {
+                    context.isolation != crate::storage::transaction::IsolationLevel::ReadCommitted
+                })
+                || has_causal_historical_source(read),
+            InvalidOperation,
+            "causal reads require a fresh snapshot"
+        );
         Ok(())
     }
 }

@@ -16,22 +16,13 @@ pub struct NodeIdentity(String);
 pub type ReplicationPeerIdentity = NodeIdentity;
 pub type ClusterVoterIdentity = NodeIdentity;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NodeIdentityError {
+    #[error("certificate subject is empty")]
     EmptySubject,
+    #[error("certificate parse error: {0}")]
     CertificateParse(String),
 }
-
-impl std::fmt::Display for NodeIdentityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::EmptySubject => write!(f, "certificate subject is empty"),
-            Self::CertificateParse(err) => write!(f, "certificate parse error: {err}"),
-        }
-    }
-}
-
-impl std::error::Error for NodeIdentityError {}
 
 impl NodeIdentity {
     pub fn from_certificate_subject(subject: impl AsRef<str>) -> Result<Self, NodeIdentityError> {

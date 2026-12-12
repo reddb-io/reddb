@@ -106,8 +106,8 @@ impl RedDBRuntime {
                 unreachable!("correlated scalar is a subquery");
             };
             let QueryExpr::Table(mut inner) = *query.query.clone() else {
-                return Err(RedDBError::Query(
-                    "correlated scalar SELECT requires a single inner relation".into(),
+                return Err(query_error!(
+                    "correlated scalar SELECT requires a single inner relation"
                 ));
             };
             let [SelectItem::Expr {
@@ -115,8 +115,8 @@ impl RedDBRuntime {
                 alias: inner_alias,
             }] = &inner.select_items[..]
             else {
-                return Err(RedDBError::Query(
-                    "scalar subquery must return exactly one column".into(),
+                return Err(query_error!(
+                    "scalar subquery must return exactly one column"
                 ));
             };
             let label = alias
@@ -161,11 +161,10 @@ impl RedDBRuntime {
                     classify_column(&order.field);
                 }
             }
-            if !ordinary_table(&inner) || nested || invalid_scope || inner.as_of.is_some() {
-                return Err(RedDBError::Query(
-                    "unsupported correlated scalar SELECT input".into(),
-                ));
-            }
+            reject_query_if!(
+                !ordinary_table(&inner) || nested || invalid_scope || inner.as_of.is_some(),
+                "unsupported correlated scalar SELECT input"
+            );
             self.check_query_privilege(&QueryExpr::Table(inner.clone()))
                 .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
             inner = if let Some(authorized) = self.authorize_relational_table_select_with_columns(
@@ -186,44 +185,41 @@ impl RedDBRuntime {
         if projections.is_empty() {
             return Ok(None);
         }
-        if !ordinary_table(table)
-            || table.distinct
-            || !table.distinct_on.is_empty()
-            || !table.grouping_sets.is_empty()
-            || !table.group_by_exprs.is_empty()
-            || !table.group_by.is_empty()
-            || table.having.is_some()
-            || table.having_expr.is_some()
-            || table.expand.is_some()
-            || table.sessionize.is_some()
-            || table.as_of.is_some()
-            || has_aggregate_projections(&effective_table_projections(table))
-            || table
-                .select_items
-                .iter()
-                .any(|item| matches!(item, SelectItem::Wildcard))
-        {
-            return Err(RedDBError::Query(
-                "unsupported outer SELECT with a correlated scalar projection".into(),
-            ));
-        }
+        reject_query_if!(
+            !ordinary_table(table)
+                || table.distinct
+                || !table.distinct_on.is_empty()
+                || !table.grouping_sets.is_empty()
+                || !table.group_by_exprs.is_empty()
+                || !table.group_by.is_empty()
+                || table.having.is_some()
+                || table.having_expr.is_some()
+                || table.expand.is_some()
+                || table.sessionize.is_some()
+                || table.as_of.is_some()
+                || has_aggregate_projections(&effective_table_projections(table))
+                || table
+                    .select_items
+                    .iter()
+                    .any(|item| matches!(item, SelectItem::Wildcard)),
+            "unsupported outer SELECT with a correlated scalar projection"
+        );
         let contract = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .collection_contract_arc(&table.table)
             .ok_or_else(|| {
                 RedDBError::Query("correlated scalar SELECT requires a declared outer table".into())
             })?;
         for name in &outer_columns {
-            if !contract
-                .declared_columns
-                .iter()
-                .any(|column| column.name == *name)
-            {
-                return Err(RedDBError::Query(format!(
-                    "unknown column {relation}.{name}"
-                )));
-            }
+            reject_query_if!(
+                !contract
+                    .declared_columns
+                    .iter()
+                    .any(|column| column.name == *name),
+                "unknown column {relation}.{name}"
+            );
         }
         for order in &table.order_by {
             let mut uses_scalar = false;
@@ -245,11 +241,10 @@ impl RedDBRuntime {
             } else {
                 check(&order.field);
             }
-            if uses_scalar {
-                return Err(RedDBError::Query(
-                    "ordering by a correlated scalar projection is unsupported".into(),
-                ));
-            }
+            reject_query_if!(
+                uses_scalar,
+                "ordering by a correlated scalar projection is unsupported"
+            );
         }
         self.check_table_column_projection_authz_with_columns(table, frame, outer_columns.clone())?;
 
@@ -268,7 +263,8 @@ impl RedDBRuntime {
             });
         }
         let index_store = Some(&self.inner.index_store);
-        let mut result = execute_runtime_table_query(&self.inner.db.snapshot(), &outer, index_store)?;
+        let mut result =
+            execute_runtime_table_query(&self.inner.db.snapshot(), &outer, index_store)?;
         result.columns.truncate(table.select_items.len());
         let schema = Arc::new(
             result
@@ -295,11 +291,10 @@ impl RedDBRuntime {
                 let inner_result =
                     execute_runtime_table_query(&self.inner.db.snapshot(), &bound, index_store)?;
                 let mut scalar = first_column_values(inner_result)?;
-                if scalar.len() > 1 {
-                    return Err(RedDBError::Query(
-                        "scalar subquery returned more than one row".into(),
-                    ));
-                }
+                reject_query_if!(
+                    scalar.len() > 1,
+                    "scalar subquery returned more than one row"
+                );
                 values[*index] = scalar.pop().unwrap_or(Value::Null);
             }
             *row = UnifiedRecord::with_schema(Arc::clone(&schema), values);

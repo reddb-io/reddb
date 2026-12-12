@@ -133,52 +133,32 @@ fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserP
 
 /// Errors surfaced when binding fails. The wire layer turns these into
 /// `QUERY_ERROR` / `INVALID_PARAMS` responses.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UserParamError {
     /// Caller supplied fewer or more values than the SQL references.
     /// `expected` is the highest `$N` index in the SQL (so a SQL using
     /// `$1` and `$3` reports `expected = 3`).
+    #[error("wrong number of parameters: SQL expects {expected}, got {got}")]
     Arity { expected: usize, got: usize },
     /// SQL uses `$1` and `$3` but not `$2` — placeholder indices must
     /// be a contiguous run starting from 1.
+    #[error("parameter $`{missing}` is missing (max index used is ${max}) — `$N` indices must be contiguous starting at $1")]
     Gap { missing: usize, max: usize },
     /// The runtime accepts only `QueryExpr` variants supported by the
     /// shape binder (Table / Join / Graph / Path / Vector / Hybrid).
     /// Other shapes (DDL, KV ops, etc.) cannot carry placeholders in
     /// the tracer-bullet scope.
+    #[error("this query shape does not support `$N` parameters in the tracer-bullet slice")]
     UnsupportedShape,
     /// A parameter was supplied in a slot that requires a specific type
     /// (e.g. a vector slot received a string). `slot` describes the
     /// context, `got` describes the user-supplied value's variant.
+    #[error("parameter type mismatch: {slot} (got {got})")]
     TypeMismatch {
         slot: &'static str,
         got: &'static str,
     },
 }
-
-impl std::fmt::Display for UserParamError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            UserParamError::Arity { expected, got } => write!(
-                f,
-                "wrong number of parameters: SQL expects {expected}, got {got}"
-            ),
-            UserParamError::Gap { missing, max } => write!(
-                f,
-                "parameter $`{missing}` is missing (max index used is ${max}) — `$N` indices must be contiguous starting at $1"
-            ),
-            UserParamError::UnsupportedShape => f.write_str(
-                "this query shape does not support `$N` parameters in the tracer-bullet slice",
-            ),
-            UserParamError::TypeMismatch { slot, got } => write!(
-                f,
-                "parameter type mismatch: {slot} (got {got})"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for UserParamError {}
 
 /// Public bind error alias matching the parameter-contract ADR wording.
 pub type BindError = UserParamError;

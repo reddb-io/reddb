@@ -59,11 +59,11 @@ pub fn prepare_lease_loop_if_required(
     if !lease_required() {
         return Ok(None);
     }
-    if options.read_only {
-        return Err(RedDBError::InvalidOperation(
-            "serverless writer leases require a writable local cache".into(),
-        ));
-    }
+    reject_if!(
+        options.read_only,
+        InvalidOperation,
+        "serverless writer leases require a writable local cache"
+    );
     let backend = options.remote_backend_atomic.clone().ok_or_else(|| {
         RedDBError::Internal(
             "RED_LEASE_REQUIRED=true but the configured backend does not support atomic CAS — \
@@ -190,14 +190,8 @@ pub fn prepare_lease_loop_if_required(
 pub fn start_lease_loop_if_required(runtime: &RedDBRuntime) -> RedDBResult<()> {
     let mut options = runtime.db().options().clone();
     let plan = prepare_lease_loop_if_required(&mut options)?;
-    if options.remote_bootstrap_key.is_some()
-        || plan.as_ref().is_some_and(|plan| plan.restored.is_some())
-    {
-        return Err(RedDBError::InvalidOperation(
-            "serverless snapshot head must be observed before runtime hydration; use the prepared lease boot path"
-                .to_string(),
-        ));
-    }
+    reject_if!(options.remote_bootstrap_key.is_some()
+        || plan.as_ref().is_some_and(|plan| plan.restored.is_some()), InvalidOperation, "serverless snapshot head must be observed before runtime hydration; use the prepared lease boot path");
     start_prepared_lease_loop(runtime, plan)
 }
 
@@ -494,13 +488,13 @@ fn probe_conditional_writes(
         if refused(&stale) && refused(&duplicate) {
             return Ok(());
         }
-        if stale.is_ok() || duplicate.is_ok() {
-            return Err(RedDBError::InvalidOperation(format!(
-                "RED_LEASE_REQUIRED=true but the remote backend accepted a write whose \
+        reject_if!(
+            stale.is_ok() || duplicate.is_ok(),
+            InvalidOperation,
+            "RED_LEASE_REQUIRED=true but the remote backend accepted a write whose \
                  precondition no longer held ({probe_key}); it does not enforce If-Match / \
                  If-None-Match and cannot fence a writer lease"
-            )));
-        }
+        );
         // Both failed and at least one failure was not a 412.
         return Err([stale.err(), duplicate.err()]
             .into_iter()

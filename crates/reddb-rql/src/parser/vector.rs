@@ -48,9 +48,7 @@ impl<'a> Parser<'a> {
             if self.consume(&Token::Where)? {
                 filter = Some(self.parse_metadata_filter()?);
             } else if self.consume(&Token::Mode)? {
-                if mode.is_some() {
-                    return Err(self.syntax_error("duplicate vector MODE clause"));
-                }
+                self.reject_syntax_if(mode.is_some(), "duplicate vector MODE clause")?;
                 mode = Some(self.parse_vector_search_mode()?);
             } else if self.consume(&Token::Metric)? {
                 metric = Some(self.parse_distance_metric()?);

@@ -12,18 +12,16 @@ pub(in crate::runtime) fn inputs(
     join: &JoinQuery,
 ) -> RedDBResult<(&TableQuery, &TableQuery, &TableQuery)> {
     let (QueryExpr::Table(left), QueryExpr::Table(right)) = (&*join.left, &*join.right) else {
-        return Err(RedDBError::Query(
-            "LATERAL JOIN requires a single relation on its left".into(),
+        return Err(query_error!(
+            "LATERAL JOIN requires a single relation on its left"
         ));
     };
     let Some(TableSource::Subquery(inner)) = &right.source else {
-        return Err(RedDBError::Query(
-            "LATERAL JOIN requires a SELECT on its right".into(),
-        ));
+        return Err(query_error!("LATERAL JOIN requires a SELECT on its right"));
     };
     let QueryExpr::Table(inner) = &**inner else {
-        return Err(RedDBError::Query(
-            "LATERAL JOIN requires a SELECT over at most one relation on its right".into(),
+        return Err(query_error!(
+            "LATERAL JOIN requires a SELECT over at most one relation on its right"
         ));
     };
     Ok((left, right, inner))
@@ -110,15 +108,13 @@ pub(in crate::runtime) fn bind_outer_row(
             }
         }
     }
-    if inner.table == "any"
-        && inner.alias.is_none()
-        && inner.source.is_none()
-        && !super::table_query_is_storage_free(&bound)
-    {
-        return Err(RedDBError::Query(
-            "LATERAL JOIN could not bind the source-free SELECT".into(),
-        ));
-    }
+    reject_query_if!(
+        inner.table == "any"
+            && inner.alias.is_none()
+            && inner.source.is_none()
+            && !super::table_query_is_storage_free(&bound),
+        "LATERAL JOIN could not bind the source-free SELECT"
+    );
     Ok(bound)
 }
 
@@ -128,16 +124,14 @@ pub(super) fn execute_lateral_join(
     query: &JoinQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let (left, right, inner) = inputs(query)?;
-    if !query.group_by.is_empty()
-        || query.having.is_some()
-        || super::has_aggregate_projections(&reddb_rql::sql_lowering::effective_join_projections(
-            query,
-        ))
-    {
-        return Err(RedDBError::Query(
-            "aggregation over LATERAL JOIN is unsupported".into(),
-        ));
-    }
+    reject_query_if!(
+        !query.group_by.is_empty()
+            || query.having.is_some()
+            || super::has_aggregate_projections(
+                &reddb_rql::sql_lowering::effective_join_projections(query,)
+            ),
+        "aggregation over LATERAL JOIN is unsupported"
+    );
     let left_rows = super::execute_runtime_canonical_expr_node(runtime, left_plan, &query.left)?;
     let mut output = Vec::new();
     for row in &left_rows {

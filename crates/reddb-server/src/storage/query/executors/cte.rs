@@ -310,48 +310,26 @@ where
     fn hash_value(value: &Value, hasher: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
 
+        fn hash_tagged(hasher: &mut impl std::hash::Hasher, tag: u8, value: impl Hash) {
+            tag.hash(hasher);
+            value.hash(hasher);
+        }
+
         match value {
             Value::Null => 0u8.hash(hasher),
-            Value::Cron(value) => {
-                reddb_types::DataType::Cron.to_byte().hash(hasher);
-                value.hash(hasher);
-            }
-            Value::Temperature(temperature) => {
-                56u8.hash(hasher);
-                temperature.hash(hasher);
-            }
-            Value::Boolean(b) => {
-                1u8.hash(hasher);
-                b.hash(hasher);
-            }
-            Value::Integer(i) => {
-                2u8.hash(hasher);
-                i.hash(hasher);
-            }
-            Value::UnsignedInteger(u) => {
-                3u8.hash(hasher);
-                u.hash(hasher);
-            }
+            Value::Cron(value) => hash_tagged(hasher, reddb_types::DataType::Cron.to_byte(), value),
+            Value::Temperature(temperature) => hash_tagged(hasher, 56, temperature),
+            Value::Boolean(b) => hash_tagged(hasher, 1, b),
+            Value::Integer(i) => hash_tagged(hasher, 2, i),
+            Value::UnsignedInteger(u) => hash_tagged(hasher, 3, u),
             Value::Float(f) => {
                 4u8.hash(hasher);
                 f.to_bits().hash(hasher);
             }
-            Value::Text(s) => {
-                5u8.hash(hasher);
-                s.hash(hasher);
-            }
-            Value::Blob(b) => {
-                6u8.hash(hasher);
-                b.hash(hasher);
-            }
-            Value::Timestamp(t) => {
-                7u8.hash(hasher);
-                t.hash(hasher);
-            }
-            Value::Duration(d) => {
-                8u8.hash(hasher);
-                d.hash(hasher);
-            }
+            Value::Text(s) => hash_tagged(hasher, 5, s),
+            Value::Blob(b) => hash_tagged(hasher, 6, b),
+            Value::Timestamp(t) => hash_tagged(hasher, 7, t),
+            Value::Duration(d) => hash_tagged(hasher, 8, d),
             Value::IpAddr(addr) => {
                 9u8.hash(hasher);
                 match addr {
@@ -359,10 +337,7 @@ where
                     std::net::IpAddr::V6(v6) => v6.octets().hash(hasher),
                 }
             }
-            Value::MacAddr(mac) => {
-                10u8.hash(hasher);
-                mac.hash(hasher);
-            }
+            Value::MacAddr(mac) => hash_tagged(hasher, 10, mac),
             Value::Vector(v) => {
                 11u8.hash(hasher);
                 v.len().hash(hasher);
@@ -370,77 +345,23 @@ where
                     f.to_bits().hash(hasher);
                 }
             }
-            Value::Json(j) => {
-                12u8.hash(hasher);
-                j.hash(hasher);
-            }
-            Value::Uuid(u) => {
-                13u8.hash(hasher);
-                u.hash(hasher);
-            }
-            Value::NodeRef(n) => {
-                14u8.hash(hasher);
-                n.hash(hasher);
-            }
-            Value::EdgeRef(e) => {
-                15u8.hash(hasher);
-                e.hash(hasher);
-            }
-            Value::VectorRef(coll, id) => {
-                16u8.hash(hasher);
-                coll.hash(hasher);
-                id.hash(hasher);
-            }
-            Value::RowRef(table, id) => {
-                17u8.hash(hasher);
-                table.hash(hasher);
-                id.hash(hasher);
-            }
-            Value::Color(rgb) => {
-                18u8.hash(hasher);
-                rgb.hash(hasher);
-            }
-            Value::Email(s) => {
-                19u8.hash(hasher);
-                s.hash(hasher);
-            }
-            Value::Url(s) => {
-                20u8.hash(hasher);
-                s.hash(hasher);
-            }
-            Value::Phone(n) => {
-                21u8.hash(hasher);
-                n.hash(hasher);
-            }
-            Value::Semver(v) => {
-                22u8.hash(hasher);
-                v.hash(hasher);
-            }
-            Value::Cidr(ip, prefix) => {
-                23u8.hash(hasher);
-                ip.hash(hasher);
-                prefix.hash(hasher);
-            }
-            Value::Date(d) => {
-                24u8.hash(hasher);
-                d.hash(hasher);
-            }
-            Value::Time(t) => {
-                25u8.hash(hasher);
-                t.hash(hasher);
-            }
-            Value::Decimal(v) => {
-                26u8.hash(hasher);
-                v.hash(hasher);
-            }
-            Value::DecimalText(v) => {
-                52u8.hash(hasher);
-                v.hash(hasher);
-            }
-            Value::EnumValue(i) => {
-                27u8.hash(hasher);
-                i.hash(hasher);
-            }
+            Value::Json(j) => hash_tagged(hasher, 12, j),
+            Value::Uuid(u) => hash_tagged(hasher, 13, u),
+            Value::NodeRef(n) => hash_tagged(hasher, 14, n),
+            Value::EdgeRef(e) => hash_tagged(hasher, 15, e),
+            Value::VectorRef(coll, id) => hash_tagged(hasher, 16, (coll, id)),
+            Value::RowRef(table, id) => hash_tagged(hasher, 17, (table, id)),
+            Value::Color(rgb) => hash_tagged(hasher, 18, rgb),
+            Value::Email(s) => hash_tagged(hasher, 19, s),
+            Value::Url(s) => hash_tagged(hasher, 20, s),
+            Value::Phone(n) => hash_tagged(hasher, 21, n),
+            Value::Semver(v) => hash_tagged(hasher, 22, v),
+            Value::Cidr(ip, prefix) => hash_tagged(hasher, 23, (ip, prefix)),
+            Value::Date(d) => hash_tagged(hasher, 24, d),
+            Value::Time(t) => hash_tagged(hasher, 25, t),
+            Value::Decimal(v) => hash_tagged(hasher, 26, v),
+            Value::DecimalText(v) => hash_tagged(hasher, 52, v),
+            Value::EnumValue(i) => hash_tagged(hasher, 27, i),
             Value::Array(elems) => {
                 28u8.hash(hasher);
                 elems.len().hash(hasher);
@@ -448,104 +369,38 @@ where
                     Self::hash_value(elem, hasher);
                 }
             }
-            Value::TimestampMs(v) => {
-                29u8.hash(hasher);
-                v.hash(hasher);
-            }
-            Value::Ipv4(v) => {
-                30u8.hash(hasher);
-                v.hash(hasher);
-            }
-            Value::Ipv6(bytes) => {
-                31u8.hash(hasher);
-                bytes.hash(hasher);
-            }
-            Value::Subnet(ip, mask) => {
-                32u8.hash(hasher);
-                ip.hash(hasher);
-                mask.hash(hasher);
-            }
-            Value::Port(v) => {
-                33u8.hash(hasher);
-                v.hash(hasher);
-            }
-            Value::Latitude(v) => {
-                34u8.hash(hasher);
-                v.hash(hasher);
-            }
-            Value::Longitude(v) => {
-                35u8.hash(hasher);
-                v.hash(hasher);
-            }
-            Value::GeoPoint(lat, lon) => {
-                36u8.hash(hasher);
-                lat.hash(hasher);
-                lon.hash(hasher);
-            }
-            Value::Country2(c) => {
-                37u8.hash(hasher);
-                c.hash(hasher);
-            }
-            Value::Country3(c) => {
-                38u8.hash(hasher);
-                c.hash(hasher);
-            }
-            Value::Lang2(c) => {
-                39u8.hash(hasher);
-                c.hash(hasher);
-            }
-            Value::Lang5(c) => {
-                40u8.hash(hasher);
-                c.hash(hasher);
-            }
-            Value::Currency(c) => {
-                41u8.hash(hasher);
-                c.hash(hasher);
-            }
-            Value::AssetCode(code) => {
-                50u8.hash(hasher);
-                code.hash(hasher);
-            }
+            Value::TimestampMs(v) => hash_tagged(hasher, 29, v),
+            Value::Ipv4(v) => hash_tagged(hasher, 30, v),
+            Value::Ipv6(bytes) => hash_tagged(hasher, 31, bytes),
+            Value::Subnet(ip, mask) => hash_tagged(hasher, 32, (ip, mask)),
+            Value::Port(v) => hash_tagged(hasher, 33, v),
+            Value::Latitude(v) => hash_tagged(hasher, 34, v),
+            Value::Longitude(v) => hash_tagged(hasher, 35, v),
+            Value::GeoPoint(lat, lon) => hash_tagged(hasher, 36, (lat, lon)),
+            Value::Country2(c) => hash_tagged(hasher, 37, c),
+            Value::Country3(c) => hash_tagged(hasher, 38, c),
+            Value::Lang2(c) => hash_tagged(hasher, 39, c),
+            Value::Lang5(c) => hash_tagged(hasher, 40, c),
+            Value::Currency(c) => hash_tagged(hasher, 41, c),
+            Value::AssetCode(code) => hash_tagged(hasher, 50, code),
             Value::Money(money) => {
                 51u8.hash(hasher);
                 money.asset_code.hash(hasher);
                 money.minor_units.hash(hasher);
                 money.scale.hash(hasher);
             }
-            Value::ColorAlpha(rgba) => {
-                42u8.hash(hasher);
-                rgba.hash(hasher);
-            }
-            Value::BigInt(v) => {
-                43u8.hash(hasher);
-                v.hash(hasher);
-            }
+            Value::ColorAlpha(rgba) => hash_tagged(hasher, 42, rgba),
+            Value::BigInt(v) => hash_tagged(hasher, 43, v),
             Value::KeyRef(pair) => {
                 44u8.hash(hasher);
                 pair.0.hash(hasher);
                 pair.1.hash(hasher);
             }
-            Value::DocRef(col, id) => {
-                45u8.hash(hasher);
-                col.hash(hasher);
-                id.hash(hasher);
-            }
-            Value::TableRef(name) => {
-                46u8.hash(hasher);
-                name.hash(hasher);
-            }
-            Value::PageRef(page_id) => {
-                47u8.hash(hasher);
-                page_id.hash(hasher);
-            }
-            Value::Secret(bytes) => {
-                48u8.hash(hasher);
-                bytes.hash(hasher);
-            }
-            Value::Password(hash) => {
-                49u8.hash(hasher);
-                hash.hash(hasher);
-            }
+            Value::DocRef(col, id) => hash_tagged(hasher, 45, (col, id)),
+            Value::TableRef(name) => hash_tagged(hasher, 46, name),
+            Value::PageRef(page_id) => hash_tagged(hasher, 47, page_id),
+            Value::Secret(bytes) => hash_tagged(hasher, 48, bytes),
+            Value::Password(hash) => hash_tagged(hasher, 49, hash),
         }
     }
 }

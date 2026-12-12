@@ -18,53 +18,32 @@
 // ============================================================================
 
 /// Errors decoding a native index artifact.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NativeArtifactFrameError {
+    #[error("invalid {artifact} artifact")]
     TooShort {
         artifact: &'static str,
     },
+    #[error("invalid {artifact} artifact")]
     InvalidMagic {
         artifact: &'static str,
     },
+    #[error("truncated {artifact} artifact at offset {offset}: {reason}")]
     Truncated {
         artifact: &'static str,
         offset: usize,
         reason: &'static str,
     },
+    #[error("invalid utf-8 in native artifact at offset {offset}")]
     InvalidUtf8 {
         offset: usize,
     },
+    #[error("document path/value artifact entry count mismatch: expected {expected}, saw {seen}")]
     EntryCountMismatch {
         expected: u64,
         seen: u64,
     },
 }
-
-impl std::fmt::Display for NativeArtifactFrameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooShort { artifact } => write!(f, "invalid {artifact} artifact"),
-            Self::InvalidMagic { artifact } => write!(f, "invalid {artifact} artifact"),
-            Self::Truncated {
-                artifact,
-                offset,
-                reason,
-            } => write!(
-                f,
-                "truncated {artifact} artifact at offset {offset}: {reason}"
-            ),
-            Self::InvalidUtf8 { offset } => {
-                write!(f, "invalid utf-8 in native artifact at offset {offset}")
-            }
-            Self::EntryCountMismatch { expected, seen } => write!(
-                f,
-                "document path/value artifact entry count mismatch: expected {expected}, saw {seen}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for NativeArtifactFrameError {}
 
 fn push_string(buf: &mut Vec<u8>, value: &str) {
     let bytes = value.as_bytes();

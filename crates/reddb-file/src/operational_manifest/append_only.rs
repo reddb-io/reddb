@@ -60,9 +60,10 @@ impl<V: Vfs> OperationalManifest<V> {
         let (retention_min_ms, retention_max_ms) = retention_bounds;
         self.ensure_dirs()?;
         let decoded = decode_append_only_segment(bytes).map_err(invalid_data)?;
-        if decoded.codec != codec {
-            return Err(invalid_data("append-only segment codec metadata mismatch"));
-        }
+        invalid_data_if!(
+            decoded.codec != codec,
+            "append-only segment codec metadata mismatch"
+        );
         let mut manifest = self.load_current()?.unwrap_or_else(empty_manifest);
         if find_segment_index(&manifest, collection, segment_id).is_some() {
             return Err(io::Error::new(
@@ -297,16 +298,17 @@ impl<V: Vfs> OperationalManifest<V> {
         let len = usize::try_from(len).map_err(invalid_data)?;
         let mut bytes = vec![0; len];
         file.read_exact(&mut bytes)?;
-        if file.file_len()? != len as u64
-            || append_only_segment_chunk_checksums(&bytes) != entry.chunk_checksums
-        {
-            return Err(invalid_data("append-only segment differs from manifest"));
-        }
+        invalid_data_if!(
+            file.file_len()? != len as u64
+                || append_only_segment_chunk_checksums(&bytes) != entry.chunk_checksums,
+            "append-only segment differs from manifest"
+        );
         let decoded = decode_append_only_segment_with_limit(&bytes, max_uncompressed_bytes)
             .map_err(invalid_data)?;
-        if decoded.codec != entry.codec || decoded.rows.len() as u64 != entry.row_count {
-            return Err(invalid_data("append-only segment metadata mismatch"));
-        }
+        invalid_data_if!(
+            decoded.codec != entry.codec || decoded.rows.len() as u64 != entry.row_count,
+            "append-only segment metadata mismatch"
+        );
         Ok(Some(decoded))
     }
 
@@ -335,9 +337,7 @@ impl<V: Vfs> OperationalManifest<V> {
         bounds: (i64, i64),
         max_manifest_bytes: usize,
     ) -> io::Result<bool> {
-        if bounds.0 > bounds.1 {
-            return Err(invalid_data("invalid retention bounds"));
-        }
+        invalid_data_if!(bounds.0 > bounds.1, "invalid retention bounds");
         let Some(mut manifest) = self.load_current_bounded(max_manifest_bytes)? else {
             return Ok(false);
         };
@@ -351,9 +351,7 @@ impl<V: Vfs> OperationalManifest<V> {
         column: &str,
         bounds: (i64, i64),
     ) -> io::Result<bool> {
-        if bounds.0 > bounds.1 {
-            return Err(invalid_data("invalid retention bounds"));
-        }
+        invalid_data_if!(bounds.0 > bounds.1, "invalid retention bounds");
         let Some(entry) = manifest
             .append_only_segments
             .iter_mut()

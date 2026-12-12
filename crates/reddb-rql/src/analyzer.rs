@@ -3,26 +3,15 @@ use std::collections::HashSet;
 use crate::ast::CreateTableQuery;
 use reddb_types::types::{DataType, SqlTypeName};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum AnalysisError {
+    #[error("duplicate column name: {0}")]
     DuplicateColumn(String),
+    #[error("unsupported SQL type: {0}")]
     UnsupportedType(String),
+    #[error("invalid UNIQUE constraint: {0}")]
     InvalidUniqueConstraint(String),
 }
-
-impl std::fmt::Display for AnalysisError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::DuplicateColumn(name) => write!(f, "duplicate column name: {name}"),
-            Self::UnsupportedType(name) => write!(f, "unsupported SQL type: {name}"),
-            Self::InvalidUniqueConstraint(message) => {
-                write!(f, "invalid UNIQUE constraint: {message}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for AnalysisError {}
 
 #[derive(Debug, Clone)]
 pub struct AnalyzedCreateTableQuery {

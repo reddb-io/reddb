@@ -353,22 +353,13 @@ impl EdgeBuilder {
         }
     }
 
-    /// Set source node
-    pub fn from(mut self, node_id: EntityId) -> Self {
-        self.from_node = Some(node_id);
-        self
-    }
-
-    /// Set target node
-    pub fn to(mut self, node_id: EntityId) -> Self {
-        self.to_node = Some(node_id);
-        self
-    }
-
-    /// Set edge weight
-    pub fn weight(mut self, weight: f32) -> Self {
-        self.weight = weight;
-        self
+    builder_methods! {
+        /// Set source node
+        from(node_id: EntityId) => from_node = Some(node_id);
+        /// Set target node
+        to(node_id: EntityId) => to_node = Some(node_id);
+        /// Set edge weight
+        weight(weight: f32) => weight = weight;
     }
 
     /// Add a property
@@ -527,22 +518,13 @@ impl VectorBuilder {
         }
     }
 
-    /// Set dense vector
-    pub fn dense(mut self, vector: Vec<f32>) -> Self {
-        self.dense = Some(vector);
-        self
-    }
-
-    /// Set sparse vector
-    pub fn sparse(mut self, indices_values: Vec<(u32, f32)>) -> Self {
-        self.sparse = Some(indices_values);
-        self
-    }
-
-    /// Set original content
-    pub fn content(mut self, content: impl Into<String>) -> Self {
-        self.content = Some(content.into());
-        self
+    builder_methods! {
+        /// Set dense vector
+        dense(vector: Vec<f32>) => dense = Some(vector);
+        /// Set sparse vector
+        sparse(indices_values: Vec<(u32, f32)>) => sparse = Some(indices_values);
+        /// Set original content
+        content(content: impl Into<String>) => content = Some(content.into());
     }
 
     /// Add metadata

@@ -181,50 +181,35 @@ pub(crate) struct VerifiedBrowserCredential {
 
 /// Reasons a token is refused. Kept distinct so the WS handshake and the
 /// refresh endpoint can log *why* without leaking detail to the client.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BrowserTokenError {
     /// Signature, issuer, audience, or structural decode failure. The
     /// string is for server-side logs only.
+    #[error("token decode failed: {0}")]
     Decode(String),
     /// A refresh token was presented where an access token was required,
     /// or vice-versa. A refresh token must never authenticate a session
     /// directly — it only mints access tokens.
+    #[error("wrong token type: expected {}, got {got:?}", expected.as_str())]
     WrongType {
         expected: TokenType,
         got: String,
     },
     /// `exp` is at or before now.
+    #[error("token expired")]
     Expired,
     /// `nbf` is in the future.
+    #[error("token not yet valid")]
     NotYetValid,
     /// The embedded `role` claim is not a known [`Role`].
+    #[error("token carries unknown role {0:?}")]
     BadRole(String),
     /// The token no longer identifies an active login or refresh grant.
+    #[error("browser credential has been revoked")]
     Revoked,
+    #[error("credential registry unavailable")]
     Unavailable,
 }
-
-impl std::fmt::Display for BrowserTokenError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            BrowserTokenError::Decode(m) => write!(f, "token decode failed: {m}"),
-            BrowserTokenError::WrongType { expected, got } => {
-                write!(
-                    f,
-                    "wrong token type: expected {}, got {got:?}",
-                    expected.as_str()
-                )
-            }
-            BrowserTokenError::Expired => write!(f, "token expired"),
-            BrowserTokenError::NotYetValid => write!(f, "token not yet valid"),
-            BrowserTokenError::BadRole(r) => write!(f, "token carries unknown role {r:?}"),
-            BrowserTokenError::Unavailable => write!(f, "credential registry unavailable"),
-            BrowserTokenError::Revoked => write!(f, "browser credential has been revoked"),
-        }
-    }
-}
-
-impl std::error::Error for BrowserTokenError {}
 
 /// Which leg of the hybrid pair a token is. Stamped into the `typ` claim
 /// and checked on verify so a refresh token can never be replayed as a

@@ -58,30 +58,21 @@ pub struct CheckpointResult {
 }
 
 /// Checkpoint error types
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum CheckpointError {
     /// I/O error
+    #[error("I/O error: {0}")]
     Io(io::Error),
     /// Pager error
+    #[error("Pager error: {0}")]
     Pager(String),
     /// WAL is corrupted
+    #[error("Corrupted WAL: {0}")]
     CorruptedWal(String),
     /// No WAL file found
+    #[error("No WAL file found")]
     NoWal,
 }
-
-impl std::fmt::Display for CheckpointError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "I/O error: {}", e),
-            Self::Pager(msg) => write!(f, "Pager error: {}", msg),
-            Self::CorruptedWal(msg) => write!(f, "Corrupted WAL: {}", msg),
-            Self::NoWal => write!(f, "No WAL file found"),
-        }
-    }
-}
-
-impl std::error::Error for CheckpointError {}
 
 impl From<io::Error> for CheckpointError {
     fn from(e: io::Error) -> Self {

@@ -649,32 +649,23 @@ impl<'a> Iterator for NodeIterator<'a> {
 }
 
 /// Graph store errors
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum GraphStoreError {
+    #[error("Node already exists: {0}")]
     NodeExists(String),
+    #[error("Node not found: {0}")]
     NodeNotFound(String),
+    #[error("Edge not found: {} -> {}", .0, .1)]
     EdgeNotFound(String, String),
+    #[error("Page is full")]
     PageFull,
+    #[error("Lock poisoned")]
     LockPoisoned,
+    #[error("Invalid data: {0}")]
     InvalidData(String),
+    #[error("I/O error: {0}")]
     IoError(String),
 }
-
-impl std::fmt::Display for GraphStoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NodeExists(id) => write!(f, "Node already exists: {}", id),
-            Self::NodeNotFound(id) => write!(f, "Node not found: {}", id),
-            Self::EdgeNotFound(s, t) => write!(f, "Edge not found: {} -> {}", s, t),
-            Self::PageFull => write!(f, "Page is full"),
-            Self::LockPoisoned => write!(f, "Lock poisoned"),
-            Self::InvalidData(msg) => write!(f, "Invalid data: {}", msg),
-            Self::IoError(msg) => write!(f, "I/O error: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for GraphStoreError {}
 
 #[cfg(test)]
 mod tests {

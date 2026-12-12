@@ -46,13 +46,13 @@ pub(super) fn readers_leave(mut pinned: impl FnMut() -> bool) -> bool {
     true
 }
 
-pub(super) fn declined<T>(reason: &'static str) -> Result<Option<T>, StoreError> {
+pub(super) fn declined<T>(reason: &'static str) -> StoreResult<Option<T>> {
     refused(reason);
     Ok(None)
 }
 
 /// A delta a reader of the collection kept from its trees; see `Declined`.
-pub(super) fn declined_by_reader<T>(reason: &'static str) -> Result<Option<T>, StoreError> {
+pub(super) fn declined_by_reader<T>(reason: &'static str) -> StoreResult<Option<T>> {
     refuse(Declined {
         reason,
         reader: true,
@@ -1105,7 +1105,7 @@ impl UnifiedStore {
         previous: &CheckpointVersion,
         current: &mut CheckpointVersion,
         backing_wait: Option<std::time::Duration>,
-    ) -> Result<Option<Arc<BTree>>, StoreError> {
+    ) -> StoreResult<Option<Arc<BTree>>> {
         if manager.has_backing() {
             return self.sparse_cold_row_tree(
                 collection,
@@ -1151,7 +1151,7 @@ impl UnifiedStore {
         previous: &CheckpointVersion,
         current: &mut CheckpointVersion,
         logged_removals: &std::collections::HashSet<EntityId>,
-    ) -> Result<Option<Arc<BTree>>, StoreError> {
+    ) -> StoreResult<Option<Arc<BTree>>> {
         if previous.untracked_visibility_revision != current.untracked_visibility_revision {
             return declined("untracked visibility changed");
         }

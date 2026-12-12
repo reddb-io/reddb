@@ -112,11 +112,10 @@ pub fn create(
     validate_derived(&derived)?;
 
     let mut entries = load(store);
-    if entries.iter().any(|entry| entry.path == path) {
-        return Err(RedDBError::Query(format!(
-            "metric descriptor '{path}' already exists"
-        )));
-    }
+    reject_query_if!(
+        entries.iter().any(|entry| entry.path == path),
+        "metric descriptor '{path}' already exists"
+    );
 
     let descriptor = MetricDescriptor {
         path: path.to_string(),
@@ -156,18 +155,18 @@ pub fn update(
     attempted_path: Option<&str>,
 ) -> RedDBResult<MetricDescriptor> {
     if let Some(kind) = attempted_kind {
-        return Err(RedDBError::Query(format!(
+        return Err(query_error!(
             "metric descriptor field 'kind' cannot be changed (attempted '{kind}'): \
              changing the metric kind alters the mathematical meaning of \
              stored samples; drop and recreate the descriptor instead"
-        )));
+        ));
     }
     if let Some(new_path) = attempted_path {
-        return Err(RedDBError::Query(format!(
+        return Err(query_error!(
             "metric descriptor field 'path' cannot be changed (attempted '{new_path}'): \
              the dotted path is the descriptor's identity; create a new \
              descriptor at the desired path instead"
-        )));
+        ));
     }
 
     let mut entries = load(store);
@@ -188,15 +187,10 @@ pub fn update(
 
 fn validate_path(path: &str) -> RedDBResult<()> {
     let segments: Vec<_> = path.split('.').collect();
-    if segments.len() < 2
+    reject_query_if!(segments.len() < 2
         || segments
             .iter()
-            .any(|segment| segment.is_empty() || !segment.chars().all(valid_path_char))
-    {
-        return Err(RedDBError::Query(format!(
-            "invalid metric descriptor path '{path}': expected a dotted path like infra.database.cpu.usage"
-        )));
-    }
+            .any(|segment| segment.is_empty() || !segment.chars().all(valid_path_char)), "invalid metric descriptor path '{path}': expected a dotted path like infra.database.cpu.usage");
     Ok(())
 }
 
@@ -211,18 +205,16 @@ fn validate_kind(kind: &str) -> RedDBResult<()> {
     ) {
         return Ok(());
     }
-    Err(RedDBError::Query(format!(
-        "invalid metric descriptor kind '{kind}': expected counter, gauge, histogram, ratio, or derived"
-    )))
+    Err(query_error!("invalid metric descriptor kind '{kind}': expected counter, gauge, histogram, ratio, or derived"))
 }
 
 fn validate_role(role: &str) -> RedDBResult<()> {
     if matches!(role, "metric" | "operational" | "kpi" | "sli") {
         return Ok(());
     }
-    Err(RedDBError::Query(format!(
+    Err(query_error!(
         "invalid metric descriptor role '{role}': expected metric, operational, kpi, or sli"
-    )))
+    ))
 }
 
 fn validate_derived(derived: &DerivedSpec) -> RedDBResult<()> {
@@ -233,30 +225,26 @@ fn validate_derived(derived: &DerivedSpec) -> RedDBResult<()> {
         validate_identifier(field, "derived metric time_field")?;
     }
     if let Some(query) = &derived.query {
-        if query.trim().is_empty() {
-            return Err(RedDBError::Query(
-                "derived metric QUERY must not be empty".to_string(),
-            ));
-        }
+        reject_query_if!(
+            query.trim().is_empty(),
+            "derived metric QUERY must not be empty"
+        );
     }
-    if derived.window_ms == Some(0) {
-        return Err(RedDBError::Query(
-            "derived metric WINDOW must be greater than zero".to_string(),
-        ));
-    }
+    reject_query_if!(
+        derived.window_ms == Some(0),
+        "derived metric WINDOW must be greater than zero"
+    );
     Ok(())
 }
 
 fn validate_identifier(value: &str, label: &str) -> RedDBResult<()> {
-    if value.is_empty()
-        || !value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-    {
-        return Err(RedDBError::Query(format!(
-            "invalid {label} '{value}': expected an alphanumeric/underscore identifier"
-        )));
-    }
+    reject_query_if!(
+        value.is_empty()
+            || !value
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
+        "invalid {label} '{value}': expected an alphanumeric/underscore identifier"
+    );
     Ok(())
 }
 

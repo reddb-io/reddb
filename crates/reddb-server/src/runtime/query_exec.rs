@@ -24,6 +24,36 @@ mod row_stream;
 pub(crate) mod table;
 mod vector;
 
+// Keep partition order independent of the number of cores executing the
+// work. A small shared pool bounds contention between concurrent queries.
+fn radix_batches<T: Send>(
+    partitions: usize,
+    process: impl Fn(std::ops::Range<usize>) -> RedDBResult<T> + Sync,
+) -> RedDBResult<Vec<T>> {
+    use rayon::prelude::*;
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let pool = POOL.get_or_init(|| {
+        if cores == 1 {
+            return None;
+        }
+        // Probing and materializing rows are bandwidth-bound. Waking a
+        // worker on every logical CPU costs more than the work it saves.
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cores.min(4))
+            .thread_name(|i| format!("reddb-radix-{i}"))
+            .build()
+            .ok()
+    });
+    let chunk = partitions.div_ceil(cores.min(8));
+    let batches = partitions.div_ceil(chunk);
+    let run = |i: usize| process(i * chunk..((i + 1) * chunk).min(partitions));
+    match pool {
+        Some(pool) => pool.install(|| (0..batches).into_par_iter().map(&run).collect()),
+        None => (0..batches).map(run).collect(),
+    }
+}
+
 // Re-export public helpers so call sites outside this module
 // (e.g. `super::*` in runtime/*.rs, and `crate::runtime::query_exec::X`
 // in wire/listener.rs) keep working.
@@ -735,5 +765,64 @@ pub(super) fn execute_runtime_canonical_expr_node(
             "canonical join execution does not yet support {} child expressions",
             query_expr_name(other)
         ))),
+    }
+}
+
+#[cfg(test)]
+mod radix_tests {
+    use super::radix_batches;
+    use crate::runtime::query_budget::{QueryCancellationHandle, RequestCancellation};
+    use crate::{RedDBOptions, RedDBRuntime};
+    use reddb_types::Value;
+
+    #[test]
+    fn uneven_batches_stay_ordered_and_observe_request_cancellation() {
+        let batches = radix_batches(131, |range| Ok(range)).unwrap();
+        assert!(batches.into_iter().flatten().eq(0..131));
+
+        let request = RequestCancellation::new();
+        let _scope = request.install();
+        let handle = QueryCancellationHandle::capture();
+        request.cancel();
+        assert!(radix_batches(131, |_| handle.check()).is_err());
+    }
+
+    #[test]
+    fn parallel_left_join_keeps_duplicate_order_and_unmatched_rows() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::memory_only()).unwrap();
+        let run = |sql: &str| rt.execute_query(sql).unwrap();
+        run("SET CONFIG runtime.result_cache.enabled = false");
+        run("CREATE TABLE radix_l (id BIGINT, user_id BIGINT)");
+        run("CREATE TABLE radix_r (user_id BIGINT, amount BIGINT)");
+        run("INSERT INTO radix_r (user_id, amount) VALUES (1, 20), (1, 10)");
+        for start in (0..4096).step_by(256) {
+            let rows = (start..start + 256)
+                .map(|i| format!("({i}, {})", i % 2))
+                .collect::<Vec<_>>()
+                .join(",");
+            run(&format!("INSERT INTO radix_l (id, user_id) VALUES {rows}"));
+        }
+
+        let rows = run(
+            "SELECT radix_l.id AS lhs, radix_r.amount AS rhs FROM radix_l \
+             LEFT JOIN radix_r ON radix_l.user_id = radix_r.user_id",
+        )
+        .result
+        .records;
+        assert_eq!(rows.len(), 6144);
+        let mut by_id = vec![Vec::new(); 4096];
+        for row in rows {
+            let Some(Value::Integer(id)) = row.get("lhs") else {
+                panic!("missing left id");
+            };
+            by_id[*id as usize].push(row.get("rhs").unwrap().clone());
+        }
+        for (id, values) in by_id.into_iter().enumerate() {
+            if id % 2 == 0 {
+                assert_eq!(values, [Value::Null]);
+            } else {
+                assert_eq!(values, [Value::Integer(20), Value::Integer(10)]);
+            }
+        }
     }
 }

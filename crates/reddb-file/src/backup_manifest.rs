@@ -534,9 +534,7 @@ fn unified_snapshot_to_json(entry: &UnifiedSnapshotEntry) -> JsonValue {
 }
 
 fn unified_snapshot_from_json(value: &JsonValue) -> io::Result<UnifiedSnapshotEntry> {
-    if !value.is_object() {
-        return Err(invalid_data("snapshot entry must be a JSON object"));
-    }
+    invalid_data_if!(!value.is_object(), "snapshot entry must be a JSON object");
     Ok(UnifiedSnapshotEntry {
         id: u64_field(value, "id").unwrap_or(0),
         lsn: u64_field(value, "lsn").unwrap_or(0),
@@ -568,9 +566,10 @@ fn unified_wal_to_json(entry: &UnifiedWalEntry) -> JsonValue {
 }
 
 fn unified_wal_from_json(value: &JsonValue) -> io::Result<UnifiedWalEntry> {
-    if !value.is_object() {
-        return Err(invalid_data("wal segment entry must be a JSON object"));
-    }
+    invalid_data_if!(
+        !value.is_object(),
+        "wal segment entry must be a JSON object"
+    );
     Ok(UnifiedWalEntry {
         lsn_start: u64_field(value, "lsn_start").unwrap_or(0),
         lsn_end: u64_field(value, "lsn_end").unwrap_or(0),

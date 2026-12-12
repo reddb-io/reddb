@@ -79,28 +79,17 @@ pub struct HnswIndexFrame {
 }
 
 /// Errors decoding an HNSW index payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HnswIndexFrameError {
+    #[error("Data too short")]
     TooShort,
+    #[error("Invalid magic number")]
     InvalidMagic,
+    #[error("Unsupported version: {0}")]
     UnsupportedVersion(u32),
+    #[error("truncated HNSW payload at offset {offset}: {reason}")]
     Truncated { offset: usize, reason: &'static str },
 }
-
-impl std::fmt::Display for HnswIndexFrameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooShort => write!(f, "Data too short"),
-            Self::InvalidMagic => write!(f, "Invalid magic number"),
-            Self::UnsupportedVersion(version) => write!(f, "Unsupported version: {version}"),
-            Self::Truncated { offset, reason } => {
-                write!(f, "truncated HNSW payload at offset {offset}: {reason}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for HnswIndexFrameError {}
 
 /// Serialize an HNSW index payload to bytes.
 pub fn encode_hnsw_index_frame(frame: &HnswIndexFrame) -> Vec<u8> {

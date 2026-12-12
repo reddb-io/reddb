@@ -31,9 +31,7 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("CHUNK_SIZE")? || self.consume_ident_ci("CHUNKSIZE")? {
                 chunk_size = Some(self.parse_integer()? as usize);
             } else if self.consume_ident_ci("NO")? {
-                if !self.consume_ident_ci("COLUMNAR")? {
-                    return Err(self.expected(vec!["COLUMNAR"]));
-                }
+                self.expect_ident_ci("COLUMNAR")?;
                 columnar = false;
             } else if self.consume_ident_ci("COLUMNAR")? {
                 return Err(retired_columnar_keyword_error(self.position()));
@@ -223,9 +221,7 @@ impl<'a> Parser<'a> {
             path = format!("{path}.{next}");
         }
 
-        if !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")? {
-            return Err(self.expected(vec!["SET"]));
-        }
+        self.expect_keyword(Token::Set, "SET")?;
 
         let mut set_role = None;
         let mut attempted_kind = None;
@@ -346,9 +342,7 @@ impl<'a> Parser<'a> {
                 space_column = Some(self.expect_column_ident()?);
                 self.expect(Token::RParen)?;
             } else if self.consume_ident_ci("NO")? {
-                if !self.consume_ident_ci("COLUMNAR")? {
-                    return Err(self.expected(vec!["COLUMNAR"]));
-                }
+                self.expect_ident_ci("COLUMNAR")?;
                 columnar = false;
             } else if self.consume_ident_ci("COLUMNAR")? {
                 return Err(retired_columnar_keyword_error(self.position()));

@@ -24,7 +24,6 @@
 //! The version is exposed as a constant — callers must read it from
 //! [`FORMAT_VERSION`] / [`FORMAT_VERSION_V1`] rather than hard-coding.
 
-use std::fmt;
 
 pub use crate::file_format::{
     VECTOR_BTREE_FORMAT_VERSION as FORMAT_VERSION,
@@ -269,30 +268,21 @@ pub fn decode_leaf_cell(version: u16, bytes: &[u8]) -> Result<(LeafCell<'_>, usi
 }
 
 /// Errors returned by the page-format codec.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PageFormatError {
+    #[error("unknown page type byte: {0}")]
     UnknownPageType(u8),
+    #[error("unknown leaf-cell flag bits: 0b{0:08b}")]
     UnknownCellFlags(u8),
+    #[error("unsupported page format version: {0}")]
     UnsupportedVersion(u16),
+    #[error("buffer too small: need {need} bytes, got {got}")]
     ShortBuffer { need: usize, got: usize },
+    #[error("leaf cell truncated")]
     TruncatedCell,
+    #[error("{field} length {len} exceeds on-disk encoding limit")]
     FieldTooLarge { field: &'static str, len: usize },
 }
-
-impl fmt::Display for PageFormatError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PageFormatError::UnknownPageType(b) => write!(f, "unknown page type byte: {b}"),
-            PageFormatError::UnknownCellFlags(b) => write!(f, "unknown leaf-cell flag bits: 0b{b:08b}"),
-            PageFormatError::UnsupportedVersion(v) => write!(f, "unsupported page format version: {v}"),
-            PageFormatError::ShortBuffer { need, got } => write!(f, "buffer too small: need {need} bytes, got {got}"),
-            PageFormatError::TruncatedCell => write!(f, "leaf cell truncated"),
-            PageFormatError::FieldTooLarge { field, len } => write!(f, "{field} length {len} exceeds on-disk encoding limit"),
-        }
-    }
-}
-
-impl std::error::Error for PageFormatError {}
 
 #[cfg(test)]
 mod tests {

@@ -271,9 +271,7 @@ fn check_iam_permission_denied(
     if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
         Ok(())
     } else {
-        Err(RedDBError::Query(format!(
-            "permission denied: principal=`{principal}` action=`{action}` resource=`{kind}:{name}` denied by IAM policy"
-        )))
+        Err(query_error!("permission denied: principal=`{principal}` action=`{action}` resource=`{kind}:{name}` denied by IAM policy"))
     }
 }
 
@@ -314,24 +312,17 @@ impl RedDBRuntime {
         }
         let collection =
             reddb_engine::storage::system_collection_names::canonical_or_self(collection);
-        if crate::runtime::execution_context::VisitorInsert::active()
-            && (action != reddb_rql::ast::PolicyAction::Insert
-                || !crate::runtime::execution_context::VisitorInsert::permits(collection))
-        {
-            return Err(RedDBError::Query(
-                "visitor operation denied by IAM policy".into(),
-            ));
-        }
+        reject_query_if!(
+            crate::runtime::execution_context::VisitorInsert::active()
+                && (action != reddb_rql::ast::PolicyAction::Insert
+                    || !crate::runtime::execution_context::VisitorInsert::permits(collection)),
+            "visitor operation denied by IAM policy"
+        );
         let Some((username, role)) = current_auth_identity() else {
             // An anonymous request on a server with auth enabled never
             // reaches red.config through the generic surfaces.
-            if crate::runtime::execution_context::anonymous_request_active()
-                && crate::runtime::impl_kv::is_red_config_name(collection)
-            {
-                return Err(RedDBError::Query(
-                    "permission denied: an anonymous caller cannot access system collection `red.config`; authenticate first".into(),
-                ));
-            }
+            reject_query_if!(crate::runtime::execution_context::anonymous_request_active()
+                && crate::runtime::impl_kv::is_red_config_name(collection), "permission denied: an anonymous caller cannot access system collection `red.config`; authenticate first");
             return Ok(());
         };
         // red.config is a system collection: generic entity, row, scan and
@@ -341,12 +332,8 @@ impl RedDBRuntime {
         if crate::runtime::impl_kv::is_red_config_name(collection) {
             return match action {
                 reddb_rql::ast::PolicyAction::Select if role.can_admin() => Ok(()),
-                reddb_rql::ast::PolicyAction::Select => Err(RedDBError::Query(format!(
-                    "permission denied: principal=`{username}` cannot read system collection `red.config`; use SHOW CONFIG or the /config API"
-                ))),
-                _ => Err(RedDBError::Query(format!(
-                    "permission denied: principal=`{username}` cannot write system collection `red.config`; use SET CONFIG or the /config API"
-                ))),
+                reddb_rql::ast::PolicyAction::Select => Err(query_error!("permission denied: principal=`{username}` cannot read system collection `red.config`; use SHOW CONFIG or the /config API")),
+                _ => Err(query_error!("permission denied: principal=`{username}` cannot write system collection `red.config`; use SET CONFIG or the /config API")),
             };
         }
         let (action_name, allowed_by_role) = match action {
@@ -355,11 +342,10 @@ impl RedDBRuntime {
             reddb_rql::ast::PolicyAction::Update => ("update", role.can_write()),
             reddb_rql::ast::PolicyAction::Delete => ("delete", role.can_write()),
         };
-        if !allowed_by_role {
-            return Err(RedDBError::Query(format!(
-                "principal=`{username}` role=`{role:?}` cannot {action_name} collection `{collection}`"
-            )));
-        }
+        reject_query_if!(
+            !allowed_by_role,
+            "principal=`{username}` role=`{role:?}` cannot {action_name} collection `{collection}`"
+        );
 
         self.check_collection_iam_privilege(action_name, collection, &username, role)
     }
@@ -416,14 +402,9 @@ impl RedDBRuntime {
                 &context,
             ));
         }
-        if decisions
+        reject_query_if!(decisions
             .iter()
-            .any(|decision| matches!(decision, crate::auth::policies::Decision::Deny { .. }))
-        {
-            return Err(RedDBError::Query(format!(
-                "principal=`{principal}` action=`{action_name}` resource=`collection:{collection}` denied by IAM policy"
-            )));
-        }
+            .any(|decision| matches!(decision, crate::auth::policies::Decision::Deny { .. })), "principal=`{principal}` action=`{action_name}` resource=`collection:{collection}` denied by IAM policy");
         if decisions.iter().any(|decision| {
             matches!(
                 decision,
@@ -439,9 +420,7 @@ impl RedDBRuntime {
         ) {
             Ok(())
         } else {
-            Err(RedDBError::Query(format!(
-                "principal=`{principal}` action=`{action_name}` resource=`collection:{collection}` denied by IAM policy"
-            )))
+            Err(query_error!("principal=`{principal}` action=`{action_name}` resource=`collection:{collection}` denied by IAM policy"))
         }
     }
 
@@ -466,18 +445,18 @@ impl RedDBRuntime {
         ) {
             tables.extend(crate::runtime::impl_core::collect_table_refs(expr));
         }
-        if tables.iter().any(|table| {
-            self.inner
-                .db.snapshot()
-                .collection_contract(table)
-                .is_some_and(|contract| {
-                    contract.declared_model == crate::catalog::CollectionModel::Vault
-                })
-        }) {
-            return Err(RedDBError::Query(
-                "access vault entries through $secrets or VAULT commands".into(),
-            ));
-        }
+        reject_query_if!(
+            tables.iter().any(|table| {
+                self.inner
+                    .db
+                    .snapshot()
+                    .collection_contract(table)
+                    .is_some_and(|contract| {
+                        contract.declared_model == crate::catalog::CollectionModel::Vault
+                    })
+            }),
+            "access vault entries through $secrets or VAULT commands"
+        );
         Ok(())
     }
 
@@ -1307,9 +1286,9 @@ impl RedDBRuntime {
             crate::auth::managed_config::ManagedConfigDecision::PassThrough { .. }
             | crate::auth::managed_config::ManagedConfigDecision::Allow { .. } => Ok(()),
             crate::auth::managed_config::ManagedConfigDecision::Deny { reason, .. } => {
-                Err(RedDBError::Query(format!(
+                Err(query_error!(
                     "permission denied: managed config mutation blocked for `{key}`: {reason}"
-                )))
+                ))
             }
         }
     }
@@ -1355,11 +1334,10 @@ impl RedDBRuntime {
         key: &str,
         iam_resource: &str,
     ) -> RedDBResult<()> {
-        if key == super::super::function_catalog::REGISTRY_KEY {
-            return Err(RedDBError::Query(
-                "function catalog is managed through CREATE/ALTER/DROP FUNCTION".into(),
-            ));
-        }
+        reject_query_if!(
+            key == super::super::function_catalog::REGISTRY_KEY,
+            "function catalog is managed through CREATE/ALTER/DROP FUNCTION"
+        );
         let Some(auth_store) = self.inner.auth_store.read().clone() else {
             return Ok(());
         };
@@ -1367,11 +1345,7 @@ impl RedDBRuntime {
             // Embedded calls carry no identity and stay trusted; an
             // anonymous request on a server with auth enabled writes no
             // config at all (an authenticated reader cannot either).
-            if crate::runtime::execution_context::anonymous_request_active() {
-                return Err(RedDBError::Query(format!(
-                    "permission denied: an anonymous caller cannot write config key `{key}`; authenticate first"
-                )));
-            }
+            reject_query_if!(crate::runtime::execution_context::anonymous_request_active(), "permission denied: an anonymous caller cannot write config key `{key}`; authenticate first");
             return Ok(());
         };
         let tenant = current_tenant();
@@ -1418,10 +1392,12 @@ impl RedDBRuntime {
         if allowed {
             Ok(())
         } else {
-            Err(RedDBError::Query(format!(
+            Err(query_error!(
                 "permission denied: principal=`{}` role=`{:?}` cannot SET CONFIG `{}`",
-                username, role, key
-            )))
+                username,
+                role,
+                key
+            ))
         }
     }
 
@@ -1499,10 +1475,8 @@ impl RedDBRuntime {
         if role.can_admin() {
             Ok(())
         } else {
-            Err(RedDBError::Query(format!(
-                "permission denied: principal=`{}` role=`{:?}` cannot COPY `{}` FROM a server file (admin only)",
-                username, role, table
-            )))
+            Err(query_error!("permission denied: principal=`{}` role=`{:?}` cannot COPY `{}` FROM a server file (admin only)",
+                username, role, table))
         }
     }
 
@@ -1550,11 +1524,10 @@ impl RedDBRuntime {
         if !user_changes && !role_changes {
             return Ok(());
         }
-        if principal.tenant.is_some() {
-            return Err(RedDBError::Query(format!(
-                "permission denied: principal=`{principal}` cannot override credential user or role"
-            )));
-        }
+        reject_query_if!(
+            principal.tenant.is_some(),
+            "permission denied: principal=`{principal}` cannot override credential user or role"
+        );
         let Some(auth_store) = self.inner.auth_store.read().clone() else {
             return Ok(());
         };
@@ -1587,9 +1560,7 @@ impl RedDBRuntime {
             if target == Some(own_tenant) {
                 return Ok(());
             }
-            return Err(RedDBError::Query(format!(
-                "permission denied: principal=`{principal}` role=`{role:?}` is scoped to tenant `{own_tenant}` and cannot switch tenant"
-            )));
+            return Err(query_error!("permission denied: principal=`{principal}` role=`{role:?}` is scoped to tenant `{own_tenant}` and cannot switch tenant"));
         }
         let Some(auth_store) = self.inner.auth_store.read().clone() else {
             return Ok(());

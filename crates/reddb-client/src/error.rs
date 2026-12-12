@@ -86,7 +86,8 @@ impl fmt::Display for ErrorCode {
 }
 
 /// Error returned by every fallible call in this crate.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("[{}] {}", .code, .message)]
 pub struct ClientError {
     pub code: ErrorCode,
     pub message: String,
@@ -120,11 +121,3 @@ impl ClientError {
         )
     }
 }
-
-impl fmt::Display for ClientError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[{}] {}", self.code, self.message)
-    }
-}
-
-impl std::error::Error for ClientError {}

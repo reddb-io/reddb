@@ -85,24 +85,12 @@ impl FlagSchema {
         }
     }
 
-    pub fn with_short(mut self, short: char) -> Self {
-        self.short = Some(short);
-        self
-    }
-
-    pub fn with_description(mut self, desc: &str) -> Self {
-        self.description = desc.to_string();
-        self
-    }
-
-    pub fn with_default(mut self, default: &str) -> Self {
-        self.default = Some(default.to_string());
-        self
-    }
-
-    pub fn with_choices(mut self, choices: &[&str]) -> Self {
-        self.choices = Some(choices.iter().map(|s| (*s).to_string()).collect());
-        self
+    builder_methods! {
+        with_short(short: char) => short = Some(short);
+        with_description(desc: &str) => description = desc.to_string();
+        with_default(default: &str) => default = Some(default.to_string());
+        with_choices(choices: &[&str]) =>
+            choices = Some(choices.iter().map(|s| (*s).to_string()).collect());
     }
 
     pub fn required(mut self) -> Self {

@@ -96,22 +96,13 @@ pub struct CsvImportStats {
 }
 
 /// CSV import error
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum CsvError {
+    #[error("I/O error: {0}")]
     Io(String),
+    #[error("parse error: {0}")]
     Parse(String),
 }
-
-impl std::fmt::Display for CsvError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CsvError::Io(s) => write!(f, "I/O error: {}", s),
-            CsvError::Parse(s) => write!(f, "parse error: {}", s),
-        }
-    }
-}
-
-impl std::error::Error for CsvError {}
 
 /// CSV importer
 pub struct CsvImporter {

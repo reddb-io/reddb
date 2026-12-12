@@ -167,33 +167,16 @@ impl<S: SubBatchSender> AiBatchClient<S> {
         }
     }
 
-    /// Override the max sub-batch size (defaults per provider if not set).
-    pub fn with_max_batch_size(mut self, size: usize) -> Self {
-        self.max_batch_size_override = Some(size.max(1));
-        self
-    }
-
-    /// Enable dedup cache.
-    pub fn with_dedup_cache(mut self, cache: Arc<EmbeddingDedupCache>) -> Self {
-        self.dedup_cache = Some(cache);
-        self
-    }
-
-    /// Set chunk mode (Single or Multi).
-    pub fn with_chunk_mode(mut self, mode: ChunkMode) -> Self {
-        self.chunk_mode = mode;
-        self
-    }
-
-    /// Set max tokens per chunk.
-    pub fn with_max_tokens(mut self, max: usize) -> Self {
-        self.max_tokens = max.max(1);
-        self
-    }
-
-    pub fn with_audit_log(mut self, audit_log: Arc<AuditLogger>) -> Self {
-        self.audit_log = Some(audit_log);
-        self
+    builder_methods! {
+        /// Override the max sub-batch size (defaults per provider if not set).
+        with_max_batch_size(size: usize) => max_batch_size_override = Some(size.max(1));
+        /// Enable dedup cache.
+        with_dedup_cache(cache: Arc<EmbeddingDedupCache>) => dedup_cache = Some(cache);
+        /// Set chunk mode (Single or Multi).
+        with_chunk_mode(mode: ChunkMode) => chunk_mode = mode;
+        /// Set max tokens per chunk.
+        with_max_tokens(max: usize) => max_tokens = max.max(1);
+        with_audit_log(audit_log: Arc<AuditLogger>) => audit_log = Some(audit_log);
     }
 
     /// Embed `texts` in batch. Returns one `Vec<f32>` per input in order.

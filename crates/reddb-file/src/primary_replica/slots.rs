@@ -80,15 +80,12 @@ impl ReplicaAck {
     }
 
     pub(crate) fn validate(&self) -> RdbFileResult<()> {
-        if self.applied_lsn > self.flushed_lsn
-            || self.flushed_lsn > self.written_lsn
-            || self.written_lsn > self.received_lsn
-        {
-            return Err(invalid(format!(
-                "replica {} ack positions are not ordered",
-                self.replica_id
-            )));
-        }
+        invalid_if!(
+            self.applied_lsn > self.flushed_lsn
+                || self.flushed_lsn > self.written_lsn
+                || self.written_lsn > self.received_lsn,
+            format!("replica {} ack positions are not ordered", self.replica_id)
+        );
         Ok(())
     }
 }
@@ -323,16 +320,18 @@ impl ReplicationSlotCatalog {
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        let (mut cursor, payload_end, version) =
-            open_frame_any_version(bytes, REPLICATION_SLOT_CATALOG_MAGIC, "replication slot catalog")?;
-        if !matches!(
-            version,
-            REPLICATION_SLOT_CATALOG_VERSION_V1 | REPLICATION_SLOT_CATALOG_VERSION_V2
-        ) {
-            return Err(invalid(format!(
-                "unsupported replication slot catalog version {version}"
-            )));
-        }
+        let (mut cursor, payload_end, version) = open_frame_any_version(
+            bytes,
+            REPLICATION_SLOT_CATALOG_MAGIC,
+            "replication slot catalog",
+        )?;
+        invalid_if!(
+            !matches!(
+                version,
+                REPLICATION_SLOT_CATALOG_VERSION_V1 | REPLICATION_SLOT_CATALOG_VERSION_V2
+            ),
+            format!("unsupported replication slot catalog version {version}")
+        );
         let timeline = TimelineId(take_u64(bytes, &mut cursor, payload_end)?);
         let count = take_u32(bytes, &mut cursor, payload_end)? as usize;
         let mut catalog = Self::new(timeline);
@@ -358,13 +357,11 @@ impl ReplicationSlotCatalog {
                     None,
                 )
             };
-            if confirmed_apply_lsn > confirmed_flush_lsn
-                || confirmed_flush_lsn > confirmed_write_lsn
-            {
-                return Err(invalid(format!(
-                    "slot {replica_id} positions are not ordered"
-                )));
-            }
+            invalid_if!(
+                confirmed_apply_lsn > confirmed_flush_lsn
+                    || confirmed_flush_lsn > confirmed_write_lsn,
+                format!("slot {replica_id} positions are not ordered")
+            );
             catalog.upsert(ReplicationSlot {
                 replica_id,
                 timeline,

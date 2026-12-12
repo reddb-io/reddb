@@ -185,12 +185,14 @@ impl FailoverOutcome {
 }
 
 /// Why a coordinated failover could not complete without losing writes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FailoverError {
     /// A coordinated handover aborted because the target could not reach
     /// the frozen frontier before the deadline. Writes have been resumed
     /// on the old primary; no acknowledged write was lost. Use
     /// [`FailoverMode::Force`] to hand over anyway.
+    #[error("coordinated failover aborted: target reached LSN {reached_lsn} of {frontier_lsn} \
+                 after {waited:?}; writes resumed on the old primary, no write lost")]
     CatchUpTimedOut {
         frontier_lsn: u64,
         reached_lsn: u64,
@@ -198,29 +200,9 @@ pub enum FailoverError {
     },
     /// The term/role swap was otherwise ready, but the timeline fork could
     /// not be represented safely. No handover is committed in this case.
+    #[error("failover timeline history error: {0}")]
     TimelineHistory(String),
 }
-
-impl std::fmt::Display for FailoverError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FailoverError::CatchUpTimedOut {
-                frontier_lsn,
-                reached_lsn,
-                waited,
-            } => write!(
-                f,
-                "coordinated failover aborted: target reached LSN {reached_lsn} of {frontier_lsn} \
-                 after {waited:?}; writes resumed on the old primary, no write lost",
-            ),
-            FailoverError::TimelineHistory(message) => {
-                write!(f, "failover timeline history error: {message}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for FailoverError {}
 
 /// Cluster mutations and the clock the coordinator drives, injected so
 /// the state machine stays pure and deterministically testable.

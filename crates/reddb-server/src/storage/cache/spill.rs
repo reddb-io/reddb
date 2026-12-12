@@ -274,36 +274,29 @@ impl SpillStats {
 // ============================================================================
 
 /// Error types for spill operations
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum SpillError {
     /// IO error during spill/reload
+    #[error("IO error: {0}")]
     Io(io::Error),
     /// Segment not found
+    #[error("Segment not found: {0}")]
     SegmentNotFound(String),
     /// Segment not spilled (for reload)
+    #[error("Segment not spilled: {0}")]
     NotSpilled(String),
     /// Segment already spilled
+    #[error("Segment already spilled: {0}")]
     AlreadySpilled(String),
     /// Directory creation failed
+    #[error("Failed to create spill dir: {0}")]
     DirectoryCreation(io::Error),
     /// Invalid checksum on reload
+    #[error("Checksum mismatch on reload")]
     ChecksumMismatch,
     /// Segment name contains path-traversal characters
+    #[error("Invalid spill segment name: {0}")]
     InvalidName(String),
-}
-
-impl std::fmt::Display for SpillError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "IO error: {}", e),
-            Self::SegmentNotFound(s) => write!(f, "Segment not found: {}", s),
-            Self::NotSpilled(s) => write!(f, "Segment not spilled: {}", s),
-            Self::AlreadySpilled(s) => write!(f, "Segment already spilled: {}", s),
-            Self::DirectoryCreation(e) => write!(f, "Failed to create spill dir: {}", e),
-            Self::ChecksumMismatch => write!(f, "Checksum mismatch on reload"),
-            Self::InvalidName(s) => write!(f, "Invalid spill segment name: {}", s),
-        }
-    }
 }
 
 /// Reject names that could escape the spill directory when used as a filename component.
@@ -313,8 +306,6 @@ fn sanitize_spill_name(name: &str) -> Result<(), SpillError> {
     }
     Ok(())
 }
-
-impl std::error::Error for SpillError {}
 
 impl From<io::Error> for SpillError {
     fn from(e: io::Error) -> Self {

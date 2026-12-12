@@ -50,22 +50,13 @@ impl QueryContext {
         }
     }
 
-    /// Set timeout
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
-        self
-    }
-
-    /// Set limit
-    pub fn with_limit(mut self, limit: u64) -> Self {
-        self.limit = Some(limit);
-        self
-    }
-
-    /// Set optimization level
-    pub fn with_optimization(mut self, level: u8) -> Self {
-        self.optimization_level = level;
-        self
+    builder_methods! {
+        /// Set timeout
+        with_timeout(timeout: Duration) => timeout = Some(timeout);
+        /// Set limit
+        with_limit(limit: u64) => limit = Some(limit);
+        /// Set optimization level
+        with_optimization(level: u8) => optimization_level = level;
     }
 
     /// Enable statistics collection
@@ -208,33 +199,24 @@ pub struct EngineCapabilities {
 }
 
 /// Engine errors
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum EngineError {
     /// Unsupported operation
+    #[error("Unsupported operation: {0}")]
     Unsupported(String),
     /// Execution error
+    #[error("Execution error: {0}")]
     Execution(String),
     /// Timeout
+    #[error("Query timeout")]
     Timeout,
     /// Invalid query
+    #[error("Invalid query: {0}")]
     InvalidQuery(String),
     /// Resource limit exceeded
+    #[error("Resource limit: {0}")]
     ResourceLimit(String),
 }
-
-impl std::fmt::Display for EngineError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            EngineError::Unsupported(msg) => write!(f, "Unsupported operation: {}", msg),
-            EngineError::Execution(msg) => write!(f, "Execution error: {}", msg),
-            EngineError::Timeout => write!(f, "Query timeout"),
-            EngineError::InvalidQuery(msg) => write!(f, "Invalid query: {}", msg),
-            EngineError::ResourceLimit(msg) => write!(f, "Resource limit: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for EngineError {}
 
 /// Factory for creating query engines
 pub trait QueryEngineFactory: Send + Sync {

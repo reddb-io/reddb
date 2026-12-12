@@ -109,56 +109,30 @@ fn generator_entry(k: usize, row: usize, col: usize) -> u8 {
 }
 
 /// Error returned by Reed-Solomon encoding, decoding, or shard framing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ErasureError {
+    #[error("invalid Reed-Solomon parameters ({data_shards}+{parity_shards}): {reason}")]
     InvalidParams {
         data_shards: u8,
         parity_shards: u8,
         reason: &'static str,
     },
+    #[error("insufficient valid erasure shards: need {needed}, have {available} valid ({corrupt_rejected} corrupt rejected)")]
     InsufficientShards {
         needed: u8,
         available: usize,
         corrupt_rejected: usize,
     },
+    #[error("reconstructed erasure payload CRC32 mismatch: expected {expected:#010x}, computed {computed:#010x}")]
     PayloadChecksumMismatch {
         expected: u32,
         computed: u32,
     },
+    #[error("malformed erasure shard file: {0}")]
     MalformedShardFile(String),
+    #[error("erasure decoding matrix was singular")]
     SingularMatrix,
 }
-
-impl std::fmt::Display for ErasureError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidParams {
-                data_shards,
-                parity_shards,
-                reason,
-            } => write!(
-                f,
-                "invalid Reed-Solomon parameters ({data_shards}+{parity_shards}): {reason}"
-            ),
-            Self::InsufficientShards {
-                needed,
-                available,
-                corrupt_rejected,
-            } => write!(
-                f,
-                "insufficient valid erasure shards: need {needed}, have {available} valid ({corrupt_rejected} corrupt rejected)"
-            ),
-            Self::PayloadChecksumMismatch { expected, computed } => write!(
-                f,
-                "reconstructed erasure payload CRC32 mismatch: expected {expected:#010x}, computed {computed:#010x}"
-            ),
-            Self::MalformedShardFile(msg) => write!(f, "malformed erasure shard file: {msg}"),
-            Self::SingularMatrix => write!(f, "erasure decoding matrix was singular"),
-        }
-    }
-}
-
-impl std::error::Error for ErasureError {}
 
 /// One systematic data (`shard_index < data_shards`) or parity
 /// (`shard_index >= data_shards`) shard with per-shard and whole-payload CRC32.

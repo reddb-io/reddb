@@ -264,11 +264,11 @@ fn num_arr(desc: &str) -> JsonValue { array_field("number", desc) }
 fn str_arr(desc: &str) -> JsonValue { array_field("string", desc) }
 fn any_val(desc: &str) -> JsonValue { crate::json!({ "description": desc }) }
 
-fn tool(
+fn tool<const N: usize>(
     name: &'static str,
     command_id: &'static str,
     description: &'static str,
-    properties: Vec<(&str, JsonValue)>,
+    properties: [(&str, JsonValue); N],
     required: &[&str],
 ) -> ToolDef {
     let props: Map<String, JsonValue> = properties
@@ -314,391 +314,228 @@ pub fn all_tools() -> Vec<ToolDef> {
             ),
         ),
     ]));
-    tools.extend([
-        tool(
-            "reddb_collections", "collections.list",
-            "List the names of collections visible to the connected identity.",
-            vec![], &[],
-        ),
-        tool(
-            "reddb_insert_row", "collections.rows.create",
-            "Insert a table row into a collection.",
-            vec![
-                ("collection", s("Target collection name")),
-                ("data", o("Object with field name/value pairs to insert")),
-                ("metadata", o("Optional metadata key/value pairs")),
-            ],
-            &["collection", "data"],
-        ),
-        tool(
-            "reddb_insert_node", "collections.nodes.create",
-            "Insert a graph node into a collection.",
-            vec![
-                ("collection", s("Target collection name")),
-                ("label", s("Node label (identifier)")),
-                ("node_type", s("Optional node type classification")),
-                ("properties", o("Optional node properties as key/value pairs")),
-                ("metadata", o("Optional metadata key/value pairs")),
-            ],
-            &["collection", "label"],
-        ),
-        tool(
-            "reddb_insert_edge", "collections.edges.create",
-            "Insert a graph edge between two nodes.",
-            vec![
-                ("collection", s("Target collection name")),
-                ("label", s("Edge label (relationship type)")),
-                ("from", i("Source node entity ID")),
-                ("to", i("Target node entity ID")),
-                ("weight", n("Optional edge weight (default 1.0)")),
-                ("properties", o("Optional edge properties")),
-                ("metadata", o("Optional metadata key/value pairs")),
-            ],
-            &["collection", "label", "from", "to"],
-        ),
-        tool(
-            "reddb_insert_vector", "collections.vectors.create",
-            "Insert a vector embedding into a collection.",
-            vec![
-                ("collection", s("Target collection name")),
-                ("dense", num_arr("Dense vector (array of floats)")),
-                ("content", s("Optional text content associated with the vector")),
-                ("metadata", o("Optional metadata key/value pairs")),
-            ],
-            &["collection", "dense"],
-        ),
-        tool(
-            "reddb_insert_document", "collections.documents.create",
-            "Insert a JSON document into a collection.",
-            vec![
-                ("collection", s("Target collection name")),
-                ("body", o("JSON document body")),
-                ("metadata", o("Optional metadata key/value pairs")),
-            ],
-            &["collection", "body"],
-        ),
-        tool(
-            "reddb_kv_get", "keyed.v1.kv",
-            "Get a value by key from a key-value collection.",
-            vec![("collection", s("Collection name")), ("key", s("Key to retrieve"))],
-            &["collection", "key"],
-        ),
-        tool(
-            "reddb_kv_set", "keyed.v1.kv",
-            "Set a key-value pair in a collection.",
-            vec![
-                ("collection", s("Collection name")),
-                ("key", s("Key to set")),
-                ("value", any_val("Value to store (string, number, boolean, or null)")),
-                ("tags", str_arr("Optional KV invalidation tags")),
-                ("metadata", o("Optional metadata key/value pairs")),
-            ],
-            &["collection", "key", "value"],
-        ),
-        tool(
-            "reddb_kv_invalidate_tags", "keyed.v1.kv",
-            "Delete every KV entry in a collection tagged with any listed tag.",
-            vec![
-                ("collection", s("Collection name")),
-                ("tags", str_arr("Tags to invalidate")),
-            ],
-            &["collection", "tags"],
-        ),
-        tool(
-            "reddb_config_get", "keyed.v1.config",
-            "Get a Config value without resolving SecretRef targets.",
-            vec![("collection", s("Config collection name")), ("key", s("Config key to retrieve"))],
-            &["collection", "key"],
-        ),
-        tool(
-            "reddb_config_put", "keyed.v1.config",
-            "Set a Config value. TTL and counter operations are not supported for Config.",
-            vec![
-                ("collection", s("Config collection name")),
-                ("key", s("Config key to set")),
-                ("value", any_val("Value to store, or an object when paired with secret_ref")),
-                ("secret_ref", o("Optional { collection, key } Vault SecretRef")),
-                ("tags", str_arr("Optional Config tags")),
-            ],
-            &["collection", "key"],
-        ),
-        tool(
-            "reddb_config_resolve", "keyed.v1.config",
-            "Explicitly resolve a Config SecretRef. Requires the corresponding Vault unseal permission.",
-            vec![("collection", s("Config collection name")), ("key", s("Config key to resolve"))],
-            &["collection", "key"],
-        ),
-        tool(
-            "reddb_vault_get", "keyed.v1.vault",
-            "Get Vault metadata for a secret. Does not return plaintext.",
-            vec![("collection", s("Vault collection name")), ("key", s("Vault key to retrieve metadata for"))],
-            &["collection", "key"],
-        ),
-        tool(
-            "reddb_vault_put", "keyed.v1.vault",
-            "Store a sealed Vault secret. TTL and counter operations are not supported for Vault.",
-            vec![
-                ("collection", s("Vault collection name")),
-                ("key", s("Vault key to set")),
-                ("value", any_val("Secret value to seal")),
-                ("tags", str_arr("Optional Vault tags")),
-            ],
-            &["collection", "key", "value"],
-        ),
-        tool(
-            "reddb_vault_reveal", "keyed.v1.vault",
-            "Explicitly reveal a Vault secret to a caller with vault:reveal permission.",
-            vec![("collection", s("Vault collection name")), ("key", s("Vault key to reveal"))],
-            &["collection", "key"],
-        ),
-        tool(
-            "reddb_vault_unseal", "keyed.v1.vault",
-            "Explicitly unseal a Vault secret and return plaintext to an authorized caller.",
-            vec![("collection", s("Vault collection name")), ("key", s("Vault key to unseal"))],
-            &["collection", "key"],
-        ),
-        tool(
-            "reddb_delete", "collections.entities.delete",
-            "Delete an entity by ID from a collection.",
-            vec![("collection", s("Collection name")), ("id", i("Entity ID to delete"))],
-            &["collection", "id"],
-        ),
-        tool(
-            "reddb_search_vector", "collections.similar",
-            "Search for similar vectors using cosine similarity.",
-            vec![
-                ("collection", s("Collection to search in")),
-                ("vector", num_arr("Query vector (array of floats)")),
-                ("k", i("Number of results to return (default 10)")),
-                ("min_score", n("Minimum similarity score threshold (default 0.0)")),
-            ],
-            &["collection", "vector"],
-        ),
-        tool(
-            "reddb_search_text", "query.text_search",
-            "Full-text search across collections.",
-            vec![
-                ("query", s("Search query string")),
-                ("collections", str_arr("Optional list of collections to search")),
-                ("limit", i("Maximum number of results (default 10)")),
-                ("fuzzy", b("Enable fuzzy matching (default false)")),
-            ],
-            &["query"],
-        ),
-        tool(
-            "reddb_health", "health.live",
-            "Check database health and return runtime statistics.",
-            vec![], &[],
-        ),
-        tool(
-            "reddb_graph_traverse", "graph.traverse",
-            "Traverse the graph from a source node using BFS or DFS.",
-            vec![
-                ("source", s("Source node label to start traversal from")),
-                ("direction", s("Traversal direction: 'outgoing', 'incoming', or 'both' (default 'outgoing')")),
-                ("max_depth", i("Maximum traversal depth (default 3)")),
-                ("strategy", s("Traversal strategy: 'bfs' or 'dfs' (default 'bfs')")),
-            ],
-            &["source"],
-        ),
-        tool(
-            "reddb_graph_shortest_path", "graph.shortest_path",
-            "Find the shortest path between two graph nodes.",
-            vec![
-                ("source", s("Source node label or ID")),
-                ("target", s("Target node label or ID")),
-                ("direction", s("Edge direction: 'outgoing', 'incoming', or 'both' (default 'outgoing')")),
-                ("algorithm", s("Path algorithm: 'bfs', 'bidirectional_bfs', 'dijkstra', 'astar', or 'bellman_ford' (default 'bfs')")),
-            ],
-            &["source", "target"],
-        ),
+    // Keep names, command IDs and required keys alongside their schemas.
+    macro_rules! tool_specs {
+        ($($name:literal => $command:literal required [$($required:ident),*]
+            $description:literal $($field:ident: $value:expr,)*)*) => {
+            tools.extend([$(tool(
+                $name,
+                $command,
+                $description,
+                [$( (stringify!($field), $value) ),*],
+                &[$(stringify!($required)),*],
+            )),*]);
+        };
+    }
+
+    tool_specs! {
+        "reddb_collections" => "collections.list" required []
+            "List the names of collections visible to the connected identity."
+        "reddb_insert_row" => "collections.rows.create" required [collection, data]
+            "Insert a table row into a collection."
+            collection: s("Target collection name"),
+            data: o("Object with field name/value pairs to insert"),
+            metadata: o("Optional metadata key/value pairs"),
+        "reddb_insert_node" => "collections.nodes.create" required [collection, label]
+            "Insert a graph node into a collection."
+            collection: s("Target collection name"),
+            label: s("Node label (identifier)"),
+            node_type: s("Optional node type classification"),
+            properties: o("Optional node properties as key/value pairs"),
+            metadata: o("Optional metadata key/value pairs"),
+        "reddb_insert_edge" => "collections.edges.create" required [collection, label, from, to]
+            "Insert a graph edge between two nodes."
+            collection: s("Target collection name"),
+            label: s("Edge label (relationship type)"),
+            from: i("Source node entity ID"),
+            to: i("Target node entity ID"),
+            weight: n("Optional edge weight (default 1.0)"),
+            properties: o("Optional edge properties"),
+            metadata: o("Optional metadata key/value pairs"),
+        "reddb_insert_vector" => "collections.vectors.create" required [collection, dense]
+            "Insert a vector embedding into a collection."
+            collection: s("Target collection name"),
+            dense: num_arr("Dense vector (array of floats)"),
+            content: s("Optional text content associated with the vector"),
+            metadata: o("Optional metadata key/value pairs"),
+        "reddb_insert_document" => "collections.documents.create" required [collection, body]
+            "Insert a JSON document into a collection."
+            collection: s("Target collection name"),
+            body: o("JSON document body"),
+            metadata: o("Optional metadata key/value pairs"),
+        "reddb_kv_get" => "keyed.v1.kv" required [collection, key]
+            "Get a value by key from a key-value collection."
+            collection: s("Collection name"),
+            key: s("Key to retrieve"),
+        "reddb_kv_set" => "keyed.v1.kv" required [collection, key, value]
+            "Set a key-value pair in a collection."
+            collection: s("Collection name"),
+            key: s("Key to set"),
+            value: any_val("Value to store (string, number, boolean, or null)"),
+            tags: str_arr("Optional KV invalidation tags"),
+            metadata: o("Optional metadata key/value pairs"),
+        "reddb_kv_invalidate_tags" => "keyed.v1.kv" required [collection, tags]
+            "Delete every KV entry in a collection tagged with any listed tag."
+            collection: s("Collection name"),
+            tags: str_arr("Tags to invalidate"),
+        "reddb_config_get" => "keyed.v1.config" required [collection, key]
+            "Get a Config value without resolving SecretRef targets."
+            collection: s("Config collection name"),
+            key: s("Config key to retrieve"),
+        "reddb_config_put" => "keyed.v1.config" required [collection, key]
+            "Set a Config value. TTL and counter operations are not supported for Config."
+            collection: s("Config collection name"),
+            key: s("Config key to set"),
+            value: any_val("Value to store, or an object when paired with secret_ref"),
+            secret_ref: o("Optional { collection, key } Vault SecretRef"),
+            tags: str_arr("Optional Config tags"),
+        "reddb_config_resolve" => "keyed.v1.config" required [collection, key]
+            "Explicitly resolve a Config SecretRef. Requires the corresponding Vault unseal permission."
+            collection: s("Config collection name"),
+            key: s("Config key to resolve"),
+        "reddb_vault_get" => "keyed.v1.vault" required [collection, key]
+            "Get Vault metadata for a secret. Does not return plaintext."
+            collection: s("Vault collection name"),
+            key: s("Vault key to retrieve metadata for"),
+        "reddb_vault_put" => "keyed.v1.vault" required [collection, key, value]
+            "Store a sealed Vault secret. TTL and counter operations are not supported for Vault."
+            collection: s("Vault collection name"),
+            key: s("Vault key to set"),
+            value: any_val("Secret value to seal"),
+            tags: str_arr("Optional Vault tags"),
+        "reddb_vault_reveal" => "keyed.v1.vault" required [collection, key]
+            "Explicitly reveal a Vault secret to a caller with vault:reveal permission."
+            collection: s("Vault collection name"),
+            key: s("Vault key to reveal"),
+        "reddb_vault_unseal" => "keyed.v1.vault" required [collection, key]
+            "Explicitly unseal a Vault secret and return plaintext to an authorized caller."
+            collection: s("Vault collection name"),
+            key: s("Vault key to unseal"),
+        "reddb_delete" => "collections.entities.delete" required [collection, id]
+            "Delete an entity by ID from a collection."
+            collection: s("Collection name"),
+            id: i("Entity ID to delete"),
+        "reddb_search_vector" => "collections.similar" required [collection, vector]
+            "Search for similar vectors using cosine similarity."
+            collection: s("Collection to search in"),
+            vector: num_arr("Query vector (array of floats)"),
+            k: i("Number of results to return (default 10)"),
+            min_score: n("Minimum similarity score threshold (default 0.0)"),
+        "reddb_search_text" => "query.text_search" required [query]
+            "Full-text search across collections."
+            query: s("Search query string"),
+            collections: str_arr("Optional list of collections to search"),
+            limit: i("Maximum number of results (default 10)"),
+            fuzzy: b("Enable fuzzy matching (default false)"),
+        "reddb_health" => "health.live" required []
+            "Check database health and return runtime statistics."
+        "reddb_graph_traverse" => "graph.traverse" required [source]
+            "Traverse the graph from a source node using BFS or DFS."
+            source: s("Source node label to start traversal from"),
+            direction: s("Traversal direction: 'outgoing', 'incoming', or 'both' (default 'outgoing')"),
+            max_depth: i("Maximum traversal depth (default 3)"),
+            strategy: s("Traversal strategy: 'bfs' or 'dfs' (default 'bfs')"),
+        "reddb_graph_shortest_path" => "graph.shortest_path" required [source, target]
+            "Find the shortest path between two graph nodes."
+            source: s("Source node label or ID"),
+            target: s("Target node label or ID"),
+            direction: s("Edge direction: 'outgoing', 'incoming', or 'both' (default 'outgoing')"),
+            algorithm: s("Path algorithm: 'bfs', 'bidirectional_bfs', 'dijkstra', 'astar', or 'bellman_ford' (default 'bfs')"),
         // Auth tools
-        tool(
-            "reddb_auth_bootstrap", "auth.bootstrap",
-            "Bootstrap the first admin user. Only works when no users exist yet. Returns the admin user and an API key.",
-            vec![("username", s("Admin username")), ("password", s("Admin password"))],
-            &["username", "password"],
-        ),
-        tool(
-            "reddb_auth_create_user", "auth.users.create",
-            "Create a new database user with a role (admin, write, or read).",
-            vec![
-                ("username", s("Username for the new user")),
-                ("password", s("Password for the new user")),
-                ("role", s("Role: 'admin', 'write', or 'read'")),
-            ],
-            &["username", "password", "role"],
-        ),
-        tool(
-            "reddb_auth_login", "auth.login",
-            "Login with username and password. Returns a session token.",
-            vec![("username", s("Username")), ("password", s("Password"))],
-            &["username", "password"],
-        ),
-        tool(
-            "reddb_auth_create_api_key", "auth.api_keys.create",
-            "Create a persistent API key for a user.",
-            vec![
-                ("username", s("Username to create the key for")),
-                ("name", s("Human-readable label for the key")),
-                ("role", s("Role for this key: 'admin', 'write', or 'read'")),
-            ],
-            &["username", "name", "role"],
-        ),
-        tool(
-            "reddb_auth_list_users", "auth.users.list",
-            "List all database users and their roles.",
-            vec![], &[],
-        ),
+        "reddb_auth_bootstrap" => "auth.bootstrap" required [username, password]
+            "Bootstrap the first admin user. Only works when no users exist yet. Returns the admin user and an API key."
+            username: s("Admin username"),
+            password: s("Admin password"),
+        "reddb_auth_create_user" => "auth.users.create" required [username, password, role]
+            "Create a new database user with a role (admin, write, or read)."
+            username: s("Username for the new user"),
+            password: s("Password for the new user"),
+            role: s("Role: 'admin', 'write', or 'read'"),
+        "reddb_auth_login" => "auth.login" required [username, password]
+            "Login with username and password. Returns a session token."
+            username: s("Username"),
+            password: s("Password"),
+        "reddb_auth_create_api_key" => "auth.api_keys.create" required [username, name, role]
+            "Create a persistent API key for a user."
+            username: s("Username to create the key for"),
+            name: s("Human-readable label for the key"),
+            role: s("Role for this key: 'admin', 'write', or 'read'"),
+        "reddb_auth_list_users" => "auth.users.list" required []
+            "List all database users and their roles."
         // Update / Scan tools
-        tool(
-            "reddb_update", "collections.entities.patch",
-            "Update entities in a collection matching a filter.",
-            vec![
-                ("collection", s("Collection name")),
-                ("set", o("Key-value pairs to update")),
-                ("where_filter", s("SQL WHERE clause (e.g., \"age > 21\"). Required unless allow_all is true.")),
-                ("allow_all", b("Set true to intentionally update every entity in the collection when where_filter is omitted.")),
-            ],
-            &["collection", "set"],
-        ),
-        tool(
-            "reddb_scan", "collections.scan",
-            "Scan entities from a collection with pagination.",
-            vec![
-                ("collection", s("Collection to scan")),
-                ("limit", i("Maximum number of results (default 10)")),
-                ("offset", i("Number of records to skip (default 0)")),
-            ],
-            &["collection"],
-        ),
+        "reddb_update" => "collections.entities.patch" required [collection, set]
+            "Update entities in a collection matching a filter."
+            collection: s("Collection name"),
+            set: o("Key-value pairs to update"),
+            where_filter: s("SQL WHERE clause (e.g., \"age > 21\"). Required unless allow_all is true."),
+            allow_all: b("Set true to intentionally update every entity in the collection when where_filter is omitted."),
+        "reddb_scan" => "collections.scan" required [collection]
+            "Scan entities from a collection with pagination."
+            collection: s("Collection to scan"),
+            limit: i("Maximum number of results (default 10)"),
+            offset: i("Number of records to skip (default 0)"),
         // Graph analytics tools
-        tool(
-            "reddb_graph_centrality", "graph.analytics.centrality",
-            "Compute centrality scores for graph nodes. Algorithms: degree, closeness, betweenness, eigenvector, pagerank.",
-            vec![("algorithm", s("Centrality algorithm: 'degree', 'closeness', 'betweenness', 'eigenvector', 'pagerank'"))],
-            &["algorithm"],
-        ),
-        tool(
-            "reddb_graph_community", "graph.analytics.community",
-            "Detect communities in the graph. Algorithms: label_propagation, louvain.",
-            vec![
-                ("algorithm", s("Community detection algorithm: 'label_propagation' or 'louvain'")),
-                ("max_iterations", i("Maximum iterations (default 100)")),
-            ],
-            &["algorithm"],
-        ),
-        tool(
-            "reddb_graph_components", "graph.analytics.components",
-            "Find connected components in the graph.",
-            vec![("mode", s("Component mode: 'weakly_connected' or 'strongly_connected' (default 'weakly_connected')"))],
-            &[],
-        ),
-        tool(
-            "reddb_graph_cycles", "graph.analytics.cycles",
-            "Detect cycles in the graph.",
-            vec![
-                ("max_length", i("Maximum cycle length (default 10)")),
-                ("max_cycles", i("Maximum number of cycles to return (default 100)")),
-            ],
-            &[],
-        ),
-        tool(
-            "reddb_graph_clustering", "graph.analytics.clustering",
-            "Compute clustering coefficient for the graph.",
-            vec![], &[],
-        ),
+        "reddb_graph_centrality" => "graph.analytics.centrality" required [algorithm]
+            "Compute centrality scores for graph nodes. Algorithms: degree, closeness, betweenness, eigenvector, pagerank."
+            algorithm: s("Centrality algorithm: 'degree', 'closeness', 'betweenness', 'eigenvector', 'pagerank'"),
+        "reddb_graph_community" => "graph.analytics.community" required [algorithm]
+            "Detect communities in the graph. Algorithms: label_propagation, louvain."
+            algorithm: s("Community detection algorithm: 'label_propagation' or 'louvain'"),
+            max_iterations: i("Maximum iterations (default 100)"),
+        "reddb_graph_components" => "graph.analytics.components" required []
+            "Find connected components in the graph."
+            mode: s("Component mode: 'weakly_connected' or 'strongly_connected' (default 'weakly_connected')"),
+        "reddb_graph_cycles" => "graph.analytics.cycles" required []
+            "Detect cycles in the graph."
+            max_length: i("Maximum cycle length (default 10)"),
+            max_cycles: i("Maximum number of cycles to return (default 100)"),
+        "reddb_graph_clustering" => "graph.analytics.clustering" required []
+            "Compute clustering coefficient for the graph."
         // DDL tools
-        tool(
-            "reddb_create_collection", "collections.create",
-            "Create a new collection (table) in the database.",
-            vec![("name", s("Collection name to create"))],
-            &["name"],
-        ),
-        tool(
-            "reddb_drop_collection", "collections.drop",
-            "Drop (delete) a collection from the database.",
-            vec![("name", s("Collection name to drop"))],
-            &["name"],
-        ),
+        "reddb_create_collection" => "collections.create" required [name]
+            "Create a new collection (table) in the database."
+            name: s("Collection name to create"),
+        "reddb_drop_collection" => "collections.drop" required [name]
+            "Drop (delete) a collection from the database."
+            name: s("Collection name to drop"),
         // Knowledge tools (ADR 0061)
-        tool(
-            "reddb_rql_validate", "query.contract",
-            "Validate an RQL (RedDB Query Language) string by parsing it with the real reddb-io-rql parser. Returns `{ valid: true, statement }` with the statement kind on success, or `{ valid: false, error }` with a structured diagnostic (message, line, column, offset, kind, expected) on failure. Submit a query to learn the dialect instead of guessing.",
-            vec![("rql", s("RQL query string to validate"))],
-            &["rql"],
-        ),
-        tool(
-            "reddb_rql_explain", "query.explain",
-            "Explain an RQL (RedDB Query Language) string: parse it with the real reddb-io-rql parser and, when valid, also return its AST and the optimizer plan (`ast`, `optimized_ast`, `applied_passes`). Invalid input returns the same structured diagnostic as reddb_rql_validate with no AST/plan.",
-            vec![("rql", s("RQL query string to parse and explain"))],
-            &["rql"],
-        ),
-        tool(
-            "reddb_type_of", "catalog.snapshot",
-            "Look up a RedDB value type from the generated `reddb-io-types` catalog. Given either a type name (`type`, e.g. \"INTEGER\" or the SQL alias \"int\") or a literal JSON value (`value`, e.g. 42 or true), returns the canonical type, its coercion category, the casts available out of it, and the operator overloads that accept it. Provide exactly one of `type` or `value`; `type` wins if both are given.\n\nThe answer is read live from the engine's function/operator/cast catalogs — it never drifts from the type system.",
-            vec![
-                ("type", s("Type name to look up: a canonical RedDB type (e.g. \"INTEGER\", \"TEXT\") or a common SQL alias (e.g. \"int\", \"string\"), case-insensitive.")),
-                ("value", any_of_json),
-            ],
-            &[],
-        ),
-        tool(
-            "reddb_explain_connection", "ops.capabilities",
-            "Decode a RedDB connection URI with the canonical `reddb-io-wire` parser and return its scheme, transport, mode (`embedded` or `remote`), topology, and normalized target details. Use this to learn the scheme dispatch: `memory://` is embedded ephemeral, `file://` is embedded persisted, `red://` / `reds://` are remote RedWire, and `grpc://` / `http(s)://` are remote non-RedWire transports.",
-            vec![("uri", s("Connection URI to explain, e.g. memory://, file:///data.rdb, reds://host, grpc://host, or https://host"))],
-            &["uri"],
-        ),
+        "reddb_rql_validate" => "query.contract" required [rql]
+            "Validate an RQL (RedDB Query Language) string by parsing it with the real reddb-io-rql parser. Returns `{ valid: true, statement }` with the statement kind on success, or `{ valid: false, error }` with a structured diagnostic (message, line, column, offset, kind, expected) on failure. Submit a query to learn the dialect instead of guessing."
+            rql: s("RQL query string to validate"),
+        "reddb_rql_explain" => "query.explain" required [rql]
+            "Explain an RQL (RedDB Query Language) string: parse it with the real reddb-io-rql parser and, when valid, also return its AST and the optimizer plan (`ast`, `optimized_ast`, `applied_passes`). Invalid input returns the same structured diagnostic as reddb_rql_validate with no AST/plan."
+            rql: s("RQL query string to parse and explain"),
+        "reddb_type_of" => "catalog.snapshot" required []
+            "Look up a RedDB value type from the generated `reddb-io-types` catalog. Given either a type name (`type`, e.g. \"INTEGER\" or the SQL alias \"int\") or a literal JSON value (`value`, e.g. 42 or true), returns the canonical type, its coercion category, the casts available out of it, and the operator overloads that accept it. Provide exactly one of `type` or `value`; `type` wins if both are given.\n\nThe answer is read live from the engine's function/operator/cast catalogs — it never drifts from the type system."
+            type: s("Type name to look up: a canonical RedDB type (e.g. \"INTEGER\", \"TEXT\") or a common SQL alias (e.g. \"int\", \"string\"), case-insensitive."),
+            value: any_of_json,
+        "reddb_explain_connection" => "ops.capabilities" required [uri]
+            "Decode a RedDB connection URI with the canonical `reddb-io-wire` parser and return its scheme, transport, mode (`embedded` or `remote`), topology, and normalized target details. Use this to learn the scheme dispatch: `memory://` is embedded ephemeral, `file://` is embedded persisted, `red://` / `reds://` are remote RedWire, and `grpc://` / `http(s)://` are remote non-RedWire transports."
+            uri: s("Connection URI to explain, e.g. memory://, file:///data.rdb, reds://host, grpc://host, or https://host"),
         // VCS sandbox tools
-        tool(
-            "reddb_vcs_status", "query.execute",
-            "Inspect the current VCS working-set status (HEAD ref, commit hash, detached flag, staged/working change counts, and unresolved merge conflicts).",
-            vec![], &[],
-        ),
-        tool(
-            "reddb_vcs_branches", "query.execute",
-            "List all VCS branches (`refs/heads/*`) with their target commit hashes and protection status.",
-            vec![], &[],
-        ),
-        tool(
-            "reddb_vcs_branch_create", "query.execute",
-            "Create a new VCS branch to isolate agent experiments or migrations before merging.",
-            vec![
-                ("name", s("Branch name to create (e.g. 'agent-experiment')")),
-                ("from", s("Optional base ref or commit hash (defaults to current HEAD)")),
-            ],
-            &["name"],
-        ),
-        tool(
-            "reddb_vcs_checkout", "query.execute",
-            "Switch the current working set to a branch, tag, or commit hash.",
-            vec![
-                ("target", s("Branch name, `refs/tags/<tag>`, or commit hash to check out")),
-                ("force", b("Force checkout even with uncommitted working-set changes (default false)")),
-            ],
-            &["target"],
-        ),
-        tool(
-            "reddb_vcs_checkpoint", "query.execute",
-            "Create a VCS checkpoint commit recording the current working set.",
-            vec![
-                ("message", s("Commit / checkpoint message")),
-                ("author", s("Optional author name (default 'reddb-mcp')")),
-                ("allow_empty", b("Allow creating a checkpoint when no changes are staged (default false)")),
-            ],
-            &["message"],
-        ),
-        tool(
-            "reddb_vcs_merge", "query.execute",
-            "Merge a source branch or commit into the current HEAD. Defaults to `abort_on_conflict: true` so conflicting merges fail cleanly without leaving partial state.",
-            vec![
-                ("branch", s("Source branch name or commit hash to merge into HEAD")),
-                ("message", s("Optional custom merge commit message")),
-                ("abort_on_conflict", b("Abort cleanly on merge conflict instead of leaving conflict shadow docs (default true)")),
-            ],
-            &["branch"],
-        ),
-    ]);
+        "reddb_vcs_status" => "query.execute" required []
+            "Inspect the current VCS working-set status (HEAD ref, commit hash, detached flag, staged/working change counts, and unresolved merge conflicts)."
+        "reddb_vcs_branches" => "query.execute" required []
+            "List all VCS branches (`refs/heads/*`) with their target commit hashes and protection status."
+        "reddb_vcs_branch_create" => "query.execute" required [name]
+            "Create a new VCS branch to isolate agent experiments or migrations before merging."
+            name: s("Branch name to create (e.g. 'agent-experiment')"),
+            from: s("Optional base ref or commit hash (defaults to current HEAD)"),
+        "reddb_vcs_checkout" => "query.execute" required [target]
+            "Switch the current working set to a branch, tag, or commit hash."
+            target: s("Branch name, `refs/tags/<tag>`, or commit hash to check out"),
+            force: b("Force checkout even with uncommitted working-set changes (default false)"),
+        "reddb_vcs_checkpoint" => "query.execute" required [message]
+            "Create a VCS checkpoint commit recording the current working set."
+            message: s("Commit / checkpoint message"),
+            author: s("Optional author name (default 'reddb-mcp')"),
+            allow_empty: b("Allow creating a checkpoint when no changes are staged (default false)"),
+        "reddb_vcs_merge" => "query.execute" required [branch]
+            "Merge a source branch or commit into the current HEAD. Defaults to `abort_on_conflict: true` so conflicting merges fail cleanly without leaving partial state."
+            branch: s("Source branch name or commit hash to merge into HEAD"),
+            message: s("Optional custom merge commit message"),
+            abort_on_conflict: b("Abort cleanly on merge conflict instead of leaving conflict shadow docs (default true)"),
+    }
     tools
 }
 

@@ -20,39 +20,19 @@ pub struct GraphStoreFrame {
     pub edge_pages: Vec<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GraphStoreFrameError {
+    #[error("unsupported graph store frame version {0}")]
     UnsupportedVersion(u32),
+    #[error("graph store v2 frame requires registry bytes")]
     RegistryRequired,
+    #[error("graph store v1 frame cannot carry registry bytes")]
     RegistryForbidden,
+    #[error("too many graph store pages: {len} (max {max})")]
     TooManyPages { len: usize, max: usize },
+    #[error("malformed graph store frame at offset {offset}: {reason}")]
     Malformed { offset: usize, reason: &'static str },
 }
-
-impl std::fmt::Display for GraphStoreFrameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnsupportedVersion(version) => {
-                write!(f, "unsupported graph store frame version {version}")
-            }
-            Self::RegistryRequired => write!(f, "graph store v2 frame requires registry bytes"),
-            Self::RegistryForbidden => {
-                write!(f, "graph store v1 frame cannot carry registry bytes")
-            }
-            Self::TooManyPages { len, max } => {
-                write!(f, "too many graph store pages: {len} (max {max})")
-            }
-            Self::Malformed { offset, reason } => {
-                write!(
-                    f,
-                    "malformed graph store frame at offset {offset}: {reason}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for GraphStoreFrameError {}
 
 pub fn encode_graph_store_frame(frame: &GraphStoreFrame) -> Result<Vec<u8>, GraphStoreFrameError> {
     match frame.version {

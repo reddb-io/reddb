@@ -77,9 +77,7 @@
 //! a tiny inline copy of the generator lives in the test module
 //! because src cannot depend on the test crate's support tree.
 
-
 use std::collections::BTreeMap;
-use std::fmt;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -302,54 +300,31 @@ impl RenderedPrompt {
 /// enough detail for the audit log without echoing the offending
 /// payload — `reason` strings are bounded to a short categorical
 /// label, never the raw input.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TemplateError {
     /// A `{placeholder}` in the template body has no slot to fill it.
+    #[error("template placeholder `{0}` has no slot")]
     PlaceholderMissing(String),
     /// A `{placeholder}` slot was supplied that the template body
     /// does not reference. Surfaces drift between operator template
     /// and runtime caller.
+    #[error("slot `{0}` does not appear in template body")]
     PlaceholderUnknown(String),
     /// Injection signal detected in a slot. `slot` names the slot
     /// category; `reason` is a short label
     /// (`role_flip`/`placeholder_breakout`/`json_breakout`/...).
     /// The offending payload is **not** included.
+    #[error("injection detected in slot `{}` ({})", slot, reason)]
     InjectionDetected { slot: String, reason: String },
     /// A secret-shaped pattern was found in a slot category that is
     /// not allowed to carry one. The pattern name is included; the
     /// matched bytes are not.
+    #[error("secret leak blocked: pattern `{pattern}`")]
     SecretLeakBlocked { pattern: String },
     /// Rendered total exceeded the per-tier byte cap.
+    #[error("rendered prompt is {} bytes (cap {} for tier)", bytes, max)]
     OversizeContext { bytes: usize, max: usize },
 }
-
-impl fmt::Display for TemplateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            TemplateError::PlaceholderMissing(name) => {
-                write!(f, "template placeholder `{}` has no slot", name)
-            }
-            TemplateError::PlaceholderUnknown(name) => {
-                write!(f, "slot `{}` does not appear in template body", name)
-            }
-            TemplateError::InjectionDetected { slot, reason } => {
-                write!(f, "injection detected in slot `{}` ({})", slot, reason)
-            }
-            TemplateError::SecretLeakBlocked { pattern } => {
-                write!(f, "secret leak blocked: pattern `{}`", pattern)
-            }
-            TemplateError::OversizeContext { bytes, max } => {
-                write!(
-                    f,
-                    "rendered prompt is {} bytes (cap {} for tier)",
-                    bytes, max
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for TemplateError {}
 
 // ---------------------------------------------------------------------------
 // Template body — typed placeholders

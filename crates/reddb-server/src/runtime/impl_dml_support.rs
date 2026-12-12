@@ -90,9 +90,9 @@ pub(super) fn merge_vector_metadata_column(
             RedDBError::Query(format!("column 'metadata' invalid JSON object: {err}"))
         })?,
         other => {
-            return Err(RedDBError::Query(format!(
+            return Err(query_error!(
                 "column 'metadata' expected JSON object, got {other:?}"
-            )))
+            ))
         }
     };
     let parsed = metadata_from_json(&json)?;
@@ -128,22 +128,20 @@ pub(super) fn ensure_non_tree_reserved_metadata_entries(
 }
 
 pub(super) fn ensure_non_tree_reserved_metadata_key(key: &str) -> RedDBResult<()> {
-    if key.starts_with(TREE_METADATA_PREFIX) {
-        return Err(RedDBError::Query(format!(
-            "metadata key '{}' is reserved for managed trees",
-            key
-        )));
-    }
+    reject_query_if!(
+        key.starts_with(TREE_METADATA_PREFIX),
+        "metadata key '{}' is reserved for managed trees",
+        key
+    );
     Ok(())
 }
 
 pub(super) fn ensure_non_tree_structural_edge_label(label: &str) -> RedDBResult<()> {
-    if label.eq_ignore_ascii_case(TREE_CHILD_EDGE_LABEL) {
-        return Err(RedDBError::Query(format!(
-            "edge label '{}' is reserved for managed trees",
-            TREE_CHILD_EDGE_LABEL
-        )));
-    }
+    reject_query_if!(
+        label.eq_ignore_ascii_case(TREE_CHILD_EDGE_LABEL),
+        "edge label '{}' is reserved for managed trees",
+        TREE_CHILD_EDGE_LABEL
+    );
     Ok(())
 }
 
@@ -188,9 +186,7 @@ pub(super) fn find_column_value_string(
         Value::Text(s) => Ok(s.to_string()),
         Value::Integer(n) => Ok(n.to_string()),
         Value::Float(n) => Ok(n.to_string()),
-        other => Err(RedDBError::Query(format!(
-            "column '{name}' expected text, got {other:?}"
-        ))),
+        other => Err(query_error!("column '{name}' expected text, got {other:?}")),
     }
 }
 
@@ -220,10 +216,10 @@ pub(crate) fn find_document_body_json(
              string with `JSON_PARSE(<expr>)` (ADR 0067)"
                 .to_string(),
         )),
-        other => Err(RedDBError::Query(format!(
+        other => Err(query_error!(
             "document body must be an inline strict-JSON literal or `JSON_PARSE(<expr>)`, \
              got {other:?} (ADR 0067)"
-        ))),
+        )),
     }
 }
 
@@ -281,18 +277,14 @@ pub(super) fn resolve_edge_endpoint(
                 matches.dedup();
             }
             match matches.len() {
-                0 => Err(RedDBError::Query(format!(
-                    "column '{name}': no graph node with label '{s}' in collection '{collection}'"
-                ))),
+                0 => Err(query_error!("column '{name}': no graph node with label '{s}' in collection '{collection}'")),
                 1 => Ok(matches[0].raw()),
-                n => Err(RedDBError::Query(format!(
-                    "column '{name}': ambiguous label '{s}' matches {n} nodes in collection '{collection}'; use the numeric id"
-                ))),
+                n => Err(query_error!("column '{name}': ambiguous label '{s}' matches {n} nodes in collection '{collection}'; use the numeric id")),
             }
         }
-        other => Err(RedDBError::Query(format!(
+        other => Err(query_error!(
             "column '{name}' expected integer or node label, got {other:?}"
-        ))),
+        )),
     }
 }
 
@@ -312,10 +304,10 @@ pub(super) fn resolve_edge_endpoint_any(
         }
     }
 
-    Err(RedDBError::Query(format!(
+    Err(query_error!(
         "required column '{}' not found in INSERT",
         names.first().copied().unwrap_or("from_rid")
-    )))
+    ))
 }
 
 /// Find an optional column value as f32.
@@ -350,9 +342,9 @@ pub(super) fn find_column_value_vec_f32(
                 Value::Float(f) => Ok(*f as f32),
                 Value::Integer(n) | Value::BigInt(n) => Ok(*n as f32),
                 Value::UnsignedInteger(n) => Ok(*n as f32),
-                other => Err(RedDBError::Query(format!(
+                other => Err(query_error!(
                     "column '{name}' vector array accepts only numeric values, got {other:?}"
-                ))),
+                )),
             })
             .collect(),
         Value::Json(bytes) => {
@@ -365,9 +357,9 @@ pub(super) fn find_column_value_vec_f32(
             })?;
             Ok(arr)
         }
-        other => Err(RedDBError::Query(format!(
+        other => Err(query_error!(
             "column '{name}' expected vector, got {other:?}"
-        ))),
+        )),
     }
 }
 
@@ -384,10 +376,10 @@ pub(super) fn find_column_value_vec_f32_any(
             return find_column_value_vec_f32(columns, values, name);
         }
     }
-    Err(RedDBError::Query(format!(
+    Err(query_error!(
         "required vector column '{}' not found in INSERT",
         names.join("' or '")
-    )))
+    ))
 }
 
 /// Extract remaining properties (all columns not in the exclusion list).
@@ -415,10 +407,10 @@ pub(super) fn validate_timeseries_insert_columns(columns: &[String]) -> RedDBRes
     if invalid.is_empty() {
         Ok(())
     } else {
-        Err(RedDBError::Query(format!(
+        Err(query_error!(
             "timeseries INSERT column names must be non-empty; got {}",
             invalid.join(", ")
-        )))
+        ))
     }
 }
 
@@ -434,11 +426,10 @@ pub(super) fn find_timeseries_timestamp_ns(
                 continue;
             }
 
-            if found.is_some() {
-                return Err(RedDBError::Query(
-                    "timeseries INSERT accepts only one timestamp column".to_string(),
-                ));
-            }
+            reject_query_if!(
+                found.is_some(),
+                "timeseries INSERT accepts only one timestamp column"
+            );
 
             found = Some(coerce_value_to_non_negative_u64(&values[index], alias)?);
         }
@@ -461,9 +452,9 @@ pub(super) fn parse_timeseries_tags(
         Value::Null => Ok(std::collections::HashMap::new()),
         Value::Json(bytes) => parse_timeseries_tags_json(bytes),
         Value::Text(text) => parse_timeseries_tags_json(text.as_bytes()),
-        other => Err(RedDBError::Query(format!(
+        other => Err(query_error!(
             "timeseries tags must be a JSON object or JSON text, got {other:?}"
-        ))),
+        )),
     }
 }
 
@@ -476,9 +467,9 @@ pub(super) fn parse_timeseries_tags_json(
     let object = match json {
         crate::json::Value::Object(object) => object,
         other => {
-            return Err(RedDBError::Query(format!(
+            return Err(query_error!(
                 "timeseries tags must be a JSON object, got {other:?}"
-            )))
+            ))
         }
     };
 
@@ -521,9 +512,9 @@ pub(super) fn coerce_value_to_non_negative_u64(value: &Value, column: &str) -> R
                 "column '{column}' expected a non-negative integer timestamp, got '{value}'"
             ))
         }),
-        other => Err(RedDBError::Query(format!(
+        other => Err(query_error!(
             "column '{column}' expected a non-negative integer timestamp, got {other:?}"
-        ))),
+        )),
     }
 }
 
@@ -618,26 +609,22 @@ pub(super) fn storage_value_to_metadata_value(value: &Value) -> MetadataValue {
 }
 
 fn float_to_ttl_metadata(field: &str, value: f64) -> RedDBResult<MetadataValue> {
-    if !value.is_finite() {
-        return Err(RedDBError::Query(format!(
-            "column '{field}' must be a finite number"
-        )));
-    }
-    if value.fract().abs() >= f64::EPSILON {
-        return Err(RedDBError::Query(format!(
-            "column '{field}' must be an integer (TTL metadata must be an integer)"
-        )));
-    }
-    if value < 0.0 {
-        return Err(RedDBError::Query(format!(
-            "column '{field}' must be non-negative for TTL metadata"
-        )));
-    }
-    if value > u64::MAX as f64 {
-        return Err(RedDBError::Query(format!(
-            "column '{field}' value is too large"
-        )));
-    }
+    reject_query_if!(
+        !value.is_finite(),
+        "column '{field}' must be a finite number"
+    );
+    reject_query_if!(
+        value.fract().abs() >= f64::EPSILON,
+        "column '{field}' must be an integer (TTL metadata must be an integer)"
+    );
+    reject_query_if!(
+        value < 0.0,
+        "column '{field}' must be non-negative for TTL metadata"
+    );
+    reject_query_if!(
+        value > u64::MAX as f64,
+        "column '{field}' value is too large"
+    );
     Ok(metadata_u64_to_value(value as u64))
 }
 
@@ -648,9 +635,9 @@ pub(super) fn sql_literal_to_metadata_value(
     match value {
         Value::Null => Ok(MetadataValue::Null),
         Value::Integer(value) if *value >= 0 => Ok(metadata_u64_to_value(*value as u64)),
-        Value::Integer(_) => Err(RedDBError::Query(format!(
+        Value::Integer(_) => Err(query_error!(
             "column '{field}' must be non-negative for TTL metadata"
-        ))),
+        )),
         Value::UnsignedInteger(value) => Ok(metadata_u64_to_value(*value)),
         Value::Float(value) => float_to_ttl_metadata(field, *value),
         Value::Text(value) => {
@@ -658,23 +645,22 @@ pub(super) fn sql_literal_to_metadata_value(
             if let Ok(value) = value.parse::<u64>() {
                 Ok(metadata_u64_to_value(value))
             } else if let Ok(value) = value.parse::<i64>() {
-                if value < 0 {
-                    return Err(RedDBError::Query(format!(
-                        "column '{field}' must be non-negative for TTL metadata"
-                    )));
-                }
+                reject_query_if!(
+                    value < 0,
+                    "column '{field}' must be non-negative for TTL metadata"
+                );
                 Ok(metadata_u64_to_value(value as u64))
             } else if let Ok(value) = value.parse::<f64>() {
                 float_to_ttl_metadata(field, value)
             } else {
-                Err(RedDBError::Query(format!(
+                Err(query_error!(
                     "column '{field}' expects a numeric value for TTL metadata"
-                )))
+                ))
             }
         }
-        _ => Err(RedDBError::Query(format!(
+        _ => Err(query_error!(
             "column '{field}' expects a numeric value for TTL metadata"
-        ))),
+        )),
     }
 }
 
@@ -740,17 +726,15 @@ pub(super) fn dotted_tenant_text(value: &Value, tail: &str) -> RedDBResult<Optio
             ))
         })?,
         other => {
-            return Err(RedDBError::Query(format!(
+            return Err(query_error!(
                 "tenant discriminator: root column must be JSON / NULL, got {other:?}"
-            )))
+            ))
         }
     };
     match traverse_json_path(&json, tail) {
         None | Some(crate::json::Value::Null) => Ok(None),
         Some(crate::json::Value::String(value)) => Ok(Some(value.clone())),
-        Some(_) => Err(RedDBError::Query(
-            "tenant discriminator must be a string".to_string(),
-        )),
+        Some(_) => Err(query_error!("tenant discriminator must be a string")),
     }
 }
 
@@ -790,9 +774,9 @@ pub(super) fn merge_dotted_tenant(
             }
         }
         other => {
-            return Err(RedDBError::Query(format!(
+            return Err(query_error!(
                 "tenant auto-fill: root column must be JSON / NULL, got {other:?}"
-            )));
+            ));
         }
     };
 
@@ -804,9 +788,9 @@ pub(super) fn merge_dotted_tenant(
         let map = match cursor {
             crate::json::Value::Object(m) => m,
             _ => {
-                return Err(RedDBError::Query(format!(
+                return Err(query_error!(
                     "tenant auto-fill: segment '{seg}' is not inside an object"
-                )));
+                ));
             }
         };
         if is_last {

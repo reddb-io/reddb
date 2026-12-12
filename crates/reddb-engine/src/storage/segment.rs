@@ -126,39 +126,30 @@ pub struct SegmentStats {
 }
 
 /// Segment error types
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum SegmentError {
     /// Segment is not writable
+    #[error("segment is not writable")]
     NotWritable,
     /// Entity not found
+    #[error("entity not found: {0}")]
     NotFound(EntityId),
     /// Entity already exists
+    #[error("entity already exists: {0}")]
     AlreadyExists(EntityId),
     /// Segment is full
+    #[error("segment is full")]
     Full,
     /// Invalid operation for current state
+    #[error("invalid operation for state: {0:?}")]
     InvalidState(SegmentState),
     /// Internal error
+    #[error("internal error: {0}")]
     Internal(String),
     /// A persisted row could not be read before its mutation was admitted.
+    #[error("backing read failed: {0}")]
     BackingRead(String),
 }
-
-impl std::fmt::Display for SegmentError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotWritable => write!(f, "segment is not writable"),
-            Self::NotFound(id) => write!(f, "entity not found: {}", id),
-            Self::AlreadyExists(id) => write!(f, "entity already exists: {}", id),
-            Self::Full => write!(f, "segment is full"),
-            Self::InvalidState(state) => write!(f, "invalid operation for state: {:?}", state),
-            Self::Internal(msg) => write!(f, "internal error: {}", msg),
-            Self::BackingRead(msg) => write!(f, "backing read failed: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for SegmentError {}
 
 use crate::clock::current_unix_secs;
 

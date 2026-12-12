@@ -82,14 +82,12 @@ pub(crate) fn execute_runtime_join_query(
                 pre_serialized_json: None,
             });
         }
-        if effective_projections
-            .iter()
-            .any(|projection| matches!(projection, Projection::All))
-        {
-            return Err(RedDBError::Query(
-                "JOIN USING wildcard must be the only projection".into(),
-            ));
-        }
+        reject_query_if!(
+            effective_projections
+                .iter()
+                .any(|projection| matches!(projection, Projection::All)),
+            "JOIN USING wildcard must be the only projection"
+        );
     }
     let columns = projected_columns(&records, &effective_projections);
 
@@ -108,9 +106,7 @@ fn join_using_layout(db: &RedDB, join: &JoinQuery) -> RedDBResult<Option<Vec<(St
     let (QueryExpr::Table(left), QueryExpr::Table(right)) =
         (join.left.as_ref(), join.right.as_ref())
     else {
-        return Err(RedDBError::Query(
-            "JOIN USING requires two table relations".into(),
-        ));
+        return Err(query_error!("JOIN USING requires two table relations"));
     };
     let mut layout = Vec::new();
     for (side, input) in [left, right].into_iter().enumerate() {
@@ -125,17 +121,16 @@ fn join_using_layout(db: &RedDB, join: &JoinQuery) -> RedDBResult<Option<Vec<(St
                 .map(|column| column.name.clone())
                 .collect(),
             _ => {
-                return Err(RedDBError::Query(
-                    "JOIN USING requires declared or VALUES input columns".into(),
+                return Err(query_error!(
+                    "JOIN USING requires declared or VALUES input columns"
                 ))
             }
         };
         for column in &join.using_columns {
-            if !declared.contains(column) {
-                return Err(RedDBError::Query(format!(
-                    "column {name}.{column} is missing from JOIN USING input"
-                )));
-            }
+            reject_query_if!(
+                !declared.contains(column),
+                "column {name}.{column} is missing from JOIN USING input"
+            );
         }
         if side == 0 {
             layout.extend(
@@ -335,9 +330,7 @@ pub(crate) fn execute_runtime_canonical_join_node(
             right_table_name,
             right_table_alias,
         ),
-        other => Err(RedDBError::Query(format!(
-            "unsupported canonical join operator {other}"
-        ))),
+        other => Err(query_error!("unsupported canonical join operator {other}")),
     }
 }
 
@@ -416,10 +409,7 @@ fn join_aggregate_argument(
             _ => {}
         }
     }
-    Err(RedDBError::Query(
-        "join aggregates support grouping columns, COUNT(*) or COUNT(expression), and SUM, SUM(DISTINCT) or AVG of a numeric expression"
-            .into(),
-    ))
+    Err(query_error!("join aggregates support grouping columns, COUNT(*) or COUNT(expression), and SUM, SUM(DISTINCT) or AVG of a numeric expression"))
 }
 
 fn join_arithmetic_expression(expression: Expr) -> Option<Expr> {
@@ -506,20 +496,14 @@ impl<'a> JoinGroupOutput<'a> {
             order_aggregates: Vec::new(),
         };
         if query.group_by.is_empty() {
-            if query.having.is_some() {
-                return Err(RedDBError::Query(
-                    "HAVING on joins requires GROUP BY".into(),
-                ));
-            }
+            reject_query_if!(query.having.is_some(), "HAVING on joins requires GROUP BY");
             return Ok(output);
         }
-        if !matches!(query.left.as_ref(), QueryExpr::Table(_))
-            || !matches!(query.right.as_ref(), QueryExpr::Table(_))
-        {
-            return Err(RedDBError::Query(
-                "GROUP BY on joins requires two table inputs".into(),
-            ));
-        }
+        reject_query_if!(
+            !matches!(query.left.as_ref(), QueryExpr::Table(_))
+                || !matches!(query.right.as_ref(), QueryExpr::Table(_)),
+            "GROUP BY on joins requires two table inputs"
+        );
 
         let group_column = |field: &'a FieldRef| {
             query
@@ -603,11 +587,10 @@ impl<'a> JoinGroupOutput<'a> {
                             if table.is_empty() && column == *label)
                     });
                     if let Some((index, label)) = matches.next() {
-                        if matches.next().is_some() {
-                            return Err(RedDBError::Query(format!(
-                                "join aggregate column {label} is ambiguous"
-                            )));
-                        }
+                        reject_query_if!(
+                            matches.next().is_some(),
+                            "join aggregate column {label} is ambiguous"
+                        );
                         JoinGroupOrder::Projection(index)
                     } else {
                         JoinGroupOrder::Key(group_column(&clause.field)?)
@@ -627,9 +610,8 @@ impl<'a> JoinGroupOutput<'a> {
                     output.order_aggregates.push((projection, input));
                     JoinGroupOrder::Projection(index)
                 }
-                _ => return Err(RedDBError::Query(
+                _ => return Err(query_error!(
                     "ORDER BY on grouped joins requires a group column, SELECT alias, or position"
-                        .into(),
                 )),
             };
             output.order.push(key);
@@ -1059,8 +1041,8 @@ fn attach_join_aggregate_columns(
     let mut bound = [vec![None; fields.len()], vec![None; fields.len()]];
     for (field, index) in fields {
         let FieldRef::TableColumn { table, column } = field else {
-            return Err(RedDBError::Query(
-                "join aggregate expressions require table columns".into(),
+            return Err(query_error!(
+                "join aggregate expressions require table columns"
             ));
         };
         let has_column = |side: usize| {
@@ -1085,25 +1067,21 @@ fn attach_join_aggregate_columns(
             [true, false] => 0,
             [false, true] => 1,
             [true, true] => {
-                return Err(RedDBError::Query(format!(
-                    "join aggregate column {column} is ambiguous"
-                )))
+                return Err(query_error!("join aggregate column {column} is ambiguous"))
             }
             [false, false] => {
-                return Err(RedDBError::Query(format!(
+                return Err(query_error!(
                     "join aggregate column {column} does not exist"
-                )))
+                ))
             }
         };
-        if contracts[side]
-            .as_ref()
-            .is_some_and(|contract| !contract.declared_columns.is_empty())
-            && !has_column(side)
-        {
-            return Err(RedDBError::Query(format!(
-                "join aggregate column {column} does not exist"
-            )));
-        }
+        reject_query_if!(
+            contracts[side]
+                .as_ref()
+                .is_some_and(|contract| !contract.declared_columns.is_empty())
+                && !has_column(side),
+            "join aggregate column {column} does not exist"
+        );
         bound[side][*index] = Some(column.as_str());
     }
     for column in output.column_references() {
@@ -1114,9 +1092,9 @@ fn attach_join_aggregate_columns(
             .any(|side| side[projected].is_some() && side[projected] == side[grouped])
         {
             let label = reddb_engine::query::labels::field_ref_name(column.field);
-            return Err(RedDBError::Query(format!(
+            return Err(query_error!(
                 "join aggregate column {label} must appear in GROUP BY or be an aggregate"
-            )));
+            ));
         }
     }
     // Carry each source's inputs separately. An absent outer-join source
@@ -1125,11 +1103,10 @@ fn attach_join_aggregate_columns(
     for (side, (records, _, _)) in inputs.iter_mut().enumerate() {
         let has_inputs = bound[side].iter().any(Option::is_some);
         for record in records.iter_mut() {
-            if keys.iter().any(|key| record.contains_column(key)) {
-                return Err(RedDBError::Query(
-                    "join input uses a reserved aggregate column".into(),
-                ));
-            }
+            reject_query_if!(
+                keys.iter().any(|key| record.contains_column(key)),
+                "join input uses a reserved aggregate column"
+            );
             let values = if has_inputs {
                 bound[side]
                     .iter()
@@ -1158,11 +1135,10 @@ pub(crate) fn execute_runtime_canonical_join_base(
     right_table_name: Option<&str>,
     right_table_alias: Option<&str>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    if node.children.len() != 2 {
-        return Err(RedDBError::Query(
-            "canonical join operator must contain exactly two child plans".to_string(),
-        ));
-    }
+    reject_query_if!(
+        node.children.len() != 2,
+        "canonical join operator must contain exactly two child plans"
+    );
 
     if query.lateral {
         return super::lateral::execute_lateral_join(runtime, &node.children[0], query);
@@ -1181,8 +1157,8 @@ pub(crate) fn execute_runtime_canonical_join_base(
             &synthetic_left_query
         }
         _ => {
-            return Err(RedDBError::Query(
-                "runtime joins currently require a table expression on the left side".to_string(),
+            return Err(query_error!(
+                "runtime joins currently require a table expression on the left side"
             ))
         }
     };
@@ -1845,7 +1821,7 @@ fn try_execute_direct_table_radix_join(
     runtime: &RedDBRuntime,
     query: &JoinQuery,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
-    // Even a single radix partition worker spawns an OS thread.
+    // The embedded WebAssembly runtime uses the serial join path.
     if cfg!(target_family = "wasm")
         || query.lateral
         || !query.using_columns.is_empty()
@@ -2006,126 +1982,90 @@ fn try_execute_direct_table_radix_join(
     let out_len = out_sources.len();
     let is_left_outer = matches!(query.join_type, JoinType::LeftOuter);
 
-    let workers = if left_row_count >= 4_096 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 8)
-    } else {
-        1
-    };
-    let chunk_size = PARTITIONS.div_ceil(workers);
-    let left_vals_ref = left_vals.as_slice();
-    let right_vals_ref = right_vals.as_slice();
-    let out_sources_ref = out_sources.as_slice();
-    let out_schema_ref = &out_schema;
-    let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
-    let cancel_ref = &cancel;
-    let cancelled_ref = &cancelled_flag;
+    // Each duplicate-key chain stays in right scan order.
+    let probe = |range: std::ops::Range<usize>| -> RedDBResult<_> {
+        let l_chunk = &left_parts[range.clone()];
+        let r_chunk = &right_parts[range];
+        let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
+            crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
+                r_part_cap * 2,
+                hasher,
+            );
+        let mut next: Vec<u32> = Vec::with_capacity(r_part_cap * 2);
+        let est: usize = l_chunk.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(est);
 
-    let mut worker_batches: Vec<Vec<UnifiedRecord>> = Vec::with_capacity(workers);
-    let mut total_emitted = 0usize;
+        let push_row = |out: &mut Vec<UnifiedRecord>, l_base: usize, r_base: Option<usize>| {
+            let mut row_vals = Vec::with_capacity(out_len);
+            for src in &out_sources {
+                row_vals.push(match (*src, r_base) {
+                    (OutSrc::Left(off), _) => left_vals[l_base + off].clone(),
+                    (OutSrc::Right(off), Some(rb)) => right_vals[rb + off].clone(),
+                    (OutSrc::Right(_), None) => Value::Null,
+                });
+            }
+            out.push(UnifiedRecord::with_schema(
+                std::sync::Arc::clone(&out_schema),
+                row_vals,
+            ));
+        };
 
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for (l_chunk, r_chunk) in left_parts
-            .chunks(chunk_size)
-            .zip(right_parts.chunks(chunk_size))
-        {
-            let handle = scope.spawn(move || {
-                let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
-                    crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
-                        r_part_cap * 2,
-                        hasher,
-                    );
-                let mut next: Vec<u32> = Vec::with_capacity(r_part_cap * 2);
-                let est: usize = l_chunk.iter().map(Vec::len).sum();
-                let mut out = Vec::with_capacity(est);
-
-                let push_row = |out: &mut Vec<UnifiedRecord>, l_base: usize, r_base: Option<usize>| {
-                    let mut row_vals = Vec::with_capacity(out_len);
-                    for src in out_sources_ref {
-                        row_vals.push(match (*src, r_base) {
-                            (OutSrc::Left(off), _) => left_vals_ref[l_base + off].clone(),
-                            (OutSrc::Right(off), Some(rb)) => right_vals_ref[rb + off].clone(),
-                            (OutSrc::Right(_), None) => Value::Null,
-                        });
-                    }
-                    out.push(UnifiedRecord::with_schema(
-                        std::sync::Arc::clone(out_schema_ref),
-                        row_vals,
-                    ));
-                };
-
-                for (l_part, r_part) in l_chunk.iter().zip(r_chunk.iter()) {
-                    if cancel_ref.is_active()
-                        && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
-                            || cancel_ref.check().is_err())
-                    {
-                        cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
-                        return out;
-                    }
-                    if l_part.is_empty() {
-                        continue;
-                    }
-                    if r_part.is_empty() {
-                        if is_left_outer {
-                            for &(_, l_idx) in l_part {
-                                push_row(&mut out, l_idx as usize * left_stride, None);
-                            }
-                        }
-                        continue;
-                    }
-
-                    heads.clear();
-                    next.clear();
-                    next.resize(r_part.len(), CHAIN_END);
-                    for (pos, &(k, _)) in r_part.iter().enumerate().rev() {
-                        let pos_u32 = pos as u32;
-                        if let Some(head) = heads.get_mut(&k) {
-                            next[pos] = *head;
-                            *head = pos_u32;
-                        } else {
-                            heads.insert(k, pos_u32);
-                        }
-                    }
-
-                    for &(k, l_idx) in l_part {
-                        let l_base = l_idx as usize * left_stride;
-                        if let Some(&head) = heads.get(&k) {
-                            let mut cur = head;
-                            while cur != CHAIN_END {
-                                let pos = cur as usize;
-                                push_row(
-                                    &mut out,
-                                    l_base,
-                                    Some(r_part[pos].1 as usize * right_stride),
-                                );
-                                cur = next[pos];
-                            }
-                        } else if is_left_outer {
-                            push_row(&mut out, l_base, None);
-                        }
+        for (l_part, r_part) in l_chunk.iter().zip(r_chunk.iter()) {
+            if cancel.is_active() {
+                cancel.check()?;
+            }
+            if l_part.is_empty() {
+                continue;
+            }
+            if r_part.is_empty() {
+                if is_left_outer {
+                    for &(_, l_idx) in l_part {
+                        push_row(&mut out, l_idx as usize * left_stride, None);
                     }
                 }
-                out
-            });
-            handles.push(handle);
-        }
-        for handle in handles {
-            if let Ok(batch) = handle.join() {
-                total_emitted += batch.len();
-                worker_batches.push(batch);
+                continue;
+            }
+
+            heads.clear();
+            next.clear();
+            next.resize(r_part.len(), CHAIN_END);
+            for (pos, &(k, _)) in r_part.iter().enumerate().rev() {
+                if let Some(previous) = heads.insert(k, pos as u32) {
+                    next[pos] = previous;
+                }
+            }
+
+            for &(k, l_idx) in l_part {
+                let l_base = l_idx as usize * left_stride;
+                if let Some(&head) = heads.get(&k) {
+                    let mut cur = head;
+                    while cur != CHAIN_END {
+                        let pos = cur as usize;
+                        push_row(
+                            &mut out,
+                            l_base,
+                            Some(r_part[pos].1 as usize * right_stride),
+                        );
+                        cur = next[pos];
+                    }
+                } else if is_left_outer {
+                    push_row(&mut out, l_base, None);
+                }
             }
         }
-    });
-    if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
-        cancel.check()?;
-    }
+        Ok(out)
+    };
 
-    crate::runtime::materialization_limit::guard(db, "join", total_emitted)?;
-    let mut records = Vec::with_capacity(total_emitted);
-    for mut batch in worker_batches {
+    if left_row_count < 4_096 {
+        let records = probe(0..PARTITIONS)?;
+        crate::runtime::materialization_limit::guard(db, "join", records.len())?;
+        return Ok(Some(records));
+    }
+    let batches = radix_batches(PARTITIONS, probe)?;
+    let total = batches.iter().map(Vec::len).sum();
+    crate::runtime::materialization_limit::guard(db, "join", total)?;
+    let mut records = Vec::with_capacity(total);
+    for mut batch in batches {
         records.append(&mut batch);
     }
     Ok(Some(records))
@@ -3068,9 +3008,7 @@ fn try_evaluate_runtime_join_filter_with_db(
             return match value {
                 Some(Value::Boolean(value)) => Ok(Some(value == expected)),
                 Some(Value::Null) | None => Ok(None),
-                Some(_) => Err(RedDBError::Query(
-                    "WHERE requires a boolean expression".into(),
-                )),
+                Some(_) => Err(query_error!("WHERE requires a boolean expression")),
             };
         }
         Ok(Some(evaluate_runtime_join_filter_leaf(

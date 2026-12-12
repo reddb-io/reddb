@@ -105,37 +105,25 @@ pub struct ConfigRegistryHistoryRecord {
 }
 
 /// Errors surfaced by the registry's governance API.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RegistryError {
     /// Caller failed the policy-first authorization check.
+    #[error("registry mutation denied by policy: action={action} resource={resource}")]
     Unauthorized { action: String, resource: String },
     /// Lookup target does not exist.
+    #[error("registry entry not found: {0}")]
     NotFound(String),
     /// Tried to supersede an `Immutable` entry.
+    #[error("registry entry is immutable: {0}")]
     Immutable(String),
     /// Tried to register an id that already has an active entry.
+    #[error("registry entry already exists: {0}")]
     AlreadyRegistered(String),
     /// The registry mutation succeeded locally, but compliance mode
     /// required durable control-event evidence and the ledger rejected it.
+    #[error("{0}")]
     ControlEvent(String),
 }
-
-impl std::fmt::Display for RegistryError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unauthorized { action, resource } => write!(
-                f,
-                "registry mutation denied by policy: action={action} resource={resource}"
-            ),
-            Self::NotFound(id) => write!(f, "registry entry not found: {id}"),
-            Self::Immutable(id) => write!(f, "registry entry is immutable: {id}"),
-            Self::AlreadyRegistered(id) => write!(f, "registry entry already exists: {id}"),
-            Self::ControlEvent(msg) => write!(f, "{msg}"),
-        }
-    }
-}
-
-impl std::error::Error for RegistryError {}
 
 /// Draft used when calling [`ConfigRegistry::register`] or
 /// [`ConfigRegistry::supersede`]. The registry stamps `version`,

@@ -28,9 +28,7 @@ pub(crate) fn json_required_str<'a>(payload: &'a JsonValue, field: &str) -> RedD
 
 pub(crate) fn json_required_nonempty_str(payload: &JsonValue, field: &str) -> RedDBResult<String> {
     let value = json_required_str(payload, field)?.trim();
-    if value.is_empty() {
-        return Err(RedDBError::Query(format!("field '{field}' cannot be empty")));
-    }
+    reject_query_if!(value.is_empty(), "field '{field}' cannot be empty");
     Ok(value.to_string())
 }
 
@@ -44,23 +42,17 @@ pub(crate) fn normalize_ascii_token(value: &str) -> String {
 
 pub(crate) fn parse_u64_json_value(value: &JsonValue, field: &str) -> RedDBResult<u64> {
     let Some(value) = value.as_f64() else {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be a number"
-        )));
+        return Err(query_error!("field '{field}' must be a number"));
     };
-    if value.is_sign_negative() {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' cannot be negative"
-        )));
-    }
-    if value.fract().abs() > f64::EPSILON {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be an integer"
-        )));
-    }
-    if value > u64::MAX as f64 {
-        return Err(RedDBError::Query(format!("field '{field}' is too large")));
-    }
+    reject_query_if!(
+        value.is_sign_negative(),
+        "field '{field}' cannot be negative"
+    );
+    reject_query_if!(
+        value.fract().abs() > f64::EPSILON,
+        "field '{field}' must be an integer"
+    );
+    reject_query_if!(value > u64::MAX as f64, "field '{field}' is too large");
     Ok(value as u64)
 }
 

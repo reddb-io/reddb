@@ -1264,9 +1264,7 @@ impl<'a> Parser<'a> {
             let mut retention_duration_ms: Option<u64> = None;
             if self.check(&Token::With) {
                 self.advance()?;
-                if !self.consume(&Token::Retention)? && !self.consume_ident_ci("RETENTION")? {
-                    return Err(self.expected(vec!["RETENTION"]));
-                }
+                self.expect_keyword(Token::Retention, "RETENTION")?;
                 if !materialized {
                     return Err(self.syntax_error(
                         "WITH RETENTION is only valid on \
@@ -1280,9 +1278,7 @@ impl<'a> Parser<'a> {
             }
             // Accept `AS` — the lexer promotes it to `Token::As`
             // (keyword) but some paths still see it as an ident.
-            if !self.consume(&Token::As)? && !self.consume_ident_ci("AS")? {
-                return Err(self.expected(vec!["AS"]));
-            }
+            self.expect_keyword(Token::As, "AS")?;
             // Recursive parse of the body. Any QueryExpr that the
             // rest of the grammar accepts is valid (Select, Join, etc.).
             let body = self.parse_sql_command()?.into_query_expr();
@@ -1300,9 +1296,7 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 self.advance()?;
-                if !self.consume_ident_ci("EVERY")? {
-                    return Err(self.expected(vec!["EVERY"]));
-                }
+                self.expect_ident_ci("EVERY")?;
                 let value = self.parse_float()?;
                 let unit_mult = self.parse_duration_unit()?;
                 refresh_every_ms = Some((value * unit_mult).round() as u64);

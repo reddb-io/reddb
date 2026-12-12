@@ -249,10 +249,7 @@ impl AskPipeline {
                 question_len = question.len(),
                 "refused: empty token set"
             );
-            return Err(RedDBError::Query(
-                "ASK question yielded no usable tokens (heuristic NER produced empty keyword + literal set)"
-                    .to_string(),
-            ));
+            return Err(query_error!("ASK question yielded no usable tokens (heuristic NER produced empty keyword + literal set)"));
         }
 
         // Stage 2.
@@ -610,8 +607,8 @@ fn apply_fallback(fallback: HeuristicFallback, question: &str) -> RedDBResult<To
     match fallback {
         HeuristicFallback::UseHeuristic => Ok(extract_tokens(question)),
         HeuristicFallback::EmptyOnFail => Ok(TokenSet::default()),
-        HeuristicFallback::Propagate => Err(RedDBError::Query(
-            "ai.ner.backend=llm: extract failed and ai.ner.fallback=propagate".to_string(),
+        HeuristicFallback::Propagate => Err(query_error!(
+            "ai.ner.backend=llm: extract failed and ai.ner.fallback=propagate"
         )),
     }
 }

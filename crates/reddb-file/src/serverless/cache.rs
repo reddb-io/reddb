@@ -140,15 +140,13 @@ impl ServerlessLocalCache {
 }
 
 fn validate_cache_relative_path(path: &Path) -> RdbFileResult<()> {
-    if path.is_absolute() {
-        return Err(invalid("serverless cache path must be relative"));
-    }
+    invalid_if!(path.is_absolute(), "serverless cache path must be relative");
     let mut components = path.components();
-    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
-        || components.next().is_some()
-    {
-        return Err(invalid("serverless cache path must be a file name"));
-    }
+    invalid_if!(
+        !matches!(components.next(), Some(std::path::Component::Normal(_)))
+            || components.next().is_some(),
+        "serverless cache path must be a file name"
+    );
     Ok(())
 }
 

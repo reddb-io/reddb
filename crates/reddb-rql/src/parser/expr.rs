@@ -589,9 +589,7 @@ impl<'a> Parser<'a> {
             // Rejected at parse time when N < 1; gaps and arity are
             // validated by the binder once the full statement is parsed.
             if let Token::Integer(n) = *self.peek() {
-                if n < 1 {
-                    return Err(self.syntax_error("placeholder index must be >= 1"));
-                }
+                self.reject_syntax_if(n < 1, "placeholder index must be >= 1")?;
                 if self.placeholder_mode == PlaceholderMode::Question {
                     return Err(
                         self.syntax_error("cannot mix `?` and `$N` placeholders in one statement")
@@ -798,9 +796,10 @@ impl<'a> Parser<'a> {
             let Expr::FunctionCall { name, args, span } = &mut call else {
                 return Err(self.syntax_error("FILTER requires an aggregate function"));
             };
-            if !super::table::is_aggregate_function(&name.to_ascii_uppercase()) {
-                return Err(self.syntax_error("FILTER requires an aggregate function"));
-            }
+            self.reject_syntax_if(
+                !super::table::is_aggregate_function(&name.to_ascii_uppercase()),
+                "FILTER requires an aggregate function",
+            )?;
             let filter_start = self.position();
             self.advance()?;
             self.expect(Token::LParen)?;
@@ -994,14 +993,12 @@ impl<'a> Parser<'a> {
                         field: order.field,
                         span: Span::synthetic(),
                     });
-                    if distinct
-                        && crate::sql_lowering::render_expr_label(&key)
-                            != crate::sql_lowering::render_expr_label(&args[0])
-                    {
-                        return Err(self.syntax_error(
-                            "ORDER BY expressions must appear in the DISTINCT aggregate arguments",
-                        ));
-                    }
+                    self.reject_syntax_if(
+                        distinct
+                            && crate::sql_lowering::render_expr_label(&key)
+                                != crate::sql_lowering::render_expr_label(&args[0]),
+                        "ORDER BY expressions must appear in the DISTINCT aggregate arguments",
+                    )?;
                     args.push(Expr::FunctionCall {
                         name: crate::sql_lowering::array_agg_order_marker(
                             order.ascending,
@@ -1522,9 +1519,10 @@ impl<'a> Parser<'a> {
             let then_val = self.parse_expr_prec(0)?;
             branches.push((cond, then_val));
         }
-        if branches.is_empty() {
-            return Err(self.syntax_error("CASE must have at least one WHEN branch"));
-        }
+        self.reject_syntax_if(
+            branches.is_empty(),
+            "CASE must have at least one WHEN branch",
+        )?;
         let else_ = if self.consume_ident_ci("ELSE")? {
             Some(Box::new(self.parse_expr_prec(0)?))
         } else {

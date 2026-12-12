@@ -14,35 +14,24 @@ pub struct TurboQuantSnapshotPayload {
     pub vectors: Vec<(u64, Vec<f32>)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum TurboQuantSnapshotError {
+    #[error("snapshot io: {0}")]
     Io(io::Error),
+    #[error("snapshot magic mismatch")]
     BadMagic,
+    #[error("snapshot version {0} unsupported")]
     UnsupportedVersion(u16),
+    #[error("snapshot header crc mismatch")]
     HeaderCrcMismatch,
+    #[error("snapshot body crc mismatch")]
     BodyCrcMismatch,
+    #[error("snapshot dim {actual} != expected {expected}")]
     DimensionMismatch { expected: u32, actual: u32 },
+    #[error("snapshot seed {actual:#x} != expected {expected:#x}")]
     SeedMismatch { expected: u64, actual: u64 },
+    #[error("snapshot truncated")]
     Truncated,
-}
-
-impl std::fmt::Display for TurboQuantSnapshotError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "snapshot io: {e}"),
-            Self::BadMagic => write!(f, "snapshot magic mismatch"),
-            Self::UnsupportedVersion(v) => write!(f, "snapshot version {v} unsupported"),
-            Self::HeaderCrcMismatch => write!(f, "snapshot header crc mismatch"),
-            Self::BodyCrcMismatch => write!(f, "snapshot body crc mismatch"),
-            Self::DimensionMismatch { expected, actual } => {
-                write!(f, "snapshot dim {actual} != expected {expected}")
-            }
-            Self::SeedMismatch { expected, actual } => {
-                write!(f, "snapshot seed {actual:#x} != expected {expected:#x}")
-            }
-            Self::Truncated => write!(f, "snapshot truncated"),
-        }
-    }
 }
 
 impl From<io::Error> for TurboQuantSnapshotError {
@@ -50,8 +39,6 @@ impl From<io::Error> for TurboQuantSnapshotError {
         Self::Io(e)
     }
 }
-
-impl std::error::Error for TurboQuantSnapshotError {}
 
 pub fn write_turboquant_snapshot(
     path: &Path,

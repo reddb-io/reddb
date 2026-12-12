@@ -240,11 +240,7 @@ pub fn analyze_local(
 /// other provider failure.
 pub fn fetch_image_bytes(reference: &str) -> RedDBResult<Vec<u8>> {
     let reference = reference.trim();
-    if reference.is_empty() {
-        return Err(RedDBError::Query(
-            "vision image reference is empty".to_string(),
-        ));
-    }
+    reject_query_if!(reference.is_empty(), "vision image reference is empty");
 
     // The reference is row data: whoever can write the image column
     // chooses what the server fetches. Local paths are therefore off
@@ -256,12 +252,11 @@ pub fn fetch_image_bytes(reference: &str) -> RedDBResult<Vec<u8>> {
         return fetch_http_image(reference);
     }
 
-    if !local_files_allowed() {
-        return Err(RedDBError::Query(format!(
-            "vision image reference '{reference}' names a local file; local image \
+    reject_query_if!(
+        !local_files_allowed(),
+        "vision image reference '{reference}' names a local file; local image \
              paths are disabled unless {LOCAL_FILES_ENV}=1"
-        )));
-    }
+    );
 
     if let Some(rest) = reference.strip_prefix("file://") {
         // Tolerate the `file://localhost/path` authority form.
@@ -303,11 +298,10 @@ fn read_local_image(path: &str) -> RedDBResult<Vec<u8>> {
     file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|err| RedDBError::Internal(format!("read image '{path}': {err}")))?;
-    if bytes.len() as u64 > limit {
-        return Err(RedDBError::Query(format!(
-            "image '{path}' exceeds the {limit}-byte vision limit"
-        )));
-    }
+    reject_query_if!(
+        bytes.len() as u64 > limit,
+        "image '{path}' exceeds the {limit}-byte vision limit"
+    );
     Ok(bytes)
 }
 
@@ -339,11 +333,10 @@ fn fetch_http_image(url: &str) -> RedDBResult<Vec<u8>> {
         .limit(limit + 1)
         .read_to_vec()
         .map_err(|err| RedDBError::Internal(format!("read image body from '{url}': {err}")))?;
-    if bytes.len() as u64 > limit {
-        return Err(RedDBError::Query(format!(
-            "image at '{url}' exceeds the {limit}-byte vision limit"
-        )));
-    }
+    reject_query_if!(
+        bytes.len() as u64 > limit,
+        "image at '{url}' exceeds the {limit}-byte vision limit"
+    );
     Ok(bytes)
 }
 

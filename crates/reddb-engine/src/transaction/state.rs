@@ -16,18 +16,11 @@ use crate::transaction::snapshot::{
 use crate::transaction::IsolationLevel;
 
 /// A requested savepoint is absent from the active transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("savepoint {name} does not exist")]
 pub struct SavepointError {
     pub name: String,
 }
-
-impl std::fmt::Display for SavepointError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "savepoint {} does not exist", self.name)
-    }
-}
-
-impl std::error::Error for SavepointError {}
 
 pub struct RollbackToSavepoint {
     pub savepoint_xid: Xid,

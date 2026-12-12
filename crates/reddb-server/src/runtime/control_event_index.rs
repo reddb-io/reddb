@@ -184,13 +184,12 @@ pub(super) fn try_visit_ordered(
             continue;
         }
         let mut current_key = [0; SECONDARY_KEY_BYTES_MAX];
-        if Projection.project(&entity, &mut current_key)? != Some(length)
-            || current_key[..length] != key[..length]
-        {
-            return Err(RedDBError::Internal(
-                "audit posting does not match its source row".into(),
-            ));
-        }
+        reject_if!(
+            Projection.project(&entity, &mut current_key)? != Some(length)
+                || current_key[..length] != key[..length],
+            Internal,
+            "audit posting does not match its source row"
+        );
         if visit(&entity)? {
             accepted += 1;
         }

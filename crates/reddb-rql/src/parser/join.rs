@@ -219,9 +219,10 @@ impl<'a> Parser<'a> {
         let lateral =
             matches!(self.peek(), Token::Ident(word) if word.eq_ignore_ascii_case("lateral"));
         let (source, table) = if lateral {
-            if !matches!(join_type, JoinType::Cross | JoinType::LeftOuter) {
-                return Err(self.syntax_error("LATERAL requires CROSS JOIN or LEFT JOIN"));
-            }
+            self.reject_syntax_if(
+                !matches!(join_type, JoinType::Cross | JoinType::LeftOuter),
+                "LATERAL requires CROSS JOIN or LEFT JOIN",
+            )?;
             self.advance()?;
             self.expect(Token::LParen)?;
             let inner = self.parse_select_query()?;
@@ -254,9 +255,10 @@ impl<'a> Parser<'a> {
             let QueryExpr::Table(left) = &left else {
                 return Err(self.syntax_error("JOIN USING requires two relations"));
             };
-            if !matches!(join_type, JoinType::Inner) {
-                return Err(self.syntax_error("USING currently requires INNER JOIN"));
-            }
+            self.reject_syntax_if(
+                !matches!(join_type, JoinType::Inner),
+                "USING currently requires INNER JOIN",
+            )?;
             self.expect(Token::LParen)?;
             using_columns = self.parse_ident_list()?;
             self.expect(Token::RParen)?;
@@ -267,9 +269,7 @@ impl<'a> Parser<'a> {
             };
             let mut seen = std::collections::HashSet::new();
             for (index, column) in using_columns.iter().enumerate() {
-                if !seen.insert(column) {
-                    return Err(self.syntax_error("duplicate column in USING"));
-                }
+                self.reject_syntax_if(!seen.insert(column), "duplicate column in USING")?;
                 let left_field = FieldRef::column(left_name, column);
                 let right_field = FieldRef::column(right_name, column);
                 extend_join_filter(&mut on_filter, Filter::IsNotNull(left_field.clone()));
@@ -552,14 +552,10 @@ impl<'a> Parser<'a> {
                 self.expect(Token::By)?;
                 order_by = self.parse_order_by_list()?;
             } else if let Some(parsed_limit) = self.parse_limit_clause()? {
-                if limit.is_some() {
-                    return Err(self.syntax_error("multiple LIMIT or FETCH clauses"));
-                }
+                self.reject_syntax_if(limit.is_some(), "multiple LIMIT or FETCH clauses")?;
                 limit = Some(parsed_limit);
             } else if self.consume(&Token::Offset)? {
-                if offset.is_some() {
-                    return Err(self.syntax_error("multiple OFFSET clauses"));
-                }
+                self.reject_syntax_if(offset.is_some(), "multiple OFFSET clauses")?;
                 offset = Some(self.parse_offset_rows()?);
             } else if self.consume(&Token::Return)? {
                 return_ = self.parse_return_list()?;

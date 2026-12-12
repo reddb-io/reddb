@@ -10,15 +10,12 @@ fn definitions_key(table: &str) -> String {
 impl RedDBRuntime {
     fn check_rls_ddl(&self) -> RedDBResult<()> {
         self.check_write(write_gate::WriteKind::Ddl)?;
-        if self
-            .inner
-            .transaction_state
-            .in_transaction(super::mvcc::current_connection_id())
-        {
-            return Err(RedDBError::Query(
-                "row policy DDL requires autocommit".into(),
-            ));
-        }
+        reject_query_if!(
+            self.inner
+                .transaction_state
+                .in_transaction(super::mvcc::current_connection_id()),
+            "row policy DDL requires autocommit"
+        );
         Ok(())
     }
 
@@ -43,8 +40,7 @@ impl RedDBRuntime {
         table: &str,
         definitions: &BTreeMap<String, String>,
     ) -> RedDBResult<()> {
-        let encoded = ::serde_json::to_string(definitions)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        let encoded = ::serde_json::to_string(definitions).map_err(RedDBError::internal)?;
         let store = self.inner.db.snapshot().store();
         store.try_set_storage_metadata(
             &definitions_key(table),
@@ -73,15 +69,13 @@ impl RedDBRuntime {
         let decoded = decode_definition(&policy.table, &policy.name, sql)?;
         // Native AST callers can edit a parsed statement. A different predicate
         // on disk and in memory would give two different authorization decisions.
-        if decoded.action != policy.action
-            || decoded.role != policy.role
-            || decoded.target_kind != policy.target_kind
-            || decoded.using != policy.using
-        {
-            return Err(RedDBError::Query(
-                "row policy differs from its defining SQL".into(),
-            ));
-        }
+        reject_query_if!(
+            decoded.action != policy.action
+                || decoded.role != policy.role
+                || decoded.target_kind != policy.target_kind
+                || decoded.using != policy.using,
+            "row policy differs from its defining SQL"
+        );
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let mut definitions = self.stored_rls_definitions(&policy.table)?;

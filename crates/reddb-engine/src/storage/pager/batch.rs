@@ -22,16 +22,14 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     pub fn begin_write_batch(&self) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if !self.dwb_enabled || self.batch_active()? {
-            return Err(PagerError::InvalidDatabase(
-                "write batch requires double-write protection and no active batch".into(),
-            ));
-        }
-        if pager_io::requires_dwb_publication(&mut *self.file_lock()?)? {
-            return Err(PagerError::InvalidDatabase(
-                "prepared batches cannot publish guarded DWB authority".into(),
-            ));
-        }
+        invalid_database_if(
+            !self.dwb_enabled || self.batch_active()?,
+            "write batch requires double-write protection and no active batch",
+        )?;
+        invalid_database_if(
+            pager_io::requires_dwb_publication(&mut *self.file_lock()?)?,
+            "prepared batches cannot publish guarded DWB authority",
+        )?;
         self.sync()?;
         *self
             .staged_pages
@@ -46,11 +44,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     pub fn commit_write_batch(&self) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if !self.batch_active()? {
-            return Err(PagerError::InvalidDatabase(
-                "no prepared write batch".into(),
-            ));
-        }
+        invalid_database_if(!self.batch_active()?, "no prepared write batch")?;
         let result = (|| {
             self.flush()?;
             self.wal.flush_page_ownership().map_err(PagerError::Io)?;

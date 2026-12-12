@@ -55,24 +55,15 @@ pub struct AggregateQueryAst {
 
 /// Planning and admission errors. The dispatcher propagates them; a rejected
 /// group must not retry through an unbounded fallback.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {
     /// Aggregate list is empty — at least one expression is required.
+    #[error("aggregate plan has no aggregates")]
     NoAggregates,
     /// The next distinct group would exceed the configured output ceiling.
+    #[error("aggregate group count {current} exceeds limit {limit}")]
     GroupLimitExceeded { limit: usize, current: usize },
     /// Output name collision (duplicate column name in the AST).
+    #[error("duplicate aggregate output name: {0}")]
     DuplicateOutputName(String),
 }
-
-impl std::fmt::Display for PlanError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PlanError::GroupLimitExceeded { limit, current } => write!(f, "aggregate group count {current} exceeds limit {limit}"),
-            PlanError::NoAggregates => write!(f, "aggregate plan has no aggregates"),
-            PlanError::DuplicateOutputName(n) => write!(f, "duplicate aggregate output name: {n}"),
-        }
-    }
-}
-
-impl std::error::Error for PlanError {}

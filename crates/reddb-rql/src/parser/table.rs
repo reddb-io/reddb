@@ -156,20 +156,16 @@ impl<'a> Parser<'a> {
         let mut lower_precedence: Option<(QueryExpr, SqlSetOperator)> = None;
         let mut operators = 0;
         while let Some(operator) = self.select_set_operator() {
-            if !output.order_by.is_empty()
-                || output.limit.is_some()
-                || output.limit_param.is_some()
-                || output.offset.is_some()
-                || output.offset_param.is_some()
-            {
-                return Err(self.syntax_error(
-                    "parenthesize a set-operation operand with ORDER BY or pagination",
-                ));
-            }
+            self.reject_syntax_if(
+                !output.order_by.is_empty()
+                    || output.limit.is_some()
+                    || output.limit_param.is_some()
+                    || output.offset.is_some()
+                    || output.offset_param.is_some(),
+                "parenthesize a set-operation operand with ORDER BY or pagination",
+            )?;
             operators += 1;
-            if operators > MAX_SET_OPERATORS {
-                return Err(self.syntax_error("too many SQL set operators"));
-            }
+            self.reject_syntax_if(operators > MAX_SET_OPERATORS, "too many SQL set operators")?;
             self.advance()?;
             let all = self.consume(&Token::All)?;
             if !all {
@@ -186,9 +182,10 @@ impl<'a> Parser<'a> {
                 self.take_set_output_clauses(&mut right, &mut output)?;
                 right
             };
-            if !matches!(right, QueryExpr::Table(_) | QueryExpr::Join(_)) {
-                return Err(self.syntax_error("set operations require SELECT operands"));
-            }
+            self.reject_syntax_if(
+                !matches!(right, QueryExpr::Table(_) | QueryExpr::Join(_)),
+                "set operations require SELECT operands",
+            )?;
             if matches!(operator, SqlSetOperator::Intersect { .. }) {
                 intersect_term =
                     Self::build_set_query(intersect_term, right, SqlSetOperator::Intersect { all });
@@ -476,9 +473,10 @@ impl<'a> Parser<'a> {
         let mut from_subquery: Option<QueryExpr> = None;
         let table = if has_from {
             if self.consume(&Token::Queue)? {
-                if !distinct_on.is_empty() {
-                    return Err(self.syntax_error("DISTINCT ON is unsupported for queue reads"));
-                }
+                self.reject_syntax_if(
+                    !distinct_on.is_empty(),
+                    "DISTINCT ON is unsupported for queue reads",
+                )?;
                 let queue = self.expect_ident()?;
                 let filter = if self.consume(&Token::Where)? {
                     Some(self.parse_filter()?)
@@ -661,18 +659,18 @@ impl<'a> Parser<'a> {
         };
 
         if self.is_join_keyword() {
-            if !query.distinct_on.is_empty() {
-                return Err(self.syntax_error("DISTINCT ON across JOIN inputs is not supported"));
-            }
+            self.reject_syntax_if(
+                !query.distinct_on.is_empty(),
+                "DISTINCT ON across JOIN inputs is not supported",
+            )?;
             let return_items = std::mem::take(&mut query.select_items);
             let return_ = std::mem::take(&mut query.columns);
             let mut expr = self.parse_join_query(QueryExpr::Table(query))?;
             if let QueryExpr::Join(join) = &mut expr {
-                if !join.group_by.is_empty() && distinct {
-                    return Err(
-                        self.syntax_error("SELECT DISTINCT with GROUP BY on joins is unsupported")
-                    );
-                }
+                self.reject_syntax_if(
+                    !join.group_by.is_empty() && distinct,
+                    "SELECT DISTINCT with GROUP BY on joins is unsupported",
+                )?;
                 join.return_items = return_items;
                 join.return_ = return_;
             }
@@ -816,14 +814,12 @@ impl<'a> Parser<'a> {
                             "ORDER BY position {position} is not in the select list"
                         )));
                     };
-                    if items
-                        .iter()
-                        .any(|item| matches!(item, SelectItem::Wildcard))
-                    {
-                        return Err(
-                            self.syntax_error("ORDER BY position with SELECT * is unsupported")
-                        );
-                    }
+                    self.reject_syntax_if(
+                        items
+                            .iter()
+                            .any(|item| matches!(item, SelectItem::Wildcard)),
+                        "ORDER BY position with SELECT * is unsupported",
+                    )?;
                     Some(item)
                 }
                 (None, FieldRef::TableColumn { table, column })
@@ -934,16 +930,14 @@ impl<'a> Parser<'a> {
         allow_bare_alias: bool,
     ) -> Result<(SelectItem, Projection), ParseError> {
         let expr = self.parse_expr()?;
-        if contains_nested_aggregate(&expr)
-            && !is_plain_aggregate_expr(&expr)
-            && !is_computed_array_aggregate(&expr)
-            && !conditional_max_condition(&expr)
-                .is_some_and(|condition| !contains_nested_aggregate(condition))
-        {
-            return Err(
-                self.syntax_error("aggregate function is not valid inside another expression")
-            );
-        }
+        self.reject_syntax_if(
+            contains_nested_aggregate(&expr)
+                && !is_plain_aggregate_expr(&expr)
+                && !is_computed_array_aggregate(&expr)
+                && !conditional_max_condition(&expr)
+                    .is_some_and(|condition| !contains_nested_aggregate(condition)),
+            "aggregate function is not valid inside another expression",
+        )?;
         let alias = if self.consume(&Token::As)?
             || (allow_bare_alias
                 && matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_))
@@ -1221,9 +1215,7 @@ impl<'a> Parser<'a> {
             }
             "SNAPSHOT" => {
                 let value = self.parse_integer()?;
-                if value < 0 {
-                    return Err(self.syntax_error("AS OF SNAPSHOT requires non-negative xid"));
-                }
+                self.reject_syntax_if(value < 0, "AS OF SNAPSHOT requires non-negative xid")?;
                 Ok(AsOfClause::Snapshot(value as u64))
             }
             other => Err(ParseError::expected(
@@ -1316,9 +1308,10 @@ impl<'a> Parser<'a> {
         const MAX_CUBE_UNITS: usize = 12;
         const MAX_EXPANDED_KEYS: usize = 24_576;
         const MAX_EXPANDED_SOURCE_BYTES: usize = 4 * 1024 * 1024;
-        if cube && units.len() > MAX_CUBE_UNITS {
-            return Err(self.syntax_error("CUBE is limited to 12 elements"));
-        }
+        self.reject_syntax_if(
+            cube && units.len() > MAX_CUBE_UNITS,
+            "CUBE is limited to 12 elements",
+        )?;
         let grouping_sets = if cube {
             1 << units.len()
         } else {
@@ -1334,11 +1327,11 @@ impl<'a> Parser<'a> {
                 .map(|(unit, copies)| unit.len().saturating_mul(copies))
                 .fold(0usize, usize::saturating_add)
         };
-        if expanded_keys > MAX_EXPANDED_KEYS
-            || source_bytes.saturating_mul(grouping_sets) > MAX_EXPANDED_SOURCE_BYTES
-        {
-            return Err(self.syntax_error("ROLLUP or CUBE expands to too many grouping keys"));
-        }
+        self.reject_syntax_if(
+            expanded_keys > MAX_EXPANDED_KEYS
+                || source_bytes.saturating_mul(grouping_sets) > MAX_EXPANDED_SOURCE_BYTES,
+            "ROLLUP or CUBE expands to too many grouping keys",
+        )?;
         let sets = if cube {
             (0..grouping_sets)
                 .rev()

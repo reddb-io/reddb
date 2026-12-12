@@ -674,7 +674,7 @@ impl RedDBRuntime {
         );
         store
             .insert_auto("red.config", entity)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         Ok(())
     }
 
@@ -708,18 +708,18 @@ impl RedDBRuntime {
     fn drop_probabilistic_catalog_entry(&self, name: &str) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         if store.get_collection(name).is_some() {
-            store
-                .drop_collection(name)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            store.drop_collection(name).map_err(RedDBError::internal)?;
         }
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .remove_collection_contract(name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         self.invalidate_result_cache();
         Ok(())
     }
@@ -740,7 +740,8 @@ impl RedDBRuntime {
 
         let Some(actual_model) = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .collection_contract(&query.table)
             .map(|contract| contract.declared_model)
         else {
@@ -762,10 +763,8 @@ impl RedDBRuntime {
         );
         if read_projections.is_empty() {
             return if is_probabilistic_model {
-                Err(RedDBError::Query(format!(
-                    "probabilistic collection '{}' supports SELECT CARDINALITY, FREQ(...), or CONTAINS(...) read forms",
-                    query.table
-                )))
+                Err(query_error!("probabilistic collection '{}' supports SELECT CARDINALITY, FREQ(...), or CONTAINS(...) read forms",
+                    query.table))
             } else {
                 Ok(None)
             };
@@ -785,7 +784,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         cmd: &ProbabilisticCommand,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         // Mixed read/write surface: count/info/check are read-side and
         // must remain available on read-only replicas; create/add/
         // merge/delete/drop are mutations and must go through the gate.
@@ -837,7 +836,7 @@ impl RedDBRuntime {
         name: &str,
         if_exists: bool,
         persist_legacy: bool,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let mut guard = map.write();
         if guard.remove(name).is_none() {
             if if_exists {
@@ -877,7 +876,7 @@ impl RedDBRuntime {
         build: impl FnOnce() -> RedDBResult<T>,
         to_bytes: impl FnOnce(&T) -> Vec<u8>,
         created_msg: String,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let mut guard = map.write();
         if guard.contains_key(name) {
             return if if_not_exists {
@@ -920,7 +919,7 @@ impl RedDBRuntime {
         cmd: &ProbabilisticCommand,
         state: &super::probabilistic_store::ProbabilisticStore,
         persist_legacy: bool,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let not_found = |label: &str, name: &str| {
             RedDBError::NotFound(format!("{label} '{name}' not found"))
         };
@@ -1298,15 +1297,14 @@ fn validate_probabilistic_read_model(
             ProbabilisticReadProjection::Freq { .. } => crate::catalog::CollectionModel::Sketch,
             ProbabilisticReadProjection::Contains { .. } => crate::catalog::CollectionModel::Filter,
         };
-        if actual_model != expected_model {
-            return Err(RedDBError::Query(format!(
-                "{} is only supported for {} collections; '{}' is {}",
-                probabilistic_projection_form(projection),
-                crate::runtime::ddl::polymorphic_resolver::model_name(expected_model),
-                collection,
-                crate::runtime::ddl::polymorphic_resolver::model_name(actual_model)
-            )));
-        }
+        reject_query_if!(
+            actual_model != expected_model,
+            "{} is only supported for {} collections; '{}' is {}",
+            probabilistic_projection_form(projection),
+            crate::runtime::ddl::polymorphic_resolver::model_name(expected_model),
+            collection,
+            crate::runtime::ddl::polymorphic_resolver::model_name(actual_model)
+        );
     }
     Ok(())
 }
@@ -1399,11 +1397,10 @@ fn projection_function(projection: &Projection) -> Option<(&str, &[Projection])>
 }
 
 fn projection_single_text_arg(function: &str, args: &[Projection]) -> RedDBResult<String> {
-    if args.len() != 1 {
-        return Err(RedDBError::Query(format!(
-            "{function}(...) expects exactly one string literal"
-        )));
-    }
+    reject_query_if!(
+        args.len() != 1,
+        "{function}(...) expects exactly one string literal"
+    );
     match &args[0] {
         Projection::Column(column) => column
             .strip_prefix("LIT:")
@@ -1411,9 +1408,9 @@ fn projection_single_text_arg(function: &str, args: &[Projection]) -> RedDBResul
             .ok_or_else(|| {
                 RedDBError::Query(format!("{function}(...) expects a string literal argument"))
             }),
-        _ => Err(RedDBError::Query(format!(
+        _ => Err(query_error!(
             "{function}(...) expects a string literal argument"
-        ))),
+        )),
     }
 }
 

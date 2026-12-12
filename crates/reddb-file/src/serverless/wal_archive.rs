@@ -387,9 +387,7 @@ pub fn serverless_sha256_hex(bytes: &[u8]) -> String {
 }
 
 pub fn parse_serverless_sha256_hex(raw: &str) -> RdbFileResult<[u8; 32]> {
-    if raw.len() != 64 {
-        return Err(invalid("sha256 digest must be 64 hex characters"));
-    }
+    invalid_if!(raw.len() != 64, "sha256 digest must be 64 hex characters");
     let mut out = [0u8; 32];
     hex::decode_to_slice(raw, &mut out).map_err(|_| invalid("sha256 digest is not hex"))?;
     Ok(out)
@@ -426,15 +424,13 @@ pub(super) fn decode_generation_ref(
             start_lsn: json_req_u64(entry, "start_lsn")?,
         });
     }
-    if wal_epochs.is_empty() {
-        return Err(invalid("wal_epochs must not be empty"));
-    }
-    if wal_epochs
-        .windows(2)
-        .any(|p| p[1].epoch <= p[0].epoch || p[1].start_lsn < p[0].start_lsn)
-    {
-        return Err(invalid("wal_epochs must increase monotonically"));
-    }
+    invalid_if!(wal_epochs.is_empty(), "wal_epochs must not be empty");
+    invalid_if!(
+        wal_epochs
+            .windows(2)
+            .any(|p| p[1].epoch <= p[0].epoch || p[1].start_lsn < p[0].start_lsn),
+        "wal_epochs must increase monotonically"
+    );
     Ok(ServerlessGenerationRef {
         manifest_key: json_req_str(object, "generation_manifest_key")?,
         wal_lsn: json_req_u64(object, "generation_wal_lsn")?,

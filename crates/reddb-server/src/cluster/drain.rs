@@ -283,51 +283,32 @@ pub fn run_drain(
 
 /// Why a membership removal was refused. Every variant leaves both catalogs
 /// untouched — a planned removal fails closed while any dependency remains.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RemovalRejection {
     /// The node is not a member of this cluster.
+    #[error("{member} is not a cluster member")]
     NotAMember { member: NodeIdentity },
     /// The member has not been marked draining. Planned removal must mark a member
     /// [`Draining`](super::membership::MemberState::Draining) first (use
     /// [`MembershipCatalog::begin_drain`]); force-remove is the path for a member
     /// that was never drained.
+    #[error("{member} must be marked draining before planned removal")]
     NotDraining { member: NodeIdentity },
     /// The member still owns these ranges — removing it would orphan their write
     /// authority. Drain must hand them off first.
+    #[error("{member} cannot be removed: still owns {} range(s)", ranges.len())]
     StillOwnsRanges {
         member: NodeIdentity,
         ranges: Vec<(CollectionId, RangeId)>,
     },
     /// The member still holds replica copies of these ranges — removing it would
     /// drop required copies. Drain must evacuate them first.
+    #[error("{member} cannot be removed: still replicates {} range(s)", ranges.len())]
     StillReplicaFor {
         member: NodeIdentity,
         ranges: Vec<(CollectionId, RangeId)>,
     },
 }
-
-impl std::fmt::Display for RemovalRejection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotAMember { member } => write!(f, "{member} is not a cluster member"),
-            Self::NotDraining { member } => {
-                write!(f, "{member} must be marked draining before planned removal")
-            }
-            Self::StillOwnsRanges { member, ranges } => write!(
-                f,
-                "{member} cannot be removed: still owns {} range(s)",
-                ranges.len()
-            ),
-            Self::StillReplicaFor { member, ranges } => write!(
-                f,
-                "{member} cannot be removed: still replicates {} range(s)",
-                ranges.len()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for RemovalRejection {}
 
 /// Finish a planned drain by removing the member from the catalog — but only if
 /// it is a draining member that no longer owns or replicates any range. Refuses
@@ -399,22 +380,13 @@ impl ForceCapability {
 }
 
 /// Why a [`ForceRemoveOrder`] could not be built.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ForceRemoveOrderError {
     /// ADR 0037 requires an *explicit operator reason*; a blank reason is refused
     /// so the audit trail can never record an unexplained forced removal.
+    #[error("a forced removal requires an explicit operator reason")]
     EmptyReason,
 }
-
-impl std::fmt::Display for ForceRemoveOrderError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::EmptyReason => write!(f, "a forced removal requires an explicit operator reason"),
-        }
-    }
-}
-
-impl std::error::Error for ForceRemoveOrderError {}
 
 /// A fully authorized order to force-remove a dead/unrecoverable member: the
 /// administrative capability, the target member, and the explicit operator
@@ -444,16 +416,10 @@ impl ForceRemoveOrder {
         })
     }
 
-    pub fn member(&self) -> &NodeIdentity {
-        &self.member
-    }
-
-    pub fn reason(&self) -> &str {
-        &self.reason
-    }
-
-    pub fn capability(&self) -> &ForceCapability {
-        &self.capability
+    accessors! {
+        member: &NodeIdentity,
+        reason: &str,
+        capability: &ForceCapability,
     }
 }
 

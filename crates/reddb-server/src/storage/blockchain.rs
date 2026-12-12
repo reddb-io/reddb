@@ -43,26 +43,17 @@ pub struct ChainTip {
 }
 
 /// Operational errors surfaced by the blockchain engine path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BlockchainError {
     /// Client submitted a `prev_hash` that no longer matches the current tip
     /// (someone else appended first). Surface as HTTP 409.
+    #[error("BlockchainConflictRetry")]
     ConflictRetry { expected: [u8; 32], got: [u8; 32] },
     /// Caller attempted UPDATE or DELETE on a `KIND blockchain` collection.
     /// Surface as HTTP 409 (`BlockchainCollectionImmutable`).
+    #[error("BlockchainCollectionImmutable")]
     Immutable,
 }
-
-impl std::fmt::Display for BlockchainError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ConflictRetry { .. } => f.write_str("BlockchainConflictRetry"),
-            Self::Immutable => f.write_str("BlockchainCollectionImmutable"),
-        }
-    }
-}
-
-impl std::error::Error for BlockchainError {}
 
 /// Result of walking a chain end-to-end. `Inconsistent` reports the FIRST
 /// block whose stored fields disagree with a recomputed hash; the chain is

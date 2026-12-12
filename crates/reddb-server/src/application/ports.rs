@@ -35,7 +35,7 @@ use crate::runtime::{
     RuntimeGraphHitsResult, RuntimeGraphNeighborhoodResult, RuntimeGraphPathAlgorithm,
     RuntimeGraphPathResult, RuntimeGraphProjection, RuntimeGraphPropertiesResult,
     RuntimeGraphTopologicalSortResult, RuntimeGraphTraversalResult, RuntimeGraphTraversalStrategy,
-    RuntimeQueryResult,
+    CommandResult, RuntimeQueryResult,
 };
 use crate::storage::engine::PhysicalFileHeader;
 use crate::storage::unified::devx::{
@@ -131,20 +131,20 @@ pub trait RuntimeEntityPort {
 }
 
 pub trait RuntimeSchemaPort {
-    fn create_table(&self, input: CreateTableInput) -> RedDBResult<RuntimeQueryResult>;
-    fn drop_table(&self, input: DropTableInput) -> RedDBResult<RuntimeQueryResult>;
-    fn create_timeseries(&self, input: CreateTimeSeriesInput) -> RedDBResult<RuntimeQueryResult>;
-    fn drop_timeseries(&self, input: DropTimeSeriesInput) -> RedDBResult<RuntimeQueryResult>;
+    fn create_table(&self, input: CreateTableInput) -> CommandResult;
+    fn drop_table(&self, input: DropTableInput) -> CommandResult;
+    fn create_timeseries(&self, input: CreateTimeSeriesInput) -> CommandResult;
+    fn drop_timeseries(&self, input: DropTimeSeriesInput) -> CommandResult;
 }
 
 pub trait RuntimeTreePort {
-    fn create_tree(&self, input: CreateTreeInput) -> RedDBResult<RuntimeQueryResult>;
-    fn drop_tree(&self, input: DropTreeInput) -> RedDBResult<RuntimeQueryResult>;
-    fn insert_tree_node(&self, input: InsertTreeNodeInput) -> RedDBResult<RuntimeQueryResult>;
-    fn move_tree_node(&self, input: MoveTreeNodeInput) -> RedDBResult<RuntimeQueryResult>;
-    fn delete_tree_node(&self, input: DeleteTreeNodeInput) -> RedDBResult<RuntimeQueryResult>;
-    fn validate_tree(&self, input: ValidateTreeInput) -> RedDBResult<RuntimeQueryResult>;
-    fn rebalance_tree(&self, input: RebalanceTreeInput) -> RedDBResult<RuntimeQueryResult>;
+    fn create_tree(&self, input: CreateTreeInput) -> CommandResult;
+    fn drop_tree(&self, input: DropTreeInput) -> CommandResult;
+    fn insert_tree_node(&self, input: InsertTreeNodeInput) -> CommandResult;
+    fn move_tree_node(&self, input: MoveTreeNodeInput) -> CommandResult;
+    fn delete_tree_node(&self, input: DeleteTreeNodeInput) -> CommandResult;
+    fn validate_tree(&self, input: ValidateTreeInput) -> CommandResult;
+    fn rebalance_tree(&self, input: RebalanceTreeInput) -> CommandResult;
 }
 
 pub trait RuntimeAdminPort {
@@ -559,15 +559,15 @@ ctx_port_trait! {
 /// Stub methods — full implementations land in subsequent slices.
 pub trait RuntimeMigrationPort {
     /// Register a new migration definition (status = pending).
-    fn migration_create(&self, input: MigrationCreateInput) -> RedDBResult<RuntimeQueryResult>;
+    fn migration_create(&self, input: MigrationCreateInput) -> CommandResult;
     /// Apply a named migration (or `*` for all pending).
-    fn migration_apply(&self, name: &str) -> RedDBResult<RuntimeQueryResult>;
+    fn migration_apply(&self, name: &str) -> CommandResult;
     /// Roll back an applied migration.
-    fn migration_rollback(&self, name: &str) -> RedDBResult<RuntimeQueryResult>;
+    fn migration_rollback(&self, name: &str) -> CommandResult;
     /// Explain a migration without executing it.
-    fn migration_explain(&self, name: &str) -> RedDBResult<RuntimeQueryResult>;
+    fn migration_explain(&self, name: &str) -> CommandResult;
     /// List migrations, optionally filtered by status.
-    fn migration_list(&self, status: Option<&str>) -> RedDBResult<RuntimeQueryResult>;
+    fn migration_list(&self, status: Option<&str>) -> CommandResult;
 }
 
 /// Minimal input type for `migration_create`. Expanded in later slices.

@@ -20,43 +20,25 @@ use super::persist::{key, ns, MlPersistence};
 use crate::json::{Map, Value as JsonValue};
 
 /// Error surface for registry operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ModelRegistryError {
     /// The model name is not registered.
+    #[error("unknown model '{0}'")]
     UnknownModel(String),
     /// The (model, version) pair is not registered.
+    #[error("unknown version {version} for model '{model}'")]
     UnknownVersion { model: String, version: u32 },
     /// `USE VERSION` pointed at an archived version.
+    #[error("version {version} of model '{model}' is archived; unarchive before use")]
     VersionArchived { model: String, version: u32 },
     /// Internal mutex poisoned — should not happen in practice, but
     /// the surface needs a variant because we never panic on poison.
+    #[error("ml registry lock poisoned")]
     LockPoisoned,
     /// Wrapped error from the persistence backend.
+    #[error("ml registry backend: {0}")]
     Backend(String),
 }
-
-impl std::fmt::Display for ModelRegistryError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ModelRegistryError::UnknownModel(name) => {
-                write!(f, "unknown model '{name}'")
-            }
-            ModelRegistryError::UnknownVersion { model, version } => {
-                write!(f, "unknown version {version} for model '{model}'")
-            }
-            ModelRegistryError::VersionArchived { model, version } => {
-                write!(
-                    f,
-                    "version {version} of model '{model}' is archived; unarchive before use"
-                )
-            }
-            ModelRegistryError::LockPoisoned => write!(f, "ml registry lock poisoned"),
-            ModelRegistryError::Backend(msg) => write!(f, "ml registry backend: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for ModelRegistryError {}
 
 impl<T> From<PoisonError<T>> for ModelRegistryError {
     fn from(_: PoisonError<T>) -> Self {

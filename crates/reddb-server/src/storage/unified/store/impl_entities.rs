@@ -18,7 +18,7 @@ impl UnifiedStore {
         collection: &str,
         entity: UnifiedEntity,
         metadata: Metadata,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         assert!(matches!(entity.data, EntityData::Row(_)));
         let manager = self
             .get_collection(collection)
@@ -39,7 +39,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         entities: &[UnifiedEntity],
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         self.persist_entities_impl(collection, entities, /* skip_btree= */ false)
     }
 
@@ -50,7 +50,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         entities: &[&UnifiedEntity],
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         self.persist_entity_refs_impl(collection, entities, /* skip_btree= */ false)
     }
 
@@ -60,7 +60,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         entities: &[&UnifiedEntity],
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         self.persist_entity_refs_impl(collection, entities, /* skip_btree= */ true)
     }
 
@@ -69,7 +69,7 @@ impl UnifiedStore {
         collection: &str,
         entities: &[&UnifiedEntity],
         skip_btree: bool,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let collection = Self::canonical_collection(collection);
         let skip_btree = skip_btree || self.immutable_paged_base()?;
         if entities.is_empty() {
@@ -152,7 +152,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         entities: &[UnifiedEntity],
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         self.persist_entities_impl(collection, entities, /* skip_btree= */ true)
     }
 
@@ -161,7 +161,7 @@ impl UnifiedStore {
         collection: &str,
         entities: &[UnifiedEntity],
         skip_btree: bool,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let collection = Self::canonical_collection(collection);
         let skip_btree = skip_btree || self.immutable_paged_base()?;
         if entities.is_empty() {
@@ -262,7 +262,7 @@ impl UnifiedStore {
         stamp: u64,
         branch_epoch: Option<u64>,
         entity_ids: &[EntityId],
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let collection = Self::canonical_collection(collection);
         if entity_ids.is_empty() {
             return Ok(());
@@ -320,7 +320,7 @@ impl UnifiedStore {
             .lookup_graph_nodes_by_label_in(collection, label)
     }
 
-    pub fn create_collection(&self, name: impl Into<String>) -> Result<(), StoreError> {
+    pub fn create_collection(&self, name: impl Into<String>) -> StoreResult<()> {
         let name = reddb_engine::storage::system_collection_names::canonical_owned(name.into());
         // Serialize collection identity changes with catalog/WAL publication.
         let _publication = self.vault_publication_lock.lock();
@@ -390,7 +390,7 @@ impl UnifiedStore {
         &self,
         prefix: &str,
         json: &crate::serde_json::Value,
-    ) -> Result<usize, StoreError> {
+    ) -> StoreResult<usize> {
         super::config_keys::validate_config_key(prefix)?;
         self.try_set_key_value_tree("red.config", prefix, json, None)
     }
@@ -400,17 +400,13 @@ impl UnifiedStore {
         &self,
         key: &str,
         value: &crate::serde_json::Value,
-    ) -> Result<usize, StoreError> {
+    ) -> StoreResult<usize> {
         self.try_set_key_value_tree("red.storage.metadata", key, value, None)
     }
 
     /// A reserved SQL identity range is a control write. Its values are
     /// consumed even if the statement inserting them is rolled back.
-    pub(crate) fn publish_sql_identity_current(
-        &self,
-        key: &str,
-        last: i64,
-    ) -> Result<(), StoreError> {
+    pub(crate) fn publish_sql_identity_current(&self, key: &str, last: i64) -> StoreResult<()> {
         self.publish_storage_metadata_and_rows(
             key,
             &crate::serde_json::Value::String(last.to_string()),
@@ -423,7 +419,7 @@ impl UnifiedStore {
         key: &str,
         metadata: &crate::serde_json::Value,
         mut rows: RowPublication,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let _publication = self.vault_publication_lock.lock();
         self.try_set_key_value_tree("red.storage.metadata", key, metadata, Some(&mut rows))?;
         self.publish_control_rows(rows, DeferredStoreWalActions::default())
@@ -433,14 +429,14 @@ impl UnifiedStore {
         &self,
         key: &str,
         value: &crate::serde_json::Value,
-    ) -> Result<usize, StoreError> {
+    ) -> StoreResult<usize> {
         self.try_set_key_value_tree("red.storage.forks", key, value, None)
     }
 
     pub(crate) fn try_get_fork_metadata(
         &self,
         key: &str,
-    ) -> Result<Option<reddb_types::Value>, StoreError> {
+    ) -> StoreResult<Option<reddb_types::Value>> {
         self.try_get_key_value("red.storage.forks", key)
     }
 
@@ -449,7 +445,7 @@ impl UnifiedStore {
         &self,
         manifest: Option<(&str, &crate::serde_json::Value)>,
         config: &crate::serde_json::Value,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         self.publish_replica_control_with_wal(manifest, config, DeferredStoreWalActions::default())
     }
 
@@ -458,7 +454,7 @@ impl UnifiedStore {
         manifest: Option<(&str, &crate::serde_json::Value)>,
         config: &crate::serde_json::Value,
         replay_wal: DeferredStoreWalActions,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let _publication = self.vault_publication_lock.lock();
         let mut rows = RowPublication::default();
         if let Some((key, value)) = manifest {
@@ -474,7 +470,7 @@ impl UnifiedStore {
         prefix: &str,
         json: &crate::serde_json::Value,
         mut publication: Option<&mut RowPublication>,
-    ) -> Result<usize, StoreError> {
+    ) -> StoreResult<usize> {
         let _publication = self.vault_publication_lock.lock();
         let mut pairs = Vec::new();
         flatten_config_json(prefix, json, &mut pairs);
@@ -578,7 +574,7 @@ impl UnifiedStore {
         self.try_get_config(key).ok().flatten()
     }
 
-    pub fn try_get_config(&self, key: &str) -> Result<Option<reddb_types::Value>, StoreError> {
+    pub fn try_get_config(&self, key: &str) -> StoreResult<Option<reddb_types::Value>> {
         super::config_keys::validate_config_key(key)?;
         // These keys can be staged together before their durable publication.
         let _progress = matches!(
@@ -619,18 +615,12 @@ impl UnifiedStore {
         Ok(value)
     }
 
-    pub(crate) fn try_get_config_entity(
-        &self,
-        key: &str,
-    ) -> Result<Option<UnifiedEntity>, StoreError> {
+    pub(crate) fn try_get_config_entity(&self, key: &str) -> StoreResult<Option<UnifiedEntity>> {
         super::config_keys::validate_config_key(key)?;
         self.try_get_key_value_entity("red.config", key)
     }
 
-    pub fn try_get_storage_metadata(
-        &self,
-        key: &str,
-    ) -> Result<Option<reddb_types::Value>, StoreError> {
+    pub fn try_get_storage_metadata(&self, key: &str) -> StoreResult<Option<reddb_types::Value>> {
         self.try_get_key_value("red.storage.metadata", key)
     }
 
@@ -638,7 +628,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         key: &str,
-    ) -> Result<Option<reddb_types::Value>, StoreError> {
+    ) -> StoreResult<Option<reddb_types::Value>> {
         Ok(self
             .try_get_key_value_entity(collection, key)?
             .and_then(|entity| {
@@ -654,7 +644,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         key: &str,
-    ) -> Result<Option<UnifiedEntity>, StoreError> {
+    ) -> StoreResult<Option<UnifiedEntity>> {
         let Some(manager) = self.get_collection(collection) else {
             return Ok(None);
         };
@@ -687,7 +677,7 @@ impl UnifiedStore {
 
     /// Persist single-file contracts through the same commit fence as rows.
     /// Memory-only stores retain the same auxiliary snapshot behavior.
-    pub(crate) fn persist_aux_metadata(&self, bytes: Vec<u8>) -> Result<(), StoreError> {
+    pub(crate) fn persist_aux_metadata(&self, bytes: Vec<u8>) -> StoreResult<()> {
         let bytes = reddb_engine::catalog::codec::canonicalize_collection_contract_blob(&bytes)
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
         let _publication = self.vault_publication_lock.lock();
@@ -702,7 +692,7 @@ impl UnifiedStore {
         &self,
         bytes: Vec<u8>,
         rows: RowPublication,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let bytes = reddb_engine::catalog::codec::canonicalize_collection_contract_blob(&bytes)
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
         let _publication = self.vault_publication_lock.lock();
@@ -726,7 +716,7 @@ impl UnifiedStore {
     }
 
     /// Drop a collection
-    pub fn drop_collection(&self, name: &str) -> Result<(), StoreError> {
+    pub fn drop_collection(&self, name: &str) -> StoreResult<()> {
         let name = Self::canonical_collection(name);
         let _vault_guard = self.vault_publication_lock.lock();
         let manager = {
@@ -787,7 +777,7 @@ impl UnifiedStore {
     }
 
     /// Insert an entity into a collection
-    pub fn insert(&self, collection: &str, entity: UnifiedEntity) -> Result<EntityId, StoreError> {
+    pub fn insert(&self, collection: &str, entity: UnifiedEntity) -> StoreResult<EntityId> {
         let collection = Self::canonical_collection(collection);
         super::config_keys::validate_config_entity(collection, &entity)?;
         let manager = self
@@ -897,7 +887,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         mut entities: Vec<UnifiedEntity>,
-    ) -> Result<Vec<EntityId>, StoreError> {
+    ) -> StoreResult<Vec<EntityId>> {
         let collection = Self::canonical_collection(collection);
         for entity in &mut entities {
             entity.canonicalize_system_collection_names();
@@ -1172,11 +1162,7 @@ impl UnifiedStore {
     }
 
     /// Insert an entity, creating collection if needed
-    pub fn insert_auto(
-        &self,
-        collection: &str,
-        entity: UnifiedEntity,
-    ) -> Result<EntityId, StoreError> {
+    pub fn insert_auto(&self, collection: &str, entity: UnifiedEntity) -> StoreResult<EntityId> {
         let (id, mut pending) = self.insert_auto_enqueued(collection, entity)?;
         if let Some((mut wal_pending, actions, unversioned_before)) = pending.take() {
             if let Err(error) = self.complete_grouped_actions(&mut wal_pending, &actions) {
@@ -1395,7 +1381,7 @@ impl UnifiedStore {
         collection: &str,
         id: EntityId,
         limit_bytes: usize,
-    ) -> Result<Option<UnifiedEntity>, StoreError> {
+    ) -> StoreResult<Option<UnifiedEntity>> {
         let Some(manager) = self.get_collection(collection) else {
             return Ok(None);
         };
@@ -1464,7 +1450,7 @@ impl UnifiedStore {
         collection: &str,
         logical_id: EntityId,
         mut visit: impl FnMut(&UnifiedEntity) -> bool,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let Some(manager) = self.get_collection(collection) else {
             return Ok(());
         };
@@ -1504,7 +1490,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         logical_id: EntityId,
-    ) -> Result<Option<UnifiedEntity>, StoreError> {
+    ) -> StoreResult<Option<UnifiedEntity>> {
         let vcs_never_used = self
             .get_collection(crate::application::vcs_collections::SETTINGS)
             .is_none_or(|settings| settings.identity_counters().0 <= 1);
@@ -1530,7 +1516,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         logical_id: EntityId,
-    ) -> Result<Option<UnifiedEntity>, StoreError> {
+    ) -> StoreResult<Option<UnifiedEntity>> {
         let Some(manager) = self.get_collection(collection) else {
             return Ok(None);
         };
@@ -1561,7 +1547,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         cutoff_xid: u64,
-    ) -> Result<MvccVacuumStats, StoreError> {
+    ) -> StoreResult<MvccVacuumStats> {
         self.vacuum_mvcc_history_inner(collection, cutoff_xid, false)
     }
 
@@ -1574,7 +1560,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         cutoff_xid: u64,
-    ) -> Result<MvccVacuumStats, StoreError> {
+    ) -> StoreResult<MvccVacuumStats> {
         self.vacuum_mvcc_history_inner(collection, cutoff_xid, self.pager.is_some())
     }
 
@@ -1583,7 +1569,7 @@ impl UnifiedStore {
         collection: &str,
         cutoff_xid: u64,
         defer_paged_btree_rebuild: bool,
-    ) -> Result<MvccVacuumStats, StoreError> {
+    ) -> StoreResult<MvccVacuumStats> {
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
@@ -1647,7 +1633,7 @@ impl UnifiedStore {
         old_version: UnifiedEntity,
         new_version: UnifiedEntity,
         metadata: Option<&Metadata>,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         if let Some((mut pending, actions)) = self.install_versioned_table_row_update_enqueued(
             collection,
             old_version,
@@ -1669,7 +1655,7 @@ impl UnifiedStore {
         old_version: UnifiedEntity,
         mut new_version: UnifiedEntity,
         metadata: Option<&Metadata>,
-    ) -> Result<Option<(super::commit::PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError>
+    ) -> StoreResult<Option<(super::commit::PendingResultCacheAppend, Vec<StoreWalAction>)>>
     {
         super::config_keys::validate_config_entity(collection, &new_version)?;
         let manager = self
@@ -1776,7 +1762,7 @@ impl UnifiedStore {
         collection: &str,
         ids: &[EntityId],
         read_bytes_max: usize,
-    ) -> Result<Vec<Option<UnifiedEntity>>, StoreError> {
+    ) -> StoreResult<Vec<Option<UnifiedEntity>>> {
         match self.get_collection(collection) {
             Some(manager) => manager.try_get_many(ids, read_bytes_max),
             None => Ok(vec![None; ids.len()]),
@@ -1803,7 +1789,7 @@ impl UnifiedStore {
     }
 
     /// Delete an entity
-    pub fn delete(&self, collection: &str, id: EntityId) -> Result<bool, StoreError> {
+    pub fn delete(&self, collection: &str, id: EntityId) -> StoreResult<bool> {
         let collection = Self::canonical_collection(collection);
         let publication = self.vault_publication_lock.lock();
         // Invalidate entity cache (read-lock probe; no write lock when cold).
@@ -1852,11 +1838,7 @@ impl UnifiedStore {
         Ok(true)
     }
 
-    pub fn delete_batch(
-        &self,
-        collection: &str,
-        ids: &[EntityId],
-    ) -> Result<Vec<EntityId>, StoreError> {
+    pub fn delete_batch(&self, collection: &str, ids: &[EntityId]) -> StoreResult<Vec<EntityId>> {
         self.delete_batch_waiting(collection, ids, None)
     }
 
@@ -1867,7 +1849,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         ids: &[EntityId],
-    ) -> Result<Vec<EntityId>, StoreError> {
+    ) -> StoreResult<Vec<EntityId>> {
         self.delete_batch_waiting(
             collection,
             ids,
@@ -1880,7 +1862,7 @@ impl UnifiedStore {
         collection: &str,
         ids: &[EntityId],
         between_walks: Option<std::time::Duration>,
-    ) -> Result<Vec<EntityId>, StoreError> {
+    ) -> StoreResult<Vec<EntityId>> {
         self.delete_batch_inner(collection, ids, between_walks, false)
     }
 
@@ -1888,7 +1870,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         ids: &[EntityId],
-    ) -> Result<Vec<EntityId>, StoreError> {
+    ) -> StoreResult<Vec<EntityId>> {
         self.delete_batch_inner(collection, ids, None, true)
     }
 
@@ -1898,7 +1880,7 @@ impl UnifiedStore {
         ids: &[EntityId],
         between_walks: Option<std::time::Duration>,
         defer_paged_btree_rebuild: bool,
-    ) -> Result<Vec<EntityId>, StoreError> {
+    ) -> StoreResult<Vec<EntityId>> {
         let collection = Self::canonical_collection(collection);
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -2043,7 +2025,7 @@ impl UnifiedStore {
         collection: &str,
         id: EntityId,
         metadata: Metadata,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
@@ -2066,7 +2048,7 @@ impl UnifiedStore {
         collection: &str,
         id: EntityId,
         limit_bytes: usize,
-    ) -> Result<Option<Metadata>, StoreError> {
+    ) -> StoreResult<Option<Metadata>> {
         let Some(manager) = self.get_collection(collection) else {
             return Ok(None);
         };
@@ -2082,7 +2064,7 @@ impl UnifiedStore {
         target_id: EntityId,
         ref_type: RefType,
         weight: f32,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let source_collection = Self::canonical_collection(source_collection);
         let target_collection = Self::canonical_collection(target_collection);
         let registry_dirty = self.resident.add_cross_ref_in_memory(
@@ -2181,16 +2163,16 @@ impl UnifiedStore {
         &self,
         entity: &UnifiedEntity,
         collection: &str,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         self.resident.index_cross_refs(entity, collection)
     }
 
     /// Remove cross-references for an entity
-    pub(crate) fn unindex_cross_refs(&self, id: EntityId) -> Result<(), StoreError> {
+    pub(crate) fn unindex_cross_refs(&self, id: EntityId) -> StoreResult<()> {
         self.resident.unindex_cross_refs(id)
     }
 
-    pub(crate) fn unindex_cross_refs_batch(&self, ids: &[EntityId]) -> Result<(), StoreError> {
+    pub(crate) fn unindex_cross_refs_batch(&self, ids: &[EntityId]) -> StoreResult<()> {
         self.resident.unindex_cross_refs_batch(ids)
     }
 
@@ -2269,7 +2251,7 @@ impl UnifiedStore {
     }
 
     /// Run maintenance on all collections
-    pub fn run_maintenance(&self) -> Result<(), StoreError> {
+    pub fn run_maintenance(&self) -> StoreResult<()> {
         let collections = self.resident.collections.read();
         for manager in collections.values() {
             manager.run_maintenance()?;

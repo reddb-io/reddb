@@ -6,7 +6,6 @@
 //! `[name_len:u16][name][query_with_params::ParamValue]`.
 
 use std::collections::BTreeSet;
-use std::fmt;
 
 use crate::query_with_params::{decode_value, encode_value, ParamCodecError, ParamValue};
 
@@ -25,38 +24,27 @@ pub struct TypedInsertRequest {
     pub fields: Vec<TypedInsertField>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TypedInsertError {
+    #[error("unsupported typed insert version {0}")]
     UnsupportedVersion(u8),
+    #[error("{0} is too large for typed insert v1")]
     LengthOverflow(&'static str),
+    #[error("truncated {0}")]
     Truncated(&'static str),
+    #[error("{0} must be valid UTF-8")]
     InvalidUtf8(&'static str),
+    #[error("collection cannot be empty")]
     EmptyCollection,
+    #[error("field name cannot be empty")]
     EmptyFieldName,
+    #[error("duplicate field '{0}'")]
     DuplicateField(String),
+    #[error("invalid field value: {0}")]
     Value(ParamCodecError),
+    #[error("{0} trailing bytes after typed insert")]
     TrailingBytes(usize),
 }
-
-impl fmt::Display for TypedInsertError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnsupportedVersion(version) => {
-                write!(f, "unsupported typed insert version {version}")
-            }
-            Self::LengthOverflow(field) => write!(f, "{field} is too large for typed insert v1"),
-            Self::Truncated(field) => write!(f, "truncated {field}"),
-            Self::InvalidUtf8(field) => write!(f, "{field} must be valid UTF-8"),
-            Self::EmptyCollection => write!(f, "collection cannot be empty"),
-            Self::EmptyFieldName => write!(f, "field name cannot be empty"),
-            Self::DuplicateField(name) => write!(f, "duplicate field '{name}'"),
-            Self::Value(error) => write!(f, "invalid field value: {error}"),
-            Self::TrailingBytes(count) => write!(f, "{count} trailing bytes after typed insert"),
-        }
-    }
-}
-
-impl std::error::Error for TypedInsertError {}
 
 pub fn encode_typed_insert(request: &TypedInsertRequest) -> Result<Vec<u8>, TypedInsertError> {
     validate_name(&request.collection, "collection")?;

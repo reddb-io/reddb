@@ -98,44 +98,29 @@ pub struct CertIdentity {
 }
 
 /// Errors raised while validating a client certificate.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum CertAuthError {
     /// TLS layer validated the chain but the cert does not carry the
     /// identity field required by `identity_mode`.
+    #[error("client cert missing {0:?} identity field")]
     MissingIdentity(CertIdentityMode),
     /// `role_oid` was configured but the cert does not carry that
     /// extension.
+    #[error("client cert missing role extension {0}")]
     MissingRoleExtension(String),
     /// `map_to_existing_users` is on but no stored user matches.
+    #[error("cert user '{0}' not in auth store")]
     UnknownUser(String),
     /// Cert expired (wall-clock beyond `not_after`).
+    #[error("client cert expired at unix {not_after_unix_secs}")]
     Expired { not_after_unix_secs: i64 },
     /// Trust-bundle configuration failure (file missing / malformed).
+    #[error("trust bundle error: {0}")]
     TrustBundle(String),
     /// Arbitrary parse failure in the cert surface bytes.
+    #[error("cert parse error: {0}")]
     Parse(String),
 }
-
-impl std::fmt::Display for CertAuthError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CertAuthError::MissingIdentity(mode) => {
-                write!(f, "client cert missing {:?} identity field", mode)
-            }
-            CertAuthError::MissingRoleExtension(oid) => {
-                write!(f, "client cert missing role extension {oid}")
-            }
-            CertAuthError::UnknownUser(u) => write!(f, "cert user '{u}' not in auth store"),
-            CertAuthError::Expired {
-                not_after_unix_secs,
-            } => write!(f, "client cert expired at unix {not_after_unix_secs}"),
-            CertAuthError::TrustBundle(m) => write!(f, "trust bundle error: {m}"),
-            CertAuthError::Parse(m) => write!(f, "cert parse error: {m}"),
-        }
-    }
-}
-
-impl std::error::Error for CertAuthError {}
 
 /// Subset of the cert surface the validator consumes. TLS listeners
 /// construct this from their `rustls::Certificate` payload via an

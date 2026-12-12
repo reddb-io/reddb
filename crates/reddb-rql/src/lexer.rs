@@ -425,7 +425,8 @@ impl Spanned {
 }
 
 /// Lexer error
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("Lexer error at {}: {}", .position, .message)]
 pub struct LexerError {
     /// Error message
     pub message: String,
@@ -470,14 +471,6 @@ impl LexerError {
         }
     }
 }
-
-impl fmt::Display for LexerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Lexer error at {}: {}", self.position, self.message)
-    }
-}
-
-impl std::error::Error for LexerError {}
 
 /// Maximum byte size of a raw JSON object literal. Mirrors the redwire
 /// frame ceiling (`MAX_FRAME_SIZE` = 16 MiB) so a single SQL statement

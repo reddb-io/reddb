@@ -216,41 +216,29 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Errors produced by vault operations.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum VaultError {
     /// No certificate available.
+    #[error("no vault credential: set REDDB_CERTIFICATE or REDDB_VAULT_PASSPHRASE (or their _FILE variants)")]
     NoKey,
+    #[error("invalid vault credential: {0}")]
     InvalidCredential(String),
     /// Encryption failed.
+    #[error("vault encryption failed")]
     Encryption,
     /// Decryption failed (wrong key or corrupt data).
+    #[error("vault decryption failed (wrong key or corrupt data)")]
     Decryption,
     /// IO error reading/writing vault pages.
+    #[error("vault I/O error: {0}")]
     Io(std::io::Error),
     /// The vault data is structurally corrupt.
+    #[error("vault corrupt: {0}")]
     Corrupt(String),
     /// Pager error during page I/O.
+    #[error("vault pager error: {0}")]
     Pager(String),
 }
-
-impl std::fmt::Display for VaultError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoKey => write!(
-                f,
-                "no vault credential: set REDDB_CERTIFICATE or REDDB_VAULT_PASSPHRASE (or their _FILE variants)"
-            ),
-            Self::InvalidCredential(reason) => write!(f, "invalid vault credential: {reason}"),
-            Self::Encryption => write!(f, "vault encryption failed"),
-            Self::Decryption => write!(f, "vault decryption failed (wrong key or corrupt data)"),
-            Self::Io(err) => write!(f, "vault I/O error: {err}"),
-            Self::Corrupt(msg) => write!(f, "vault corrupt: {msg}"),
-            Self::Pager(msg) => write!(f, "vault pager error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for VaultError {}
 
 impl From<VaultError> for AuthError {
     fn from(err: VaultError) -> Self {

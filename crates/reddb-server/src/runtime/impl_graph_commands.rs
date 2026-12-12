@@ -28,13 +28,21 @@ fn select_result(
     }
 }
 
+fn numeric_hits(column: &str, hits: impl Iterator<Item = (u64, f64)>) -> UnifiedResult {
+    let mut result = UnifiedResult::with_columns(vec!["entity_id".into(), column.into()]);
+    result.records.reserve(hits.size_hint().0);
+    for (id, value) in hits {
+        let mut record = UnifiedRecord::new();
+        record.set("entity_id", Value::UnsignedInteger(id));
+        record.set(column, Value::Float(value));
+        result.push(record);
+    }
+    result
+}
+
 impl RedDBRuntime {
     /// Execute a GRAPH analytics command.
-    pub fn execute_graph_command(
-        &self,
-        raw_query: &str,
-        cmd: &GraphCommand,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_graph_command(&self, raw_query: &str, cmd: &GraphCommand) -> CommandResult {
         let graph_result =
             |statement, result| select_result(raw_query, statement, "runtime-graph", result, None);
         match cmd {
@@ -387,13 +395,12 @@ impl RedDBRuntime {
     }
 
     /// Execute a SEARCH command.
-    pub fn execute_search_command(
-        &self,
-        raw_query: &str,
-        cmd: &SearchCommand,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_search_command(&self, raw_query: &str, cmd: &SearchCommand) -> CommandResult {
         let search_result =
             |statement, result| select_result(raw_query, statement, "runtime-search", result, None);
+        let spatial_result = |statement, result, notice| {
+            select_result(raw_query, statement, "runtime-spatial", result, notice)
+        };
         match cmd {
             SearchCommand::Similar {
                 vector,
@@ -407,30 +414,22 @@ impl RedDBRuntime {
                 min_score_param,
                 text_param,
             } => {
-                if vector_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH SIMILAR $N vector parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH SIMILAR LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
-                if min_score_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH SIMILAR MIN_SCORE $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
-                if text_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH SIMILAR TEXT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                reject_query_if!(
+                    vector_param.is_some(),
+                    "SEARCH SIMILAR $N vector parameter was not bound before execution"
+                );
+                reject_query_if!(
+                    limit_param.is_some(),
+                    "SEARCH SIMILAR LIMIT $N parameter was not bound before execution"
+                );
+                reject_query_if!(
+                    min_score_param.is_some(),
+                    "SEARCH SIMILAR MIN_SCORE $N parameter was not bound before execution"
+                );
+                reject_query_if!(
+                    text_param.is_some(),
+                    "SEARCH SIMILAR TEXT $N parameter was not bound before execution"
+                );
                 // If text provided, generate embedding first (semantic search)
                 let search_vector = if let Some(query_text) = text {
                     // Embeddings follow the embeddings task pointer (ADR-0068
@@ -493,14 +492,12 @@ impl RedDBRuntime {
                         // Embedded / no-auth caller: keep legacy behaviour.
                         self.search_similar(collection, &search_vector, *limit, *min_score)?
                     };
-                let mut result =
-                    UnifiedResult::with_columns(vec!["entity_id".into(), "score".into()]);
-                for sr in &results {
-                    let mut record = UnifiedRecord::new();
-                    record.set("entity_id", Value::UnsignedInteger(sr.entity_id.raw()));
-                    record.set("score", Value::Float(sr.score as f64));
-                    result.push(record);
-                }
+                let result = numeric_hits(
+                    "score",
+                    results
+                        .iter()
+                        .map(|hit| (hit.entity_id.raw(), hit.score as f64)),
+                );
                 Ok(search_result("search_similar", result))
             }
             SearchCommand::Text {
@@ -510,11 +507,10 @@ impl RedDBRuntime {
                 fuzzy,
                 limit_param,
             } => {
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH TEXT LIMIT $N parameter was not bound before execution".to_string(),
-                    ));
-                }
+                reject_query_if!(
+                    limit_param.is_some(),
+                    "SEARCH TEXT LIMIT $N parameter was not bound before execution"
+                );
                 let collections = collection.as_ref().map(|c| vec![c.clone()]);
                 // Issue #119: gate the candidate set by visible_collections.
                 let scope = self.ai_scope();
@@ -542,14 +538,12 @@ impl RedDBRuntime {
                             *fuzzy,
                         )?
                     };
-                let mut result =
-                    UnifiedResult::with_columns(vec!["entity_id".into(), "score".into()]);
-                for item in &res.matches {
-                    let mut record = UnifiedRecord::new();
-                    record.set("entity_id", Value::UnsignedInteger(item.entity.id.raw()));
-                    record.set("score", Value::Float(item.score as f64));
-                    result.push(record);
-                }
+                let result = numeric_hits(
+                    "score",
+                    res.matches
+                        .iter()
+                        .map(|hit| (hit.entity.id.raw(), hit.score as f64)),
+                );
                 Ok(search_result("search_text", result))
             }
             SearchCommand::Hybrid {
@@ -559,12 +553,10 @@ impl RedDBRuntime {
                 limit,
                 limit_param,
             } => {
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH HYBRID LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                reject_query_if!(
+                    limit_param.is_some(),
+                    "SEARCH HYBRID LIMIT $N parameter was not bound before execution"
+                );
                 let res = self.search_hybrid(
                     vector.clone(),
                     query.clone(),
@@ -578,14 +570,12 @@ impl RedDBRuntime {
                     None,
                     Some(*limit),
                 )?;
-                let mut result =
-                    UnifiedResult::with_columns(vec!["entity_id".into(), "score".into()]);
-                for item in &res.matches {
-                    let mut record = UnifiedRecord::new();
-                    record.set("entity_id", Value::UnsignedInteger(item.entity.id.raw()));
-                    record.set("score", Value::Float(item.score as f64));
-                    result.push(record);
-                }
+                let result = numeric_hits(
+                    "score",
+                    res.matches
+                        .iter()
+                        .map(|hit| (hit.entity.id.raw(), hit.score as f64)),
+                );
                 Ok(search_result("search_hybrid", result))
             }
             SearchCommand::Multimodal {
@@ -594,23 +584,19 @@ impl RedDBRuntime {
                 limit,
                 limit_param,
             } => {
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH MULTIMODAL LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                reject_query_if!(
+                    limit_param.is_some(),
+                    "SEARCH MULTIMODAL LIMIT $N parameter was not bound before execution"
+                );
                 let collections = collection.as_ref().map(|c| vec![c.clone()]);
                 let res =
                     self.search_multimodal(query.clone(), collections, None, None, Some(*limit))?;
-                let mut result =
-                    UnifiedResult::with_columns(vec!["entity_id".into(), "score".into()]);
-                for item in &res.matches {
-                    let mut record = UnifiedRecord::new();
-                    record.set("entity_id", Value::UnsignedInteger(item.entity.id.raw()));
-                    record.set("score", Value::Float(item.score as f64));
-                    result.push(record);
-                }
+                let result = numeric_hits(
+                    "score",
+                    res.matches
+                        .iter()
+                        .map(|hit| (hit.entity.id.raw(), hit.score as f64)),
+                );
                 Ok(search_result("search_multimodal", result))
             }
             SearchCommand::Index {
@@ -621,12 +607,10 @@ impl RedDBRuntime {
                 exact,
                 limit_param,
             } => {
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH INDEX LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                reject_query_if!(
+                    limit_param.is_some(),
+                    "SEARCH INDEX LIMIT $N parameter was not bound before execution"
+                );
                 let collections = collection.as_ref().map(|c| vec![c.clone()]);
                 let res = self.search_index(
                     index.clone(),
@@ -637,14 +621,12 @@ impl RedDBRuntime {
                     None,
                     Some(*limit),
                 )?;
-                let mut result =
-                    UnifiedResult::with_columns(vec!["entity_id".into(), "score".into()]);
-                for item in &res.matches {
-                    let mut record = UnifiedRecord::new();
-                    record.set("entity_id", Value::UnsignedInteger(item.entity.id.raw()));
-                    record.set("score", Value::Float(item.score as f64));
-                    result.push(record);
-                }
+                let result = numeric_hits(
+                    "score",
+                    res.matches
+                        .iter()
+                        .map(|hit| (hit.entity.id.raw(), hit.score as f64)),
+                );
                 Ok(search_result("search_index", result))
             }
             SearchCommand::Context {
@@ -655,12 +637,10 @@ impl RedDBRuntime {
                 depth,
                 limit_param,
             } => {
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH CONTEXT LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                reject_query_if!(
+                    limit_param.is_some(),
+                    "SEARCH CONTEXT LIMIT $N parameter was not bound before execution"
+                );
                 use crate::application::SearchContextInput;
                 // Issue #119: route through AuthorizedSearch so the
                 // candidate set + every expansion bucket is bounded by
@@ -731,12 +711,10 @@ impl RedDBRuntime {
                 limit,
                 limit_param,
             } => {
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH SPATIAL RADIUS LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                reject_query_if!(
+                    limit_param.is_some(),
+                    "SEARCH SPATIAL RADIUS LIMIT $N parameter was not bound before execution"
+                );
                 use crate::geo::haversine_km;
                 // When the geo column carries an H3 index, gather candidates
                 // from a covering kRing over the disk B-tree cell ids; the
@@ -771,14 +749,7 @@ impl RedDBRuntime {
                     a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
                 });
 
-                let mut result =
-                    UnifiedResult::with_columns(vec!["entity_id".into(), "distance_km".into()]);
-                for (id, dist) in &hits {
-                    let mut record = UnifiedRecord::new();
-                    record.set("entity_id", Value::UnsignedInteger(*id));
-                    record.set("distance_km", Value::Float(*dist));
-                    result.push(record);
-                }
+                let result = numeric_hits("distance_km", hits.iter().copied());
                 let notice = self.spatial_zero_geo_notice(
                     collection,
                     column,
@@ -786,13 +757,7 @@ impl RedDBRuntime {
                     geo_values_seen,
                     result.records.is_empty(),
                 );
-                Ok(select_result(
-                    raw_query,
-                    "search_spatial_radius",
-                    "runtime-spatial",
-                    result,
-                    notice,
-                ))
+                Ok(spatial_result("search_spatial_radius", result, notice))
             }
             SearchCommand::SpatialBbox {
                 min_lat,
@@ -804,12 +769,10 @@ impl RedDBRuntime {
                 limit,
                 limit_param,
             } => {
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH SPATIAL BBOX LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                reject_query_if!(
+                    limit_param.is_some(),
+                    "SEARCH SPATIAL BBOX LIMIT $N parameter was not bound before execution"
+                );
                 // Cover the bbox with a kRing big enough to enclose its
                 // farthest corner from the centre, scan those cells off the
                 // H3 disk index, then apply the exact bbox filter. The ring
@@ -847,13 +810,7 @@ impl RedDBRuntime {
                     geo_values_seen,
                     result.records.is_empty(),
                 );
-                Ok(select_result(
-                    raw_query,
-                    "search_spatial_bbox",
-                    "runtime-spatial",
-                    result,
-                    notice,
-                ))
+                Ok(spatial_result("search_spatial_bbox", result, notice))
             }
             SearchCommand::SpatialWithinPolygon {
                 vertices,
@@ -862,12 +819,7 @@ impl RedDBRuntime {
                 limit,
                 limit_param,
             } => {
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH SPATIAL WITHIN POLYGON LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                reject_query_if!(limit_param.is_some(), "SEARCH SPATIAL WITHIN POLYGON LIMIT $N parameter was not bound before execution");
                 let h3_candidates = self.h3_polygon_candidate_ids(collection, column, vertices);
                 let store = self.inner.db.snapshot().store();
                 let entities = scan_collection_with_candidates(&store, collection, &h3_candidates);
@@ -889,10 +841,8 @@ impl RedDBRuntime {
                         }
                     }
                 }
-                Ok(select_result(
-                    raw_query,
+                Ok(spatial_result(
                     "search_spatial_within_polygon",
-                    "runtime-spatial",
                     result,
                     None,
                 ))
@@ -905,12 +855,10 @@ impl RedDBRuntime {
                 column,
                 k_param,
             } => {
-                if k_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH SPATIAL NEAREST K $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                reject_query_if!(
+                    k_param.is_some(),
+                    "SEARCH SPATIAL NEAREST K $N parameter was not bound before execution"
+                );
                 use crate::geo::haversine_km;
                 // Expand rings outward off the H3 disk index until the K-th
                 // nearest candidate is provably closer than any unscanned
@@ -938,14 +886,7 @@ impl RedDBRuntime {
                     a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
                 });
 
-                let mut result =
-                    UnifiedResult::with_columns(vec!["entity_id".into(), "distance_km".into()]);
-                for (id, dist) in &hits {
-                    let mut record = UnifiedRecord::new();
-                    record.set("entity_id", Value::UnsignedInteger(*id));
-                    record.set("distance_km", Value::Float(*dist));
-                    result.push(record);
-                }
+                let result = numeric_hits("distance_km", hits.iter().copied());
                 let notice = self.spatial_zero_geo_notice(
                     collection,
                     column,
@@ -953,13 +894,7 @@ impl RedDBRuntime {
                     geo_values_seen,
                     result.records.is_empty(),
                 );
-                Ok(select_result(
-                    raw_query,
-                    "search_spatial_nearest",
-                    "runtime-spatial",
-                    result,
-                    notice,
-                ))
+                Ok(spatial_result("search_spatial_nearest", result, notice))
             }
         }
     }
@@ -1035,10 +970,10 @@ fn graph_order_metric_column(statement: &str, metric: &str) -> RedDBResult<&'sta
                 _ => "hop_count",
             })
         }
-        _ => Err(RedDBError::Query(format!(
+        _ => Err(query_error!(
             "unsupported ORDER BY metric '{metric}' for GRAPH {}",
             statement.trim_start_matches("graph_")
-        ))),
+        )),
     }
 }
 
@@ -1101,9 +1036,9 @@ fn parse_direction(s: &str) -> RedDBResult<RuntimeGraphDirection> {
         "outgoing" | "out" => Ok(RuntimeGraphDirection::Outgoing),
         "incoming" | "in" => Ok(RuntimeGraphDirection::Incoming),
         "both" | "any" => Ok(RuntimeGraphDirection::Both),
-        _ => Err(RedDBError::Query(format!(
+        _ => Err(query_error!(
             "unknown direction: '{s}', expected outgoing|incoming|both"
-        ))),
+        )),
     }
 }
 
@@ -1113,9 +1048,7 @@ fn parse_path_algorithm(s: &str) -> RedDBResult<RuntimeGraphPathAlgorithm> {
         "dijkstra" => Ok(RuntimeGraphPathAlgorithm::Dijkstra),
         "astar" | "a*" => Ok(RuntimeGraphPathAlgorithm::AStar),
         "bellman_ford" | "bellmanford" => Ok(RuntimeGraphPathAlgorithm::BellmanFord),
-        _ => Err(RedDBError::Query(format!(
-            "unknown path algorithm: '{s}', expected bfs|bidirectional_bfs|dijkstra|astar|bellman_ford"
-        ))),
+        _ => Err(query_error!("unknown path algorithm: '{s}', expected bfs|bidirectional_bfs|dijkstra|astar|bellman_ford")),
     }
 }
 
@@ -1123,9 +1056,9 @@ fn parse_traversal_strategy(s: &str) -> RedDBResult<RuntimeGraphTraversalStrateg
     match s.to_lowercase().as_str() {
         "bfs" => Ok(RuntimeGraphTraversalStrategy::Bfs),
         "dfs" => Ok(RuntimeGraphTraversalStrategy::Dfs),
-        _ => Err(RedDBError::Query(format!(
+        _ => Err(query_error!(
             "unknown traversal strategy: '{s}', expected bfs|dfs"
-        ))),
+        )),
     }
 }
 
@@ -1136,9 +1069,7 @@ fn parse_centrality_algorithm(s: &str) -> RedDBResult<RuntimeGraphCentralityAlgo
         "betweenness" => Ok(RuntimeGraphCentralityAlgorithm::Betweenness),
         "eigenvector" => Ok(RuntimeGraphCentralityAlgorithm::Eigenvector),
         "pagerank" | "page_rank" => Ok(RuntimeGraphCentralityAlgorithm::PageRank),
-        _ => Err(RedDBError::Query(format!(
-            "unknown centrality algorithm: '{s}', expected degree|closeness|betweenness|eigenvector|pagerank"
-        ))),
+        _ => Err(query_error!("unknown centrality algorithm: '{s}', expected degree|closeness|betweenness|eigenvector|pagerank")),
     }
 }
 
@@ -1148,9 +1079,9 @@ fn parse_community_algorithm(s: &str) -> RedDBResult<RuntimeGraphCommunityAlgori
             Ok(RuntimeGraphCommunityAlgorithm::LabelPropagation)
         }
         "louvain" => Ok(RuntimeGraphCommunityAlgorithm::Louvain),
-        _ => Err(RedDBError::Query(format!(
+        _ => Err(query_error!(
             "unknown community algorithm: '{s}', expected label_propagation|louvain"
-        ))),
+        )),
     }
 }
 
@@ -1159,9 +1090,9 @@ fn parse_components_mode(s: &str) -> RedDBResult<RuntimeGraphComponentsMode> {
         "connected" => Ok(RuntimeGraphComponentsMode::Connected),
         "weak" | "weakly_connected" => Ok(RuntimeGraphComponentsMode::Weak),
         "strong" | "strongly_connected" => Ok(RuntimeGraphComponentsMode::Strong),
-        _ => Err(RedDBError::Query(format!(
+        _ => Err(query_error!(
             "unknown components mode: '{s}', expected connected|weak|strong"
-        ))),
+        )),
     }
 }
 

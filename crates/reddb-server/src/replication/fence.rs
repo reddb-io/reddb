@@ -82,26 +82,16 @@ impl StreamHandshake {
 
 /// Why the term fence refused a message: the incoming term is behind the
 /// current term, so the sender is a deposed primary on a superseded timeline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "fenced stale-term {} message: incoming term {} is behind current term {}",
+    .boundary.as_str(), .incoming_term, .current_term
+)]
 pub struct StaleTermFenced {
     pub boundary: FenceBoundary,
     pub incoming_term: u64,
     pub current_term: u64,
 }
-
-impl std::fmt::Display for StaleTermFenced {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "fenced stale-term {} message: incoming term {} is behind current term {}",
-            self.boundary.as_str(),
-            self.incoming_term,
-            self.current_term
-        )
-    }
-}
-
-impl std::error::Error for StaleTermFenced {}
 
 pub type StaleTermRejection = StaleTermFenced;
 
@@ -131,22 +121,13 @@ impl FenceVerdict {
 }
 
 /// Error reading or persisting the durable current term.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum TermStoreError {
+    #[error("term store io error: {0}")]
     Io(std::io::Error),
+    #[error("invalid term store format: {0}")]
     InvalidFormat(String),
 }
-
-impl std::fmt::Display for TermStoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(err) => write!(f, "term store io error: {err}"),
-            Self::InvalidFormat(msg) => write!(f, "invalid term store format: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for TermStoreError {}
 
 impl From<reddb_file::RdbFileError> for TermStoreError {
     fn from(value: reddb_file::RdbFileError) -> Self {

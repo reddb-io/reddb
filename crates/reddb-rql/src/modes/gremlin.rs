@@ -46,19 +46,12 @@ use crate::ast::{
 use reddb_types::types::Value;
 
 /// Gremlin parse error
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("Gremlin error at {}: {}", .position, .message)]
 pub struct GremlinError {
     pub message: String,
     pub position: usize,
 }
-
-impl std::fmt::Display for GremlinError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Gremlin error at {}: {}", self.position, self.message)
-    }
-}
-
-impl std::error::Error for GremlinError {}
 
 /// A Gremlin traversal is a sequence of steps
 #[derive(Debug, Clone)]

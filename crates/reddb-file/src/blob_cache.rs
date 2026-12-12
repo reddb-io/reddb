@@ -69,9 +69,10 @@ impl L2Control {
         let mut file = File::open(path)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        if bytes.len() < 16 || &bytes[0..4] != L2_CONTROL_MAGIC {
-            return Err(invalid_data("invalid blob-cache L2 control file"));
-        }
+        invalid_data_if!(
+            bytes.len() < 16 || &bytes[0..4] != L2_CONTROL_MAGIC,
+            "invalid blob-cache L2 control file"
+        );
         Ok(Self {
             metadata_root: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
             bytes_in_use: u64::from_le_bytes([
@@ -138,15 +139,11 @@ pub fn encode_l2_v2_frame(frame: &L2BlobFrame) -> Vec<u8> {
 }
 
 pub fn decode_l2_v2_frame(bytes: &[u8]) -> io::Result<L2BlobFrame> {
-    if bytes.is_empty() {
-        return Err(invalid_data("empty blob-cache L2 v2 frame"));
-    }
+    invalid_data_if!(bytes.is_empty(), "empty blob-cache L2 v2 frame");
     match bytes[0] {
         L2_FRAME_TAG_RAW => Ok(L2BlobFrame::Raw(bytes[1..].to_vec())),
         L2_FRAME_TAG_ZSTD => {
-            if bytes.len() < 5 {
-                return Err(invalid_data("truncated blob-cache L2 zstd frame"));
-            }
+            invalid_data_if!(bytes.len() < 5, "truncated blob-cache L2 zstd frame");
             let original_len = u32::from_le_bytes(bytes[1..5].try_into().expect("len checked"));
             Ok(L2BlobFrame::Zstd {
                 bytes: bytes[5..].to_vec(),
@@ -178,15 +175,14 @@ impl L2Record {
     }
 
     pub fn decode(mut bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() < 4 || &bytes[0..4] != L2_METADATA_MAGIC {
-            return Err(invalid_data("invalid blob-cache L2 metadata"));
-        }
+        invalid_data_if!(
+            bytes.len() < 4 || &bytes[0..4] != L2_METADATA_MAGIC,
+            "invalid blob-cache L2 metadata"
+        );
         bytes = &bytes[4..];
         let namespace = read_l2_string(&mut bytes)?;
         let key = read_l2_string(&mut bytes)?;
-        if bytes.len() < 41 {
-            return Err(invalid_data("truncated blob-cache L2 metadata"));
-        }
+        invalid_data_if!(bytes.len() < 41, "truncated blob-cache L2 metadata");
         let expires_at = u64::from_le_bytes(bytes[0..8].try_into().expect("len checked"));
         let namespace_generation =
             u64::from_le_bytes(bytes[8..16].try_into().expect("len checked"));
@@ -247,14 +243,10 @@ fn write_l2_string(out: &mut Vec<u8>, value: &str) {
 }
 
 fn read_l2_string(bytes: &mut &[u8]) -> io::Result<String> {
-    if bytes.len() < 2 {
-        return Err(invalid_data("truncated blob-cache L2 string"));
-    }
+    invalid_data_if!(bytes.len() < 2, "truncated blob-cache L2 string");
     let len = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
     *bytes = &bytes[2..];
-    if bytes.len() < len {
-        return Err(invalid_data("truncated blob-cache L2 string"));
-    }
+    invalid_data_if!(bytes.len() < len, "truncated blob-cache L2 string");
     let value = std::str::from_utf8(&bytes[..len])
         .map_err(|err| invalid_data(err.to_string()))?
         .to_string();

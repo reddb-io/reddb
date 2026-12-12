@@ -12,7 +12,6 @@
 //!   table-only policies keep working until callers opt into precise
 //!   projection checks.
 
-use std::fmt;
 
 use super::policies::{self as iam_policies, Decision, EvalContext, Policy, ResourceRef};
 
@@ -172,23 +171,11 @@ impl ColumnPolicyOutcome {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ColumnPolicyError {
+    #[error("invalid column resource `{0}`; expected [schema.]table.column")]
     InvalidColumnResource(String),
 }
-
-impl fmt::Display for ColumnPolicyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidColumnResource(name) => write!(
-                f,
-                "invalid column resource `{name}`; expected [schema.]table.column"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ColumnPolicyError {}
 
 /// Thin evaluator wrapper over effective IAM policies.
 pub struct ColumnPolicyGate<'a> {

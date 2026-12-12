@@ -83,34 +83,14 @@ impl BlobCacheConfig {
         BlobCacheConfigBuilder::new()
     }
 
-    pub fn with_l1_bytes_max(mut self, l1_bytes_max: usize) -> Self {
-        self.l1_bytes_max = l1_bytes_max;
-        self
-    }
-
-    pub fn with_l2_bytes_max(mut self, l2_bytes_max: u64) -> Self {
-        self.l2_bytes_max = l2_bytes_max;
-        self
-    }
-
-    pub fn with_namespace_bytes_max(mut self, namespace_bytes_max: usize) -> Self {
-        self.namespace_bytes_max = namespace_bytes_max;
-        self
-    }
-
-    pub fn with_l2_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.l2_path = Some(path.into());
-        self
-    }
-
-    pub fn with_max_namespaces(mut self, max_namespaces: usize) -> Self {
-        self.max_namespaces = max_namespaces;
-        self
-    }
-
-    pub fn with_shard_count(mut self, shard_count: usize) -> Self {
-        self.shard_count = shard_count.max(1);
-        self
+    builder_methods! {
+        with_l1_bytes_max(l1_bytes_max: usize) => l1_bytes_max = l1_bytes_max;
+        with_l2_bytes_max(l2_bytes_max: u64) => l2_bytes_max = l2_bytes_max;
+        with_namespace_bytes_max(namespace_bytes_max: usize) =>
+            namespace_bytes_max = namespace_bytes_max;
+        with_l2_path(path: impl Into<PathBuf>) => l2_path = Some(path.into());
+        with_max_namespaces(max_namespaces: usize) => max_namespaces = max_namespaces;
+        with_shard_count(shard_count: usize) => shard_count = shard_count.max(1);
     }
 
     pub fn with_content_metadata_limits(mut self, keys_max: usize, bytes_max: usize) -> Self {
@@ -129,44 +109,23 @@ impl BlobCacheConfig {
         self
     }
 
-    pub fn l1_bytes_max(&self) -> usize {
-        self.l1_bytes_max
-    }
-
-    pub fn l2_bytes_max(&self) -> u64 {
-        self.l2_bytes_max
-    }
-
-    pub fn namespace_bytes_max(&self) -> usize {
-        self.namespace_bytes_max
+    accessors! {
+        l1_bytes_max: usize,
+        l2_bytes_max: u64,
+        namespace_bytes_max: usize,
     }
 
     pub fn l2_path(&self) -> Option<&Path> {
         self.l2_path.as_deref()
     }
 
-    pub fn max_namespaces(&self) -> usize {
-        self.max_namespaces
-    }
-
-    pub fn shard_count(&self) -> usize {
-        self.shard_count
-    }
-
-    pub fn content_metadata_keys_max(&self) -> usize {
-        self.content_metadata_keys_max
-    }
-
-    pub fn content_metadata_bytes_max(&self) -> usize {
-        self.content_metadata_bytes_max
-    }
-
-    pub fn l2_compression(&self) -> L2Compression {
-        self.l2_compression
-    }
-
-    pub fn l2_promotion_policy(&self) -> L2PromotionPolicy {
-        self.l2_promotion_policy
+    accessors! {
+        max_namespaces: usize,
+        shard_count: usize,
+        content_metadata_keys_max: usize,
+        content_metadata_bytes_max: usize,
+        l2_compression: L2Compression,
+        l2_promotion_policy: L2PromotionPolicy,
     }
 }
 
@@ -196,54 +155,17 @@ impl BlobCacheConfigBuilder {
         }
     }
 
-    pub fn l1_bytes_max(mut self, value: usize) -> Self {
-        self.inner.l1_bytes_max = value;
-        self
-    }
-
-    pub fn l2_bytes_max(mut self, value: u64) -> Self {
-        self.inner.l2_bytes_max = value;
-        self
-    }
-
-    pub fn namespace_bytes_max(mut self, value: usize) -> Self {
-        self.inner.namespace_bytes_max = value;
-        self
-    }
-
-    pub fn l2_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.inner.l2_path = Some(path.into());
-        self
-    }
-
-    pub fn max_namespaces(mut self, value: usize) -> Self {
-        self.inner.max_namespaces = value;
-        self
-    }
-
-    pub fn shard_count(mut self, value: usize) -> Self {
-        self.inner.shard_count = value;
-        self
-    }
-
-    pub fn content_metadata_keys_max(mut self, value: usize) -> Self {
-        self.inner.content_metadata_keys_max = value;
-        self
-    }
-
-    pub fn content_metadata_bytes_max(mut self, value: usize) -> Self {
-        self.inner.content_metadata_bytes_max = value;
-        self
-    }
-
-    pub fn l2_compression(mut self, value: L2Compression) -> Self {
-        self.inner.l2_compression = value;
-        self
-    }
-
-    pub fn l2_promotion_policy(mut self, value: L2PromotionPolicy) -> Self {
-        self.inner.l2_promotion_policy = value;
-        self
+    builder_methods! {
+        l1_bytes_max(value: usize) => inner.l1_bytes_max = value;
+        l2_bytes_max(value: u64) => inner.l2_bytes_max = value;
+        namespace_bytes_max(value: usize) => inner.namespace_bytes_max = value;
+        l2_path(path: impl Into<PathBuf>) => inner.l2_path = Some(path.into());
+        max_namespaces(value: usize) => inner.max_namespaces = value;
+        shard_count(value: usize) => inner.shard_count = value;
+        content_metadata_keys_max(value: usize) => inner.content_metadata_keys_max = value;
+        content_metadata_bytes_max(value: usize) => inner.content_metadata_bytes_max = value;
+        l2_compression(value: L2Compression) => inner.l2_compression = value;
+        l2_promotion_policy(value: L2PromotionPolicy) => inner.l2_promotion_policy = value;
     }
 
     pub fn try_build(self) -> Result<BlobCacheConfig, BlobCacheConfigError> {

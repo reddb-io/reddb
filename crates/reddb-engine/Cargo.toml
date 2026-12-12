@@ -16,6 +16,7 @@ default = ["full"]
 full = ["dep:reddb-crypto", "dep:rayon", "reddb-file/full"]
 
 [dependencies]
+thiserror.workspace = true
 reddb-types = { workspace = true }
 reddb-rql = { workspace = true }
 reddb-file = { package = "reddb-io-file", path = "../reddb-file", version = "1.0", default-features = false }

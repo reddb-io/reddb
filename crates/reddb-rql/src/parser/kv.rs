@@ -37,9 +37,7 @@ impl<'a> Parser<'a> {
 
     /// Parse `VAULT <verb> …` (called before consuming the leading identifier).
     pub fn parse_vault_command(&mut self) -> Result<QueryExpr, ParseError> {
-        if !self.consume_ident_ci("VAULT")? {
-            return Err(self.expected(vec!["VAULT"]));
-        }
+        self.expect_ident_ci("VAULT")?;
         self.parse_keyed_command_body(CollectionModel::Vault)
     }
 
@@ -175,9 +173,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_vault_list_after_list(&mut self) -> Result<QueryExpr, ParseError> {
-        if !self.consume_ident_ci("VAULT")? {
-            return Err(self.expected(vec!["VAULT"]));
-        }
+        self.expect_ident_ci("VAULT")?;
         self.parse_keyed_list(CollectionModel::Vault)
     }
 
@@ -187,9 +183,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_vault_watch_after_watch(&mut self) -> Result<QueryExpr, ParseError> {
-        if !self.consume_ident_ci("VAULT")? {
-            return Err(self.expected(vec!["VAULT"]));
-        }
+        self.expect_ident_ci("VAULT")?;
         self.parse_kv_watch(CollectionModel::Vault)
     }
 
@@ -198,9 +192,7 @@ impl<'a> Parser<'a> {
         if !self.consume_ident_ci("REVEAL")? && !self.consume_ident_ci("UNSEAL")? {
             return Err(self.expected(vec!["REVEAL"]));
         }
-        if !self.consume_ident_ci("VAULT")? {
-            return Err(self.expected(vec!["VAULT"]));
-        }
+        self.expect_ident_ci("VAULT")?;
         let (collection, key) = self.parse_kv_key(CollectionModel::Vault)?;
         let version = self.parse_optional_vault_version()?;
         Ok(QueryExpr::KvCommand(KvCommand::Reveal {
@@ -218,9 +210,7 @@ impl<'a> Parser<'a> {
         } else {
             self.expect_ident_or_keyword()?.to_ascii_uppercase()
         };
-        if !self.consume_ident_ci("VAULT")? {
-            return Err(self.expected(vec!["VAULT"]));
-        }
+        self.expect_ident_ci("VAULT")?;
         match operation.as_str() {
             "ROTATE" => self.parse_vault_rotate_body(),
             "HISTORY" => {
@@ -290,12 +280,8 @@ impl<'a> Parser<'a> {
                 tags = self.parse_kv_tag_list()?;
             } else if self.consume(&Token::If)? {
                 // IF NOT EXISTS
-                if !self.consume(&Token::Not)? && !self.consume_ident_ci("NOT")? {
-                    return Err(self.expected(vec!["NOT"]));
-                }
-                if !self.consume(&Token::Exists)? && !self.consume_ident_ci("EXISTS")? {
-                    return Err(self.expected(vec!["EXISTS"]));
-                }
+                self.expect_keyword(Token::Not, "NOT")?;
+                self.expect_keyword(Token::Exists, "EXISTS")?;
                 if_not_exists = true;
             } else {
                 break;
@@ -317,13 +303,9 @@ impl<'a> Parser<'a> {
     pub(crate) fn parse_kv_invalidate_tags_after_invalidate(
         &mut self,
     ) -> Result<QueryExpr, ParseError> {
-        if !self.consume_ident_ci("TAGS")? {
-            return Err(self.expected(vec!["TAGS"]));
-        }
+        self.expect_ident_ci("TAGS")?;
         let tags = self.parse_kv_tag_list()?;
-        if !self.consume(&Token::From)? && !self.consume_ident_ci("FROM")? {
-            return Err(self.expected(vec!["FROM"]));
-        }
+        self.expect_keyword(Token::From, "FROM")?;
         let collection = self.parse_keyed_collection_name()?;
         Ok(QueryExpr::KvCommand(KvCommand::InvalidateTags {
             collection,
@@ -467,9 +449,7 @@ impl<'a> Parser<'a> {
         };
 
         let from_lsn = if self.consume(&Token::From)? || self.consume_ident_ci("FROM")? {
-            if !self.consume_ident_ci("LSN")? {
-                return Err(self.expected(vec!["LSN"]));
-            }
+            self.expect_ident_ci("LSN")?;
             Some(self.parse_float()?.round() as u64)
         } else {
             None
@@ -585,9 +565,7 @@ impl<'a> Parser<'a> {
         let (collection, key) = self.parse_kv_key(model)?;
 
         // EXPECT <value | NULL>
-        if !self.consume_ident_ci("EXPECT")? {
-            return Err(self.expected(vec!["EXPECT"]));
-        }
+        self.expect_ident_ci("EXPECT")?;
         let expected = if matches!(self.peek(), Token::Null) {
             self.advance()?;
             None
@@ -596,9 +574,7 @@ impl<'a> Parser<'a> {
         };
 
         // SET <value>
-        if !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")? {
-            return Err(self.expected(vec!["SET"]));
-        }
+        self.expect_keyword(Token::Set, "SET")?;
         let new_value = self.parse_value()?;
 
         // Optional EXPIRE

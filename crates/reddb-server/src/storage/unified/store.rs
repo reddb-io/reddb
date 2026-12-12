@@ -171,31 +171,15 @@ impl UnifiedStoreConfig {
         self
     }
 
-    pub fn with_durability_mode(mut self, mode: DurabilityMode) -> Self {
-        self.durability_mode = mode;
-        self
-    }
-
-    pub fn with_group_commit(mut self, options: GroupCommitOptions) -> Self {
-        self.group_commit = options;
-        self
-    }
-
-    pub fn with_embedded_wal_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
-        self.embedded_wal_path = Some(path.into());
-        self
-    }
-
-    /// Pre-size the page cache from its budget share (ADR 0073 §2).
-    pub fn with_page_cache_slots(mut self, slots: usize) -> Self {
-        self.page_cache_slots = Some(slots);
-        self
-    }
-
-    /// Set max cross-references
-    pub fn with_max_refs(mut self, max: usize) -> Self {
-        self.max_cross_refs = max;
-        self
+    builder_methods! {
+        with_durability_mode(mode: DurabilityMode) => durability_mode = mode;
+        with_group_commit(options: GroupCommitOptions) => group_commit = options;
+        with_embedded_wal_path(path: impl Into<std::path::PathBuf>) =>
+            embedded_wal_path = Some(path.into());
+        /// Pre-size the page cache from its budget share (ADR 0073 §2).
+        with_page_cache_slots(slots: usize) => page_cache_slots = Some(slots);
+        /// Set max cross-references
+        with_max_refs(max: usize) => max_cross_refs = max;
     }
 }
 
@@ -438,6 +422,8 @@ pub struct UnifiedStore {
     #[cfg(test)]
     pub(crate) test_require_deferred_publication_fence: std::sync::atomic::AtomicBool,
 }
+
+type StoreResult<T> = Result<T, StoreError>;
 
 #[derive(Clone)]
 struct PublishedKeyIndex {

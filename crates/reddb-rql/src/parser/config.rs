@@ -37,9 +37,7 @@ impl<'a> Parser<'a> {
             ]));
         }
 
-        if !self.consume_ident_ci("CONFIG")? {
-            return Err(self.expected(vec!["CONFIG"]));
-        }
+        self.expect_ident_ci("CONFIG")?;
 
         let collection = self.parse_config_collection_name()?;
         let key = if operation == "LIST"
@@ -140,9 +138,7 @@ impl<'a> Parser<'a> {
                     )
                 };
                 let from_lsn = if self.consume(&Token::From)? || self.consume_ident_ci("FROM")? {
-                    if !self.consume_ident_ci("LSN")? {
-                        return Err(self.expected(vec!["LSN"]));
-                    }
+                    self.expect_ident_ci("LSN")?;
                     Some(self.parse_float()?.round() as u64)
                 } else {
                     None
@@ -172,9 +168,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_config_list_after_list(&mut self) -> Result<QueryExpr, ParseError> {
-        if !self.consume_ident_ci("CONFIG")? {
-            return Err(self.expected(vec!["CONFIG"]));
-        }
+        self.expect_ident_ci("CONFIG")?;
         let collection = self.parse_config_collection_name()?;
         let (prefix, limit, offset) = self.parse_config_list_tail()?;
         Ok(QueryExpr::ConfigCommand(ConfigCommand::List {
@@ -186,9 +180,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_config_watch_after_watch(&mut self) -> Result<QueryExpr, ParseError> {
-        if !self.consume_ident_ci("CONFIG")? {
-            return Err(self.expected(vec!["CONFIG"]));
-        }
+        self.expect_ident_ci("CONFIG")?;
         let collection = self.parse_config_collection_name()?;
         let (key, prefix) = if self.consume_ident_ci("PREFIX")? {
             (self.expect_ident_or_keyword()?.to_ascii_lowercase(), true)
@@ -196,9 +188,7 @@ impl<'a> Parser<'a> {
             (self.expect_ident_or_keyword()?.to_ascii_lowercase(), false)
         };
         let from_lsn = if self.consume(&Token::From)? || self.consume_ident_ci("FROM")? {
-            if !self.consume_ident_ci("LSN")? {
-                return Err(self.expected(vec!["LSN"]));
-            }
+            self.expect_ident_ci("LSN")?;
             Some(self.parse_float()?.round() as u64)
         } else {
             None

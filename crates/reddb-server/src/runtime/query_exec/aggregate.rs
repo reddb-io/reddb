@@ -2587,7 +2587,7 @@ fn try_execute_parallel_single_col_numeric_aggs(
     let max_groups = crate::runtime::materialization_limit::max_materialized_rows(db)?;
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
-    // Both radix finish paths spawn threads. Keep WASM on the serial path.
+    // Keep WebAssembly on the serial path. The native radix path uses the worker pool.
     let use_radix = !cfg!(target_family = "wasm")
         && numeric_slots <= INLINE_NUMERIC_SLOTS
         && manager.count() >= RADIX_AGG_MIN_ROWS;
@@ -2647,14 +2647,17 @@ fn try_execute_parallel_single_col_numeric_aggs(
     }
 
     let make_result = |records: Vec<UnifiedRecord>| UnifiedResult {
-        columns: outputs.iter().map(|o| o.output_name().to_string()).collect(),
+        columns: outputs
+            .iter()
+            .map(|o| o.output_name().to_string())
+            .collect(),
         records,
         stats: Default::default(),
         pre_serialized_json: None,
     };
 
     // Direct single-pass L1/L2-resident fast path for small/medium resident tables
-    // (< 65,536 rows): avoids 2-stage radix scatter allocations, OS thread spawning,
+    // (< 65,536 rows): avoids 2-stage radix scatter allocations, parallel dispatch,
     // per-row Cow wrapping, and per-row schema string comparisons.
     if !use_radix && numeric_slots <= INLINE_NUMERIC_SLOTS {
         if let (Some(ref row_schema_arc), Some(g_idx_u16)) =
@@ -2840,12 +2843,6 @@ fn try_execute_parallel_single_col_numeric_aggs(
         }
 
         let partitions = scattered.partitions;
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 8);
-        let chunk_size = RADIX_AGG_PARTITIONS.div_ceil(workers);
-
         #[inline]
         fn fold_radix_partition(
             part_chunks: &[Vec<RadixAggEntry>],
@@ -2874,106 +2871,63 @@ fn try_execute_parallel_single_col_numeric_aggs(
             true
         }
 
-        if order_by.is_none() {
-            let outputs_ref = &outputs;
-            let output_slots_ref = &output_slots;
-            let output_schema_ref = &output_schema;
-            let mut part_batches: Vec<Vec<UnifiedRecord>> = Vec::with_capacity(workers);
-            let mut total_groups = 0usize;
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = partitions
-                    .chunks(chunk_size)
-                    .map(|slice| {
-                        scope.spawn(move || {
-                            let mut map =
-                                crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
-                                    512, hasher,
-                                );
-                            let mut out = Vec::new();
-                            for part_chunks in slice {
-                                if cancel_ref.is_active()
-                                    && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
-                                        || cancel_ref.check().is_err())
-                                {
-                                    cancelled_ref
-                                        .store(true, std::sync::atomic::Ordering::Release);
-                                    return out;
-                                }
-                                if !fold_radix_partition(part_chunks, &mut map, numeric_slots) {
-                                    continue;
-                                }
-                                out.reserve(map.len());
-                                for (key, state) in map.drain() {
-                                    out.push(materialize_fast_record(
-                                        key,
-                                        &state,
-                                        outputs_ref,
-                                        output_slots_ref,
-                                        output_schema_ref,
-                                    ));
-                                }
-                            }
-                            out
-                        })
-                    })
-                    .collect();
-                for handle in handles {
-                    if let Ok(part_out) = handle.join() {
-                        total_groups += part_out.len();
-                        part_batches.push(part_out);
+        fn finish_partitions<T: Send>(
+            partitions: &[Vec<Vec<RadixAggEntry>>],
+            capacity: usize,
+            hasher: crate::runtime::fast_hash::SeededFastBuildHasher,
+            numeric_slots: usize,
+            cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+            emit: impl Fn((SingleGroupKey, FastNumericGroupState)) -> T + Sync,
+        ) -> RedDBResult<Vec<Vec<T>>> {
+            super::radix_batches(partitions.len(), |range| {
+                let mut map = crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
+                    capacity, hasher,
+                );
+                let mut out = Vec::new();
+                for part_chunks in &partitions[range] {
+                    if cancel.is_active() {
+                        cancel.check()?;
+                    }
+                    if fold_radix_partition(part_chunks, &mut map, numeric_slots) {
+                        out.extend(map.drain().map(&emit));
                     }
                 }
-            });
-            if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
-                cancel.check()?;
-            }
-            crate::runtime::materialization_limit::guard(db, "aggregation", total_groups)?;
-            let mut records = Vec::with_capacity(total_groups);
-            for mut batch in part_batches {
+                Ok(out)
+            })
+        }
+
+        if order_by.is_none() {
+            let batches = finish_partitions(
+                &partitions,
+                512,
+                hasher,
+                numeric_slots,
+                &cancel,
+                |(key, state)| {
+                    materialize_fast_record(key, &state, &outputs, &output_slots, &output_schema)
+                },
+            )?;
+            let total = batches.iter().map(Vec::len).sum();
+            crate::runtime::materialization_limit::guard(db, "aggregation", total)?;
+            let mut records = Vec::with_capacity(total);
+            for mut batch in batches {
                 records.append(&mut batch);
             }
             return Ok(Some(make_result(records)));
         }
-
-        let mut results = Vec::new();
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = partitions
-                .chunks(chunk_size)
-                .map(|slice| {
-                    scope.spawn(move || {
-                        let mut map =
-                            crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
-                                256, hasher,
-                            );
-                        let mut out = Vec::new();
-                        for part_chunks in slice {
-                            if cancel_ref.is_active()
-                                && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
-                                    || cancel_ref.check().is_err())
-                            {
-                                cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
-                                return out;
-                            }
-                            if !fold_radix_partition(part_chunks, &mut map, numeric_slots) {
-                                continue;
-                            }
-                            out.reserve(map.len());
-                            out.extend(map.drain());
-                        }
-                        out
-                    })
-                })
-                .collect();
-            for handle in handles {
-                if let Ok(mut part_out) = handle.join() {
-                    results.append(&mut part_out);
-                }
-            }
-        });
-        if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
-            cancel.check()?;
+        let batches = finish_partitions(
+            &partitions,
+            256,
+            hasher,
+            numeric_slots,
+            &cancel,
+            std::convert::identity,
+        )?;
+        let mut groups = Vec::with_capacity(batches.iter().map(Vec::len).sum());
+        for mut batch in batches {
+            groups.append(&mut batch);
         }
-        results
+        groups
     } else {
         let acc = manager.scan_fold_parallel_mut(
             snapshot.as_ref(),
@@ -3038,7 +2992,11 @@ fn try_execute_parallel_single_col_numeric_aggs(
     if let Some((ascending, nulls_first)) = order_by {
         groups.sort_by(|(left, _), (right, _)| {
             let ord = compare_single_group_key(left, right, nulls_first);
-            if ascending { ord } else { ord.reverse() }
+            if ascending {
+                ord
+            } else {
+                ord.reverse()
+            }
         });
     }
 

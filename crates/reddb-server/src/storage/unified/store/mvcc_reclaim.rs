@@ -120,7 +120,7 @@ impl UnifiedStore {
         cursor: &mut MvccReclaimCursor,
         budget: usize,
         expired: &dyn Fn(&UnifiedEntity) -> bool,
-    ) -> Result<(Vec<EntityId>, usize), StoreError> {
+    ) -> StoreResult<(Vec<EntityId>, usize)> {
         let mut ids = Vec::new();
         let mut work_left = budget;
         {
@@ -219,7 +219,7 @@ impl UnifiedStore {
         &self,
         cursor: &mut MvccReclaimCursor,
         budget: usize,
-    ) -> Result<(Vec<EntityId>, usize), StoreError> {
+    ) -> StoreResult<(Vec<EntityId>, usize)> {
         let Some(_publication) = self.maintenance_fence() else {
             return Ok((Vec::new(), 0));
         };
@@ -300,7 +300,7 @@ impl UnifiedStore {
         cutoff: u64,
         scan_budget: usize,
         reclaim_budget: usize,
-    ) -> Result<usize, StoreError> {
+    ) -> StoreResult<usize> {
         self.reclaim_mvcc_tick_with(
             cursor,
             snapshots,
@@ -319,7 +319,7 @@ impl UnifiedStore {
         cutoff: impl FnOnce(&str) -> Result<u64, StoreError>,
         scan_budget: usize,
         reclaim_budget: usize,
-    ) -> Result<usize, StoreError> {
+    ) -> StoreResult<usize> {
         let Some(_publication) = self.maintenance_fence() else {
             return Ok(0);
         };

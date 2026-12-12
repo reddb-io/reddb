@@ -181,17 +181,16 @@ fn catalog_already_installed(
         tenant_conflict = (exists || marker.is_some())
             && marker != Some(reddb_types::Value::text(column.as_str()));
     }
-    if saved.as_ref().is_some_and(|saved| {
-        collection_contract_to_json(saved) != collection_contract_to_json(contract)
-    }) || (exists && saved.is_none())
-        || ((exists || owner.is_some())
-            && owner != options.owner.as_deref().map(reddb_types::Value::text))
-        || tenant_conflict
-    {
-        return Err(RedDBError::InvalidOperation(format!(
-            "replicated collection creation conflicts with {name}"
-        )));
-    }
+    reject_if!(
+        saved.as_ref().is_some_and(|saved| {
+            collection_contract_to_json(saved) != collection_contract_to_json(contract)
+        }) || (exists && saved.is_none())
+            || ((exists || owner.is_some())
+                && owner != options.owner.as_deref().map(reddb_types::Value::text))
+            || tenant_conflict,
+        InvalidOperation,
+        "replicated collection creation conflicts with {name}"
+    );
     Ok(exists)
 }
 
@@ -433,16 +432,19 @@ impl std::fmt::Display for LogicalApplyError {
 
 impl std::error::Error for LogicalApplyError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BookmarkWaitError {
+    #[error("timed out waiting for causal bookmark lsn {target_lsn}; applied={applied_lsn}")]
     Timeout {
         target_lsn: u64,
         applied_lsn: u64,
     },
+    #[error("causal bookmark term mismatch: target={target_term} applied={applied_term}")]
     TermMismatch {
         target_term: u64,
         applied_term: u64,
     },
+    #[error("causal bookmark LSN {target_lsn} precedes verified WAL replay starting at {first_lsn} in term {term}")]
     BeforeVerifiedReplay {
         target_lsn: u64,
         first_lsn: u64,
@@ -455,33 +457,6 @@ impl BookmarkWaitError {
         matches!(self, Self::Timeout { .. })
     }
 }
-
-impl std::fmt::Display for BookmarkWaitError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Timeout {
-                target_lsn,
-                applied_lsn,
-            } => write!(
-                f,
-                "timed out waiting for causal bookmark lsn {target_lsn}; applied={applied_lsn}"
-            ),
-            Self::TermMismatch {
-                target_term,
-                applied_term,
-            } => write!(
-                f,
-                "causal bookmark term mismatch: target={target_term} applied={applied_term}"
-            ),
-            Self::BeforeVerifiedReplay { target_lsn, first_lsn, term } => write!(
-                f,
-                "causal bookmark LSN {target_lsn} precedes verified WAL replay starting at {first_lsn} in term {term}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for BookmarkWaitError {}
 
 /// Shared logical change applier so replica replay and PITR converge on the
 /// same semantics. Stateful (PLAN.md Phase 11.5): tracks the last applied
@@ -994,11 +969,11 @@ impl LogicalChangeApplier {
         if record.operation == ChangeOperation::Transaction {
             return Self::apply_transaction(db, record, mode, metrics);
         }
-        if record.operation.is_catalog_create() {
-            return Err(RedDBError::InvalidOperation(
-                "replicated catalog creation requires a transaction envelope".into(),
-            ));
-        }
+        reject_if!(
+            record.operation.is_catalog_create(),
+            InvalidOperation,
+            "replicated catalog creation requires a transaction envelope"
+        );
         Self::apply_member(db, record, metrics, None, None)
     }
 
@@ -1020,11 +995,11 @@ impl LogicalChangeApplier {
         publish_progress: Option<&mut ReplicaProgressPublisher<'_>>,
         batch_ctx: Option<(Option<&crate::RedDBRuntime>, bool)>,
     ) -> RedDBResult<()> {
-        if db.options().read_only {
-            return Err(RedDBError::InvalidOperation(
-                "cannot apply logical changes to a read-only database".into(),
-            ));
-        }
+        reject_if!(
+            db.options().read_only,
+            InvalidOperation,
+            "cannot apply logical changes to a read-only database"
+        );
         // Issue #1242 — compute payload bytes before the apply so we can
         // increment the throughput counter unconditionally at the end (early
         // `return Err` paths skip the counter, correctly counting only
@@ -1092,14 +1067,13 @@ impl LogicalChangeApplier {
                     .map_err(|err| RedDBError::Internal(err.to_string()))
             })
             .transpose()?;
-        if incoming
-            .as_ref()
-            .is_some_and(|entity| entity.id.raw() != record.entity_id)
-        {
-            return Err(RedDBError::Internal(
-                "replication entity identity does not match its payload".into(),
-            ));
-        }
+        reject_if!(
+            incoming
+                .as_ref()
+                .is_some_and(|entity| entity.id.raw() != record.entity_id),
+            Internal,
+            "replication entity identity does not match its payload"
+        );
         let publish_progress = publish_progress.filter(|_| {
             incoming
                 .as_ref()
@@ -1137,8 +1111,7 @@ impl LogicalChangeApplier {
         // (`logical_id != entity.id`).
         if let Some(entity) = &incoming {
             if matches!(entity.kind, EntityKind::TableRow { .. })
-                && (record.operation == ChangeOperation::Update
-                    || entity.logical_id() != entity.id)
+                && (record.operation == ChangeOperation::Update || entity.logical_id() != entity.id)
             {
                 previous.extend(
                     store
@@ -1545,14 +1518,13 @@ impl LogicalChangeApplier {
             .refresh_records
             .as_ref()
             .ok_or_else(|| RedDBError::Internal("replication transaction has no members".into()))?;
-        if encoded.is_empty()
-            || encoded.len() > 65_536
-            || encoded.iter().map(Vec::len).sum::<usize>() > 16 * 1024 * 1024
-        {
-            return Err(RedDBError::InvalidOperation(
-                "invalid replication transaction size".into(),
-            ));
-        }
+        reject_if!(
+            encoded.is_empty()
+                || encoded.len() > 65_536
+                || encoded.iter().map(Vec::len).sum::<usize>() > 16 * 1024 * 1024,
+            InvalidOperation,
+            "invalid replication transaction size"
+        );
         let members = encoded
             .iter()
             .map(|bytes| ChangeRecord::decode(bytes))
@@ -1577,22 +1549,22 @@ impl LogicalChangeApplier {
         let store = db.store();
         // Reject malformed or recursive envelopes before mutating any member.
         for member in &members {
-            if !matches!(
-                member.operation,
-                ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
-            ) {
-                return Err(RedDBError::InvalidOperation(
-                    "unsupported replication transaction member".into(),
-                ));
-            }
+            reject_if!(
+                !matches!(
+                    member.operation,
+                    ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
+                ),
+                InvalidOperation,
+                "unsupported replication transaction member"
+            );
             if let Some(bytes) = &member.entity_bytes {
                 let entity = UnifiedStore::deserialize_entity(bytes, store.format_version())
                     .map_err(|error| RedDBError::Internal(error.to_string()))?;
-                if entity.id.raw() != member.entity_id {
-                    return Err(RedDBError::Internal(
-                        "replication member identity mismatch".into(),
-                    ));
-                }
+                reject_if!(
+                    entity.id.raw() != member.entity_id,
+                    Internal,
+                    "replication member identity mismatch"
+                );
             } else if member.operation != ChangeOperation::Delete {
                 return Err(RedDBError::Internal(
                     "replication member missing entity".into(),

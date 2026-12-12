@@ -62,25 +62,14 @@ pub struct TidBitmap {
 }
 
 /// Errors raised by bitmap operations.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum BitmapError {
     /// The bitmap exceeded its configured size cap. Caller
     /// should fall back to sequential scan or split the
     /// predicate further.
+    #[error("tid bitmap {current} bytes exceeds cap {cap}")]
     TooLarge { current: usize, cap: usize },
 }
-
-impl std::fmt::Display for BitmapError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooLarge { current, cap } => {
-                write!(f, "tid bitmap {current} bytes exceeds cap {cap}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for BitmapError {}
 
 impl TidBitmap {
     /// Create an empty bitmap with the default 32 MB cap.

@@ -607,11 +607,10 @@ pub(crate) fn intern_timeseries_series(
     }
 
     let ceiling = timeseries_max_series_per_collection(store, collection);
-    if rows.len() >= ceiling {
-        return Err(RedDBError::Query(format!(
-            "timeseries collection '{collection}' has reached its distinct series ceiling of {ceiling}"
-        )));
-    }
+    reject_query_if!(
+        rows.len() >= ceiling,
+        "timeseries collection '{collection}' has reached its distinct series ceiling of {ceiling}"
+    );
 
     let series_id = next_id;
     let mut fields = HashMap::new();
@@ -643,7 +642,7 @@ pub(crate) fn intern_timeseries_series(
                 }),
             ),
         )
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        .map_err(RedDBError::internal)?;
 
     maintain_timeseries_tag_index(store, collection, series_id, tags)?;
 
@@ -752,9 +751,7 @@ fn maintain_timeseries_tag_index(
                 ids.push(series_id);
                 ids.sort_unstable();
                 set_row_field(row, "series_ids", series_ids_value(&ids));
-                manager
-                    .update(entity)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                manager.update(entity).map_err(RedDBError::internal)?;
             }
             continue;
         }
@@ -784,7 +781,7 @@ fn maintain_timeseries_tag_index(
                     }),
                 ),
             )
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
     }
 
     Ok(())
@@ -1149,7 +1146,7 @@ fn save_timeseries_metadata(
                 }),
             ),
         )
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        .map_err(RedDBError::internal)?;
 
     Ok(())
 }

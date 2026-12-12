@@ -61,49 +61,33 @@ pub type RdbFileResult<T> = Result<T, RdbFileError>;
 
 pub const DEFAULT_FORMAT_VERSION: u32 = 1;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum RdbFileError {
+    #[error("native decode needs {required_bytes} bytes over read memory limit {limit_bytes}")]
     ReadLimitExceeded {
         required_bytes: usize,
         limit_bytes: usize,
     },
+    #[error("INVALID_OPERATION: {0}")]
     InvalidOperation(String),
+    #[error("io error: {0}")]
     Io(std::io::Error),
     /// A named zone of the `.rdb` cannot be trusted, so the store does not
     /// open. ADR 0074 §2 requires the zone be named and §4 requires the
     /// operator be pointed at `red salvage` rather than left with a panic.
+    #[error(
+        "{zone} zone of {} failed validation, so the store will not be opened \
+                 (opening it could only return data the zone can no longer vouch for). \
+                 Run the `SCRUB` statement to classify the fault and `red salvage` to \
+                 extract every entity the damage did not touch; `red salvage` never writes \
+                 into the damaged file (ADR 0074 §2/§4).",
+        path.display()
+    )]
     ZoneUnrecoverable {
         zone: &'static str,
         path: PathBuf,
     },
 }
-
-impl std::fmt::Display for RdbFileError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ReadLimitExceeded {
-                required_bytes,
-                limit_bytes,
-            } => write!(
-                f,
-                "native decode needs {required_bytes} bytes over read memory limit {limit_bytes}"
-            ),
-            Self::InvalidOperation(msg) => write!(f, "INVALID_OPERATION: {msg}"),
-            Self::Io(err) => write!(f, "io error: {err}"),
-            Self::ZoneUnrecoverable { zone, path } => write!(
-                f,
-                "{zone} zone of {} failed validation, so the store will not be opened \
-                 (opening it could only return data the zone can no longer vouch for). \
-                 Run the `SCRUB` statement to classify the fault and `red salvage` to \
-                 extract every entity the damage did not touch; `red salvage` never writes \
-                 into the damaged file (ADR 0074 §2/§4).",
-                path.display()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for RdbFileError {}
 
 impl From<std::io::Error> for RdbFileError {
     fn from(err: std::io::Error) -> Self {

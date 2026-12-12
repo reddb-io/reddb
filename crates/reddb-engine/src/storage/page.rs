@@ -272,45 +272,30 @@ impl PageHeader {
 }
 
 /// Page error types
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum PageError {
     /// Invalid page type byte
+    #[error("Invalid page type: {0}")]
     InvalidPageType(u8),
     /// Page checksum mismatch (corruption detected)
+    #[error("Checksum mismatch: expected 0x{:08X}, got 0x{:08X}", expected, actual)]
     ChecksumMismatch { expected: u32, actual: u32 },
     /// Invalid page size
+    #[error("Invalid page size: {} (expected {})", .0, PAGE_SIZE)]
     InvalidSize(usize),
     /// Page is full
+    #[error("Page is full")]
     PageFull,
     /// Cell index out of bounds
+    #[error("Cell index {0} out of bounds")]
     CellOutOfBounds(usize),
     /// Invalid cell pointer
+    #[error("Invalid cell pointer: {0}")]
     InvalidCellPointer(u16),
     /// Overflow required for large value
+    #[error("Value too large, overflow page required")]
     OverflowRequired,
 }
-
-impl std::fmt::Display for PageError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidPageType(t) => write!(f, "Invalid page type: {}", t),
-            Self::ChecksumMismatch { expected, actual } => {
-                write!(
-                    f,
-                    "Checksum mismatch: expected 0x{:08X}, got 0x{:08X}",
-                    expected, actual
-                )
-            }
-            Self::InvalidSize(s) => write!(f, "Invalid page size: {} (expected {})", s, PAGE_SIZE),
-            Self::PageFull => write!(f, "Page is full"),
-            Self::CellOutOfBounds(i) => write!(f, "Cell index {} out of bounds", i),
-            Self::InvalidCellPointer(p) => write!(f, "Invalid cell pointer: {}", p),
-            Self::OverflowRequired => write!(f, "Value too large, overflow page required"),
-        }
-    }
-}
-
-impl std::error::Error for PageError {}
 
 /// A 16 KiB page with header and content
 ///

@@ -279,7 +279,7 @@ impl DeletePublication {
                 }
                 self.manager
                     .update(entity.clone())
-                    .map_err(|e| RedDBError::Internal(e.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                 self.published += 1;
                 postimages.push(entity);
             }
@@ -315,7 +315,7 @@ impl DeletePublication {
             }
             self.manager
                 .update(entity.clone())
-                .map_err(|e| RedDBError::Internal(e.to_string()))?;
+                .map_err(RedDBError::internal)?;
             self.published += 1;
             #[cfg(test)]
             self.runtime.index_store_ref().mutation_test_hook(
@@ -405,9 +405,7 @@ impl DeletePublication {
                 } else {
                     current.set_xmax(self.stamp);
                 }
-                self.manager
-                    .update(current)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                self.manager.update(current).map_err(RedDBError::internal)?;
             }
         }
         Ok(())

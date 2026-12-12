@@ -17,6 +17,7 @@ name = "reddb_wire"
 path = "src/lib.rs"
 
 [dependencies]
+thiserror.workspace = true
 # Keystone type vocabulary (ADR 0052). Owns the engine `Value`; the legacy
 # protocol's WireValue<->Value conversions live in `legacy` because the orphan
 # rule pins them to WireValue's home crate once Value moved below wire.

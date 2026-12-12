@@ -97,7 +97,7 @@ impl RedDBRuntime {
         &self,
         query: &str,
         stmt: &reddb_rql::ast::GrantStmt,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         use crate::auth::privileges::{Action, GrantPrincipal};
         use crate::auth::UserId;
 
@@ -186,7 +186,7 @@ impl RedDBRuntime {
         &self,
         query: &str,
         stmt: &reddb_rql::ast::RevokeStmt,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         use crate::auth::privileges::Action;
         use crate::auth::UserId;
 
@@ -234,17 +234,16 @@ impl RedDBRuntime {
         &self,
         query: &str,
         stmt: &reddb_rql::ast::CreateUserStmt,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let auth_store = self.require_auth_store()?;
 
         let (_, grole) = current_auth_identity().ok_or_else(|| {
             RedDBError::Query("CREATE USER requires an authenticated principal".to_string())
         })?;
-        if grole != crate::auth::Role::Admin {
-            return Err(RedDBError::Query(
-                "CREATE USER requires Admin role".to_string(),
-            ));
-        }
+        reject_query_if!(
+            grole != crate::auth::Role::Admin,
+            "CREATE USER requires Admin role"
+        );
 
         let role = crate::auth::Role::from_str(&stmt.role)
             .ok_or_else(|| RedDBError::Query(format!("invalid role `{}`", stmt.role)))?;
@@ -252,11 +251,10 @@ impl RedDBRuntime {
             RedDBError::Query("CREATE USER requires a credential principal".to_string())
         })?;
         let target = crate::auth::UserId::from_parts(stmt.tenant.as_deref(), &stmt.username);
-        if !auth_store.check_user_lifecycle_authz(&actor, grole, "user:create", &target) {
-            return Err(RedDBError::Query(format!(
-                "CREATE USER denied by IAM policy: action `user:create` resource `user:{target}`"
-            )));
-        }
+        reject_query_if!(
+            !auth_store.check_user_lifecycle_authz(&actor, grole, "user:create", &target),
+            "CREATE USER denied by IAM policy: action `user:create` resource `user:{target}`"
+        );
         let user = auth_store
             .create_user_in_tenant(stmt.tenant.as_deref(), &stmt.username, &stmt.password, role)
             .map_err(|e| RedDBError::Query(e.to_string()))?;
@@ -283,7 +281,7 @@ impl RedDBRuntime {
         &self,
         query: &str,
         stmt: &reddb_rql::ast::AlterUserStmt,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         use crate::auth::UserId;
         use reddb_rql::ast::AlterUserAttribute;
 
@@ -292,11 +290,10 @@ impl RedDBRuntime {
         let (_, grole) = current_auth_identity().ok_or_else(|| {
             RedDBError::Query("ALTER USER requires an authenticated principal".to_string())
         })?;
-        if grole != crate::auth::Role::Admin {
-            return Err(RedDBError::Query(
-                "ALTER USER requires Admin role".to_string(),
-            ));
-        }
+        reject_query_if!(
+            grole != crate::auth::Role::Admin,
+            "ALTER USER requires Admin role"
+        );
 
         let target = UserId::from_parts(stmt.tenant.as_deref(), &stmt.username);
         let actor = current_auth_principal().ok_or_else(|| {
@@ -308,11 +305,10 @@ impl RedDBRuntime {
                 AlterUserAttribute::Password(_) => "user:password:change",
                 _ => "user:update",
             };
-            if !auth_store.check_user_lifecycle_authz(&actor, grole, action, &target) {
-                return Err(RedDBError::Query(format!(
-                    "ALTER USER denied by IAM policy: action `{action}` resource `user:{target}`"
-                )));
-            }
+            reject_query_if!(
+                !auth_store.check_user_lifecycle_authz(&actor, grole, action, &target),
+                "ALTER USER denied by IAM policy: action `{action}` resource `user:{target}`"
+            );
         }
 
         // Apply attributes incrementally — each one reads the current
@@ -333,11 +329,7 @@ impl RedDBRuntime {
                     attrs.valid_until = Some(ms);
                 }
                 AlterUserAttribute::ConnectionLimit(n) => {
-                    if *n < 0 {
-                        return Err(RedDBError::Query(
-                            "CONNECTION LIMIT must be non-negative".to_string(),
-                        ));
-                    }
+                    reject_query_if!(*n < 0, "CONNECTION LIMIT must be non-negative");
                     attrs.connection_limit = Some(*n as u32);
                 }
                 AlterUserAttribute::SetSearchPath(p) => {
@@ -414,7 +406,7 @@ impl RedDBRuntime {
         query: &str,
         id: &str,
         json: &str,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         use crate::auth::policies::Policy;
 
         let auth_store = self.require_auth_store()?;
@@ -426,22 +418,21 @@ impl RedDBRuntime {
         let pid = policy.id.clone();
         let tenant = current_tenant();
         if let Some(tenant) = &tenant {
-            if auth_store
-                .get_policy(&pid)
-                .is_some_and(|existing| existing.tenant.as_ref() != Some(tenant))
-            {
-                return Err(RedDBError::Query(
-                    "cannot overwrite a policy owned by another tenant or the platform".into(),
-                ));
-            }
+            reject_query_if!(
+                auth_store
+                    .get_policy(&pid)
+                    .is_some_and(|existing| existing.tenant.as_ref() != Some(tenant)),
+                "cannot overwrite a policy owned by another tenant or the platform"
+            );
             policy.tenant = Some(tenant.clone());
         }
-        let principal = self.with_policy_mutation_control(tenant.as_deref(), |actor, control| {
-            auth_store
-                .put_policy_with_control_events(policy, control)
-                .map_err(|e| RedDBError::Query(e.to_string()))?;
-            Ok(actor.to_string())
-        })?;
+        let principal =
+            self.with_policy_mutation_control(tenant.as_deref(), |actor, control| {
+                auth_store
+                    .put_policy_with_control_events(policy, control)
+                    .map_err(|e| RedDBError::Query(e.to_string()))?;
+                Ok(actor.to_string())
+            })?;
 
         tracing::info!(
             target: "audit",
@@ -466,29 +457,24 @@ impl RedDBRuntime {
         ))
     }
 
-    pub(crate) fn execute_drop_iam_policy(
-        &self,
-        query: &str,
-        id: &str,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub(crate) fn execute_drop_iam_policy(&self, query: &str, id: &str) -> CommandResult {
         let auth_store = self.require_auth_store()?;
         let tenant = current_tenant();
         if let Some(tenant) = &tenant {
-            if auth_store
-                .get_policy(id)
-                .is_some_and(|policy| policy.tenant.as_ref() != Some(tenant))
-            {
-                return Err(RedDBError::Query(
-                    "cannot drop a policy owned by another tenant or the platform".into(),
-                ));
-            }
+            reject_query_if!(
+                auth_store
+                    .get_policy(id)
+                    .is_some_and(|policy| policy.tenant.as_ref() != Some(tenant)),
+                "cannot drop a policy owned by another tenant or the platform"
+            );
         }
-        let principal = self.with_policy_mutation_control(tenant.as_deref(), |actor, control| {
-            auth_store
-                .delete_policy_with_control_events(id, control)
-                .map_err(|e| RedDBError::Query(e.to_string()))?;
-            Ok(actor.to_string())
-        })?;
+        let principal =
+            self.with_policy_mutation_control(tenant.as_deref(), |actor, control| {
+                auth_store
+                    .delete_policy_with_control_events(id, control)
+                    .map_err(|e| RedDBError::Query(e.to_string()))?;
+                Ok(actor.to_string())
+            })?;
 
         tracing::info!(
             target: "audit",
@@ -519,7 +505,7 @@ impl RedDBRuntime {
         policy_id: &str,
         principal: &reddb_rql::ast::PolicyPrincipalRef,
         attach: bool,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         use crate::auth::store::PrincipalRef;
         use crate::auth::UserId;
         use reddb_rql::ast::PolicyPrincipalRef;
@@ -608,7 +594,7 @@ impl RedDBRuntime {
         query: &str,
         policy_id: &str,
         principal: &reddb_rql::ast::PolicyPrincipalRef,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         self.execute_policy_attachment(query, policy_id, principal, true)
     }
 
@@ -617,7 +603,7 @@ impl RedDBRuntime {
         query: &str,
         policy_id: &str,
         principal: &reddb_rql::ast::PolicyPrincipalRef,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         self.execute_policy_attachment(query, policy_id, principal, false)
     }
 
@@ -625,7 +611,7 @@ impl RedDBRuntime {
         &self,
         query: &str,
         filter: Option<&reddb_rql::ast::PolicyPrincipalRef>,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         use crate::auth::UserId;
         use crate::storage::query::unified::UnifiedRecord;
         use reddb_rql::ast::PolicyPrincipalRef;
@@ -695,7 +681,7 @@ impl RedDBRuntime {
         query: &str,
         user: &reddb_rql::ast::PolicyUserRef,
         resource: Option<&reddb_rql::ast::PolicyResourceRef>,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         use crate::auth::UserId;
         use crate::storage::query::unified::UnifiedRecord;
         use reddb_types::Value as SchemaValue;
@@ -758,7 +744,7 @@ impl RedDBRuntime {
         &self,
         query: &str,
         source: &reddb_rql::ast::LintPolicySource,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         use crate::auth::policy_linter::lint;
         use crate::storage::query::unified::UnifiedRecord;
         use reddb_rql::ast::LintPolicySource;
@@ -844,7 +830,7 @@ impl RedDBRuntime {
         query: &str,
         target: &str,
         dry_run: bool,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         use crate::auth::enforcement_mode::PolicyEnforcementMode;
         use crate::auth::migrate_policy_mode::{
             principal_label, simulate_migration_delta, MigratePolicyDelta,
@@ -863,11 +849,7 @@ impl RedDBRuntime {
                 "MIGRATE POLICY MODE: invalid target `{target}` (expected `policy_only`)"
             ))
         })?;
-        if parsed != PolicyEnforcementMode::PolicyOnly {
-            return Err(RedDBError::Query(format!(
-                "MIGRATE POLICY MODE: target `{target}` is not supported — only `policy_only` may be migrated to via this command"
-            )));
-        }
+        reject_query_if!(parsed != PolicyEnforcementMode::PolicyOnly, "MIGRATE POLICY MODE: target `{target}` is not supported — only `policy_only` may be migrated to via this command");
 
         let auth_store = self.require_auth_store()?;
 
@@ -944,10 +926,8 @@ impl RedDBRuntime {
             } else {
                 String::new()
             };
-            return Err(RedDBError::Query(format!(
-                "MIGRATE POLICY MODE refused: {n} principal/action/resource pair(s) would lose access under `policy_only`. Run `MIGRATE POLICY MODE TO '{target}' DRY RUN` to inspect. Sample: {summary}{more}",
-                n = deltas.len(),
-            )));
+            return Err(query_error!("MIGRATE POLICY MODE refused: {n} principal/action/resource pair(s) would lose access under `policy_only`. Run `MIGRATE POLICY MODE TO '{target}' DRY RUN` to inspect. Sample: {summary}{more}",
+                n = deltas.len()));
         }
 
         // Mutate the live enforcement mode only on the non-dry-run
@@ -998,7 +978,7 @@ impl RedDBRuntime {
         user: &reddb_rql::ast::PolicyUserRef,
         action: &str,
         resource: &reddb_rql::ast::PolicyResourceRef,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         use crate::auth::policies::ResourceRef;
         use crate::auth::store::SimCtx;
         use crate::auth::UserId;

@@ -117,7 +117,7 @@ impl UnifiedStore {
             && !self.vault_publication_lock.is_owned_by_current_thread()
     }
 
-    pub(crate) fn publish_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
+    pub(crate) fn publish_rows(&self, rows: RowPublication) -> StoreResult<()> {
         assert!(!Self::deferred_store_wal_capture_active());
         Self::validate_row_publication(&rows)?;
         if (self.commit.is_none() && self.config.embedded_wal_path.is_none())
@@ -138,7 +138,7 @@ impl UnifiedStore {
         prepare: impl FnOnce(&UnifiedStore, &[RowPublication]) -> Result<(RowPublication, T), StoreError>
             + Send
             + 'static,
-    ) -> Result<T, StoreError> {
+    ) -> StoreResult<T> {
         let output = Arc::new(parking_lot::Mutex::new(None));
         let prepared_output = Arc::clone(&output);
         self.enqueue_row_preparation(
@@ -156,7 +156,7 @@ impl UnifiedStore {
         Ok(value)
     }
 
-    fn row_publication_bytes(&self, rows: &RowPublication) -> Result<u64, StoreError> {
+    fn row_publication_bytes(&self, rows: &RowPublication) -> StoreResult<u64> {
         let estimate_entity =
             |collection: &str, entity: &UnifiedEntity, has_metadata: bool| -> u64 {
                 (crate::storage::unified::memory_size::entity_bytes(entity) as u64)
@@ -192,18 +192,14 @@ impl UnifiedStore {
         Ok(bytes)
     }
 
-    fn validate_row_publication(rows: &RowPublication) -> Result<(), StoreError> {
+    fn validate_row_publication(rows: &RowPublication) -> StoreResult<()> {
         for (collection, entity, _) in rows.inserts.iter().chain(&rows.replacements) {
             super::config_keys::validate_config_entity(collection, entity)?;
         }
         Ok(())
     }
 
-    fn enqueue_row_preparation(
-        &self,
-        prepare: RowPreparation,
-        bytes: u64,
-    ) -> Result<(), StoreError> {
+    fn enqueue_row_preparation(&self, prepare: RowPreparation, bytes: u64) -> StoreResult<()> {
         assert!(!Self::deferred_store_wal_capture_active());
         // A reentrant caller must not wait for another thread to take its lock.
         if (self.commit.is_none() && self.config.embedded_wal_path.is_none())
@@ -375,7 +371,7 @@ impl UnifiedStore {
         let _ = flush(&mut rows, &mut results);
     }
 
-    fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
+    fn publish_row_group(&self, rows: Vec<RowPublication>) -> StoreResult<()> {
         self.publish_row_group_with_transients(rows, &[], None)
     }
 
@@ -383,7 +379,7 @@ impl UnifiedStore {
         &self,
         rows: RowPublication,
         replay_wal: DeferredStoreWalActions,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         self.publish_row_group_with_transients(vec![rows], &[], Some(replay_wal))
     }
 
@@ -398,7 +394,7 @@ impl UnifiedStore {
         entities: Vec<UnifiedEntity>,
         metadata: &Metadata,
         mut previous: Option<EntityId>,
-    ) -> Result<bool, StoreError> {
+    ) -> StoreResult<bool> {
         let ids: Vec<_> = entities.iter().map(|entity| entity.id).collect();
         let mut rows = Vec::with_capacity(ids.len());
         let mut bytes = 0u64;
@@ -437,7 +433,7 @@ impl UnifiedStore {
         rows: Vec<RowPublication>,
         transients: &[EntityId],
         control_wal: Option<DeferredStoreWalActions>,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let _publication = self.vault_publication_lock.lock();
         for request in &rows {
             Self::validate_row_publication(request)?;

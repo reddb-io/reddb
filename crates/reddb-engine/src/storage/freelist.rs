@@ -41,27 +41,18 @@ const COUNT_OFFSET: usize = HEADER_SIZE + 4;
 const PAGE_IDS_OFFSET: usize = HEADER_SIZE + 8;
 
 /// Free list error types
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum FreeListError {
     /// Freelist is empty
+    #[error("Freelist is empty")]
     Empty,
     /// Freelist is corrupted
+    #[error("Freelist corrupted: {0}")]
     Corrupted(String),
     /// Invalid trunk page
+    #[error("Invalid trunk page: {0}")]
     InvalidTrunk(u32),
 }
-
-impl std::fmt::Display for FreeListError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty => write!(f, "Freelist is empty"),
-            Self::Corrupted(msg) => write!(f, "Freelist corrupted: {}", msg),
-            Self::InvalidTrunk(id) => write!(f, "Invalid trunk page: {}", id),
-        }
-    }
-}
-
-impl std::error::Error for FreeListError {}
 
 /// In-memory freelist tracking
 ///

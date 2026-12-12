@@ -91,7 +91,7 @@ struct NativeReplayTarget<'a> {
 }
 
 impl reddb_engine::storage::store_wal::StoreReplayTarget for NativeReplayTarget<'_> {
-    fn set_aux_metadata(&self, bytes: &[u8]) -> Result<(), StoreError> {
+    fn set_aux_metadata(&self, bytes: &[u8]) -> StoreResult<()> {
         let bytes = reddb_engine::catalog::codec::canonicalize_collection_contract_blob(bytes)
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
         self.store.resident.set_aux_metadata(bytes);
@@ -100,17 +100,17 @@ impl reddb_engine::storage::store_wal::StoreReplayTarget for NativeReplayTarget<
     fn has_collection(&self, name: &str) -> bool {
         self.store.get_collection(name).is_some()
     }
-    fn create_collection(&self, name: &str) -> Result<(), StoreError> {
+    fn create_collection(&self, name: &str) -> StoreResult<()> {
         self.store.create_collection_in_memory(name)
     }
-    fn drop_collection(&self, name: &str) -> Result<(), StoreError> {
+    fn drop_collection(&self, name: &str) -> StoreResult<()> {
         self.store.drop_collection_in_memory(name)
     }
-    fn upsert(&self, collection: &str, record: &[u8]) -> Result<(), StoreError> {
+    fn upsert(&self, collection: &str, record: &[u8]) -> StoreResult<()> {
         self.store
             .apply_replayed_upsert(collection, record, self.update_btrees)
     }
-    fn delete(&self, collection: &str, id: EntityId) -> Result<(), StoreError> {
+    fn delete(&self, collection: &str, id: EntityId) -> StoreResult<()> {
         self.store
             .apply_replayed_delete(collection, id, self.update_btrees)
     }
@@ -120,7 +120,7 @@ impl reddb_engine::storage::store_wal::StoreReplayTarget for NativeReplayTarget<
         stamp: u64,
         branch_epoch: Option<u64>,
         entity_ids: &[u64],
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         self.store.apply_replayed_bulk_stamp_xmax(
             collection,
             stamp,
@@ -129,11 +129,11 @@ impl reddb_engine::storage::store_wal::StoreReplayTarget for NativeReplayTarget<
             self.update_btrees,
         )
     }
-    fn bulk_delete(&self, collection: &str, entity_ids: &[u64]) -> Result<(), StoreError> {
+    fn bulk_delete(&self, collection: &str, entity_ids: &[u64]) -> StoreResult<()> {
         self.store
             .apply_replayed_bulk_delete(collection, entity_ids, self.update_btrees)
     }
-    fn refresh(&self, collection: &str, records: &[Vec<u8>]) -> Result<(), StoreError> {
+    fn refresh(&self, collection: &str, records: &[Vec<u8>]) -> StoreResult<()> {
         self.store
             .apply_replayed_refresh_collection(collection, records, self.update_btrees)
     }
@@ -2510,7 +2510,7 @@ impl UnifiedStore {
             .test_fail_flush_after(bytes);
     }
 
-    pub(crate) fn sync_control_metadata(&self) -> Result<(), StoreError> {
+    pub(crate) fn sync_control_metadata(&self) -> StoreResult<()> {
         if let Some(commit) = &self.commit {
             commit.sync_pending().map_err(StoreError::Io)?;
         }
@@ -2539,7 +2539,7 @@ impl UnifiedStore {
     pub(crate) fn enqueue_deferred_store_wal_actions(
         &self,
         actions: DeferredStoreWalActions,
-    ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
+    ) -> StoreResult<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>> {
         if actions.actions.is_empty() {
             return Ok(None);
         }
@@ -2601,7 +2601,7 @@ impl UnifiedStore {
     pub(crate) fn append_deferred_store_wal_actions(
         &self,
         actions: DeferredStoreWalActions,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         if actions.actions.is_empty() {
             return Ok(());
         }
@@ -2692,7 +2692,7 @@ impl UnifiedStore {
     pub(crate) fn finish_paged_write(
         &self,
         actions: impl IntoIterator<Item = StoreWalAction>,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         // A store whose published trees are immutable between checkpoints
         // (bounded residency, or a file with tree proofs) applies a row to
         // its tree only at a checkpoint, from the WAL image kept here. Without
@@ -2706,7 +2706,7 @@ impl UnifiedStore {
         &self,
         actions: impl IntoIterator<Item = StoreWalAction>,
         track: bool,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         if self.is_read_only() {
             return Ok(());
         }
@@ -2764,15 +2764,12 @@ impl UnifiedStore {
         Ok(())
     }
 
-    pub(crate) fn apply_encoded_store_wal_action(&self, payload: &[u8]) -> Result<(), StoreError> {
+    pub(crate) fn apply_encoded_store_wal_action(&self, payload: &[u8]) -> StoreResult<()> {
         let action = StoreWalAction::decode(payload).map_err(StoreError::Io)?;
         self.apply_replayed_action(&action, true)
     }
 
-    fn append_embedded_store_wal_actions(
-        &self,
-        actions: &[StoreWalAction],
-    ) -> Result<(), StoreError> {
+    fn append_embedded_store_wal_actions(&self, actions: &[StoreWalAction]) -> StoreResult<()> {
         self.append_embedded_store_wal_actions_with_resident(actions, false)
     }
 
@@ -2780,7 +2777,7 @@ impl UnifiedStore {
         &self,
         actions: &[StoreWalAction],
         resident_covers_actions: bool,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let Some(path) = self.config.embedded_wal_path.as_deref() else {
             return Ok(());
         };
@@ -2828,7 +2825,7 @@ impl UnifiedStore {
         path: &Path,
         payloads: &[Vec<u8>],
         encoded_len: u64,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         self.recover_full_embedded_wal_inner(path, payloads, encoded_len, false, true)
     }
 
@@ -2839,7 +2836,7 @@ impl UnifiedStore {
         encoded_len: u64,
         resident_covers_actions: bool,
         retry_before_checkpoint: bool,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let _vault_guard = self.vault_publication_lock.lock();
         // When invoked outside the caller's publication lock, another writer
         // may already have reclaimed space; retry before checkpointing.
@@ -2928,7 +2925,7 @@ impl UnifiedStore {
     pub(super) fn enqueue_grouped_actions(
         &self,
         actions: &[StoreWalAction],
-    ) -> Result<Option<PendingResultCacheAppend>, StoreError> {
+    ) -> StoreResult<Option<PendingResultCacheAppend>> {
         let track =
             self.config.resident_memory_bytes_max.is_some() || self.immutable_paged_base()?;
         self.enqueue_grouped_actions_with_projection(actions, track)
@@ -2938,7 +2935,7 @@ impl UnifiedStore {
         &self,
         actions: &[StoreWalAction],
         track: bool,
-    ) -> Result<Option<PendingResultCacheAppend>, StoreError> {
+    ) -> StoreResult<Option<PendingResultCacheAppend>> {
         if self.config.durability_mode != DurabilityMode::WalDurableGrouped
             || deferred_store_wal_capture_active()
             || self.is_read_only()
@@ -3008,7 +3005,7 @@ impl UnifiedStore {
         &self,
         pending: &mut PendingResultCacheAppend,
         actions: &[StoreWalAction],
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let result = match &mut pending.backend {
             PendingGroupedBackend::Embedded(embedded) => match embedded.wait() {
                 Ok(_) => Ok(()),
@@ -3064,7 +3061,7 @@ impl UnifiedStore {
         &self,
         action: &StoreWalAction,
         update_btrees: bool,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         reddb_engine::storage::store_wal::apply_replayed_action(
             &NativeReplayTarget {
                 store: self,
@@ -3094,7 +3091,7 @@ impl UnifiedStore {
         &self,
         name: &str,
         entities: Vec<UnifiedEntity>,
-    ) -> Result<Vec<Vec<u8>>, StoreError> {
+    ) -> StoreResult<Vec<Vec<u8>>> {
         let name = Self::canonical_collection(name);
         let fv = self.format_version();
 
@@ -3156,7 +3153,7 @@ impl UnifiedStore {
         prepared: &[UnifiedEntity],
         serialized: &[Vec<u8>],
         update_btrees: bool,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         self.resident
             .swap_collection_state(name, new_manager, prepared);
 
@@ -3187,7 +3184,7 @@ impl UnifiedStore {
         collection: &str,
         records: &[Vec<u8>],
         update_btrees: bool,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let collection = Self::canonical_collection(collection);
         let (new_manager, prepared) = self.resident.prepare_replayed_refresh_collection(
             collection,
@@ -3216,7 +3213,7 @@ impl UnifiedStore {
         &self,
         name: &str,
         records: Vec<Vec<u8>>,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let name = Self::canonical_collection(name);
         self.apply_replayed_refresh_collection(name, &records, true)?;
         self.finish_paged_write([StoreWalAction::RefreshCollection {
@@ -3226,13 +3223,13 @@ impl UnifiedStore {
         Ok(())
     }
 
-    pub(crate) fn create_collection_in_memory(&self, name: &str) -> Result<(), StoreError> {
+    pub(crate) fn create_collection_in_memory(&self, name: &str) -> StoreResult<()> {
         let name = Self::canonical_collection(name);
         self.resident
             .create_collection_in_memory(name, &self.config.manager_config)
     }
 
-    pub(super) fn drop_collection_in_memory(&self, name: &str) -> Result<(), StoreError> {
+    pub(super) fn drop_collection_in_memory(&self, name: &str) -> StoreResult<()> {
         let name = Self::canonical_collection(name);
         self.resident.drop_collection_in_memory(name, || {
             if let Some(tree) = self.btree_indices.write().remove(name) {
@@ -3246,7 +3243,7 @@ impl UnifiedStore {
         collection: &str,
         record: &[u8],
         update_btrees: bool,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let collection = Self::canonical_collection(collection);
         let id = self.resident.apply_replayed_upsert(
             collection,
@@ -3288,7 +3285,7 @@ impl UnifiedStore {
         collection: &str,
         id: EntityId,
         update_btrees: bool,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let collection = Self::canonical_collection(collection);
         let immutable = self.immutable_paged_base()?;
         self.resident.apply_replayed_delete(collection, id, || {
@@ -3313,7 +3310,7 @@ impl UnifiedStore {
         branch_epoch: Option<u64>,
         entity_ids: &[u64],
         update_btrees: bool,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let collection = Self::canonical_collection(collection);
         let stamped_ids = self.resident.apply_replayed_bulk_stamp_xmax(
             collection,
@@ -3360,7 +3357,7 @@ impl UnifiedStore {
         collection: &str,
         entity_ids: &[u64],
         update_btrees: bool,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let collection = Self::canonical_collection(collection);
         let immutable = self.immutable_paged_base()?;
         let deleted_ids = self

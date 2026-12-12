@@ -48,16 +48,9 @@ impl ContractOrigin {
 }
 
 /// A decoded contract is authoritative; it cannot be repaired from row contents.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("invalid collection contract: {0}")]
 pub struct CollectionContractDecodeError(pub String);
-
-impl std::fmt::Display for CollectionContractDecodeError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "invalid collection contract: {}", self.0)
-    }
-}
-
-impl std::error::Error for CollectionContractDecodeError {}
 
 pub fn is_collection_contract_decode_error(error: &std::io::Error) -> bool {
     error

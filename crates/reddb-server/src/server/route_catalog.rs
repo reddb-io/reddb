@@ -760,47 +760,43 @@ impl<'a, P: CommandPolicyEngine + ?Sized> CommandAuthorizer<'a, P> {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum CommandAuthorizationError {
+    #[error("unknown command {0}")]
     UnknownCommand(String),
+    #[error("command {command_id} denied by policy")]
     Denied { command_id: &'static str },
 }
-
-impl fmt::Display for CommandAuthorizationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownCommand(id) => write!(f, "unknown command {id}"),
-            Self::Denied { command_id } => write!(f, "command {command_id} denied by policy"),
-        }
-    }
-}
-
-impl std::error::Error for CommandAuthorizationError {}
 
 pub(crate) struct RouteMatch<'a> {
     pub(crate) spec: &'a RouteSpec,
     pub(crate) params: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum RouteCatalogError {
+    #[error("command {id} has no authorization decision")]
     UndeclaredCommandAuth {
         id: &'static str,
     },
+    #[error("route {route_id} has invalid pattern {pattern}: {reason}")]
     InvalidPattern {
         route_id: &'static str,
         pattern: &'static str,
         reason: String,
     },
+    #[error("duplicate route id {id}")]
     DuplicateRouteId {
         id: &'static str,
     },
+    #[error("duplicate route {method} {pattern}: {first_id} conflicts with {second_id}")]
     DuplicateRoute {
         method: RouteMethod,
         pattern: &'static str,
         first_id: &'static str,
         second_id: &'static str,
     },
+    #[error("ambiguous dynamic route for {method}: {first_id} {first_pattern} overlaps {second_id} {second_pattern}")]
     AmbiguousDynamicRoutes {
         method: RouteMethod,
         first_id: &'static str,
@@ -809,43 +805,6 @@ pub(crate) enum RouteCatalogError {
         second_pattern: &'static str,
     },
 }
-
-impl fmt::Display for RouteCatalogError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UndeclaredCommandAuth { id } => {
-                write!(f, "command {id} has no authorization decision")
-            }
-            Self::InvalidPattern {
-                route_id,
-                pattern,
-                reason,
-            } => write!(f, "route {route_id} has invalid pattern {pattern}: {reason}"),
-            Self::DuplicateRouteId { id } => write!(f, "duplicate route id {id}"),
-            Self::DuplicateRoute {
-                method,
-                pattern,
-                first_id,
-                second_id,
-            } => write!(
-                f,
-                "duplicate route {method} {pattern}: {first_id} conflicts with {second_id}"
-            ),
-            Self::AmbiguousDynamicRoutes {
-                method,
-                first_id,
-                first_pattern,
-                second_id,
-                second_pattern,
-            } => write!(
-                f,
-                "ambiguous dynamic route for {method}: {first_id} {first_pattern} overlaps {second_id} {second_pattern}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for RouteCatalogError {}
 
 #[derive(Clone, Debug)]
 struct CompiledRoute {

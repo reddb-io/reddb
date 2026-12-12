@@ -76,55 +76,32 @@ impl ProjectionSchema {
 
 /// Errors from projection emit/scan. Every variant fails closed — a corrupt
 /// or unsupported input is rejected, never silently mis-decoded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProjectionError {
     /// A value's runtime type did not match the column's declared type.
+    #[error("projection column {column}: expected {expected}, found {found}")]
     TypeMismatch {
         column: usize,
         expected: DataType,
         found: &'static str,
     },
     /// A row's arity did not match the schema width.
+    #[error("projection row width mismatch: expected {expected}, got {found}")]
     RowWidth { expected: usize, found: usize },
     /// LSNs must be strictly increasing on the append-only log.
+    #[error("projection: non-monotonic lsn {next} after {last}")]
     NonMonotonicLsn { last: u64, next: u64 },
     /// The sealed `RDCC` frame failed to decode (bad magic, CRC, directory…).
+    #[error("projection segment decode failed: {0}")]
     Block(ColumnBlockError),
     /// The crypto page envelope failed to open (wrong key, tampering, clip).
+    #[error("projection segment envelope failed: {0}")]
     Envelope(String),
     /// A decoded column stream was ragged for its fixed-width type, or a
     /// column expected by the schema was absent from the segment.
+    #[error("projection segment corrupt: {0}")]
     CorruptSegment(&'static str),
 }
-
-impl std::fmt::Display for ProjectionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TypeMismatch {
-                column,
-                expected,
-                found,
-            } => write!(
-                f,
-                "projection column {column}: expected {expected}, found {found}"
-            ),
-            Self::RowWidth { expected, found } => {
-                write!(
-                    f,
-                    "projection row width mismatch: expected {expected}, got {found}"
-                )
-            }
-            Self::NonMonotonicLsn { last, next } => {
-                write!(f, "projection: non-monotonic lsn {next} after {last}")
-            }
-            Self::Block(e) => write!(f, "projection segment decode failed: {e}"),
-            Self::Envelope(detail) => write!(f, "projection segment envelope failed: {detail}"),
-            Self::CorruptSegment(detail) => write!(f, "projection segment corrupt: {detail}"),
-        }
-    }
-}
-
-impl std::error::Error for ProjectionError {}
 
 impl ProjectionError {
     fn is_projection_artifact_failure(&self) -> bool {

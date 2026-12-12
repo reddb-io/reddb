@@ -34,30 +34,21 @@ fn check_shared_cancel(token: &Option<CancelToken>) -> Result<(), IterError> {
 pub type IterResult = Result<Option<Binding>, IterError>;
 
 /// Iterator errors
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum IterError {
     /// Execution error
+    #[error("Execution error: {0}")]
     Execution(String),
     /// Timeout
+    #[error("Query timeout")]
     Timeout,
     /// Cancelled
+    #[error("Query cancelled")]
     Cancelled,
     /// Resource exhausted
+    #[error("Resource exhausted: {0}")]
     ResourceExhausted(String),
 }
-
-impl std::fmt::Display for IterError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            IterError::Execution(msg) => write!(f, "Execution error: {}", msg),
-            IterError::Timeout => write!(f, "Query timeout"),
-            IterError::Cancelled => write!(f, "Query cancelled"),
-            IterError::ResourceExhausted(msg) => write!(f, "Resource exhausted: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for IterError {}
 
 /// Core trait for binding iterators
 pub trait BindingIterator: Debug + Send {

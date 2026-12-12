@@ -208,9 +208,7 @@ fn post_json_checked(
                 failure_label.to_string()
             }
         });
-        return Err(RedDBError::Query(format!(
-            "{failure_label} (status {status}): {message}"
-        )));
+        return Err(query_error!("{failure_label} (status {status}): {message}"));
     }
     Ok(body)
 }
@@ -273,15 +271,15 @@ pub fn openai_prompt(request: OpenAiPromptRequest) -> RedDBResult<AiPromptRespon
 
 #[deprecated(since = "1.0.0", note = "use anthropic_prompt_async with AiTransport")]
 pub fn anthropic_prompt(request: AnthropicPromptRequest) -> RedDBResult<AiPromptResponse> {
-    if request.api_key.trim().is_empty() {
-        return Err(RedDBError::Query("Anthropic API key cannot be empty".to_string()));
-    }
-    if request.model.trim().is_empty() {
-        return Err(RedDBError::Query("Anthropic model cannot be empty".to_string()));
-    }
-    if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query("prompt cannot be empty".to_string()));
-    }
+    reject_query_if!(
+        request.api_key.trim().is_empty(),
+        "Anthropic API key cannot be empty"
+    );
+    reject_query_if!(
+        request.model.trim().is_empty(),
+        "Anthropic model cannot be empty"
+    );
+    reject_query_if!(request.prompt.trim().is_empty(), "prompt cannot be empty");
     let url = format!("{}/messages", request.api_base.trim_end_matches('/'));
     let payload = build_anthropic_prompt_payload(
         &request.model,
@@ -314,16 +312,14 @@ pub async fn openai_embeddings_async(
     transport: &crate::runtime::ai::transport::AiTransport,
     request: OpenAiEmbeddingRequest,
 ) -> RedDBResult<OpenAiEmbeddingResponse> {
-    if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI embedding model cannot be empty".to_string(),
-        ));
-    }
-    if request.inputs.is_empty() {
-        return Err(RedDBError::Query(
-            "at least one input is required for embeddings".to_string(),
-        ));
-    }
+    reject_query_if!(
+        request.model.trim().is_empty(),
+        "OpenAI embedding model cannot be empty"
+    );
+    reject_query_if!(
+        request.inputs.is_empty(),
+        "at least one input is required for embeddings"
+    );
 
     let url = format!("{}/embeddings", request.api_base.trim_end_matches('/'));
     let payload =
@@ -351,14 +347,11 @@ pub async fn openai_prompt_async(
     transport: &crate::runtime::ai::transport::AiTransport,
     request: OpenAiPromptRequest,
 ) -> RedDBResult<AiPromptResponse> {
-    if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI prompt model cannot be empty".to_string(),
-        ));
-    }
-    if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query("prompt cannot be empty".to_string()));
-    }
+    reject_query_if!(
+        request.model.trim().is_empty(),
+        "OpenAI prompt model cannot be empty"
+    );
+    reject_query_if!(request.prompt.trim().is_empty(), "prompt cannot be empty");
 
     let url = format!(
         "{}/chat/completions",
@@ -419,14 +412,11 @@ pub fn openai_prompt_streaming(
     request: OpenAiPromptRequest,
     mut on_chunk: impl FnMut(&str) -> RedDBResult<()>,
 ) -> RedDBResult<AiPromptResponse> {
-    if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI prompt model cannot be empty".to_string(),
-        ));
-    }
-    if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query("prompt cannot be empty".to_string()));
-    }
+    reject_query_if!(
+        request.model.trim().is_empty(),
+        "OpenAI prompt model cannot be empty"
+    );
+    reject_query_if!(request.prompt.trim().is_empty(), "prompt cannot be empty");
 
     let url = format!(
         "{}/chat/completions",
@@ -470,9 +460,9 @@ pub fn openai_prompt_streaming(
             .unwrap_or_else(|err| format!("failed to read response body: {err}"));
         let message = openai_error_message(&body)
             .unwrap_or_else(|| "OpenAI prompt request failed".to_string());
-        return Err(RedDBError::Query(format!(
+        return Err(query_error!(
             "OpenAI prompt request failed (status {status}): {message}"
-        )));
+        ));
     }
 
     let mut model = request.model;
@@ -556,11 +546,10 @@ pub fn openai_prompt_streaming(
         }
     }
 
-    if chunks.is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI streaming prompt response missing text content".to_string(),
-        ));
-    }
+    reject_query_if!(
+        chunks.is_empty(),
+        "OpenAI streaming prompt response missing text content"
+    );
 
     let output_text = chunks.concat();
     let total_tokens = total_tokens.or_else(|| match (prompt_tokens, completion_tokens) {
@@ -588,19 +577,15 @@ pub async fn anthropic_prompt_async(
     transport: &crate::runtime::ai::transport::AiTransport,
     request: AnthropicPromptRequest,
 ) -> RedDBResult<AiPromptResponse> {
-    if request.api_key.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "Anthropic API key cannot be empty".to_string(),
-        ));
-    }
-    if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "Anthropic model cannot be empty".to_string(),
-        ));
-    }
-    if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query("prompt cannot be empty".to_string()));
-    }
+    reject_query_if!(
+        request.api_key.trim().is_empty(),
+        "Anthropic API key cannot be empty"
+    );
+    reject_query_if!(
+        request.model.trim().is_empty(),
+        "Anthropic model cannot be empty"
+    );
+    reject_query_if!(request.prompt.trim().is_empty(), "prompt cannot be empty");
 
     let url = format!("{}/messages", request.api_base.trim_end_matches('/'));
     let payload = build_anthropic_prompt_payload(
@@ -628,11 +613,10 @@ pub async fn anthropic_chat_async(
     transport: &crate::runtime::ai::transport::AiTransport,
     request: AnthropicChatRequest,
 ) -> RedDBResult<AiChatResponse> {
-    if request.api_key.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "Anthropic API key cannot be empty".to_string(),
-        ));
-    }
+    reject_query_if!(
+        request.api_key.trim().is_empty(),
+        "Anthropic API key cannot be empty"
+    );
     validate_chat_request(&request.model, &request.chat)?;
     let url = format!("{}/messages", request.api_base.trim_end_matches('/'));
     let payload = build_anthropic_chat_payload(&request.model, &request.chat);
@@ -709,26 +693,21 @@ fn provider_error_message(body: &str) -> Option<String> {
 }
 
 fn validate_chat_request(model: &str, request: &AiChatRequest) -> RedDBResult<()> {
-    if model.trim().is_empty() {
-        return Err(RedDBError::Query("chat model cannot be empty".to_string()));
-    }
-    if request.messages.is_empty() {
-        return Err(RedDBError::Query(
-            "chat requires at least one message".to_string(),
-        ));
-    }
+    reject_query_if!(model.trim().is_empty(), "chat model cannot be empty");
+    reject_query_if!(
+        request.messages.is_empty(),
+        "chat requires at least one message"
+    );
     for tool in &request.tools {
-        if tool.name.trim().is_empty() {
-            return Err(RedDBError::Query(
-                "chat tool name cannot be empty".to_string(),
-            ));
-        }
-        if tool.input_schema.as_object().is_none() {
-            return Err(RedDBError::Query(format!(
-                "chat tool `{}` input schema must be an object",
-                tool.name
-            )));
-        }
+        reject_query_if!(
+            tool.name.trim().is_empty(),
+            "chat tool name cannot be empty"
+        );
+        reject_query_if!(
+            tool.input_schema.as_object().is_none(),
+            "chat tool `{}` input schema must be an object",
+            tool.name
+        );
     }
     Ok(())
 }
@@ -977,14 +956,12 @@ fn parse_openai_prompt_response(
         .to_string();
 
     let Some(choices) = json.get("choices").and_then(JsonValue::as_array) else {
-        return Err(RedDBError::Query(
-            "OpenAI prompt response missing 'choices' array".to_string(),
+        return Err(query_error!(
+            "OpenAI prompt response missing 'choices' array"
         ));
     };
     let Some(first_choice) = choices.first() else {
-        return Err(RedDBError::Query(
-            "OpenAI prompt response contains no choices".to_string(),
-        ));
+        return Err(query_error!("OpenAI prompt response contains no choices"));
     };
 
     let output_text = first_choice
@@ -1116,11 +1093,10 @@ fn parse_openai_streaming_prompt_response(
         }
     }
 
-    if chunks.is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI streaming prompt response missing text content".to_string(),
-        ));
-    }
+    reject_query_if!(
+        chunks.is_empty(),
+        "OpenAI streaming prompt response missing text content"
+    );
 
     let output_text = chunks.concat();
     let total_tokens = total_tokens.or_else(|| match (prompt_tokens, completion_tokens) {
@@ -1156,8 +1132,8 @@ fn parse_anthropic_prompt_response(
         .to_string();
 
     let Some(content_parts) = json.get("content").and_then(JsonValue::as_array) else {
-        return Err(RedDBError::Query(
-            "Anthropic prompt response missing 'content' array".to_string(),
+        return Err(query_error!(
+            "Anthropic prompt response missing 'content' array"
         ));
     };
 
@@ -1209,9 +1185,9 @@ fn parse_tool_arguments(value: &JsonValue, provider: &str) -> RedDBResult<JsonVa
     if value.as_object().is_some() {
         return Ok(value.clone());
     }
-    Err(RedDBError::Query(format!(
+    Err(query_error!(
         "{provider} tool arguments must be a JSON object"
-    )))
+    ))
 }
 
 fn parse_openai_chat_response(body: &str, requested_model: &str) -> RedDBResult<AiChatResponse> {
@@ -1265,11 +1241,10 @@ fn parse_openai_chat_response(body: &str, requested_model: &str) -> RedDBResult<
             arguments: parse_tool_arguments(arguments, "OpenAI")?,
         });
     }
-    if output_text.is_none() && tool_calls.is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI chat response contains neither text nor tool calls".to_string(),
-        ));
-    }
+    reject_query_if!(
+        output_text.is_none() && tool_calls.is_empty(),
+        "OpenAI chat response contains neither text nor tool calls"
+    );
 
     let prompt_tokens = json
         .get("usage")
@@ -1340,11 +1315,10 @@ fn parse_anthropic_chat_response(body: &str, requested_model: &str) -> RedDBResu
             arguments: parse_tool_arguments(arguments, "Anthropic")?,
         });
     }
-    if output_text.is_none() && tool_calls.is_empty() {
-        return Err(RedDBError::Query(
-            "Anthropic chat response contains neither text nor tool calls".to_string(),
-        ));
-    }
+    reject_query_if!(
+        output_text.is_none() && tool_calls.is_empty(),
+        "Anthropic chat response contains neither text nor tool calls"
+    );
     let prompt_tokens = json
         .get("usage")
         .and_then(|usage| usage.get("input_tokens"))
@@ -1390,9 +1364,7 @@ fn parse_openai_embedding_response(body: &str) -> RedDBResult<OpenAiEmbeddingRes
         .to_string();
 
     let Some(data) = json.get("data").and_then(JsonValue::as_array) else {
-        return Err(RedDBError::Query(
-            "OpenAI response missing 'data' array".to_string(),
-        ));
+        return Err(query_error!("OpenAI response missing 'data' array"));
     };
 
     let mut rows: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
@@ -1404,21 +1376,20 @@ fn parse_openai_embedding_response(body: &str) -> RedDBResult<OpenAiEmbeddingRes
             .unwrap_or(position);
 
         let Some(embedding_values) = item.get("embedding").and_then(JsonValue::as_array) else {
-            return Err(RedDBError::Query(
-                "OpenAI response contains item without 'embedding' array".to_string(),
+            return Err(query_error!(
+                "OpenAI response contains item without 'embedding' array"
             ));
         };
-        if embedding_values.is_empty() {
-            return Err(RedDBError::Query(
-                "OpenAI response contains empty embedding vector".to_string(),
-            ));
-        }
+        reject_query_if!(
+            embedding_values.is_empty(),
+            "OpenAI response contains empty embedding vector"
+        );
 
         let mut embedding = Vec::with_capacity(embedding_values.len());
         for value in embedding_values {
             let Some(number) = value.as_f64() else {
-                return Err(RedDBError::Query(
-                    "OpenAI response contains non-numeric embedding value".to_string(),
+                return Err(query_error!(
+                    "OpenAI response contains non-numeric embedding value"
                 ));
             };
             embedding.push(number as f32);

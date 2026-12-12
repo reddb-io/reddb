@@ -126,26 +126,15 @@ impl RmgrId {
 }
 
 /// Errors raised by resource manager dispatch.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum RmgrError {
     /// No resource manager registered for this id.
+    #[error("no resource manager for {}", .0.name())]
     Unregistered(RmgrId),
     /// Subsystem-specific failure during redo / undo.
+    #[error("{} rmgr failed: {message}", rmgr.name())]
     SubsystemFailure { rmgr: RmgrId, message: String },
 }
-
-impl std::fmt::Display for RmgrError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unregistered(id) => write!(f, "no resource manager for {}", id.name()),
-            Self::SubsystemFailure { rmgr, message } => {
-                write!(f, "{} rmgr failed: {message}", rmgr.name())
-            }
-        }
-    }
-}
-
-impl std::error::Error for RmgrError {}
 
 /// Trait implemented by each subsystem that ships WAL records.
 /// Every method receives the raw record bytes (including the

@@ -102,22 +102,13 @@ impl HybridQueryBuilder {
         self
     }
 
-    /// Set minimum score threshold
-    pub fn min_score(mut self, score: f32) -> Self {
-        self.min_score = score;
-        self
-    }
-
-    /// Limit results
-    pub fn limit(mut self, n: usize) -> Self {
-        self.limit = Some(n);
-        self
-    }
-
-    /// Expand via cross-references
-    pub fn expand_via(mut self, ref_type: RefType) -> Self {
-        self.expand_refs = Some(ref_type);
-        self
+    builder_methods! {
+        /// Set minimum score threshold
+        min_score(score: f32) => min_score = score;
+        /// Limit results
+        limit(n: usize) => limit = Some(n);
+        /// Expand via cross-references
+        expand_via(ref_type: RefType) => expand_refs = Some(ref_type);
     }
 
     /// Execute the query

@@ -35,56 +35,29 @@ pub enum VarcharMode {
 }
 
 /// Errors raised by the parametric validators.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ParametricError {
     /// Input string exceeds VARCHAR's declared `max_len`.
+    #[error("string of length {actual} exceeds VARCHAR({max})")]
     VarcharOverflow { actual: usize, max: u32 },
     /// Decimal exceeds declared total precision.
+    #[error("decimal with {actual_digits} digits exceeds DECIMAL precision {precision}")]
     DecimalPrecisionOverflow { precision: u8, actual_digits: usize },
     /// Decimal scale doesn't match the declared scale (rounded
     /// would lose information).
+    #[error("decimal with {actual_fraction_digits} fractional digits exceeds DECIMAL scale {scale}")]
     DecimalScaleOverflow {
         scale: u8,
         actual_fraction_digits: usize,
     },
     /// Input is not a parsable decimal at all.
+    #[error("`{0}` is not a valid decimal literal")]
     NotADecimal(String),
     /// SqlTypeName modifier list doesn't match the expected
     /// shape for VARCHAR(n) / DECIMAL(p,s).
+    #[error("bad parametric modifier: {0}")]
     BadModifier(String),
 }
-
-impl std::fmt::Display for ParametricError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::VarcharOverflow { actual, max } => {
-                write!(f, "string of length {actual} exceeds VARCHAR({max})")
-            }
-            Self::DecimalPrecisionOverflow {
-                precision,
-                actual_digits,
-            } => {
-                write!(
-                    f,
-                    "decimal with {actual_digits} digits exceeds DECIMAL precision {precision}"
-                )
-            }
-            Self::DecimalScaleOverflow {
-                scale,
-                actual_fraction_digits,
-            } => {
-                write!(
-                    f,
-                    "decimal with {actual_fraction_digits} fractional digits exceeds DECIMAL scale {scale}"
-                )
-            }
-            Self::NotADecimal(input) => write!(f, "`{input}` is not a valid decimal literal"),
-            Self::BadModifier(reason) => write!(f, "bad parametric modifier: {reason}"),
-        }
-    }
-}
-
-impl std::error::Error for ParametricError {}
 
 /// Validate a `Value::Text` against a declared VARCHAR length
 /// limit. Returns the value unchanged on success, or a coerced

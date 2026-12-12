@@ -10,33 +10,21 @@ pub const COLUMN_BLOCK_HEADER_LEN: usize = 52;
 pub const COLUMN_BLOCK_DIR_ENTRY_LEN: usize = 54;
 pub const COLUMN_BLOCK_FOOTER_LEN: usize = 24;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ColumnBlockFrameError {
+    #[error("column block truncated")]
     Truncated,
+    #[error("bad column block magic: {0:?}")]
     BadMagic([u8; 4]),
+    #[error("bad column block tail magic: {0:?}")]
     BadTailMagic([u8; 4]),
+    #[error("unsupported column block version: {0}")]
     UnsupportedVersion(u16),
+    #[error("column directory entry out of range")]
     BadDirectory,
+    #[error("column block checksum mismatch: expected 0x{expected:08X}, got 0x{actual:08X}")]
     ChecksumMismatch { expected: u32, actual: u32 },
 }
-
-impl std::fmt::Display for ColumnBlockFrameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Truncated => write!(f, "column block truncated"),
-            Self::BadMagic(m) => write!(f, "bad column block magic: {m:?}"),
-            Self::BadTailMagic(m) => write!(f, "bad column block tail magic: {m:?}"),
-            Self::UnsupportedVersion(v) => write!(f, "unsupported column block version: {v}"),
-            Self::BadDirectory => write!(f, "column directory entry out of range"),
-            Self::ChecksumMismatch { expected, actual } => write!(
-                f,
-                "column block checksum mismatch: expected 0x{expected:08X}, got 0x{actual:08X}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ColumnBlockFrameError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnBlockPart<'a> {

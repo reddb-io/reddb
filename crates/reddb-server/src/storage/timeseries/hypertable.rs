@@ -812,57 +812,30 @@ impl HypertableRegistry {
 }
 
 /// Errors returned by [`HypertableRegistry::compact_columnar_chunks`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum CompactionError {
     /// Need at least 2 source chunks — merging 0 or 1 is a no-op.
+    #[error("compaction requires at least 2 source chunks")]
     InsufficientSources,
     /// One of the source chunks does not exist in this hypertable.
+    #[error("source chunk {}@{} not found", .0.hypertable, .0.start_ns)]
     ChunkNotFound(ChunkId),
     /// A source chunk is not yet sealed — only sealed chunks can be compacted.
+    #[error("source chunk {}@{} is not sealed", .0.hypertable, .0.start_ns)]
     ChunkNotSealed(ChunkId),
     /// A source chunk is not in columnar form.
+    #[error("source chunk {}@{} is not columnar", .0.hypertable, .0.start_ns)]
     ChunkNotColumnar(ChunkId),
     /// A source chunk's RDCC block bytes are not RAM-resident.
+    #[error("source chunk {}@{} block bytes are not RAM-resident", .0.hypertable, .0.start_ns)]
     BlockNotResident(ChunkId),
     /// The RDCC block could not be decoded.
+    #[error("RDCC decode error: {0}")]
     Decode(ColumnBlockError),
     /// The merged RDCC block could not be encoded.
+    #[error("RDCC encode error: {0}")]
     Encode(ColumnBlockError),
 }
-
-impl std::fmt::Display for CompactionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InsufficientSources => {
-                write!(f, "compaction requires at least 2 source chunks")
-            }
-            Self::ChunkNotFound(id) => write!(
-                f,
-                "source chunk {}@{} not found",
-                id.hypertable, id.start_ns
-            ),
-            Self::ChunkNotSealed(id) => write!(
-                f,
-                "source chunk {}@{} is not sealed",
-                id.hypertable, id.start_ns
-            ),
-            Self::ChunkNotColumnar(id) => write!(
-                f,
-                "source chunk {}@{} is not columnar",
-                id.hypertable, id.start_ns
-            ),
-            Self::BlockNotResident(id) => write!(
-                f,
-                "source chunk {}@{} block bytes are not RAM-resident",
-                id.hypertable, id.start_ns
-            ),
-            Self::Decode(e) => write!(f, "RDCC decode error: {e}"),
-            Self::Encode(e) => write!(f, "RDCC encode error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for CompactionError {}
 
 #[cfg(test)]
 mod tests {

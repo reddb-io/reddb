@@ -15,20 +15,18 @@ const TREE_METADATA_PREFIX: &str = "red.tree.";
 const TREE_CHILD_EDGE_LABEL: &str = "TREE_CHILD";
 
 pub(crate) fn ensure_non_tree_reserved_metadata_key(key: &str) -> RedDBResult<()> {
-    if key.starts_with(TREE_METADATA_PREFIX) {
-        return Err(RedDBError::Query(format!(
-            "metadata key '{key}' is reserved for managed trees"
-        )));
-    }
+    reject_query_if!(
+        key.starts_with(TREE_METADATA_PREFIX),
+        "metadata key '{key}' is reserved for managed trees"
+    );
     Ok(())
 }
 
 pub(crate) fn ensure_non_tree_structural_edge_label(label: &str) -> RedDBResult<()> {
-    if label.eq_ignore_ascii_case(TREE_CHILD_EDGE_LABEL) {
-        return Err(RedDBError::Query(format!(
-            "edge label '{TREE_CHILD_EDGE_LABEL}' is reserved for managed trees"
-        )));
-    }
+    reject_query_if!(
+        label.eq_ignore_ascii_case(TREE_CHILD_EDGE_LABEL),
+        "edge label '{TREE_CHILD_EDGE_LABEL}' is reserved for managed trees"
+    );
     Ok(())
 }
 
@@ -425,9 +423,7 @@ pub(crate) fn apply_patch_operations_to_storage_map(
         .map_err(|error| RedDBError::Query(format!("patch fields failed: {error}")))?;
 
     let JsonValue::Object(object) = patch_target else {
-        return Err(RedDBError::Query(
-            "patch operations require object roots".to_string(),
-        ));
+        return Err(query_error!("patch operations require object roots"));
     };
 
     let mut merged = HashMap::with_capacity(object.len());
@@ -529,16 +525,12 @@ pub(crate) fn apply_patch_operations_to_vector_fields(
         .map_err(|error| RedDBError::Query(format!("patch fields failed: {error}")))?;
 
     let JsonValue::Object(object) = vector_target else {
-        return Err(RedDBError::Query(
-            "patch operations require object roots".to_string(),
-        ));
+        return Err(query_error!("patch operations require object roots"));
     };
 
     if touched_dense {
         let Some(value) = object.get("dense") else {
-            return Err(RedDBError::Query(
-                "field 'dense' cannot be unset".to_string(),
-            ));
+            return Err(query_error!("field 'dense' cannot be unset"));
         };
         vector.dense = parse_f32_array_json_value(value, "dense", true)?;
     }
@@ -578,9 +570,7 @@ pub(crate) fn metadata_to_json(metadata: &Metadata) -> JsonValue {
 
 pub(crate) fn metadata_from_json(payload: &JsonValue) -> RedDBResult<Metadata> {
     let JsonValue::Object(object) = payload else {
-        return Err(RedDBError::Query(
-            "metadata patch requires an object".to_string(),
-        ));
+        return Err(query_error!("metadata patch requires an object"));
     };
 
     let mut metadata = Metadata::new();
@@ -721,12 +711,10 @@ fn metadata_value_from_json(value: &JsonValue) -> RedDBResult<MetadataValue> {
                                     "metadata bytes must contain integer values".to_string(),
                                 )
                             })?;
-                            if !(0..=255).contains(&value) {
-                                return Err(RedDBError::Query(
-                                    "metadata bytes must contain values between 0 and 255"
-                                        .to_string(),
-                                ));
-                            }
+                            reject_query_if!(
+                                !(0..=255).contains(&value),
+                                "metadata bytes must contain values between 0 and 255"
+                            );
                             out.push(value as u8);
                         }
                         return Ok(MetadataValue::Bytes(out));
@@ -811,9 +799,7 @@ fn parse_metadata_reference(object: &Map<String, JsonValue>) -> RedDBResult<RefT
             entity_id: EntityId::new(id),
         },
         _ => {
-            return Err(RedDBError::Query(format!(
-                "unsupported metadata reference kind '{kind}'"
-            )));
+            return Err(query_error!("unsupported metadata reference kind '{kind}'"));
         }
     };
 
@@ -822,9 +808,7 @@ fn parse_metadata_reference(object: &Map<String, JsonValue>) -> RedDBResult<RefT
 
 fn parse_metadata_reference_value(value: &JsonValue) -> RedDBResult<RefTarget> {
     let JsonValue::Object(object) = value else {
-        return Err(RedDBError::Query(
-            "metadata reference entries must be objects".to_string(),
-        ));
+        return Err(query_error!("metadata reference entries must be objects"));
     };
     parse_metadata_reference(object)
 }
@@ -838,16 +822,14 @@ fn parse_sparse_index_array(value: &JsonValue, field: &str) -> RedDBResult<Vec<u
         let value = value.as_f64().ok_or_else(|| {
             RedDBError::Query(format!("field '{field}' must contain only integers"))
         })?;
-        if value.is_sign_negative() || value.fract().abs() > f64::EPSILON {
-            return Err(RedDBError::Query(format!(
-                "field '{field}' must contain only u32 values"
-            )));
-        }
-        if value > u32::MAX as f64 {
-            return Err(RedDBError::Query(format!(
-                "field '{field}' value is too large"
-            )));
-        }
+        reject_query_if!(
+            value.is_sign_negative() || value.fract().abs() > f64::EPSILON,
+            "field '{field}' must contain only u32 values"
+        );
+        reject_query_if!(
+            value > u32::MAX as f64,
+            "field '{field}' value is too large"
+        );
         out.push(value as u32);
     }
     Ok(out)
@@ -870,23 +852,17 @@ fn parse_sparse_vector_value(value: &JsonValue) -> RedDBResult<Option<SparseVect
                 "sparse.values",
                 true,
             )?;
-            if indices.len() != values.len() {
-                return Err(RedDBError::Query(
-                    "sparse indices and values lengths must match".to_string(),
-                ));
-            }
+            reject_query_if!(
+                indices.len() != values.len(),
+                "sparse indices and values lengths must match"
+            );
             let dimension = match object.get("dimension").and_then(JsonValue::as_f64) {
                 Some(value) => {
-                    if value.is_sign_negative() || value.fract().abs() > f64::EPSILON {
-                        return Err(RedDBError::Query(
-                            "sparse dimension must be a non-negative integer".to_string(),
-                        ));
-                    }
-                    if value > usize::MAX as f64 {
-                        return Err(RedDBError::Query(
-                            "sparse dimension is too large".to_string(),
-                        ));
-                    }
+                    reject_query_if!(
+                        value.is_sign_negative() || value.fract().abs() > f64::EPSILON,
+                        "sparse dimension must be a non-negative integer"
+                    );
+                    reject_query_if!(value > usize::MAX as f64, "sparse dimension is too large");
                     value as usize
                 }
                 None => indices
@@ -894,16 +870,13 @@ fn parse_sparse_vector_value(value: &JsonValue) -> RedDBResult<Option<SparseVect
                     .max()
                     .map_or(0, |index| (*index as usize) + 1),
             };
-            if indices.iter().any(|index| (*index as usize) >= dimension) {
-                return Err(RedDBError::Query(
-                    "sparse indices must be smaller than dimension".to_string(),
-                ));
-            }
+            reject_query_if!(
+                indices.iter().any(|index| (*index as usize) >= dimension),
+                "sparse indices must be smaller than dimension"
+            );
             Ok(Some(SparseVector::new(indices, values, dimension)))
         }
-        _ => Err(RedDBError::Query(
-            "field 'sparse' must be an object or null".to_string(),
-        )),
+        _ => Err(query_error!("field 'sparse' must be an object or null")),
     }
 }
 

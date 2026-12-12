@@ -1,6 +1,5 @@
 //! Replica-side replication: connects to primary, consumes WAL records.
 
-use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -28,28 +27,19 @@ pub struct StagedBaseBackupChunk {
     pub snapshot_complete: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ReplicaBaseBackupError {
+    #[error("missing basebackup field {0}")]
     MissingField(&'static str),
+    #[error("invalid basebackup field {0}")]
     InvalidField(&'static str),
+    #[error("decode basebackup payload: {0}")]
     Decode(String),
+    #[error("{0}")]
     File(reddb_file::RdbFileError),
+    #[error("{0}")]
     Io(std::io::Error),
 }
-
-impl fmt::Display for ReplicaBaseBackupError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingField(field) => write!(f, "missing basebackup field {field}"),
-            Self::InvalidField(field) => write!(f, "invalid basebackup field {field}"),
-            Self::Decode(err) => write!(f, "decode basebackup payload: {err}"),
-            Self::File(err) => write!(f, "{err}"),
-            Self::Io(err) => write!(f, "{err}"),
-        }
-    }
-}
-
-impl std::error::Error for ReplicaBaseBackupError {}
 
 impl From<reddb_file::RdbFileError> for ReplicaBaseBackupError {
     fn from(value: reddb_file::RdbFileError) -> Self {

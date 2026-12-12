@@ -35,56 +35,36 @@ fn decompress_bounded(on_wire: &[u8], payload_len: usize) -> Result<Vec<u8>, Fra
     Ok(plain)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FrameError {
+    #[error("frame header truncated (< 16 bytes)")]
     Truncated,
+    #[error("frame length field invalid: {0}")]
     InvalidLength(u32),
+    #[error("frame payload truncated: expected {expected} bytes, got {available}")]
     PayloadTruncated {
         expected: u32,
         available: u32,
     },
+    #[error("unknown message kind 0x{0:02x}")]
     UnknownKind(u8),
+    #[error("unknown flag bits 0x{0:02x}")]
     UnknownFlags(u8),
     /// Catalog cross-check failed: the flag bits set on the frame are
     /// not in `MessageKind::allowed_flags()` for this kind. The wire
     /// catalog is the single source of truth for which bits a kind
     /// may carry — see `frame.rs::MessageKind::allowed_flags`.
     /// A COMPRESSED payload inflated past [`MAX_DECOMPRESSED_PAYLOAD`].
+    #[error("compressed payload inflates past the {limit}-byte limit")]
     DecompressedTooLarge {
         limit: u32,
     },
+    #[error("flag bits 0x{flags:02x} not allowed on kind 0x{kind:02x}")]
     FlagsNotAllowedForKind {
         kind: u8,
         flags: u8,
     },
 }
-
-impl std::fmt::Display for FrameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Truncated => write!(f, "frame header truncated (< 16 bytes)"),
-            Self::InvalidLength(n) => write!(f, "frame length field invalid: {n}"),
-            Self::PayloadTruncated {
-                expected,
-                available,
-            } => write!(
-                f,
-                "frame payload truncated: expected {expected} bytes, got {available}"
-            ),
-            Self::UnknownKind(byte) => write!(f, "unknown message kind 0x{byte:02x}"),
-            Self::UnknownFlags(byte) => write!(f, "unknown flag bits 0x{byte:02x}"),
-            Self::DecompressedTooLarge { limit } => {
-                write!(f, "compressed payload inflates past the {limit}-byte limit")
-            }
-            Self::FlagsNotAllowedForKind { kind, flags } => write!(
-                f,
-                "flag bits 0x{flags:02x} not allowed on kind 0x{kind:02x}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for FrameError {}
 
 pub fn frame_len_from_header(header: &[u8; FRAME_HEADER_SIZE]) -> Result<usize, FrameError> {
     let length = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);

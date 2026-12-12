@@ -34,11 +34,14 @@ pub const PG_CANCEL_REQUEST: u32 = 80877102;
 
 /// Error type surfaced by the framing layer. Wraps IO errors plus
 /// structural validation failures (bad message tag, truncated frame).
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum PgWireError {
+    #[error("pg wire io: {0}")]
     Io(io::Error),
+    #[error("pg wire protocol: {0}")]
     Protocol(String),
     /// Client closed the connection cleanly (EOF before a frame).
+    #[error("pg wire eof")]
     Eof,
 }
 
@@ -51,18 +54,6 @@ impl From<io::Error> for PgWireError {
         }
     }
 }
-
-impl std::fmt::Display for PgWireError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PgWireError::Io(e) => write!(f, "pg wire io: {e}"),
-            PgWireError::Protocol(m) => write!(f, "pg wire protocol: {m}"),
-            PgWireError::Eof => write!(f, "pg wire eof"),
-        }
-    }
-}
-
-impl std::error::Error for PgWireError {}
 
 /// Frontend (client → server) messages we parse.
 #[derive(Debug, Clone)]

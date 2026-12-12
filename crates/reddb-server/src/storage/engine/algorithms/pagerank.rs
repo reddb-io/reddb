@@ -70,22 +70,13 @@ impl PageRank {
         Self::default()
     }
 
-    /// Set damping factor (default: 0.85)
-    pub fn alpha(mut self, alpha: f64) -> Self {
-        self.alpha = alpha.clamp(0.0, 1.0);
-        self
-    }
-
-    /// Set convergence threshold (default: 1e-6)
-    pub fn epsilon(mut self, epsilon: f64) -> Self {
-        self.epsilon = epsilon;
-        self
-    }
-
-    /// Set maximum iterations (default: 100)
-    pub fn max_iterations(mut self, max: usize) -> Self {
-        self.max_iterations = max;
-        self
+    builder_methods! {
+        /// Set damping factor (default: 0.85)
+        alpha(alpha: f64) => alpha = alpha.clamp(0.0, 1.0);
+        /// Set convergence threshold (default: 1e-6)
+        epsilon(epsilon: f64) => epsilon = epsilon;
+        /// Set maximum iterations (default: 100)
+        max_iterations(max: usize) => max_iterations = max;
     }
 
     /// Run PageRank on the graph
@@ -233,22 +224,13 @@ impl PersonalizedPageRank {
         }
     }
 
-    /// Set damping factor
-    pub fn alpha(mut self, alpha: f64) -> Self {
-        self.alpha = alpha.clamp(0.0, 1.0);
-        self
-    }
-
-    /// Set convergence threshold
-    pub fn epsilon(mut self, epsilon: f64) -> Self {
-        self.epsilon = epsilon;
-        self
-    }
-
-    /// Set maximum iterations
-    pub fn max_iterations(mut self, max: usize) -> Self {
-        self.max_iterations = max;
-        self
+    builder_methods! {
+        /// Set damping factor
+        alpha(alpha: f64) => alpha = alpha.clamp(0.0, 1.0);
+        /// Set convergence threshold
+        epsilon(epsilon: f64) => epsilon = epsilon;
+        /// Set maximum iterations
+        max_iterations(max: usize) => max_iterations = max;
     }
 
     /// Run personalized PageRank

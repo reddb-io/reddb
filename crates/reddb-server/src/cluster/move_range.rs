@@ -229,28 +229,16 @@ pub fn split_range(
 }
 
 /// Why a range split could not be planned.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SplitError {
     /// The split key does not fall strictly inside the range's bounds, so one
     /// child would be empty.
+    #[error("cannot split range: {0}")]
     Bounds(RangeBoundsError),
     /// The moved subrange was given the same range id as the range being split.
+    #[error("split moved subrange id {id} collides with the range being split")]
     MovedIdCollision { id: RangeId },
 }
-
-impl std::fmt::Display for SplitError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Bounds(err) => write!(f, "cannot split range: {err}"),
-            Self::MovedIdCollision { id } => write!(
-                f,
-                "split moved subrange id {id} collides with the range being split"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for SplitError {}
 
 /// Where a move-range is in its copy → catch-up → cutover lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,16 +377,10 @@ impl MoveRange {
         Ok(movement)
     }
 
-    pub fn phase(&self) -> MovePhase {
-        self.phase
-    }
-
-    pub fn source(&self) -> &NodeIdentity {
-        &self.source
-    }
-
-    pub fn target(&self) -> &NodeIdentity {
-        &self.target
+    accessors! {
+        phase: MovePhase,
+        source: &NodeIdentity,
+        target: &NodeIdentity,
     }
 
     /// The consistent point the physical snapshot was taken at, once installed.
@@ -690,14 +672,16 @@ fn attempt_handoff(
 
 /// Why a move-range step failed. Every variant that can be returned before the
 /// fenced handoff leaves the catalog untouched.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MoveError {
     /// No range with this `(collection, range_id)` exists in the catalog.
+    #[error("no range {collection}/{range_id} to move")]
     UnknownRange {
         collection: CollectionId,
         range_id: RangeId,
     },
     /// The move target is already the range's owner — a no-op move.
+    #[error("move target {owner} is already the owner of {collection}/{range_id}")]
     TargetIsOwner {
         collection: CollectionId,
         range_id: RangeId,
@@ -705,12 +689,17 @@ pub enum MoveError {
     },
     /// A move step was attempted from the wrong phase (e.g. cutting over before a
     /// snapshot was installed).
+    #[error("move-range step expected phase {expected} but the move is {}", actual.label())]
     WrongPhase {
         expected: &'static str,
         actual: MovePhase,
     },
     /// Cutover was attempted but the target's applied log does not yet cover the
     /// live commit watermark — refused, the catalog untouched.
+    #[error(
+        "cannot cut over {collection}/{range_id} to {target}: applied term {applied_term} lsn {applied_lsn} is behind the commit watermark term {} lsn {}",
+        watermark.term, watermark.lsn
+    )]
     TargetBehindWatermark {
         collection: CollectionId,
         range_id: RangeId,
@@ -720,91 +709,33 @@ pub enum MoveError {
         applied_lsn: u64,
     },
     /// The scoped workflow was used without an authority token.
+    #[error("move-range {collection}/{range_id} has no collection group placement authority")]
     MissingPlacementAuthority {
         collection: CollectionId,
         range_id: RangeId,
     },
     /// The authority token does not cover this range's collection.
+    #[error("placement authority {authority} for collection group {collection_group} does not cover collection {collection}")]
     CollectionOutsidePlacementAuthority {
         collection: CollectionId,
         collection_group: CollectionGroupId,
         authority: NodeIdentity,
     },
     /// A different Placement Authority attempted the scoped transition.
+    #[error("placement authority {actual} cannot transition collection group {collection_group}; expected {expected}")]
     WrongPlacementAuthority {
         collection_group: CollectionGroupId,
         expected: NodeIdentity,
         actual: NodeIdentity,
     },
     /// A catalog write (replica enlistment) was rejected.
+    #[error("{0}")]
     Catalog(CatalogError),
     /// The fenced handoff transition was rejected (a CAS or safety failure) or the
     /// activation write failed.
+    #[error("{0}")]
     Transition(TransitionError),
 }
-
-impl std::fmt::Display for MoveError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnknownRange {
-                collection,
-                range_id,
-            } => write!(f, "no range {collection}/{range_id} to move"),
-            Self::TargetIsOwner {
-                collection,
-                range_id,
-                owner,
-            } => write!(
-                f,
-                "move target {owner} is already the owner of {collection}/{range_id}"
-            ),
-            Self::WrongPhase { expected, actual } => write!(
-                f,
-                "move-range step expected phase {expected} but the move is {}",
-                actual.label()
-            ),
-            Self::TargetBehindWatermark {
-                collection,
-                range_id,
-                target,
-                watermark,
-                applied_term,
-                applied_lsn,
-            } => write!(
-                f,
-                "cannot cut over {collection}/{range_id} to {target}: applied term {applied_term} lsn {applied_lsn} is behind the commit watermark term {} lsn {}",
-                watermark.term, watermark.lsn
-            ),
-            Self::MissingPlacementAuthority {
-                collection,
-                range_id,
-            } => write!(
-                f,
-                "move-range {collection}/{range_id} has no collection group placement authority"
-            ),
-            Self::CollectionOutsidePlacementAuthority {
-                collection,
-                collection_group,
-                authority,
-            } => write!(
-                f,
-                "placement authority {authority} for collection group {collection_group} does not cover collection {collection}"
-            ),
-            Self::WrongPlacementAuthority {
-                collection_group,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "placement authority {actual} cannot transition collection group {collection_group}; expected {expected}"
-            ),
-            Self::Catalog(err) => write!(f, "{err}"),
-            Self::Transition(err) => write!(f, "{err}"),
-        }
-    }
-}
-
-impl std::error::Error for MoveError {}
 
 #[cfg(test)]
 mod tests {

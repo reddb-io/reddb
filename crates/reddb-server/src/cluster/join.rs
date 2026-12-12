@@ -73,50 +73,26 @@ impl JoinRequest {
 }
 
 /// Why a join was refused. Each variant maps to one of the seed's checks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum JoinRejection {
     /// The request named a different cluster than this seed serves.
+    #[error("join targets cluster {presented}, but this seed serves {expected}")]
     WrongCluster {
         expected: ClusterId,
         presented: ClusterId,
     },
     /// The authenticated peer is not on the operator allowlist — an unknown or
     /// unauthorized peer.
+    #[error("peer {0} is not an authorized cluster member")]
     UnauthorizedPeer(NodeIdentity),
     /// The peer is allow-listed but asked to join as the wrong kind.
+    #[error("peer {identity} is allowed as {allowed:?} but requested {requested:?}")]
     KindMismatch {
         identity: NodeIdentity,
         allowed: MemberKind,
         requested: MemberKind,
     },
 }
-
-impl std::fmt::Display for JoinRejection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::WrongCluster {
-                expected,
-                presented,
-            } => write!(
-                f,
-                "join targets cluster {presented}, but this seed serves {expected}"
-            ),
-            Self::UnauthorizedPeer(id) => {
-                write!(f, "peer {id} is not an authorized cluster member")
-            }
-            Self::KindMismatch {
-                identity,
-                allowed,
-                requested,
-            } => write!(
-                f,
-                "peer {identity} is allowed as {allowed:?} but requested {requested:?}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for JoinRejection {}
 
 /// The global control-plane state a freshly admitted member downloads — the
 /// authorized membership it should adopt as its starting view.

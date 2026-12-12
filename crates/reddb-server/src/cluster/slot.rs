@@ -12,7 +12,8 @@ pub const PRODUCTION_HASH_SLOT_COUNT: u16 = 16_384;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HashSlot(u16);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("hash slot {} is outside the valid 0..{} range", .attempted, PRODUCTION_HASH_SLOT_COUNT)]
 pub struct HashSlotError {
     attempted: u16,
 }
@@ -22,18 +23,6 @@ impl HashSlotError {
         self.attempted
     }
 }
-
-impl std::fmt::Display for HashSlotError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "hash slot {} is outside the valid 0..{} range",
-            self.attempted, PRODUCTION_HASH_SLOT_COUNT
-        )
-    }
-}
-
-impl std::error::Error for HashSlotError {}
 
 impl HashSlot {
     /// Construct a slot, rejecting values outside `0..PRODUCTION_HASH_SLOT_COUNT`.

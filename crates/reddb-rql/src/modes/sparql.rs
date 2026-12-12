@@ -28,19 +28,12 @@ use reddb_types::types::Value;
 use std::collections::HashMap;
 
 /// SPARQL parse error
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("SPARQL error at {}: {}", .position, .message)]
 pub struct SparqlError {
     pub message: String,
     pub position: usize,
 }
-
-impl std::fmt::Display for SparqlError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SPARQL error at {}: {}", self.position, self.message)
-    }
-}
-
-impl std::error::Error for SparqlError {}
 
 /// A SPARQL query
 #[derive(Debug, Clone)]

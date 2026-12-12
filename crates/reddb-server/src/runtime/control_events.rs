@@ -247,20 +247,11 @@ impl Sensitivity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventId(pub String);
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ControlEventError {
+    #[error("control-event persistence failed: {0}")]
     Persistence(String),
 }
-
-impl std::fmt::Display for ControlEventError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Persistence(msg) => write!(f, "control-event persistence failed: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for ControlEventError {}
 
 /// Persistence sink for control events.
 ///

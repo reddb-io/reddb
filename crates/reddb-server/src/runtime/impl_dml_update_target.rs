@@ -18,11 +18,10 @@ pub(super) fn ensure_graph_identity_update_target_allowed(query: &UpdateQuery) -
         return Ok(());
     }
     for (column, _) in &query.assignment_exprs {
-        if is_immutable_graph_identity_field(column) {
-            return Err(RedDBError::Query(format!(
-                "immutable graph field '{column}' cannot be updated"
-            )));
-        }
+        reject_query_if!(
+            is_immutable_graph_identity_field(column),
+            "immutable graph field '{column}' cannot be updated"
+        );
     }
     Ok(())
 }
@@ -61,11 +60,10 @@ pub(super) fn ensure_kv_key_update_target_allowed(query: &UpdateQuery) -> RedDBR
         return Ok(());
     }
     for (column, _) in &query.assignment_exprs {
-        if column.eq_ignore_ascii_case("key") {
-            return Err(RedDBError::Query(
-                "KV key cannot be updated; delete and insert a new key instead".to_string(),
-            ));
-        }
+        reject_query_if!(
+            column.eq_ignore_ascii_case("key"),
+            "KV key cannot be updated; delete and insert a new key instead"
+        );
     }
     Ok(())
 }
@@ -84,11 +82,10 @@ pub(super) fn ensure_graph_identity_update_allowed(
         .iter()
         .chain(assignments.dynamic_field_assignments.iter())
     {
-        if is_immutable_graph_identity_field(column) {
-            return Err(RedDBError::Query(format!(
-                "immutable graph field '{column}' cannot be updated"
-            )));
-        }
+        reject_query_if!(
+            is_immutable_graph_identity_field(column),
+            "immutable graph field '{column}' cannot be updated"
+        );
     }
 
     Ok(())
@@ -211,7 +208,7 @@ pub(super) fn ensure_graph_insert_contract(
         contract
     })
     .map(|_| ())
-    .map_err(|err| RedDBError::Internal(err.to_string()))
+    .map_err(RedDBError::internal)
 }
 
 pub(super) fn update_needs_rmw_lock(query: &UpdateQuery) -> bool {

@@ -78,103 +78,6 @@ pub trait OpVisitor {
     fn visit_null(&mut self, _op: &OpNull) {}
 }
 
-/// Walk an Op tree with a visitor
-pub fn walk_op<V: OpVisitor>(visitor: &mut V, op: &Op) {
-    match op {
-        Op::BGP(o) => {
-            visitor.visit_bgp(o);
-        }
-        Op::Triple(o) => {
-            visitor.visit_triple(o);
-        }
-        Op::Join(o) => {
-            walk_op(visitor, &o.left);
-            walk_op(visitor, &o.right);
-            visitor.visit_join(o);
-        }
-        Op::LeftJoin(o) => {
-            walk_op(visitor, &o.left);
-            walk_op(visitor, &o.right);
-            visitor.visit_left_join(o);
-        }
-        Op::Filter(o) => {
-            walk_op(visitor, &o.sub_op);
-            visitor.visit_filter(o);
-        }
-        Op::Union(o) => {
-            walk_op(visitor, &o.left);
-            walk_op(visitor, &o.right);
-            visitor.visit_union(o);
-        }
-        Op::Project(o) => {
-            walk_op(visitor, &o.sub_op);
-            visitor.visit_project(o);
-        }
-        Op::Distinct(o) => {
-            walk_op(visitor, &o.sub_op);
-            visitor.visit_distinct(o);
-        }
-        Op::Reduced(o) => {
-            walk_op(visitor, &o.sub_op);
-            visitor.visit_reduced(o);
-        }
-        Op::Slice(o) => {
-            walk_op(visitor, &o.sub_op);
-            visitor.visit_slice(o);
-        }
-        Op::Order(o) => {
-            walk_op(visitor, &o.sub_op);
-            visitor.visit_order(o);
-        }
-        Op::Group(o) => {
-            walk_op(visitor, &o.sub_op);
-            visitor.visit_group(o);
-        }
-        Op::Extend(o) => {
-            walk_op(visitor, &o.sub_op);
-            visitor.visit_extend(o);
-        }
-        Op::Minus(o) => {
-            walk_op(visitor, &o.left);
-            walk_op(visitor, &o.right);
-            visitor.visit_minus(o);
-        }
-        Op::RightJoin(o) => {
-            walk_op(visitor, &o.left);
-            walk_op(visitor, &o.right);
-            visitor.visit_right_join(o);
-        }
-        Op::CrossJoin(o) => {
-            walk_op(visitor, &o.left);
-            walk_op(visitor, &o.right);
-            visitor.visit_cross_join(o);
-        }
-        Op::Intersect(o) => {
-            walk_op(visitor, &o.left);
-            walk_op(visitor, &o.right);
-            visitor.visit_intersect(o);
-        }
-        Op::Table(o) => {
-            visitor.visit_table(o);
-        }
-        Op::Sequence(o) => {
-            for sub in &o.ops {
-                walk_op(visitor, sub);
-            }
-            visitor.visit_sequence(o);
-        }
-        Op::Disjunction(o) => {
-            for sub in &o.ops {
-                walk_op(visitor, sub);
-            }
-            visitor.visit_disjunction(o);
-        }
-        Op::Null(o) => {
-            visitor.visit_null(o);
-        }
-    }
-}
-
 /// Transformer trait for transforming Op trees
 pub trait OpTransform {
     /// Transform BGP
@@ -314,111 +217,90 @@ pub trait OpTransform {
     }
 }
 
-/// Apply a transform to an Op tree (bottom-up)
-pub fn transform_op<T: OpTransform>(transformer: &mut T, op: Op) -> Op {
-    match op {
-        Op::BGP(o) => transformer.transform_bgp(o),
-        Op::Triple(o) => transformer.transform_triple(o),
-        Op::Join(o) => {
-            let orig = o.clone();
-            let left = transform_op(transformer, *o.left);
-            let right = transform_op(transformer, *o.right);
-            transformer.transform_join(left, right, &orig)
+// Both traversals are post-order. List each operation once so a new
+// variant has to specify its children for both walkers.
+macro_rules! op_traversals {
+    (
+        leaves { $($leaf:ident => $visit_leaf:ident, $map_leaf:ident;)* }
+        unary { $($one:ident => $visit_one:ident, $map_one:ident;)* }
+        binary { $($two:ident => $visit_two:ident, $map_two:ident;)* }
+        lists { $($list:ident($ty:ident) => $visit_list:ident, $map_list:ident;)* }
+    ) => {
+        /// Walk an Op tree with a visitor
+        pub fn walk_op<V: OpVisitor>(visitor: &mut V, op: &Op) {
+            match op {
+                $(Op::$leaf(o) => visitor.$visit_leaf(o),)*
+                $(Op::$one(o) => {
+                    walk_op(visitor, &o.sub_op);
+                    visitor.$visit_one(o);
+                })*
+                $(Op::$two(o) => {
+                    walk_op(visitor, &o.left);
+                    walk_op(visitor, &o.right);
+                    visitor.$visit_two(o);
+                })*
+                $(Op::$list(o) => {
+                    for child in &o.ops {
+                        walk_op(visitor, child);
+                    }
+                    visitor.$visit_list(o);
+                })*
+            }
         }
-        Op::LeftJoin(o) => {
-            let orig = o.clone();
-            let left = transform_op(transformer, *o.left);
-            let right = transform_op(transformer, *o.right);
-            transformer.transform_left_join(left, right, &orig)
+
+        /// Apply a transform to an Op tree (bottom-up)
+        pub fn transform_op<T: OpTransform>(transformer: &mut T, op: Op) -> Op {
+            match op {
+                $(Op::$leaf(o) => transformer.$map_leaf(o),)*
+                $(Op::$one(o) => {
+                    let original = o.clone();
+                    let child = transform_op(transformer, *o.sub_op);
+                    transformer.$map_one(child, &original)
+                })*
+                $(Op::$two(o) => {
+                    let original = o.clone();
+                    let left = transform_op(transformer, *o.left);
+                    let right = transform_op(transformer, *o.right);
+                    transformer.$map_two(left, right, &original)
+                })*
+                $(Op::$list(o) => {
+                    let ops = o.ops.into_iter().map(|sub| transform_op(transformer, sub)).collect();
+                    transformer.$map_list(ops, &$ty::new(Vec::new()))
+                })*
+            }
         }
-        Op::Filter(o) => {
-            let orig = o.clone();
-            let sub_op = transform_op(transformer, *o.sub_op);
-            transformer.transform_filter(sub_op, &orig)
-        }
-        Op::Union(o) => {
-            let orig = o.clone();
-            let left = transform_op(transformer, *o.left);
-            let right = transform_op(transformer, *o.right);
-            transformer.transform_union(left, right, &orig)
-        }
-        Op::Project(o) => {
-            let orig = o.clone();
-            let sub_op = transform_op(transformer, *o.sub_op);
-            transformer.transform_project(sub_op, &orig)
-        }
-        Op::Distinct(o) => {
-            let orig = o.clone();
-            let sub_op = transform_op(transformer, *o.sub_op);
-            transformer.transform_distinct(sub_op, &orig)
-        }
-        Op::Reduced(o) => {
-            let orig = o.clone();
-            let sub_op = transform_op(transformer, *o.sub_op);
-            transformer.transform_reduced(sub_op, &orig)
-        }
-        Op::Slice(o) => {
-            let orig = o.clone();
-            let sub_op = transform_op(transformer, *o.sub_op);
-            transformer.transform_slice(sub_op, &orig)
-        }
-        Op::Order(o) => {
-            let orig = o.clone();
-            let sub_op = transform_op(transformer, *o.sub_op);
-            transformer.transform_order(sub_op, &orig)
-        }
-        Op::Group(o) => {
-            let orig = o.clone();
-            let sub_op = transform_op(transformer, *o.sub_op);
-            transformer.transform_group(sub_op, &orig)
-        }
-        Op::Extend(o) => {
-            let orig = o.clone();
-            let sub_op = transform_op(transformer, *o.sub_op);
-            transformer.transform_extend(sub_op, &orig)
-        }
-        Op::Minus(o) => {
-            let orig = o.clone();
-            let left = transform_op(transformer, *o.left);
-            let right = transform_op(transformer, *o.right);
-            transformer.transform_minus(left, right, &orig)
-        }
-        Op::RightJoin(o) => {
-            let orig = o.clone();
-            let left = transform_op(transformer, *o.left);
-            let right = transform_op(transformer, *o.right);
-            transformer.transform_right_join(left, right, &orig)
-        }
-        Op::CrossJoin(o) => {
-            let orig = o.clone();
-            let left = transform_op(transformer, *o.left);
-            let right = transform_op(transformer, *o.right);
-            transformer.transform_cross_join(left, right, &orig)
-        }
-        Op::Intersect(o) => {
-            let orig = o.clone();
-            let left = transform_op(transformer, *o.left);
-            let right = transform_op(transformer, *o.right);
-            transformer.transform_intersect(left, right, &orig)
-        }
-        Op::Table(o) => transformer.transform_table(o),
-        Op::Sequence(o) => {
-            let ops: Vec<Op> = o
-                .ops
-                .into_iter()
-                .map(|sub| transform_op(transformer, sub))
-                .collect();
-            transformer.transform_sequence(ops, &OpSequence::new(Vec::new()))
-        }
-        Op::Disjunction(o) => {
-            let ops: Vec<Op> = o
-                .ops
-                .into_iter()
-                .map(|sub| transform_op(transformer, sub))
-                .collect();
-            transformer.transform_disjunction(ops, &OpDisjunction::new(Vec::new()))
-        }
-        Op::Null(o) => transformer.transform_null(o),
+    };
+}
+
+op_traversals! {
+    leaves {
+        BGP => visit_bgp, transform_bgp;
+        Triple => visit_triple, transform_triple;
+        Table => visit_table, transform_table;
+        Null => visit_null, transform_null;
+    }
+    unary {
+        Filter => visit_filter, transform_filter;
+        Project => visit_project, transform_project;
+        Distinct => visit_distinct, transform_distinct;
+        Reduced => visit_reduced, transform_reduced;
+        Slice => visit_slice, transform_slice;
+        Order => visit_order, transform_order;
+        Group => visit_group, transform_group;
+        Extend => visit_extend, transform_extend;
+    }
+    binary {
+        Join => visit_join, transform_join;
+        LeftJoin => visit_left_join, transform_left_join;
+        Union => visit_union, transform_union;
+        Minus => visit_minus, transform_minus;
+        RightJoin => visit_right_join, transform_right_join;
+        CrossJoin => visit_cross_join, transform_cross_join;
+        Intersect => visit_intersect, transform_intersect;
+    }
+    lists {
+        Sequence(OpSequence) => visit_sequence, transform_sequence;
+        Disjunction(OpDisjunction) => visit_disjunction, transform_disjunction;
     }
 }
 

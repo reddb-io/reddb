@@ -541,9 +541,7 @@ pub(super) fn resolve_runtime_vector_source(
             }
             match entity.data {
                 EntityData::Vector(data) => Ok(data.dense),
-                _ => Err(RedDBError::Query(format!(
-                    "entity {vector_id} is not a vector source"
-                ))),
+                _ => Err(query_error!("entity {vector_id} is not a vector source")),
             }
         }
         VectorSource::Text(text) => {
@@ -642,10 +640,10 @@ fn execute_runtime_vector_subquery_records(
         QueryExpr::Table(_) | QueryExpr::Join(_) | QueryExpr::Vector(_) | QueryExpr::Hybrid(_) => {
             Ok(runtime.execute_query_expr(expr.clone())?.result.records)
         }
-        other => Err(RedDBError::Query(format!(
+        other => Err(query_error!(
             "vector source subqueries do not support {} statements",
             query_expr_name(other)
-        ))),
+        )),
     }
 }
 
@@ -755,9 +753,9 @@ fn runtime_value_array_to_vector(values: &[Value]) -> RedDBResult<Vec<f32>> {
             Value::Float(number) => Ok(*number as f32),
             Value::Integer(number) => Ok(*number as f32),
             Value::UnsignedInteger(number) => Ok(*number as f32),
-            other => Err(RedDBError::Query(format!(
+            other => Err(query_error!(
                 "vector arrays accept only numeric values, got {other:?}"
-            ))),
+            )),
         })
         .collect()
 }
@@ -1483,12 +1481,8 @@ pub(super) fn canonical_join_type(
         Some("right_outer") => Ok(JoinType::RightOuter),
         Some("full_outer") => Ok(JoinType::FullOuter),
         Some("cross") => Ok(JoinType::Cross),
-        Some(other) => Err(RedDBError::Query(format!(
-            "unsupported canonical join type {other}"
-        ))),
-        None => Err(RedDBError::Query(
-            "canonical join operator is missing join_type".to_string(),
-        )),
+        Some(other) => Err(query_error!("unsupported canonical join type {other}")),
+        None => Err(query_error!("canonical join operator is missing join_type")),
     }
 }
 
@@ -1519,11 +1513,9 @@ pub(super) fn canonical_join_strategy(
         Some("graph_lookup_join") => Ok(CanonicalJoinStrategy::GraphLookupJoin),
         Some("hash_join") => Ok(CanonicalJoinStrategy::HashJoin),
         Some("nested_loop") => Ok(CanonicalJoinStrategy::NestedLoop),
-        Some(other) => Err(RedDBError::Query(format!(
-            "unsupported canonical join strategy {other}"
-        ))),
-        None => Err(RedDBError::Query(
-            "canonical join operator is missing join_strategy".to_string(),
+        Some(other) => Err(query_error!("unsupported canonical join strategy {other}")),
+        None => Err(query_error!(
+            "canonical join operator is missing join_strategy"
         )),
     }
 }

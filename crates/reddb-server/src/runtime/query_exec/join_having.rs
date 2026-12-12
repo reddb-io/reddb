@@ -28,12 +28,10 @@ impl<'a> JoinHaving<'a> {
         group_column: &impl Fn(&'a FieldRef) -> RedDBResult<JoinGroupColumn<'a>>,
         visible_count: usize,
     ) -> RedDBResult<Self> {
-        if matches!(predicate, Expr::Literal { value, .. } if !matches!(value, Value::Boolean(_) | Value::Null | Value::Secret(_)))
-        {
-            return Err(RedDBError::Query(
-                "HAVING requires a boolean expression".into(),
-            ));
-        }
+        reject_query_if!(
+            matches!(predicate, Expr::Literal { value, .. } if !matches!(value, Value::Boolean(_) | Value::Null | Value::Secret(_))),
+            "HAVING requires a boolean expression"
+        );
         let mut plan = Self {
             predicate: Expr::lit(Value::Null),
             references: Vec::new(),
@@ -144,11 +142,7 @@ impl<'a> JoinHaving<'a> {
                     span: *span,
                 });
             }
-            _ => {
-                return Err(RedDBError::Query(
-                    "unsupported HAVING expression on joins".into(),
-                ))
-            }
+            _ => return Err(query_error!("unsupported HAVING expression on joins")),
         };
 
         // Every original column or aggregate reference is bound above. The
@@ -203,9 +197,7 @@ impl<'a> JoinHaving<'a> {
         ) {
             Ok(Value::Boolean(value)) => Ok(value),
             Ok(Value::Null) => Ok(false),
-            Ok(_) => Err(RedDBError::Query(
-                "HAVING requires a boolean expression".into(),
-            )),
+            Ok(_) => Err(query_error!("HAVING requires a boolean expression")),
             Err(error) => Err(RedDBError::Query(
                 if sensitive.get() && !matches!(error, EvalError::ReadLimitExceeded { .. }) {
                     "secret expression evaluation failed".into()

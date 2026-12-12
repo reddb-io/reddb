@@ -585,10 +585,9 @@ impl ServerlessWalArchive {
             }
             let key = format!("{prefix}files/{}", file.relative_path);
             let size = std::fs::metadata(&file.path)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?
+                .map_err(RedDBError::internal)?
                 .len();
-            let sha256 = reddb_file::sha256_file_hex(&file.path)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            let sha256 = reddb_file::sha256_file_hex(&file.path).map_err(RedDBError::internal)?;
             self.put_immutable(&file.path, &key)?;
             if file.role == reddb_file::ServerlessGenerationFileRole::Data {
                 data_key = Some(key.clone());
@@ -613,10 +612,9 @@ impl ServerlessWalArchive {
         };
         let manifest_key = reddb_file::serverless_generation_manifest_key(&prefix);
         let bytes = reddb_file::encode_serverless_generation_manifest_json(&manifest)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         let temp = reddb_file::ServerlessWriterLeaseTempFile::new("generation-manifest");
-        temp.write_bytes(&bytes)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        temp.write_bytes(&bytes).map_err(RedDBError::internal)?;
         self.put_immutable(temp.path(), &manifest_key)?;
         Ok((
             GenerationPointer {
@@ -1392,12 +1390,12 @@ impl RedDBRuntime {
                     }
                     output.sync_all()
                 })
-                .map_err(|err| RedDBError::Internal(err.to_string()))?
-                .map_err(|err| RedDBError::Internal(err.to_string()))
+                .map_err(RedDBError::internal)?
+                .map_err(RedDBError::internal)
         } else {
             std::fs::copy(source, target)
                 .map(|_| ())
-                .map_err(|err| RedDBError::Internal(err.to_string()))
+                .map_err(RedDBError::internal)
         }
     }
 }

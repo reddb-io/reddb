@@ -122,16 +122,10 @@ pub struct HotMirrorFailoverPlan {
 }
 
 impl HotMirrorFailoverPlan {
-    pub fn previous_owner(&self) -> &NodeIdentity {
-        &self.previous_owner
-    }
-
-    pub fn eligible_candidates(&self) -> &[NodeIdentity] {
-        &self.eligible_candidates
-    }
-
-    pub fn ineligible_candidates(&self) -> &[HotMirrorFailoverCandidate] {
-        &self.ineligible_candidates
+    accessors! {
+        previous_owner: &NodeIdentity,
+        eligible_candidates: &[NodeIdentity],
+        ineligible_candidates: &[HotMirrorFailoverCandidate],
     }
 
     fn evidence_for(&self, candidate: &NodeIdentity) -> Option<CatchUpEvidence> {
@@ -143,44 +137,22 @@ impl HotMirrorFailoverPlan {
 }
 
 /// Why planning or executing a hot mirror failover failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HotMirrorFailoverError {
+    #[error("no range {collection}/{range_id} for hot mirror failover")]
     UnknownRange {
         collection: CollectionId,
         range_id: RangeId,
     },
+    #[error("candidate {candidate} is not an eligible hot mirror for {collection}/{range_id}")]
     CandidateNotEligible {
         collection: CollectionId,
         range_id: RangeId,
         candidate: NodeIdentity,
     },
+    #[error("{0}")]
     Transition(TransitionError),
 }
-
-impl std::fmt::Display for HotMirrorFailoverError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnknownRange {
-                collection,
-                range_id,
-            } => write!(
-                f,
-                "no range {collection}/{range_id} for hot mirror failover"
-            ),
-            Self::CandidateNotEligible {
-                collection,
-                range_id,
-                candidate,
-            } => write!(
-                f,
-                "candidate {candidate} is not an eligible hot mirror for {collection}/{range_id}"
-            ),
-            Self::Transition(err) => write!(f, "{err}"),
-        }
-    }
-}
-
-impl std::error::Error for HotMirrorFailoverError {}
 
 /// Identify current replica mirrors that can be promoted without crossing the
 /// range commit watermark safety line.

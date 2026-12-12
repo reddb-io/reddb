@@ -183,6 +183,13 @@ impl<'a> Parser<'a> {
         ParseError::new(message, self.position())
     }
 
+    pub(crate) fn reject_syntax_if(&self, invalid: bool, message: &str) -> Result<(), ParseError> {
+        if invalid {
+            return Err(self.syntax_error(message));
+        }
+        Ok(())
+    }
+
     /// Advance to next token
     pub fn advance(&mut self) -> Result<Token, ParseError> {
         self.tokens_consumed += 1;

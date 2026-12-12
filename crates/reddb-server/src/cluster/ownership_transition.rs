@@ -252,20 +252,11 @@ impl TransitionRequest {
         self
     }
 
-    pub fn kind(&self) -> TransitionKind {
-        self.kind
-    }
-
-    pub fn collection(&self) -> &CollectionId {
-        &self.collection
-    }
-
-    pub fn range_id(&self) -> RangeId {
-        self.range_id
-    }
-
-    pub fn target(&self) -> &NodeIdentity {
-        &self.target
+    accessors! {
+        kind: TransitionKind,
+        collection: &CollectionId,
+        range_id: RangeId,
+        target: &NodeIdentity,
     }
 }
 
@@ -299,15 +290,17 @@ impl InvalidCandidateReason {
 
 /// Why an ownership transition was refused. Every variant leaves the catalog
 /// untouched — transitions fail closed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransitionRejection {
     /// No range with this `(collection, range_id)` exists in the catalog.
+    #[error("no range {collection}/{range_id} in the catalog")]
     UnknownRange {
         collection: CollectionId,
         range_id: RangeId,
     },
     /// The request's expected current owner does not match the catalog. The
     /// planner is working from a stale view of who owns the range.
+    #[error("ownership transition for {collection}/{range_id} expected current owner {expected}, but catalog owner is {current}")]
     OwnerMismatch {
         collection: CollectionId,
         range_id: RangeId,
@@ -316,6 +309,7 @@ pub enum TransitionRejection {
     },
     /// The request's expected ownership epoch does not match the catalog —
     /// authority has already moved since the planner read it.
+    #[error("ownership transition for {collection}/{range_id} expected epoch {expected}, but catalog epoch is {current}")]
     StaleEpoch {
         collection: CollectionId,
         range_id: RangeId,
@@ -324,6 +318,7 @@ pub enum TransitionRejection {
     },
     /// The request's expected catalog version does not match the catalog — the
     /// entry has been edited since the planner read it (CAS failure).
+    #[error("ownership transition for {collection}/{range_id} expected catalog version {expected}, but catalog version is {current}")]
     StaleCatalogVersion {
         collection: CollectionId,
         range_id: RangeId,
@@ -331,6 +326,10 @@ pub enum TransitionRejection {
         current: CatalogVersion,
     },
     /// The target candidate is not eligible to take ownership.
+    #[error(
+        "invalid ownership transition candidate {candidate} for {collection}/{range_id}: {}",
+        reason.label()
+    )]
     InvalidCandidate {
         collection: CollectionId,
         range_id: RangeId,
@@ -339,6 +338,7 @@ pub enum TransitionRejection {
     },
     /// No safety evidence was supplied for the candidate, so the safety gate
     /// cannot be evaluated — fail closed.
+    #[error("ownership transition for {collection}/{range_id} carries no safety evidence for candidate {candidate}")]
     MissingSafetyEvidence {
         collection: CollectionId,
         range_id: RangeId,
@@ -346,6 +346,7 @@ pub enum TransitionRejection {
     },
     /// Safety evidence was supplied but describes a different node than the
     /// target — it cannot vouch for the candidate being promoted.
+    #[error("ownership transition for {collection}/{range_id} targets {target} but its safety evidence describes {evidence_for}")]
     EvidenceForWrongCandidate {
         collection: CollectionId,
         range_id: RangeId,
@@ -354,6 +355,10 @@ pub enum TransitionRejection {
     },
     /// The candidate's applied log does not cover the range commit watermark —
     /// promoting it could lose committed writes, so the transition is refused.
+    #[error(
+        "candidate {candidate} for {collection}/{range_id} is behind the commit watermark (term {}, lsn {}): applied term {applied_term}, lsn {applied_lsn}",
+        watermark.term, watermark.lsn
+    )]
     SafetyCheckFailed {
         collection: CollectionId,
         range_id: RangeId,
@@ -363,85 +368,6 @@ pub enum TransitionRejection {
         applied_lsn: u64,
     },
 }
-
-impl std::fmt::Display for TransitionRejection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnknownRange {
-                collection,
-                range_id,
-            } => write!(f, "no range {collection}/{range_id} in the catalog"),
-            Self::OwnerMismatch {
-                collection,
-                range_id,
-                expected,
-                current,
-            } => write!(
-                f,
-                "ownership transition for {collection}/{range_id} expected current owner {expected}, but catalog owner is {current}"
-            ),
-            Self::StaleEpoch {
-                collection,
-                range_id,
-                expected,
-                current,
-            } => write!(
-                f,
-                "ownership transition for {collection}/{range_id} expected epoch {expected}, but catalog epoch is {current}"
-            ),
-            Self::StaleCatalogVersion {
-                collection,
-                range_id,
-                expected,
-                current,
-            } => write!(
-                f,
-                "ownership transition for {collection}/{range_id} expected catalog version {expected}, but catalog version is {current}"
-            ),
-            Self::InvalidCandidate {
-                collection,
-                range_id,
-                candidate,
-                reason,
-            } => write!(
-                f,
-                "invalid ownership transition candidate {candidate} for {collection}/{range_id}: {}",
-                reason.label()
-            ),
-            Self::MissingSafetyEvidence {
-                collection,
-                range_id,
-                candidate,
-            } => write!(
-                f,
-                "ownership transition for {collection}/{range_id} carries no safety evidence for candidate {candidate}"
-            ),
-            Self::EvidenceForWrongCandidate {
-                collection,
-                range_id,
-                target,
-                evidence_for,
-            } => write!(
-                f,
-                "ownership transition for {collection}/{range_id} targets {target} but its safety evidence describes {evidence_for}"
-            ),
-            Self::SafetyCheckFailed {
-                collection,
-                range_id,
-                candidate,
-                watermark,
-                applied_term,
-                applied_lsn,
-            } => write!(
-                f,
-                "candidate {candidate} for {collection}/{range_id} is behind the commit watermark (term {}, lsn {}): applied term {applied_term}, lsn {applied_lsn}",
-                watermark.term, watermark.lsn
-            ),
-        }
-    }
-}
-
-impl std::error::Error for TransitionRejection {}
 
 /// A validated, not-yet-applied ownership transition. Holding one is proof that
 /// every CAS and safety check passed; the only thing left is to
@@ -721,11 +647,13 @@ pub fn validate_archive_recovery_source(
 
 /// The error of an end-to-end [`run_transition`]: either the safety gate refused
 /// the transition, or the catalog rejected the activation write.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransitionError {
     /// A CAS or safety check failed during prepare.
+    #[error("{0}")]
     Rejected(TransitionRejection),
     /// The catalog refused the activation write.
+    #[error("{0}")]
     Catalog(CatalogError),
 }
 
@@ -734,17 +662,6 @@ impl From<TransitionRejection> for TransitionError {
         TransitionError::Rejected(value)
     }
 }
-
-impl std::fmt::Display for TransitionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Rejected(err) => write!(f, "{err}"),
-            Self::Catalog(err) => write!(f, "{err}"),
-        }
-    }
-}
-
-impl std::error::Error for TransitionError {}
 
 #[cfg(test)]
 mod tests {

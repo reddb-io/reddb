@@ -196,29 +196,14 @@ impl OwnershipLeaseClockConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum LeaseClockConfigError {
+    #[error("ownership lease safety margin {safety_margin_ms} ms is below configured max clock drift {max_clock_drift_ms} ms")]
     SafetyMarginBelowMaxDrift {
         safety_margin_ms: u64,
         max_clock_drift_ms: u64,
     },
 }
-
-impl std::fmt::Display for LeaseClockConfigError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SafetyMarginBelowMaxDrift {
-                safety_margin_ms,
-                max_clock_drift_ms,
-            } => write!(
-                f,
-                "ownership lease safety margin {safety_margin_ms} ms is below configured max clock drift {max_clock_drift_ms} ms"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for LeaseClockConfigError {}
 
 /// Time-bounded write authority for one range owner, issued under a Supervisor
 /// term and ownership epoch.
@@ -291,24 +276,12 @@ impl OwnershipLease {
         }
     }
 
-    pub fn supervisor_term(&self) -> SupervisorTerm {
-        self.supervisor_term
-    }
-
-    pub fn collection(&self) -> &CollectionId {
-        &self.collection
-    }
-
-    pub fn range_id(&self) -> RangeId {
-        self.range_id
-    }
-
-    pub fn owner(&self) -> &NodeIdentity {
-        &self.owner
-    }
-
-    pub fn epoch(&self) -> OwnershipEpoch {
-        self.epoch
+    accessors! {
+        supervisor_term: SupervisorTerm,
+        collection: &CollectionId,
+        range_id: RangeId,
+        owner: &NodeIdentity,
+        epoch: OwnershipEpoch,
     }
 
     pub fn granted_at_ms(&self) -> u64 {
@@ -352,22 +325,26 @@ impl OwnershipLease {
 /// authority. Reported by [`LeasedOwner::evaluate`] and carried in every
 /// durable-write rejection so an operator (or the owner's own logs) can see
 /// *which* binding lapsed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FenceReason {
     /// The owner holds no lease at all (never granted one, or it was dropped).
     /// Catalog ownership without a lease is not authority to write.
+    #[error("owner holds no ownership lease")]
     Unleased,
     /// The Supervisor explicitly revoked the lease before its window closed —
     /// e.g. ahead of a planned ownership handoff.
+    #[error("ownership lease was revoked")]
     Revoked,
     /// The lease was granted under an older Supervisor term than the current one:
     /// a new Supervisor leader has been elected, so the lease no longer matches.
+    #[error("ownership lease granted under supervisor term {lease_term} is behind current term {current_term}")]
     TermSuperseded {
         lease_term: SupervisorTerm,
         current_term: SupervisorTerm,
     },
     /// The lease's ownership epoch no longer matches the range's current epoch:
     /// ownership has moved via a transition, fencing this (now stale) owner.
+    #[error("ownership lease epoch {lease_epoch} no longer matches current ownership epoch {current_epoch}")]
     EpochSuperseded {
         lease_epoch: OwnershipEpoch,
         current_epoch: OwnershipEpoch,
@@ -375,40 +352,9 @@ pub enum FenceReason {
     /// The lease's validity window has closed at the current time. With the
     /// Supervisor partitioned away the owner cannot renew, so it stops writing
     /// the moment the lease lapses.
+    #[error("ownership lease expired at {expires_at_ms} ms (now {now_ms} ms)")]
     Expired { now_ms: u64, expires_at_ms: u64 },
 }
-
-impl std::fmt::Display for FenceReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unleased => write!(f, "owner holds no ownership lease"),
-            Self::Revoked => write!(f, "ownership lease was revoked"),
-            Self::TermSuperseded {
-                lease_term,
-                current_term,
-            } => write!(
-                f,
-                "ownership lease granted under supervisor term {lease_term} is behind current term {current_term}"
-            ),
-            Self::EpochSuperseded {
-                lease_epoch,
-                current_epoch,
-            } => write!(
-                f,
-                "ownership lease epoch {lease_epoch} no longer matches current ownership epoch {current_epoch}"
-            ),
-            Self::Expired {
-                now_ms,
-                expires_at_ms,
-            } => write!(
-                f,
-                "ownership lease expired at {expires_at_ms} ms (now {now_ms} ms)"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for FenceReason {}
 
 /// The owner's durable-write authority after evaluating its lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,23 +397,12 @@ pub enum RangeRequest {
 }
 
 /// Why a request was refused while the owner is self-fenced.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("durable write rejected: owner is self-fenced ({reason})")]
 pub struct LeaseFenceRejection {
     /// The fence cause that was in effect when the request was refused.
     pub reason: FenceReason,
 }
-
-impl std::fmt::Display for LeaseFenceRejection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "durable write rejected: owner is self-fenced ({})",
-            self.reason
-        )
-    }
-}
-
-impl std::error::Error for LeaseFenceRejection {}
 
 /// A range owner's local view of its own ownership lease — the thing that decides
 /// whether it may take a durable write *right now*.
@@ -609,14 +544,16 @@ impl LeasedOwner {
 
 /// Why a lease-gated durable write was rejected — either the catalog ownership
 /// gate refused it (routing / not-owner), or the owner is self-fenced.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DurableWriteReject {
     /// No range of the collection covers the routed key — re-resolve routing.
+    #[error("no range of collection {collection} covers the routed key — re-resolve routing")]
     NoRange { collection: CollectionId },
     /// This node previously held ownership for the range, but the catalog has
     /// advanced to a newer owner/epoch. Carries both ownership identities and
     /// epochs so callers can distinguish stale ownership from an ordinary
     /// non-owner write.
+    #[error("stale ownership for {collection}/{range_id}: {attempted_owner} tried epoch {attempted_epoch}, current owner is {current_owner} at epoch {current_epoch}")]
     StaleOwnership {
         collection: CollectionId,
         range_id: RangeId,
@@ -627,6 +564,7 @@ pub enum DurableWriteReject {
     },
     /// This node is not the catalog owner of the routed range (it is a replica or
     /// holds no copy). The write must be routed to `owner`.
+    #[error("this node does not own {collection}/{range_id} — route the durable write to {owner} at epoch {epoch} (catalog version {version})")]
     NotOwner {
         collection: CollectionId,
         range_id: RangeId,
@@ -637,55 +575,13 @@ pub enum DurableWriteReject {
     },
     /// This node *is* the catalog owner, but it is self-fenced: it holds no valid
     /// lease for the range. Carries the [`FenceReason`].
+    #[error("owner of {collection}/{range_id} is self-fenced and rejects the durable write: {reason}")]
     Fenced {
         collection: CollectionId,
         range_id: RangeId,
         reason: FenceReason,
     },
 }
-
-impl std::fmt::Display for DurableWriteReject {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoRange { collection } => write!(
-                f,
-                "no range of collection {collection} covers the routed key — re-resolve routing"
-            ),
-            Self::StaleOwnership {
-                collection,
-                range_id,
-                attempted_owner,
-                current_owner,
-                attempted_epoch,
-                current_epoch,
-            } => write!(
-                f,
-                "stale ownership for {collection}/{range_id}: {attempted_owner} tried epoch {attempted_epoch}, current owner is {current_owner} at epoch {current_epoch}"
-            ),
-            Self::NotOwner {
-                collection,
-                range_id,
-                owner,
-                epoch,
-                version,
-                ..
-            } => write!(
-                f,
-                "this node does not own {collection}/{range_id} — route the durable write to {owner} at epoch {epoch} (catalog version {version})"
-            ),
-            Self::Fenced {
-                collection,
-                range_id,
-                reason,
-            } => write!(
-                f,
-                "owner of {collection}/{range_id} is self-fenced and rejects the durable write: {reason}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for DurableWriteReject {}
 
 /// The combined durable-write gate: catalog ownership **and** a valid lease.
 ///

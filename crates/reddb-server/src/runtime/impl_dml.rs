@@ -156,24 +156,18 @@ fn check_active_conflict_xid(
     collection: &str,
     conflicting_xid: crate::storage::transaction::snapshot::Xid,
 ) -> RedDBResult<()> {
-    if runtime.snapshot_manager().is_active(conflicting_xid)
-        && !runtime.own_transaction_xids().contains(&conflicting_xid)
-    {
-        return Err(RedDBError::Query(format!(
-            "serialization conflict: ON CONFLICT key in '{collection}' is owned by active transaction {conflicting_xid}; retry the statement after that transaction resolves"
-        )));
-    }
+    reject_query_if!(runtime.snapshot_manager().is_active(conflicting_xid)
+        && !runtime.own_transaction_xids().contains(&conflicting_xid), "serialization conflict: ON CONFLICT key in '{collection}' is owned by active transaction {conflicting_xid}; retry the statement after that transaction resolves");
     Ok(())
 }
 
 fn ensure_insert_value_count(columns: &[String], row_values: &[Value]) -> RedDBResult<()> {
-    if row_values.len() != columns.len() {
-        return Err(RedDBError::Query(format!(
-            "INSERT column count ({}) does not match value count ({})",
-            columns.len(),
-            row_values.len()
-        )));
-    }
+    reject_query_if!(
+        row_values.len() != columns.len(),
+        "INSERT column count ({}) does not match value count ({})",
+        columns.len(),
+        row_values.len()
+    );
     Ok(())
 }
 
@@ -316,13 +310,12 @@ impl RedDBRuntime {
             .collect::<Vec<_>>();
         if let Some(target) = target {
             indexes.retain(|index| conflict_columns_match(&index.columns, target));
-            if indexes.is_empty() {
-                return Err(RedDBError::Query(format!(
-                    "no unique index on collection '{}' matches ON CONFLICT ({})",
-                    collection,
-                    target.join(", ")
-                )));
-            }
+            reject_query_if!(
+                indexes.is_empty(),
+                "no unique index on collection '{}' matches ON CONFLICT ({})",
+                collection,
+                target.join(", ")
+            );
         }
         Ok(indexes)
     }
@@ -406,15 +399,12 @@ impl RedDBRuntime {
         if selected.is_some() || target.is_none() {
             return Ok(selected);
         }
-        if self
-            .unique_index_conflict_id(collection, fields, None)?
-            .is_some()
-        {
-            return Err(RedDBError::Query(format!(
-                "unique index conflict on collection '{collection}' is not covered by ON CONFLICT ({})",
-                target.unwrap_or_default().join(", ")
-            )));
-        }
+        reject_query_if!(
+            self.unique_index_conflict_id(collection, fields, None)?
+                .is_some(),
+            "unique index conflict on collection '{collection}' is not covered by ON CONFLICT ({})",
+            target.unwrap_or_default().join(", ")
+        );
         Ok(None)
     }
 
@@ -455,12 +445,11 @@ impl RedDBRuntime {
         if selected || target.is_none() {
             return Ok(selected);
         }
-        if self.has_unique_index_conflict_with_fields(collection, fields, existing_fields, None)? {
-            return Err(RedDBError::Query(format!(
-                "unique index conflict on collection '{collection}' is not covered by ON CONFLICT ({})",
-                target.unwrap_or_default().join(", ")
-            )));
-        }
+        reject_query_if!(
+            self.has_unique_index_conflict_with_fields(collection, fields, existing_fields, None)?,
+            "unique index conflict on collection '{collection}' is not covered by ON CONFLICT ({})",
+            target.unwrap_or_default().join(", ")
+        );
         Ok(false)
     }
 
@@ -473,7 +462,7 @@ impl RedDBRuntime {
         excluded_fields: &[(String, Value)],
         assignments: &[(String, Expr)],
         predicate: Option<&Expr>,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let assignment_exprs = assignments
             .iter()
             .map(|(column, expr)| {
@@ -582,14 +571,14 @@ impl RedDBRuntime {
     }
 
     fn ensure_not_blockchain_collection(&self, table: &str, verb: &str) -> RedDBResult<()> {
-        if crate::runtime::blockchain_kind::try_is_chain(
-            self.inner.db.snapshot().store().as_ref(),
-            table,
-        )? {
-            return Err(RedDBError::InvalidOperation(format!(
-                "BlockchainCollectionImmutable: {verb} not allowed on '{table}'"
-            )));
-        }
+        reject_if!(
+            crate::runtime::blockchain_kind::try_is_chain(
+                self.inner.db.snapshot().store().as_ref(),
+                table,
+            )?,
+            InvalidOperation,
+            "BlockchainCollectionImmutable: {verb} not allowed on '{table}'"
+        );
         Ok(())
     }
 
@@ -691,23 +680,17 @@ impl RedDBRuntime {
     ///
     /// Each row in `query.values` is zipped with `query.columns` to produce a
     /// set of named fields, which is then dispatched based on entity_type.
-    pub fn execute_insert(
-        &self,
-        raw_query: &str,
-        query: &InsertQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_insert(&self, raw_query: &str, query: &InsertQuery) -> CommandResult {
         use reddb_rql::sql_lowering::is_insert_current_timestamp;
         let mut from_select;
         let query = if let Some(source) = &query.source {
             self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
             let result = self.execute_query_expr((**source).clone())?.result;
             let mut names = std::collections::HashSet::new();
-            if result.columns.iter().any(|column| !names.insert(column)) {
-                return Err(RedDBError::Query(
-                    "INSERT SELECT needs distinct output names; assign aliases to repeated names"
-                        .into(),
-                ));
-            }
+            reject_query_if!(
+                result.columns.iter().any(|column| !names.insert(column)),
+                "INSERT SELECT needs distinct output names; assign aliases to repeated names"
+            );
             from_select = query.clone();
             if from_select.columns.is_empty() {
                 let contract = self
@@ -729,13 +712,12 @@ impl RedDBRuntime {
                     .map(|column| column.name.clone())
                     .collect();
             }
-            if result.columns.len() != from_select.columns.len() {
-                return Err(RedDBError::Query(format!(
-                    "INSERT column count ({}) does not match SELECT column count ({})",
-                    from_select.columns.len(),
-                    result.columns.len()
-                )));
-            }
+            reject_query_if!(
+                result.columns.len() != from_select.columns.len(),
+                "INSERT column count ({}) does not match SELECT column count ({})",
+                from_select.columns.len(),
+                result.columns.len()
+            );
             from_select.source = None;
             from_select.values = result
                 .records
@@ -810,12 +792,11 @@ impl RedDBRuntime {
                 continue;
             };
             if query.columns.contains(&column.name) {
-                if generation == "ALWAYS" {
-                    return Err(RedDBError::Query(format!(
-                        "cannot insert a non-default value into identity column '{}'",
-                        column.name
-                    )));
-                }
+                reject_query_if!(
+                    generation == "ALWAYS",
+                    "cannot insert a non-default value into identity column '{}'",
+                    column.name
+                );
             } else {
                 generated.push(column);
             }
@@ -833,11 +814,11 @@ impl RedDBRuntime {
         }
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_insert_column_policy(query)?;
-        if UnifiedStore::deferred_store_wal_capture_active() {
-            return Err(RedDBError::InvalidOperation(
-                "cannot allocate a SQL identity inside an active store publication".into(),
-            ));
-        }
+        reject_if!(
+            UnifiedStore::deferred_store_wal_capture_active(),
+            InvalidOperation,
+            "cannot allocate a SQL identity inside an active store publication"
+        );
         let row_count = i64::try_from(row_count).map_err(|_| {
             RedDBError::Query("identity batch exceeds the sequence capacity".into())
         })?;
@@ -881,11 +862,7 @@ impl RedDBRuntime {
         Ok(ranges)
     }
 
-    fn execute_insert_select_upsert(
-        &self,
-        raw_query: &str,
-        query: &InsertQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    fn execute_insert_select_upsert(&self, raw_query: &str, query: &InsertQuery) -> CommandResult {
         let connection = current_connection_id();
         let autocommit = self.current_xid().is_none();
         // Savepoints keep a failed bulk upsert from leaving its prefix in a
@@ -935,7 +912,7 @@ impl RedDBRuntime {
         query: &InsertQuery,
         batch_upsert: bool,
         identity: &[SqlIdentityRange],
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         // A plain INSERT adds rows and index entries and removes none, so it
         // leaves no index behind a concurrent reader. An upsert can update.
@@ -993,20 +970,18 @@ impl RedDBRuntime {
             }
             None => query,
         };
-        if query.on_conflict.is_some()
-            && !matches!(
-                query.entity_type,
-                InsertEntityType::Row
-                    | InsertEntityType::Document
-                    | InsertEntityType::Node
-                    | InsertEntityType::Edge
-            )
-        {
-            return Err(RedDBError::InvalidOperation(
-                "ON CONFLICT is supported for table rows, documents, graph nodes, and graph edges"
-                    .to_string(),
-            ));
-        }
+        reject_if!(
+            query.on_conflict.is_some()
+                && !matches!(
+                    query.entity_type,
+                    InsertEntityType::Row
+                        | InsertEntityType::Document
+                        | InsertEntityType::Node
+                        | InsertEntityType::Edge
+                ),
+            InvalidOperation,
+            "ON CONFLICT is supported for table rows, documents, graph nodes, and graph edges"
+        );
         let select_conflict = query
             .on_conflict
             .as_ref()
@@ -1020,19 +995,18 @@ impl RedDBRuntime {
                     .map(ReturningItem::Column)
                     .collect::<Vec<_>>()
             });
-        if query.entity_type != InsertEntityType::Row
-            && matches!(
-                query.on_conflict.as_ref().map(|clause| &clause.action),
-                Some(OnConflictAction::DoUpdate {
-                    predicate: Some(_),
-                    ..
-                })
-            )
-        {
-            return Err(RedDBError::InvalidOperation(
-                "ON CONFLICT DO UPDATE WHERE requires a table".into(),
-            ));
-        }
+        reject_if!(
+            query.entity_type != InsertEntityType::Row
+                && matches!(
+                    query.on_conflict.as_ref().map(|clause| &clause.action),
+                    Some(OnConflictAction::DoUpdate {
+                        predicate: Some(_),
+                        ..
+                    })
+                ),
+            InvalidOperation,
+            "ON CONFLICT DO UPDATE WHERE requires a table"
+        );
         self.check_insert_column_policy(query)?;
         let resolved_auto_embed = if let Some(ref embed_config) = query.auto_embed {
             // Empty provider → resolve via the embeddings task pointer
@@ -1070,11 +1044,10 @@ impl RedDBRuntime {
                 None
             } else {
                 #[cfg(target_os = "wasi")]
-                if std::env::var("REDDB_BROWSER_PROVIDER_REQUESTS").as_deref() != Ok("1") {
-                    return Err(RedDBError::Query(
-                        "browser provider requests are disabled".into(),
-                    ));
-                }
+                reject_query_if!(
+                    std::env::var("REDDB_BROWSER_PROVIDER_REQUESTS").as_deref() != Ok("1"),
+                    "browser provider requests are disabled"
+                );
                 Some(crate::ai::resolve_connection_from_runtime(
                     &provider, None, self,
                 )?)
@@ -1092,23 +1065,17 @@ impl RedDBRuntime {
         let mut inserted_count: u64 = 0;
         let effective_rows =
             effective_insert_rows(query).map_err(|msg| RedDBError::Query(msg.to_string()))?;
-        if select_conflict.is_some() && effective_rows.len() != 1 {
-            return Err(RedDBError::InvalidOperation(
-                "ON CONFLICT DO SELECT requires a single table row".into(),
-            ));
-        }
-        if !batch_upsert
+        reject_if!(
+            select_conflict.is_some() && effective_rows.len() != 1,
+            InvalidOperation,
+            "ON CONFLICT DO SELECT requires a single table row"
+        );
+        reject_if!(!batch_upsert
             && effective_rows.len() > 1
             && matches!(
                 query.on_conflict.as_ref().map(|clause| &clause.action),
                 Some(OnConflictAction::DoUpdate { .. })
-            )
-        {
-            return Err(RedDBError::InvalidOperation(
-                "multi-row ON CONFLICT DO UPDATE is not supported atomically; execute one proposed row per statement"
-                    .to_string(),
-            ));
-        }
+            ), InvalidOperation, "multi-row ON CONFLICT DO UPDATE is not supported atomically; execute one proposed row per statement");
 
         // Ensure the collection exists (auto-create on first insert).
         let store = self.inner.db.snapshot().store();
@@ -1127,16 +1094,15 @@ impl RedDBRuntime {
                 })
             })
             .collect();
-        if query.on_conflict.is_some()
-            && matches!(
-                declared_model,
-                Some(crate::catalog::CollectionModel::TimeSeries)
-            )
-        {
-            return Err(RedDBError::InvalidOperation(
-                "ON CONFLICT is not supported for time-series collections".to_string(),
-            ));
-        }
+        reject_if!(
+            query.on_conflict.is_some()
+                && matches!(
+                    declared_model,
+                    Some(crate::catalog::CollectionModel::TimeSeries)
+                ),
+            InvalidOperation,
+            "ON CONFLICT is not supported for time-series collections"
+        );
 
         // One collection-scoped acquisition per upsert statement. Conflict
         // discovery currently scans the collection, so the lock is not the
@@ -1222,13 +1188,14 @@ impl RedDBRuntime {
 
             // Issue #525 — refuse new blocks if the chain has been marked
             // `integrity = broken` until an admin clears the flag.
-            if chain_mode && self.is_chain_integrity_broken(&query.table)? {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "ChainIntegrityBroken: collection '{}' is locked until \
+            reject_if!(
+                chain_mode && self.is_chain_integrity_broken(&query.table)?,
+                InvalidOperation,
+                "ChainIntegrityBroken: collection '{}' is locked until \
                      POST /collections/{}/clear-integrity-flag is called by an admin",
-                    query.table, query.table
-                )));
-            }
+                query.table,
+                query.table
+            );
 
             // Pull the tip from the in-memory cache; fall back to a one-time
             // scan if the cache hasn't seen this collection yet (cold start
@@ -1323,11 +1290,10 @@ impl RedDBRuntime {
                                 let logical_id = store
                                     .get(&query.table, conflict_id)
                                     .map_or(conflict_id, |entity| entity.logical_id());
-                                if batch_upsert && updated_conflicts.contains(&logical_id) {
-                                    return Err(RedDBError::Query(
-                                        "ON CONFLICT DO UPDATE cannot affect a row twice".into(),
-                                    ));
-                                }
+                                reject_query_if!(
+                                    batch_upsert && updated_conflicts.contains(&logical_id),
+                                    "ON CONFLICT DO UPDATE cannot affect a row twice"
+                                );
                                 let updated = self.execute_unique_index_conflict_update(
                                     raw_query,
                                     query,
@@ -1353,9 +1319,10 @@ impl RedDBRuntime {
                             clause.target.as_deref(),
                         )?
                     {
-                        if batch_upsert {
-                            return Err(RedDBError::Query("ON CONFLICT DO UPDATE cannot affect a row twice".into()));
-                        }
+                        reject_query_if!(
+                            batch_upsert,
+                            "ON CONFLICT DO UPDATE cannot affect a row twice"
+                        );
                         continue;
                     }
                 }
@@ -1497,10 +1464,20 @@ impl RedDBRuntime {
                     for row in &effective_rows {
                         if let Some(Value::Integer(n) | Value::BigInt(n)) = row.get(idx) {
                             if *n >= 0 {
-                                let _ = self.inner.db.snapshot().hypertables().route(&query.table, *n as u64);
+                                let _ = self
+                                    .inner
+                                    .db
+                                    .snapshot()
+                                    .hypertables()
+                                    .route(&query.table, *n as u64);
                             }
                         } else if let Some(Value::UnsignedInteger(n)) = row.get(idx) {
-                            let _ = self.inner.db.snapshot().hypertables().route(&query.table, *n);
+                            let _ = self
+                                .inner
+                                .db
+                                .snapshot()
+                                .hypertables()
+                                .route(&query.table, *n);
                         }
                     }
                 }
@@ -1550,12 +1527,8 @@ impl RedDBRuntime {
                 let mut accepted_graph_fields: Vec<Vec<(String, Value)>> = Vec::new();
                 for row_values in &effective_rows {
                     ensure_insert_value_count(&query.columns, row_values)?;
-                    let (graph_values, mut metadata) = split_insert_metadata(
-                        self,
-                        &secret_columns,
-                        &query.columns,
-                        row_values,
-                    )?;
+                    let (graph_values, mut metadata) =
+                        split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
                     let conflict_target = match query.entity_type {
                         InsertEntityType::Node => UpdateTarget::Nodes,
                         InsertEntityType::Edge => UpdateTarget::Edges,
@@ -1585,9 +1558,7 @@ impl RedDBRuntime {
                                 .position(|name| name.eq_ignore_ascii_case("node_type"))
                                 .map(|index| match &values[index] {
                                     Value::Text(value) => Ok(value.to_string()),
-                                    _ => Err(RedDBError::Query(
-                                        "node_type must be one text value".into(),
-                                    )),
+                                    _ => Err(query_error!("node_type must be one text value")),
                                 })
                                 .transpose()?;
                             let properties = extract_remaining_properties(
@@ -1741,20 +1712,13 @@ impl RedDBRuntime {
             } else {
                 for row_values in &effective_rows {
                     ensure_insert_value_count(&query.columns, row_values)?;
-                    if matches!(query.entity_type, InsertEntityType::Row)
-                        && query.returning.is_some()
-                    {
-                        return Err(RedDBError::Query(
-                            "RETURNING is not yet supported for this INSERT path (TimeSeries)"
-                                .to_string(),
-                        ));
-                    }
-                    let (row_fields, mut metadata) = split_insert_metadata(
-                        self,
-                        &secret_columns,
-                        &query.columns,
-                        row_values,
-                    )?;
+                    reject_query_if!(
+                        matches!(query.entity_type, InsertEntityType::Row)
+                            && query.returning.is_some(),
+                        "RETURNING is not yet supported for this INSERT path (TimeSeries)"
+                    );
+                    let (row_fields, mut metadata) =
+                        split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
                     if matches!(query.entity_type, InsertEntityType::Document) {
                         let (columns, values) = pairwise_columns_values(&row_fields);
                         let body = find_document_body_json(&columns, &values)?;
@@ -1797,7 +1761,9 @@ impl RedDBRuntime {
                         InsertEntityType::Row => {
                             self.insert_timeseries_point(&query.table, row_fields, metadata)?;
                         }
-                        InsertEntityType::Node | InsertEntityType::Edge | InsertEntityType::Document => {
+                        InsertEntityType::Node
+                        | InsertEntityType::Edge
+                        | InsertEntityType::Document => {
                             unreachable!("handled above")
                         }
                         InsertEntityType::Vector => {
@@ -2005,13 +1971,12 @@ impl RedDBRuntime {
                 &db,
                 &query.table,
             );
-        if !contract.has_row_uniqueness_target(target) {
-            return Err(RedDBError::Query(format!(
-                "no unique or primary-key constraint on collection '{}' matches ON CONFLICT ({})",
-                query.table,
-                target.join(", ")
-            )));
-        }
+        reject_query_if!(
+            !contract.has_row_uniqueness_target(target),
+            "no unique or primary-key constraint on collection '{}' matches ON CONFLICT ({})",
+            query.table,
+            target.join(", ")
+        );
         let mut columns = Vec::new();
         if returning
             .iter()
@@ -2060,12 +2025,11 @@ impl RedDBRuntime {
         super::mutation::enforce_tenant_fields(self, &query.table, fields)?;
         let engine = self.mutation_engine();
         engine.check_insert_row_policy(&query.table, fields)?;
-        if !engine.proposed_row_passes_policy(&query.table, fields, PolicyAction::Select) {
-            return Err(RedDBError::Query(format!(
-                "permission denied by row-level security on collection '{}'",
-                query.table
-            )));
-        }
+        reject_query_if!(
+            !engine.proposed_row_passes_policy(&query.table, fields, PolicyAction::Select),
+            "permission denied by row-level security on collection '{}'",
+            query.table
+        );
         Ok(())
     }
 
@@ -2075,7 +2039,7 @@ impl RedDBRuntime {
         query: &InsertQuery,
         conflict_id: crate::storage::EntityId,
         returning: &[ReturningItem],
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         use super::table_row_mvcc_resolver::TableRowMvccReadResolver;
         use reddb_rql::ast::PolicyAction;
 
@@ -2117,24 +2081,22 @@ impl RedDBRuntime {
         }
 
         let rid = entity.logical_id();
-        if !super::rls_injection::entity_passes_rls_action(
-            self,
-            &query.table,
-            PolicyAction::Select,
-            &entity,
-        ) || (self.ensure_integrity_tombstones_loaded()?
-            && self
-                .inner
-                .integrity_tombstones
-                .lock()
-                .iter()
-                .any(|range| range.covers_rid(rid.raw())))
-        {
-            return Err(RedDBError::Query(format!(
-                "permission denied to read conflicting row in collection '{}'",
-                query.table
-            )));
-        }
+        reject_query_if!(
+            !super::rls_injection::entity_passes_rls_action(
+                self,
+                &query.table,
+                PolicyAction::Select,
+                &entity,
+            ) || (self.ensure_integrity_tombstones_loaded()?
+                && self
+                    .inner
+                    .integrity_tombstones
+                    .lock()
+                    .iter()
+                    .any(|range| range.covers_rid(rid.raw()))),
+            "permission denied to read conflicting row in collection '{}'",
+            query.table
+        );
 
         let fields = entity_row_fields_snapshot(&entity);
         let outputs = [CreateEntityOutput {
@@ -2401,11 +2363,7 @@ impl RedDBRuntime {
     ///
     /// Scans the target collection, evaluates the WHERE filter against each
     /// record, and patches every matching entity.
-    pub fn execute_update(
-        &self,
-        raw_query: &str,
-        query: &UpdateQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_update(&self, raw_query: &str, query: &UpdateQuery) -> CommandResult {
         if let Some(source) = &query.source {
             return self.execute_joined_update(raw_query, query, source);
         }
@@ -2479,10 +2437,10 @@ impl RedDBRuntime {
                                 .any(|(name, _)| name == &column.name))
                 })
             {
-                return Err(RedDBError::Query(format!(
+                return Err(query_error!(
                     "cannot update identity column '{}' to a non-default value",
                     column.name
-                )));
+                ));
             }
         }
 
@@ -3233,11 +3191,10 @@ impl RedDBRuntime {
         for (idx, (column, expr)) in query.assignment_exprs.iter().enumerate() {
             let compound_op = query.compound_assignment_ops.get(idx).copied().flatten();
             let metadata_key = resolve_sql_ttl_metadata_key(column);
-            if compound_op.is_some() && metadata_key.is_some() {
-                return Err(RedDBError::Query(format!(
-                    "compound assignment is only supported for row fields: {column}"
-                )));
-            }
+            reject_query_if!(
+                compound_op.is_some() && metadata_key.is_some(),
+                "compound assignment is only supported for row fields: {column}"
+            );
             if compound_op.is_none() {
                 if let Ok(value) = fold_expr_to_value(expr.clone()) {
                     // Without a declared type, a text constant may overwrite an
@@ -3287,21 +3244,14 @@ impl RedDBRuntime {
                 metadata_key,
                 row_rule: if metadata_key.is_none() {
                     if let Some(plan) = row_contract_plan.as_ref() {
-                        if plan.timestamps_enabled
-                            && (column == "created_at" || column == "updated_at")
-                        {
-                            return Err(RedDBError::Query(format!(
-                                "collection '{}' manages '{}' automatically — do not set it in UPDATE",
-                                query.table, column
-                            )));
-                        }
+                        reject_query_if!(plan.timestamps_enabled
+                            && (column == "created_at" || column == "updated_at"), "collection '{}' manages '{}' automatically — do not set it in UPDATE",
+                                query.table, column);
                         if let Some(rule) = plan.declared_rules.get(column) {
                             Some(rule.clone())
                         } else if plan.strict_schema {
-                            return Err(RedDBError::Query(format!(
-                                "collection '{}' is strict and does not allow undeclared fields: {}",
-                                query.table, column
-                            )));
+                            return Err(query_error!("collection '{}' is strict and does not allow undeclared fields: {}",
+                                query.table, column));
                         } else {
                             None
                         }
@@ -3366,26 +3316,24 @@ impl RedDBRuntime {
         let mut record: Option<UnifiedRecord> = None;
 
         for assignment in &compiled_plan.dynamic_assignments {
-            if assignment.compound_op.is_some()
-                && !matches!(
-                    entity.data,
-                    EntityData::Row(_) | EntityData::Node(_) | EntityData::Edge(_)
-                )
-            {
-                return Err(RedDBError::Query(format!(
-                    "compound assignment is only supported for row or graph UPDATE column '{}'",
-                    assignment.column
-                )));
-            }
+            reject_query_if!(
+                assignment.compound_op.is_some()
+                    && !matches!(
+                        entity.data,
+                        EntityData::Row(_) | EntityData::Node(_) | EntityData::Edge(_)
+                    ),
+                "compound assignment is only supported for row or graph UPDATE column '{}'",
+                assignment.column
+            );
             if record.is_none() {
                 record = runtime_any_record_from_entity_ref(entity);
             }
             let Some(record) = record.as_ref() else {
-                return Err(RedDBError::Query(format!(
+                return Err(query_error!(
                     "UPDATE could not materialize runtime record for entity {} in '{}'",
                     entity.id.raw(),
                     query.table
-                )));
+                ));
             };
             let rhs = super::expr_eval::try_evaluate_runtime_expr_with_db(
                 Some(self.inner.db.snapshot().as_ref()),
@@ -3419,11 +3367,10 @@ impl RedDBRuntime {
                 || record
                     .get(&assignment.column)
                     .is_some_and(|value| matches!(value, Value::Secret(_)));
-            if sensitive && !secret_target {
-                return Err(RedDBError::Query(
-                    "secret-derived UPDATE values require a SECRET target column".into(),
-                ));
-            }
+            reject_query_if!(
+                sensitive && !secret_target,
+                "secret-derived UPDATE values require a SECRET target column"
+            );
             if let Some(metadata_key) = assignment.metadata_key {
                 let raw_value = sql_literal_to_metadata_value(metadata_key, &value)?;
                 let (canonical_key, canonical_value) =
@@ -3499,27 +3446,22 @@ impl RedDBRuntime {
             )?
         };
         if let Some(policy) = &compiled_plan.post_image_policy {
-            if !super::query_exec::evaluate_entity_filter_result_with_db(
-                Some(&self.inner.db.snapshot()),
-                &applied.entity,
-                policy,
-                &query.table,
-                &query.table,
-            )? {
-                return Err(RedDBError::Query(
-                    "permission denied: updated row violates row-level security".into(),
-                ));
-            }
+            reject_query_if!(
+                !super::query_exec::evaluate_entity_filter_result_with_db(
+                    Some(&self.inner.db.snapshot()),
+                    &applied.entity,
+                    policy,
+                    &query.table,
+                    &query.table,
+                )?,
+                "permission denied: updated row violates row-level security"
+            );
         }
         Ok(applied)
     }
 
     /// Execute DELETE FROM table WHERE filter
-    pub fn execute_delete(
-        &self,
-        raw_query: &str,
-        query: &DeleteQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_delete(&self, raw_query: &str, query: &DeleteQuery) -> CommandResult {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&query.table)?
@@ -3598,9 +3540,7 @@ impl RedDBRuntime {
                     }
                 });
             }
-            if has_subquery {
-                return Err(RedDBError::Query("DELETE RETURNING with a predicate subquery requires returning the actual deleted row versions".into()));
-            }
+            reject_query_if!(has_subquery, "DELETE RETURNING with a predicate subquery requires returning the actual deleted row versions");
             let select_sql = delete_to_select_sql(raw_query).ok_or_else(|| {
                 RedDBError::Query(
                     "DELETE ... RETURNING: cannot rewrite query for pre-image scan".to_string(),
@@ -3672,11 +3612,7 @@ impl RedDBRuntime {
         self.execute_delete_inner(raw_query, query)
     }
 
-    fn execute_delete_inner(
-        &self,
-        raw_query: &str,
-        query: &DeleteQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    fn execute_delete_inner(&self, raw_query: &str, query: &DeleteQuery) -> CommandResult {
         let maintenance_limit = super::retention_sweeper::take_delete_limit();
         let topology_lock = self
             .index_store_ref()

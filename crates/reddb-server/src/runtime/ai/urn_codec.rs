@@ -22,7 +22,6 @@
 //! No I/O. Round-tripping `decode(encode(u))` is the property the
 //! unit tests pin.
 
-use std::fmt;
 
 const SCHEME: &str = "reddb:";
 
@@ -124,26 +123,17 @@ impl Urn {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UrnError {
+    #[error("URN missing reddb: scheme")]
     MissingScheme,
+    #[error("URN missing /id segment")]
     MissingId,
+    #[error("URN has invalid percent-encoding")]
     InvalidPercent,
+    #[error("URN vector_hit suffix is not a score")]
     InvalidScore,
 }
-
-impl fmt::Display for UrnError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            UrnError::MissingScheme => write!(f, "URN missing reddb: scheme"),
-            UrnError::MissingId => write!(f, "URN missing /id segment"),
-            UrnError::InvalidPercent => write!(f, "URN has invalid percent-encoding"),
-            UrnError::InvalidScore => write!(f, "URN vector_hit suffix is not a score"),
-        }
-    }
-}
-
-impl std::error::Error for UrnError {}
 
 pub fn encode(urn: &Urn) -> String {
     let mut s = String::with_capacity(SCHEME.len() + urn.collection.len() + urn.id.len() + 8);

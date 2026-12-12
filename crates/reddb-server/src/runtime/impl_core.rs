@@ -101,11 +101,10 @@ fn recursive_cte_values(
     result: UnifiedResult,
     width: usize,
 ) -> RedDBResult<Vec<Vec<reddb_rql::ast::Expr>>> {
-    if result.columns.len() != width && !result.records.is_empty() {
-        return Err(RedDBError::Query(
-            "recursive CTE queries must have the same column count".into(),
-        ));
-    }
+    reject_query_if!(
+        result.columns.len() != width && !result.records.is_empty(),
+        "recursive CTE queries must have the same column count"
+    );
     Ok(result
         .records
         .iter()
@@ -365,7 +364,7 @@ fn ddl_exists_or_err(
     name: &str,
     if_not_exists: bool,
     stmt: &'static str,
-) -> RedDBResult<RuntimeQueryResult> {
+) -> CommandResult {
     if if_not_exists {
         return Ok(RuntimeQueryResult::ok_message(
             query.to_string(),
@@ -389,7 +388,7 @@ enum DispatchFlow {
 }
 
 impl DispatchFlow {
-    fn into_result(self) -> RedDBResult<RuntimeQueryResult> {
+    fn into_result(self) -> CommandResult {
         match self {
             Self::Return(res) => Ok(res),
             Self::Continue(res) => res,
@@ -432,7 +431,7 @@ impl RedDBRuntime {
         &self,
         query: &str,
         scope: crate::runtime::within_clause::ScopeOverride,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         if scope.is_empty() {
             return self.execute_query(query);
         }
@@ -454,7 +453,7 @@ impl RedDBRuntime {
         query: &str,
         label_watchdog: bool,
         f: impl FnOnce() -> RedDBResult<RuntimeQueryResult>,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         if label_watchdog {
             super::execution_watchdog::label_current_execution(|| redact_sql_for_slow_log(query));
         }
@@ -484,7 +483,7 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    pub fn execute_query(&self, query: &str) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_query(&self, query: &str) -> CommandResult {
         self.run_query_lifecycle(query, true, || self.execute_query_inner(query))
     }
 
@@ -495,11 +494,7 @@ impl RedDBRuntime {
     /// statement lifecycle as textual SQL (snapshot guard, config/secret
     /// guards, coarse auth, intent locks, slow-query logging, integrity
     /// tombstone filtering, and causal bookmarks).
-    pub fn execute_query_with_params(
-        &self,
-        query: &str,
-        params: &[Value],
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_query_with_params(&self, query: &str, params: &[Value]) -> CommandResult {
         if params.is_empty() {
             return self.execute_query(query);
         }
@@ -518,11 +513,7 @@ impl RedDBRuntime {
     /// the same statement semantics as the identical SQL text (#2183). A
     /// transport that holds a shape in a prepared registry must keep the
     /// original text alongside it and pass it here.
-    pub fn execute_prepared_query(
-        &self,
-        query: &str,
-        expr: QueryExpr,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_prepared_query(&self, query: &str, expr: QueryExpr) -> CommandResult {
         self.run_query_lifecycle(query, false, || {
             self.execute_bound_query_expr_in_frame(query, expr)
         })
@@ -534,7 +525,7 @@ impl RedDBRuntime {
         started: std::time::Instant,
         mut result: RedDBResult<RuntimeQueryResult>,
         commit_lsn: Option<u64>,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         // Issue #765 / S6 — filter integrity-tombstoned rows out of SELECT
         // results before they reach any consumer. Fast no-op (one relaxed
         // atomic load) unless an input-stream digest mismatch has tombstoned
@@ -600,11 +591,7 @@ impl RedDBRuntime {
         result
     }
 
-    fn execute_query_with_params_inner(
-        &self,
-        query: &str,
-        params: &[Value],
-    ) -> RedDBResult<RuntimeQueryResult> {
+    fn execute_query_with_params_inner(&self, query: &str, params: &[Value]) -> CommandResult {
         if let Some(result) = self.try_fast_param_indexed_lookup(query, params) {
             return result;
         }
@@ -647,11 +634,7 @@ impl RedDBRuntime {
         Ok(parsed)
     }
 
-    fn execute_bound_query_expr_in_frame(
-        &self,
-        query: &str,
-        expr: QueryExpr,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    fn execute_bound_query_expr_in_frame(&self, query: &str, expr: QueryExpr) -> CommandResult {
         let rewritten_query = super::red_schema::rewrite_virtual_names(query);
         let execution_query = rewritten_query.as_deref().unwrap_or(query);
         let frame = super::statement_frame::StatementExecutionFrame::build(
@@ -822,7 +805,7 @@ impl RedDBRuntime {
     }
 
     #[inline(never)]
-    pub(super) fn execute_query_inner(&self, query: &str) -> RedDBResult<RuntimeQueryResult> {
+    pub(super) fn execute_query_inner(&self, query: &str) -> CommandResult {
         // ── ULTRA-TURBO: autocommit `SELECT * FROM t WHERE _entity_id = N` ──
         //
         // Moved above every boot-cost the normal path pays (WITHIN
@@ -2369,7 +2352,7 @@ impl RedDBRuntime {
     /// out of the result cache because there is no stable text key.
     ///
     /// Keeps secret SELECT results masked, identical to `execute_query`.
-    pub fn execute_query_expr(&self, expr: QueryExpr) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_query_expr(&self, expr: QueryExpr) -> CommandResult {
         let frame = super::statement_frame::StatementExecutionFrame::build(
             self,
             super::statement_frame::StatementIdentity::Expr(&expr),
@@ -2743,11 +2726,10 @@ impl RedDBRuntime {
         array: reddb_rql::ast::Expr,
         ordinality: Option<String>,
     ) -> RedDBResult<TableSource> {
-        if !super::query_exec::expr_is_source_free(&array) {
-            return Err(RedDBError::Query(
-                "UNNEST requires a source-free array expression".into(),
-            ));
-        }
+        reject_query_if!(
+            !super::query_exec::expr_is_source_free(&array),
+            "UNNEST requires a source-free array expression"
+        );
         let empty_row = |_: &reddb_rql::ast::FieldRef| None;
         let elements =
             match super::expr_eval::evaluate_typed_expr_with_secret_literals(&array, &empty_row)
@@ -2755,20 +2737,14 @@ impl RedDBRuntime {
             {
                 Value::Array(elements) => elements,
                 Value::Null => Vec::new(),
-                _ => {
-                    return Err(RedDBError::Query(
-                        "array function requires an array argument".into(),
-                    ))
-                }
+                _ => return Err(query_error!("array function requires an array argument")),
             };
-        if elements
-            .iter()
-            .any(|element| matches!(element, Value::Array(_)))
-        {
-            return Err(RedDBError::Query(
-                "multidimensional arrays are unsupported".into(),
-            ));
-        }
+        reject_query_if!(
+            elements
+                .iter()
+                .any(|element| matches!(element, Value::Array(_))),
+            "multidimensional arrays are unsupported"
+        );
         super::materialization_limit::guard(&self.db(), "UNNEST", elements.len())?;
         super::query_budget::charge(u64::try_from(elements.len()).unwrap_or(u64::MAX))?;
         let with_ordinality = ordinality.is_some();
@@ -2808,11 +2784,10 @@ impl RedDBRuntime {
             if working.is_empty() {
                 return Ok(TableSource::Values { columns, rows });
             }
-            if rows.len() + working.len() > MAX_RECURSIVE_ROWS {
-                return Err(RedDBError::Query(format!(
-                    "recursive CTE {name:?} exceeded {MAX_RECURSIVE_ROWS} rows"
-                )));
-            }
+            reject_query_if!(
+                rows.len() + working.len() > MAX_RECURSIVE_ROWS,
+                "recursive CTE {name:?} exceeded {MAX_RECURSIVE_ROWS} rows"
+            );
             super::query_budget::charge(working.len() as u64)?;
             let estimated_bytes = working
                 .iter()
@@ -2846,9 +2821,9 @@ impl RedDBRuntime {
         if working.is_empty() {
             Ok(TableSource::Values { columns, rows })
         } else {
-            Err(RedDBError::Query(format!(
+            Err(query_error!(
                 "recursive CTE {name:?} exceeded {MAX_RECURSION_DEPTH} iterations"
-            )))
+            ))
         }
     }
 
@@ -2871,17 +2846,14 @@ impl RedDBRuntime {
         if !has_subquery {
             return Ok(None);
         }
-        if !table.group_by.is_empty()
-            || !table.grouping_sets.is_empty()
-            || !table.distinct_on.is_empty()
-            || table.having.is_some()
-            || !table.order_by.is_empty()
-        {
-            return Err(RedDBError::Query(
-                "GROUP BY, HAVING and ORDER BY are unsupported with correlated VALUES projections"
-                    .into(),
-            ));
-        }
+        reject_query_if!(
+            !table.group_by.is_empty()
+                || !table.grouping_sets.is_empty()
+                || !table.distinct_on.is_empty()
+                || table.having.is_some()
+                || !table.order_by.is_empty(),
+            "GROUP BY, HAVING and ORDER BY are unsupported with correlated VALUES projections"
+        );
         let mut output_columns = Vec::new();
         for item in &table.select_items {
             match item {
@@ -2965,8 +2937,8 @@ impl RedDBRuntime {
             };
             let mut subquery = subquery.clone();
             let QueryExpr::Table(inner) = subquery.query.as_mut() else {
-                return Err(RedDBError::Query(
-                    "correlated VALUES subqueries require a single inner table".into(),
+                return Err(query_error!(
+                    "correlated VALUES subqueries require a single inner table"
                 ));
             };
             if inner.alias.as_deref().unwrap_or(&inner.table) != relation {
@@ -3002,11 +2974,10 @@ impl RedDBRuntime {
                 .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
             let mut values =
                 self.execute_expr_subquery_values(subquery, &[relation.to_owned()], frame)?;
-            if !exists && values.len() > 1 {
-                return Err(RedDBError::Query(
-                    "scalar subquery returned more than one row".into(),
-                ));
-            }
+            reject_query_if!(
+                !exists && values.len() > 1,
+                "scalar subquery returned more than one row"
+            );
             *part = Expr::lit(if exists {
                 Value::Boolean(!values.is_empty())
             } else {
@@ -3181,7 +3152,7 @@ impl RedDBRuntime {
         mode: QueryMode,
         statement: &'static str,
         expr: &QueryExpr,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         // Apply MVCC visibility + RLS gate while materialising the
         // graph: every node entity is screened against the source
         // collection's policy chain (basic and `Nodes`-targeted)
@@ -3334,7 +3305,7 @@ impl RedDBRuntime {
         query: &str,
         expr: &QueryExpr,
         allow_retention_delete: bool,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         match expr {
             QueryExpr::Insert(insert) if super::red_schema::is_virtual_table(&insert.table) => {
                 Err(RedDBError::Query(
@@ -3370,12 +3341,7 @@ impl RedDBRuntime {
         }
     }
 
-    fn dispatch_expr(
-        &self,
-        expr: QueryExpr,
-        query_str: &str,
-        mode: QueryMode,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    fn dispatch_expr(&self, expr: QueryExpr, query_str: &str, mode: QueryMode) -> CommandResult {
         // Typed read plans only: mutation/transaction cleanup must never fail
         // because a read result or cooperative deadline budget was exhausted.
         let is_read = super::query_budget::is_materialized_read(&expr);
@@ -3404,7 +3370,7 @@ impl RedDBRuntime {
         expr: QueryExpr,
         query_str: &str,
         mode: QueryMode,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let statement = query_expr_name(&expr);
         match expr {
             QueryExpr::Function(command) => self.execute_function(query_str, &command),
@@ -3457,9 +3423,9 @@ impl RedDBRuntime {
             QueryExpr::KvCommand(ref cmd) => self.execute_kv_command(query_str, cmd),
             QueryExpr::SearchCommand(ref cmd) => self.execute_search_command(query_str, cmd),
             QueryExpr::Ask(ref ask) => self.execute_ask(query_str, ask),
-            _ => Err(RedDBError::Query(format!(
+            _ => Err(query_error!(
                 "prepared-statement execution does not support {statement} statements"
-            ))),
+            )),
         }
     }
 
@@ -3482,16 +3448,13 @@ impl RedDBRuntime {
         if name.eq_ignore_ascii_case("red.diff") {
             return self.execute_vcs_diff_tvf(args, named_args);
         }
-        if !is_graph_tvf_name(name) {
-            return Err(RedDBError::Query(format!("unknown table function: {name}")));
-        }
+        reject_query_if!(!is_graph_tvf_name(name), "unknown table function: {name}");
         // Every graph-collection TVF takes exactly one graph argument.
-        if args.len() != 1 {
-            return Err(RedDBError::Query(format!(
-                "table function '{name}' takes exactly 1 graph argument, got {}",
-                args.len()
-            )));
-        }
+        reject_query_if!(
+            args.len() != 1,
+            "table function '{name}' takes exactly 1 graph argument, got {}",
+            args.len()
+        );
 
         // Read-only materialization of the full active graph. Passing `None`
         // for the projection uses the full graph store. Like #795/#796, the
@@ -3579,7 +3542,7 @@ impl RedDBRuntime {
     /// Columns: `op`, `source`, `estimated_rows`, `estimated_cost`, `depth`.
     /// Nodes are walked depth-first; `depth` counts from 0 at the
     /// root so a text renderer can indent without re-walking.
-    fn explain_as_rows(&self, raw_query: &str, inner_sql: &str) -> RedDBResult<RuntimeQueryResult> {
+    fn explain_as_rows(&self, raw_query: &str, inner_sql: &str) -> CommandResult {
         self.check_explain_target_privilege(inner_sql)?;
         let explain = self.explain_query(inner_sql)?;
 
@@ -3631,11 +3594,7 @@ impl RedDBRuntime {
         ))
     }
 
-    fn explain_analyze_vector_as_rows(
-        &self,
-        raw_query: &str,
-        expr: QueryExpr,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    fn explain_analyze_vector_as_rows(&self, raw_query: &str, expr: QueryExpr) -> CommandResult {
         let QueryExpr::Vector(query) = &expr else {
             return Err(RedDBError::Internal(
                 "expected vector analysis target".to_string(),
@@ -3696,7 +3655,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         table: reddb_rql::ast::TableQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         if !super::query_exec::is_scalar_count_query(&table) {
             return Err(RedDBError::Query(
                 "EXPLAIN ANALYZE SELECT currently supports scalar COUNT(*)".into(),
@@ -3751,11 +3710,7 @@ impl RedDBRuntime {
         Ok(execution)
     }
 
-    fn explain_analyze_as_rows(
-        &self,
-        raw_query: &str,
-        inner_sql: &str,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    fn explain_analyze_as_rows(&self, raw_query: &str, inner_sql: &str) -> CommandResult {
         if strip_keyword_ci(inner_sql.trim_start(), "SELECT").is_some() {
             let expr = parse_multi(inner_sql).map_err(|err| RedDBError::Query(err.to_string()))?;
             if let QueryExpr::Table(table) = expr {
@@ -3768,22 +3723,16 @@ impl RedDBRuntime {
                 return self.explain_analyze_vector_as_rows(raw_query, expr);
             }
         }
-        if !starts_with_dml_keyword(inner_sql) {
-            return Err(RedDBError::Query(
-                "EXPLAIN ANALYZE currently supports scalar SELECT COUNT(*), INSERT, UPDATE, DELETE, and VECTOR SEARCH"
-                    .to_string(),
-            ));
-        }
+        reject_query_if!(!starts_with_dml_keyword(inner_sql), "EXPLAIN ANALYZE currently supports scalar SELECT COUNT(*), INSERT, UPDATE, DELETE, and VECTOR SEARCH");
 
         self.check_transaction_write()?;
         self.check_explain_target_privilege(inner_sql)?;
         let explain = self.explain_query(inner_sql)?;
         let conn_id = current_connection_id();
-        if self.inner.transaction_state.in_transaction(conn_id) {
-            return Err(RedDBError::Query(
-                "EXPLAIN ANALYZE requires no active transaction".to_string(),
-            ));
-        }
+        reject_query_if!(
+            self.inner.transaction_state.in_transaction(conn_id),
+            "EXPLAIN ANALYZE requires no active transaction"
+        );
 
         self.execute_query_inner("BEGIN")?;
         let started = std::time::Instant::now();

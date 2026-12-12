@@ -136,22 +136,13 @@ impl S3Config {
         }
     }
 
-    /// Set a key prefix (e.g., `"databases/prod/"`).
-    pub fn with_prefix(mut self, prefix: &str) -> Self {
-        self.key_prefix = prefix.into();
-        self
-    }
-
-    /// Override the addressing style (path-style vs virtual-host).
-    pub fn with_path_style(mut self, path_style: bool) -> Self {
-        self.path_style = path_style;
-        self
-    }
-
-    /// Override the AWS region.
-    pub fn with_region(mut self, region: &str) -> Self {
-        self.region = region.into();
-        self
+    builder_methods! {
+        /// Set a key prefix (e.g., `"databases/prod/"`).
+        with_prefix(prefix: &str) => key_prefix = prefix.into();
+        /// Override the addressing style (path-style vs virtual-host).
+        with_path_style(path_style: bool) => path_style = path_style;
+        /// Override the AWS region.
+        with_region(region: &str) => region = region.into();
     }
 }
 

@@ -76,22 +76,11 @@ use reddb_types::Value;
 
 /// Error returned by [`CompiledFilter::compile`] when the filter
 /// references a column that is not in the provided schema.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CompileError {
+    #[error("compiled filter: unknown column '{0}'")]
     UnknownColumn(String),
 }
-
-impl std::fmt::Display for CompileError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CompileError::UnknownColumn(c) => {
-                write!(f, "compiled filter: unknown column '{c}'")
-            }
-        }
-    }
-}
-
-impl std::error::Error for CompileError {}
 
 /// Single instruction in a [`CompiledFilter`] op stream.
 ///

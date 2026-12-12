@@ -47,54 +47,30 @@ pub const MAX_VALUE_SIZE: usize = reddb_file::BTREE_VALUE_MAX_SIZE;
 pub const POINTER_CELL_LEN: usize = reddb_file::BTREE_VALUE_POINTER_CELL_LEN;
 
 /// Errors returned by [`encode`] and [`decode`].
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ValueLayoutError {
     /// Logical value length exceeds [`MAX_VALUE_SIZE`].
+    #[error("value too large: {} bytes (max {})", .0, MAX_VALUE_SIZE)]
     ValueTooLarge(usize),
     /// Stored cell flag byte sets a reserved bit.
+    #[error("unknown leaf-cell flag byte: 0b{0:08b}")]
     UnknownFlag(u8),
     /// Stored bytes ended before the expected pointer payload.
+    #[error("pointer cell truncated: need {} bytes after flag, got {}", POINTER_CELL_LEN - 1, got)]
     TruncatedPointer { got: usize },
     /// LZ4 decode failed.
+    #[error("value codec: {0}")]
     Codec(value_codec::ValueCodecError),
     /// Overflow chain operation failed.
+    #[error("overflow chain: {0}")]
     Overflow(OverflowError),
     /// Decode scratch plus output would exceed the read's memory allowance.
+    #[error("read needs {required_bytes} bytes over read memory limit {limit_bytes}")]
     ReadLimitExceeded {
         required_bytes: usize,
         limit_bytes: usize,
     },
 }
-
-impl std::fmt::Display for ValueLayoutError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ValueTooLarge(n) => {
-                write!(f, "value too large: {} bytes (max {})", n, MAX_VALUE_SIZE)
-            }
-            Self::UnknownFlag(b) => write!(f, "unknown leaf-cell flag byte: 0b{:08b}", b),
-            Self::TruncatedPointer { got } => {
-                write!(
-                    f,
-                    "pointer cell truncated: need {} bytes after flag, got {}",
-                    POINTER_CELL_LEN - 1,
-                    got
-                )
-            }
-            Self::Codec(e) => write!(f, "value codec: {}", e),
-            Self::Overflow(e) => write!(f, "overflow chain: {}", e),
-            Self::ReadLimitExceeded {
-                required_bytes,
-                limit_bytes,
-            } => write!(
-                f,
-                "read needs {required_bytes} bytes over read memory limit {limit_bytes}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ValueLayoutError {}
 
 impl From<value_codec::ValueCodecError> for ValueLayoutError {
     fn from(e: value_codec::ValueCodecError) -> Self {

@@ -6,7 +6,8 @@ use std::sync::Arc;
 mod memory;
 
 /// Execution error
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("Execution error: {message}")]
 pub struct ExecutionError {
     pub message: String,
 }
@@ -18,14 +19,6 @@ impl ExecutionError {
         }
     }
 }
-
-impl std::fmt::Display for ExecutionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Execution error: {}", self.message)
-    }
-}
-
-impl std::error::Error for ExecutionError {}
 
 /// Result of a unified query
 #[derive(Debug, Clone, Default)]

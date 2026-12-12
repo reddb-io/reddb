@@ -21,18 +21,11 @@ use crate::ast::{
 use reddb_types::types::Value;
 
 /// Natural language parse error
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("Natural language error: {message}")]
 pub struct NaturalError {
     pub message: String,
 }
-
-impl std::fmt::Display for NaturalError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Natural language error: {}", self.message)
-    }
-}
-
-impl std::error::Error for NaturalError {}
 
 /// A parsed natural language query
 #[derive(Debug, Clone)]

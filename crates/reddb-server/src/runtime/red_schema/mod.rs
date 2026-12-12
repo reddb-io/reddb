@@ -295,21 +295,19 @@ pub(super) fn red_query(
     query: &TableQuery,
     frame: &dyn super::statement_frame::ReadFrame,
 ) -> RedDBResult<UnifiedResult> {
-    if !is_virtual_table(virtual_name) {
-        return Err(RedDBError::Query(format!(
-            "unknown system schema relation `{virtual_name}`"
-        )));
-    }
+    reject_query_if!(
+        !is_virtual_table(virtual_name),
+        "unknown system schema relation `{virtual_name}`"
+    );
     let virtual_kind = virtual_table_kind(virtual_name)?;
 
     let caller_is_admin = frame.identity().is_some_and(|(_, role)| role.can_admin())
         || (frame.identity().is_none() && frame.effective_scope().is_none());
-    if !caller_is_admin && frame.effective_scope().is_none() {
-        return Err(RedDBError::Query(format!(
-            "{} requires an active tenant",
-            virtual_kind.public_name()
-        )));
-    }
+    reject_query_if!(
+        !caller_is_admin && frame.effective_scope().is_none(),
+        "{} requires an active tenant",
+        virtual_kind.public_name()
+    );
 
     let tenant = frame.effective_scope();
     let visible_collections = if caller_is_admin {

@@ -5,7 +5,6 @@
 //! Hello, HelloAck, AuthResponse, AuthOk, and AuthFail.
 
 use serde_json::Value as JsonValue;
-use std::fmt;
 
 pub use reddb_types::encoding::base64_encode as base64_std;
 
@@ -149,19 +148,12 @@ impl AuthFail {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("expected {expected}")]
 pub struct AuthResponseKindError {
     pub expected: &'static str,
     pub actual: MessageKind,
 }
-
-impl fmt::Display for AuthResponseKindError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "expected {}", self.expected)
-    }
-}
-
-impl std::error::Error for AuthResponseKindError {}
 
 pub fn build_hello_payload<'a, I>(
     versions: &[u8],

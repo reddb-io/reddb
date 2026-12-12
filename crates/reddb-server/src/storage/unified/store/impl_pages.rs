@@ -24,7 +24,7 @@ fn restore_published_tree(
     pager: &Arc<Pager>,
     root: u32,
     proofs: Option<&reddb_file::page_proof::CatalogProofs>,
-) -> Result<BTree, StoreError> {
+) -> StoreResult<BTree> {
     let proof = proofs.and_then(|proofs| proofs.get(&root)).copied();
     let tree = match (root, proof) {
         (0, _) if proofs.is_some() => BTree::new_verified(Arc::clone(pager)),
@@ -106,7 +106,7 @@ impl<'a> CheckpointTreeBuilder<'a> {
         pager: &Arc<Pager>,
         format_version: u32,
         row_blocks: Option<&'a reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
-    ) -> Result<Self, StoreError> {
+    ) -> StoreResult<Self> {
         pager
             .fence_required_capabilities(
                 reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS
@@ -123,7 +123,7 @@ impl<'a> CheckpointTreeBuilder<'a> {
         })
     }
 
-    fn push(&mut self, record: (Vec<u8>, Vec<u8>)) -> Result<(), StoreError> {
+    fn push(&mut self, record: (Vec<u8>, Vec<u8>)) -> StoreResult<()> {
         let bytes = record.0.len() + record.1.len();
         if !self.records.is_empty()
             && (self.bytes.saturating_add(bytes) > CHECKPOINT_BATCH_BYTES
@@ -138,7 +138,7 @@ impl<'a> CheckpointTreeBuilder<'a> {
         Ok(())
     }
 
-    fn flush(&mut self) -> Result<(), StoreError> {
+    fn flush(&mut self) -> StoreResult<()> {
         let capabilities = reddb_engine::storage::metadata_codec::pack_checkpoint_records(
             &mut self.records,
             self.format_version,
@@ -159,7 +159,7 @@ impl<'a> CheckpointTreeBuilder<'a> {
         Ok(())
     }
 
-    fn copy_prefix(&mut self, previous: &BTree, count: usize) -> Result<(), StoreError> {
+    fn copy_prefix(&mut self, previous: &BTree, count: usize) -> StoreResult<()> {
         let mut cursor = previous
             .cursor_first()
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
@@ -535,7 +535,7 @@ fn page_integrity(
 /// failing checksum surfaces the didactic manifest-zone integrity error
 /// directly — there is no sidecar copy to fall back to since ADR 0038 §4
 /// phase 1 retired the shadows.
-fn read_meta_payload(pager: &Pager) -> Result<Option<Vec<u8>>, StoreError> {
+fn read_meta_payload(pager: &Pager) -> StoreResult<Option<Vec<u8>>> {
     let _ownership = pager.lock_ownership_mutations();
     let cs = crate::storage::engine::HEADER_SIZE;
     let meta_page = pager.read_manifest_page().map_err(|err| {
@@ -642,7 +642,7 @@ fn read_meta_payload(pager: &Pager) -> Result<Option<Vec<u8>>, StoreError> {
 }
 
 impl UnifiedStore {
-    pub(super) fn new_derived_btree(pager: &Arc<Pager>) -> Result<Arc<BTree>, StoreError> {
+    pub(super) fn new_derived_btree(pager: &Arc<Pager>) -> StoreResult<Arc<BTree>> {
         let header = pager
             .header()
             .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
@@ -658,7 +658,7 @@ impl UnifiedStore {
         Ok(Arc::new(tree))
     }
 
-    pub(super) fn immutable_paged_base(&self) -> Result<bool, StoreError> {
+    pub(super) fn immutable_paged_base(&self) -> StoreResult<bool> {
         if self.config.resident_memory_bytes_max.is_some() {
             return Ok(true);
         }
@@ -677,7 +677,7 @@ impl UnifiedStore {
         publish_paged_metadata(pager, metadata)
     }
 
-    pub(crate) fn fence_required_capabilities(&self, capabilities: u64) -> Result<(), StoreError> {
+    pub(crate) fn fence_required_capabilities(&self, capabilities: u64) -> StoreResult<()> {
         if capabilities == 0 {
             return Ok(());
         }
@@ -708,7 +708,7 @@ impl UnifiedStore {
         previous: Option<&Arc<BTree>>,
         row_blocks: Option<&reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
         mut encode: impl FnMut(&UnifiedEntity, Option<Metadata>) -> Option<Vec<u8>>,
-    ) -> Result<Arc<BTree>, StoreError> {
+    ) -> StoreResult<Arc<BTree>> {
         let previous = previous.filter(|tree| tree.has_page_proofs());
         if let Some((base, overlay)) = manager.backing_overlay(&mut encode) {
             use reddb_engine::storage::collection_read::{CollectionRead, MergedCollection};
@@ -804,7 +804,7 @@ impl UnifiedStore {
         live: &HashMap<String, Arc<BTree>>,
         keys: &HashMap<String, PublishedKeyIndex>,
         reserved: &HashMap<String, reddb_engine::storage::manager::BackingReservation<'_>>,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         // Publication is most of what a checkpoint costs the writers on a store
         // with many collections; its own steps say where that time goes.
         let mut lap_started = std::time::Instant::now();
@@ -1316,7 +1316,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         deleted: &[EntityId],
-    ) -> Result<bool, StoreError> {
+    ) -> StoreResult<bool> {
         if self.config.resident_memory_bytes_max.is_some()
             || self.is_read_only()
             || self.commit.is_none()
@@ -1398,7 +1398,7 @@ impl UnifiedStore {
         Some(btree)
     }
 
-    pub(crate) fn flush_paged_state(&self) -> Result<(), StoreError> {
+    pub(crate) fn flush_paged_state(&self) -> StoreResult<()> {
         if self.is_read_only() {
             return Ok(());
         }
@@ -1419,14 +1419,14 @@ impl UnifiedStore {
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))
     }
 
-    pub(crate) fn flush_paged_registry(&self) -> Result<(), StoreError> {
+    pub(crate) fn flush_paged_registry(&self) -> StoreResult<()> {
         self.flush_paged_registry_with(|| Ok(()))
     }
 
     fn flush_paged_registry_with(
         &self,
         change: impl FnOnce() -> Result<(), StoreError>,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         if self.is_read_only() {
             return Ok(());
         }
@@ -1575,7 +1575,7 @@ impl UnifiedStore {
         self.pager.as_ref()
     }
 
-    pub(crate) fn ensure_pager_writeback_available(&self) -> Result<(), StoreError> {
+    pub(crate) fn ensure_pager_writeback_available(&self) -> StoreResult<()> {
         self.pager.as_ref().map_or(Ok(()), |pager| {
             pager
                 .check_writeback_available()
@@ -1703,14 +1703,14 @@ impl UnifiedStore {
     /// // ... operations ...
     /// store.persist()?; // Flush to disk
     /// ```
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+    pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
         Self::open_with_config(path, UnifiedStoreConfig::default())
     }
 
     pub fn open_with_config(
         path: impl AsRef<Path>,
         config: UnifiedStoreConfig,
-    ) -> Result<Self, StoreError> {
+    ) -> StoreResult<Self> {
         Self::open_with_config_for_recovery(path, config, None)
     }
 
@@ -1719,7 +1719,7 @@ impl UnifiedStore {
     pub fn open_read_only_with_config(
         path: impl AsRef<Path>,
         mut config: UnifiedStoreConfig,
-    ) -> Result<Self, StoreError> {
+    ) -> StoreResult<Self> {
         let path = path.as_ref();
         config.embedded_wal_path = None;
         let pager = Pager::open(
@@ -1801,7 +1801,7 @@ impl UnifiedStore {
         path: impl AsRef<Path>,
         config: UnifiedStoreConfig,
         catalog_plan: Option<&crate::storage::compact::catalog_aliases::CanonicalCatalogPlan>,
-    ) -> Result<Self, StoreError> {
+    ) -> StoreResult<Self> {
         let path = path.as_ref();
         let mut pager_config = PagerConfig {
             disk_residency: config.resident_memory_bytes_max.is_some(),
@@ -1982,7 +1982,7 @@ impl UnifiedStore {
     /// Replay changes the authoritative managers first. Build replacement trees
     /// only for changed collections, leaving every published tree untouched until
     /// all replacement pages are durable. Retain the WAL for auxiliary recovery.
-    pub(crate) fn reconcile_replayed_btrees(&self) -> Result<(), StoreError> {
+    pub(crate) fn reconcile_replayed_btrees(&self) -> StoreResult<()> {
         let Some(pager) = &self.pager else {
             return Ok(());
         };
@@ -2110,7 +2110,7 @@ impl UnifiedStore {
         Ok(())
     }
 
-    fn legacy_pending_collection_drops(&self) -> Result<Option<Vec<String>>, StoreError> {
+    fn legacy_pending_collection_drops(&self) -> StoreResult<Option<Vec<String>>> {
         match self.try_get_config("storage.legacy_manifest_imported")? {
             Some(Value::Boolean(true)) => return Ok(None),
             None => {}
@@ -2131,7 +2131,7 @@ impl UnifiedStore {
     fn recover_operational_manifest(
         &self,
         collisions: &[SystemCollectionCollision],
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let Some(pending) = self.legacy_pending_collection_drops()? else {
             return Ok(());
         };
@@ -2152,7 +2152,7 @@ impl UnifiedStore {
     }
 
     /// Read the commit boundary before following potentially interrupted trees.
-    pub(super) fn published_ownership_epoch(&self) -> Result<u64, StoreError> {
+    pub(super) fn published_ownership_epoch(&self) -> StoreResult<u64> {
         let Some(pager) = &self.pager else {
             return Ok(0);
         };
@@ -2168,7 +2168,7 @@ impl UnifiedStore {
     fn load_from_pages(
         &self,
         catalog_plan: Option<&crate::storage::compact::catalog_aliases::CanonicalCatalogPlan>,
-    ) -> Result<CatalogLoadOutcome, StoreError> {
+    ) -> StoreResult<CatalogLoadOutcome> {
         let pager = match &self.pager {
             Some(p) => p,
             None => return Ok(CatalogLoadOutcome::default()), // No pager, nothing to load
@@ -2926,7 +2926,7 @@ impl UnifiedStore {
     pub(crate) fn deserialize_entity(
         data: &[u8],
         format_version: u32,
-    ) -> Result<UnifiedEntity, StoreError> {
+    ) -> StoreResult<UnifiedEntity> {
         let mut pos = 0;
         Self::read_entity_binary(data, &mut pos, format_version)
             .map_err(|e| StoreError::Serialization(e.to_string()))
@@ -2958,7 +2958,7 @@ impl UnifiedStore {
     pub(crate) fn deserialize_entity_record(
         data: &[u8],
         format_version: u32,
-    ) -> Result<(UnifiedEntity, Option<Metadata>), StoreError> {
+    ) -> StoreResult<(UnifiedEntity, Option<Metadata>)> {
         reddb_engine::storage::metadata_codec::deserialize_entity_record(data, format_version)
             .map_err(StoreError::Serialization)
     }
@@ -2967,7 +2967,7 @@ impl UnifiedStore {
     ///
     /// Writes all entities to B-tree pages and flushes to disk.
     /// This provides ACID durability guarantees.
-    pub fn persist(&self) -> Result<(), StoreError> {
+    pub fn persist(&self) -> StoreResult<()> {
         self.persist_checkpoint(
             false,
             None,
@@ -2989,7 +2989,7 @@ impl UnifiedStore {
     ///    free page IDs before truncating the freed tail off disk.
     ///
     /// Returns the net number of physical 16 KiB pages truncated from disk.
-    pub fn vacuum_full_compact(&self, target: Option<&str>) -> Result<u32, StoreError> {
+    pub fn vacuum_full_compact(&self, target: Option<&str>) -> StoreResult<u32> {
         let pages_at_entry = self
             .pager
             .as_ref()
@@ -3284,7 +3284,7 @@ impl UnifiedStore {
         deferral: super::checkpoint_delta::ReaderDeferral,
         repack_collection: Option<&str>,
         row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let scope = match repack_collection {
             None => RepackScope::None,
             Some("*") => RepackScope::All,
@@ -3306,7 +3306,7 @@ impl UnifiedStore {
         deferral: super::checkpoint_delta::ReaderDeferral,
         repack_scope: RepackScope<'_>,
         row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         if self.is_read_only() {
             return Ok(());
         }
@@ -4182,7 +4182,7 @@ mod checkpoint_work_tests {
             &self,
             entity: &UnifiedEntity,
             key: &mut [u8; super::super::secondary_index::SECONDARY_KEY_BYTES_MAX],
-        ) -> Result<Option<usize>, StoreError> {
+        ) -> StoreResult<Option<usize>> {
             key[..8].copy_from_slice(&entity.id.raw().to_be_bytes());
             Ok(Some(8))
         }

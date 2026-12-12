@@ -137,31 +137,22 @@ pub fn select_codecs(logical_type: u8, semantics: ColumnSemantics) -> Vec<Column
 }
 
 /// Errors surfaced by the codec pipeline.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CodecError {
     /// Buffer ended before the declared length / header.
+    #[error("codec buffer truncated")]
     Truncated,
     /// Header references a codec tag we don't know.
+    #[error("unknown column codec tag: {0}")]
     UnknownCodec(u8),
     /// Payload shape didn't match the codec (e.g. odd bytes for `i64`
     /// stream, dictionary size mismatch).
+    #[error("invalid codec payload: {0}")]
     InvalidPayload(&'static str),
     /// Upstream crate (lz4_flex / zstd) reported a failure.
+    #[error("codec backend error: {0}")]
     Backend(String),
 }
-
-impl std::fmt::Display for CodecError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CodecError::Truncated => write!(f, "codec buffer truncated"),
-            CodecError::UnknownCodec(t) => write!(f, "unknown column codec tag: {t}"),
-            CodecError::InvalidPayload(why) => write!(f, "invalid codec payload: {why}"),
-            CodecError::Backend(msg) => write!(f, "codec backend error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for CodecError {}
 
 pub type CodecResult<T> = Result<T, CodecError>;
 

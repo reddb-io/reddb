@@ -533,29 +533,14 @@ impl RedDBOptions {
         self
     }
 
-    pub fn with_read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
-        self
-    }
-
-    pub fn with_auto_checkpoint(mut self, pages: u32) -> Self {
-        self.auto_checkpoint_pages = pages;
-        self
-    }
-
-    pub fn with_checkpoint_columnar_emission_budget_chunks(mut self, chunks: usize) -> Self {
-        self.checkpoint_columnar_emission_budget_chunks = chunks;
-        self
-    }
-
-    pub fn with_columnar_projection_size_floor_rows(mut self, rows: usize) -> Self {
-        self.columnar_projection_size_floor_rows = rows;
-        self
-    }
-
-    pub fn with_durability_mode(mut self, mode: DurabilityMode) -> Self {
-        self.durability_mode = mode;
-        self
+    builder_methods! {
+        with_read_only(read_only: bool) => read_only = read_only;
+        with_auto_checkpoint(pages: u32) => auto_checkpoint_pages = pages;
+        with_checkpoint_columnar_emission_budget_chunks(chunks: usize) =>
+            checkpoint_columnar_emission_budget_chunks = chunks;
+        with_columnar_projection_size_floor_rows(rows: usize) =>
+            columnar_projection_size_floor_rows = rows;
+        with_durability_mode(mode: DurabilityMode) => durability_mode = mode;
     }
 
     pub fn with_group_commit_window_ms(mut self, window_ms: u64) -> Self {
@@ -565,34 +550,15 @@ impl RedDBOptions {
         self
     }
 
-    pub fn with_group_commit_max_statements(mut self, max_statements: usize) -> Self {
-        self.group_commit.max_statements = max_statements.max(1);
-        self
-    }
-
-    pub fn with_group_commit_max_wal_bytes(mut self, max_wal_bytes: u64) -> Self {
-        self.group_commit.max_wal_bytes = max_wal_bytes.max(1);
-        self
-    }
-
-    pub fn with_cache_pages(mut self, pages: usize) -> Self {
-        self.cache_pages = pages.max(2);
-        self
-    }
-
-    pub fn with_snapshot_retention(mut self, limit: usize) -> Self {
-        self.snapshot_retention = limit.max(1);
-        self
-    }
-
-    pub fn with_export_retention(mut self, limit: usize) -> Self {
-        self.export_retention = limit.max(1);
-        self
-    }
-
-    pub fn with_cdc_buffer_capacity(mut self, capacity: usize) -> Self {
-        self.cdc_buffer_capacity = Some(capacity);
-        self
+    builder_methods! {
+        with_group_commit_max_statements(max_statements: usize) =>
+            group_commit.max_statements = max_statements.max(1);
+        with_group_commit_max_wal_bytes(max_wal_bytes: u64) =>
+            group_commit.max_wal_bytes = max_wal_bytes.max(1);
+        with_cache_pages(pages: usize) => cache_pages = pages.max(2);
+        with_snapshot_retention(limit: usize) => snapshot_retention = limit.max(1);
+        with_export_retention(limit: usize) => export_retention = limit.max(1);
+        with_cdc_buffer_capacity(capacity: usize) => cdc_buffer_capacity = Some(capacity);
     }
 
     pub fn with_metadata<K: Into<String>, V: Into<String>>(mut self, key: K, value: V) -> Self {
@@ -641,19 +607,10 @@ impl RedDBOptions {
         self
     }
 
-    pub fn with_replication(mut self, config: ReplicationConfig) -> Self {
-        self.replication = config;
-        self
-    }
-
-    pub fn with_replica_loop_enabled(mut self, enabled: bool) -> Self {
-        self.replica_loop_enabled = enabled;
-        self
-    }
-
-    pub fn with_auth(mut self, config: AuthConfig) -> Self {
-        self.auth = config;
-        self
+    builder_methods! {
+        with_replication(config: ReplicationConfig) => replication = config;
+        with_replica_loop_enabled(enabled: bool) => replica_loop_enabled = enabled;
+        with_auth(config: AuthConfig) => auth = config;
     }
 
     pub fn resolved_path(&self, fallback: impl AsRef<Path>) -> PathBuf {
@@ -911,18 +868,24 @@ impl SchemaManifest {
 
 pub use reddb_engine::storage::error::StorageIntegrityError;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum RedDBError {
+    #[error("invalid config: {0}")]
     InvalidConfig(String),
+    #[error("schema version mismatch: expected {expected}, found {found}")]
     SchemaVersionMismatch {
         expected: u32,
         found: u32,
     },
+    #[error("feature disabled: {0}")]
     FeatureNotEnabled(String),
+    #[error("not found: {0}")]
     NotFound(String),
+    #[error("read-only violation: {0}")]
     ReadOnly(String),
     /// The local commit is durable, but the requested replica durability was
     /// not confirmed. Retrying the mutation may execute it a second time.
+    #[error("commit_uncertain: commit policy timed out at lsn {lsn}: {detail}; local commit is durable; replica durability is unconfirmed")]
     CommitUncertain {
         lsn: u64,
         detail: String,
@@ -931,23 +894,36 @@ pub enum RedDBError {
     /// structured [`reddb_wire::MovedRedirect`] payload so HTTP (421), RedWire
     /// (`MessageKind::MovedRedirect` 0x31), and gRPC (`FAILED_PRECONDITION` +
     /// `x-reddb-moved` metadata) all emit canonical typed redirects.
+    #[error(
+        "MOVED {}/{} to {} (epoch={}, version={}, reason={})",
+        .0.collection, .0.range_id, .0.owner_addr, .0.ownership_epoch, .0.catalog_version, .0.reason
+    )]
     MovedRedirect(reddb_wire::MovedRedirect),
+    #[error("INVALID_OPERATION: {0}")]
     InvalidOperation(String),
+    #[error("engine error: {0}")]
     Engine(String),
+    #[error("catalog error: {0}")]
     Catalog(String),
+    #[error("{0}")]
     StorageIntegrity(StorageIntegrityError),
+    #[error("query error: {0}")]
     Query(String),
+    #[error("validation error: {message}")]
     Validation {
         message: String,
         validation: crate::json::Value,
     },
+    #[error("io error: {0}")]
     Io(io::Error),
+    #[error("version information unavailable")]
     VersionUnavailable,
     /// Operator-pinned cap exceeded (PLAN.md Phase 4.1). The string
     /// payload should follow the `quota_exceeded:<limit_name>:<current>:<max>`
     /// shape so HTTP / wire surfaces can map to the right status
     /// (507 for storage, 429 for rate, 504 for duration, 413 for
     /// payload).
+    #[error("quota exceeded: {0}")]
     QuotaExceeded(String),
     /// Issue #769 (PRD #759 / S10) — an aggregating executor
     /// (`aggregation`, `sort`, `window`) exceeded
@@ -957,11 +933,13 @@ pub enum RedDBError {
     /// redesign the query, raise the limit, or pre-aggregate. Surfaces
     /// as HTTP 507 with a structured `materialization_limit_exceeded`
     /// envelope; NDJSON streams emit the same code mid-stream.
+    #[error("materialization limit exceeded: executor={executor} current={current} limit={limit}")]
     MaterializationLimitExceeded {
         executor: &'static str,
         limit: usize,
         current: usize,
     },
+    #[error("internal error: {0}")]
     Internal(String),
 }
 
@@ -978,54 +956,11 @@ pub fn client_facing_message(err: &RedDBError) -> String {
     }
 }
 
-impl fmt::Display for RedDBError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidConfig(msg) => write!(f, "invalid config: {msg}"),
-            Self::SchemaVersionMismatch { expected, found } => {
-                write!(
-                    f,
-                    "schema version mismatch: expected {expected}, found {found}"
-                )
-            }
-            Self::FeatureNotEnabled(msg) => write!(f, "feature disabled: {msg}"),
-            Self::NotFound(msg) => write!(f, "not found: {msg}"),
-            Self::ReadOnly(msg) => write!(f, "read-only violation: {msg}"),
-            Self::CommitUncertain { lsn, detail } => write!(f,
-                "commit_uncertain: commit policy timed out at lsn {lsn}: {detail}; local commit is durable; replica durability is unconfirmed"),
-            Self::MovedRedirect(moved) => write!(
-                f,
-                "MOVED {}/{} to {} (epoch={}, version={}, reason={})",
-                moved.collection,
-                moved.range_id,
-                moved.owner_addr,
-                moved.ownership_epoch,
-                moved.catalog_version,
-                moved.reason
-            ),
-            Self::InvalidOperation(msg) => write!(f, "INVALID_OPERATION: {msg}"),
-            Self::Engine(msg) => write!(f, "engine error: {msg}"),
-            Self::Catalog(msg) => write!(f, "catalog error: {msg}"),
-            Self::StorageIntegrity(err) => write!(f, "{err}"),
-            Self::Query(msg) => write!(f, "query error: {msg}"),
-            Self::Validation { message, .. } => write!(f, "validation error: {message}"),
-            Self::Io(err) => write!(f, "io error: {err}"),
-            Self::VersionUnavailable => write!(f, "version information unavailable"),
-            Self::QuotaExceeded(msg) => write!(f, "quota exceeded: {msg}"),
-            Self::MaterializationLimitExceeded {
-                executor,
-                limit,
-                current,
-            } => write!(
-                f,
-                "materialization limit exceeded: executor={executor} current={current} limit={limit}"
-            ),
-            Self::Internal(msg) => write!(f, "internal error: {msg}"),
-        }
+impl RedDBError {
+    pub(crate) fn internal(error: impl fmt::Display) -> Self {
+        Self::Internal(error.to_string())
     }
 }
-
-impl std::error::Error for RedDBError {}
 
 impl From<io::Error> for RedDBError {
     fn from(err: io::Error) -> Self {

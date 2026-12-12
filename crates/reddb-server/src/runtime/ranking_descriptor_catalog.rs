@@ -74,19 +74,14 @@ pub fn create(store: &UnifiedStore, req: &CreateRankingRequest) -> RedDBResult<R
     validate_identifier(&req.name, "ranking name")?;
     validate_identifier(&req.table, "ranking table")?;
     validate_identifier(&req.column, "ranking column")?;
-    if req.top_k == 0 {
-        return Err(RedDBError::Query(
-            "ranking TOP must be greater than zero".to_string(),
-        ));
-    }
+    reject_query_if!(req.top_k == 0, "ranking TOP must be greater than zero");
 
     let mut entries = load(store);
-    if entries.iter().any(|entry| entry.name == req.name) {
-        return Err(RedDBError::Query(format!(
-            "ranking '{}' already exists",
-            req.name
-        )));
-    }
+    reject_query_if!(
+        entries.iter().any(|entry| entry.name == req.name),
+        "ranking '{}' already exists",
+        req.name
+    );
 
     let descriptor = RankingDescriptor {
         name: req.name.clone(),
@@ -110,15 +105,13 @@ pub fn get(store: &UnifiedStore, name: &str) -> Option<RankingDescriptor> {
 }
 
 fn validate_identifier(value: &str, label: &str) -> RedDBResult<()> {
-    if value.is_empty()
-        || !value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-    {
-        return Err(RedDBError::Query(format!(
-            "invalid {label} '{value}': expected an alphanumeric/underscore identifier"
-        )));
-    }
+    reject_query_if!(
+        value.is_empty()
+            || !value
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
+        "invalid {label} '{value}': expected an alphanumeric/underscore identifier"
+    );
     Ok(())
 }
 

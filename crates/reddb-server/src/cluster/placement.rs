@@ -170,50 +170,26 @@ impl PlacementAuthorityCatalog {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlacementAuthorityError {
+    #[error("collection group id must not be empty")]
     EmptyCollectionGroup,
+    #[error("placement authority {authority} for collection group {collection_group} has no collections")]
     EmptyCollectionSet {
         collection_group: CollectionGroupId,
         authority: NodeIdentity,
     },
+    #[error("collection {collection} is already assigned to collection group {existing_group}, cannot also assign it to {new_group}")]
     OverlappingCollection {
         collection: CollectionId,
         existing_group: CollectionGroupId,
         new_group: CollectionGroupId,
     },
+    #[error("no placement authority for collection {collection}")]
     MissingCollectionAuthority {
         collection: CollectionId,
     },
 }
-
-impl std::fmt::Display for PlacementAuthorityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::EmptyCollectionGroup => write!(f, "collection group id must not be empty"),
-            Self::EmptyCollectionSet {
-                collection_group,
-                authority,
-            } => write!(
-                f,
-                "placement authority {authority} for collection group {collection_group} has no collections"
-            ),
-            Self::OverlappingCollection {
-                collection,
-                existing_group,
-                new_group,
-            } => write!(
-                f,
-                "collection {collection} is already assigned to collection group {existing_group}, cannot also assign it to {new_group}"
-            ),
-            Self::MissingCollectionAuthority { collection } => {
-                write!(f, "no placement authority for collection {collection}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for PlacementAuthorityError {}
 
 /// A member's advertised placement capacity: how much usable disk it offers and
 /// the operator's weight multiplier on top of it.

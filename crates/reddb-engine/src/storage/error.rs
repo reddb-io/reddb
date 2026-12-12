@@ -47,59 +47,43 @@ impl fmt::Display for StorageIntegrityError {
 }
 
 /// Errors from UnifiedStore operations
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     /// Collection already exists
+    #[error("Collection already exists: {0}")]
     CollectionExists(String),
     /// Collection not found
+    #[error("Collection not found: {0}")]
     CollectionNotFound(String),
     /// Entity not found
+    #[error("Entity not found: {0}")]
     EntityNotFound(EntityId),
     /// Too many cross-references
+    #[error("Too many cross-references for entity: {0}")]
     TooManyRefs(EntityId),
     /// Segment error
     #[cfg(feature = "full")]
+    #[error("Segment error: {0:?}")]
     Segment(SegmentError),
     /// I/O error
+    #[error("I/O error: {0}")]
     Io(std::io::Error),
     /// Checksummed storage bytes failed validation.
+    #[error("{0}")]
     StorageIntegrity(StorageIntegrityError),
     /// Serialization error
+    #[error("Serialization error: {0}")]
     Serialization(String),
     /// A read must be rejected before allocating beyond its allowance.
+    #[error("read needs {required_bytes} bytes over read memory limit {limit_bytes}")]
     ReadLimitExceeded {
         required_bytes: usize,
         limit_bytes: usize,
     },
     /// Internal error (lock poisoning, invariant violation)
+    #[error("Internal error: {0}")]
     Internal(String),
 }
-
-impl std::fmt::Display for StoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::CollectionExists(name) => write!(f, "Collection already exists: {}", name),
-            Self::CollectionNotFound(name) => write!(f, "Collection not found: {}", name),
-            Self::EntityNotFound(id) => write!(f, "Entity not found: {}", id),
-            Self::TooManyRefs(id) => write!(f, "Too many cross-references for entity: {}", id),
-            #[cfg(feature = "full")]
-            Self::Segment(e) => write!(f, "Segment error: {:?}", e),
-            Self::Io(e) => write!(f, "I/O error: {}", e),
-            Self::StorageIntegrity(e) => write!(f, "{e}"),
-            Self::Serialization(msg) => write!(f, "Serialization error: {}", msg),
-            Self::ReadLimitExceeded {
-                required_bytes,
-                limit_bytes,
-            } => write!(
-                f,
-                "read needs {required_bytes} bytes over read memory limit {limit_bytes}"
-            ),
-            Self::Internal(msg) => write!(f, "Internal error: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for StoreError {}
 
 #[cfg(feature = "full")]
 impl From<SegmentError> for StoreError {

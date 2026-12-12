@@ -33,40 +33,30 @@ pub mod s3;
 #[cfg(feature = "backend-turso")]
 pub mod turso;
 
-use std::fmt;
 use std::path::Path;
 
 /// Error type for backend operations.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum BackendError {
     /// Network or I/O error during transfer.
+    #[error("backend transport error: {0}")]
     Transport(String),
     /// Authentication or authorization failure.
+    #[error("backend auth error: {0}")]
     Auth(String),
     /// The requested resource was not found.
+    #[error("backend not found: {0}")]
     NotFound(String),
     /// A compare-and-swap / conditional write precondition failed.
+    #[error("backend precondition failed: {0}")]
     PreconditionFailed(String),
     /// Configuration error.
+    #[error("backend config error: {0}")]
     Config(String),
     /// Backend-specific error.
+    #[error("backend internal error: {0}")]
     Internal(String),
 }
-
-impl fmt::Display for BackendError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Transport(msg) => write!(f, "backend transport error: {msg}"),
-            Self::Auth(msg) => write!(f, "backend auth error: {msg}"),
-            Self::NotFound(msg) => write!(f, "backend not found: {msg}"),
-            Self::PreconditionFailed(msg) => write!(f, "backend precondition failed: {msg}"),
-            Self::Config(msg) => write!(f, "backend config error: {msg}"),
-            Self::Internal(msg) => write!(f, "backend internal error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for BackendError {}
 
 /// Backend-specific version token for one remote object.
 ///

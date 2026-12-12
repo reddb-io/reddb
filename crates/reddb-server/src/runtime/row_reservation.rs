@@ -121,9 +121,7 @@ impl RedDBRuntime {
             if !busy {
                 break;
             }
-            if Instant::now() >= deadline {
-                return Err(RedDBError::Query("could not obtain row lock".into()));
-            }
+            reject_query_if!(Instant::now() >= deadline, "could not obtain row lock");
             locks.changed.wait_until(&mut state, deadline);
         }
         state
@@ -302,11 +300,7 @@ impl RedDBRuntime {
         let mut after = identities(&result)?;
         after.sort_unstable();
         after.dedup();
-        if after != ids {
-            return Err(RedDBError::Query(
-                "concurrent row change during locking lookup".into(),
-            ));
-        }
+        reject_query_if!(after != ids, "concurrent row change during locking lookup");
 
         let columns: Vec<_> = match expr {
             QueryExpr::Join(_) => result
@@ -365,15 +359,13 @@ fn joined_lock_target<'a>(
                 inputs.push((&join.right, nullable || right));
             }
             QueryExpr::Table(query) if query.alias.as_deref().unwrap_or(&query.table) == name => {
-                if table.is_some()
-                    || nullable
-                    || query.as_of.is_some()
-                    || !matches!(query.source, None | Some(TableSource::Name(_)))
-                {
-                    return Err(RedDBError::Query(
-                        "FOR UPDATE OF requires one non-nullable base table".into(),
-                    ));
-                }
+                reject_query_if!(
+                    table.is_some()
+                        || nullable
+                        || query.as_of.is_some()
+                        || !matches!(query.source, None | Some(TableSource::Name(_))),
+                    "FOR UPDATE OF requires one non-nullable base table"
+                );
                 table = Some(query);
             }
             _ => {}

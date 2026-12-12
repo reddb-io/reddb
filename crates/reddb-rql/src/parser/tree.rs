@@ -210,9 +210,7 @@ impl<'a> Parser<'a> {
 
     fn parse_tree_positive_usize(&mut self) -> Result<usize, ParseError> {
         let value = self.parse_integer()?;
-        if value <= 0 {
-            return Err(self.syntax_error("expected a positive integer"));
-        }
+        self.reject_syntax_if(value <= 0, "expected a positive integer")?;
         Ok(value as usize)
     }
 

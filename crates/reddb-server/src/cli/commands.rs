@@ -27,19 +27,10 @@ impl Flag {
         }
     }
 
-    pub fn with_short(mut self, short: char) -> Self {
-        self.short = Some(short);
-        self
-    }
-
-    pub fn with_default(mut self, default: &str) -> Self {
-        self.default = Some(default.to_string());
-        self
-    }
-
-    pub fn with_arg(mut self, arg: &str) -> Self {
-        self.arg = Some(arg.to_string());
-        self
+    builder_methods! {
+        with_short(short: char) => short = Some(short);
+        with_default(default: &str) => default = Some(default.to_string());
+        with_arg(arg: &str) => arg = Some(arg.to_string());
     }
 }
 

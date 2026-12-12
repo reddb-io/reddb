@@ -46,42 +46,33 @@ pub enum TxState {
 }
 
 /// Transaction error types
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum TxError {
     /// I/O error
+    #[error("I/O error: {0}")]
     Io(io::Error),
     /// Pager error
+    #[error("Pager error: {0}")]
     Pager(String),
     /// Internal lock was poisoned by a panic
+    #[error("Lock poisoned: {0}")]
     LockPoisoned(&'static str),
     /// Transaction is not active
+    #[error("Transaction is not active")]
     NotActive,
     /// Transaction already committed
+    #[error("Transaction already committed")]
     AlreadyCommitted,
     /// Transaction already aborted
+    #[error("Transaction already aborted")]
     AlreadyAborted,
     /// Write conflict
+    #[error("Write conflict on page {0}")]
     WriteConflict(u32),
     /// Invalid page data
+    #[error("Invalid page: {0}")]
     InvalidPage(String),
 }
-
-impl std::fmt::Display for TxError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "I/O error: {}", e),
-            Self::Pager(msg) => write!(f, "Pager error: {}", msg),
-            Self::LockPoisoned(name) => write!(f, "Lock poisoned: {}", name),
-            Self::NotActive => write!(f, "Transaction is not active"),
-            Self::AlreadyCommitted => write!(f, "Transaction already committed"),
-            Self::AlreadyAborted => write!(f, "Transaction already aborted"),
-            Self::WriteConflict(page_id) => write!(f, "Write conflict on page {}", page_id),
-            Self::InvalidPage(msg) => write!(f, "Invalid page: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for TxError {}
 
 impl From<io::Error> for TxError {
     fn from(e: io::Error) -> Self {

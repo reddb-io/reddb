@@ -149,9 +149,7 @@ fn parse_vcs_atom(input: &str) -> RedDBResult<(String, &str)> {
         return parse_vcs_quoted(trimmed);
     }
     let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-    if end == 0 {
-        return Err(RedDBError::Query("expected VCS argument".to_string()));
-    }
+    reject_query_if!(end == 0, "expected VCS argument");
     Ok((trimmed[..end].to_string(), trimmed[end..].trim_start()))
 }
 
@@ -159,10 +157,10 @@ fn expect_vcs_end(rest: &str) -> RedDBResult<()> {
     if rest.trim().is_empty() {
         Ok(())
     } else {
-        Err(RedDBError::Query(format!(
+        Err(query_error!(
             "unexpected token after VCS command: {}",
             rest.trim()
-        )))
+        ))
     }
 }
 
@@ -259,9 +257,7 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
             } else if let Some(rest) = strip_keyword_ci(rest, "THEIRS") {
                 (RuntimeVcsConflictResolution::Theirs, rest)
             } else {
-                return Err(RedDBError::Query(
-                    "expected OURS or THEIRS in RESOLVE".to_string(),
-                ));
+                return Err(query_error!("expected OURS or THEIRS in RESOLVE"));
             };
             expect_vcs_end(rest)?;
             Ok(RuntimeVcsCommand::ResolveConflict { key, resolution })
@@ -520,17 +516,15 @@ impl RedDBRuntime {
         use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
         use reddb_types::Value;
 
-        if !named_args.is_empty() {
-            return Err(RedDBError::Query(
-                "red.diff takes only positional commit arguments".to_string(),
-            ));
-        }
-        if args.len() != 2 {
-            return Err(RedDBError::Query(format!(
-                "red.diff takes exactly 2 commit arguments, got {}",
-                args.len()
-            )));
-        }
+        reject_query_if!(
+            !named_args.is_empty(),
+            "red.diff takes only positional commit arguments"
+        );
+        reject_query_if!(
+            args.len() != 2,
+            "red.diff takes exactly 2 commit arguments, got {}",
+            args.len()
+        );
 
         let diff = self.vcs_diff(DiffInput {
             from: args[0].clone(),

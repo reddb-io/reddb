@@ -68,26 +68,15 @@ pub struct IvfIndexFrame {
 }
 
 /// Errors decoding an IVF index payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IvfIndexFrameError {
+    #[error("data too short")]
     TooShort,
+    #[error("invalid IVF magic")]
     InvalidMagic,
+    #[error("truncated IVF payload at offset {offset}: {reason}")]
     Truncated { offset: usize, reason: &'static str },
 }
-
-impl std::fmt::Display for IvfIndexFrameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooShort => write!(f, "data too short"),
-            Self::InvalidMagic => write!(f, "invalid IVF magic"),
-            Self::Truncated { offset, reason } => {
-                write!(f, "truncated IVF payload at offset {offset}: {reason}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for IvfIndexFrameError {}
 
 /// Serialize an IVF index payload to bytes.
 pub fn encode_ivf_index_frame(frame: &IvfIndexFrame) -> Vec<u8> {

@@ -8,20 +8,14 @@ use std::collections::HashMap;
 
 mod expressions;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ContractError {
+    #[error("query error: {0}")]
     Query(String),
+    #[error("INVALID_OPERATION: {0}")]
     InvalidOperation(String),
 }
-impl std::fmt::Display for ContractError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Query(message) => write!(formatter, "query error: {message}"),
-            Self::InvalidOperation(message) => write!(formatter, "INVALID_OPERATION: {message}"),
-        }
-    }
-}
-impl std::error::Error for ContractError {}
+
 impl From<super::schema::ContractExpressionError> for ContractError {
     fn from(error: super::schema::ContractExpressionError) -> Self {
         Self::Query(error.message)

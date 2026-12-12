@@ -271,28 +271,15 @@ impl RepeatStep {
         }
     }
 
-    /// Set loop name
-    pub fn with_name(mut self, name: String) -> Self {
-        self.loop_name = name;
-        self
-    }
-
-    /// Set until condition
-    pub fn until(mut self, traversal: BasicTraversal) -> Self {
-        self.until_traversal = Some(traversal);
-        self
-    }
-
-    /// Set emit condition
-    pub fn emit(mut self, traversal: BasicTraversal) -> Self {
-        self.emit_traversal = Some(traversal);
-        self
-    }
-
-    /// Set times limit
-    pub fn times(mut self, times: u32) -> Self {
-        self.times = Some(times);
-        self
+    builder_methods! {
+        /// Set loop name
+        with_name(name: String) => loop_name = name;
+        /// Set until condition
+        until(traversal: BasicTraversal) => until_traversal = Some(traversal);
+        /// Set emit condition
+        emit(traversal: BasicTraversal) => emit_traversal = Some(traversal);
+        /// Set times limit
+        times(times: u32) => times = Some(times);
     }
 
     /// Set until-first (check until before repeat)

@@ -655,11 +655,10 @@ impl RedDBServer {
             .db()
             .collection_contract(&collection)
             .ok_or_else(|| RedDBError::NotFound(collection.clone()))?;
-        if contract.declared_model != CollectionModel::Metrics {
-            return Err(RedDBError::Query(format!(
-                "collection '{collection}' is not a metrics collection"
-            )));
-        }
+        reject_query_if!(
+            contract.declared_model != CollectionModel::Metrics,
+            "collection '{collection}' is not a metrics collection"
+        );
         if headers
             .get("x-reddb-namespace")
             .filter(|value| !value.trim().is_empty())
@@ -978,9 +977,9 @@ impl RedDBServer {
                 PromInstantEval::Vector(samples) => Ok(PromInstantEval::Vector(aggregate_vector(
                     samples, op, grouping,
                 ))),
-                PromInstantEval::Scalar(_) => Err(RedDBError::Query(
-                    "unsupported PromQL aggregation over scalar".to_string(),
-                )),
+                PromInstantEval::Scalar(_) => {
+                    Err(query_error!("unsupported PromQL aggregation over scalar"))
+                }
             },
             PromExpression::HistogramQuantile {
                 quantile,
@@ -989,9 +988,9 @@ impl RedDBServer {
                 PromInstantEval::Vector(samples) => Ok(PromInstantEval::Vector(
                     histogram_quantile_vector(quantile, samples),
                 )),
-                PromInstantEval::Scalar(_) => Err(RedDBError::Query(
-                    "unsupported histogram_quantile over scalar".to_string(),
-                )),
+                PromInstantEval::Scalar(_) => {
+                    Err(query_error!("unsupported histogram_quantile over scalar"))
+                }
             },
             PromExpression::Arithmetic { op, left, right } => {
                 let left = self.prometheus_eval_instant(*left, eval_time_ns, scope)?;
@@ -1027,9 +1026,9 @@ impl RedDBServer {
                 PromRangeEval::Matrix(series) => Ok(PromRangeEval::Matrix(aggregate_matrix(
                     series, op, grouping,
                 ))),
-                PromRangeEval::Scalar(_) => Err(RedDBError::Query(
-                    "unsupported PromQL aggregation over scalar".to_string(),
-                )),
+                PromRangeEval::Scalar(_) => {
+                    Err(query_error!("unsupported PromQL aggregation over scalar"))
+                }
             },
             PromExpression::HistogramQuantile {
                 quantile,
@@ -1038,9 +1037,9 @@ impl RedDBServer {
                 PromRangeEval::Matrix(series) => Ok(PromRangeEval::Matrix(
                     histogram_quantile_matrix(quantile, series),
                 )),
-                PromRangeEval::Scalar(_) => Err(RedDBError::Query(
-                    "unsupported histogram_quantile over scalar".to_string(),
-                )),
+                PromRangeEval::Scalar(_) => {
+                    Err(query_error!("unsupported histogram_quantile over scalar"))
+                }
             },
             PromExpression::Arithmetic { op, left, right } => {
                 let left = self.prometheus_eval_range(*left, range, scope)?;
@@ -2172,9 +2171,8 @@ fn apply_instant_arithmetic(
         (PromInstantEval::Scalar(scalar), PromInstantEval::Vector(samples)) => Ok(
             PromInstantEval::Vector(apply_vector_scalar(samples, scalar, op, true)),
         ),
-        (PromInstantEval::Vector(_), PromInstantEval::Vector(_)) => Err(RedDBError::Query(
+        (PromInstantEval::Vector(_), PromInstantEval::Vector(_)) => Err(query_error!(
             "unsupported PromQL vector matching: only vector-scalar arithmetic is supported"
-                .to_string(),
         )),
     }
 }
@@ -2194,9 +2192,8 @@ fn apply_range_arithmetic(
         (PromRangeEval::Scalar(scalar), PromRangeEval::Matrix(series)) => Ok(
             PromRangeEval::Matrix(apply_matrix_scalar(series, scalar, op, true)),
         ),
-        (PromRangeEval::Matrix(_), PromRangeEval::Matrix(_)) => Err(RedDBError::Query(
+        (PromRangeEval::Matrix(_), PromRangeEval::Matrix(_)) => Err(query_error!(
             "unsupported PromQL vector matching: only vector-scalar arithmetic is supported"
-                .to_string(),
         )),
     }
 }
@@ -2254,19 +2251,18 @@ fn arithmetic_values(left: f64, right: f64, op: PromArithmeticOp) -> RedDBResult
         PromArithmeticOp::Sub => left - right,
         PromArithmeticOp::Mul => left * right,
         PromArithmeticOp::Div => {
-            if right == 0.0 {
-                return Err(RedDBError::Query(
-                    "unsupported PromQL arithmetic: division by zero".to_string(),
-                ));
-            }
+            reject_query_if!(
+                right == 0.0,
+                "unsupported PromQL arithmetic: division by zero"
+            );
             left / right
         }
     };
     if value.is_finite() {
         Ok(value)
     } else {
-        Err(RedDBError::Query(
-            "unsupported PromQL arithmetic produced a non-finite value".to_string(),
+        Err(query_error!(
+            "unsupported PromQL arithmetic produced a non-finite value"
         ))
     }
 }
@@ -2381,34 +2377,30 @@ fn validate_remote_write_headers(headers: &BTreeMap<String, String>) -> RedDBRes
         .get("content-encoding")
         .map(String::as_str)
         .unwrap_or_default();
-    if !content_encoding.eq_ignore_ascii_case("snappy") {
-        return Err(RedDBError::Query(
-            "remote_write requires Content-Encoding: snappy".to_string(),
-        ));
-    }
+    reject_query_if!(
+        !content_encoding.eq_ignore_ascii_case("snappy"),
+        "remote_write requires Content-Encoding: snappy"
+    );
 
     let content_type = headers
         .get("content-type")
         .map(String::as_str)
         .unwrap_or_default();
-    if !content_type
-        .to_ascii_lowercase()
-        .starts_with("application/x-protobuf")
-    {
-        return Err(RedDBError::Query(
-            "remote_write requires Content-Type: application/x-protobuf".to_string(),
-        ));
-    }
+    reject_query_if!(
+        !content_type
+            .to_ascii_lowercase()
+            .starts_with("application/x-protobuf"),
+        "remote_write requires Content-Type: application/x-protobuf"
+    );
 
     let version = headers
         .get("x-prometheus-remote-write-version")
         .map(String::as_str)
         .unwrap_or_default();
-    if version != "0.1.0" {
-        return Err(RedDBError::Query(
-            "remote_write requires X-Prometheus-Remote-Write-Version: 0.1.0".to_string(),
-        ));
-    }
+    reject_query_if!(
+        version != "0.1.0",
+        "remote_write requires X-Prometheus-Remote-Write-Version: 0.1.0"
+    );
     Ok(())
 }
 
@@ -2428,12 +2420,11 @@ fn resolve_metrics_collection(
         .collect::<Vec<_>>();
     match metrics.as_slice() {
         [collection] => Ok(collection.clone()),
-        [] => Err(RedDBError::Query(
-            "remote_write requires a metrics collection; pass ?collection=<name>".to_string(),
+        [] => Err(query_error!(
+            "remote_write requires a metrics collection; pass ?collection=<name>"
         )),
-        _ => Err(RedDBError::Query(
+        _ => Err(query_error!(
             "remote_write requires ?collection=<name> when multiple metrics collections exist"
-                .to_string(),
         )),
     }
 }
@@ -2461,11 +2452,10 @@ fn decode_metric_batch(
     };
 
     for series in request.timeseries {
-        if !series.histograms.is_empty() {
-            return Err(RedDBError::Query(
-                "remote_write native histograms are not supported in metrics v0".to_string(),
-            ));
-        }
+        reject_query_if!(
+            !series.histograms.is_empty(),
+            "remote_write native histograms are not supported in metrics v0"
+        );
         let (metric, mut tags) = decode_labels(series.labels)?;
         tags.insert("__tenant_id".to_string(), tenant.clone());
         tags.insert("__namespace".to_string(), namespace.clone());
@@ -2513,17 +2503,15 @@ fn decode_metric_batch(
             accepted_series += 1;
         }
         for sample in series.samples {
-            if sample.timestamp < 0 {
-                return Err(RedDBError::Query(
-                    "remote_write sample timestamp must be non-negative".to_string(),
-                ));
-            }
-            if !sample.value.is_finite() && !is_prometheus_stale_marker(sample.value) {
-                return Err(RedDBError::Query(format!(
-                    "remote_write sample at {} ms must be finite or a Prometheus stale marker",
-                    sample.timestamp
-                )));
-            }
+            reject_query_if!(
+                sample.timestamp < 0,
+                "remote_write sample timestamp must be non-negative"
+            );
+            reject_query_if!(
+                !sample.value.is_finite() && !is_prometheus_stale_marker(sample.value),
+                "remote_write sample at {} ms must be finite or a Prometheus stale marker",
+                sample.timestamp
+            );
             let timestamp_ns = (sample.timestamp as u64)
                 .checked_mul(1_000_000)
                 .ok_or_else(|| {
@@ -2731,13 +2719,13 @@ fn materialize_metrics_rollups(
         if store.get_collection(&rollup_collection).is_none() {
             store
                 .create_collection(&rollup_collection)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         if let Some(manager) = store.get_collection(&rollup_collection) {
             for entity in manager.query_all(|_| true) {
                 store
                     .delete(&rollup_collection, entity.id)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             }
         }
 
@@ -2789,7 +2777,7 @@ fn materialize_metrics_rollups(
         if !entities.is_empty() {
             store
                 .bulk_insert(&rollup_collection, entities)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
     }
 
@@ -2917,32 +2905,28 @@ fn decode_labels(labels: Vec<PromLabel>) -> RedDBResult<(String, HashMap<String,
     let mut tags = HashMap::new();
 
     for label in labels {
-        if label.name.is_empty() {
-            return Err(RedDBError::Query(
-                "remote_write label name cannot be empty".to_string(),
-            ));
-        }
-        if !seen.insert(label.name.clone()) {
-            return Err(RedDBError::Query(format!(
-                "remote_write duplicate label name '{}'",
-                label.name
-            )));
-        }
+        reject_query_if!(
+            label.name.is_empty(),
+            "remote_write label name cannot be empty"
+        );
+        reject_query_if!(
+            !seen.insert(label.name.clone()),
+            "remote_write duplicate label name '{}'",
+            label.name
+        );
         if label.name == "__name__" {
-            if !valid_metric_name(&label.value) {
-                return Err(RedDBError::Query(format!(
-                    "remote_write invalid metric name '{}'",
-                    label.value
-                )));
-            }
+            reject_query_if!(
+                !valid_metric_name(&label.value),
+                "remote_write invalid metric name '{}'",
+                label.value
+            );
             metric = Some(label.value);
         } else {
-            if !valid_label_name(&label.name) {
-                return Err(RedDBError::Query(format!(
-                    "remote_write invalid label name '{}'",
-                    label.name
-                )));
-            }
+            reject_query_if!(
+                !valid_label_name(&label.name),
+                "remote_write invalid label name '{}'",
+                label.name
+            );
             tags.insert(label.name, label.value);
         }
     }

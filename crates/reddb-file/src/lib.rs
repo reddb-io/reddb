@@ -28,6 +28,23 @@ macro_rules! buggify {
     }};
 }
 
+// Use the decoder's own invalid() constructor to preserve its error kind.
+macro_rules! invalid_if {
+    ($condition:expr, $message:expr $(,)?) => {
+        if $condition {
+            return Err(invalid($message));
+        }
+    };
+}
+
+macro_rules! invalid_data_if {
+    ($condition:expr, $message:expr $(,)?) => {
+        if $condition {
+            return Err(invalid_data($message));
+        }
+    };
+}
+
 pub mod ai_model_cache;
 pub mod append_only_segment;
 pub mod audit_log;

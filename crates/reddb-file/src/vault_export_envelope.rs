@@ -52,32 +52,21 @@ const GCM_TAG_SIZE: usize = 16;
 ///
 /// The server maps each of these onto its own `VaultError::Corrupt(..)` so the
 /// operator-facing messages are unchanged after the framing moved here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VaultExportEnvelopeError {
     /// Outer hex transport did not decode.
+    #[error("bad hex")]
     BadHex,
     /// Decoded blob is shorter than the fixed header + minimum ciphertext.
+    #[error("logical vault export too short")]
     TooShort,
     /// Magic bytes were not `RDVX`.
+    #[error("bad logical vault export magic")]
     BadMagic,
     /// Version byte is not a supported envelope version.
+    #[error("unsupported logical vault export version: {0}")]
     UnsupportedVersion(u8),
 }
-
-impl std::fmt::Display for VaultExportEnvelopeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            VaultExportEnvelopeError::BadHex => write!(f, "bad hex"),
-            VaultExportEnvelopeError::TooShort => write!(f, "logical vault export too short"),
-            VaultExportEnvelopeError::BadMagic => write!(f, "bad logical vault export magic"),
-            VaultExportEnvelopeError::UnsupportedVersion(v) => {
-                write!(f, "unsupported logical vault export version: {v}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for VaultExportEnvelopeError {}
 
 /// Decoded envelope: the embedded salt, nonce, and the raw ciphertext+tag.
 #[derive(Debug, Clone, PartialEq, Eq)]

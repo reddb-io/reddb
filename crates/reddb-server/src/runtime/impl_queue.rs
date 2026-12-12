@@ -746,23 +746,14 @@ impl RedDBRuntime {
         let permit = match tokio::time::timeout_at(acquire_until, admission.acquire()).await {
             Ok(Ok(permit)) => permit,
             Ok(Err(ExecutionAdmissionError::QueueFull)) => {
-                return Err(RedDBError::Query(
-                    "execution_queue_full: engine execution queue is full; retryable=true"
-                        .to_string(),
-                ))
+                return Err(query_error!("execution_queue_full: engine execution queue is full; retryable=true"))
             }
             Ok(Err(ExecutionAdmissionError::Closed)) => {
-                return Err(RedDBError::Query(
-                    "execution_admission_closed: engine execution admission is unavailable"
-                        .to_string(),
-                ))
+                return Err(query_error!("execution_admission_closed: engine execution admission is unavailable"))
             }
             Err(_) if std::time::Instant::now() >= deadline => return Ok(None),
             Err(_) => {
-                return Err(RedDBError::Query(
-                    "execution_queue_timeout: deadline expired while waiting to execute; retryable=true"
-                        .to_string(),
-                ))
+                return Err(query_error!("execution_queue_timeout: deadline expired while waiting to execute; retryable=true"))
             }
         };
         let runtime = self.clone();
@@ -943,21 +934,17 @@ impl RedDBRuntime {
         )?;
         let id = store
             .insert_auto(queue, entity)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         if let Some(ttl_ms) = config.ttl_ms {
             store
                 .set_metadata(queue, id, queue_message_ttl_metadata(ttl_ms))
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         self.invalidate_result_cache_for_table(queue);
         Ok(id)
     }
 
-    pub fn execute_create_queue(
-        &self,
-        raw_query: &str,
-        query: &CreateQueueQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_create_queue(&self, raw_query: &str, query: &CreateQueueQuery) -> CommandResult {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if super::impl_ddl::is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
@@ -1070,11 +1057,7 @@ impl RedDBRuntime {
         ))
     }
 
-    pub fn execute_alter_queue(
-        &self,
-        raw_query: &str,
-        query: &AlterQueueQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_alter_queue(&self, raw_query: &str, query: &AlterQueueQuery) -> CommandResult {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let store = self.inner.db.snapshot().store();
         ensure_queue_exists(store.as_ref(), &query.name)?;
@@ -1112,11 +1095,10 @@ impl RedDBRuntime {
             summary.push(format!("in_flight_cap_per_group={in_flight_cap}"));
         }
         if let Some(dlq) = &query.dlq {
-            if dlq == &query.name {
-                return Err(RedDBError::Query(
-                    "dead-letter queue must be different from the source queue".to_string(),
-                ));
-            }
+            reject_query_if!(
+                dlq == &query.name,
+                "dead-letter queue must be different from the source queue"
+            );
             config.dlq = Some(dlq.clone());
             summary.push(format!("dlq={dlq}"));
         }
@@ -1137,9 +1119,10 @@ impl RedDBRuntime {
 
         self.invalidate_result_cache();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
 
         Ok(RuntimeQueryResult::ok_message(
             raw_query.to_string(),
@@ -1148,11 +1131,7 @@ impl RedDBRuntime {
         ))
     }
 
-    pub fn execute_drop_queue(
-        &self,
-        raw_query: &str,
-        query: &DropQueueQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_drop_queue(&self, raw_query: &str, query: &DropQueueQuery) -> CommandResult {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
@@ -1210,11 +1189,7 @@ impl RedDBRuntime {
         ))
     }
 
-    pub fn execute_queue_command(
-        &self,
-        raw_query: &str,
-        cmd: &QueueCommand,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_queue_command(&self, raw_query: &str, cmd: &QueueCommand) -> CommandResult {
         let queues = match cmd {
             QueueCommand::Move {
                 source,
@@ -1249,11 +1224,7 @@ impl RedDBRuntime {
         })
     }
 
-    fn execute_queue_command_inner(
-        &self,
-        raw_query: &str,
-        cmd: &QueueCommand,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    fn execute_queue_command_inner(&self, raw_query: &str, cmd: &QueueCommand) -> CommandResult {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let store = self.inner.db.snapshot().store();
         match cmd {
@@ -1778,11 +1749,7 @@ impl RedDBRuntime {
         }
     }
 
-    pub fn execute_queue_select(
-        &self,
-        raw_query: &str,
-        query: &QueueSelectQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_queue_select(&self, raw_query: &str, query: &QueueSelectQuery) -> CommandResult {
         super::vcs_queue::with_operation(self, &[&query.queue], false, || {
             self.execute_queue_select_inner(raw_query, query)
         })
@@ -1792,7 +1759,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         query: &QueueSelectQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let store = self.inner.db.snapshot().store();
         ensure_queue_exists(store.as_ref(), &query.queue)?;
         let config = load_queue_config(store.as_ref(), &query.queue);
@@ -1842,7 +1809,7 @@ impl RedDBRuntime {
         destination: &str,
         filter: Option<&Filter>,
         limit: usize,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         if source == destination {
             return Err(RedDBError::Query(
                 "QUEUE MOVE source and destination must be different".to_string(),
@@ -2030,7 +1997,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         query: &UpdateQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         validate_queue_claim_shape(query)?;
 
         let queue = query.table.as_str();
@@ -2692,7 +2659,7 @@ fn insert_moved_queue_entity(
     super::vcs_queue::stamp_entity(store, queue, &mut entity)?;
     let id = store
         .insert_auto(queue, entity)
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        .map_err(RedDBError::internal)?;
     if config.ttl_ms.is_some() || ordering_key.is_some() {
         store
             .set_metadata(
@@ -2700,7 +2667,7 @@ fn insert_moved_queue_entity(
                 id,
                 queue_message_metadata(config.ttl_ms, None, ordering_key),
             )
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
     }
     Ok(id)
 }
@@ -3198,12 +3165,10 @@ pub(super) fn resolve_ack_nack_handle(
     if let Some(did) = delivery_id {
         return resolve_delivery_id(store, queue, did);
     }
-    if group_hint.is_empty() || message_id_hint.is_empty() {
-        return Err(RedDBError::Query(
-            "ACK/NACK requires either GROUP <group> '<message_id>' or WITH delivery_id = '<id>'"
-                .to_string(),
-        ));
-    }
+    reject_query_if!(
+        group_hint.is_empty() || message_id_hint.is_empty(),
+        "ACK/NACK requires either GROUP <group> '<message_id>' or WITH delivery_id = '<id>'"
+    );
     log_tuple_deprecation(queue);
     let entity = parse_message_id(message_id_hint)?;
     Ok((group_hint.to_string(), entity))

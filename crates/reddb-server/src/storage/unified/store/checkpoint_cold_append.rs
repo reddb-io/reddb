@@ -8,7 +8,7 @@ use reddb_engine::storage::collection_read::{EncodedRecord, PagedCollection};
 fn posting(
     projector: &dyn SecondaryIndexProjector,
     entity: &UnifiedEntity,
-) -> Result<Option<Vec<u8>>, StoreError> {
+) -> StoreResult<Option<Vec<u8>>> {
     let mut key = [0; SECONDARY_KEY_BYTES_MAX];
     let Some(length) = projector.project(entity, &mut key)? else {
         return Ok(None);
@@ -70,7 +70,7 @@ impl<'a> PostingPlan<'a> {
         tree: &'a Arc<BTree>,
         before: Option<Vec<u8>>,
         after: Option<Vec<u8>>,
-    ) -> Result<bool, StoreError> {
+    ) -> StoreResult<bool> {
         if before == after {
             return Ok(true);
         }
@@ -112,7 +112,7 @@ impl<'a> PostingPlan<'a> {
     /// Whether every entry to remove is in its tree and every entry to add is
     /// not. Asked per tree in key order, so a leaf answers for its
     /// neighbours: one descent per entry was a quarter of a delta's time.
-    fn matches_its_trees(&self) -> Result<bool, StoreError> {
+    fn matches_its_trees(&self) -> StoreResult<bool> {
         for tree in self.trees() {
             let mut expected: Vec<(&[u8], bool)> = Vec::new();
             for (owner, before, after) in &self.changes {
@@ -139,7 +139,7 @@ impl<'a> PostingPlan<'a> {
 
     /// Add and remove the planned entries, each tree's additions in one
     /// sorted pass instead of a descent and a leaf write for every entry.
-    fn apply(self, batch_removals: bool) -> Result<PostingApplyTiming, StoreError> {
+    fn apply(self, batch_removals: bool) -> StoreResult<PostingApplyTiming> {
         let failed = |e: BTreeError| StoreError::Io(std::io::Error::other(e.to_string()));
         let missing = || StoreError::Serialization("validated index posting disappeared".into());
         let mut timing = PostingApplyTiming::default();
@@ -186,7 +186,7 @@ impl UnifiedStore {
         previous: &CheckpointVersion,
         current: &mut CheckpointVersion,
         backing_wait: Option<std::time::Duration>,
-    ) -> Result<Option<Arc<BTree>>, StoreError> {
+    ) -> StoreResult<Option<Arc<BTree>>> {
         let started = std::time::Instant::now();
         // Postings are reconciled against the image this checkpoint publishes
         // for each row: a version of a transaction still open is deferred and

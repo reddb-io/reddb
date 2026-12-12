@@ -134,42 +134,30 @@ pub struct DecodedColumnBlock {
 }
 
 /// Failures decoding (or, rarely, encoding) a column block.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ColumnBlockError {
     /// Buffer shorter than the fixed header/footer it must contain.
+    #[error("column block truncated")]
     Truncated,
     /// Leading magic was not `RDCC`.
+    #[error("bad column block magic: {0:?}")]
     BadMagic([u8; 4]),
     /// Trailing magic was not `RDCC` (block was clipped or corrupt).
+    #[error("bad column block tail magic: {0:?}")]
     BadTailMagic([u8; 4]),
     /// `format_version` is newer than this build understands.
+    #[error("unsupported column block version: {0}")]
     UnsupportedVersion(u16),
     /// A directory entry points outside the block's byte range.
+    #[error("column directory entry out of range")]
     BadDirectory,
     /// CRC32 over header+directory+streams did not match the footer.
+    #[error("column block checksum mismatch: expected 0x{expected:08X}, got 0x{actual:08X}")]
     ChecksumMismatch { expected: u32, actual: u32 },
     /// A column stream failed to decode through `segment_codec`.
+    #[error("column stream codec error: {0}")]
     Codec(CodecError),
 }
-
-impl std::fmt::Display for ColumnBlockError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Truncated => write!(f, "column block truncated"),
-            Self::BadMagic(m) => write!(f, "bad column block magic: {m:?}"),
-            Self::BadTailMagic(m) => write!(f, "bad column block tail magic: {m:?}"),
-            Self::UnsupportedVersion(v) => write!(f, "unsupported column block version: {v}"),
-            Self::BadDirectory => write!(f, "column directory entry out of range"),
-            Self::ChecksumMismatch { expected, actual } => write!(
-                f,
-                "column block checksum mismatch: expected 0x{expected:08X}, got 0x{actual:08X}"
-            ),
-            Self::Codec(e) => write!(f, "column stream codec error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for ColumnBlockError {}
 
 impl From<CodecError> for ColumnBlockError {
     fn from(e: CodecError) -> Self {

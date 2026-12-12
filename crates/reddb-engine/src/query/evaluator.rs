@@ -119,22 +119,26 @@ where
 /// Errors surfaced by [`evaluate`]. Every variant is a runtime
 /// failure shape — type-resolution failures live in
 /// `expr_typing::TypeError`, not here.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum EvalError {
     /// Column / property not present in the row binding.
+    #[error("unknown column: {0:?}")]
     UnknownColumn(FieldRef),
     /// Query parameter placeholders are not resolved at this layer
     /// — the bind phase substitutes a concrete value before
     /// evaluation.
+    #[error("unbound query parameter: ${0}")]
     UnboundParameter(usize),
     /// Operator catalog has no overload that accepts these operand
     /// types, even after considering implicit coercions.
+    #[error("operator {op:?} not defined for ({lhs:?}, {rhs:?})")]
     OperatorMismatch {
         op: BinOp,
         lhs: DataType,
         rhs: DataType,
     },
     /// Unary operator doesn't accept the operand type.
+    #[error("unary {op:?} not defined for {operand:?}")]
     UnaryMismatch {
         op: UnaryOp,
         operand: DataType,
@@ -142,6 +146,7 @@ pub enum EvalError {
     /// Function catalog has no overload matching this call's
     /// argument types. Includes user-defined functions because
     /// today's catalog is the static built-in table only.
+    #[error("unknown function: {name}({args:?})")]
     UnknownFunction {
         name: String,
         args: Vec<DataType>,
@@ -150,40 +155,53 @@ pub enum EvalError {
     /// catalog said the conversion was legal at `Implicit` context
     /// but the value's bytes couldn't be converted (e.g. overflow on
     /// `BigInt` → `Integer`).
+    #[error("implicit cast {from:?} -> {to:?} failed: {reason}")]
     ImplicitCastFailed {
         from: DataType,
         to: DataType,
         reason: String,
     },
     /// Explicit `CAST(x AS T)` failed at runtime.
+    #[error("cast {from:?} -> {to:?} failed: {reason}")]
     CastFailed {
         from: DataType,
         to: DataType,
         reason: String,
     },
     /// Signed-integer overflow during arithmetic.
+    #[error("arithmetic overflow in {op:?}")]
     ArithmeticOverflow {
         op: BinOp,
     },
     /// `n / 0` or `n % 0`.
+    #[error("division by zero")]
     DivisionByZero,
     /// Numeric scalar evaluation produced an undefined or non-finite
     /// float result (domain error, overflow, NaN, or infinity).
+    #[error("invalid numeric result in {function}: {reason}")]
     InvalidNumericResult {
         function: String,
         reason: String,
     },
     /// JSON_PARSE input was not valid JSON text.
+    #[error("JSON_PARSE failed to parse JSON: {reason}")]
     JsonParseFailed {
         reason: String,
     },
+    #[error("invalid regular expression")]
     InvalidRegularExpression,
+    #[error("{0}")]
     InvalidTextFunctionArgument(&'static str),
+    #[error("{0}")]
     InvalidArrayFunctionArgument(&'static str),
+    #[error("operator ~ requires text operands")]
     RegexArgumentType,
+    #[error("{0}")]
     CronFailed(String),
+    #[error("{0}")]
     ExistsFailed(String),
     /// Decoding an expression input would exceed the host's read allowance.
+    #[error("read memory limit exceeded: requires {required_bytes} bytes, limit {limit_bytes} bytes")]
     ReadLimitExceeded {
         required_bytes: usize,
         limit_bytes: usize,
@@ -191,60 +209,9 @@ pub enum EvalError {
     /// `IN (...)` against an empty value list — preserves the legacy
     /// "always false" semantic but recorded explicitly so the
     /// optimiser can fold it.
+    #[error("IN list is empty")]
     EmptyInList,
 }
-
-impl std::fmt::Display for EvalError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            EvalError::UnknownColumn(field) => write!(f, "unknown column: {field:?}"),
-            EvalError::InvalidArrayFunctionArgument(reason) => f.write_str(reason),
-            EvalError::UnboundParameter(idx) => {
-                write!(f, "unbound query parameter: ${idx}")
-            }
-            EvalError::OperatorMismatch { op, lhs, rhs } => {
-                write!(f, "operator {op:?} not defined for ({lhs:?}, {rhs:?})")
-            }
-            EvalError::UnaryMismatch { op, operand } => {
-                write!(f, "unary {op:?} not defined for {operand:?}")
-            }
-            EvalError::UnknownFunction { name, args } => {
-                write!(f, "unknown function: {name}({args:?})")
-            }
-            EvalError::ImplicitCastFailed { from, to, reason } => {
-                write!(f, "implicit cast {from:?} -> {to:?} failed: {reason}")
-            }
-            EvalError::CastFailed { from, to, reason } => {
-                write!(f, "cast {from:?} -> {to:?} failed: {reason}")
-            }
-            EvalError::ArithmeticOverflow { op } => {
-                write!(f, "arithmetic overflow in {op:?}")
-            }
-            EvalError::DivisionByZero => write!(f, "division by zero"),
-            EvalError::InvalidNumericResult { function, reason } => {
-                write!(f, "invalid numeric result in {function}: {reason}")
-            }
-            EvalError::CronFailed(message) => f.write_str(message),
-            EvalError::ExistsFailed(message) => f.write_str(message),
-            EvalError::JsonParseFailed { reason } => {
-                write!(f, "JSON_PARSE failed to parse JSON: {reason}")
-            }
-            EvalError::InvalidRegularExpression => f.write_str("invalid regular expression"),
-            EvalError::InvalidTextFunctionArgument(message) => f.write_str(message),
-            EvalError::RegexArgumentType => f.write_str("operator ~ requires text operands"),
-            EvalError::ReadLimitExceeded {
-                required_bytes,
-                limit_bytes,
-            } => write!(
-                f,
-                "read memory limit exceeded: requires {required_bytes} bytes, limit {limit_bytes} bytes"
-            ),
-            EvalError::EmptyInList => write!(f, "IN list is empty"),
-        }
-    }
-}
-
-impl std::error::Error for EvalError {}
 
 /// Evaluate a scalar `Expr` against a row binding. Single entry
 /// point for the deep evaluator interface — every recursive call

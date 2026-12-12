@@ -106,9 +106,7 @@ impl<'a> Parser<'a> {
             if !primary_key && self.consume(&Token::Foreign)? {
                 self.expect(Token::Key)?;
                 let columns = self.parse_constraint_columns()?;
-                if !self.consume_ident_ci("REFERENCES")? {
-                    return Err(self.expected(vec!["REFERENCES"]));
-                }
+                self.expect_ident_ci("REFERENCES")?;
                 let parent = self.parse_collection_name()?;
                 let parent_columns = self.parse_constraint_columns()?;
                 let action = if self.consume(&Token::On)? {
@@ -332,9 +330,7 @@ impl<'a> Parser<'a> {
         // its own. `WITH (append_only = true)` is the other form and
         // handled above.
         if !append_only && self.consume_ident_ci("APPEND")? {
-            if !self.consume_ident_ci("ONLY")? {
-                return Err(self.expected(vec!["ONLY"]));
-            }
+            self.expect_ident_ci("ONLY")?;
             append_only = true;
         }
 
@@ -462,15 +458,9 @@ impl<'a> Parser<'a> {
         let name = self.parse_collection_name()?;
         let vault_own_master_key =
             if model == CollectionModel::Vault && self.consume(&Token::With)? {
-                if !self.consume_ident_ci("OWN")? {
-                    return Err(self.expected(vec!["OWN"]));
-                }
-                if !self.consume_ident_ci("MASTER")? {
-                    return Err(self.expected(vec!["MASTER"]));
-                }
-                if !self.consume(&Token::Key)? && !self.consume_ident_ci("KEY")? {
-                    return Err(self.expected(vec!["KEY"]));
-                }
+                self.expect_ident_ci("OWN")?;
+                self.expect_ident_ci("MASTER")?;
+                self.expect_keyword(Token::Key, "KEY")?;
                 true
             } else {
                 false
@@ -479,9 +469,7 @@ impl<'a> Parser<'a> {
         // is graph-only (issue #800). Other keyed models reject the clause so
         // a misplaced `WITH ANALYTICS` fails loudly instead of being ignored.
         let analytics_config = if model == CollectionModel::Graph && self.consume(&Token::With)? {
-            if !self.consume_ident_ci("ANALYTICS")? {
-                return Err(self.expected(vec!["ANALYTICS"]));
-            }
+            self.expect_ident_ci("ANALYTICS")?;
             self.parse_analytics_clause()?
         } else {
             Vec::new()
@@ -624,9 +612,7 @@ impl<'a> Parser<'a> {
     pub fn parse_create_collection_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
-        if !self.consume_ident_ci("KIND")? {
-            return Err(self.expected(vec!["KIND"]));
-        }
+        self.expect_ident_ci("KIND")?;
         let mut kind = self.expect_ident_or_keyword()?.to_ascii_lowercase();
         while self.consume(&Token::Dot)? {
             let part = self.expect_ident_or_keyword()?.to_ascii_lowercase();
@@ -634,9 +620,7 @@ impl<'a> Parser<'a> {
             kind.push_str(&part);
         }
         let (vector_dimension, vector_metric) = if kind == "vector.turbo" {
-            if !self.consume_ident_ci("DIM")? {
-                return Err(self.expected(vec!["DIM"]));
-            }
+            self.expect_ident_ci("DIM")?;
             let dimension = self.parse_integer()?;
             if dimension <= 0 {
                 return Err(self.syntax_error("VECTOR DIM must be a positive integer"));
@@ -723,9 +707,7 @@ impl<'a> Parser<'a> {
     pub fn parse_create_vector_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
-        if !self.consume_ident_ci("DIM")? {
-            return Err(self.expected(vec!["DIM"]));
-        }
+        self.expect_ident_ci("DIM")?;
         let dimension = self.parse_integer()?;
         if dimension <= 0 {
             return Err(self.syntax_error("VECTOR DIM must be a positive integer"));
@@ -851,17 +833,13 @@ impl<'a> Parser<'a> {
     /// `ADD ANALYTICS ( ... )` or `DROP ANALYTICS <output>`.
     fn parse_alter_graph_operation(&mut self) -> Result<AlterOperation, ParseError> {
         if self.consume(&Token::Add)? {
-            if !self.consume_ident_ci("ANALYTICS")? {
-                return Err(self.expected(vec!["ANALYTICS"]));
-            }
+            self.expect_ident_ci("ANALYTICS")?;
             // Reuse the `WITH ANALYTICS (...)` body grammar verbatim so the
             // ADD form accepts the exact same outputs and options as CREATE.
             let views = self.parse_analytics_clause()?;
             Ok(AlterOperation::AddAnalytics(views))
         } else if self.consume(&Token::Drop)? {
-            if !self.consume_ident_ci("ANALYTICS")? {
-                return Err(self.expected(vec!["ANALYTICS"]));
-            }
+            self.expect_ident_ci("ANALYTICS")?;
             let output_name = self.parse_analytics_output_name()?;
             let output = reddb_types::catalog::AnalyticsOutput::from_str(&output_name).ok_or_else(|| {
                 self.syntax_error(format!(
@@ -899,9 +877,7 @@ impl<'a> Parser<'a> {
             }
         } else if self.consume_ident_ci("REVOKE")? {
             // REVOKE SIGNER 'hex_pubkey' — issue #522.
-            if !self.consume_ident_ci("SIGNER")? {
-                return Err(self.expected(vec!["SIGNER"]));
-            }
+            self.expect_ident_ci("SIGNER")?;
             let pubkey = self.parse_single_signer_hex()?;
             Ok(AlterOperation::RevokeSigner { pubkey })
         } else if self.consume(&Token::Drop)? {
@@ -1109,9 +1085,7 @@ impl<'a> Parser<'a> {
         // ON ALL TENANTS: opt-in cluster-wide subscription (requires capability check at execution)
         let all_tenants = if self.consume(&Token::On)? {
             self.expect(Token::All)?;
-            if !self.consume_ident_ci("TENANTS")? {
-                return Err(self.expected(vec!["TENANTS"]));
-            }
+            self.expect_ident_ci("TENANTS")?;
             true
         } else {
             false
@@ -1369,12 +1343,8 @@ impl<'a> Parser<'a> {
                 None
             };
             if let Some(qualifier) = tz_qualifier {
-                if !self.consume_ident_ci("TIME")? {
-                    return Err(self.expected(vec!["TIME"]));
-                }
-                if !self.consume_ident_ci("ZONE")? {
-                    return Err(self.expected(vec!["ZONE"]));
-                }
+                self.expect_ident_ci("TIME")?;
+                self.expect_ident_ci("ZONE")?;
                 type_name = format!("{type_name} {qualifier} TIME ZONE");
             }
         }

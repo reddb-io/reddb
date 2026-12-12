@@ -19,6 +19,7 @@ path = "src/lib.rs"
 # the neutral keystone type vocabulary (ADR 0052) and nothing else of the
 # workspace.
 [dependencies]
+thiserror.workspace = true
 reddb-types = { workspace = true }
 
 [dev-dependencies]

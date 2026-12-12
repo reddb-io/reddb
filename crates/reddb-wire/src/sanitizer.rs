@@ -101,28 +101,16 @@ impl Boundary {
 /// that escaping would exceed [`Tainted::MAX_ESCAPED_LEN`]". Future
 /// boundaries (e.g. an MTLS SAN slot with a 256-byte cap) get their
 /// own variants here without breaking existing callers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EscapeError {
     /// Escaping the input would produce a value longer than
     /// [`Tainted::MAX_ESCAPED_LEN`].
+    #[error(
+        "escape_for({}) would emit {} bytes (limit {})",
+        boundary.as_str(), bytes, Tainted::<String>::MAX_ESCAPED_LEN
+    )]
     TooLong { boundary: Boundary, bytes: usize },
 }
-
-impl fmt::Display for EscapeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            EscapeError::TooLong { boundary, bytes } => write!(
-                f,
-                "escape_for({}) would emit {} bytes (limit {})",
-                boundary.as_str(),
-                bytes,
-                Tainted::<String>::MAX_ESCAPED_LEN,
-            ),
-        }
-    }
-}
-
-impl std::error::Error for EscapeError {}
 
 // ---------------------------------------------------------------------------
 // EscapedFor — boundary-tagged result of `Tainted::escape_for`

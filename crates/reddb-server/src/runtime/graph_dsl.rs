@@ -81,9 +81,7 @@ pub(super) fn resolve_graph_node_properties(
     match label_count {
         0 => Err(RedDBError::NotFound(source.to_string())),
         1 => Ok(named.expect("one matching label retained its visible node")),
-        count => Err(RedDBError::Query(format!(
-            "ambiguous graph node reference '{source}': matches {count} nodes by label; use the numeric id"
-        ))),
+        count => Err(query_error!("ambiguous graph node reference '{source}': matches {count} nodes by label; use the numeric id")),
     }
 }
 
@@ -164,9 +162,7 @@ pub(super) fn resolve_graph_node_id(graph: &GraphStore, input: &str) -> RedDBRes
     match matches.len() {
         0 => Err(RedDBError::NotFound(input.to_string())),
         1 => Ok(matches.into_iter().next().unwrap().id),
-        n => Err(RedDBError::Query(format!(
-            "ambiguous graph node reference '{input}': matches {n} nodes by label; use the numeric id"
-        ))),
+        n => Err(query_error!("ambiguous graph node reference '{input}': matches {n} nodes by label; use the numeric id")),
     }
 }
 
@@ -782,9 +778,7 @@ pub(super) fn parse_runtime_filter_op(op: &str) -> RedDBResult<DslFilterOp> {
         "between" => Ok(DslFilterOp::Between),
         "is_null" | "is-null" => Ok(DslFilterOp::IsNull),
         "is_not_null" | "is-not-null" => Ok(DslFilterOp::IsNotNull),
-        other => Err(RedDBError::Query(format!(
-            "unsupported hybrid filter op: {other}"
-        ))),
+        other => Err(query_error!("unsupported hybrid filter op: {other}")),
     }
 }
 

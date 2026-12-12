@@ -11,7 +11,7 @@ impl UnifiedStore {
     pub(crate) fn deserialize_vault_entity_record(
         data: &[u8],
         format_version: u32,
-    ) -> Result<(UnifiedEntity, Option<Metadata>), StoreError> {
+    ) -> StoreResult<(UnifiedEntity, Option<Metadata>)> {
         if !is_supported_store_version(format_version) {
             return Err(vault_import_error(
                 "unsupported native vault storage format",
@@ -59,7 +59,7 @@ impl<'a> VaultImportReader<'a> {
         }
     }
 
-    fn take(&mut self, count: usize) -> Result<&'a [u8], StoreError> {
+    fn take(&mut self, count: usize) -> StoreResult<&'a [u8]> {
         if count > self.remaining.len() {
             return Err(vault_import_error("truncated native vault record"));
         }
@@ -68,11 +68,11 @@ impl<'a> VaultImportReader<'a> {
         Ok(value)
     }
 
-    fn byte(&mut self) -> Result<u8, StoreError> {
+    fn byte(&mut self) -> StoreResult<u8> {
         Ok(self.take(1)?[0])
     }
 
-    fn variable(&mut self, bits: u32) -> Result<u64, StoreError> {
+    fn variable(&mut self, bits: u32) -> StoreResult<u64> {
         let mut value = 0;
         let mut shift = 0;
         loop {
@@ -89,54 +89,54 @@ impl<'a> VaultImportReader<'a> {
         }
     }
 
-    fn size_variable(&mut self) -> Result<usize, StoreError> {
+    fn size_variable(&mut self) -> StoreResult<usize> {
         usize::try_from(self.variable(32)?)
             .map_err(|_| vault_import_error("native vault size overflow"))
     }
 
-    fn size_fixed(&mut self) -> Result<usize, StoreError> {
+    fn size_fixed(&mut self) -> StoreResult<usize> {
         let bytes = self.take(4)?;
         let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         usize::try_from(count).map_err(|_| vault_import_error("native vault size overflow"))
     }
 
-    fn count_variable(&mut self) -> Result<usize, StoreError> {
+    fn count_variable(&mut self) -> StoreResult<usize> {
         let count = self.size_variable()?;
         self.check_count(count)
     }
 
-    fn count_fixed(&mut self) -> Result<usize, StoreError> {
+    fn count_fixed(&mut self) -> StoreResult<usize> {
         let count = self.size_fixed()?;
         self.check_count(count)
     }
 
-    fn check_count(&self, count: usize) -> Result<usize, StoreError> {
+    fn check_count(&self, count: usize) -> StoreResult<usize> {
         if count > self.remaining.len() {
             return Err(vault_import_error("native vault count exceeds payload"));
         }
         Ok(count)
     }
 
-    fn bytes_variable(&mut self) -> Result<(), StoreError> {
+    fn bytes_variable(&mut self) -> StoreResult<()> {
         let size = self.size_variable()?;
         self.take(size)?;
         Ok(())
     }
 
-    fn bytes_fixed(&mut self) -> Result<(), StoreError> {
+    fn bytes_fixed(&mut self) -> StoreResult<()> {
         let size = self.size_fixed()?;
         self.take(size)?;
         Ok(())
     }
 
-    fn finish(&self) -> Result<(), StoreError> {
+    fn finish(&self) -> StoreResult<()> {
         if !self.remaining.is_empty() {
             return Err(vault_import_error("trailing native vault payload bytes"));
         }
         Ok(())
     }
 
-    fn validate_entity(&mut self, format_version: u32) -> Result<(), StoreError> {
+    fn validate_entity(&mut self, format_version: u32) -> StoreResult<()> {
         self.variable(64)?;
         if self.byte()? != 0 {
             return Err(vault_import_error("vault dump requires table rows"));
@@ -188,7 +188,7 @@ impl<'a> VaultImportReader<'a> {
         self.finish()
     }
 
-    fn charge_expansion(&mut self, bytes: usize) -> Result<(), StoreError> {
+    fn charge_expansion(&mut self, bytes: usize) -> StoreResult<()> {
         self.expansion_bytes = self
             .expansion_bytes
             .checked_add(bytes)
@@ -197,7 +197,7 @@ impl<'a> VaultImportReader<'a> {
         Ok(())
     }
 
-    fn validate_value(&mut self, depth: u32) -> Result<(), StoreError> {
+    fn validate_value(&mut self, depth: u32) -> StoreResult<()> {
         vault_import_depth(depth)?;
         match self.byte()? {
             0 => {}
@@ -298,7 +298,7 @@ impl<'a> VaultImportReader<'a> {
         Ok(())
     }
 
-    fn validate_metadata_value(&mut self, depth: u32) -> Result<(), StoreError> {
+    fn validate_metadata_value(&mut self, depth: u32) -> StoreResult<()> {
         vault_import_depth(depth)?;
         let tag = self.byte()?;
         match tag {
@@ -334,7 +334,7 @@ impl<'a> VaultImportReader<'a> {
         Ok(())
     }
 
-    fn validate_metadata_reference(&mut self) -> Result<(), StoreError> {
+    fn validate_metadata_reference(&mut self) -> StoreResult<()> {
         if self.byte()? > 4 {
             return Err(vault_import_error(
                 "unknown native vault metadata reference",
@@ -346,7 +346,7 @@ impl<'a> VaultImportReader<'a> {
     }
 }
 
-fn vault_import_depth(depth: u32) -> Result<(), StoreError> {
+fn vault_import_depth(depth: u32) -> StoreResult<()> {
     if depth > reddb_rql::limits::JSON_LITERAL_MAX_DEPTH {
         return Err(vault_import_error(
             "native vault nesting exceeds depth limit",

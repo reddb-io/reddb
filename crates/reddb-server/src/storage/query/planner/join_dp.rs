@@ -109,34 +109,20 @@ pub struct DpEntry {
 }
 
 /// Planner errors raised by the DP.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum DpError {
     /// Caller passed more relations than the DP supports.
+    #[error("join DP only supports up to {max} relations, got {count}")]
     TooManyRelations { count: usize, max: usize },
     /// The join graph is disconnected — no edge between any
     /// pair of relations across some split. The caller should
     /// fall back to a Cartesian-product-tolerant ordering.
+    #[error("join graph is disconnected")]
     Disconnected,
     /// Caller passed an empty relation list.
+    #[error("join DP requires at least one relation")]
     Empty,
 }
-
-impl std::fmt::Display for DpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooManyRelations { count, max } => {
-                write!(
-                    f,
-                    "join DP only supports up to {max} relations, got {count}"
-                )
-            }
-            Self::Disconnected => write!(f, "join graph is disconnected"),
-            Self::Empty => write!(f, "join DP requires at least one relation"),
-        }
-    }
-}
-
-impl std::error::Error for DpError {}
 
 /// Find the cheapest left-deep join order for the given
 /// relations and join graph. Returns the final DP entry whose

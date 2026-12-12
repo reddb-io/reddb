@@ -87,7 +87,7 @@ impl CountProjectionSeedCollector {
 
     /// False discards the entire seed; a partial visibility inventory is never
     /// eligible for publication.
-    pub(super) fn push(&mut self, entity: &UnifiedEntity) -> Result<bool, StoreError> {
+    pub(super) fn push(&mut self, entity: &UnifiedEntity) -> StoreResult<bool> {
         if self.postings.len() >= self.max_rows {
             return Ok(false);
         }
@@ -153,7 +153,7 @@ impl SecondaryIndexProjector for VisibilityProjection {
         &self,
         entity: &UnifiedEntity,
         key: &mut [u8; SECONDARY_KEY_BYTES_MAX],
-    ) -> Result<Option<usize>, StoreError> {
+    ) -> StoreResult<Option<usize>> {
         key[..8].copy_from_slice(&entity.xmin.to_be_bytes());
         key[8..16].copy_from_slice(&entity.xmax.to_be_bytes());
         key[16] = u8::from(moderation_hidden(
@@ -197,7 +197,7 @@ impl CountBuild {
         record: &EncodedRecord,
         version: u32,
         limit: usize,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    ) -> StoreResult<Option<Vec<u8>>> {
         let (entity, _) = record.decode_with_budget(version, limit)?;
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
         let Some(length) = self.projector.project(&entity, &mut key)? else {
@@ -217,7 +217,7 @@ impl CountBuild {
     /// Decode outside the publication fence. Uniform visibility keys can be
     /// appended together with bounded leaf work; mixed keys retain the smaller
     /// batch to limit the number of distinct leaves touched under the fence.
-    pub(crate) fn step(&mut self, store: &UnifiedStore) -> Result<bool, StoreError> {
+    pub(crate) fn step(&mut self, store: &UnifiedStore) -> StoreResult<bool> {
         let limit = usize::try_from(store.config.resident_memory_bytes_max.unwrap_or(0))
             .unwrap_or(usize::MAX);
         let mut postings = Vec::with_capacity(UNIFORM_BATCH_ROWS);
@@ -482,7 +482,7 @@ impl UnifiedStore {
         source_root: u32,
         identity: &SecondaryIndexIdentity,
         pager: &Arc<Pager>,
-    ) -> Result<Option<Arc<BTree>>, StoreError> {
+    ) -> StoreResult<Option<Arc<BTree>>> {
         let Some(mut seed) = self.take_count_projection_seed(collection, source_root, identity)
         else {
             return Ok(None);
@@ -500,10 +500,7 @@ impl UnifiedStore {
         Ok(Some(tree))
     }
 
-    pub(crate) fn start_count_build(
-        &self,
-        collection: &str,
-    ) -> Result<Option<CountBuild>, StoreError> {
+    pub(crate) fn start_count_build(&self, collection: &str) -> StoreResult<Option<CountBuild>> {
         let _publication = self.vault_publication_lock.lock();
         let collection = Self::canonical_collection(collection);
         let Some(spec) = self
@@ -590,7 +587,7 @@ impl UnifiedStore {
     /// Only the opt-in cold runtime prepares these indexes. Ordinary stores
     /// retain their current formats and scans. Missing projections are safe
     /// scan fallbacks until the next preparation checkpoint.
-    pub(crate) fn register_count_index(&self, collection: &str) -> Result<(), StoreError> {
+    pub(crate) fn register_count_index(&self, collection: &str) -> StoreResult<()> {
         let schema = self
             .get_collection(collection)
             .and_then(|manager| manager.column_schema());
@@ -606,7 +603,7 @@ impl UnifiedStore {
     /// Historical COUNT projections are built incrementally by the background
     /// worker. A first publication has no disk history to backfill: include its
     /// projection in the same checkpoint so GC can use it immediately.
-    pub(crate) fn register_count_index_deferred(&self, collection: &str) -> Result<(), StoreError> {
+    pub(crate) fn register_count_index_deferred(&self, collection: &str) -> StoreResult<()> {
         let _publication = self.vault_publication_lock.lock();
         self.register_count_index(collection)?;
         let collection = Self::canonical_collection(collection);
@@ -642,7 +639,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         snapshot: Option<&SnapshotContext>,
-    ) -> Result<Option<u64>, StoreError> {
+    ) -> StoreResult<Option<u64>> {
         if snapshot.is_some_and(|context| {
             context.serializable_reader.is_some() || context.branch.is_some()
         }) {

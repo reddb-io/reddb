@@ -107,47 +107,30 @@ pub enum HeuristicFallback {
 
 /// All the ways [`LlmNer::extract`] can fail. Variants mirror the
 /// metric labels emitted by `runtime/ai_ner_failures_total`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NerError {
     /// LLM call exceeded `timeout_ms`.
+    #[error("ner: network timeout")]
     NetworkTimeout,
     /// Provider returned a non-2xx status. `body_excerpt` is the first
     /// 256 bytes of the body, with control bytes stripped — safe to log.
+    #[error("ner: provider rejected (status={status})")]
     ProviderRejected { status: u16, body_excerpt: String },
     /// Response wasn't valid JSON, or didn't match the expected shape.
+    #[error("ner: malformed response ({reason})")]
     ResponseMalformed { reason: String },
     /// Provider returned more than `max_tokens_returned` tokens.
+    #[error("ner: response exceeds token limit ({count} > {max})")]
     ResponseExceedsTokenLimit { count: usize, max: usize },
     /// A returned token matched a secret-redactor pattern. The
     /// `pattern` label says which one (`sk_live`, `bearer`, etc.) so
     /// SOC tooling can alert on hallucinated leaks.
+    #[error("ner: secret pattern in response ({pattern})")]
     SecretInResponse { pattern: String },
     /// Caller does not hold `ai:ner:read`.
+    #[error("ner: auth denied (missing {NER_CAPABILITY})")]
     AuthDenied,
 }
-
-impl std::fmt::Display for NerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            NerError::NetworkTimeout => write!(f, "ner: network timeout"),
-            NerError::ProviderRejected { status, .. } => {
-                write!(f, "ner: provider rejected (status={status})")
-            }
-            NerError::ResponseMalformed { reason } => {
-                write!(f, "ner: malformed response ({reason})")
-            }
-            NerError::ResponseExceedsTokenLimit { count, max } => {
-                write!(f, "ner: response exceeds token limit ({count} > {max})")
-            }
-            NerError::SecretInResponse { pattern } => {
-                write!(f, "ner: secret pattern in response ({pattern})")
-            }
-            NerError::AuthDenied => write!(f, "ner: auth denied (missing {NER_CAPABILITY})"),
-        }
-    }
-}
-
-impl std::error::Error for NerError {}
 
 /// Trait the LLM-NER uses to gate calls. Production callers will plug
 /// in the engine's auth store; tests use [`StubAuthContext`].

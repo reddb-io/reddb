@@ -50,22 +50,13 @@ pub enum ScramClientOutput {
 }
 
 /// Terminal client-side SCRAM failure.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ScramClientError {
+    #[error("SCRAM authentication refused: {0}")]
     Refused(String),
+    #[error("{0}")]
     Protocol(String),
 }
-
-impl std::fmt::Display for ScramClientError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Refused(reason) => write!(formatter, "SCRAM authentication refused: {reason}"),
-            Self::Protocol(reason) => formatter.write_str(reason),
-        }
-    }
-}
-
-impl std::error::Error for ScramClientError {}
 
 /// Transport-independent SCRAM-SHA-256 client exchange.
 pub struct ScramClientHandshake {

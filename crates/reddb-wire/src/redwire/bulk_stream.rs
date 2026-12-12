@@ -6,7 +6,6 @@
 //! `[row_count:u32]([legacy WireValue])*(column_count * row_count)`.
 
 use crate::legacy::{encode_value, try_decode_value, WireValue};
-use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BulkStreamStartPayload {
@@ -19,48 +18,33 @@ pub struct BulkStreamRowsPayload {
     pub rows: Vec<Vec<WireValue>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BulkStreamError {
+    #[error("stream start: missing collection length")]
     MissingCollectionLength,
+    #[error("stream start: truncated collection name")]
     TruncatedCollectionName,
+    #[error("stream start: invalid collection name")]
     InvalidCollectionName,
+    #[error("stream start: missing column count")]
     MissingColumnCount,
+    #[error("stream start: missing column name length")]
     MissingColumnNameLength,
+    #[error("stream start: truncated column name")]
     TruncatedColumnName,
+    #[error("stream start: invalid column name")]
     InvalidColumnName,
+    #[error("stream rows: missing row count")]
     MissingRowCount,
+    #[error("stream rows: {0}")]
     Value(&'static str),
+    #[error("{0} is too large for RedWire bulk stream")]
     LengthOverflow(&'static str),
+    #[error("row had {got} values for {expected} columns")]
     RowWidthMismatch { got: usize, expected: usize },
+    #[error("row count is too large for RedWire bulk stream")]
     RowCountOverflow,
 }
-
-impl fmt::Display for BulkStreamError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingCollectionLength => write!(f, "stream start: missing collection length"),
-            Self::TruncatedCollectionName => write!(f, "stream start: truncated collection name"),
-            Self::InvalidCollectionName => write!(f, "stream start: invalid collection name"),
-            Self::MissingColumnCount => write!(f, "stream start: missing column count"),
-            Self::MissingColumnNameLength => {
-                write!(f, "stream start: missing column name length")
-            }
-            Self::TruncatedColumnName => write!(f, "stream start: truncated column name"),
-            Self::InvalidColumnName => write!(f, "stream start: invalid column name"),
-            Self::MissingRowCount => write!(f, "stream rows: missing row count"),
-            Self::Value(err) => write!(f, "stream rows: {err}"),
-            Self::LengthOverflow(field) => {
-                write!(f, "{field} is too large for RedWire bulk stream")
-            }
-            Self::RowWidthMismatch { got, expected } => {
-                write!(f, "row had {got} values for {expected} columns")
-            }
-            Self::RowCountOverflow => write!(f, "row count is too large for RedWire bulk stream"),
-        }
-    }
-}
-
-impl std::error::Error for BulkStreamError {}
 
 pub fn encode_bulk_stream_start_payload(
     collection: &str,

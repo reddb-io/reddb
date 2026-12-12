@@ -164,11 +164,11 @@ impl DeferredUpdates {
                     .and_then(|entity| entity.branch_version().map(|version| version.origin));
                 let old_owned = manager
                     .try_get(pending.old_id, usize::MAX)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?
+                    .map_err(RedDBError::internal)?
                     .is_some_and(|old| entity_xmax(&old, epoch) == pending.update.xid);
                 let new_owned = manager
                     .try_get(pending.new_id, usize::MAX)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?
+                    .map_err(RedDBError::internal)?
                     .is_some_and(|new| new.xmin == pending.update.xid);
                 if !old_owned || !new_owned {
                     return Err(RedDBRuntime::conflict_error(
@@ -368,7 +368,7 @@ impl RedDBRuntime {
                 .snapshot()
                 .store()
                 .append_deferred_store_wal_actions(actions)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             if let Some(writer) = &mut graph_writer {
                 writer.commit();
             }
@@ -406,13 +406,12 @@ impl RedDBRuntime {
             return f();
         }
         if UnifiedStore::deferred_store_wal_capture_active() {
-            if DML_CAPTURE_OWNER.with(|slot| slot.get()) != Some((identity, connection_id, false))
-                || GRAPH_INSERT_WRITER.with(|slot| slot.get().is_some())
-            {
-                return Err(RedDBError::InvalidOperation(
-                    "versioned entity insertion cannot join an unrelated WAL capture".to_string(),
-                ));
-            }
+            reject_if!(
+                DML_CAPTURE_OWNER.with(|slot| slot.get()) != Some((identity, connection_id, false))
+                    || GRAPH_INSERT_WRITER.with(|slot| slot.get().is_some()),
+                InvalidOperation,
+                "versioned entity insertion cannot join an unrelated WAL capture"
+            );
             let writer = GraphInsertWriter::begin(self);
             let result = f();
             DML_CAPTURE_GRAPH_WRITER.with(|slot| {
@@ -564,11 +563,11 @@ impl RedDBRuntime {
             actions,
             graph_writer,
         } = capture.finish();
-        if graph_writer.is_some() {
-            return Err(RedDBError::InvalidOperation(
-                "autocommit graph writer cannot join a transaction WAL capture".to_string(),
-            ));
-        }
+        reject_if!(
+            graph_writer.is_some(),
+            InvalidOperation,
+            "autocommit graph writer cannot join a transaction WAL capture"
+        );
         self.flush_deferred_cache_invalidation();
         match result {
             Ok(value) => {
@@ -1006,7 +1005,7 @@ impl RedDBRuntime {
             )?;
         }
 
-        if isolation == crate::storage::transaction::IsolationLevel::Serializable
+        reject_query_if!(isolation == crate::storage::transaction::IsolationLevel::Serializable
             && self
                 .inner
                 .transaction_state
@@ -1014,12 +1013,7 @@ impl RedDBRuntime {
                 .serializable_commit_would_be_dangerous(
                     *own_xids.iter().min().unwrap_or(&0),
                     &serializable_write_set,
-                )
-        {
-            return Err(RedDBError::Query(
-                "serialization conflict: serializable transaction would complete rw-antidependency dangerous structure".to_string(),
-            ));
-        }
+                ), "serialization conflict: serializable transaction would complete rw-antidependency dangerous structure");
 
         Ok(())
     }
@@ -1067,12 +1061,8 @@ impl RedDBRuntime {
                 {
                     continue;
                 }
-                if self.xid_conflicts_with_snapshot(candidate.xmin, snapshot, own_xids) {
-                    return Err(RedDBError::Query(format!(
-                        "serialization conflict: queue dedup key {queue}/{dedup_key} was modified by concurrent transaction {}",
-                        candidate.xmin
-                    )));
-                }
+                reject_query_if!(self.xid_conflicts_with_snapshot(candidate.xmin, snapshot, own_xids), "serialization conflict: queue dedup key {queue}/{dedup_key} was modified by concurrent transaction {}",
+                        candidate.xmin);
             }
         }
         Ok(())
@@ -1197,14 +1187,12 @@ impl RedDBRuntime {
         }
         store
             .delete_batch(collection, &[new_id])
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            .map_err(RedDBError::internal)?;
         if let Some(manager) = store.get_collection(collection) {
             if let Some(mut old) = manager.get(old_id) {
                 if entity_xmax(&old, epoch) == xid {
                     set_entity_xmax(&mut old, epoch, previous_xmax);
-                    manager
-                        .update(old.clone())
-                        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                    manager.update(old.clone()).map_err(RedDBError::internal)?;
                     store.context_index().index_entity(collection, &old);
                     let fields = crate::application::ports::entity_row_fields_snapshot(&old);
                     self.index_store_ref()

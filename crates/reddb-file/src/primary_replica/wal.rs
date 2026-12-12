@@ -41,19 +41,19 @@ fn encode_v2_header(timeline: TimelineId, segment_index: u64, start_lsn: u64) ->
 }
 
 fn parse_v2_header(bytes: &[u8]) -> RdbFileResult<(TimelineId, u64, u64)> {
-    if bytes.len() < PRIMARY_WAL_V2_HEADER_BYTES {
-        return Err(invalid("primary-replica v2 wal segment header is too short"));
-    }
+    invalid_if!(
+        bytes.len() < PRIMARY_WAL_V2_HEADER_BYTES,
+        "primary-replica v2 wal segment header is too short"
+    );
     let (mut cursor, payload_end, version) = open_frame_any_version(
         &bytes[..PRIMARY_WAL_V2_HEADER_BYTES],
         PRIMARY_WAL_SEGMENT_MAGIC,
         "primary-replica v2 wal header",
     )?;
-    if version != PRIMARY_WAL_SEGMENT_APPEND_VERSION {
-        return Err(invalid(format!(
-            "expected primary-replica wal v2, found version {version}"
-        )));
-    }
+    invalid_if!(
+        version != PRIMARY_WAL_SEGMENT_APPEND_VERSION,
+        format!("expected primary-replica wal v2, found version {version}")
+    );
     let timeline = TimelineId(take_u64(bytes, &mut cursor, payload_end)?);
     let segment_index = take_u64(bytes, &mut cursor, payload_end)?;
     let start_lsn = take_u64(bytes, &mut cursor, payload_end)?;
@@ -574,12 +574,10 @@ fn is_v2_segment(bytes: &[u8]) -> bool {
 
 fn check_monotonic_lsn(lsn: u64, last_lsn: Option<u64>) -> RdbFileResult<()> {
     if let Some(prev) = last_lsn {
-        if lsn <= prev {
-            return Err(invalid(format!(
-                "wal record lsn {lsn} is before segment end {}",
-                prev + 1
-            )));
-        }
+        invalid_if!(
+            lsn <= prev,
+            format!("wal record lsn {lsn} is before segment end {}", prev + 1)
+        );
     }
     Ok(())
 }
@@ -706,8 +704,11 @@ impl PrimaryReplicaWalSegment {
         if is_v2_segment(bytes) {
             return scan_v2_segment_prefix(bytes, false).map(|(segment, _, _)| segment);
         }
-        let (mut cursor, payload_end) =
-            open_frame_v1(bytes, PRIMARY_WAL_SEGMENT_MAGIC, "primary-replica wal segment")?;
+        let (mut cursor, payload_end) = open_frame_v1(
+            bytes,
+            PRIMARY_WAL_SEGMENT_MAGIC,
+            "primary-replica wal segment",
+        )?;
         let timeline = TimelineId(take_u64(bytes, &mut cursor, payload_end)?);
         let segment_index = take_u64(bytes, &mut cursor, payload_end)?;
         let start_lsn = take_u64(bytes, &mut cursor, payload_end)?;
@@ -729,16 +730,12 @@ impl PrimaryReplicaWalSegment {
             records.push(record);
         }
         reject_trailing_bytes(bytes, cursor, payload_end, "primary-replica wal segment")?;
-        if previous_frame_crc != expected_tail_crc {
-            return Err(invalid(format!(
+        invalid_if!(previous_frame_crc != expected_tail_crc, format!(
                 "wal segment crc chain mismatch: stored {expected_tail_crc:#010x}, computed {previous_frame_crc:#010x}"
-            )));
-        }
-        if payload_bytes != actual_payload_bytes {
-            return Err(invalid(format!(
+            ));
+        invalid_if!(payload_bytes != actual_payload_bytes, format!(
                 "wal segment payload bytes mismatch: stored {payload_bytes}, computed {actual_payload_bytes}"
-            )));
-        }
+            ));
         let segment = Self {
             timeline,
             segment_index,
@@ -811,11 +808,10 @@ fn decode_wal_record(
     let header_start = *cursor;
     expect_magic(bytes, cursor, payload_end, WAL_RECORD_MAGIC, "wal record")?;
     let version = take_u16(bytes, cursor, payload_end)?;
-    if version != PRIMARY_REPLICA_ARTIFACT_VERSION {
-        return Err(invalid(format!(
-            "unsupported primary-replica wal record version {version}"
-        )));
-    }
+    invalid_if!(
+        version != PRIMARY_REPLICA_ARTIFACT_VERSION,
+        format!("unsupported primary-replica wal record version {version}")
+    );
     let _flags = take_u16(bytes, cursor, payload_end)?;
     let sequence = take_u64(bytes, cursor, payload_end)?;
     let lsn = take_u64(bytes, cursor, payload_end)?;
@@ -825,23 +821,17 @@ fn decode_wal_record(
     let header_crc = take_u32(bytes, cursor, payload_end)?;
     let computed_header_crc =
         crc32(&bytes[header_start..header_start + WAL_RECORD_HEADER_BYTES - 4]);
-    if header_crc != computed_header_crc {
-        return Err(invalid(format!(
+    invalid_if!(header_crc != computed_header_crc, format!(
             "wal record header checksum mismatch: stored {header_crc:#010x}, computed {computed_header_crc:#010x}"
-        )));
-    }
-    if previous_frame_crc != expected_previous_crc {
-        return Err(invalid(format!(
+        ));
+    invalid_if!(previous_frame_crc != expected_previous_crc, format!(
             "wal record previous crc mismatch: stored {previous_frame_crc:#010x}, expected {expected_previous_crc:#010x}"
-        )));
-    }
+        ));
     let payload = take_bytes(bytes, cursor, payload_end, payload_len)?.to_vec();
     let computed_payload_crc = crc32(&payload);
-    if payload_crc != computed_payload_crc {
-        return Err(invalid(format!(
+    invalid_if!(payload_crc != computed_payload_crc, format!(
             "wal record payload checksum mismatch: stored {payload_crc:#010x}, computed {computed_payload_crc:#010x}"
-        )));
-    }
+        ));
     Ok(PrimaryReplicaWalRecord {
         sequence,
         lsn,

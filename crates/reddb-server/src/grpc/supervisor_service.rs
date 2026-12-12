@@ -33,6 +33,12 @@ pub struct GrpcSupervisorService {
 }
 
 impl GrpcSupervisorService {
+    fn verify_request<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        self.node
+            .verify_inbound_auth(request.metadata())
+            .map_err(Status::permission_denied)
+    }
+
     pub fn new(node: Arc<SupervisorNode>) -> Self {
         Self { node }
     }
@@ -56,11 +62,9 @@ impl RedDbSupervisor for GrpcSupervisorService {
     async fn request_vote(
         &self,
         request: Request<SupervisorVoteRequest>,
-    ) -> Result<Response<SupervisorVoteReply>, Status> {
+    ) -> super::RpcResult<SupervisorVoteReply> {
         self.ensure_running()?;
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+        self.verify_request(&request)?;
         let node = Arc::clone(&self.node);
         let req = request.into_inner();
         let reply = tokio::task::spawn_blocking(move || node.handle_request_vote(req))
@@ -72,11 +76,9 @@ impl RedDbSupervisor for GrpcSupervisorService {
     async fn heartbeat(
         &self,
         request: Request<SupervisorHeartbeatRequest>,
-    ) -> Result<Response<SupervisorHeartbeatReply>, Status> {
+    ) -> super::RpcResult<SupervisorHeartbeatReply> {
         self.ensure_running()?;
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+        self.verify_request(&request)?;
         let node = Arc::clone(&self.node);
         let req = request.into_inner();
         let reply = tokio::task::spawn_blocking(move || node.handle_heartbeat(req))
@@ -88,10 +90,8 @@ impl RedDbSupervisor for GrpcSupervisorService {
     async fn exchange_signals(
         &self,
         request: Request<SupervisorSignalFrame>,
-    ) -> Result<Response<SupervisorSignalReply>, Status> {
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+    ) -> super::RpcResult<SupervisorSignalReply> {
+        self.verify_request(&request)?;
         let reply = self.node.handle_exchange_signals(request.into_inner());
         Ok(Response::new(reply))
     }
@@ -99,11 +99,9 @@ impl RedDbSupervisor for GrpcSupervisorService {
     async fn propose_control_plane_entry(
         &self,
         request: Request<SupervisorControlPlaneProposal>,
-    ) -> Result<Response<SupervisorControlPlaneReply>, Status> {
+    ) -> super::RpcResult<SupervisorControlPlaneReply> {
         self.ensure_running()?;
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+        self.verify_request(&request)?;
         let reply = self
             .node
             .handle_propose_control_plane_entry(request.into_inner())
@@ -114,10 +112,8 @@ impl RedDbSupervisor for GrpcSupervisorService {
     async fn coordinated_switchover(
         &self,
         request: Request<SupervisorSwitchoverRequest>,
-    ) -> Result<Response<SupervisorSwitchoverReply>, Status> {
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+    ) -> super::RpcResult<SupervisorSwitchoverReply> {
+        self.verify_request(&request)?;
         let reply = self
             .node
             .handle_coordinated_switchover(request.into_inner())
@@ -128,20 +124,16 @@ impl RedDbSupervisor for GrpcSupervisorService {
     async fn supervisor_status(
         &self,
         request: Request<SupervisorStatusRequest>,
-    ) -> Result<Response<SupervisorStatusReply>, Status> {
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+    ) -> super::RpcResult<SupervisorStatusReply> {
+        self.verify_request(&request)?;
         Ok(Response::new(self.node.handle_status()))
     }
 
     async fn get_cluster_topology(
         &self,
         request: Request<ClusterTopologyRequest>,
-    ) -> Result<Response<ClusterTopologyReply>, Status> {
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+    ) -> super::RpcResult<ClusterTopologyReply> {
+        self.verify_request(&request)?;
         let Some(coord) = self.node.cluster_coordinator() else {
             return Err(Status::unimplemented(
                 "sharded cluster coordinator not active on this node",
@@ -154,11 +146,9 @@ impl RedDbSupervisor for GrpcSupervisorService {
     async fn forward_query(
         &self,
         request: Request<ClusterForwardRequest>,
-    ) -> Result<Response<ClusterForwardReply>, Status> {
+    ) -> super::RpcResult<ClusterForwardReply> {
         self.ensure_running()?;
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+        self.verify_request(&request)?;
         let Some(coord) = self.node.cluster_coordinator() else {
             return Err(Status::unimplemented(
                 "sharded cluster coordinator not active on this node",
@@ -174,11 +164,9 @@ impl RedDbSupervisor for GrpcSupervisorService {
     async fn forward_bulk_insert(
         &self,
         request: Request<ClusterBulkForwardRequest>,
-    ) -> Result<Response<ClusterBulkForwardReply>, Status> {
+    ) -> super::RpcResult<ClusterBulkForwardReply> {
         self.ensure_running()?;
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+        self.verify_request(&request)?;
         let Some(coord) = self.node.cluster_coordinator() else {
             return Err(Status::unimplemented(
                 "sharded cluster coordinator not active on this node",
@@ -194,11 +182,9 @@ impl RedDbSupervisor for GrpcSupervisorService {
     async fn replicate_range_batch(
         &self,
         request: Request<ClusterRangeBatchRequest>,
-    ) -> Result<Response<ClusterRangeBatchReply>, Status> {
+    ) -> super::RpcResult<ClusterRangeBatchReply> {
         self.ensure_running()?;
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+        self.verify_request(&request)?;
         let Some(coord) = self.node.cluster_coordinator() else {
             return Err(Status::unimplemented(
                 "sharded cluster coordinator not active on this node",
@@ -214,10 +200,8 @@ impl RedDbSupervisor for GrpcSupervisorService {
     async fn replicate_range_ddl(
         &self,
         request: Request<ClusterDdlSyncRequest>,
-    ) -> Result<Response<ClusterDdlSyncReply>, Status> {
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+    ) -> super::RpcResult<ClusterDdlSyncReply> {
+        self.verify_request(&request)?;
         let Some(coord) = self.node.cluster_coordinator() else {
             return Err(Status::unimplemented(
                 "sharded cluster coordinator not active on this node",
@@ -233,11 +217,9 @@ impl RedDbSupervisor for GrpcSupervisorService {
     async fn backfill_range(
         &self,
         request: Request<ClusterBackfillRangeRequest>,
-    ) -> Result<Response<ClusterBackfillRangeReply>, Status> {
+    ) -> super::RpcResult<ClusterBackfillRangeReply> {
         self.ensure_running()?;
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+        self.verify_request(&request)?;
         let Some(coord) = self.node.cluster_coordinator() else {
             return Err(Status::unimplemented(
                 "sharded cluster coordinator not active on this node",
@@ -251,11 +233,9 @@ impl RedDbSupervisor for GrpcSupervisorService {
     async fn store_archive_shard(
         &self,
         request: Request<ClusterArchiveShardStoreRequest>,
-    ) -> Result<Response<ClusterArchiveShardStoreReply>, Status> {
+    ) -> super::RpcResult<ClusterArchiveShardStoreReply> {
         self.ensure_running()?;
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+        self.verify_request(&request)?;
         let Some(coord) = self.node.cluster_coordinator() else {
             return Err(Status::unimplemented(
                 "sharded cluster coordinator not active on this node",
@@ -271,11 +251,9 @@ impl RedDbSupervisor for GrpcSupervisorService {
     async fn fetch_archive_shard(
         &self,
         request: Request<ClusterArchiveShardFetchRequest>,
-    ) -> Result<Response<ClusterArchiveShardFetchReply>, Status> {
+    ) -> super::RpcResult<ClusterArchiveShardFetchReply> {
         self.ensure_running()?;
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+        self.verify_request(&request)?;
         let Some(coord) = self.node.cluster_coordinator() else {
             return Err(Status::unimplemented(
                 "sharded cluster coordinator not active on this node",
@@ -291,11 +269,9 @@ impl RedDbSupervisor for GrpcSupervisorService {
     async fn delete_archive_shard(
         &self,
         request: Request<ClusterArchiveShardDeleteRequest>,
-    ) -> Result<Response<ClusterArchiveShardDeleteReply>, Status> {
+    ) -> super::RpcResult<ClusterArchiveShardDeleteReply> {
         self.ensure_running()?;
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+        self.verify_request(&request)?;
         let Some(coord) = self.node.cluster_coordinator() else {
             return Err(Status::unimplemented(
                 "sharded cluster coordinator not active on this node",
@@ -311,11 +287,9 @@ impl RedDbSupervisor for GrpcSupervisorService {
     async fn export_range_archive(
         &self,
         request: Request<ClusterExportRangeArchiveRequest>,
-    ) -> Result<Response<ClusterExportRangeArchiveReply>, Status> {
+    ) -> super::RpcResult<ClusterExportRangeArchiveReply> {
         self.ensure_running()?;
-        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
-            return Err(Status::permission_denied(err));
-        }
+        self.verify_request(&request)?;
         let Some(coord) = self.node.cluster_coordinator() else {
             return Err(Status::unimplemented(
                 "sharded cluster coordinator not active on this node",

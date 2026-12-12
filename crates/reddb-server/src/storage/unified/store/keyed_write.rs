@@ -7,10 +7,7 @@ impl UnifiedStore {
     /// Execute a boot-time configuration seeding closure (`set_config_tree`,
     /// `heal_critical_keys`, `apply_config_file`) inside a single captured WAL
     /// commit instead of issuing one synchronous WAL fsync per leaf key.
-    pub(crate) fn with_batched_config_seed<T>(
-        &self,
-        f: impl FnOnce() -> T,
-    ) -> Result<T, StoreError> {
+    pub(crate) fn with_batched_config_seed<T>(&self, f: impl FnOnce() -> T) -> StoreResult<T> {
         if self.is_read_only() || Self::deferred_store_wal_capture_active() {
             return Ok(f());
         }
@@ -46,7 +43,7 @@ impl UnifiedStore {
     pub(crate) fn write_system_config_batch(
         &self,
         rows: Vec<(UnifiedEntity, Vec<EntityId>)>,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         assert!(!Self::deferred_store_wal_capture_active());
         let _publication = self.vault_publication_lock.lock();
         let path = self
@@ -120,7 +117,7 @@ impl UnifiedStore {
         mut entity: UnifiedEntity,
         metadata: Option<Metadata>,
         previous: Option<EntityId>,
-    ) -> Result<EntityId, StoreError> {
+    ) -> StoreResult<EntityId> {
         assert!(
             !Self::deferred_store_wal_capture_active(),
             "keyed writes cannot nest WAL captures"

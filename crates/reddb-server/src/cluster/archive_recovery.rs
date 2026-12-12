@@ -93,20 +93,11 @@ pub struct RestoredArchiveReplica {
 }
 
 impl RestoredArchiveReplica {
-    pub fn archive_id(&self) -> &str {
-        &self.archive_id
-    }
-
-    pub fn seed_bytes(&self) -> &[u8] {
-        &self.seed_bytes
-    }
-
-    pub fn checksum(&self) -> u32 {
-        self.checksum
-    }
-
-    pub fn covered_watermark(&self) -> CommitWatermark {
-        self.covered_watermark
+    accessors! {
+        archive_id: &str,
+        seed_bytes: &[u8],
+        checksum: u32,
+        covered_watermark: CommitWatermark,
     }
 }
 
@@ -206,19 +197,23 @@ impl ArchiveRecoveryOutcome {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ArchiveRecoveryError {
     /// Ownership recovery was attempted without first attaching a restored seed.
+    #[error("archive recovery requires an explicit restore step")]
     RestoreRequired,
     /// The compressed archive payload could not be decompressed.
+    #[error("archive restore failed: {0}")]
     RestoreFailed(String),
     /// The restored bytes do not match the archive manifest checksum.
+    #[error("archive {archive_id} checksum mismatch: expected {expected:#010x}, computed {computed:#010x}")]
     ChecksumMismatch {
         archive_id: String,
         expected: u32,
         computed: u32,
     },
     /// The restored seed belongs to a different range than the recovery request.
+    #[error("restored archive covers {restored_collection}/{restored_range_id}, expected {expected_collection}/{expected_range_id}")]
     RestoredRangeMismatch {
         expected_collection: CollectionId,
         expected_range_id: RangeId,
@@ -227,55 +222,19 @@ pub enum ArchiveRecoveryError {
     },
     /// The restored archive is behind the latest committed watermark and the
     /// request did not opt into forced RPO evidence.
+    #[error(
+        "restored archive covers watermark term {} lsn {}, latest committed watermark is term {} lsn {}; forced recovery would skip {skipped_lsn} LSNs",
+        restored_watermark.term, restored_watermark.lsn, latest_commit_watermark.term, latest_commit_watermark.lsn
+    )]
     WatermarkGap {
         restored_watermark: CommitWatermark,
         latest_commit_watermark: CommitWatermark,
         skipped_lsn: u64,
     },
     /// The underlying forced ownership transition was denied or failed.
+    #[error("{0}")]
     ForcedOwnership(ForcedTransitionAudit),
 }
-
-impl std::fmt::Display for ArchiveRecoveryError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::RestoreRequired => write!(f, "archive recovery requires an explicit restore step"),
-            Self::RestoreFailed(err) => write!(f, "archive restore failed: {err}"),
-            Self::ChecksumMismatch {
-                archive_id,
-                expected,
-                computed,
-            } => write!(
-                f,
-                "archive {archive_id} checksum mismatch: expected {expected:#010x}, computed {computed:#010x}"
-            ),
-            Self::RestoredRangeMismatch {
-                expected_collection,
-                expected_range_id,
-                restored_collection,
-                restored_range_id,
-            } => write!(
-                f,
-                "restored archive covers {restored_collection}/{restored_range_id}, expected {expected_collection}/{expected_range_id}"
-            ),
-            Self::WatermarkGap {
-                restored_watermark,
-                latest_commit_watermark,
-                skipped_lsn,
-            } => write!(
-                f,
-                "restored archive covers watermark term {} lsn {}, latest committed watermark is term {} lsn {}; forced recovery would skip {skipped_lsn} LSNs",
-                restored_watermark.term,
-                restored_watermark.lsn,
-                latest_commit_watermark.term,
-                latest_commit_watermark.lsn,
-            ),
-            Self::ForcedOwnership(audit) => write!(f, "{audit}"),
-        }
-    }
-}
-
-impl std::error::Error for ArchiveRecoveryError {}
 
 /// Recover a range from a validated archive seed and move ownership to `target`.
 ///

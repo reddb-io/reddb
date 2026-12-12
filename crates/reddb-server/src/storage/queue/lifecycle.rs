@@ -37,22 +37,13 @@ pub(crate) type DlqTarget = String;
 pub(crate) use super::deque::QueueSide;
 
 /// Errors surfaced by `QueueStore`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum QueueStoreError {
+    #[error("unknown delivery {0}")]
     UnknownDelivery(DeliveryId),
+    #[error("unknown queue {0}")]
     UnknownQueue(QueueId),
 }
-
-impl std::fmt::Display for QueueStoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnknownDelivery(id) => write!(f, "unknown delivery {id}"),
-            Self::UnknownQueue(q) => write!(f, "unknown queue {q}"),
-        }
-    }
-}
-
-impl std::error::Error for QueueStoreError {}
 
 pub(crate) type Result<T> = std::result::Result<T, QueueStoreError>;
 

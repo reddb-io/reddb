@@ -88,24 +88,12 @@ pub struct ResolvedTarget {
 }
 
 impl ResolvedTarget {
-    pub fn collection(&self) -> &CollectionId {
-        &self.collection
-    }
-
-    pub fn key(&self) -> &[u8] {
-        &self.key
-    }
-
-    pub fn range_id(&self) -> RangeId {
-        self.range_id
-    }
-
-    pub fn owner(&self) -> &NodeIdentity {
-        &self.owner
-    }
-
-    pub fn epoch(&self) -> OwnershipEpoch {
-        self.epoch
+    accessors! {
+        collection: &CollectionId,
+        key: &[u8],
+        range_id: RangeId,
+        owner: &NodeIdentity,
+        epoch: OwnershipEpoch,
     }
 }
 
@@ -120,16 +108,10 @@ pub struct RangeParticipant {
 }
 
 impl RangeParticipant {
-    pub fn collection(&self) -> &CollectionId {
-        &self.collection
-    }
-
-    pub fn range_id(&self) -> RangeId {
-        self.range_id
-    }
-
-    pub fn epoch(&self) -> OwnershipEpoch {
-        self.epoch
+    accessors! {
+        collection: &CollectionId,
+        range_id: RangeId,
+        epoch: OwnershipEpoch,
     }
 }
 
@@ -370,16 +352,10 @@ impl ReadFanoutBudget {
         }
     }
 
-    pub fn max_owners(&self) -> usize {
-        self.max_owners
-    }
-
-    pub fn max_ranges(&self) -> usize {
-        self.max_ranges
-    }
-
-    pub fn max_targets(&self) -> usize {
-        self.max_targets
+    accessors! {
+        max_owners: usize,
+        max_ranges: usize,
+        max_targets: usize,
     }
 }
 
@@ -403,20 +379,11 @@ pub struct ReadFanoutTrace {
 }
 
 impl ReadFanoutTrace {
-    pub fn target_count(&self) -> usize {
-        self.target_count
-    }
-
-    pub fn owner_count(&self) -> usize {
-        self.owner_count
-    }
-
-    pub fn range_count(&self) -> usize {
-        self.range_count
-    }
-
-    pub fn partial_allowed(&self) -> bool {
-        self.partial_allowed
+    accessors! {
+        target_count: usize,
+        owner_count: usize,
+        range_count: usize,
+        partial_allowed: bool,
     }
 }
 
@@ -607,11 +574,13 @@ impl ConsistentReadPlan {
 }
 
 /// Why a consistent cross-range read could not be planned.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConsistentReadReject {
     /// The read named no targets.
+    #[error("consistent read names no targets")]
     Empty,
     /// A targeted key resolves to no range of its collection.
+    #[error("no range of collection {collection} covers key {} — re-resolve routing", DisplayKey(key))]
     Unroutable {
         collection: CollectionId,
         key: Vec<u8>,
@@ -619,40 +588,16 @@ pub enum ConsistentReadReject {
     /// No safe snapshot was supplied. A cross-range read cannot be served
     /// consistently without a global watermark, so the request fails clearly
     /// rather than silently degrading to a best-effort fanout.
+    #[error("consistent cross-range read requires a global safe snapshot/watermark, none supplied")]
     NoSafeSnapshot,
     /// The supplied snapshot does not cover a targeted range, so the read cannot
     /// be pinned to a single safe point across all of its ranges.
+    #[error("safe snapshot does not cover {collection}/{range_id}; cannot serve a consistent read")]
     WatermarkGap {
         collection: CollectionId,
         range_id: RangeId,
     },
 }
-
-impl std::fmt::Display for ConsistentReadReject {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty => write!(f, "consistent read names no targets"),
-            Self::Unroutable { collection, key } => write!(
-                f,
-                "no range of collection {collection} covers key {} — re-resolve routing",
-                DisplayKey(key)
-            ),
-            Self::NoSafeSnapshot => write!(
-                f,
-                "consistent cross-range read requires a global safe snapshot/watermark, none supplied"
-            ),
-            Self::WatermarkGap {
-                collection,
-                range_id,
-            } => write!(
-                f,
-                "safe snapshot does not cover {collection}/{range_id}; cannot serve a consistent read"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ConsistentReadReject {}
 
 /// Hex-ish key rendering for error messages — keys are arbitrary bytes.
 struct DisplayKey<'a>(&'a [u8]);

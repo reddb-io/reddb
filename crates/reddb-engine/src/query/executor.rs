@@ -274,36 +274,27 @@ pub trait QueryExecutor {
 }
 
 /// Query execution error
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum QueryError {
     /// Table not found
+    #[error("Table not found: {0}")]
     TableNotFound(String),
     /// Column not found
+    #[error("Column not found: {0}")]
     ColumnNotFound(String),
     /// Invalid filter
+    #[error("Invalid filter: {0}")]
     InvalidFilter(String),
     /// Type mismatch
+    #[error("Type mismatch: {0}")]
     TypeMismatch(String),
     /// Storage error
+    #[error("Storage error: {0}")]
     StorageError(String),
     /// Query timeout
+    #[error("Query timeout")]
     Timeout,
 }
-
-impl std::fmt::Display for QueryError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            QueryError::TableNotFound(t) => write!(f, "Table not found: {}", t),
-            QueryError::ColumnNotFound(c) => write!(f, "Column not found: {}", c),
-            QueryError::InvalidFilter(msg) => write!(f, "Invalid filter: {}", msg),
-            QueryError::TypeMismatch(msg) => write!(f, "Type mismatch: {}", msg),
-            QueryError::StorageError(msg) => write!(f, "Storage error: {}", msg),
-            QueryError::Timeout => write!(f, "Query timeout"),
-        }
-    }
-}
-
-impl std::error::Error for QueryError {}
 
 /// In-memory query executor for testing and simple use cases
 pub struct MemoryExecutor {

@@ -230,24 +230,15 @@ impl QueueStore {
 }
 
 /// Queue errors
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum QueueError {
     /// Queue is at maximum capacity
+    #[error("queue is full")]
     Full,
     /// Message not found
+    #[error("message {0} not found")]
     NotFound(u64),
 }
-
-impl std::fmt::Display for QueueError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Full => write!(f, "queue is full"),
-            Self::NotFound(seq) => write!(f, "message {} not found", seq),
-        }
-    }
-}
-
-impl std::error::Error for QueueError {}
 
 #[cfg(test)]
 mod tests {

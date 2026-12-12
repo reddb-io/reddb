@@ -524,9 +524,7 @@ impl RedDBRuntime {
         if self.search_collection_visible(collection) {
             Ok(())
         } else {
-            Err(RedDBError::Query(format!(
-                "permission denied: system collection `{collection}` is not searchable by this caller"
-            )))
+            Err(query_error!("permission denied: system collection `{collection}` is not searchable by this caller"))
         }
     }
 
@@ -596,29 +594,26 @@ impl RedDBRuntime {
             })
             .collect();
 
-        if vectors.is_empty() {
-            return Err(RedDBError::Query(format!(
-                "collection '{collection}' does not contain vector entities"
-            )));
-        }
+        reject_query_if!(
+            vectors.is_empty(),
+            "collection '{collection}' does not contain vector entities"
+        );
 
         let dimension = vectors[0].1.len();
-        if vector.len() != dimension {
-            return Err(RedDBError::Query(format!(
-                "query vector dimension mismatch: expected {dimension}, got {}",
-                vector.len()
-            )));
-        }
+        reject_query_if!(
+            vector.len() != dimension,
+            "query vector dimension mismatch: expected {dimension}, got {}",
+            vector.len()
+        );
 
         let consistent: Vec<(u64, Vec<f32>)> = vectors
             .into_iter()
             .filter(|(_, item)| item.len() == dimension)
             .collect();
-        if consistent.is_empty() {
-            return Err(RedDBError::Query(format!(
-                "collection '{collection}' does not contain consistent vector dimensions"
-            )));
-        }
+        reject_query_if!(
+            consistent.is_empty(),
+            "collection '{collection}' does not contain consistent vector dimensions"
+        );
 
         let probes = n_probes.unwrap_or_else(|| (n_lists.max(1) / 10).max(1));
         let mut ivf = IvfIndex::new(IvfConfig::new(dimension, n_lists.max(1)).with_probes(probes));
@@ -664,11 +659,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<DslQueryResult> {
         let started = std::time::Instant::now();
         let query = query.trim().to_string();
-        if query.is_empty() {
-            return Err(RedDBError::Query(
-                "field 'query' cannot be empty".to_string(),
-            ));
-        }
+        reject_query_if!(query.is_empty(), "field 'query' cannot be empty");
 
         let collection_scope = self.search_scope(collections);
         let allowed_collections: Option<BTreeSet<String>> =
@@ -772,16 +763,8 @@ impl RedDBRuntime {
         let index = index.trim().to_string();
         let value = value.trim().to_string();
 
-        if index.is_empty() {
-            return Err(RedDBError::Query(
-                "field 'index' cannot be empty".to_string(),
-            ));
-        }
-        if value.is_empty() {
-            return Err(RedDBError::Query(
-                "field 'value' cannot be empty".to_string(),
-            ));
-        }
+        reject_query_if!(index.is_empty(), "field 'index' cannot be empty");
+        reject_query_if!(value.is_empty(), "field 'value' cannot be empty");
 
         let collection_scope = self.search_scope(collections.clone());
         let allowed_collections: Option<BTreeSet<String>> =
@@ -1032,11 +1015,7 @@ impl RedDBRuntime {
         let do_reindex = input.reindex.unwrap_or(true);
         let min_score = input.min_score.unwrap_or(0.0).max(0.0);
         let query = input.query.trim().to_string();
-        if query.is_empty() {
-            return Err(RedDBError::Query(
-                "field 'query' cannot be empty".to_string(),
-            ));
-        }
+        reject_query_if!(query.is_empty(), "field 'query' cannot be empty");
 
         // Phase 3 PG parity: RLS + tenancy gate the search corpus.
         // `gate_entity(collection, entity)` applies:
@@ -1429,11 +1408,7 @@ impl RedDBRuntime {
     /// on tenant-derived content, secrets are redacted before reaching
     /// the LLM, and the rendered messages can be peeled per provider
     /// tier downstream when richer drivers land.
-    pub fn execute_ask(
-        &self,
-        raw_query: &str,
-        ask: &reddb_rql::ast::AskQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_ask(&self, raw_query: &str, ask: &reddb_rql::ast::AskQuery) -> CommandResult {
         self.execute_ask_with_options(raw_query, ask, None, None)
     }
 
@@ -1442,7 +1417,7 @@ impl RedDBRuntime {
         raw_query: &str,
         ask: &reddb_rql::ast::AskQuery,
         emit: &mut dyn FnMut(crate::runtime::ai::sse_frame_encoder::Frame) -> RedDBResult<()>,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         self.execute_ask_with_options(raw_query, ask, None, Some(emit))
     }
 
@@ -1454,29 +1429,26 @@ impl RedDBRuntime {
         stream_emit: Option<
             &mut dyn FnMut(crate::runtime::ai::sse_frame_encoder::Frame) -> RedDBResult<()>,
         >,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let Some(token) = &ask.thread else {
             return self.execute_ask_turn(raw_query, ask, &ask.question, credential, stream_emit);
         };
-        if ask.plan_only || ask.explain || ask.stream {
-            return Err(RedDBError::Query(
-                "ASK THREAD requires a completed non-streaming turn".into(),
-            ));
-        }
+        reject_query_if!(
+            ask.plan_only || ask.explain || ask.stream,
+            "ASK THREAD requires a completed non-streaming turn"
+        );
         let scope = self.ai_scope();
-        if scope.auth_principal.is_none()
-            && (self
-                .inner
-                .auth_store
-                .read()
-                .as_ref()
-                .is_some_and(|store| store.is_enabled())
-                || self.oauth_validator().is_some())
-        {
-            return Err(RedDBError::Query(
-                "permission denied: ASK conversation requires an authenticated principal".into(),
-            ));
-        }
+        reject_query_if!(
+            scope.auth_principal.is_none()
+                && (self
+                    .inner
+                    .auth_store
+                    .read()
+                    .as_ref()
+                    .is_some_and(|store| store.is_enabled())
+                    || self.oauth_validator().is_some()),
+            "permission denied: ASK conversation requires an authenticated principal"
+        );
         let history = self.inner.ask_threads.open(token, &scope, &ask.question)?;
         let question = history.prompt(&ask.question);
         let mut result =
@@ -1498,7 +1470,7 @@ impl RedDBRuntime {
         mut stream_emit: Option<
             &mut dyn FnMut(crate::runtime::ai::sse_frame_encoder::Frame) -> RedDBResult<()>,
         >,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         use crate::ai::parse_provider;
 
         // ADR 0068 / #1751: `ASK ... PLAN` returns the typed plan (routed
@@ -2345,7 +2317,7 @@ impl RedDBRuntime {
         synth_model: &str,
         settings: &crate::runtime::ai::cost_guard::Settings,
         transport: crate::runtime::ai::transport::AiTransport,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let executed = self.execute_planner_candidate(scope, candidate_rql, candidate_params)?;
         let (sources_flat_json, source_urns, source_payloads) =
             planner_sources_from_result(&executed.result);
@@ -2560,7 +2532,7 @@ impl RedDBRuntime {
         scope: &crate::runtime::statement_frame::EffectiveScope,
         candidate_rql: &str,
         candidate_params: &[crate::json::Value],
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let call = crate::runtime::agent_tools::RedToolCall::Query {
             rql: candidate_rql.to_string(),
             params: candidate_params.to_vec(),
@@ -2739,7 +2711,7 @@ impl RedDBRuntime {
         raw_query: &str,
         scope: &crate::runtime::statement_frame::EffectiveScope,
         route: &crate::runtime::ai::ask_planner::PlannedRoute,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         use crate::runtime::ai::ask_planner::PlanRouting;
 
         let plan = &route.plan;
@@ -2812,7 +2784,7 @@ impl RedDBRuntime {
         plan: &crate::runtime::ai::ask_planner::AskPlan,
         statement_type: &str,
         candidate_rql: &str,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let answer = format!(
             "This question maps to a mutating `{statement_type}` statement, which ASK never \
              executes. No query was run."
@@ -2855,7 +2827,7 @@ impl RedDBRuntime {
         plan: &crate::runtime::ai::ask_planner::AskPlan,
         answer: &str,
         suggestion: &[crate::runtime::ai::ask_planner::SuggestedStatement],
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let answer = if answer.is_empty() {
             "Here is how you could approach this. The suggested statements below are advisory \
              and are not executed."
@@ -2923,7 +2895,7 @@ impl RedDBRuntime {
         raw_query: &str,
         scope: &crate::runtime::statement_frame::EffectiveScope,
         ask: &reddb_rql::ast::AskQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let answer = "No matching sources were found for this question, even after expanding \
                       retrieval. ASK does not answer without grounding, so no answer was \
                       generated."
@@ -2960,7 +2932,7 @@ impl RedDBRuntime {
         ask: &reddb_rql::ast::AskQuery,
         budget: &crate::runtime::ai::ask_planner::PlanBudget,
         exhausted: &crate::runtime::ai::ask_planner::BudgetExhausted,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let reserved_final_step = exhausted.executed_steps < exhausted.max_steps;
         let warning = if reserved_final_step {
             format!(
@@ -3070,7 +3042,7 @@ impl RedDBRuntime {
         full_prompt: &str,
         source_urns: &[String],
         settings: &crate::runtime::ai::cost_guard::Settings,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let (default_provider, default_model) = crate::ai::resolve_defaults_from_runtime(self)?;
         let provider_names =
             self.ask_provider_failover_names(ask.provider.as_deref(), &default_provider)?;
@@ -3528,11 +3500,10 @@ impl RedDBRuntime {
             self.apply_ask_cache_put_payload(payload)?;
             return Ok(crate::json!({"ok": true, "command": command}));
         }
-        if command != "ask.side_effects.v1" {
-            return Err(RedDBError::Query(format!(
-                "unsupported primary-sync command: {command}"
-            )));
-        }
+        reject_query_if!(
+            command != "ask.side_effects.v1",
+            "unsupported primary-sync command: {command}"
+        );
 
         if let Some(usage) = payload.get("usage") {
             let tenant_key = payload
@@ -3552,8 +3523,8 @@ impl RedDBRuntime {
 
         if let Some(audit_row) = payload.get("audit_row") {
             let Some(row) = audit_row.as_object() else {
-                return Err(RedDBError::Query(
-                    "ask.side_effects.v1 audit_row must be an object".to_string(),
+                return Err(query_error!(
+                    "ask.side_effects.v1 audit_row must be an object"
                 ));
             };
             self.insert_ask_audit_json_row(row.clone())?;
@@ -3722,12 +3693,11 @@ impl RedDBRuntime {
         let endpoint = self.ask_primary_sync_endpoint().ok_or_else(|| {
             RedDBError::Internal("ASK primary-sync requested outside replica role".to_string())
         })?;
-        let payload_json = crate::json::to_string(&payload)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let payload_json = crate::json::to_string(&payload).map_err(RedDBError::internal)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         runtime.block_on(async move {
             use crate::grpc::proto::red_db_client::RedDbClient;
             use crate::grpc::proto::JsonPayloadRequest;

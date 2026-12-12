@@ -278,41 +278,22 @@ pub struct AuthzContext<'a> {
 }
 
 /// Privilege-check error.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum AuthzError {
     /// Action denied by the privilege engine.
+    #[error(
+        "permission denied: principal={principal} action={a} resource={r:?}",
+        a = action.as_str(), r = resource
+    )]
     PermissionDenied {
         action: Action,
         resource: Resource,
         principal: String,
     },
     /// Tenant mismatch — request tenant does not match grant tenant.
+    #[error("cross-tenant denied: principal={principal} action={a}", a = action.as_str())]
     CrossTenantDenied { action: Action, principal: String },
 }
-
-impl std::fmt::Display for AuthzError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AuthzError::PermissionDenied {
-                action,
-                resource,
-                principal,
-            } => write!(
-                f,
-                "permission denied: principal={principal} action={a} resource={r:?}",
-                a = action.as_str(),
-                r = resource
-            ),
-            AuthzError::CrossTenantDenied { action, principal } => write!(
-                f,
-                "cross-tenant denied: principal={principal} action={a}",
-                a = action.as_str()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for AuthzError {}
 
 /// Inputs to `check_grant`. Decoupled from `AuthStore` so unit tests
 /// can construct fixtures without booting a vault.

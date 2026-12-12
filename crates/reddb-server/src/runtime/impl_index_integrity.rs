@@ -26,17 +26,15 @@ impl RedDBRuntime {
         let manager = store
             .get_collection(collection)
             .ok_or_else(|| RedDBError::NotFound(collection.into()))?;
-        if !store.is_paged()
-            || store.config().resident_memory_bytes_max.is_none()
-            || indexes.iter().any(|index| {
-                !matches!(index.method, IndexMethodKind::Hash | IndexMethodKind::BTree)
-            })
-        {
-            return Err(RedDBError::InvalidOperation(
-                "persisted index verification requires disk-resident paged HASH/BTREE indexes"
-                    .into(),
-            ));
-        }
+        reject_if!(
+            !store.is_paged()
+                || store.config().resident_memory_bytes_max.is_none()
+                || indexes.iter().any(|index| {
+                    !matches!(index.method, IndexMethodKind::Hash | IndexMethodKind::BTree)
+                }),
+            InvalidOperation,
+            "persisted index verification requires disk-resident paged HASH/BTREE indexes"
+        );
         let (_scratch, limit_bytes) = self.reserve_index_scan(&manager)?;
         let mut findings = Vec::new();
         for index in indexes {

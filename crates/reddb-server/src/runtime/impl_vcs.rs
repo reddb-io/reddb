@@ -313,11 +313,11 @@ fn commit_snapshot_from_row(row: &RowData) -> RedDBResult<Snapshot> {
                     ));
                 }
             };
-            if pending == XID_NONE || pending >= xid {
-                return Err(RedDBError::Internal(
-                    "vcs: commit snapshot exclusion outside its horizon".to_string(),
-                ));
-            }
+            reject_if!(
+                pending == XID_NONE || pending >= xid,
+                Internal,
+                "vcs: commit snapshot exclusion outside its horizon"
+            );
             in_progress.insert(pending);
         }
     }
@@ -587,11 +587,11 @@ fn ancestor_set(
             }
         }
         steps += 1;
-        if steps >= max_steps && !stack.is_empty() {
-            return Err(RedDBError::InvalidOperation(
-                "vcs: ancestry exceeds traversal budget".into(),
-            ));
-        }
+        reject_if!(
+            steps >= max_steps && !stack.is_empty(),
+            InvalidOperation,
+            "vcs: ancestry exceeds traversal budget"
+        );
     }
     Ok(visited)
 }
@@ -780,11 +780,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn vcs_reject_destructive_ddl(&self, collection: &str) -> RedDBResult<()> {
-        if self.vcs_is_versioned(collection)? {
-            return Err(RedDBError::InvalidOperation(format!(
-                "cannot physically drop or truncate versioned collection '{collection}'; use versioned deletes or QUEUE PURGE"
-            )));
-        }
+        reject_if!(self.vcs_is_versioned(collection)?, InvalidOperation, "cannot physically drop or truncate versioned collection '{collection}'; use versioned deletes or QUEUE PURGE");
         Ok(())
     }
 
@@ -843,11 +839,11 @@ impl RedDBRuntime {
             .map(|(b, _)| b.clone())
             .unwrap_or_else(|| vc::DEFAULT_BRANCH_REF.to_string());
 
-        if !branch_ref.starts_with(vc::BRANCH_REF_PREFIX) {
-            return Err(RedDBError::InvalidOperation(
-                "cannot commit a detached or tag checkout".into(),
-            ));
-        }
+        reject_if!(
+            !branch_ref.starts_with(vc::BRANCH_REF_PREFIX),
+            InvalidOperation,
+            "cannot commit a detached or tag checkout"
+        );
         let parent_hash = load_ref(&store, &branch_ref)?
             .map(|reference| reference.target)
             .or_else(|| workset.as_ref().and_then(|(_, base)| base.clone()));
@@ -944,16 +940,12 @@ impl RedDBRuntime {
         let full = normalize_branch_name(name);
         let existing = load_ref(&store, &full)?
             .ok_or_else(|| RedDBError::NotFound(format!("branch `{full}` does not exist")))?;
-        if existing.protected {
-            return Err(RedDBError::ReadOnly(format!(
-                "branch `{full}` is protected"
-            )));
-        }
-        if full == vc::DEFAULT_BRANCH_REF {
-            return Err(RedDBError::InvalidOperation(
-                "cannot delete the default branch".into(),
-            ));
-        }
+        reject_if!(existing.protected, ReadOnly, "branch `{full}` is protected");
+        reject_if!(
+            full == vc::DEFAULT_BRANCH_REF,
+            InvalidOperation,
+            "cannot delete the default branch"
+        );
         let mut publication = crate::storage::unified::store::RowPublication::default();
         if let Some((id, _)) = load_ref_entity(&store, &full)? {
             publication.deletes.push((vc::REFS.into(), id));
@@ -989,9 +981,7 @@ impl RedDBRuntime {
         let full = normalize_tag_name(name);
         let existing = load_ref(&store, &full)?
             .ok_or_else(|| RedDBError::NotFound(format!("tag `{full}` does not exist")))?;
-        if existing.protected {
-            return Err(RedDBError::ReadOnly(format!("tag `{full}` is protected")));
-        }
+        reject_if!(existing.protected, ReadOnly, "tag `{full}` is protected");
         delete_ref(&store, &full)?;
         Ok(())
     }
@@ -1003,16 +993,14 @@ impl RedDBRuntime {
     pub fn vcs_checkout(&self, input: CheckoutInput) -> RedDBResult<Ref> {
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
-        if self
-            .inner
-            .transaction_state
-            .context(input.connection_id)
-            .is_some()
-        {
-            return Err(RedDBError::InvalidOperation(
-                "cannot checkout during an active transaction".into(),
-            ));
-        }
+        reject_if!(
+            self.inner
+                .transaction_state
+                .context(input.connection_id)
+                .is_some(),
+            InvalidOperation,
+            "cannot checkout during an active transaction"
+        );
         if !input.force {
             ensure_no_pending_merge(&store, input.connection_id)?;
         }
@@ -1154,11 +1142,11 @@ impl RedDBRuntime {
             });
         }
 
-        if !head_branch.starts_with(vc::BRANCH_REF_PREFIX) {
-            return Err(RedDBError::InvalidOperation(
-                "cannot merge into a detached or tag checkout".into(),
-            ));
-        }
+        reject_if!(
+            !head_branch.starts_with(vc::BRANCH_REF_PREFIX),
+            InvalidOperation,
+            "cannot merge into a detached or tag checkout"
+        );
         branches::ensure_entity_history_supported(self)?;
         branches::ensure_clean(self, input.connection_id, &head_hash)?;
         let lca = RedDBRuntime::vcs_lca(self, &head_hash, &from_hash)?.ok_or_else(|| {
@@ -1327,11 +1315,11 @@ impl RedDBRuntime {
         }
         let parent_hash = src_commit.parents[0].clone();
 
-        if src_commit.parents.len() != 1 {
-            return Err(RedDBError::InvalidOperation(
-                "cannot revert a merge commit without selecting a parent".into(),
-            ));
-        }
+        reject_if!(
+            src_commit.parents.len() != 1,
+            InvalidOperation,
+            "cannot revert a merge commit without selecting a parent"
+        );
         merge_data::apply_delta(
             self,
             connection_id,
@@ -1356,16 +1344,16 @@ impl RedDBRuntime {
             .map(|(b, _)| b)
             .unwrap_or_else(|| vc::DEFAULT_BRANCH_REF.to_string());
 
-        if !branch.starts_with(vc::BRANCH_REF_PREFIX) {
-            return Err(RedDBError::InvalidOperation(
-                "reset requires a branch".into(),
-            ));
-        }
-        if self.snapshot_manager().oldest_active_xid().is_some() {
-            return Err(RedDBError::InvalidOperation(
-                "finish active transactions before reset".into(),
-            ));
-        }
+        reject_if!(
+            !branch.starts_with(vc::BRANCH_REF_PREFIX),
+            InvalidOperation,
+            "reset requires a branch"
+        );
+        reject_if!(
+            self.snapshot_manager().oldest_active_xid().is_some(),
+            InvalidOperation,
+            "finish active transactions before reset"
+        );
         // Soft and Mixed retain working data; Hard installs the target view.
         match input.mode {
             ResetMode::Soft | ResetMode::Mixed => {
@@ -1577,11 +1565,11 @@ impl RedDBRuntime {
         };
         let connection = crate::runtime::impl_core::current_connection_id();
         let active_state = load_workset_state(&store, connection)?.and_then(|(_, _, state)| state);
-        if active_state != row_text(&row, "merge_state_id") {
-            return Err(RedDBError::InvalidOperation(
-                "conflict belongs to another pending merge".into(),
-            ));
-        }
+        reject_if!(
+            active_state != row_text(&row, "merge_state_id"),
+            InvalidOperation,
+            "conflict belongs to another pending merge"
+        );
         let mut fields: HashMap<_, _> = row
             .iter_fields()
             .map(|(name, value)| (name.into(), value.clone()))
@@ -1674,33 +1662,32 @@ impl RedDBRuntime {
                 })
             })
             .transpose()?;
-        if self.snapshot_manager().oldest_active_xid().is_some() {
-            return Err(RedDBError::InvalidOperation(
-                "finish active transactions before changing version history".into(),
-            ));
-        }
-        if !enabled
-            && self
-                .db()
-                .collection_contract(collection)
-                .is_some_and(|contract| {
-                    matches!(
-                        contract.declared_model,
-                        crate::catalog::CollectionModel::Hll
-                            | crate::catalog::CollectionModel::Sketch
-                            | crate::catalog::CollectionModel::Filter
-                    )
-                })
-        {
-            return Err(RedDBError::InvalidOperation(
-                "export probabilistic state before discarding its version history".into(),
-            ));
-        }
-        if !enabled && list_refs_by_prefix(&store, Some(vc::BRANCH_REF_PREFIX))?.len() > 1 {
-            return Err(RedDBError::InvalidOperation(
-                "cannot disable history while branches share versions".into(),
-            ));
-        }
+        reject_if!(
+            self.snapshot_manager().oldest_active_xid().is_some(),
+            InvalidOperation,
+            "finish active transactions before changing version history"
+        );
+        reject_if!(
+            !enabled
+                && self
+                    .db()
+                    .collection_contract(collection)
+                    .is_some_and(|contract| {
+                        matches!(
+                            contract.declared_model,
+                            crate::catalog::CollectionModel::Hll
+                                | crate::catalog::CollectionModel::Sketch
+                                | crate::catalog::CollectionModel::Filter
+                        )
+                    }),
+            InvalidOperation,
+            "export probabilistic state before discarding its version history"
+        );
+        reject_if!(
+            !enabled && list_refs_by_prefix(&store, Some(vc::BRANCH_REF_PREFIX))?.len() > 1,
+            InvalidOperation,
+            "cannot disable history while branches share versions"
+        );
         if enabled && store.format_version() < reddb_file::native_store::STORE_VERSION_V14 {
             let previous_format = store.format_version();
             store.set_format_version(reddb_file::native_store::STORE_VERSION_V14);
@@ -1736,9 +1723,7 @@ impl RedDBRuntime {
                     });
                     !shared
                 })?;
-                if shared {
-                    return Err(RedDBError::InvalidOperation("cannot discard branch provenance; export the selected branch to an unversioned collection".into()));
-                }
+                reject_if!(shared, InvalidOperation, "cannot discard branch provenance; export the selected branch to an unversioned collection");
             }
             let mut ids = Vec::new();
             manager.try_for_each_entity(usize::MAX, |entity| {

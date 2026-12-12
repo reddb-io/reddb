@@ -169,35 +169,21 @@ impl ForcedTransitionRequest {
         }
     }
 
-    /// Attach the administrative capability authorising the force.
-    pub fn with_capability(mut self, capability: ForceTransitionCapability) -> Self {
-        self.capability = Some(capability);
-        self
+    builder_methods! {
+        /// Attach the administrative capability authorising the force.
+        with_capability(capability: ForceTransitionCapability) => capability = Some(capability);
+        /// Attach the operator's explicit justification.
+        with_reason(reason: OperatorReason) => reason = Some(reason);
+        /// Set the replica set the forced new owner will carry. Defaults to empty — in
+        /// a disaster the operator often installs a sole survivor with no replicas.
+        with_replicas(replicas: impl IntoIterator<Item = NodeIdentity>) =>
+            new_replicas = replicas.into_iter().collect();
     }
 
-    /// Attach the operator's explicit justification.
-    pub fn with_reason(mut self, reason: OperatorReason) -> Self {
-        self.reason = Some(reason);
-        self
-    }
-
-    /// Set the replica set the forced new owner will carry. Defaults to empty — in
-    /// a disaster the operator often installs a sole survivor with no replicas.
-    pub fn with_replicas(mut self, replicas: impl IntoIterator<Item = NodeIdentity>) -> Self {
-        self.new_replicas = replicas.into_iter().collect();
-        self
-    }
-
-    pub fn collection(&self) -> &CollectionId {
-        &self.collection
-    }
-
-    pub fn range_id(&self) -> RangeId {
-        self.range_id
-    }
-
-    pub fn target(&self) -> &NodeIdentity {
-        &self.target
+    accessors! {
+        collection: &CollectionId,
+        range_id: RangeId,
+        target: &NodeIdentity,
     }
 }
 

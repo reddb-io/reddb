@@ -185,16 +185,10 @@ impl LogPipeline {
         self
     }
 
-    pub fn hypertables(&self) -> &HypertableRegistry {
-        &self.hypertables
-    }
-
-    pub fn retention(&self) -> &RetentionRegistry {
-        &self.retention
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
+    accessors! {
+        hypertables: &HypertableRegistry,
+        retention: &RetentionRegistry,
+        name: &str,
     }
 
     /// Ingest one line. Returns the chunk it landed in (useful for

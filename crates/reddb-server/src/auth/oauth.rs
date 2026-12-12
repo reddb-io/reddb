@@ -154,77 +154,54 @@ pub struct OAuthIdentity {
     pub expires_at_unix_secs: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum OAuthError {
+    #[error("OAuth disabled on this listener")]
     Disabled,
     /// No Bearer token in the Authorization header.
+    #[error("no Bearer token")]
     MissingToken,
     /// Header or claim structure was malformed.
+    #[error("malformed JWT: {0}")]
     Malformed(String),
     /// `iss` did not match the configured issuer.
+    #[error("issuer mismatch: expected {expected}, got {actual}")]
     WrongIssuer {
         expected: String,
         actual: String,
     },
     /// `aud` did not contain the configured audience.
+    #[error("audience mismatch: expected {expected}, got {actual:?}")]
     WrongAudience {
         expected: String,
         actual: Vec<String>,
     },
     /// `exp` has passed.
+    #[error("token expired at unix {exp}")]
     Expired {
         exp: i64,
     },
     /// `nbf` is in the future.
+    #[error("token not valid before unix {nbf}")]
     NotYetValid {
         nbf: i64,
     },
     /// Signature verification failed or no JWK matched the `kid`.
+    #[error("signature verification failed: {0}")]
     BadSignature(String),
     /// Identity-mode configured but the claim isn't present.
+    #[error("identity claim missing for mode {0:?}")]
     MissingIdentityClaim(OAuthIdentityMode),
     /// `role_claim` configured but absent or unparseable.
+    #[error("role claim '{0}' missing or not a valid Role")]
     MissingOrInvalidRole(String),
     /// `map_to_existing_users=true` and no user matches.
+    #[error("OAuth user '{0}' not in auth store")]
     UnknownUser(String),
     /// Wraps a transport error during JWKS fetch (when implemented).
+    #[error("JWKS fetch failed: {0}")]
     JwksFetch(String),
 }
-
-impl std::fmt::Display for OAuthError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            OAuthError::Disabled => write!(f, "OAuth disabled on this listener"),
-            OAuthError::MissingToken => write!(f, "no Bearer token"),
-            OAuthError::Malformed(m) => write!(f, "malformed JWT: {m}"),
-            OAuthError::WrongIssuer { expected, actual } => {
-                write!(f, "issuer mismatch: expected {expected}, got {actual}")
-            }
-            OAuthError::WrongAudience { expected, actual } => {
-                write!(
-                    f,
-                    "audience mismatch: expected {expected}, got {:?}",
-                    actual
-                )
-            }
-            OAuthError::Expired { exp } => write!(f, "token expired at unix {exp}"),
-            OAuthError::NotYetValid { nbf } => {
-                write!(f, "token not valid before unix {nbf}")
-            }
-            OAuthError::BadSignature(m) => write!(f, "signature verification failed: {m}"),
-            OAuthError::MissingIdentityClaim(mode) => {
-                write!(f, "identity claim missing for mode {:?}", mode)
-            }
-            OAuthError::MissingOrInvalidRole(c) => {
-                write!(f, "role claim '{c}' missing or not a valid Role")
-            }
-            OAuthError::UnknownUser(u) => write!(f, "OAuth user '{u}' not in auth store"),
-            OAuthError::JwksFetch(m) => write!(f, "JWKS fetch failed: {m}"),
-        }
-    }
-}
-
-impl std::error::Error for OAuthError {}
 
 /// A single key from the JWKS endpoint. Phase 3.4 keeps the JWK in
 /// pre-parsed form (algorithm-specific byte buffers) so the validator

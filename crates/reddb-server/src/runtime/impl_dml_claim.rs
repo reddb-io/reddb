@@ -48,11 +48,10 @@ pub(super) fn evaluate_compound_update_assignment(
             "compound assignment requires existing numeric field '{column}'"
         ))
     })?;
-    if matches!(lhs, Value::Null) {
-        return Err(RedDBError::Query(format!(
-            "compound assignment requires non-null numeric field '{column}'"
-        )));
-    }
+    reject_query_if!(
+        matches!(lhs, Value::Null),
+        "compound assignment requires non-null numeric field '{column}'"
+    );
     apply_compound_numeric_op(column, op, lhs, &rhs)
 }
 
@@ -63,14 +62,14 @@ pub(super) fn apply_compound_numeric_op(
     rhs: &Value,
 ) -> RedDBResult<Value> {
     let Some(lhs_number) = CompoundNumber::from_value(lhs) else {
-        return Err(RedDBError::Query(format!(
+        return Err(query_error!(
             "compound assignment requires numeric field '{column}'"
-        )));
+        ));
     };
     let Some(rhs_number) = CompoundNumber::from_value(rhs) else {
-        return Err(RedDBError::Query(format!(
+        return Err(query_error!(
             "compound assignment requires numeric right-hand value for field '{column}'"
-        )));
+        ));
     };
 
     if lhs_number.is_float() || rhs_number.is_float() || matches!(op, BinOp::Div) {
@@ -81,32 +80,29 @@ pub(super) fn apply_compound_numeric_op(
             BinOp::Sub => a - b,
             BinOp::Mul => a * b,
             BinOp::Div => {
-                if b == 0.0 {
-                    return Err(RedDBError::Query(format!(
-                        "division by zero in compound assignment for field '{column}'"
-                    )));
-                }
+                reject_query_if!(
+                    b == 0.0,
+                    "division by zero in compound assignment for field '{column}'"
+                );
                 a / b
             }
             BinOp::Mod => {
-                if b == 0.0 {
-                    return Err(RedDBError::Query(format!(
-                        "modulo by zero in compound assignment for field '{column}'"
-                    )));
-                }
+                reject_query_if!(
+                    b == 0.0,
+                    "modulo by zero in compound assignment for field '{column}'"
+                );
                 a % b
             }
             _ => {
-                return Err(RedDBError::Query(format!(
+                return Err(query_error!(
                     "unsupported compound assignment operator for field '{column}'"
-                )));
+                ));
             }
         };
-        if !out.is_finite() {
-            return Err(RedDBError::Query(format!(
-                "numeric overflow in compound assignment for field '{column}'"
-            )));
-        }
+        reject_query_if!(
+            !out.is_finite(),
+            "numeric overflow in compound assignment for field '{column}'"
+        );
         return Ok(Value::Float(out));
     }
 
@@ -117,11 +113,10 @@ pub(super) fn apply_compound_numeric_op(
         BinOp::Sub => a.checked_sub(b),
         BinOp::Mul => a.checked_mul(b),
         BinOp::Mod => {
-            if b == 0 {
-                return Err(RedDBError::Query(format!(
-                    "modulo by zero in compound assignment for field '{column}'"
-                )));
-            }
+            reject_query_if!(
+                b == 0,
+                "modulo by zero in compound assignment for field '{column}'"
+            );
             a.checked_rem(b)
         }
         BinOp::Div => unreachable!("integer division is handled by the float branch"),

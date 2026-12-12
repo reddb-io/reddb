@@ -94,32 +94,14 @@ impl TopologyRange {
         }
     }
 
-    pub fn collection(&self) -> &CollectionId {
-        &self.collection
-    }
-
-    pub fn collection_group(&self) -> &CollectionGroupId {
-        &self.collection_group
-    }
-
-    pub fn placement_authority(&self) -> &PlacementAuthorityId {
-        &self.placement_authority
-    }
-
-    pub fn range_id(&self) -> RangeId {
-        self.range_id
-    }
-
-    pub fn shard_key_mode(&self) -> ShardKeyMode {
-        self.shard_key_mode
-    }
-
-    pub fn bounds(&self) -> &RangeBounds {
-        &self.bounds
-    }
-
-    pub fn owner(&self) -> &NodeIdentity {
-        &self.owner
+    accessors! {
+        collection: &CollectionId,
+        collection_group: &CollectionGroupId,
+        placement_authority: &PlacementAuthorityId,
+        range_id: RangeId,
+        shard_key_mode: ShardKeyMode,
+        bounds: &RangeBounds,
+        owner: &NodeIdentity,
     }
 
     pub fn range_owner(&self) -> &NodeIdentity {

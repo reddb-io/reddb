@@ -91,9 +91,7 @@ impl<'a> Parser<'a> {
     ///   `DLQ <ident>`
     pub fn parse_alter_queue_body(&mut self) -> Result<QueryExpr, ParseError> {
         let name = self.parse_collection_name()?;
-        if !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")? {
-            return Err(self.expected(vec!["SET"]));
-        }
+        self.expect_keyword(Token::Set, "SET")?;
 
         let mut alter = AlterQueueQuery {
             name,
@@ -293,9 +291,7 @@ impl<'a> Parser<'a> {
                     None
                 };
                 // CONSUMER consumer_name
-                if !self.consume_ident_ci("CONSUMER")? {
-                    return Err(self.expected(vec!["CONSUMER"]));
-                }
+                self.expect_ident_ci("CONSUMER")?;
                 let consumer = self.expect_ident()?;
                 let count = if self.consume(&Token::Count)? {
                     self.parse_integer()? as usize
@@ -326,13 +322,9 @@ impl<'a> Parser<'a> {
                 let queue = self.parse_collection_name()?;
                 self.expect(Token::Group)?;
                 let group = self.expect_ident()?;
-                if !self.consume_ident_ci("CONSUMER")? {
-                    return Err(self.expected(vec!["CONSUMER"]));
-                }
+                self.expect_ident_ci("CONSUMER")?;
                 let consumer = self.expect_ident()?;
-                if !self.consume_ident_ci("MIN_IDLE")? {
-                    return Err(self.expected(vec!["MIN_IDLE"]));
-                }
+                self.expect_ident_ci("MIN_IDLE")?;
                 let min_idle_ms = self.parse_integer()?.max(0) as u64;
                 Ok(QueryExpr::QueueCommand(QueueCommand::Claim {
                     queue,
@@ -350,11 +342,10 @@ impl<'a> Parser<'a> {
                     self.expect(Token::LParen)?;
                     let mut message_ids = vec![self.parse_string()?];
                     while self.consume(&Token::Comma)? {
-                        if message_ids.len() >= 256 {
-                            return Err(
-                                self.syntax_error("QUEUE ACK BATCH supports at most 256 messages")
-                            );
-                        }
+                        self.reject_syntax_if(
+                            message_ids.len() >= 256,
+                            "QUEUE ACK BATCH supports at most 256 messages",
+                        )?;
                         message_ids.push(self.parse_string()?);
                     }
                     self.expect(Token::RParen)?;
@@ -377,14 +368,13 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 let queue = self.parse_collection_name()?;
                 self.expect(Token::With)?;
-                if !self.consume_ident_ci("delivery_id")? {
-                    return Err(self.expected(vec!["delivery_id"]));
-                }
+                self.expect_ident_ci("delivery_id")?;
                 self.expect(Token::Eq)?;
                 let delivery_id = self.parse_string()?;
-                if delivery_id.is_empty() {
-                    return Err(self.syntax_error("QUEUE EXTEND delivery_id must be non-empty"));
-                }
+                self.reject_syntax_if(
+                    delivery_id.is_empty(),
+                    "QUEUE EXTEND delivery_id must be non-empty",
+                )?;
                 Ok(QueryExpr::QueueCommand(QueueCommand::Extend {
                     queue,
                     delivery_id,
@@ -439,17 +429,13 @@ impl<'a> Parser<'a> {
         let mut delay_ms: Option<u64> = None;
         while self.consume(&Token::With)? {
             if self.consume_ident_ci("delivery_id")? {
-                if delivery_id.is_some() {
-                    return Err(self.syntax_error("duplicate WITH delivery_id clause"));
-                }
+                self.reject_syntax_if(delivery_id.is_some(), "duplicate WITH delivery_id clause")?;
                 if !self.consume(&Token::Eq)? {
                     return Err(self.expected(vec!["="]));
                 }
                 delivery_id = Some(self.parse_string()?);
             } else if allow_delay && self.consume_ident_ci("DELAY")? {
-                if delay_ms.is_some() {
-                    return Err(self.syntax_error("duplicate WITH DELAY clause"));
-                }
+                self.reject_syntax_if(delay_ms.is_some(), "duplicate WITH DELAY clause")?;
                 let value = self.parse_float()?;
                 let unit = self.parse_queue_duration_unit()?;
                 delay_ms = Some((value * unit).max(0.0) as u64);
@@ -495,55 +481,42 @@ impl<'a> Parser<'a> {
         let mut dedup_key: Option<String> = None;
         loop {
             if self.consume(&Token::Priority)? {
-                if priority.is_some() {
-                    return Err(self.syntax_error("duplicate PRIORITY clause"));
-                }
+                self.reject_syntax_if(priority.is_some(), "duplicate PRIORITY clause")?;
                 priority = Some(self.parse_integer()? as i32);
             } else if self.consume(&Token::Key)? {
-                if key.is_some() {
-                    return Err(self.syntax_error("duplicate KEY clause"));
-                }
-                if available.is_some() {
-                    return Err(self.syntax_error(
-                        "QUEUE PUSH KEY cannot be combined with DELAY / AVAILABLE AT",
-                    ));
-                }
+                self.reject_syntax_if(key.is_some(), "duplicate KEY clause")?;
+                self.reject_syntax_if(
+                    available.is_some(),
+                    "QUEUE PUSH KEY cannot be combined with DELAY / AVAILABLE AT",
+                )?;
                 key = Some(self.parse_string()?);
             } else if self.consume_ident_ci("DEDUP")? {
-                if dedup_key.is_some() {
-                    return Err(self.syntax_error("duplicate DEDUP clause"));
-                }
+                self.reject_syntax_if(dedup_key.is_some(), "duplicate DEDUP clause")?;
                 dedup_key = Some(self.parse_string()?);
             } else if self.peek_ident_ci("DELAY") {
                 self.advance()?;
-                if available.is_some() {
-                    return Err(
-                        self.syntax_error("QUEUE PUSH accepts at most one of DELAY / AVAILABLE AT")
-                    );
-                }
-                if key.is_some() {
-                    return Err(self.syntax_error(
-                        "QUEUE PUSH KEY cannot be combined with DELAY / AVAILABLE AT",
-                    ));
-                }
+                self.reject_syntax_if(
+                    available.is_some(),
+                    "QUEUE PUSH accepts at most one of DELAY / AVAILABLE AT",
+                )?;
+                self.reject_syntax_if(
+                    key.is_some(),
+                    "QUEUE PUSH KEY cannot be combined with DELAY / AVAILABLE AT",
+                )?;
                 let value = self.parse_float()?;
                 let unit = self.parse_queue_duration_unit()?;
                 available = Some(QueueAvailability::DelayMs((value * unit).max(0.0) as u64));
             } else if self.peek_ident_ci("AVAILABLE") {
                 self.advance()?;
-                if !self.consume_ident_ci("AT")? {
-                    return Err(self.expected(vec!["AT"]));
-                }
-                if available.is_some() {
-                    return Err(
-                        self.syntax_error("QUEUE PUSH accepts at most one of DELAY / AVAILABLE AT")
-                    );
-                }
-                if key.is_some() {
-                    return Err(self.syntax_error(
-                        "QUEUE PUSH KEY cannot be combined with DELAY / AVAILABLE AT",
-                    ));
-                }
+                self.expect_ident_ci("AT")?;
+                self.reject_syntax_if(
+                    available.is_some(),
+                    "QUEUE PUSH accepts at most one of DELAY / AVAILABLE AT",
+                )?;
+                self.reject_syntax_if(
+                    key.is_some(),
+                    "QUEUE PUSH KEY cannot be combined with DELAY / AVAILABLE AT",
+                )?;
                 let unix_ms = self.parse_integer()?.max(0) as u64;
                 available = Some(QueueAvailability::AtUnixMs(unix_ms));
             } else {

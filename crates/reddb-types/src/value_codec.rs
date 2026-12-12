@@ -77,6 +77,11 @@ pub(super) const TOAST_THRESHOLD: usize = 2048;
 /// (balanced speed/ratio).
 pub(super) const TOAST_ZSTD_LEVEL: i32 = 3;
 
+fn encode_fixed(out: &mut Vec<u8>, ty: DataType, bytes: &[u8]) {
+    out.push(ty.to_byte());
+    out.extend_from_slice(bytes);
+}
+
 /// Encode a value into `out`, appending its on-disk byte sequence.
 ///
 /// The first byte is always [`type_tag`] of `value`; the remainder
@@ -86,18 +91,9 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
         Value::Null => {
             out.push(0); // Null marker
         }
-        Value::Integer(v) => {
-            out.push(DataType::Integer.to_byte());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Value::UnsignedInteger(v) => {
-            out.push(DataType::UnsignedInteger.to_byte());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Value::Float(v) => {
-            out.push(DataType::Float.to_byte());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
+        Value::Integer(v) => encode_fixed(out, DataType::Integer, &v.to_le_bytes()),
+        Value::UnsignedInteger(v) => encode_fixed(out, DataType::UnsignedInteger, &v.to_le_bytes()),
+        Value::Float(v) => encode_fixed(out, DataType::Float, &v.to_le_bytes()),
         Value::Text(s) => {
             let bytes = s.as_bytes();
             // C3 TOAST: compress text values larger than the threshold.
@@ -141,14 +137,8 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
             out.push(DataType::Boolean.to_byte());
             out.push(if *v { 1 } else { 0 });
         }
-        Value::Timestamp(v) => {
-            out.push(DataType::Timestamp.to_byte());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Value::Duration(v) => {
-            out.push(DataType::Duration.to_byte());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
+        Value::Timestamp(v) => encode_fixed(out, DataType::Timestamp, &v.to_le_bytes()),
+        Value::Duration(v) => encode_fixed(out, DataType::Duration, &v.to_le_bytes()),
         Value::IpAddr(addr) => {
             out.push(DataType::IpAddr.to_byte());
             match addr {
@@ -162,10 +152,7 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
                 }
             }
         }
-        Value::MacAddr(mac) => {
-            out.push(DataType::MacAddr.to_byte());
-            out.extend_from_slice(mac);
-        }
+        Value::MacAddr(mac) => encode_fixed(out, DataType::MacAddr, mac),
         Value::Vector(vec) => {
             out.push(DataType::Vector.to_byte());
             write_varint(out, vec.len() as u64);
@@ -178,10 +165,7 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
             write_varint(out, data.len() as u64);
             out.extend_from_slice(data);
         }
-        Value::Uuid(uuid) => {
-            out.push(DataType::Uuid.to_byte());
-            out.extend_from_slice(uuid);
-        }
+        Value::Uuid(uuid) => encode_fixed(out, DataType::Uuid, uuid),
         Value::NodeRef(node_id) => {
             out.push(DataType::NodeRef.to_byte());
             let bytes = node_id.as_bytes();
@@ -208,10 +192,7 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
             out.extend_from_slice(table_bytes);
             out.extend_from_slice(&row_id.to_le_bytes());
         }
-        Value::Color(rgb) => {
-            out.push(DataType::Color.to_byte());
-            out.extend_from_slice(rgb);
-        }
+        Value::Color(rgb) => encode_fixed(out, DataType::Color, rgb),
         Value::Email(s) => {
             out.push(DataType::Email.to_byte());
             let bytes = s.as_bytes();
@@ -224,31 +205,16 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
             write_varint(out, bytes.len() as u64);
             out.extend_from_slice(bytes);
         }
-        Value::Phone(n) => {
-            out.push(DataType::Phone.to_byte());
-            out.extend_from_slice(&n.to_le_bytes());
-        }
-        Value::Semver(packed) => {
-            out.push(DataType::Semver.to_byte());
-            out.extend_from_slice(&packed.to_le_bytes());
-        }
+        Value::Phone(n) => encode_fixed(out, DataType::Phone, &n.to_le_bytes()),
+        Value::Semver(packed) => encode_fixed(out, DataType::Semver, &packed.to_le_bytes()),
         Value::Cidr(ip, prefix) => {
             out.push(DataType::Cidr.to_byte());
             out.extend_from_slice(&ip.to_le_bytes());
             out.push(*prefix);
         }
-        Value::Date(days) => {
-            out.push(DataType::Date.to_byte());
-            out.extend_from_slice(&days.to_le_bytes());
-        }
-        Value::Time(ms) => {
-            out.push(DataType::Time.to_byte());
-            out.extend_from_slice(&ms.to_le_bytes());
-        }
-        Value::Decimal(v) => {
-            out.push(DataType::Decimal.to_byte());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
+        Value::Date(days) => encode_fixed(out, DataType::Date, &days.to_le_bytes()),
+        Value::Time(ms) => encode_fixed(out, DataType::Time, &ms.to_le_bytes()),
+        Value::Decimal(v) => encode_fixed(out, DataType::Decimal, &v.to_le_bytes()),
         Value::DecimalText(s) => {
             out.push(DataType::DecimalText.to_byte());
             let bytes = s.as_bytes();
@@ -266,60 +232,27 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
                 encode(elem, out);
             }
         }
-        Value::TimestampMs(v) => {
-            out.push(DataType::TimestampMs.to_byte());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Value::Ipv4(v) => {
-            out.push(DataType::Ipv4.to_byte());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Value::Ipv6(bytes) => {
-            out.push(DataType::Ipv6.to_byte());
-            out.extend_from_slice(bytes);
-        }
+        Value::TimestampMs(v) => encode_fixed(out, DataType::TimestampMs, &v.to_le_bytes()),
+        Value::Ipv4(v) => encode_fixed(out, DataType::Ipv4, &v.to_le_bytes()),
+        Value::Ipv6(bytes) => encode_fixed(out, DataType::Ipv6, bytes),
         Value::Subnet(ip, mask) => {
             out.push(DataType::Subnet.to_byte());
             out.extend_from_slice(&ip.to_le_bytes());
             out.extend_from_slice(&mask.to_le_bytes());
         }
-        Value::Port(v) => {
-            out.push(DataType::Port.to_byte());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Value::Latitude(v) => {
-            out.push(DataType::Latitude.to_byte());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Value::Longitude(v) => {
-            out.push(DataType::Longitude.to_byte());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
+        Value::Port(v) => encode_fixed(out, DataType::Port, &v.to_le_bytes()),
+        Value::Latitude(v) => encode_fixed(out, DataType::Latitude, &v.to_le_bytes()),
+        Value::Longitude(v) => encode_fixed(out, DataType::Longitude, &v.to_le_bytes()),
         Value::GeoPoint(lat, lon) => {
             out.push(DataType::GeoPoint.to_byte());
             out.extend_from_slice(&lat.to_le_bytes());
             out.extend_from_slice(&lon.to_le_bytes());
         }
-        Value::Country2(c) => {
-            out.push(DataType::Country2.to_byte());
-            out.extend_from_slice(c);
-        }
-        Value::Country3(c) => {
-            out.push(DataType::Country3.to_byte());
-            out.extend_from_slice(c);
-        }
-        Value::Lang2(c) => {
-            out.push(DataType::Lang2.to_byte());
-            out.extend_from_slice(c);
-        }
-        Value::Lang5(c) => {
-            out.push(DataType::Lang5.to_byte());
-            out.extend_from_slice(c);
-        }
-        Value::Currency(c) => {
-            out.push(DataType::Currency.to_byte());
-            out.extend_from_slice(c);
-        }
+        Value::Country2(c) => encode_fixed(out, DataType::Country2, c),
+        Value::Country3(c) => encode_fixed(out, DataType::Country3, c),
+        Value::Lang2(c) => encode_fixed(out, DataType::Lang2, c),
+        Value::Lang5(c) => encode_fixed(out, DataType::Lang5, c),
+        Value::Currency(c) => encode_fixed(out, DataType::Currency, c),
         Value::AssetCode(code) => {
             out.push(DataType::AssetCode.to_byte());
             let bytes = code.as_bytes();
@@ -345,14 +278,8 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
             out.push(money.scale);
             out.extend_from_slice(&money.minor_units.to_le_bytes());
         }
-        Value::ColorAlpha(rgba) => {
-            out.push(DataType::ColorAlpha.to_byte());
-            out.extend_from_slice(rgba);
-        }
-        Value::BigInt(v) => {
-            out.push(DataType::BigInt.to_byte());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
+        Value::ColorAlpha(rgba) => encode_fixed(out, DataType::ColorAlpha, rgba),
+        Value::BigInt(v) => encode_fixed(out, DataType::BigInt, &v.to_le_bytes()),
         Value::KeyRef(pair) => {
             out.push(DataType::KeyRef.to_byte());
             let col_bytes = pair.0.as_bytes();
@@ -375,10 +302,7 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
             write_varint(out, name_bytes.len() as u64);
             out.extend_from_slice(name_bytes);
         }
-        Value::PageRef(page_id) => {
-            out.push(DataType::PageRef.to_byte());
-            out.extend_from_slice(&page_id.to_le_bytes());
-        }
+        Value::PageRef(page_id) => encode_fixed(out, DataType::PageRef, &page_id.to_le_bytes()),
         Value::Secret(bytes) => {
             out.push(DataType::Secret.to_byte());
             write_varint(out, bytes.len() as u64);
@@ -415,6 +339,28 @@ pub fn decode_with_budget(
     Ok((value, consumed))
 }
 
+fn read_fixed<const N: usize>(data: &[u8], offset: &mut usize) -> Result<[u8; N], ValueError> {
+    let bytes = data[*offset..]
+        .first_chunk()
+        .ok_or(ValueError::TruncatedData)?;
+    *offset += N;
+    Ok(*bytes)
+}
+
+fn read_bytes<'a>(data: &'a [u8], offset: &mut usize) -> Result<&'a [u8], ValueError> {
+    let (len, size) = read_varint(&data[*offset..])?;
+    *offset += size;
+    let bytes = data[*offset..]
+        .get(..len as usize)
+        .ok_or(ValueError::TruncatedData)?;
+    *offset += bytes.len();
+    Ok(bytes)
+}
+
+fn read_str<'a>(data: &'a [u8], offset: &mut usize) -> Result<&'a str, ValueError> {
+    std::str::from_utf8(read_bytes(data, offset)?).map_err(|_| ValueError::InvalidUtf8)
+}
+
 /// Decode a canonical value without a caller-supplied allocation allowance.
 pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
     if data.is_empty() {
@@ -432,51 +378,13 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
     let data_type = DataType::from_byte(type_byte).ok_or(ValueError::InvalidType(type_byte))?;
 
     let value = match data_type {
-        DataType::Integer => {
-            if data.len() < offset + 8 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = i64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-            offset += 8;
-            Value::Integer(v)
-        }
+        DataType::Integer => Value::Integer(i64::from_le_bytes(read_fixed(data, &mut offset)?)),
         DataType::UnsignedInteger => {
-            if data.len() < offset + 8 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-            offset += 8;
-            Value::UnsignedInteger(v)
+            Value::UnsignedInteger(u64::from_le_bytes(read_fixed(data, &mut offset)?))
         }
-        DataType::Float => {
-            if data.len() < offset + 8 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = f64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-            offset += 8;
-            Value::Float(v)
-        }
-        DataType::Text => {
-            let (len, varint_size) = read_varint(&data[offset..])?;
-            offset += varint_size;
-            if data.len() < offset + len as usize {
-                return Err(ValueError::TruncatedData);
-            }
-            let s = std::str::from_utf8(&data[offset..offset + len as usize])
-                .map_err(|_| ValueError::InvalidUtf8)?;
-            offset += len as usize;
-            Value::text_str(s)
-        }
-        DataType::Blob => {
-            let (len, varint_size) = read_varint(&data[offset..])?;
-            offset += varint_size;
-            if data.len() < offset + len as usize {
-                return Err(ValueError::TruncatedData);
-            }
-            let blob = data[offset..offset + len as usize].to_vec();
-            offset += len as usize;
-            Value::Blob(blob)
-        }
+        DataType::Float => Value::Float(f64::from_le_bytes(read_fixed(data, &mut offset)?)),
+        DataType::Text => Value::text_str(read_str(data, &mut offset)?),
+        DataType::Blob => Value::Blob(read_bytes(data, &mut offset)?.to_vec()),
         DataType::Boolean => {
             if data.len() < offset + 1 {
                 return Err(ValueError::TruncatedData);
@@ -485,22 +393,8 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             offset += 1;
             Value::Boolean(v)
         }
-        DataType::Timestamp => {
-            if data.len() < offset + 8 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = i64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-            offset += 8;
-            Value::Timestamp(v)
-        }
-        DataType::Duration => {
-            if data.len() < offset + 8 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = i64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-            offset += 8;
-            Value::Duration(v)
-        }
+        DataType::Timestamp => Value::Timestamp(i64::from_le_bytes(read_fixed(data, &mut offset)?)),
+        DataType::Duration => Value::Duration(i64::from_le_bytes(read_fixed(data, &mut offset)?)),
         DataType::IpAddr => {
             if data.len() < offset + 1 {
                 return Err(ValueError::TruncatedData);
@@ -527,14 +421,7 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
                 _ => return Err(ValueError::InvalidIpVersion(version)),
             }
         }
-        DataType::MacAddr => {
-            if data.len() < offset + 6 {
-                return Err(ValueError::TruncatedData);
-            }
-            let mac: [u8; 6] = data[offset..offset + 6].try_into().unwrap();
-            offset += 6;
-            Value::MacAddr(mac)
-        }
+        DataType::MacAddr => Value::MacAddr(read_fixed(data, &mut offset)?),
         DataType::Vector => {
             let (len, varint_size) = read_varint(&data[offset..])?;
             offset += varint_size;
@@ -550,43 +437,13 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             }
             Value::Vector(vec)
         }
-        DataType::Json => {
-            let (len, varint_size) = read_varint(&data[offset..])?;
-            offset += varint_size;
-            if data.len() < offset + len as usize {
-                return Err(ValueError::TruncatedData);
-            }
-            let json = data[offset..offset + len as usize].to_vec();
-            offset += len as usize;
-            Value::Json(json)
-        }
-        DataType::Uuid => {
-            if data.len() < offset + 16 {
-                return Err(ValueError::TruncatedData);
-            }
-            let uuid: [u8; 16] = data[offset..offset + 16].try_into().unwrap();
-            offset += 16;
-            Value::Uuid(uuid)
-        }
+        DataType::Json => Value::Json(read_bytes(data, &mut offset)?.to_vec()),
+        DataType::Uuid => Value::Uuid(read_fixed(data, &mut offset)?),
         DataType::NodeRef => {
-            let (len, len_bytes) = read_varint(&data[offset..])?;
-            offset += len_bytes;
-            if data.len() < offset + len as usize {
-                return Err(ValueError::TruncatedData);
-            }
-            let node_id = String::from_utf8_lossy(&data[offset..offset + len as usize]).to_string();
-            offset += len as usize;
-            Value::NodeRef(node_id)
+            Value::NodeRef(String::from_utf8_lossy(read_bytes(data, &mut offset)?).to_string())
         }
         DataType::EdgeRef => {
-            let (len, len_bytes) = read_varint(&data[offset..])?;
-            offset += len_bytes;
-            if data.len() < offset + len as usize {
-                return Err(ValueError::TruncatedData);
-            }
-            let edge_id = String::from_utf8_lossy(&data[offset..offset + len as usize]).to_string();
-            offset += len as usize;
-            Value::EdgeRef(edge_id)
+            Value::EdgeRef(String::from_utf8_lossy(read_bytes(data, &mut offset)?).to_string())
         }
         DataType::VectorRef => {
             let (len, len_bytes) = read_varint(&data[offset..])?;
@@ -613,52 +470,11 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             offset += 8;
             Value::RowRef(table.into(), row_id)
         }
-        DataType::Color => {
-            if data.len() < offset + 3 {
-                return Err(ValueError::TruncatedData);
-            }
-            let rgb: [u8; 3] = data[offset..offset + 3].try_into().unwrap();
-            offset += 3;
-            Value::Color(rgb)
-        }
-        DataType::Email => {
-            let (len, varint_size) = read_varint(&data[offset..])?;
-            offset += varint_size;
-            if data.len() < offset + len as usize {
-                return Err(ValueError::TruncatedData);
-            }
-            let s = String::from_utf8(data[offset..offset + len as usize].to_vec())
-                .map_err(|_| ValueError::InvalidUtf8)?;
-            offset += len as usize;
-            Value::Email(s)
-        }
-        DataType::Url => {
-            let (len, varint_size) = read_varint(&data[offset..])?;
-            offset += varint_size;
-            if data.len() < offset + len as usize {
-                return Err(ValueError::TruncatedData);
-            }
-            let s = String::from_utf8(data[offset..offset + len as usize].to_vec())
-                .map_err(|_| ValueError::InvalidUtf8)?;
-            offset += len as usize;
-            Value::Url(s)
-        }
-        DataType::Phone => {
-            if data.len() < offset + 8 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-            offset += 8;
-            Value::Phone(v)
-        }
-        DataType::Semver => {
-            if data.len() < offset + 4 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
-            offset += 4;
-            Value::Semver(v)
-        }
+        DataType::Color => Value::Color(read_fixed(data, &mut offset)?),
+        DataType::Email => Value::Email(read_str(data, &mut offset)?.to_owned()),
+        DataType::Url => Value::Url(read_str(data, &mut offset)?.to_owned()),
+        DataType::Phone => Value::Phone(u64::from_le_bytes(read_fixed(data, &mut offset)?)),
+        DataType::Semver => Value::Semver(u32::from_le_bytes(read_fixed(data, &mut offset)?)),
         DataType::Cidr => {
             if data.len() < offset + 5 {
                 return Err(ValueError::TruncatedData);
@@ -669,41 +485,10 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             offset += 1;
             Value::Cidr(ip, prefix)
         }
-        DataType::Date => {
-            if data.len() < offset + 4 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = i32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
-            offset += 4;
-            Value::Date(v)
-        }
-        DataType::Time => {
-            if data.len() < offset + 4 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
-            offset += 4;
-            Value::Time(v)
-        }
-        DataType::Decimal => {
-            if data.len() < offset + 8 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = i64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-            offset += 8;
-            Value::Decimal(v)
-        }
-        DataType::DecimalText => {
-            let (len, varint_size) = read_varint(&data[offset..])?;
-            offset += varint_size;
-            if data.len() < offset + len as usize {
-                return Err(ValueError::TruncatedData);
-            }
-            let value = String::from_utf8(data[offset..offset + len as usize].to_vec())
-                .map_err(|_| ValueError::InvalidUtf8)?;
-            offset += len as usize;
-            Value::DecimalText(value)
-        }
+        DataType::Date => Value::Date(i32::from_le_bytes(read_fixed(data, &mut offset)?)),
+        DataType::Time => Value::Time(u32::from_le_bytes(read_fixed(data, &mut offset)?)),
+        DataType::Decimal => Value::Decimal(i64::from_le_bytes(read_fixed(data, &mut offset)?)),
+        DataType::DecimalText => Value::DecimalText(read_str(data, &mut offset)?.to_owned()),
         DataType::Enum => {
             if data.len() < offset + 1 {
                 return Err(ValueError::TruncatedData);
@@ -725,29 +510,10 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             Value::Array(elements)
         }
         DataType::TimestampMs => {
-            if data.len() < offset + 8 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = i64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-            offset += 8;
-            Value::TimestampMs(v)
+            Value::TimestampMs(i64::from_le_bytes(read_fixed(data, &mut offset)?))
         }
-        DataType::Ipv4 => {
-            if data.len() < offset + 4 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
-            offset += 4;
-            Value::Ipv4(v)
-        }
-        DataType::Ipv6 => {
-            if data.len() < offset + 16 {
-                return Err(ValueError::TruncatedData);
-            }
-            let bytes: [u8; 16] = data[offset..offset + 16].try_into().unwrap();
-            offset += 16;
-            Value::Ipv6(bytes)
-        }
+        DataType::Ipv4 => Value::Ipv4(u32::from_le_bytes(read_fixed(data, &mut offset)?)),
+        DataType::Ipv6 => Value::Ipv6(read_fixed(data, &mut offset)?),
         DataType::Subnet => {
             if data.len() < offset + 8 {
                 return Err(ValueError::TruncatedData);
@@ -758,30 +524,9 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             offset += 4;
             Value::Subnet(ip, mask)
         }
-        DataType::Port => {
-            if data.len() < offset + 2 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap());
-            offset += 2;
-            Value::Port(v)
-        }
-        DataType::Latitude => {
-            if data.len() < offset + 4 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = i32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
-            offset += 4;
-            Value::Latitude(v)
-        }
-        DataType::Longitude => {
-            if data.len() < offset + 4 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = i32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
-            offset += 4;
-            Value::Longitude(v)
-        }
+        DataType::Port => Value::Port(u16::from_le_bytes(read_fixed(data, &mut offset)?)),
+        DataType::Latitude => Value::Latitude(i32::from_le_bytes(read_fixed(data, &mut offset)?)),
+        DataType::Longitude => Value::Longitude(i32::from_le_bytes(read_fixed(data, &mut offset)?)),
         DataType::GeoPoint => {
             if data.len() < offset + 8 {
                 return Err(ValueError::TruncatedData);
@@ -792,57 +537,12 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             offset += 4;
             Value::GeoPoint(lat, lon)
         }
-        DataType::Country2 => {
-            if data.len() < offset + 2 {
-                return Err(ValueError::TruncatedData);
-            }
-            let c: [u8; 2] = data[offset..offset + 2].try_into().unwrap();
-            offset += 2;
-            Value::Country2(c)
-        }
-        DataType::Country3 => {
-            if data.len() < offset + 3 {
-                return Err(ValueError::TruncatedData);
-            }
-            let c: [u8; 3] = data[offset..offset + 3].try_into().unwrap();
-            offset += 3;
-            Value::Country3(c)
-        }
-        DataType::Lang2 => {
-            if data.len() < offset + 2 {
-                return Err(ValueError::TruncatedData);
-            }
-            let c: [u8; 2] = data[offset..offset + 2].try_into().unwrap();
-            offset += 2;
-            Value::Lang2(c)
-        }
-        DataType::Lang5 => {
-            if data.len() < offset + 5 {
-                return Err(ValueError::TruncatedData);
-            }
-            let c: [u8; 5] = data[offset..offset + 5].try_into().unwrap();
-            offset += 5;
-            Value::Lang5(c)
-        }
-        DataType::Currency => {
-            if data.len() < offset + 3 {
-                return Err(ValueError::TruncatedData);
-            }
-            let c: [u8; 3] = data[offset..offset + 3].try_into().unwrap();
-            offset += 3;
-            Value::Currency(c)
-        }
-        DataType::AssetCode => {
-            let (len, len_bytes) = read_varint(&data[offset..])?;
-            offset += len_bytes;
-            if data.len() < offset + len as usize {
-                return Err(ValueError::TruncatedData);
-            }
-            let code = String::from_utf8(data[offset..offset + len as usize].to_vec())
-                .map_err(|_| ValueError::InvalidUtf8)?;
-            offset += len as usize;
-            Value::AssetCode(code)
-        }
+        DataType::Country2 => Value::Country2(read_fixed(data, &mut offset)?),
+        DataType::Country3 => Value::Country3(read_fixed(data, &mut offset)?),
+        DataType::Lang2 => Value::Lang2(read_fixed(data, &mut offset)?),
+        DataType::Lang5 => Value::Lang5(read_fixed(data, &mut offset)?),
+        DataType::Currency => Value::Currency(read_fixed(data, &mut offset)?),
+        DataType::AssetCode => Value::AssetCode(read_str(data, &mut offset)?.to_owned()),
         DataType::Cron => {
             let (len, varint_size) = read_varint(&data[offset..])?;
             offset += varint_size;
@@ -890,22 +590,8 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             offset += 8;
             Value::money(asset_code, minor_units, scale)
         }
-        DataType::ColorAlpha => {
-            if data.len() < offset + 4 {
-                return Err(ValueError::TruncatedData);
-            }
-            let rgba: [u8; 4] = data[offset..offset + 4].try_into().unwrap();
-            offset += 4;
-            Value::ColorAlpha(rgba)
-        }
-        DataType::BigInt => {
-            if data.len() < offset + 8 {
-                return Err(ValueError::TruncatedData);
-            }
-            let v = i64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-            offset += 8;
-            Value::BigInt(v)
-        }
+        DataType::ColorAlpha => Value::ColorAlpha(read_fixed(data, &mut offset)?),
+        DataType::BigInt => Value::BigInt(i64::from_le_bytes(read_fixed(data, &mut offset)?)),
         DataType::KeyRef => {
             let (col_len, col_varint) = read_varint(&data[offset..])?;
             offset += col_varint;
@@ -938,25 +624,8 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             offset += 8;
             Value::DocRef(col.into(), id)
         }
-        DataType::TableRef => {
-            let (len, varint_size) = read_varint(&data[offset..])?;
-            offset += varint_size;
-            if data.len() < offset + len as usize {
-                return Err(ValueError::TruncatedData);
-            }
-            let name = String::from_utf8(data[offset..offset + len as usize].to_vec())
-                .map_err(|_| ValueError::InvalidUtf8)?;
-            offset += len as usize;
-            Value::TableRef(name)
-        }
-        DataType::PageRef => {
-            if data.len() < offset + 4 {
-                return Err(ValueError::TruncatedData);
-            }
-            let page_id = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
-            offset += 4;
-            Value::PageRef(page_id)
-        }
+        DataType::TableRef => Value::TableRef(read_str(data, &mut offset)?.to_owned()),
+        DataType::PageRef => Value::PageRef(u32::from_le_bytes(read_fixed(data, &mut offset)?)),
         DataType::Secret => {
             let (len, varint_size) = read_varint(&data[offset..])?;
             offset += varint_size;

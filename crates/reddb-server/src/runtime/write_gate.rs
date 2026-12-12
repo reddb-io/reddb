@@ -222,42 +222,38 @@ impl WriteGate {
     /// so forgetting to consult the gate becomes a structural
     /// property — not a discipline question.
     pub fn check_consent(&self, kind: WriteKind) -> RedDBResult<crate::application::WriteConsent> {
-        if self.is_replica_role.load(Ordering::Acquire) {
-            return Err(RedDBError::ReadOnly(format!(
-                "instance is a replica — {} rejected on public surface",
-                kind.label()
-            )));
-        }
-        if matches!(self.lease_state(), LeaseGateState::NotHeld) {
-            return Err(RedDBError::ReadOnly(format!(
-                "writer lease not held — {} rejected (serverless fence)",
-                kind.label()
-            )));
-        }
+        reject_if!(
+            self.is_replica_role.load(Ordering::Acquire),
+            ReadOnly,
+            "instance is a replica — {} rejected on public surface",
+            kind.label()
+        );
+        reject_if!(
+            matches!(self.lease_state(), LeaseGateState::NotHeld),
+            ReadOnly,
+            "writer lease not held — {} rejected (serverless fence)",
+            kind.label()
+        );
         self.check_ownership(kind)?;
-        if self.read_only.load(Ordering::Acquire) {
-            return Err(RedDBError::ReadOnly(format!(
-                "instance is configured read_only — {} rejected",
-                kind.label()
-            )));
-        }
-        if self.auto_paused.load(Ordering::Acquire) {
-            return Err(RedDBError::ReadOnly(format!(
-                "instance is paused — WAL archive lag exceeded threshold — {} rejected",
-                kind.label()
-            )));
-        }
+        reject_if!(
+            self.read_only.load(Ordering::Acquire),
+            ReadOnly,
+            "instance is configured read_only — {} rejected",
+            kind.label()
+        );
+        reject_if!(
+            self.auto_paused.load(Ordering::Acquire),
+            ReadOnly,
+            "instance is paused — WAL archive lag exceeded threshold — {} rejected",
+            kind.label()
+        );
         // Issue #826 — write-admission flow control. Lowest-precedence
         // gate: only consulted once the structural / operator / archive
         // checks pass. Throttles when an in-quorum replica's lag exceeds
         // the soft target; releases automatically as it catches up.
-        if matches!(self.flow.try_admit(), Admission::Throttled) {
-            return Err(RedDBError::ReadOnly(format!(
-                "write admission throttled — in-quorum replica lag exceeded soft target ({} records) — {} rejected",
+        reject_if!(matches!(self.flow.try_admit(), Admission::Throttled), ReadOnly, "write admission throttled — in-quorum replica lag exceeded soft target ({} records) — {} rejected",
                 self.flow.soft_target_lsn(),
-                kind.label()
-            )));
-        }
+                kind.label());
         Ok(crate::application::WriteConsent {
             kind,
             _seal: crate::application::WriteConsentSeal::new(),

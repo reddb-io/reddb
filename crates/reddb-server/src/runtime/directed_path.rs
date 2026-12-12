@@ -36,24 +36,21 @@ fn validate_path_select(table: &reddb_rql::ast::TableQuery) -> RedDBResult<()> {
         }
         _ => false,
     };
-    if !matches!(table.select_items.as_slice(), [SelectItem::Wildcard])
-        || !ordered_by_step
-        || table.where_expr.is_some()
-        || table.filter.is_some()
-        || !table.group_by.is_empty()
-        || !table.group_by_exprs.is_empty()
-        || table.having_expr.is_some()
-        || table.having.is_some()
-        || table.distinct
-        || table.expand.is_some()
-        || table.as_of.is_some()
-        || table.sessionize.is_some()
-    {
-        return Err(RedDBError::Query(
-            "directed_path_edges supports SELECT * with optional ORDER BY step, LIMIT and OFFSET"
-                .into(),
-        ));
-    }
+    reject_query_if!(
+        !matches!(table.select_items.as_slice(), [SelectItem::Wildcard])
+            || !ordered_by_step
+            || table.where_expr.is_some()
+            || table.filter.is_some()
+            || !table.group_by.is_empty()
+            || !table.group_by_exprs.is_empty()
+            || table.having_expr.is_some()
+            || table.having.is_some()
+            || table.distinct
+            || table.expand.is_some()
+            || table.as_of.is_some()
+            || table.sessionize.is_some(),
+        "directed_path_edges supports SELECT * with optional ORDER BY step, LIMIT and OFFSET"
+    );
     Ok(())
 }
 
@@ -65,9 +62,7 @@ impl RedDBRuntime {
         named: &[(String, f64)],
     ) -> RedDBResult<UnifiedResult> {
         validate_path_select(table)?;
-        if !(4..=5).contains(&args.len()) || !named.is_empty() {
-            return Err(RedDBError::Query("expected directed_path_edges(graph, algorithm, sources_json, targets_json [, allowed_json])".into()));
-        }
+        reject_query_if!(!(4..=5).contains(&args.len()) || !named.is_empty(), "expected directed_path_edges(graph, algorithm, sources_json, targets_json [, allowed_json])");
         let graph = &args[0];
         let weighted = match args[1].to_ascii_lowercase().as_str() {
             "bfs" => false,
@@ -101,11 +96,10 @@ impl RedDBRuntime {
             .db()
             .collection_contract_arc(graph)
             .ok_or_else(|| RedDBError::NotFound(graph.clone()))?;
-        if contract.declared_model != crate::catalog::CollectionModel::Graph {
-            return Err(RedDBError::Query(
-                "directed_path_edges requires a graph collection".into(),
-            ));
-        }
+        reject_query_if!(
+            contract.declared_model != crate::catalog::CollectionModel::Graph,
+            "directed_path_edges requires a graph collection"
+        );
         let mut result = UnifiedResult::with_columns(
             ["step", "edge_rid", "from_label", "to_label", "weight"]
                 .map(String::from)
@@ -169,11 +163,10 @@ impl RedDBRuntime {
                         EntityData::Edge(data) => data.weight,
                         _ => edge.weight as f32 / 1000.0,
                     };
-                    if !weight.is_finite() || (weighted && weight < 0.0) {
-                        return Err(RedDBError::Query(
-                            "invalid native edge weight for directed path".into(),
-                        ));
-                    }
+                    reject_query_if!(
+                        !weight.is_finite() || (weighted && weight < 0.0),
+                        "invalid native edge weight for directed path"
+                    );
                     adjacency[from].push(Leg {
                         to,
                         rid: entity.logical_id().raw(),

@@ -48,8 +48,6 @@
 //! - 50 resources per statement
 //! - 32 KiB serialized JSON per policy
 
-use std::error::Error;
-use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
 
@@ -232,52 +230,35 @@ pub enum Decision {
 // PolicyError
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum PolicyError {
+    #[error("invalid policy json: {0}")]
     InvalidJson(String),
+    #[error("invalid action: {0}")]
     InvalidAction(String),
+    #[error("invalid resource: {0}")]
     InvalidResource(String),
+    #[error("invalid condition: {0}")]
     InvalidCondition(String),
+    #[error("invalid cidr: {0}")]
     InvalidCidr(String),
+    #[error("duplicate sid in policy: {0}")]
     DuplicateSid(String),
+    #[error("policy has no statements")]
     EmptyStatements,
+    #[error("statement has no actions")]
     EmptyActions,
+    #[error("statement has no resources")]
     EmptyResources,
+    #[error("policy has {0} statements (max {MAX_STATEMENTS})")]
     TooManyStatements(usize),
+    #[error("statement has {0} actions (max {MAX_ACTIONS})")]
     TooManyActions(usize),
+    #[error("statement has {0} resources (max {MAX_RESOURCES})")]
     TooManyResources(usize),
+    #[error("policy json is {0} bytes (max {MAX_POLICY_BYTES})")]
     PolicyTooLarge(usize),
 }
-
-impl fmt::Display for PolicyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidJson(m) => write!(f, "invalid policy json: {m}"),
-            Self::InvalidAction(m) => write!(f, "invalid action: {m}"),
-            Self::InvalidResource(m) => write!(f, "invalid resource: {m}"),
-            Self::InvalidCondition(m) => write!(f, "invalid condition: {m}"),
-            Self::InvalidCidr(m) => write!(f, "invalid cidr: {m}"),
-            Self::DuplicateSid(s) => write!(f, "duplicate sid in policy: {s}"),
-            Self::EmptyStatements => write!(f, "policy has no statements"),
-            Self::EmptyActions => write!(f, "statement has no actions"),
-            Self::EmptyResources => write!(f, "statement has no resources"),
-            Self::TooManyStatements(n) => {
-                write!(f, "policy has {n} statements (max {MAX_STATEMENTS})")
-            }
-            Self::TooManyActions(n) => {
-                write!(f, "statement has {n} actions (max {MAX_ACTIONS})")
-            }
-            Self::TooManyResources(n) => {
-                write!(f, "statement has {n} resources (max {MAX_RESOURCES})")
-            }
-            Self::PolicyTooLarge(n) => {
-                write!(f, "policy json is {n} bytes (max {MAX_POLICY_BYTES})")
-            }
-        }
-    }
-}
-
-impl Error for PolicyError {}
 
 // ---------------------------------------------------------------------------
 // Policy: parse + validate + serialize
