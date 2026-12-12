@@ -15,518 +15,367 @@ use std::fmt;
 use std::iter::Peekable;
 use std::str::Chars;
 
-/// Token types for RQL
-#[derive(Debug, Clone, PartialEq)]
-pub enum Token {
+// One ordered list defines the keyword variants, accepted spellings and
+// display names. The first spelling is canonical for diagnostics.
+macro_rules! define_tokens {
+    ($($variant:ident => $word:literal $(| $alias:literal)*,)+ ; $($ident:literal),+) => {
+        /// Token types for RQL
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum Token {
+            $($variant,)+
+
+            // Literals
+            String(String),
+            Integer(i64),
+            Float(f64),
+            /// Raw JSON object literal text — produced when the lexer enters JSON
+            /// sub-mode at a `{` whose first non-whitespace inner char is `"`,
+            /// signalling a standard JSON object. The String holds the verbatim
+            /// `{...}` text, including the enclosing braces. The parser hands it
+            /// to `parse_json` to materialise a `Value::Json`. See issue #86.
+            JsonLiteral(String),
+
+            // Identifiers
+            Ident(String),
+            /// SQL double-quoted identifier; kept distinct from contextual keywords.
+            QuotedIdent(String),
+
+            // Operators
+            Eq,      // =
+            Ne,      // <> or !=
+            Lt,      // <
+            Le,      // <=
+            Gt,      // >
+            Ge,      // >=
+            Plus,    // +
+            Minus,   // -
+            Star,    // *
+            Slash,   // /
+            Percent, // %
+            Tilde,   // ~
+
+            // Delimiters
+            LParen,      // (
+            RParen,      // )
+            LBracket,    // [
+            RBracket,    // ]
+            LBrace,      // {
+            RBrace,      // }
+            Comma,       // ,
+            Dot,         // .
+            Colon,       // :
+            DoubleColon, // ::
+            Semi,        // ;
+            Dollar,      // $
+            Question,    // ?
+
+            // Named-argument syntax (e.g. `louvain(g, resolution => 0.5)`)
+            FatArrow, // =>
+
+            // Graph syntax
+            Arrow,        // ->
+            ArrowText,    // ->>
+            JsonContains, // @>
+            ContainedBy,  // <@
+            ArrayOverlap, // &&
+            JsonTextPath, // #>>
+            ArrowLeft,    // <-
+            Dash,         // -
+            DotDot,       // ..
+            Pipe,         // |
+            DoublePipe,   // ||
+
+            // End of input
+            Eof,
+        }
+
+        impl Token {
+            // Both slices hold ASCII bytes and refer to the same word.
+            fn from_ascii_word(upper: &str, original: &[u8]) -> Self {
+                match upper {
+                    $($word $(| $alias)* => Self::$variant,)*
+                    $($ident)|+ => Self::Ident(upper.to_owned()),
+                    _ => Self::Ident(
+                        std::str::from_utf8(original)
+                            .expect("invariant: stack_buf holds ASCII bytes")
+                            .to_owned(),
+                    ),
+                }
+            }
+        }
+
+        impl fmt::Display for Token {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self {
+                    $(Token::$variant => write!(f, $word),)+
+                    Token::String(s) => write!(f, "'{}'", s),
+                    Token::Integer(n) => write!(f, "{}", n),
+                    Token::Float(n) => write!(f, "{}", n),
+                    Token::JsonLiteral(s) => write!(f, "{}", s),
+                    Token::Ident(s) => write!(f, "{}", s),
+                    Token::QuotedIdent(s) => write!(f, "\"{}\"", s.replace('"', "\"\"")),
+                    Token::Eq => write!(f, "="),
+                    Token::Ne => write!(f, "<>"),
+                    Token::Lt => write!(f, "<"),
+                    Token::Le => write!(f, "<="),
+                    Token::Gt => write!(f, ">"),
+                    Token::Ge => write!(f, ">="),
+                    Token::Plus => write!(f, "+"),
+                    Token::Minus => write!(f, "-"),
+                    Token::Star => write!(f, "*"),
+                    Token::Slash => write!(f, "/"),
+                    Token::Percent => write!(f, "%"),
+                    Token::Tilde => write!(f, "~"),
+                    Token::LParen => write!(f, "("),
+                    Token::RParen => write!(f, ")"),
+                    Token::LBracket => write!(f, "["),
+                    Token::RBracket => write!(f, "]"),
+                    Token::LBrace => write!(f, "{{"),
+                    Token::RBrace => write!(f, "}}"),
+                    Token::Comma => write!(f, ","),
+                    Token::Dot => write!(f, "."),
+                    Token::Colon => write!(f, ":"),
+                    Token::DoubleColon => write!(f, "::"),
+                    Token::Semi => write!(f, ";"),
+                    Token::Dollar => write!(f, "$"),
+                    Token::Question => write!(f, "?"),
+                    Token::FatArrow => write!(f, "=>"),
+                    Token::Arrow => write!(f, "->"),
+                    Token::ArrowText => write!(f, "->>"),
+                    Token::JsonContains => write!(f, "@>"),
+                    Token::ContainedBy => write!(f, "<@"),
+                    Token::ArrayOverlap => write!(f, "&&"),
+                    Token::JsonTextPath => write!(f, "#>>"),
+                    Token::ArrowLeft => write!(f, "<-"),
+                    Token::Dash => write!(f, "-"),
+                    Token::DotDot => write!(f, ".."),
+                    Token::Pipe => write!(f, "|"),
+                    Token::DoublePipe => write!(f, "||"),
+                    Token::Eof => write!(f, "EOF"),
+                }
+            }
+        }
+    };
+}
+
+define_tokens! {
     // Keywords
-    Select,
-    From,
-    Where,
-    And,
-    Or,
-    Not,
-    Match,
-    Return,
-    Join,
-    Graph,
-    Path,
-    To,
-    Via,
-    On,
-    As,
-    Is,
-    Null,
-    Between,
-    Like,
-    In,
-    Order,
-    By,
-    Asc,
-    Desc,
-    Nulls,
-    First,
-    Last,
-    Limit,
-    Offset,
-    Inner,
-    Left,
-    Right,
-    Outer,
-    Full,
-    Cross,
-    Starts,
-    Ends,
-    With,
-    Contains,
-    True,
-    False,
-    Enrich,
-    Group,
-    Count,
-    Sum,
-    Avg,
-    Min,
-    Max,
-    Distinct,
+    Select => "SELECT",
+    From => "FROM",
+    Where => "WHERE",
+    And => "AND",
+    Or => "OR",
+    Not => "NOT",
+    Match => "MATCH",
+    Return => "RETURN",
+    Join => "JOIN",
+    Graph => "GRAPH",
+    Path => "PATH",
+    To => "TO",
+    Via => "VIA",
+    On => "ON",
+    As => "AS",
+    Is => "IS",
+    Null => "NULL",
+    Between => "BETWEEN",
+    Like => "LIKE",
+    In => "IN",
+    Order => "ORDER",
+    By => "BY",
+    Asc => "ASC",
+    Desc => "DESC",
+    Nulls => "NULLS",
+    First => "FIRST",
+    Last => "LAST",
+    Limit => "LIMIT",
+    Offset => "OFFSET",
+    Inner => "INNER",
+    Left => "LEFT",
+    Right => "RIGHT",
+    Outer => "OUTER",
+    Full => "FULL",
+    Cross => "CROSS",
+    Starts => "STARTS",
+    Ends => "ENDS",
+    With => "WITH",
+    Contains => "CONTAINS",
+    True => "TRUE",
+    False => "FALSE",
+    Enrich => "ENRICH",
+    Group => "GROUP",
+    Count => "COUNT",
+    Sum => "SUM",
+    Avg => "AVG",
+    Min => "MIN",
+    Max => "MAX",
+    Distinct => "DISTINCT",
 
     // Vector query keywords
-    Vector,
-    Search,
-    Similar,
-    Collection,
-    Metric,
-    Threshold,
-    K,
-    Hybrid,
-    Fusion,
-    Rerank,
-    Rrf,
-    Intersection,
-    Union,
-    Recursive,
-    All,
-    Weight,
-    L2,
-    Cosine,
-    InnerProduct,
-    Include,
-    Metadata,
-    Vectors,
+    Vector => "VECTOR",
+    Search => "SEARCH",
+    Similar => "SIMILAR",
+    Collection => "COLLECTION",
+    Metric => "METRIC",
+    Threshold => "THRESHOLD",
+    K => "K",
+    Hybrid => "HYBRID",
+    Fusion => "FUSION",
+    Rerank => "RERANK",
+    Rrf => "RRF",
+    Intersection => "INTERSECTION",
+    Union => "UNION",
+    Recursive => "RECURSIVE",
+    All => "ALL",
+    Weight => "WEIGHT",
+    L2 => "L2",
+    Cosine => "COSINE",
+    InnerProduct => "INNER_PRODUCT" | "INNERPRODUCT",
+    Include => "INCLUDE",
+    Metadata => "METADATA",
+    Vectors => "VECTORS",
 
     // DML/DDL keywords
-    Insert,
-    Into,
-    Values,
-    Update,
-    Set,
-    Delete,
-    Truncate,
-    Create,
-    Table,
-    Drop,
-    Alter,
-    Add,
-    Column,
-    Primary,
+    Insert => "INSERT",
+    Into => "INTO",
+    Values => "VALUES",
+    Update => "UPDATE",
+    Set => "SET",
+    Delete => "DELETE",
+    Truncate => "TRUNCATE",
+    Create => "CREATE",
+    Table => "TABLE",
+    Drop => "DROP",
+    Alter => "ALTER",
+    Add => "ADD",
+    Column => "COLUMN",
+    Primary => "PRIMARY",
     // EXPLAIN ALTER FOR — schema diff command
-    Explain,
-    For,
-    Format,
-    Json,
-    Key,
-    Default,
-    Compress,
-    Index,
-    Unique,
-    If,
-    Exists,
-    Returning,
-    Cascade,
-    Rename,
-    Using,
+    Explain => "EXPLAIN",
+    For => "FOR",
+    Format => "FORMAT",
+    Json => "JSON",
+    Key => "KEY",
+    Default => "DEFAULT",
+    Compress => "COMPRESS",
+    Index => "INDEX",
+    Unique => "UNIQUE",
+    If => "IF",
+    Exists => "EXISTS",
+    Returning => "RETURNING",
+    Cascade => "CASCADE",
+    Rename => "RENAME",
+    Using => "USING",
 
     // Entity type keywords
-    Node,
-    Edge,
-    Document,
-    Kv,
+    Node => "NODE",
+    Edge => "EDGE",
+    Document => "DOCUMENT",
+    Kv => "KV",
 
     // Time-series & Queue keywords
-    Timeseries,
-    Retention,
-    Queue,
-    Tree,
-    Push,
-    Pop,
-    Peek,
-    Purge,
-    Ack,
-    Nack,
-    Priority,
+    Timeseries => "TIMESERIES",
+    Retention => "RETENTION",
+    Queue => "QUEUE",
+    Tree => "TREE",
+    Push => "PUSH",
+    Pop => "POP",
+    Peek => "PEEK",
+    Purge => "PURGE",
+    Ack => "ACK",
+    Nack => "NACK",
+    Priority => "PRIORITY",
 
     // Graph command keywords
-    Neighborhood,
-    ShortestPath,
-    Centrality,
-    Community,
-    Components,
-    Cycles,
-    Traverse,
-    Depth,
-    Direction,
-    Algorithm,
-    Strategy,
-    MaxIterations,
-    MaxLength,
-    Mode,
-    Clustering,
-    TopologicalSort,
-    Properties,
-    Text,
-    Fuzzy,
-    MinScore,
+    Neighborhood => "NEIGHBORHOOD",
+    ShortestPath => "SHORTEST_PATH" | "SHORTESTPATH",
+    Centrality => "CENTRALITY",
+    Community => "COMMUNITY",
+    Components => "COMPONENTS",
+    Cycles => "CYCLES",
+    Traverse => "TRAVERSE",
+    Depth => "DEPTH",
+    Direction => "DIRECTION",
+    Algorithm => "ALGORITHM",
+    Strategy => "STRATEGY",
+    MaxIterations => "MAX_ITERATIONS" | "MAXITERATIONS",
+    MaxLength => "MAX_LENGTH" | "MAXLENGTH",
+    Mode => "MODE",
+    Clustering => "CLUSTERING",
+    TopologicalSort => "TOPOLOGICAL_SORT" | "TOPOLOGICALSORT",
+    Properties => "PROPERTIES",
+    Text => "TEXT",
+    Fuzzy => "FUZZY",
+    MinScore => "MIN_SCORE" | "MINSCORE",
 
     // Transaction control keywords (Phase 1.1 PG parity)
-    Begin,
-    Commit,
-    Rollback,
-    Savepoint,
-    Release,
-    Start,
-    Transaction,
-    Work,
+    Begin => "BEGIN",
+    Commit => "COMMIT",
+    Rollback => "ROLLBACK",
+    Savepoint => "SAVEPOINT",
+    Release => "RELEASE",
+    Start => "START",
+    Transaction => "TRANSACTION",
+    Work => "WORK",
 
     // Maintenance keywords (Phase 1.2 PG parity)
-    Vacuum,
-    Analyze,
+    Vacuum => "VACUUM",
+    Analyze => "ANALYZE",
 
     // Schema + sequence keywords (Phase 1.3 PG parity)
-    Schema,
-    Sequence,
-    Increment,
+    Schema => "SCHEMA",
+    Sequence => "SEQUENCE",
+    Increment => "INCREMENT",
 
     // COPY command keywords (Phase 1.5 PG parity)
-    Copy,
-    Header,
-    Delimiter,
+    Copy => "COPY",
+    Header => "HEADER",
+    Delimiter => "DELIMITER",
 
     // View keywords (Phase 2.1 PG parity)
-    View,
-    Materialized,
-    Refresh,
+    View => "VIEW",
+    Materialized => "MATERIALIZED",
+    Refresh => "REFRESH",
 
     // Partitioning keywords (Phase 2.2 PG parity)
-    Partition,
-    Range,
-    List,
-    Hash,
-    Attach,
-    Detach,
-    Of,
+    Partition => "PARTITION",
+    Range => "RANGE",
+    List => "LIST",
+    Hash => "HASH",
+    Attach => "ATTACH",
+    Detach => "DETACH",
+    Of => "OF",
 
     // Row Level Security keywords (Phase 2.5 PG parity)
-    Policy,
-    Enable,
-    Disable,
-    Security,
-    Row,
-    Level,
+    Policy => "POLICY",
+    Enable => "ENABLE",
+    Disable => "DISABLE",
+    Security => "SECURITY",
+    Row => "ROW",
+    Level => "LEVEL",
 
     // Foreign Data Wrapper keywords (Phase 3.2 PG parity)
-    Foreign,
-    Server,
-    Wrapper,
-    Options,
-    Data,
+    Foreign => "FOREIGN",
+    Server => "SERVER",
+    Wrapper => "WRAPPER",
+    Options => "OPTIONS",
+    Data => "DATA",
 
     // SESSIONIZE operator (issue #585 slice 8).
-    Sessionize,
-    Gap,
+    Sessionize => "SESSIONIZE",
+    Gap => "GAP",
 
     // Window OVER-clause keywords (issue #589 slice 7a).
     // Note: PARTITION, RANGE, BETWEEN, ROW already exist for DDL/predicate
     // contexts; reused here in window context.
-    Over,
-    Rows,
-    Preceding,
-    Following,
-    Unbounded,
-    Current,
+    Over => "OVER",
+    Rows => "ROWS",
+    Preceding => "PRECEDING",
+    Following => "FOLLOWING",
+    Unbounded => "UNBOUNDED",
+    Current => "CURRENT",
 
-    // Literals
-    String(String),
-    Integer(i64),
-    Float(f64),
-    /// Raw JSON object literal text — produced when the lexer enters JSON
-    /// sub-mode at a `{` whose first non-whitespace inner char is `"`,
-    /// signalling a standard JSON object. The String holds the verbatim
-    /// `{...}` text, including the enclosing braces. The parser hands it
-    /// to `parse_json` to materialise a `Value::Json`. See issue #86.
-    JsonLiteral(String),
-
-    // Identifiers
-    Ident(String),
-    /// SQL double-quoted identifier; kept distinct from contextual keywords.
-    QuotedIdent(String),
-
-    // Operators
-    Eq,      // =
-    Ne,      // <> or !=
-    Lt,      // <
-    Le,      // <=
-    Gt,      // >
-    Ge,      // >=
-    Plus,    // +
-    Minus,   // -
-    Star,    // *
-    Slash,   // /
-    Percent, // %
-    Tilde,   // ~
-
-    // Delimiters
-    LParen,      // (
-    RParen,      // )
-    LBracket,    // [
-    RBracket,    // ]
-    LBrace,      // {
-    RBrace,      // }
-    Comma,       // ,
-    Dot,         // .
-    Colon,       // :
-    DoubleColon, // ::
-    Semi,        // ;
-    Dollar,      // $
-    Question,    // ?
-
-    // Named-argument syntax (e.g. `louvain(g, resolution => 0.5)`)
-    FatArrow, // =>
-
-    // Graph syntax
-    Arrow,        // ->
-    ArrowText,    // ->>
-    JsonContains, // @>
-    ContainedBy,  // <@
-    ArrayOverlap, // &&
-    JsonTextPath, // #>>
-    ArrowLeft,    // <-
-    Dash,         // -
-    DotDot,       // ..
-    Pipe,         // |
-    DoublePipe,   // ||
-
-    // End of input
-    Eof,
-}
-
-impl fmt::Display for Token {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Token::Select => write!(f, "SELECT"),
-            Token::From => write!(f, "FROM"),
-            Token::Where => write!(f, "WHERE"),
-            Token::And => write!(f, "AND"),
-            Token::Or => write!(f, "OR"),
-            Token::Not => write!(f, "NOT"),
-            Token::Match => write!(f, "MATCH"),
-            Token::Return => write!(f, "RETURN"),
-            Token::Join => write!(f, "JOIN"),
-            Token::Graph => write!(f, "GRAPH"),
-            Token::Path => write!(f, "PATH"),
-            Token::To => write!(f, "TO"),
-            Token::Via => write!(f, "VIA"),
-            Token::On => write!(f, "ON"),
-            Token::As => write!(f, "AS"),
-            Token::Is => write!(f, "IS"),
-            Token::Null => write!(f, "NULL"),
-            Token::Between => write!(f, "BETWEEN"),
-            Token::Like => write!(f, "LIKE"),
-            Token::In => write!(f, "IN"),
-            Token::Order => write!(f, "ORDER"),
-            Token::By => write!(f, "BY"),
-            Token::Asc => write!(f, "ASC"),
-            Token::Desc => write!(f, "DESC"),
-            Token::Nulls => write!(f, "NULLS"),
-            Token::First => write!(f, "FIRST"),
-            Token::Last => write!(f, "LAST"),
-            Token::Limit => write!(f, "LIMIT"),
-            Token::Offset => write!(f, "OFFSET"),
-            Token::Inner => write!(f, "INNER"),
-            Token::Left => write!(f, "LEFT"),
-            Token::Right => write!(f, "RIGHT"),
-            Token::Outer => write!(f, "OUTER"),
-            Token::Full => write!(f, "FULL"),
-            Token::Cross => write!(f, "CROSS"),
-            Token::Starts => write!(f, "STARTS"),
-            Token::Ends => write!(f, "ENDS"),
-            Token::With => write!(f, "WITH"),
-            Token::Contains => write!(f, "CONTAINS"),
-            Token::True => write!(f, "TRUE"),
-            Token::False => write!(f, "FALSE"),
-            Token::Enrich => write!(f, "ENRICH"),
-            Token::Group => write!(f, "GROUP"),
-            Token::Count => write!(f, "COUNT"),
-            Token::Sum => write!(f, "SUM"),
-            Token::Avg => write!(f, "AVG"),
-            Token::Min => write!(f, "MIN"),
-            Token::Max => write!(f, "MAX"),
-            Token::Distinct => write!(f, "DISTINCT"),
-            Token::Vector => write!(f, "VECTOR"),
-            Token::Search => write!(f, "SEARCH"),
-            Token::Similar => write!(f, "SIMILAR"),
-            Token::Collection => write!(f, "COLLECTION"),
-            Token::Metric => write!(f, "METRIC"),
-            Token::Threshold => write!(f, "THRESHOLD"),
-            Token::K => write!(f, "K"),
-            Token::Hybrid => write!(f, "HYBRID"),
-            Token::Fusion => write!(f, "FUSION"),
-            Token::Rerank => write!(f, "RERANK"),
-            Token::Rrf => write!(f, "RRF"),
-            Token::Intersection => write!(f, "INTERSECTION"),
-            Token::Union => write!(f, "UNION"),
-            Token::Recursive => write!(f, "RECURSIVE"),
-            Token::All => write!(f, "ALL"),
-            Token::Weight => write!(f, "WEIGHT"),
-            Token::L2 => write!(f, "L2"),
-            Token::Cosine => write!(f, "COSINE"),
-            Token::InnerProduct => write!(f, "INNER_PRODUCT"),
-            Token::Include => write!(f, "INCLUDE"),
-            Token::Metadata => write!(f, "METADATA"),
-            Token::Vectors => write!(f, "VECTORS"),
-            Token::Explain => write!(f, "EXPLAIN"),
-            Token::For => write!(f, "FOR"),
-            Token::Format => write!(f, "FORMAT"),
-            Token::Json => write!(f, "JSON"),
-            Token::Insert => write!(f, "INSERT"),
-            Token::Into => write!(f, "INTO"),
-            Token::Values => write!(f, "VALUES"),
-            Token::Update => write!(f, "UPDATE"),
-            Token::Set => write!(f, "SET"),
-            Token::Delete => write!(f, "DELETE"),
-            Token::Truncate => write!(f, "TRUNCATE"),
-            Token::Create => write!(f, "CREATE"),
-            Token::Table => write!(f, "TABLE"),
-            Token::Drop => write!(f, "DROP"),
-            Token::Alter => write!(f, "ALTER"),
-            Token::Add => write!(f, "ADD"),
-            Token::Column => write!(f, "COLUMN"),
-            Token::Primary => write!(f, "PRIMARY"),
-            Token::Key => write!(f, "KEY"),
-            Token::Default => write!(f, "DEFAULT"),
-            Token::Compress => write!(f, "COMPRESS"),
-            Token::Index => write!(f, "INDEX"),
-            Token::Unique => write!(f, "UNIQUE"),
-            Token::If => write!(f, "IF"),
-            Token::Exists => write!(f, "EXISTS"),
-            Token::Returning => write!(f, "RETURNING"),
-            Token::Cascade => write!(f, "CASCADE"),
-            Token::Rename => write!(f, "RENAME"),
-            Token::Using => write!(f, "USING"),
-            Token::Node => write!(f, "NODE"),
-            Token::Edge => write!(f, "EDGE"),
-            Token::Document => write!(f, "DOCUMENT"),
-            Token::Kv => write!(f, "KV"),
-            Token::Timeseries => write!(f, "TIMESERIES"),
-            Token::Retention => write!(f, "RETENTION"),
-            Token::Queue => write!(f, "QUEUE"),
-            Token::Tree => write!(f, "TREE"),
-            Token::Push => write!(f, "PUSH"),
-            Token::Pop => write!(f, "POP"),
-            Token::Peek => write!(f, "PEEK"),
-            Token::Purge => write!(f, "PURGE"),
-            Token::Ack => write!(f, "ACK"),
-            Token::Nack => write!(f, "NACK"),
-            Token::Priority => write!(f, "PRIORITY"),
-            Token::Neighborhood => write!(f, "NEIGHBORHOOD"),
-            Token::ShortestPath => write!(f, "SHORTEST_PATH"),
-            Token::Centrality => write!(f, "CENTRALITY"),
-            Token::Community => write!(f, "COMMUNITY"),
-            Token::Components => write!(f, "COMPONENTS"),
-            Token::Cycles => write!(f, "CYCLES"),
-            Token::Traverse => write!(f, "TRAVERSE"),
-            Token::Depth => write!(f, "DEPTH"),
-            Token::Direction => write!(f, "DIRECTION"),
-            Token::Algorithm => write!(f, "ALGORITHM"),
-            Token::Strategy => write!(f, "STRATEGY"),
-            Token::MaxIterations => write!(f, "MAX_ITERATIONS"),
-            Token::MaxLength => write!(f, "MAX_LENGTH"),
-            Token::Mode => write!(f, "MODE"),
-            Token::Clustering => write!(f, "CLUSTERING"),
-            Token::TopologicalSort => write!(f, "TOPOLOGICAL_SORT"),
-            Token::Properties => write!(f, "PROPERTIES"),
-            Token::Text => write!(f, "TEXT"),
-            Token::Fuzzy => write!(f, "FUZZY"),
-            Token::MinScore => write!(f, "MIN_SCORE"),
-            Token::Begin => write!(f, "BEGIN"),
-            Token::Commit => write!(f, "COMMIT"),
-            Token::Rollback => write!(f, "ROLLBACK"),
-            Token::Savepoint => write!(f, "SAVEPOINT"),
-            Token::Release => write!(f, "RELEASE"),
-            Token::Start => write!(f, "START"),
-            Token::Transaction => write!(f, "TRANSACTION"),
-            Token::Work => write!(f, "WORK"),
-            Token::Vacuum => write!(f, "VACUUM"),
-            Token::Analyze => write!(f, "ANALYZE"),
-            Token::Schema => write!(f, "SCHEMA"),
-            Token::Sequence => write!(f, "SEQUENCE"),
-            Token::Increment => write!(f, "INCREMENT"),
-            Token::Copy => write!(f, "COPY"),
-            Token::Header => write!(f, "HEADER"),
-            Token::Delimiter => write!(f, "DELIMITER"),
-            Token::View => write!(f, "VIEW"),
-            Token::Materialized => write!(f, "MATERIALIZED"),
-            Token::Refresh => write!(f, "REFRESH"),
-            Token::Partition => write!(f, "PARTITION"),
-            Token::Range => write!(f, "RANGE"),
-            Token::List => write!(f, "LIST"),
-            Token::Hash => write!(f, "HASH"),
-            Token::Attach => write!(f, "ATTACH"),
-            Token::Detach => write!(f, "DETACH"),
-            Token::Of => write!(f, "OF"),
-            Token::Policy => write!(f, "POLICY"),
-            Token::Enable => write!(f, "ENABLE"),
-            Token::Disable => write!(f, "DISABLE"),
-            Token::Security => write!(f, "SECURITY"),
-            Token::Row => write!(f, "ROW"),
-            Token::Level => write!(f, "LEVEL"),
-            Token::Foreign => write!(f, "FOREIGN"),
-            Token::Server => write!(f, "SERVER"),
-            Token::Wrapper => write!(f, "WRAPPER"),
-            Token::Options => write!(f, "OPTIONS"),
-            Token::Data => write!(f, "DATA"),
-            Token::Sessionize => write!(f, "SESSIONIZE"),
-            Token::Gap => write!(f, "GAP"),
-            Token::Over => write!(f, "OVER"),
-            Token::Rows => write!(f, "ROWS"),
-            Token::Preceding => write!(f, "PRECEDING"),
-            Token::Following => write!(f, "FOLLOWING"),
-            Token::Unbounded => write!(f, "UNBOUNDED"),
-            Token::Current => write!(f, "CURRENT"),
-            Token::String(s) => write!(f, "'{}'", s),
-            Token::Integer(n) => write!(f, "{}", n),
-            Token::Float(n) => write!(f, "{}", n),
-            Token::JsonLiteral(s) => write!(f, "{}", s),
-            Token::Ident(s) => write!(f, "{}", s),
-            Token::QuotedIdent(s) => write!(f, "\"{}\"", s.replace('"', "\"\"")),
-            Token::Eq => write!(f, "="),
-            Token::Ne => write!(f, "<>"),
-            Token::Lt => write!(f, "<"),
-            Token::Le => write!(f, "<="),
-            Token::Gt => write!(f, ">"),
-            Token::Ge => write!(f, ">="),
-            Token::Plus => write!(f, "+"),
-            Token::Minus => write!(f, "-"),
-            Token::Star => write!(f, "*"),
-            Token::Slash => write!(f, "/"),
-            Token::Percent => write!(f, "%"),
-            Token::Tilde => write!(f, "~"),
-            Token::LParen => write!(f, "("),
-            Token::RParen => write!(f, ")"),
-            Token::LBracket => write!(f, "["),
-            Token::RBracket => write!(f, "]"),
-            Token::LBrace => write!(f, "{{"),
-            Token::RBrace => write!(f, "}}"),
-            Token::Comma => write!(f, ","),
-            Token::Dot => write!(f, "."),
-            Token::Colon => write!(f, ":"),
-            Token::DoubleColon => write!(f, "::"),
-            Token::Semi => write!(f, ";"),
-            Token::Dollar => write!(f, "$"),
-            Token::Question => write!(f, "?"),
-            Token::FatArrow => write!(f, "=>"),
-            Token::Arrow => write!(f, "->"),
-            Token::ArrowText => write!(f, "->>"),
-            Token::JsonContains => write!(f, "@>"),
-            Token::ContainedBy => write!(f, "<@"),
-            Token::ArrayOverlap => write!(f, "&&"),
-            Token::JsonTextPath => write!(f, "#>>"),
-            Token::ArrowLeft => write!(f, "<-"),
-            Token::Dash => write!(f, "-"),
-            Token::DotDot => write!(f, ".."),
-            Token::Pipe => write!(f, "|"),
-            Token::DoublePipe => write!(f, "||"),
-            Token::Eof => write!(f, "EOF"),
-        }
-    }
+    // List commands are uppercase identifiers, not reserved tokens.
+    ; "LPUSH", "RPUSH", "LPOP", "RPOP"
 }
 
 /// Position in source code
@@ -1161,200 +1010,7 @@ impl<'a> Lexer<'a> {
         let upper = std::str::from_utf8(&upper_buf[..stack_len])
             .expect("invariant: upper_buf holds ASCII bytes");
 
-        // Check for keywords (case-insensitive, zero heap allocations)
-        let token = match upper {
-            "SELECT" => Token::Select,
-            "FROM" => Token::From,
-            "WHERE" => Token::Where,
-            "AND" => Token::And,
-            "OR" => Token::Or,
-            "NOT" => Token::Not,
-            "MATCH" => Token::Match,
-            "RETURN" => Token::Return,
-            "JOIN" => Token::Join,
-            "GRAPH" => Token::Graph,
-            "PATH" => Token::Path,
-            "TO" => Token::To,
-            "VIA" => Token::Via,
-            "ON" => Token::On,
-            "AS" => Token::As,
-            "IS" => Token::Is,
-            "NULL" => Token::Null,
-            "BETWEEN" => Token::Between,
-            "LIKE" => Token::Like,
-            "IN" => Token::In,
-            "ORDER" => Token::Order,
-            "BY" => Token::By,
-            "ASC" => Token::Asc,
-            "DESC" => Token::Desc,
-            "NULLS" => Token::Nulls,
-            "FIRST" => Token::First,
-            "LAST" => Token::Last,
-            "LIMIT" => Token::Limit,
-            "OFFSET" => Token::Offset,
-            "INNER" => Token::Inner,
-            "LEFT" => Token::Left,
-            "RIGHT" => Token::Right,
-            "OUTER" => Token::Outer,
-            "FULL" => Token::Full,
-            "CROSS" => Token::Cross,
-            "STARTS" => Token::Starts,
-            "ENDS" => Token::Ends,
-            "WITH" => Token::With,
-            "CONTAINS" => Token::Contains,
-            "TRUE" => Token::True,
-            "FALSE" => Token::False,
-            "ENRICH" => Token::Enrich,
-            "GROUP" => Token::Group,
-            "COUNT" => Token::Count,
-            "SUM" => Token::Sum,
-            "AVG" => Token::Avg,
-            "MIN" => Token::Min,
-            "MAX" => Token::Max,
-            "DISTINCT" => Token::Distinct,
-            "VECTOR" => Token::Vector,
-            "SEARCH" => Token::Search,
-            "SIMILAR" => Token::Similar,
-            "COLLECTION" => Token::Collection,
-            "METRIC" => Token::Metric,
-            "THRESHOLD" => Token::Threshold,
-            "K" => Token::K,
-            "HYBRID" => Token::Hybrid,
-            "FUSION" => Token::Fusion,
-            "RERANK" => Token::Rerank,
-            "RRF" => Token::Rrf,
-            "INTERSECTION" => Token::Intersection,
-            "UNION" => Token::Union,
-            "RECURSIVE" => Token::Recursive,
-            "ALL" => Token::All,
-            "WEIGHT" => Token::Weight,
-            "L2" => Token::L2,
-            "COSINE" => Token::Cosine,
-            "INNER_PRODUCT" | "INNERPRODUCT" => Token::InnerProduct,
-            "INCLUDE" => Token::Include,
-            "METADATA" => Token::Metadata,
-            "VECTORS" => Token::Vectors,
-            "EXPLAIN" => Token::Explain,
-            "FOR" => Token::For,
-            "FORMAT" => Token::Format,
-            "JSON" => Token::Json,
-            "INSERT" => Token::Insert,
-            "INTO" => Token::Into,
-            "VALUES" => Token::Values,
-            "UPDATE" => Token::Update,
-            "SET" => Token::Set,
-            "DELETE" => Token::Delete,
-            "TRUNCATE" => Token::Truncate,
-            "CREATE" => Token::Create,
-            "TABLE" => Token::Table,
-            "DROP" => Token::Drop,
-            "ALTER" => Token::Alter,
-            "ADD" => Token::Add,
-            "COLUMN" => Token::Column,
-            "PRIMARY" => Token::Primary,
-            "KEY" => Token::Key,
-            "DEFAULT" => Token::Default,
-            "COMPRESS" => Token::Compress,
-            "INDEX" => Token::Index,
-            "UNIQUE" => Token::Unique,
-            "IF" => Token::If,
-            "EXISTS" => Token::Exists,
-            "RETURNING" => Token::Returning,
-            "CASCADE" => Token::Cascade,
-            "RENAME" => Token::Rename,
-            "USING" => Token::Using,
-            "NODE" => Token::Node,
-            "EDGE" => Token::Edge,
-            "DOCUMENT" => Token::Document,
-            "KV" => Token::Kv,
-            "TIMESERIES" => Token::Timeseries,
-            "RETENTION" => Token::Retention,
-            "QUEUE" => Token::Queue,
-            "TREE" => Token::Tree,
-            "PUSH" => Token::Push,
-            "POP" => Token::Pop,
-            "PEEK" => Token::Peek,
-            "PURGE" => Token::Purge,
-            "ACK" => Token::Ack,
-            "NACK" => Token::Nack,
-            "PRIORITY" => Token::Priority,
-            "LPUSH" => Token::Ident("LPUSH".to_string()),
-            "RPUSH" => Token::Ident("RPUSH".to_string()),
-            "LPOP" => Token::Ident("LPOP".to_string()),
-            "RPOP" => Token::Ident("RPOP".to_string()),
-            "NEIGHBORHOOD" => Token::Neighborhood,
-            "SHORTEST_PATH" | "SHORTESTPATH" => Token::ShortestPath,
-            "CENTRALITY" => Token::Centrality,
-            "COMMUNITY" => Token::Community,
-            "COMPONENTS" => Token::Components,
-            "CYCLES" => Token::Cycles,
-            "TRAVERSE" => Token::Traverse,
-            "DEPTH" => Token::Depth,
-            "DIRECTION" => Token::Direction,
-            "ALGORITHM" => Token::Algorithm,
-            "STRATEGY" => Token::Strategy,
-            "MAX_ITERATIONS" | "MAXITERATIONS" => Token::MaxIterations,
-            "MAX_LENGTH" | "MAXLENGTH" => Token::MaxLength,
-            "MODE" => Token::Mode,
-            "CLUSTERING" => Token::Clustering,
-            "TOPOLOGICAL_SORT" | "TOPOLOGICALSORT" => Token::TopologicalSort,
-            "PROPERTIES" => Token::Properties,
-            "TEXT" => Token::Text,
-            "FUZZY" => Token::Fuzzy,
-            "MIN_SCORE" | "MINSCORE" => Token::MinScore,
-            "BEGIN" => Token::Begin,
-            "COMMIT" => Token::Commit,
-            "ROLLBACK" => Token::Rollback,
-            "SAVEPOINT" => Token::Savepoint,
-            "RELEASE" => Token::Release,
-            "START" => Token::Start,
-            "TRANSACTION" => Token::Transaction,
-            "WORK" => Token::Work,
-            "VACUUM" => Token::Vacuum,
-            "ANALYZE" => Token::Analyze,
-            "SCHEMA" => Token::Schema,
-            "SEQUENCE" => Token::Sequence,
-            "INCREMENT" => Token::Increment,
-            "COPY" => Token::Copy,
-            "HEADER" => Token::Header,
-            "DELIMITER" => Token::Delimiter,
-            "VIEW" => Token::View,
-            "MATERIALIZED" => Token::Materialized,
-            "REFRESH" => Token::Refresh,
-            "PARTITION" => Token::Partition,
-            "RANGE" => Token::Range,
-            "LIST" => Token::List,
-            "HASH" => Token::Hash,
-            "ATTACH" => Token::Attach,
-            "DETACH" => Token::Detach,
-            "OF" => Token::Of,
-            "POLICY" => Token::Policy,
-            "ENABLE" => Token::Enable,
-            "DISABLE" => Token::Disable,
-            "SECURITY" => Token::Security,
-            "ROW" => Token::Row,
-            "LEVEL" => Token::Level,
-            "FOREIGN" => Token::Foreign,
-            "SERVER" => Token::Server,
-            "WRAPPER" => Token::Wrapper,
-            "OPTIONS" => Token::Options,
-            "DATA" => Token::Data,
-            "SESSIONIZE" => Token::Sessionize,
-            "GAP" => Token::Gap,
-            "OVER" => Token::Over,
-            "ROWS" => Token::Rows,
-            "PRECEDING" => Token::Preceding,
-            "FOLLOWING" => Token::Following,
-            "UNBOUNDED" => Token::Unbounded,
-            "CURRENT" => Token::Current,
-            _ => Token::Ident(
-                std::str::from_utf8(&stack_buf[..stack_len])
-                    .expect("invariant: stack_buf holds ASCII bytes")
-                    .to_owned(),
-            ),
-        };
-
-        Ok(token)
+        Ok(Token::from_ascii_word(upper, &stack_buf[..stack_len]))
     }
 
     /// Scan less-than variants: <, <=, <>, <-

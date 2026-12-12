@@ -23,19 +23,15 @@ impl<'a> Parser<'a> {
             Token::Ident(name) if name.eq_ignore_ascii_case("SPATIAL") => {
                 self.parse_search_spatial()
             }
-            _ => Err(ParseError::expected(
-                vec![
-                    "SIMILAR",
-                    "TEXT",
-                    "HYBRID",
-                    "MULTIMODAL",
-                    "INDEX",
-                    "CONTEXT",
-                    "SPATIAL",
-                ],
-                self.peek(),
-                self.position(),
-            )),
+            _ => Err(self.expected(vec![
+                "SIMILAR",
+                "TEXT",
+                "HYBRID",
+                "MULTIMODAL",
+                "INDEX",
+                "CONTEXT",
+                "SPATIAL",
+            ])),
         }
     }
 
@@ -178,10 +174,7 @@ impl<'a> Parser<'a> {
 
         // Require at least one of vector or text
         if vector.is_none() && query.is_none() {
-            return Err(ParseError::new(
-                "SEARCH HYBRID requires at least SIMILAR or TEXT".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("SEARCH HYBRID requires at least SIMILAR or TEXT"));
         }
 
         // Parse COLLECTION/IN — tolerate collection names that collide
@@ -189,11 +182,7 @@ impl<'a> Parser<'a> {
         // falling back to `expect_ident_or_keyword` and lowercasing the
         // keyword form so the stored name matches the source casing.
         if !(self.consume(&Token::Collection)? || self.consume(&Token::In)?) {
-            return Err(ParseError::expected(
-                vec!["COLLECTION", "IN"],
-                self.peek(),
-                self.position(),
-            ));
+            return Err(self.expected(vec!["COLLECTION", "IN"]));
         }
         let collection = self.expect_collection_name()?;
 
@@ -309,11 +298,7 @@ impl<'a> Parser<'a> {
         if self.consume_search_ident(expected)? {
             Ok(())
         } else {
-            Err(ParseError::expected(
-                vec![expected],
-                self.peek(),
-                self.position(),
-            ))
+            Err(self.expected(vec![expected]))
         }
     }
 
@@ -589,11 +574,7 @@ impl<'a> Parser<'a> {
                     k_param,
                 }))
             }
-            _ => Err(ParseError::expected(
-                vec!["RADIUS", "BBOX", "WITHIN", "NEAREST"],
-                self.peek(),
-                self.position(),
-            )),
+            _ => Err(self.expected(vec!["RADIUS", "BBOX", "WITHIN", "NEAREST"])),
         }
     }
 
@@ -650,10 +631,10 @@ impl<'a> Parser<'a> {
             self.advance()?;
             return Ok(name);
         }
-        Err(ParseError::new(
-            format!("expected column name, found {}", self.current.token),
-            self.position(),
-        ))
+        Err(self.syntax_error(format!(
+            "expected column name, found {}",
+            self.current.token
+        )))
     }
 
     /// Parse a vector literal: [0.1, 0.2, 0.3]

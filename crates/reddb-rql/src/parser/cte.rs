@@ -124,10 +124,7 @@ impl<'a> Parser<'a> {
                         .collect();
                 }
                 if row.len() != columns.len() {
-                    return Err(ParseError::new(
-                        "VALUES row width does not match its columns",
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("VALUES row width does not match its columns"));
                 }
                 rows.push(row);
                 if !self.consume(&Token::Comma)? {
@@ -148,10 +145,7 @@ impl<'a> Parser<'a> {
         let recursive_term = if self.consume(&Token::Union)? {
             self.expect(Token::All)?;
             if !is_recursive || !matches!(query, QueryExpr::Table(_) | QueryExpr::Join(_)) {
-                return Err(ParseError::new(
-                    "UNION ALL requires a recursive SELECT CTE",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("UNION ALL requires a recursive SELECT CTE"));
             }
             let term = if self.check(&Token::Select) {
                 self.parse_recursive_select_term()?
@@ -159,10 +153,7 @@ impl<'a> Parser<'a> {
                 self.parse_query_expr()?
             };
             if !matches!(term, QueryExpr::Table(_) | QueryExpr::Join(_)) {
-                return Err(ParseError::new(
-                    "recursive term must be a SELECT",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("recursive term must be a SELECT"));
             }
             Some(Box::new(term))
         } else {

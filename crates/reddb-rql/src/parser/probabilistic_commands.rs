@@ -54,11 +54,7 @@ impl<'a> Parser<'a> {
                     ProbabilisticCommand::HllInfo { name },
                 ))
             }
-            _ => Err(ParseError::expected(
-                vec!["ADD", "COUNT", "MERGE", "INFO"],
-                self.peek(),
-                self.position(),
-            )),
+            _ => Err(self.expected(vec!["ADD", "COUNT", "MERGE", "INFO"])),
         }
     }
 
@@ -110,11 +106,7 @@ impl<'a> Parser<'a> {
                     ProbabilisticCommand::SketchInfo { name },
                 ))
             }
-            _ => Err(ParseError::expected(
-                vec!["ADD", "COUNT", "MERGE", "INFO"],
-                self.peek(),
-                self.position(),
-            )),
+            _ => Err(self.expected(vec!["ADD", "COUNT", "MERGE", "INFO"])),
         }
     }
 
@@ -161,11 +153,7 @@ impl<'a> Parser<'a> {
                     ProbabilisticCommand::FilterInfo { name },
                 ))
             }
-            _ => Err(ParseError::expected(
-                vec!["ADD", "CHECK", "DELETE", "COUNT", "INFO"],
-                self.peek(),
-                self.position(),
-            )),
+            _ => Err(self.expected(vec!["ADD", "CHECK", "DELETE", "COUNT", "INFO"])),
         }
     }
 
@@ -235,11 +223,7 @@ impl<'a> Parser<'a> {
                     },
                 ))
             }
-            _ => Err(ParseError::expected(
-                vec!["HLL", "SKETCH", "FILTER"],
-                self.peek(),
-                self.position(),
-            )),
+            _ => Err(self.expected(vec!["HLL", "SKETCH", "FILTER"])),
         }
     }
 
@@ -270,11 +254,7 @@ impl<'a> Parser<'a> {
                     ProbabilisticCommand::DropFilter { name, if_exists },
                 ))
             }
-            _ => Err(ParseError::expected(
-                vec!["HLL", "SKETCH", "FILTER"],
-                self.peek(),
-                self.position(),
-            )),
+            _ => Err(self.expected(vec!["HLL", "SKETCH", "FILTER"])),
         }
     }
 }

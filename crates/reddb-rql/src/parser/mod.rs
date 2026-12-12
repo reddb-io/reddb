@@ -175,6 +175,14 @@ impl<'a> Parser<'a> {
         self.current.start
     }
 
+    pub(crate) fn expected(&self, tokens: Vec<&str>) -> ParseError {
+        ParseError::expected(tokens, self.peek(), self.position())
+    }
+
+    pub(crate) fn syntax_error(&self, message: impl Into<String>) -> ParseError {
+        ParseError::new(message, self.position())
+    }
+
     /// Advance to next token
     pub fn advance(&mut self) -> Result<Token, ParseError> {
         self.tokens_consumed += 1;
@@ -214,11 +222,7 @@ impl<'a> Parser<'a> {
         if self.check(&expected) {
             self.advance()
         } else {
-            Err(ParseError::expected(
-                vec![&expected.to_string()],
-                &self.current.token,
-                self.position(),
-            ))
+            Err(self.expected(vec![&expected.to_string()]))
         }
     }
 
@@ -227,16 +231,12 @@ impl<'a> Parser<'a> {
         match &self.current.token {
             Token::Ident(name) | Token::QuotedIdent(name) => {
                 if name.is_empty() || name.contains('\0') {
-                    return Err(ParseError::new(
-                        "SQL identifiers must be nonempty and contain no NUL".to_string(),
-                        self.position(),
-                    ));
+                    return Err(
+                        self.syntax_error("SQL identifiers must be nonempty and contain no NUL")
+                    );
                 }
                 if matches!(self.peek(), Token::QuotedIdent(_)) && name.contains('.') {
-                    return Err(ParseError::new(
-                        "literal dots in quoted identifiers are not supported; quote each path segment separately".to_string(),
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("literal dots in quoted identifiers are not supported; quote each path segment separately"));
                 }
                 let name = name.clone();
                 self.advance()?;
@@ -263,10 +263,7 @@ impl<'a> Parser<'a> {
     ) -> Result<String, ParseError> {
         if let Token::QuotedIdent(name) = self.peek() {
             if name.contains('\0') || name.split('.').any(|part| part.is_empty() || part == "*") {
-                return Err(ParseError::new(
-                    "collection names require nonempty dot-separated segments without NUL or wildcard segments".to_string(),
-                    self.position(),
-                ));
+                return Err(self.syntax_error("collection names require nonempty dot-separated segments without NUL or wildcard segments"));
             }
             let name = name.clone();
             self.advance()?;
@@ -281,11 +278,7 @@ impl<'a> Parser<'a> {
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
                 || matches!(self.peek(), Token::String(_) | Token::JsonLiteral(_))
             {
-                return Err(ParseError::expected(
-                    vec!["collection name segment"],
-                    self.peek(),
-                    self.position(),
-                ));
+                return Err(self.expected(vec!["collection name segment"]));
             }
             self.expect_ident_or_keyword()
                 .map(|name| name.to_ascii_lowercase())
@@ -404,11 +397,7 @@ impl<'a> Parser<'a> {
             | Token::Semi
             | Token::Star
             | Token::Plus
-            | Token::Slash => Err(ParseError::expected(
-                vec!["identifier or type name"],
-                &self.current.token,
-                self.position(),
-            )),
+            | Token::Slash => Err(self.expected(vec!["identifier or type name"])),
             // All other keywords can potentially be type names
             _ => {
                 self.advance()?;
@@ -496,17 +485,15 @@ impl<'a> Parser<'a> {
                         n as usize
                     }
                     _ => {
-                        return Err(ParseError::new(
-                            format!("expected `$N` (N >= 1) for {field} parameter"),
-                            self.position(),
-                        ));
+                        return Err(self.syntax_error(format!(
+                            "expected `$N` (N >= 1) for {field} parameter"
+                        )));
                     }
                 };
                 if self.placeholder_mode == PlaceholderMode::Question {
-                    return Err(ParseError::new(
-                        "cannot mix `?` and `$N` placeholders in one statement".to_string(),
-                        self.position(),
-                    ));
+                    return Err(
+                        self.syntax_error("cannot mix `?` and `$N` placeholders in one statement")
+                    );
                 }
                 self.placeholder_mode = PlaceholderMode::Dollar;
                 Ok(n - 1)
@@ -532,20 +519,14 @@ impl<'a> Parser<'a> {
         let question_end = self.current.end;
         self.expect(Token::Question)?;
         if self.placeholder_mode == PlaceholderMode::Dollar {
-            return Err(ParseError::new(
-                "cannot mix `?` and `$N` placeholders in one statement".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("cannot mix `?` and `$N` placeholders in one statement"));
         }
         self.placeholder_mode = PlaceholderMode::Question;
 
         if let Token::Integer(n) = *self.peek() {
             if self.current.start.offset == question_end.offset {
                 if n < 1 {
-                    return Err(ParseError::new(
-                        "placeholder index must be >= 1".to_string(),
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("placeholder index must be >= 1"));
                 }
                 let end = self.current.end;
                 self.advance()?;
@@ -668,8 +649,7 @@ impl<'a> Parser<'a> {
     /// surface a "non-literal not supported in this position" error.
     pub fn parse_expr_value(&mut self) -> Result<Value, ParseError> {
         let expr = self.parse_expr()?;
-        crate::sql_lowering::fold_expr_to_value(expr)
-            .map_err(|msg| ParseError::new(msg, self.position()))
+        crate::sql_lowering::fold_expr_to_value(expr).map_err(|msg| self.syntax_error(msg))
     }
 }
 

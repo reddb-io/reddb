@@ -162,17 +162,13 @@ impl<'a> Parser<'a> {
                 || output.offset.is_some()
                 || output.offset_param.is_some()
             {
-                return Err(ParseError::new(
+                return Err(self.syntax_error(
                     "parenthesize a set-operation operand with ORDER BY or pagination",
-                    self.position(),
                 ));
             }
             operators += 1;
             if operators > MAX_SET_OPERATORS {
-                return Err(ParseError::new(
-                    "too many SQL set operators",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("too many SQL set operators"));
             }
             self.advance()?;
             let all = self.consume(&Token::All)?;
@@ -191,10 +187,7 @@ impl<'a> Parser<'a> {
                 right
             };
             if !matches!(right, QueryExpr::Table(_) | QueryExpr::Join(_)) {
-                return Err(ParseError::new(
-                    "set operations require SELECT operands",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("set operations require SELECT operands"));
             }
             if matches!(operator, SqlSetOperator::Intersect { .. }) {
                 intersect_term =
@@ -270,10 +263,7 @@ impl<'a> Parser<'a> {
                 &mut j.offset_param,
             ),
             _ => {
-                return Err(ParseError::new(
-                    "set operations require SELECT operands",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("set operations require SELECT operands"));
             }
         };
         output.order_by = std::mem::take(order);
@@ -306,10 +296,9 @@ impl<'a> Parser<'a> {
     ) -> Result<(Vec<String>, Vec<(String, f64)>, Vec<(String, QueryExpr)>), ParseError> {
         // Zero-argument form `name()` is rejected with a clear message.
         if matches!(self.peek(), Token::RParen) {
-            return Err(ParseError::new(
-                format!("table function '{name}' requires at least one argument"),
-                self.position(),
-            ));
+            return Err(self.syntax_error(format!(
+                "table function '{name}' requires at least one argument"
+            )));
         }
 
         let mut args = Vec::new();
@@ -358,12 +347,9 @@ impl<'a> Parser<'a> {
             } else if named_args.is_empty() && subquery_args.is_empty() {
                 args.push(ident);
             } else {
-                return Err(ParseError::new(
-                    format!(
+                return Err(self.syntax_error(format!(
                         "table function '{name}' positional argument '{ident}' cannot follow a named argument"
-                    ),
-                    self.position(),
-                ));
+                    )));
             }
 
             // A comma continues the list; a `)` ends it (consumed by caller).
@@ -411,12 +397,9 @@ impl<'a> Parser<'a> {
         // Inline-graph form: exactly one `nodes` and one `edges` subquery, no
         // positional graph-collection argument.
         if !args.is_empty() {
-            return Err(ParseError::new(
-                format!(
+            return Err(self.syntax_error(format!(
                     "table function '{name}' inline form takes no positional graph argument; pass `nodes => (…), edges => (…)`"
-                ),
-                self.position(),
-            ));
+                )));
         }
 
         let mut nodes: Option<QueryExpr> = None;
@@ -424,41 +407,29 @@ impl<'a> Parser<'a> {
         for (key, query) in subquery_args {
             if key.eq_ignore_ascii_case("nodes") {
                 if nodes.is_some() {
-                    return Err(ParseError::new(
-                        format!(
-                            "table function '{name}' has a duplicate 'nodes' subquery argument"
-                        ),
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error(format!(
+                        "table function '{name}' has a duplicate 'nodes' subquery argument"
+                    )));
                 }
                 nodes = Some(query);
             } else if key.eq_ignore_ascii_case("edges") {
                 if edges.is_some() {
-                    return Err(ParseError::new(
-                        format!(
-                            "table function '{name}' has a duplicate 'edges' subquery argument"
-                        ),
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error(format!(
+                        "table function '{name}' has a duplicate 'edges' subquery argument"
+                    )));
                 }
                 edges = Some(query);
             } else {
-                return Err(ParseError::new(
-                    format!(
+                return Err(self.syntax_error(format!(
                         "table function '{name}' has no subquery argument '{key}' (expected 'nodes' or 'edges')"
-                    ),
-                    self.position(),
-                ));
+                    )));
             }
         }
 
         let (Some(nodes), Some(edges)) = (nodes, edges) else {
-            return Err(ParseError::new(
-                format!(
+            return Err(self.syntax_error(format!(
                     "table function '{name}' inline form requires both `nodes => (…)` and `edges => (…)` subqueries"
-                ),
-                self.position(),
-            ));
+                )));
         };
 
         Ok(TableSource::InlineGraphFunction {
@@ -506,10 +477,7 @@ impl<'a> Parser<'a> {
         let table = if has_from {
             if self.consume(&Token::Queue)? {
                 if !distinct_on.is_empty() {
-                    return Err(ParseError::new(
-                        "DISTINCT ON is unsupported for queue reads",
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("DISTINCT ON is unsupported for queue reads"));
                 }
                 let queue = self.expect_ident()?;
                 let filter = if self.consume(&Token::Where)? {
@@ -531,10 +499,7 @@ impl<'a> Parser<'a> {
             } else if self.check(&Token::LParen) {
                 self.advance()?; // consume '('
                 if !self.check(&Token::Select) {
-                    return Err(ParseError::new(
-                        "subquery in FROM must start with SELECT".to_string(),
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("subquery in FROM must start with SELECT"));
                 }
                 from_subquery = Some(self.parse_select_query()?);
                 self.expect(Token::RParen)?;
@@ -697,20 +662,16 @@ impl<'a> Parser<'a> {
 
         if self.is_join_keyword() {
             if !query.distinct_on.is_empty() {
-                return Err(ParseError::new(
-                    "DISTINCT ON across JOIN inputs is not supported",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("DISTINCT ON across JOIN inputs is not supported"));
             }
             let return_items = std::mem::take(&mut query.select_items);
             let return_ = std::mem::take(&mut query.columns);
             let mut expr = self.parse_join_query(QueryExpr::Table(query))?;
             if let QueryExpr::Join(join) = &mut expr {
                 if !join.group_by.is_empty() && distinct {
-                    return Err(ParseError::new(
-                        "SELECT DISTINCT with GROUP BY on joins is unsupported",
-                        self.position(),
-                    ));
+                    return Err(
+                        self.syntax_error("SELECT DISTINCT with GROUP BY on joins is unsupported")
+                    );
                 }
                 join.return_items = return_items;
                 join.return_ = return_;
@@ -810,7 +771,7 @@ impl<'a> Parser<'a> {
             Token::Integer(n) => u64::try_from(*n).ok(),
             _ => None,
         }
-        .ok_or_else(|| ParseError::new("expected a nonnegative row count", self.position()))?;
+        .ok_or_else(|| self.syntax_error("expected a nonnegative row count"))?;
         self.advance()?;
         Ok(count)
     }
@@ -833,10 +794,9 @@ impl<'a> Parser<'a> {
                     ..
                 } = operand.as_ref()
                 {
-                    return Err(ParseError::new(
-                        format!("ORDER BY position -{position} is not in the select list"),
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error(format!(
+                        "ORDER BY position -{position} is not in the select list"
+                    )));
                 }
             }
             let selected = match (&clause.expr, &clause.field) {
@@ -852,19 +812,17 @@ impl<'a> Parser<'a> {
                         .and_then(|position| position.checked_sub(1))
                         .and_then(|index| items.get(index));
                     let Some(item) = item else {
-                        return Err(ParseError::new(
-                            format!("ORDER BY position {position} is not in the select list"),
-                            self.position(),
-                        ));
+                        return Err(self.syntax_error(format!(
+                            "ORDER BY position {position} is not in the select list"
+                        )));
                     };
                     if items
                         .iter()
                         .any(|item| matches!(item, SelectItem::Wildcard))
                     {
-                        return Err(ParseError::new(
-                            "ORDER BY position with SELECT * is unsupported",
-                            self.position(),
-                        ));
+                        return Err(
+                            self.syntax_error("ORDER BY position with SELECT * is unsupported")
+                        );
                     }
                     Some(item)
                 }
@@ -876,10 +834,9 @@ impl<'a> Parser<'a> {
                     });
                     let selected = aliases.next();
                     if aliases.next().is_some() {
-                        return Err(ParseError::new(
-                            format!("ORDER BY alias {column} is ambiguous"),
-                            self.position(),
-                        ));
+                        return Err(
+                            self.syntax_error(format!("ORDER BY alias {column} is ambiguous"))
+                        );
                     }
                     selected
                 }
@@ -983,10 +940,9 @@ impl<'a> Parser<'a> {
             && !conditional_max_condition(&expr)
                 .is_some_and(|condition| !contains_nested_aggregate(condition))
         {
-            return Err(ParseError::new(
-                "aggregate function is not valid inside another expression".to_string(),
-                self.position(),
-            ));
+            return Err(
+                self.syntax_error("aggregate function is not valid inside another expression")
+            );
         }
         let alias = if self.consume(&Token::As)?
             || (allow_bare_alias
@@ -1003,10 +959,7 @@ impl<'a> Parser<'a> {
             alias: alias.clone(),
         };
         let projection = select_item_to_projection(&select_item).ok_or_else(|| {
-            ParseError::new(
-                "projection cannot yet be lowered to legacy runtime representation".to_string(),
-                self.position(),
-            )
+            self.syntax_error("projection cannot yet be lowered to legacy runtime representation")
         })?;
         Ok((select_item, projection))
     }
@@ -1269,10 +1222,7 @@ impl<'a> Parser<'a> {
             "SNAPSHOT" => {
                 let value = self.parse_integer()?;
                 if value < 0 {
-                    return Err(ParseError::new(
-                        "AS OF SNAPSHOT requires non-negative xid".to_string(),
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("AS OF SNAPSHOT requires non-negative xid"));
                 }
                 Ok(AsOfClause::Snapshot(value as u64))
             }
@@ -1367,10 +1317,7 @@ impl<'a> Parser<'a> {
         const MAX_EXPANDED_KEYS: usize = 24_576;
         const MAX_EXPANDED_SOURCE_BYTES: usize = 4 * 1024 * 1024;
         if cube && units.len() > MAX_CUBE_UNITS {
-            return Err(ParseError::new(
-                "CUBE is limited to 12 elements",
-                self.position(),
-            ));
+            return Err(self.syntax_error("CUBE is limited to 12 elements"));
         }
         let grouping_sets = if cube {
             1 << units.len()
@@ -1390,10 +1337,7 @@ impl<'a> Parser<'a> {
         if expanded_keys > MAX_EXPANDED_KEYS
             || source_bytes.saturating_mul(grouping_sets) > MAX_EXPANDED_SOURCE_BYTES
         {
-            return Err(ParseError::new(
-                "ROLLUP or CUBE expands to too many grouping keys",
-                self.position(),
-            ));
+            return Err(self.syntax_error("ROLLUP or CUBE expands to too many grouping keys"));
         }
         let sets = if cube {
             (0..grouping_sets)
@@ -1422,10 +1366,8 @@ impl<'a> Parser<'a> {
         loop {
             let expr = self.parse_expr()?;
             let rendered = render_group_by_expr(&expr).ok_or_else(|| {
-                ParseError::new(
-                    "GROUP BY expression cannot yet be lowered to legacy runtime representation"
-                        .to_string(),
-                    self.position(),
+                self.syntax_error(
+                    "GROUP BY expression cannot yet be lowered to legacy runtime representation",
                 )
             })?;
             exprs.push(expr);

@@ -45,11 +45,7 @@ impl<'a> Parser<'a> {
                     && !self.consume_ident_ci("FIRST")?
                     && !self.consume_ident_ci("LAST")?
                 {
-                    return Err(ParseError::expected(
-                        vec!["FIRST", "LAST"],
-                        self.peek(),
-                        self.position(),
-                    ));
+                    return Err(self.expected(vec!["FIRST", "LAST"]));
                 }
             }
             if !self.consume(&Token::Comma)? {
@@ -66,10 +62,7 @@ impl<'a> Parser<'a> {
         };
         let method = match (method_before, method_after) {
             (Some(_), Some(_)) => {
-                return Err(ParseError::new(
-                    "duplicate USING clause in CREATE INDEX",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("duplicate USING clause in CREATE INDEX"));
             }
             (Some(m), None) | (None, Some(m)) => m,
             (None, None) => IndexMethod::BTree,
@@ -83,12 +76,9 @@ impl<'a> Parser<'a> {
                 IndexMethod::H3 { .. } => "H3",
                 _ => "this",
             };
-            return Err(ParseError::new(
-                format!(
+            return Err(self.syntax_error(format!(
                     "UNIQUE is only supported for BTREE and HASH indexes: a {method_name} index cannot enforce uniqueness"
-                ),
-                self.position(),
-            ));
+                )));
         }
 
         Ok(QueryExpr::CreateIndex(CreateIndexQuery {
@@ -156,20 +146,14 @@ impl<'a> Parser<'a> {
                     "CRON" => IndexMethod::Cron,
                     "BITMAP" => IndexMethod::Bitmap,
                     "RTREE" => {
-                        return Err(ParseError::new(
-                            "USING RTREE was removed: the in-RAM R-tree indexed nothing and served no queries. Use USING H3 — same SEARCH SPATIAL surface, disk-resident, maintained on every write. Example: CREATE INDEX idx_loc ON events (gpsLocation) USING H3",
-                            self.position(),
-                        ));
+                        return Err(self.syntax_error("USING RTREE was removed: the in-RAM R-tree indexed nothing and served no queries. Use USING H3 — same SEARCH SPATIAL surface, disk-resident, maintained on every write. Example: CREATE INDEX idx_loc ON events (gpsLocation) USING H3"));
                     }
                     "SPATIAL" => IndexMethod::Spatial,
                     _ => {
-                        return Err(ParseError::new(
-                            format!(
+                        return Err(self.syntax_error(format!(
                                 "unknown index method '{}', expected HASH, BTREE, BITMAP, CRON, SPATIAL, or H3",
                                 name
-                            ),
-                            self.position(),
-                        ));
+                            )));
                     }
                 };
                 self.advance()?;
@@ -196,10 +180,9 @@ impl<'a> Parser<'a> {
                 n as u8
             }
             other => {
-                return Err(ParseError::new(
-                    format!("H3 resolution must be an integer 0..=15, got {other:?}"),
-                    self.position(),
-                ));
+                return Err(self.syntax_error(format!(
+                    "H3 resolution must be an integer 0..=15, got {other:?}"
+                )));
             }
         };
         self.expect(Token::RParen)?;

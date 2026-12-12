@@ -39,11 +39,7 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("CONTEXT")? {
                 // Consume INDEX token (reserved keyword)
                 if !self.consume(&Token::Index)? {
-                    return Err(ParseError::expected(
-                        vec!["INDEX"],
-                        self.peek(),
-                        self.position(),
-                    ));
+                    return Err(self.expected(vec!["INDEX"]));
                 }
                 self.expect(Token::On)?;
                 self.expect(Token::LParen)?;
@@ -111,11 +107,7 @@ impl<'a> Parser<'a> {
                 self.expect(Token::Key)?;
                 let columns = self.parse_constraint_columns()?;
                 if !self.consume_ident_ci("REFERENCES")? {
-                    return Err(ParseError::expected(
-                        vec!["REFERENCES"],
-                        self.peek(),
-                        self.position(),
-                    ));
+                    return Err(self.expected(vec!["REFERENCES"]));
                 }
                 let parent = self.parse_collection_name()?;
                 let parent_columns = self.parse_constraint_columns()?;
@@ -255,11 +247,7 @@ impl<'a> Parser<'a> {
                     context_index_enabled = self.parse_bool_assign()?;
                 } else if self.consume_ident_ci("CONTEXT")? {
                     if !self.consume(&Token::Index)? {
-                        return Err(ParseError::expected(
-                            vec!["INDEX"],
-                            self.peek(),
-                            self.position(),
-                        ));
+                        return Err(self.expected(vec!["INDEX"]));
                     }
                     self.expect(Token::On)?;
                     self.expect(Token::LParen)?;
@@ -278,26 +266,17 @@ impl<'a> Parser<'a> {
                     description = Some(self.parse_description()?);
                 } else if self.consume_ident_ci("EMBED")? {
                     if ai_policy.embed.is_some() {
-                        return Err(ParseError::new(
-                            "duplicate EMBED clause in AI policy".to_string(),
-                            self.position(),
-                        ));
+                        return Err(self.syntax_error("duplicate EMBED clause in AI policy"));
                     }
                     ai_policy.embed = Some(self.parse_ai_embed_policy()?);
                 } else if self.consume_ident_ci("MODERATE")? {
                     if ai_policy.moderate.is_some() {
-                        return Err(ParseError::new(
-                            "duplicate MODERATE clause in AI policy".to_string(),
-                            self.position(),
-                        ));
+                        return Err(self.syntax_error("duplicate MODERATE clause in AI policy"));
                     }
                     ai_policy.moderate = Some(self.parse_ai_moderate_policy()?);
                 } else if self.consume_ident_ci("VISION")? {
                     if ai_policy.vision.is_some() {
-                        return Err(ParseError::new(
-                            "duplicate VISION clause in AI policy".to_string(),
-                            self.position(),
-                        ));
+                        return Err(self.syntax_error("duplicate VISION clause in AI policy"));
                     }
                     ai_policy.vision = Some(self.parse_ai_vision_policy()?);
                 } else if self.consume_ident_ci("APPEND_ONLY")? {
@@ -310,10 +289,9 @@ impl<'a> Parser<'a> {
                     match value {
                         Value::Text(col) => tenant_by = Some(col.to_string()),
                         other => {
-                            return Err(ParseError::new(
-                                format!("WITH tenant_by expects a text literal, got {other:?}"),
-                                self.position(),
-                            ));
+                            return Err(self.syntax_error(format!(
+                                "WITH tenant_by expects a text literal, got {other:?}"
+                            )));
                         }
                     }
                 } else {
@@ -339,11 +317,7 @@ impl<'a> Parser<'a> {
             } else if self.consume(&Token::Hash)? {
                 PartitionKind::Hash
             } else {
-                return Err(ParseError::expected(
-                    vec!["RANGE", "LIST", "HASH"],
-                    self.peek(),
-                    self.position(),
-                ));
+                return Err(self.expected(vec!["RANGE", "LIST", "HASH"]));
             };
             self.expect(Token::LParen)?;
             let column = self.expect_column_ident()?;
@@ -359,11 +333,7 @@ impl<'a> Parser<'a> {
         // handled above.
         if !append_only && self.consume_ident_ci("APPEND")? {
             if !self.consume_ident_ci("ONLY")? {
-                return Err(ParseError::expected(
-                    vec!["ONLY"],
-                    self.peek(),
-                    self.position(),
-                ));
+                return Err(self.expected(vec!["ONLY"]));
             }
             append_only = true;
         }
@@ -432,10 +402,8 @@ impl<'a> Parser<'a> {
         let target = match body {
             QueryExpr::CreateTable(t) => t,
             _ => {
-                return Err(ParseError::new(
-                    "EXPLAIN ALTER FOR CREATE TABLE body must be a CREATE TABLE statement"
-                        .to_string(),
-                    self.position(),
+                return Err(self.syntax_error(
+                    "EXPLAIN ALTER FOR CREATE TABLE body must be a CREATE TABLE statement",
                 ));
             }
         };
@@ -446,11 +414,7 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("SQL")? {
                 ExplainFormat::Sql
             } else {
-                return Err(ParseError::expected(
-                    vec!["JSON", "SQL"],
-                    self.peek(),
-                    self.position(),
-                ));
+                return Err(self.expected(vec!["JSON", "SQL"]));
             }
         } else {
             ExplainFormat::Sql
@@ -499,25 +463,13 @@ impl<'a> Parser<'a> {
         let vault_own_master_key =
             if model == CollectionModel::Vault && self.consume(&Token::With)? {
                 if !self.consume_ident_ci("OWN")? {
-                    return Err(ParseError::expected(
-                        vec!["OWN"],
-                        self.peek(),
-                        self.position(),
-                    ));
+                    return Err(self.expected(vec!["OWN"]));
                 }
                 if !self.consume_ident_ci("MASTER")? {
-                    return Err(ParseError::expected(
-                        vec!["MASTER"],
-                        self.peek(),
-                        self.position(),
-                    ));
+                    return Err(self.expected(vec!["MASTER"]));
                 }
                 if !self.consume(&Token::Key)? && !self.consume_ident_ci("KEY")? {
-                    return Err(ParseError::expected(
-                        vec!["KEY"],
-                        self.peek(),
-                        self.position(),
-                    ));
+                    return Err(self.expected(vec!["KEY"]));
                 }
                 true
             } else {
@@ -528,11 +480,7 @@ impl<'a> Parser<'a> {
         // a misplaced `WITH ANALYTICS` fails loudly instead of being ignored.
         let analytics_config = if model == CollectionModel::Graph && self.consume(&Token::With)? {
             if !self.consume_ident_ci("ANALYTICS")? {
-                return Err(ParseError::expected(
-                    vec!["ANALYTICS"],
-                    self.peek(),
-                    self.position(),
-                ));
+                return Err(self.expected(vec!["ANALYTICS"]));
             }
             self.parse_analytics_clause()?
         } else {
@@ -581,18 +529,14 @@ impl<'a> Parser<'a> {
         loop {
             let output_name = self.parse_analytics_output_name()?;
             let output = AnalyticsOutput::from_str(&output_name).ok_or_else(|| {
-                ParseError::new(
-                    format!(
+                self.syntax_error(format!(
                         "unknown analytics output '{output_name}': expected communities, components, or centrality"
-                    ),
-                    self.position(),
-                )
+                    ))
             })?;
             if views.iter().any(|view| view.output == output) {
-                return Err(ParseError::new(
-                    format!("duplicate analytics output '{output_name}'"),
-                    self.position(),
-                ));
+                return Err(
+                    self.syntax_error(format!("duplicate analytics output '{output_name}'"))
+                );
             }
             let mut view = AnalyticsViewDescriptor {
                 output,
@@ -614,12 +558,9 @@ impl<'a> Parser<'a> {
                         "max_iterations" => view.max_iterations = Some(self.parse_integer()?),
                         "tolerance" => view.tolerance = Some(self.parse_float()?),
                         other => {
-                            return Err(ParseError::new(
-                                format!(
+                            return Err(self.syntax_error(format!(
                                     "unknown analytics option '{other}': expected using, resolution, max_iterations, or tolerance"
-                                ),
-                                self.position(),
-                            ))
+                                )))
                         }
                     }
                     if !self.consume(&Token::Comma)? {
@@ -635,10 +576,7 @@ impl<'a> Parser<'a> {
         }
         self.expect(Token::RParen)?;
         if views.is_empty() {
-            return Err(ParseError::new(
-                "WITH ANALYTICS requires at least one output".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("WITH ANALYTICS requires at least one output"));
         }
         Ok(views)
     }
@@ -687,11 +625,7 @@ impl<'a> Parser<'a> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
         if !self.consume_ident_ci("KIND")? {
-            return Err(ParseError::expected(
-                vec!["KIND"],
-                self.peek(),
-                self.position(),
-            ));
+            return Err(self.expected(vec!["KIND"]));
         }
         let mut kind = self.expect_ident_or_keyword()?.to_ascii_lowercase();
         while self.consume(&Token::Dot)? {
@@ -701,18 +635,11 @@ impl<'a> Parser<'a> {
         }
         let (vector_dimension, vector_metric) = if kind == "vector.turbo" {
             if !self.consume_ident_ci("DIM")? {
-                return Err(ParseError::expected(
-                    vec!["DIM"],
-                    self.peek(),
-                    self.position(),
-                ));
+                return Err(self.expected(vec!["DIM"]));
             }
             let dimension = self.parse_integer()?;
             if dimension <= 0 {
-                return Err(ParseError::new(
-                    "VECTOR DIM must be a positive integer".to_string(),
-                    self.position(),
-                ));
+                return Err(self.syntax_error("VECTOR DIM must be a positive integer"));
             }
             let metric = if self.consume(&Token::Metric)? {
                 self.parse_distance_metric()?
@@ -754,19 +681,11 @@ impl<'a> Parser<'a> {
                 s
             }
             _ => {
-                return Err(ParseError::expected(
-                    vec!["string literal (ed25519 pubkey hex)"],
-                    self.peek(),
-                    self.position(),
-                ));
+                return Err(self.expected(vec!["string literal (ed25519 pubkey hex)"]));
             }
         };
-        decode_hex_32(&hex).map_err(|msg| {
-            ParseError::new(
-                format!("SIGNER pubkey '{hex}' invalid: {msg}"),
-                self.position(),
-            )
-        })
+        decode_hex_32(&hex)
+            .map_err(|msg| self.syntax_error(format!("SIGNER pubkey '{hex}' invalid: {msg}")))
     }
 
     /// Parse `( 'hex32', 'hex32', ... )` — Ed25519 pubkey list. Each entry
@@ -783,18 +702,11 @@ impl<'a> Parser<'a> {
                     s
                 }
                 _ => {
-                    return Err(ParseError::expected(
-                        vec!["string literal (ed25519 pubkey hex)"],
-                        self.peek(),
-                        self.position(),
-                    ));
+                    return Err(self.expected(vec!["string literal (ed25519 pubkey hex)"]));
                 }
             };
             let bytes = decode_hex_32(&hex).map_err(|msg| {
-                ParseError::new(
-                    format!("SIGNED_BY pubkey '{hex}' invalid: {msg}"),
-                    self.position(),
-                )
+                self.syntax_error(format!("SIGNED_BY pubkey '{hex}' invalid: {msg}"))
             })?;
             out.push(bytes);
             if !self.consume(&Token::Comma)? {
@@ -803,10 +715,7 @@ impl<'a> Parser<'a> {
         }
         self.expect(Token::RParen)?;
         if out.is_empty() {
-            return Err(ParseError::new(
-                "SIGNED_BY list must contain at least one pubkey".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("SIGNED_BY list must contain at least one pubkey"));
         }
         Ok(out)
     }
@@ -815,18 +724,11 @@ impl<'a> Parser<'a> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
         if !self.consume_ident_ci("DIM")? {
-            return Err(ParseError::expected(
-                vec!["DIM"],
-                self.peek(),
-                self.position(),
-            ));
+            return Err(self.expected(vec!["DIM"]));
         }
         let dimension = self.parse_integer()?;
         if dimension <= 0 {
-            return Err(ParseError::new(
-                "VECTOR DIM must be a positive integer".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("VECTOR DIM must be a positive integer"));
         }
         let metric = if self.consume(&Token::Metric)? {
             self.parse_distance_metric()?
@@ -905,11 +807,7 @@ impl<'a> Parser<'a> {
             && !self.consume(&Token::Collection)?
             && !self.consume_ident_ci("COLLECTION")?
         {
-            return Err(ParseError::expected(
-                vec!["TABLE", "COLLECTION"],
-                self.peek(),
-                self.position(),
-            ));
+            return Err(self.expected(vec!["TABLE", "COLLECTION"]));
         }
         let name = self.parse_collection_name()?;
 
@@ -954,11 +852,7 @@ impl<'a> Parser<'a> {
     fn parse_alter_graph_operation(&mut self) -> Result<AlterOperation, ParseError> {
         if self.consume(&Token::Add)? {
             if !self.consume_ident_ci("ANALYTICS")? {
-                return Err(ParseError::expected(
-                    vec!["ANALYTICS"],
-                    self.peek(),
-                    self.position(),
-                ));
+                return Err(self.expected(vec!["ANALYTICS"]));
             }
             // Reuse the `WITH ANALYTICS (...)` body grammar verbatim so the
             // ADD form accepts the exact same outputs and options as CREATE.
@@ -966,28 +860,17 @@ impl<'a> Parser<'a> {
             Ok(AlterOperation::AddAnalytics(views))
         } else if self.consume(&Token::Drop)? {
             if !self.consume_ident_ci("ANALYTICS")? {
-                return Err(ParseError::expected(
-                    vec!["ANALYTICS"],
-                    self.peek(),
-                    self.position(),
-                ));
+                return Err(self.expected(vec!["ANALYTICS"]));
             }
             let output_name = self.parse_analytics_output_name()?;
             let output = reddb_types::catalog::AnalyticsOutput::from_str(&output_name).ok_or_else(|| {
-                ParseError::new(
-                    format!(
+                self.syntax_error(format!(
                         "unknown analytics output '{output_name}': expected communities, components, or centrality"
-                    ),
-                    self.position(),
-                )
+                    ))
             })?;
             Ok(AlterOperation::DropAnalytics(output))
         } else {
-            Err(ParseError::expected(
-                vec!["ADD", "DROP"],
-                self.peek(),
-                self.position(),
-            ))
+            Err(self.expected(vec!["ADD", "DROP"]))
         }
     }
 
@@ -1017,11 +900,7 @@ impl<'a> Parser<'a> {
         } else if self.consume_ident_ci("REVOKE")? {
             // REVOKE SIGNER 'hex_pubkey' — issue #522.
             if !self.consume_ident_ci("SIGNER")? {
-                return Err(ParseError::expected(
-                    vec!["SIGNER"],
-                    self.peek(),
-                    self.position(),
-                ));
+                return Err(self.expected(vec!["SIGNER"]));
             }
             let pubkey = self.parse_single_signer_hex()?;
             Ok(AlterOperation::RevokeSigner { pubkey })
@@ -1065,11 +944,7 @@ impl<'a> Parser<'a> {
                         default_current_timestamp,
                     })
                 } else {
-                    Err(ParseError::expected(
-                        vec!["DESCRIPTION", "NOT NULL", "DEFAULT"],
-                        self.peek(),
-                        self.position(),
-                    ))
+                    Err(self.expected(vec!["DESCRIPTION", "NOT NULL", "DEFAULT"]))
                 }
             } else if self.consume(&Token::Drop)? {
                 if self.match_not_null()? {
@@ -1080,18 +955,10 @@ impl<'a> Parser<'a> {
                 } else if self.consume(&Token::Default)? {
                     Ok(AlterOperation::DropColumnDefault { column })
                 } else {
-                    Err(ParseError::expected(
-                        vec!["NOT NULL", "DEFAULT"],
-                        self.peek(),
-                        self.position(),
-                    ))
+                    Err(self.expected(vec!["NOT NULL", "DEFAULT"]))
                 }
             } else {
-                Err(ParseError::expected(
-                    vec!["SET", "DROP"],
-                    self.peek(),
-                    self.position(),
-                ))
+                Err(self.expected(vec!["SET", "DROP"]))
             }
         } else if self.consume(&Token::Attach)? {
             // ATTACH PARTITION child FOR VALUES ...
@@ -1102,11 +969,7 @@ impl<'a> Parser<'a> {
             // as a reserved keyword everywhere. Collect the remaining tokens
             // as a raw bound string for round-trip persistence.
             if !self.consume_ident_ci("VALUES")? && !self.consume(&Token::Values)? {
-                return Err(ParseError::expected(
-                    vec!["VALUES"],
-                    self.peek(),
-                    self.position(),
-                ));
+                return Err(self.expected(vec!["VALUES"]));
             }
             let bound = self.collect_remaining_tokens_as_string()?;
             Ok(AlterOperation::AttachPartition { child, bound })
@@ -1179,32 +1042,19 @@ impl<'a> Parser<'a> {
                     column,
                 })
             } else {
-                Err(ParseError::expected(
-                    vec!["DESCRIPTION", "APPEND_ONLY", "VERSIONED", "RETENTION"],
-                    self.peek(),
-                    self.position(),
-                ))
+                Err(self.expected(vec!["DESCRIPTION", "APPEND_ONLY", "VERSIONED", "RETENTION"]))
             }
         } else if self.consume_ident_ci("UNSET")? {
             // `UNSET RETENTION` — clears the declarative retention policy.
             if self.consume(&Token::Retention)? {
                 Ok(AlterOperation::UnsetRetention)
             } else {
-                Err(ParseError::expected(
-                    vec!["RETENTION"],
-                    self.peek(),
-                    self.position(),
-                ))
+                Err(self.expected(vec!["RETENTION"]))
             }
         } else {
-            Err(ParseError::expected(
-                vec![
-                    "ADD", "DROP", "RENAME", "ATTACH", "DETACH", "ENABLE", "DISABLE", "SET",
-                    "UNSET",
-                ],
-                self.peek(),
-                self.position(),
-            ))
+            Err(self.expected(vec![
+                "ADD", "DROP", "RENAME", "ATTACH", "DETACH", "ENABLE", "DISABLE", "SET", "UNSET",
+            ]))
         }
     }
 
@@ -1222,11 +1072,7 @@ impl<'a> Parser<'a> {
                 } else if self.consume(&Token::Delete)? {
                     SubscriptionOperation::Delete
                 } else {
-                    return Err(ParseError::expected(
-                        vec!["INSERT", "UPDATE", "DELETE"],
-                        self.peek(),
-                        self.position(),
-                    ));
+                    return Err(self.expected(vec!["INSERT", "UPDATE", "DELETE"]));
                 };
                 ops_filter.push(op);
                 if !self.consume(&Token::Comma)? {
@@ -1264,11 +1110,7 @@ impl<'a> Parser<'a> {
         let all_tenants = if self.consume(&Token::On)? {
             self.expect(Token::All)?;
             if !self.consume_ident_ci("TENANTS")? {
-                return Err(ParseError::expected(
-                    vec!["TENANTS"],
-                    self.peek(),
-                    self.position(),
-                ));
+                return Err(self.expected(vec!["TENANTS"]));
             }
             true
         } else {
@@ -1319,11 +1161,7 @@ impl<'a> Parser<'a> {
             self.advance()?;
         }
         if parts.is_empty() {
-            return Err(ParseError::expected(
-                vec!["predicate"],
-                self.peek(),
-                self.position(),
-            ));
+            return Err(self.expected(vec!["predicate"]));
         }
         Ok(parts.join(" "))
     }
@@ -1372,19 +1210,17 @@ impl<'a> Parser<'a> {
         loop {
             if self.match_not_null()? {
                 if explicit_null {
-                    return Err(ParseError::new(
-                        "conflicting NULL and NOT NULL constraints on column",
-                        self.position(),
-                    ));
+                    return Err(
+                        self.syntax_error("conflicting NULL and NOT NULL constraints on column")
+                    );
                 }
                 explicit_not_null = true;
                 def.not_null = true;
             } else if self.consume(&Token::Null)? {
                 if explicit_not_null {
-                    return Err(ParseError::new(
-                        "conflicting NOT NULL and NULL constraints on column",
-                        self.position(),
-                    ));
+                    return Err(
+                        self.syntax_error("conflicting NOT NULL and NULL constraints on column")
+                    );
                 }
                 explicit_null = true;
             } else if self.consume(&Token::Default)? {
@@ -1404,10 +1240,7 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("GENERATED")? {
                 use crate::ast::IdentityGeneration;
                 if def.generated.is_some() || def.identity.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate GENERATED column clause",
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("duplicate GENERATED column clause"));
                 }
                 let generation = if self.consume_ident_ci("ALWAYS")? {
                     IdentityGeneration::Always
@@ -1423,24 +1256,15 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 if generation == IdentityGeneration::ByDefault {
-                    return Err(ParseError::new(
-                        "GENERATED BY DEFAULT requires AS IDENTITY",
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("GENERATED BY DEFAULT requires AS IDENTITY"));
                 }
                 def.generated = Some(self.parse_schema_expression()?);
                 if !self.consume_ident_ci("STORED")? {
-                    return Err(ParseError::new(
-                        "generated columns currently require STORED",
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("generated columns currently require STORED"));
                 }
             } else if self.consume_ident_ci("CHECK")? {
                 if def.check.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate CHECK; combine predicates with AND",
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("duplicate CHECK; combine predicates with AND"));
                 }
                 def.check = Some(self.parse_schema_expression()?);
             } else {
@@ -1456,10 +1280,7 @@ impl<'a> Parser<'a> {
         );
         if is_serial {
             if explicit_null {
-                return Err(ParseError::new(
-                    "SERIAL column cannot be declared NULL",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("SERIAL column cannot be declared NULL"));
             }
             def.not_null = true;
             if def.identity.is_none() && def.default.is_none() && def.generated.is_none() {
@@ -1468,28 +1289,18 @@ impl<'a> Parser<'a> {
         }
 
         if def.identity.is_some() && def.default.is_some() {
-            return Err(ParseError::new(
-                "an identity column cannot have a separate DEFAULT",
-                self.position(),
-            ));
+            return Err(self.syntax_error("an identity column cannot have a separate DEFAULT"));
         }
         Ok(def)
     }
 
     fn parse_description(&mut self) -> Result<String, ParseError> {
         let Token::String(value) = self.peek().clone() else {
-            return Err(ParseError::expected(
-                vec!["string literal"],
-                self.peek(),
-                self.position(),
-            ));
+            return Err(self.expected(vec!["string literal"]));
         };
         self.advance()?;
         if value.trim().is_empty() || value.len() > 2048 {
-            return Err(ParseError::new(
-                "DESCRIPTION must contain 1 to 2048 bytes".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("DESCRIPTION must contain 1 to 2048 bytes"));
         }
         Ok(value)
     }
@@ -1510,20 +1321,12 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-                Token::Eof => {
-                    return Err(ParseError::new(
-                        "unterminated schema expression",
-                        self.position(),
-                    ))
-                }
+                Token::Eof => return Err(self.syntax_error("unterminated schema expression")),
                 _ => {}
             }
             tokens += 1;
             if depth > 64 || tokens > 1024 {
-                return Err(ParseError::new(
-                    "schema expression exceeds depth or token limit",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("schema expression exceeds depth or token limit"));
             }
             self.advance()?;
         }
@@ -1532,7 +1335,7 @@ impl<'a> Parser<'a> {
         crate::schema_expression::SchemaExpression::parse(
             self.lexer.source()[start..end].to_string(),
         )
-        .map_err(|error| ParseError::new(error, self.position()))
+        .map_err(|error| self.syntax_error(error))
     }
 
     /// Parse a SQL scalar/multi-word type without trailing PostgreSQL `[]`
@@ -1567,18 +1370,10 @@ impl<'a> Parser<'a> {
             };
             if let Some(qualifier) = tz_qualifier {
                 if !self.consume_ident_ci("TIME")? {
-                    return Err(ParseError::expected(
-                        vec!["TIME"],
-                        self.peek(),
-                        self.position(),
-                    ));
+                    return Err(self.expected(vec!["TIME"]));
                 }
                 if !self.consume_ident_ci("ZONE")? {
-                    return Err(ParseError::expected(
-                        vec!["ZONE"],
-                        self.peek(),
-                        self.position(),
-                    ));
+                    return Err(self.expected(vec!["ZONE"]));
                 }
                 type_name = format!("{type_name} {qualifier} TIME ZONE");
             }
@@ -1807,12 +1602,9 @@ impl<'a> Parser<'a> {
                 "provider" => provider = Some(self.parse_string()?),
                 "model" => model = Some(self.parse_string()?),
                 other => {
-                    return Err(ParseError::new(
-                        format!(
+                    return Err(self.syntax_error(format!(
                             "unsupported EMBED policy option {other:?}; supported: fields, provider, model"
-                        ),
-                        self.position(),
-                    ));
+                        )));
                 }
             }
             if !self.consume(&Token::Comma)? {
@@ -1821,23 +1613,12 @@ impl<'a> Parser<'a> {
         }
         self.expect(Token::RParen)?;
         if fields.is_empty() {
-            return Err(ParseError::new(
-                "EMBED policy requires fields = ('<col>', ...)".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("EMBED policy requires fields = ('<col>', ...)"));
         }
-        let provider = provider.ok_or_else(|| {
-            ParseError::new(
-                "EMBED policy requires provider = '<token>'".to_string(),
-                self.position(),
-            )
-        })?;
-        let model = model.ok_or_else(|| {
-            ParseError::new(
-                "EMBED policy requires model = '<name>'".to_string(),
-                self.position(),
-            )
-        })?;
+        let provider = provider
+            .ok_or_else(|| self.syntax_error("EMBED policy requires provider = '<token>'"))?;
+        let model =
+            model.ok_or_else(|| self.syntax_error("EMBED policy requires model = '<name>'"))?;
         Ok(reddb_types::catalog::EmbedPolicy {
             fields,
             provider,
@@ -1872,32 +1653,23 @@ impl<'a> Parser<'a> {
                 "degraded" | "degraded_mode" => {
                     let word = self.parse_ai_word()?;
                     degraded_mode = ModerateDegradedMode::from_str(&word).ok_or_else(|| {
-                        ParseError::new(
-                            format!(
-                                "unsupported MODERATE degraded mode {word:?}; supported: open, closed"
-                            ),
-                            self.position(),
-                        )
+                        self.syntax_error(format!(
+                            "unsupported MODERATE degraded mode {word:?}; supported: open, closed"
+                        ))
                     })?;
                 }
                 "on_reject" | "reject_action" => {
                     let word = self.parse_ai_word()?;
                     reject_action = ModerateRejectAction::from_str(&word).ok_or_else(|| {
-                        ParseError::new(
-                            format!(
+                        self.syntax_error(format!(
                                 "unsupported MODERATE reject action {word:?}; supported: reject, flag, redact"
-                            ),
-                            self.position(),
-                        )
+                            ))
                     })?;
                 }
                 other => {
-                    return Err(ParseError::new(
-                        format!(
+                    return Err(self.syntax_error(format!(
                             "unsupported MODERATE policy option {other:?}; supported: fields, provider, model, sync, degraded, on_reject, hard_delete"
-                        ),
-                        self.position(),
-                    ));
+                        )));
                 }
             }
             if !self.consume(&Token::Comma)? {
@@ -1906,23 +1678,12 @@ impl<'a> Parser<'a> {
         }
         self.expect(Token::RParen)?;
         if fields.is_empty() {
-            return Err(ParseError::new(
-                "MODERATE policy requires fields = ('<col>', ...)".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("MODERATE policy requires fields = ('<col>', ...)"));
         }
-        let provider = provider.ok_or_else(|| {
-            ParseError::new(
-                "MODERATE policy requires provider = '<token>'".to_string(),
-                self.position(),
-            )
-        })?;
-        let model = model.ok_or_else(|| {
-            ParseError::new(
-                "MODERATE policy requires model = '<name>'".to_string(),
-                self.position(),
-            )
-        })?;
+        let provider = provider
+            .ok_or_else(|| self.syntax_error("MODERATE policy requires provider = '<token>'"))?;
+        let model =
+            model.ok_or_else(|| self.syntax_error("MODERATE policy requires model = '<name>'"))?;
         Ok(reddb_types::catalog::ModeratePolicy {
             fields,
             provider,
@@ -1950,12 +1711,9 @@ impl<'a> Parser<'a> {
                 "provider" => provider = Some(self.parse_string()?),
                 "model" => model = Some(self.parse_string()?),
                 other => {
-                    return Err(ParseError::new(
-                        format!(
+                    return Err(self.syntax_error(format!(
                             "unsupported VISION policy option {other:?}; supported: image_field, outputs, provider, model"
-                        ),
-                        self.position(),
-                    ));
+                        )));
                 }
             }
             if !self.consume(&Token::Comma)? {
@@ -1963,30 +1721,15 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RParen)?;
-        let image_field = image_field.ok_or_else(|| {
-            ParseError::new(
-                "VISION policy requires image_field = '<col>'".to_string(),
-                self.position(),
-            )
-        })?;
+        let image_field = image_field
+            .ok_or_else(|| self.syntax_error("VISION policy requires image_field = '<col>'"))?;
         if output_kinds.is_empty() {
-            return Err(ParseError::new(
-                "VISION policy requires outputs = ('<kind>', ...)".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("VISION policy requires outputs = ('<kind>', ...)"));
         }
-        let provider = provider.ok_or_else(|| {
-            ParseError::new(
-                "VISION policy requires provider = '<token>'".to_string(),
-                self.position(),
-            )
-        })?;
-        let model = model.ok_or_else(|| {
-            ParseError::new(
-                "VISION policy requires model = '<name>'".to_string(),
-                self.position(),
-            )
-        })?;
+        let provider = provider
+            .ok_or_else(|| self.syntax_error("VISION policy requires provider = '<token>'"))?;
+        let model =
+            model.ok_or_else(|| self.syntax_error("VISION policy requires model = '<name>'"))?;
         Ok(reddb_types::catalog::VisionPolicy {
             image_field,
             output_kinds,
@@ -2039,24 +1782,17 @@ impl<'a> Parser<'a> {
         };
 
         if !ttl_value.is_finite() || ttl_value < 0.0 {
-            return Err(ParseError::new(
-                "TTL must be a finite, non-negative duration".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("TTL must be a finite, non-negative duration"));
         }
 
         let ttl_ms = ttl_value * multiplier_ms;
         if ttl_ms > u64::MAX as f64 {
-            return Err(ParseError::new(
-                "TTL duration is too large".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("TTL duration is too large"));
         }
         if ttl_ms.fract().abs() >= f64::EPSILON {
-            return Err(ParseError::new(
-                "TTL duration must resolve to a whole number of milliseconds".to_string(),
-                self.position(),
-            ));
+            return Err(
+                self.syntax_error("TTL duration must resolve to a whole number of milliseconds")
+            );
         }
 
         Ok(Some(ttl_ms as u64))
@@ -2098,11 +1834,7 @@ impl<'a> Parser<'a> {
                 // This is tricky - NOT was consumed but next isn't NULL.
                 // In column modifier context, NOT should only appear before NULL.
                 // Return error for clarity.
-                Err(ParseError::expected(
-                    vec!["NULL (after NOT)"],
-                    self.peek(),
-                    self.position(),
-                ))
+                Err(self.expected(vec!["NULL (after NOT)"]))
             }
         } else {
             Ok(false)

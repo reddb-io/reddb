@@ -110,11 +110,7 @@ impl<'a> Parser<'a> {
             }));
         }
 
-        Err(ParseError::expected(
-            vec!["INSERT", "MOVE", "DELETE", "VALIDATE", "REBALANCE"],
-            self.peek(),
-            self.position(),
-        ))
+        Err(self.expected(vec!["INSERT", "MOVE", "DELETE", "VALIDATE", "REBALANCE"]))
     }
 
     fn parse_tree_target(&mut self) -> Result<(String, String), ParseError> {
@@ -180,11 +176,7 @@ impl<'a> Parser<'a> {
 
     fn parse_tree_required_max_children(&mut self) -> Result<usize, ParseError> {
         if !(self.consume_ident_ci("MAX_CHILDREN")? || self.consume_ident_ci("MAXCHILDREN")?) {
-            return Err(ParseError::expected(
-                vec!["MAX_CHILDREN"],
-                self.peek(),
-                self.position(),
-            ));
+            return Err(self.expected(vec!["MAX_CHILDREN"]));
         }
         self.parse_tree_positive_usize()
     }
@@ -219,10 +211,7 @@ impl<'a> Parser<'a> {
     fn parse_tree_positive_usize(&mut self) -> Result<usize, ParseError> {
         let value = self.parse_integer()?;
         if value <= 0 {
-            return Err(ParseError::new(
-                "expected a positive integer".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("expected a positive integer"));
         }
         Ok(value as usize)
     }
@@ -241,20 +230,13 @@ impl<'a> Parser<'a> {
         if self.consume_ident_ci(expected)? {
             return Ok(());
         }
-        Err(ParseError::expected(
-            vec![expected],
-            self.peek(),
-            self.position(),
-        ))
+        Err(self.expected(vec![expected]))
     }
 
     fn parse_tree_object_literal_entries(&mut self) -> Result<Vec<(String, Value)>, ParseError> {
         let literal = self.parse_literal_value()?;
         let Value::Json(bytes) = literal else {
-            return Err(ParseError::new(
-                "expected object literal".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("expected object literal"));
         };
         let decoded = reddb_types::json::from_slice::<JsonValue>(&bytes).map_err(|err| {
             ParseError::new(
@@ -266,10 +248,7 @@ impl<'a> Parser<'a> {
             )
         })?;
         let JsonValue::Object(object) = decoded else {
-            return Err(ParseError::new(
-                "expected object literal".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("expected object literal"));
         };
         object
             .into_iter()

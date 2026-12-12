@@ -317,10 +317,7 @@ impl<'a> Parser<'a> {
                 } else if is_time_zone {
                     self.advance()?; // TIME
                     if !self.consume_ident_ci("ZONE")? {
-                        return Err(ParseError::new(
-                            "expected ZONE after AT TIME",
-                            self.position(),
-                        ));
+                        return Err(self.syntax_error("expected ZONE after AT TIME"));
                     }
                     let name = if sql_local_timestamp_result(&left)
                         || matches!(
@@ -344,10 +341,7 @@ impl<'a> Parser<'a> {
                 } else if is_collation {
                     let name = self.parse_collation_name()?;
                     if name != "C" {
-                        return Err(ParseError::new(
-                            format!("unsupported collation {name:?}"),
-                            self.position(),
-                        ));
+                        return Err(self.syntax_error(format!("unsupported collation {name:?}")));
                     }
                     Expr::FunctionCall {
                         name: "__COLLATE_C".into(),
@@ -574,7 +568,7 @@ impl<'a> Parser<'a> {
         ) {
             let value = self
                 .parse_literal_value()
-                .map_err(|e| ParseError::new(e.message, self.position()))?;
+                .map_err(|e| self.syntax_error(e.message))?;
             return Ok(Expr::Literal {
                 value,
                 span: Span::new(start, self.position()),
@@ -596,16 +590,12 @@ impl<'a> Parser<'a> {
             // validated by the binder once the full statement is parsed.
             if let Token::Integer(n) = *self.peek() {
                 if n < 1 {
-                    return Err(ParseError::new(
-                        "placeholder index must be >= 1".to_string(),
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("placeholder index must be >= 1"));
                 }
                 if self.placeholder_mode == PlaceholderMode::Question {
-                    return Err(ParseError::new(
-                        "cannot mix `?` and `$N` placeholders in one statement".to_string(),
-                        self.position(),
-                    ));
+                    return Err(
+                        self.syntax_error("cannot mix `?` and `$N` placeholders in one statement")
+                    );
                 }
                 self.placeholder_mode = PlaceholderMode::Dollar;
                 self.advance()?;
@@ -620,10 +610,7 @@ impl<'a> Parser<'a> {
                 let (collection, key) = if let Some(key) = rest.strip_prefix("red.vault.") {
                     ("red.vault", key)
                 } else {
-                    rest.split_once('.').ok_or_else(|| ParseError::new(
-                        "$secrets expects $secrets.<vault>.<path> (use default for the default vault)",
-                        self.position(),
-                    ))?
+                    rest.split_once('.').ok_or_else(|| self.syntax_error("$secrets expects $secrets.<vault>.<path> (use default for the default vault)"))?
                 };
                 let collection = if collection == "default" {
                     "red.vault"
@@ -652,12 +639,9 @@ impl<'a> Parser<'a> {
                 // (#1602). Desugars to `__KV_REF("red.kv/<path>")`.
                 ("__KV_REF", format!("red.kv/{rest}"))
             } else {
-                return Err(ParseError::new(
-                    format!(
+                return Err(self.syntax_error(format!(
                         "unknown $ reference `${path}`; expected $secrets.<vault>.<path>, $secret.*, $red.secret.*, $red.secrets.*, $config.*, $red.config.*, $kv.*, or $red.kv.*"
-                    ),
-                    self.position(),
-                ));
+                    )));
             };
             return Ok(Expr::FunctionCall {
                 name: name.to_string(),
@@ -812,16 +796,10 @@ impl<'a> Parser<'a> {
         let mut call = self.parse_function_call_expr_with_name_inner(start, function_name)?;
         if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("FILTER")) {
             let Expr::FunctionCall { name, args, span } = &mut call else {
-                return Err(ParseError::new(
-                    "FILTER requires an aggregate function",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("FILTER requires an aggregate function"));
             };
             if !super::table::is_aggregate_function(&name.to_ascii_uppercase()) {
-                return Err(ParseError::new(
-                    "FILTER requires an aggregate function",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("FILTER requires an aggregate function"));
             }
             let filter_start = self.position();
             self.advance()?;
@@ -843,10 +821,7 @@ impl<'a> Parser<'a> {
                 ));
             }
             if self.check(&Token::Over) {
-                return Err(ParseError::new(
-                    "FILTER on window functions is not supported",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("FILTER on window functions is not supported"));
             }
             *span = Span::new(start, self.position());
             args.push(Expr::FunctionCall {
@@ -864,10 +839,8 @@ impl<'a> Parser<'a> {
             if matches!(&call, Expr::FunctionCall { name, args, .. }
                 if name.eq_ignore_ascii_case("ARRAY_AGG") && args.len() > 1)
             {
-                return Err(ParseError::new(
-                    "aggregate DISTINCT and ORDER BY are not supported with OVER",
-                    self.position(),
-                ));
+                return Err(self
+                    .syntax_error("aggregate DISTINCT and ORDER BY are not supported with OVER"));
             }
             return self.lift_to_window_call(start, call);
         }
@@ -1025,9 +998,8 @@ impl<'a> Parser<'a> {
                         && crate::sql_lowering::render_expr_label(&key)
                             != crate::sql_lowering::render_expr_label(&args[0])
                     {
-                        return Err(ParseError::new(
+                        return Err(self.syntax_error(
                             "ORDER BY expressions must appear in the DISTINCT aggregate arguments",
-                            self.position(),
                         ));
                     }
                     args.push(Expr::FunctionCall {
@@ -1170,10 +1142,7 @@ impl<'a> Parser<'a> {
         let target = DataType::from_sql_type_name(&sql_type).ok_or_else(|| {
             // Quote caller-controlled type names in wire and log diagnostics.
             let type_name = sql_type.to_string();
-            ParseError::new(
-                format!("unknown type name {type_name:?} in CAST"),
-                self.position(),
-            )
+            self.syntax_error(format!("unknown type name {type_name:?} in CAST"))
         })?;
         if self.consume(&Token::LBracket)? {
             self.expect(Token::RBracket)?;
@@ -1370,25 +1339,19 @@ impl<'a> Parser<'a> {
         let (name, args) = match call {
             Expr::FunctionCall { name, args, .. } => (name, args),
             other => {
-                return Err(ParseError::new(
-                    format!(
-                        "OVER may only follow a function call, got {:?}",
-                        std::mem::discriminant(&other)
-                    ),
-                    self.position(),
-                ));
+                return Err(self.syntax_error(format!(
+                    "OVER may only follow a function call, got {:?}",
+                    std::mem::discriminant(&other)
+                )));
             }
         };
         if !is_window_eligible_function(&name) {
-            return Err(ParseError::new(
-                format!(
-                    "function `{}` cannot be used with an OVER clause; \
+            return Err(self.syntax_error(format!(
+                "function `{}` cannot be used with an OVER clause; \
                      expected a window function (LAG, LEAD, ROW_NUMBER, \
                      RANK, DENSE_RANK) or an aggregate",
-                    name.to_uppercase()
-                ),
-                self.position(),
-            ));
+                name.to_uppercase()
+            )));
         }
         let window = self.parse_over_clause()?;
         let end = self.position();
@@ -1437,10 +1400,7 @@ impl<'a> Parser<'a> {
                     } else if self.consume(&Token::Last)? {
                         nulls_first = false;
                     } else {
-                        return Err(ParseError::new(
-                            "expected FIRST or LAST after NULLS".to_string(),
-                            self.position(),
-                        ));
+                        return Err(self.syntax_error("expected FIRST or LAST after NULLS"));
                     }
                 }
                 spec.order_by.push(crate::ast::WindowOrderItem {
@@ -1468,10 +1428,7 @@ impl<'a> Parser<'a> {
         } else if self.consume(&Token::Range)? {
             crate::ast::WindowFrameUnit::Range
         } else {
-            return Err(ParseError::new(
-                "expected ROWS or RANGE in window frame".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("expected ROWS or RANGE in window frame"));
         };
 
         if self.consume(&Token::Between)? {
@@ -1502,10 +1459,7 @@ impl<'a> Parser<'a> {
             if self.consume(&Token::Following)? {
                 return Ok(WindowFrameBound::UnboundedFollowing);
             }
-            return Err(ParseError::new(
-                "expected PRECEDING or FOLLOWING after UNBOUNDED".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("expected PRECEDING or FOLLOWING after UNBOUNDED"));
         }
         if self.consume(&Token::Current)? {
             self.expect(Token::Row)?;
@@ -1519,10 +1473,7 @@ impl<'a> Parser<'a> {
         if self.consume(&Token::Following)? {
             return Ok(WindowFrameBound::Following(Box::new(offset)));
         }
-        Err(ParseError::new(
-            "expected PRECEDING or FOLLOWING after frame offset".to_string(),
-            self.position(),
-        ))
+        Err(self.syntax_error("expected PRECEDING or FOLLOWING after frame offset"))
     }
 
     /// Parse both CASE forms:
@@ -1566,19 +1517,13 @@ impl<'a> Parser<'a> {
                 }
             };
             if !self.consume_ident_ci("THEN")? {
-                return Err(ParseError::new(
-                    "expected THEN after CASE WHEN condition".to_string(),
-                    self.position(),
-                ));
+                return Err(self.syntax_error("expected THEN after CASE WHEN condition"));
             }
             let then_val = self.parse_expr_prec(0)?;
             branches.push((cond, then_val));
         }
         if branches.is_empty() {
-            return Err(ParseError::new(
-                "CASE must have at least one WHEN branch".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("CASE must have at least one WHEN branch"));
         }
         let else_ = if self.consume_ident_ci("ELSE")? {
             Some(Box::new(self.parse_expr_prec(0)?))
@@ -1586,10 +1531,7 @@ impl<'a> Parser<'a> {
             None
         };
         if !self.consume_ident_ci("END")? {
-            return Err(ParseError::new(
-                "expected END to close CASE expression".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("expected END to close CASE expression"));
         }
         let end = self.position();
         Ok(Expr::Case {
@@ -1730,10 +1672,7 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), Token::Not) {
             self.advance()?;
             if !matches!(self.peek(), Token::Between | Token::In) {
-                return Err(ParseError::new(
-                    "expected BETWEEN or IN after postfix NOT".to_string(),
-                    self.position(),
-                ));
+                return Err(self.syntax_error("expected BETWEEN or IN after postfix NOT"));
             }
             return self.parse_between_or_in_postfix(left, start, true);
         }
@@ -1866,10 +1805,7 @@ impl<'a> Parser<'a> {
             // Unreachable because the caller already validated NOT is followed
             // by BETWEEN or IN. Guarded to keep callers loud if the grammar
             // grows later.
-            return Err(ParseError::new(
-                "internal: NOT consumed without BETWEEN/IN follow".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("internal: NOT consumed without BETWEEN/IN follow"));
         }
         Ok((left, false))
     }

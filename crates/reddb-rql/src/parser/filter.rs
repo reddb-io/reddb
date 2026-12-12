@@ -209,10 +209,7 @@ impl<'a> Parser<'a> {
                     });
                 }
                 if self.check(&Token::RParen) {
-                    return Err(ParseError::new(
-                        "IN requires at least one value",
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("IN requires at least one value"));
                 }
                 let values = self.parse_filter_expr_list()?;
                 self.expect(Token::RParen)?;
@@ -260,10 +257,9 @@ impl<'a> Parser<'a> {
         // LIKE
         if self.consume(&Token::Like)? {
             let Some(field) = lhs_field.clone() else {
-                return Err(ParseError::new(
-                    "LIKE requires a column reference on the left-hand side".to_string(),
-                    self.position(),
-                ));
+                return Err(
+                    self.syntax_error("LIKE requires a column reference on the left-hand side")
+                );
             };
             if !negated && matches!(self.peek(), Token::Dollar | Token::Question) {
                 let pattern = self.parse_filter_operand_expr()?;
@@ -281,9 +277,8 @@ impl<'a> Parser<'a> {
         // STARTS WITH
         if self.consume(&Token::Starts)? {
             let Some(field) = lhs_field.clone() else {
-                return Err(ParseError::new(
-                    "STARTS WITH requires a column reference on the left-hand side".to_string(),
-                    self.position(),
+                return Err(self.syntax_error(
+                    "STARTS WITH requires a column reference on the left-hand side",
                 ));
             };
             self.expect(Token::With)?;
@@ -294,10 +289,8 @@ impl<'a> Parser<'a> {
         // ENDS WITH
         if self.consume(&Token::Ends)? {
             let Some(field) = lhs_field.clone() else {
-                return Err(ParseError::new(
-                    "ENDS WITH requires a column reference on the left-hand side".to_string(),
-                    self.position(),
-                ));
+                return Err(self
+                    .syntax_error("ENDS WITH requires a column reference on the left-hand side"));
             };
             self.expect(Token::With)?;
             let suffix = self.parse_string()?;
@@ -307,10 +300,9 @@ impl<'a> Parser<'a> {
         // CONTAINS
         if self.consume(&Token::Contains)? {
             let Some(field) = lhs_field.clone() else {
-                return Err(ParseError::new(
-                    "CONTAINS requires a column reference on the left-hand side".to_string(),
-                    self.position(),
-                ));
+                return Err(
+                    self.syntax_error("CONTAINS requires a column reference on the left-hand side")
+                );
             };
             let substring = self.parse_string()?;
             return Ok(Filter::Contains { field, substring });
@@ -616,11 +608,7 @@ impl<'a> Parser<'a> {
             | Token::Semi
             | Token::Star
             | Token::Plus
-            | Token::Slash => Err(ParseError::expected(
-                vec!["identifier or field name"],
-                &self.current.token,
-                self.position(),
-            )),
+            | Token::Slash => Err(self.expected(vec!["identifier or field name"])),
             other => {
                 let name = other.to_string().to_ascii_lowercase();
                 self.advance()?;
