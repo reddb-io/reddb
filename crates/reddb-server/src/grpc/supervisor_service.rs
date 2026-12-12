@@ -8,8 +8,11 @@ use reddb_grpc_proto::supervisor::red_db_supervisor_server::{
     RedDbSupervisor, RedDbSupervisorServer,
 };
 use reddb_grpc_proto::supervisor::{
-    ClusterBackfillRangeReply, ClusterBackfillRangeRequest, ClusterBulkForwardReply,
-    ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest, ClusterForwardReply,
+    ClusterArchiveShardDeleteReply, ClusterArchiveShardDeleteRequest,
+    ClusterArchiveShardFetchReply, ClusterArchiveShardFetchRequest, ClusterArchiveShardStoreReply,
+    ClusterArchiveShardStoreRequest, ClusterBackfillRangeReply, ClusterBackfillRangeRequest,
+    ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
+    ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest, ClusterForwardReply,
     ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterTopologyReply,
     ClusterTopologyRequest, SupervisorControlPlaneProposal, SupervisorControlPlaneReply,
     SupervisorHeartbeatReply, SupervisorHeartbeatRequest, SupervisorSignalFrame,
@@ -242,6 +245,86 @@ impl RedDbSupervisor for GrpcSupervisorService {
         };
         let req = request.into_inner();
         let reply = coord.handle_backfill_range(req).await;
+        Ok(Response::new(reply))
+    }
+
+    async fn store_archive_shard(
+        &self,
+        request: Request<ClusterArchiveShardStoreRequest>,
+    ) -> Result<Response<ClusterArchiveShardStoreReply>, Status> {
+        self.ensure_running()?;
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let req = request.into_inner();
+        let reply = tokio::task::spawn_blocking(move || coord.handle_store_archive_shard(req))
+            .await
+            .map_err(|err| Status::internal(format!("store_archive_shard task failed: {err}")))?;
+        Ok(Response::new(reply))
+    }
+
+    async fn fetch_archive_shard(
+        &self,
+        request: Request<ClusterArchiveShardFetchRequest>,
+    ) -> Result<Response<ClusterArchiveShardFetchReply>, Status> {
+        self.ensure_running()?;
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let req = request.into_inner();
+        let reply = tokio::task::spawn_blocking(move || coord.handle_fetch_archive_shard(req))
+            .await
+            .map_err(|err| Status::internal(format!("fetch_archive_shard task failed: {err}")))?;
+        Ok(Response::new(reply))
+    }
+
+    async fn delete_archive_shard(
+        &self,
+        request: Request<ClusterArchiveShardDeleteRequest>,
+    ) -> Result<Response<ClusterArchiveShardDeleteReply>, Status> {
+        self.ensure_running()?;
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let req = request.into_inner();
+        let reply = tokio::task::spawn_blocking(move || coord.handle_delete_archive_shard(req))
+            .await
+            .map_err(|err| Status::internal(format!("delete_archive_shard task failed: {err}")))?;
+        Ok(Response::new(reply))
+    }
+
+    async fn export_range_archive(
+        &self,
+        request: Request<ClusterExportRangeArchiveRequest>,
+    ) -> Result<Response<ClusterExportRangeArchiveReply>, Status> {
+        self.ensure_running()?;
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let req = request.into_inner();
+        let reply = tokio::task::spawn_blocking(move || coord.handle_export_range_archive(req))
+            .await
+            .map_err(|err| Status::internal(format!("export_range_archive task failed: {err}")))?;
         Ok(Response::new(reply))
     }
 }

@@ -136,3 +136,19 @@ implementation detail behind this seam; swapping it must not change the boundary
   [`ControlPlaneConsensus`](../../crates/reddb-server/src/replication/control_plane.rs)
   seam and the boundaries above, and do not re-open the protocol or library
   choice.
+
+## Implementation Status
+
+Implemented in `crates/reddb-server/src/replication/supervisor.rs`,
+`crates/reddb-server/src/grpc/supervisor_service.rs`, and `crates/reddb-file`:
+
+- `SupervisorNode` persists `FileLastVoteStore`, `FileTermStore`,
+  `FileWatermarkStore`, and `FileControlPlaneLog` (`MembershipChange`,
+  `OwnershipTransition`, `LeaderConfiguration`) strictly separated from user
+  data writes.
+- Standalone Witness nodes (`--role witness`, `WitnessGrpcServer`) participate
+  in quorum voting and control-plane replication without booting `RedDBRuntime`
+  or opening `.rdb` storage.
+- Leader heartbeats replicate committed control-plane entries, renew cluster
+  leases, trigger automatic per-range hot-mirror failover, and run non-blocking
+  `reconcile_cluster_health` self-healing and rejoin catch-up.

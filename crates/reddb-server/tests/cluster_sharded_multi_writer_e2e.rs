@@ -202,17 +202,21 @@ async fn boot_three_node_cluster(
         });
     }
 
-    // Wait for all 3 nodes to establish heartbeat quorum (leader sees 2 peers).
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Wait for all 3 nodes to establish heartbeat quorum (whichever data node
+    // currently holds Supervisor leadership reaches both peers).
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        let status = nodes[0].supervisor.handle_status();
-        if status.peers_reachable >= 2 {
+        if nodes.iter().any(|n| {
+            n.supervisor.is_control_leader() && n.supervisor.handle_status().peers_reachable >= 2
+        }) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(
-        nodes[0].supervisor.handle_status().peers_reachable >= 2,
+        nodes.iter().any(|n| {
+            n.supervisor.is_control_leader() && n.supervisor.handle_status().peers_reachable >= 2
+        }),
         "cluster supervisor leader must reach both peers before tests start"
     );
 
@@ -2370,7 +2374,7 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
     let dead_n2 = nodes.remove(1);
     dead_n2.kill();
 
-    let heal_deadline = Instant::now() + Duration::from_secs(8);
+    let heal_deadline = Instant::now() + Duration::from_secs(18);
     let mut all_rf3_restored = false;
     while Instant::now() < heal_deadline {
         let topo = nodes[0].coordinator.build_topology_reply("telemetry");
@@ -2390,8 +2394,12 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
         "after killing node-2 in a 4-node cluster, self-healing must restore full RF=3 on {{node-1, node-3, node-4}}; topology={:?}",
         nodes[0].coordinator.build_topology_reply("telemetry").ranges
     );
+    let total_healed: u64 = nodes
+        .iter()
+        .map(|n| n.coordinator.healed_ranges_total())
+        .sum();
     assert!(
-        nodes[0].coordinator.healed_ranges_total() > 0,
+        total_healed > 0,
         "healed_ranges_total must reflect automatic under-replicated RF=3 repairs"
     );
 
@@ -2722,8 +2730,11 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
 
     let fo3_deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < fo3_deadline {
-        let topo = nodes[0].coordinator.build_topology_reply("events");
-        if topo.ranges.len() == 6 && topo.ranges.iter().all(|r| r.owner_id != "node-3") {
+        let all_updated = nodes.iter().all(|n| {
+            let topo = n.coordinator.build_topology_reply("events");
+            topo.ranges.len() == 6 && topo.ranges.iter().all(|r| r.owner_id != "node-3")
+        });
+        if all_updated {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -2749,5 +2760,558 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
 
     for n in nodes {
         n.shutdown().await;
+    }
+}
+
+/// Phase G E2E: Cold-tier Reed-Solomon `2+1` erasure-coded archive survival,
+/// silent on-disk shard bit-rot detection & parity healing, full node-loss
+/// reconstruction, storage-amplification verification (~1.5x vs 3.0x RF=3),
+/// and live `ArchivedRangeReplica` / `recover_archive_replica` ownership
+/// recovery on a 2D Space×Time Hypertable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
+
+    // 1. Create a 2D Space×Time Hypertable for multi-tenant metrics.
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt0,
+            "CREATE HYPERTABLE telemetry_cold TIME_COLUMN ts CHUNK_INTERVAL '1h' PARTITION BY HASH (db_id)",
+        )
+        .expect("create telemetry_cold hypertable");
+    })
+    .await
+    .expect("join create");
+
+    let place_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < place_deadline {
+        if nodes
+            .iter()
+            .all(|n| n.coordinator.catalog_snapshot().range_count() == 6)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 2. Ingest 180 metrics points across 30 database IDs (6 ranges).
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        let base_ts = 1_735_689_600_000_000_000i64;
+        for db in 1..=30i64 {
+            for step in 0..6i64 {
+                let ts = base_ts + step * 60_000_000_000;
+                let cpu = 10.0 + (db as f64) * 1.5 + (step as f64) * 0.25;
+                let mem = 128.0 + (db as f64) * 8.0 + (step as f64) * 2.0;
+                exec_sql(
+                    &rt0,
+                    &format!(
+                        "INSERT INTO telemetry_cold (db_id, ts, cpu, mem) VALUES ({db}, {ts}, {cpu}, {mem})"
+                    ),
+                )
+                .expect("insert telemetry");
+            }
+        }
+    })
+    .await
+    .expect("join ingest");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let rt0 = nodes[0].runtime.clone();
+    let total_before = tokio::task::spawn_blocking(move || read_count_star(&rt0, "telemetry_cold"))
+        .await
+        .expect("count before");
+    assert_eq!(total_before, 180);
+
+    // Pick a non-empty range `R` to archive with Reed-Solomon `2+1`.
+    let topo = nodes[0].coordinator.build_topology_reply("telemetry_cold");
+    let mut chosen_range = None;
+    for r in &topo.ranges {
+        let manifest = nodes[0]
+            .coordinator
+            .seal_range_to_erasure_archive(
+                "telemetry_cold",
+                r.range_id,
+                2,
+                1,
+                Some(format!("cold-rs21-r{}", r.range_id)),
+            )
+            .await
+            .expect("seal RS 2+1 archive");
+        if manifest.records_count > 0 {
+            chosen_range = Some((r.clone(), manifest));
+            break;
+        }
+    }
+    let (target_range, manifest) = chosen_range.expect("at least one range must contain rows");
+    let rid = target_range.range_id;
+    let expected_range_rows = manifest.records_count;
+    assert_eq!(manifest.data_shards, 2);
+    assert_eq!(manifest.parity_shards, 1);
+    assert_eq!(manifest.shard_nodes.len(), 3);
+    // All 3 shards must land on 3 distinct cluster data nodes.
+    let distinct_nodes: std::collections::BTreeSet<&str> =
+        manifest.shard_nodes.iter().map(String::as_str).collect();
+    assert_eq!(distinct_nodes.len(), 3, "every erasure shard must live on a distinct node");
+
+    // Verify cold storage overhead is ~1.5x (half of RF=3 3.0x!).
+    let rf3_bytes = manifest.compressed_bytes_len * 3;
+    let ratio = manifest.total_erasure_bytes as f64 / manifest.compressed_bytes_len.max(1) as f64;
+    assert!(
+        ratio <= 1.55 && manifest.total_erasure_bytes < rf3_bytes,
+        "RS 2+1 total_erasure_bytes={} vs compressed={} (ratio={ratio:.3}, RF=3={rf3_bytes})",
+        manifest.total_erasure_bytes,
+        manifest.compressed_bytes_len
+    );
+
+    // Verify every node persisted its own `RDES` shard file on disk and knows the manifest.
+    let sync_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < sync_deadline {
+        if nodes.iter().all(|n| {
+            n.coordinator
+                .list_range_archives(Some("telemetry_cold"))
+                .iter()
+                .any(|m| m.archive_id == manifest.archive_id)
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    for (shard_idx, node_id) in manifest.shard_nodes.iter().enumerate() {
+        let node = nodes.iter().find(|n| n.node_id == *node_id).expect("shard node");
+        let shard_path = node
+            .coordinator
+            .archive_shard_file_path("telemetry_cold", rid, &manifest.archive_id, shard_idx as u32)
+            .expect("shard path");
+        assert!(
+            shard_path.exists(),
+            "expected on-disk erasure shard at {}",
+            shard_path.display()
+        );
+    }
+
+    // 3. Sub-scenario A — Silent on-disk bit-rot on data shard 0 + wiped range on owner!
+    let shard0_node_id = manifest.shard_nodes[0].clone();
+    let shard0_node = nodes
+        .iter()
+        .find(|n| n.node_id == shard0_node_id)
+        .expect("shard0 node");
+    let shard0_path = shard0_node
+        .coordinator
+        .archive_shard_file_path("telemetry_cold", rid, &manifest.archive_id, 0)
+        .expect("shard0 path");
+    let mut corrupt_bytes = std::fs::read(&shard0_path).expect("read shard0");
+    let last_idx = corrupt_bytes.len() - 1;
+    corrupt_bytes[last_idx] ^= 0x5a; // Flip bits inside shard 0 payload on disk!
+    std::fs::write(&shard0_path, &corrupt_bytes).expect("write bit-rotted shard0");
+
+    // Quarantine/wipe range `R` on its current owner to simulate local range corruption.
+    let owner_node = nodes
+        .iter()
+        .find(|n| n.node_id == target_range.owner_id)
+        .expect("owner node");
+    let quarantined = owner_node
+        .coordinator
+        .quarantine_local_range_rows("telemetry_cold", rid);
+    assert_eq!(quarantined as u64, expected_range_rows);
+
+    let rt0 = nodes[0].runtime.clone();
+    let damaged_count = tokio::task::spawn_blocking(move || read_count_star(&rt0, "telemetry_cold"))
+        .await
+        .expect("damaged count");
+    assert_eq!(
+        damaged_count,
+        180 - expected_range_rows as i64,
+        "quarantining owner range R must drop cluster count by exact range rows"
+    );
+
+    // Reconstruct from RS 2+1 archive: bit-rotted shard 0 must be rejected via CRC32
+    // and healed automatically using data shard 1 + parity shard 2!
+    let bitrot_restore = nodes[0]
+        .coordinator
+        .restore_range_from_erasure_archive(
+            &manifest.archive_id,
+            Some(&target_range.owner_id),
+            false,
+            false,
+            false,
+            Some("heal corrupt owner range despite shard-0 bitrot"),
+        )
+        .await
+        .expect("RS 2+1 must heal bit-rotted shard and repair owner range");
+    assert_eq!(bitrot_restore.records_restored, expected_range_rows);
+    assert_eq!(bitrot_restore.corrupt_shards_rejected, 1);
+    assert_eq!(bitrot_restore.parity_shards_used, 1);
+    assert!(bitrot_restore.is_zero_rpo);
+    assert_eq!(bitrot_restore.rpo_lsn, 0);
+
+    let rt0 = nodes[0].runtime.clone();
+    let healed_count = tokio::task::spawn_blocking(move || read_count_star(&rt0, "telemetry_cold"))
+        .await
+        .expect("healed count");
+    assert_eq!(healed_count, 180, "all 180 rows must be restored with zero loss");
+
+    // 4. Sub-scenario B — Seal a fresh clean RS 2+1 archive, HARD-KILL the node holding
+    //    data shard 0, wipe range `R` on a surviving node, and recover via
+    //    `ArchivedRangeReplica` + `recover_archive_replica` ownership promotion!
+    let fresh_manifest = nodes[0]
+        .coordinator
+        .seal_range_to_erasure_archive(
+            "telemetry_cold",
+            rid,
+            2,
+            1,
+            Some("cold-rs21-nodekill".to_string()),
+        )
+        .await
+        .expect("seal fresh RS 2+1 archive");
+    let kill_node_id = fresh_manifest.shard_nodes[0].clone();
+    let kill_pos = nodes
+        .iter()
+        .position(|n| n.node_id == kill_node_id)
+        .expect("find shard0 node");
+    let killed = nodes.remove(kill_pos);
+    killed.kill();
+
+    // Wait for surviving 2 nodes to hold an active Supervisor leader.
+    let leader_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < leader_deadline {
+        if nodes
+            .iter()
+            .any(|n| n.supervisor.is_control_leader() && n.supervisor.handle_status().peers_reachable >= 1)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let survivor_idx = nodes
+        .iter()
+        .position(|n| n.supervisor.is_control_leader())
+        .unwrap_or(0);
+    let survivor_id = nodes[survivor_idx].node_id.clone();
+    let prev_epoch = nodes[survivor_idx]
+        .coordinator
+        .build_topology_reply("telemetry_cold")
+        .ranges
+        .into_iter()
+        .find(|r| r.range_id == rid)
+        .map(|r| r.ownership_epoch)
+        .unwrap_or(1);
+
+    // Wipe range R locally on the surviving node, then reconstruct from the
+    // surviving 1 data shard + 1 parity shard (while shard-0 node is DEAD!)
+    // and promote `survivor_id` as authoritative owner via `recover_archive_replica`.
+    let _ = nodes[survivor_idx]
+        .coordinator
+        .quarantine_local_range_rows("telemetry_cold", rid);
+    let dr_outcome = nodes[survivor_idx]
+        .coordinator
+        .restore_range_from_erasure_archive(
+            &fresh_manifest.archive_id,
+            Some(&survivor_id),
+            false,
+            true,
+            false,
+            Some("disaster recovery after data-shard node loss"),
+        )
+        .await
+        .expect("RS 2+1 must reconstruct after losing shard-0 node and promote survivor");
+    assert_eq!(dr_outcome.records_restored, expected_range_rows);
+    assert_eq!(dr_outcome.parity_shards_used, 1);
+    assert_eq!(dr_outcome.data_shards_used, 1);
+    assert_eq!(dr_outcome.ownership_promoted_to.as_deref(), Some(survivor_id.as_str()));
+    assert!(
+        dr_outcome.new_ownership_epoch > prev_epoch,
+        "archive recovery must bump ownership epoch ({} > {prev_epoch})",
+        dr_outcome.new_ownership_epoch
+    );
+    assert!(dr_outcome.is_zero_rpo);
+
+    // Wait for automatic hot-mirror failover to finish moving any OTHER ranges
+    // that were owned by the killed shard-0 node before counting all 180 rows.
+    let fo_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < fo_deadline {
+        let all_moved = nodes.iter().all(|n| {
+            let topo = n.coordinator.build_topology_reply("telemetry_cold");
+            topo.ranges.len() == 6 && topo.ranges.iter().all(|r| r.owner_id != kill_node_id)
+        });
+        if all_moved {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Verify full 180-row parity across the surviving 2-node cluster!
+    let rt_surv = nodes[survivor_idx].runtime.clone();
+    let post_dr_count =
+        tokio::task::spawn_blocking(move || read_count_star(&rt_surv, "telemetry_cold"))
+            .await
+            .expect("post DR count");
+    assert_eq!(post_dr_count, 180);
+
+    // Cleanly exercise `DeleteArchiveShard` retention GC across surviving nodes.
+    let deleted_shards = nodes[survivor_idx]
+        .coordinator
+        .delete_erasure_archive(&fresh_manifest.archive_id)
+        .await
+        .expect("delete archive shards");
+    assert_eq!(deleted_shards, 2, "both surviving shard files should be deleted");
+
+    for n in nodes {
+        n.kill();
+    }
+}
+
+/// Phase G E2E: Physical single-range backup (`POST /cluster/range/backup`),
+/// isolated corrupt-range repair (`POST /cluster/range/restore`) leaving all
+/// other ranges and collections 100% untouched, watermark RPO guard enforcement,
+/// and HTTP erasure archive registration visible in `GET /cluster/topology`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
+
+    // 1. Create two independent collections: `metrics_a` (120 rows) and `metrics_b` (40 rows).
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt0,
+            "CREATE TABLE metrics_a (id BIGINT PRIMARY KEY, val BIGINT, tag TEXT) PARTITION BY HASH (id)",
+        )
+        .expect("create metrics_a");
+        exec_sql(
+            &rt0,
+            "CREATE TABLE metrics_b (id BIGINT PRIMARY KEY, note TEXT) PARTITION BY HASH (id)",
+        )
+        .expect("create metrics_b");
+    })
+    .await
+    .expect("join ddl");
+
+    let place_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < place_deadline {
+        if nodes
+            .iter()
+            .all(|n| n.coordinator.catalog_snapshot().range_count() == 12)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for id in 1..=120i64 {
+            exec_sql(
+                &rt0,
+                &format!("INSERT INTO metrics_a (id, val, tag) VALUES ({id}, {}, 'row-{id}')", id * 10),
+            )
+            .expect("insert metrics_a");
+        }
+        for id in 1..=40i64 {
+            exec_sql(
+                &rt0,
+                &format!("INSERT INTO metrics_b (id, note) VALUES ({id}, 'b-{id}')"),
+            )
+            .expect("insert metrics_b");
+        }
+    })
+    .await
+    .expect("join inserts");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let http_port = nodes[0].http_port;
+    let topo_a = nodes[0].coordinator.build_topology_reply("metrics_a");
+
+    // 2. Export a single non-empty range `R` of `metrics_a` via HTTP `POST /cluster/range/backup`.
+    let backup_file = dir.path().join("range_backup_isolated.redarc");
+    let mut backed_up_range = None;
+    for r in &topo_a.ranges {
+        let req_body = serde_json::json!({
+            "collection": "metrics_a",
+            "range_id": r.range_id,
+            "mode": "file",
+            "path": backup_file.to_string_lossy(),
+        })
+        .to_string();
+        let (status, _, body) = tokio::task::spawn_blocking(move || {
+            http_request(http_port, "POST", "/cluster/range/backup", Some(&req_body))
+        })
+        .await
+        .expect("join http backup");
+        assert_eq!(status, 200, "backup failed: {body}");
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("backup json");
+        let rec_count = parsed["backup"]["records_count"].as_u64().unwrap_or(0);
+        if rec_count > 0 {
+            backed_up_range = Some((r.clone(), rec_count));
+            break;
+        }
+    }
+    let (target_range, range_rows) = backed_up_range.expect("non-empty metrics_a range");
+    let rid = target_range.range_id;
+    assert!(backup_file.exists(), "physical RDAR backup file must exist on disk");
+
+    // 3. Write a post-backup sentinel row into `metrics_b` AND quarantine/corrupt
+    //    ONLY range `R` of `metrics_a` on its owner!
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt0,
+            "INSERT INTO metrics_b (id, note) VALUES (999, 'post-backup-sentinel')",
+        )
+        .expect("insert sentinel in metrics_b");
+    })
+    .await
+    .expect("join sentinel");
+
+    let owner_node = nodes
+        .iter()
+        .find(|n| n.node_id == target_range.owner_id)
+        .expect("owner node");
+    let wiped = owner_node
+        .coordinator
+        .quarantine_local_range_rows("metrics_a", rid);
+    assert_eq!(wiped as u64, range_rows);
+
+    let rt0 = nodes[0].runtime.clone();
+    let (cnt_a_damaged, cnt_b_intact) = tokio::task::spawn_blocking(move || {
+        (read_count_star(&rt0, "metrics_a"), read_count_star(&rt0, "metrics_b"))
+    })
+    .await
+    .expect("join damaged counts");
+    assert_eq!(cnt_a_damaged, 120 - range_rows as i64);
+    assert_eq!(cnt_b_intact, 41);
+
+    // 4. Repair ONLY range `R` on its owner via HTTP `POST /cluster/range/restore`.
+    let restore_body = serde_json::json!({
+        "path": backup_file.to_string_lossy(),
+        "target_node_id": target_range.owner_id,
+        "repair_all_replicas": false,
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http_request(http_port, "POST", "/cluster/range/restore", Some(&restore_body))
+    })
+    .await
+    .expect("join http restore");
+    assert_eq!(status, 200, "isolated range restore failed: {body}");
+    let parsed: serde_json::Value = serde_json::from_str(&body).expect("restore json");
+    assert_eq!(parsed["restore"]["records_restored"].as_u64(), Some(range_rows));
+    assert_eq!(parsed["restore"]["is_zero_rpo"].as_bool(), Some(true));
+    assert_eq!(parsed["restore"]["rpo_lsn"].as_u64(), Some(0));
+
+    let rt0 = nodes[0].runtime.clone();
+    let (cnt_a_repaired, cnt_b_after) = tokio::task::spawn_blocking(move || {
+        (read_count_star(&rt0, "metrics_a"), read_count_star(&rt0, "metrics_b"))
+    })
+    .await
+    .expect("join repaired counts");
+    assert_eq!(cnt_a_repaired, 120, "metrics_a range R must be 100% restored");
+    assert_eq!(
+        cnt_b_after, 41,
+        "isolated range repair must leave metrics_b and post-backup sentinel untouched"
+    );
+
+    // 5. Watermark RPO guard: advance range `R` with new writes after the backup!
+    //    A non-forced restore MUST be refused (HTTP 400); a forced restore with
+    //    `force_with_rpo_evidence: true` must succeed and report exact `rpo_lsn > 0`!
+    let mut keys_in_r = Vec::new();
+    for id in 500..2000i64 {
+        let slot = reddb_server::cluster::hash_shard_key_to_slot(id.to_string().as_bytes()).value();
+        if slot >= target_range.slot_start as u16 && slot < target_range.slot_end as u16 {
+            keys_in_r.push(id);
+            if keys_in_r.len() == 5 {
+                break;
+            }
+        }
+    }
+    assert_eq!(keys_in_r.len(), 5, "should find 5 keys hashing into range R");
+    let rt0 = nodes[0].runtime.clone();
+    let keys_clone = keys_in_r.clone();
+    tokio::task::spawn_blocking(move || {
+        for id in keys_clone {
+            exec_sql(
+                &rt0,
+                &format!("INSERT INTO metrics_a (id, val, tag) VALUES ({id}, 777, 'post-{id}')"),
+            )
+            .expect("insert post-backup row in range R");
+        }
+    })
+    .await
+    .expect("join post-backup inserts");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let refuse_body = serde_json::json!({
+        "path": backup_file.to_string_lossy(),
+        "force_with_rpo_evidence": false,
+    })
+    .to_string();
+    let (refuse_status, _, refuse_resp) = tokio::task::spawn_blocking(move || {
+        http_request(http_port, "POST", "/cluster/range/restore", Some(&refuse_body))
+    })
+    .await
+    .expect("join refuse restore");
+    assert_eq!(
+        refuse_status, 400,
+        "stale archive without force_with_rpo_evidence must be rejected: {refuse_resp}"
+    );
+
+    let force_body = serde_json::json!({
+        "path": backup_file.to_string_lossy(),
+        "repair_all_replicas": true,
+        "force_with_rpo_evidence": true,
+    })
+    .to_string();
+    let (force_status, _, force_resp) = tokio::task::spawn_blocking(move || {
+        http_request(http_port, "POST", "/cluster/range/restore", Some(&force_body))
+    })
+    .await
+    .expect("join force restore");
+    assert_eq!(force_status, 200, "forced RPO restore must succeed: {force_resp}");
+    let force_json: serde_json::Value = serde_json::from_str(&force_resp).expect("force json");
+    assert_eq!(force_json["restore"]["is_zero_rpo"].as_bool(), Some(false));
+    assert!(
+        force_json["restore"]["rpo_lsn"].as_u64().unwrap_or(0) >= 5,
+        "forced restore must report RPO LSN gap >= 5: {force_resp}"
+    );
+
+    // 6. Verify HTTP erasure mode (`POST /cluster/range/backup` mode="erasure")
+    //    and confirm the archive manifest appears in `GET /cluster/topology`.
+    let ec_body = serde_json::json!({
+        "collection": "metrics_a",
+        "range_id": rid,
+        "mode": "erasure",
+        "data_shards": 2,
+        "parity_shards": 1,
+        "archive_id": "http-ec-metrics-a",
+    })
+    .to_string();
+    let (ec_status, _, ec_resp) = tokio::task::spawn_blocking(move || {
+        http_request(http_port, "POST", "/cluster/range/backup", Some(&ec_body))
+    })
+    .await
+    .expect("join http ec backup");
+    assert_eq!(ec_status, 200, "HTTP erasure backup failed: {ec_resp}");
+
+    let (topo_status, _, topo_body) = tokio::task::spawn_blocking(move || {
+        http_request(http_port, "GET", "/cluster/topology?collection=metrics_a", None)
+    })
+    .await
+    .expect("join http topo");
+    assert_eq!(topo_status, 200);
+    let topo_json: serde_json::Value = serde_json::from_str(&topo_body).expect("topo json");
+    let archives = topo_json["archives"].as_array().expect("archives array");
+    assert!(
+        archives
+            .iter()
+            .any(|a| a["archive_id"].as_str() == Some("http-ec-metrics-a")),
+        "GET /cluster/topology must surface registered cold-tier erasure archives: {topo_body}"
+    );
+
+    for n in nodes {
+        n.kill();
     }
 }

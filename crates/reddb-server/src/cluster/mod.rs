@@ -6,6 +6,7 @@ pub mod commit_resolution;
 pub mod control_plane;
 pub mod cross_range;
 pub mod drain;
+pub mod erasure;
 pub mod hot_mirror_failover;
 pub mod identity;
 pub mod join;
@@ -55,6 +56,9 @@ pub use drain::{
     ForceRemoveAudit, ForceRemoveOrder, ForceRemoveOrderError, ForceRemovePlan, ForceRemoveResult,
     ForcedBlock, ForcedPromotion, OwnedHandoff, RemovalRejection, ReplicaEvacuation,
 };
+pub use erasure::{
+    decode_erasure_shards, encode_erasure_shards, ErasureDecodeOutcome, ErasureError, ErasureShard,
+};
 pub use hot_mirror_failover::{
     execute_hot_mirror_failover, plan_hot_mirror_failover, HotMirrorEpochEvidence,
     HotMirrorFailoverCandidate, HotMirrorFailoverError, HotMirrorFailoverEvidence,
@@ -66,7 +70,8 @@ pub use identity::{
 pub use join::{ControlPlaneSnapshot, JoinGrant, JoinRejection, JoinRequest, SeedAuthority};
 pub use live_coordinator::{
     parse_cluster_peers, ClusterCatalogEvent, ClusterConfig, ClusterPeerInfo,
-    LiveClusterCoordinator, WireRangeOwnership,
+    LiveClusterCoordinator, RangeFileBackupOutcome, RangeRestoreOutcome, WireRangeArchiveManifest,
+    WireRangeOwnership,
 };
 pub use membership::{
     AdmissionOutcome, BaselineAssessment, ClusterId, ClusterIdError, ClusterMember, MemberKind,
