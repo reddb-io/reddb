@@ -575,9 +575,11 @@ async fn multiple_collections_share_owners_before_and_after_a_node_loss() {
                     other => panic!("unexpected owner {other}"),
                 }
             }
-            let agree = nodes[1..]
-                .iter()
-                .all(|n| catalog.entries().eq(n.coordinator.catalog_snapshot().entries()));
+            let agree = nodes[1..].iter().all(|n| {
+                catalog
+                    .entries()
+                    .eq(n.coordinator.catalog_snapshot().entries())
+            });
             if counts == expected && agree {
                 return;
             }
