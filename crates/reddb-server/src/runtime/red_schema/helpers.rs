@@ -10,6 +10,74 @@
 
 use super::*;
 
+pub(super) fn schema_arc(columns: &[&str]) -> Arc<Vec<Arc<str>>> {
+    Arc::new(columns.iter().map(|name| Arc::<str>::from(*name)).collect())
+}
+
+pub(super) fn record(schema: &Arc<Vec<Arc<str>>>, values: Vec<Value>) -> UnifiedRecord {
+    UnifiedRecord::with_schema(Arc::clone(schema), values)
+}
+
+pub(super) fn opt_text<T: Into<Arc<str>>>(value: Option<T>) -> Value {
+    value.map(Value::text).unwrap_or(Value::Null)
+}
+
+pub(super) fn opt_uint(value: Option<u64>) -> Value {
+    value.map(Value::UnsignedInteger).unwrap_or(Value::Null)
+}
+
+pub(super) fn text_array<I, S>(items: I) -> Value
+where
+    I: IntoIterator<Item = S>,
+    S: Into<Arc<str>>,
+{
+    Value::Array(items.into_iter().map(Value::text).collect())
+}
+
+pub(super) fn in_memory_bytes(store: &UnifiedStore, collection: &str) -> u64 {
+    store
+        .get_collection(collection)
+        .map(|manager| manager.stats().total_memory_bytes as u64)
+        .unwrap_or(0)
+}
+
+pub(super) fn tenant_allows_collection(
+    store: &UnifiedStore,
+    collection: &str,
+    tenant: Option<&str>,
+) -> bool {
+    tenant.is_none_or(|scope| {
+        collection_tenant(store, collection)
+            .as_deref()
+            .is_none_or(|owner| owner == scope)
+    })
+}
+
+pub(super) fn collection_matches_scope(
+    store: &UnifiedStore,
+    collection: &str,
+    tenant: Option<&str>,
+    visible_collections: Option<&HashSet<String>>,
+) -> bool {
+    collection_is_visible(collection, visible_collections)
+        && tenant_allows_collection(store, collection, tenant)
+}
+
+pub(super) fn now_unix_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+pub(super) fn declared_column_type(column: &crate::physical::DeclaredColumnContract) -> String {
+    column
+        .sql_type
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| column.data_type.clone())
+}
+
 pub(super) fn timestamp_ms_value(value: u128) -> Value {
     i64::try_from(value)
         .map(Value::TimestampMs)

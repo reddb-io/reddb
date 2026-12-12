@@ -47,14 +47,13 @@ pub(super) fn evaluate_typed_expr_with_secret_literals(
     })
 }
 
-fn expression_contains_secret_literal(expression: &Expr) -> bool {
-    let mut pending = vec![expression];
-    while let Some(expression) = pending.pop() {
-        match expression {
-            Expr::Literal {
-                value: Value::Secret(_),
-                ..
-            } => return true,
+fn expr_any(root: &Expr, pred: impl Fn(&Expr) -> bool) -> bool {
+    let mut pending = vec![root];
+    while let Some(expr) = pending.pop() {
+        if pred(expr) {
+            return true;
+        }
+        match expr {
             Expr::UnaryOp { operand, .. } | Expr::IsNull { operand, .. } => pending.push(operand),
             Expr::Cast { inner, .. } => pending.push(inner),
             Expr::BinaryOp { lhs, rhs, .. } => pending.extend([lhs.as_ref(), rhs.as_ref()]),
@@ -80,13 +79,17 @@ fn expression_contains_secret_literal(expression: &Expr) -> bool {
             }
             Expr::Between {
                 target, low, high, ..
-            } => {
-                pending.extend([target.as_ref(), low.as_ref(), high.as_ref()]);
-            }
+            } => pending.extend([target.as_ref(), low.as_ref(), high.as_ref()]),
             _ => {}
         }
     }
     false
+}
+
+fn expression_contains_secret_literal(expression: &Expr) -> bool {
+    expr_any(expression, |e| {
+        matches!(e, Expr::Literal { value: Value::Secret(_), .. })
+    })
 }
 
 /// Evaluate an `Expr` against a record and return its resulting
@@ -149,44 +152,16 @@ pub(super) fn try_evaluate_projection_function(
 }
 
 fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
-    let mut pending = vec![expression];
-    while let Some(expression) = pending.pop() {
-        match expression {
-            Expr::FunctionCall { name, args, .. } => {
-                if matches!(
-                    name.to_ascii_uppercase().as_str(),
-                    "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF" | "CHR" | "SPLIT_PART"
-                ) || ConditionalFunction::from_name(name).is_some()
-                    || reddb_types::sql_array::is_array_function(name)
-                {
-                    return true;
-                }
-                pending.extend(args);
-            }
-            Expr::UnaryOp { operand, .. } | Expr::IsNull { operand, .. } => pending.push(operand),
-            Expr::Cast { inner, .. } => pending.push(inner),
-            Expr::BinaryOp { lhs, rhs, .. } => pending.extend([lhs.as_ref(), rhs.as_ref()]),
-            Expr::Case {
-                branches, else_, ..
-            } => {
-                for (condition, value) in branches {
-                    pending.extend([condition, value]);
-                }
-                if let Some(value) = else_ {
-                    pending.push(value);
-                }
-            }
-            Expr::InList { target, values, .. } => {
-                pending.push(target);
-                pending.extend(values);
-            }
-            Expr::Between {
-                target, low, high, ..
-            } => pending.extend([target.as_ref(), low.as_ref(), high.as_ref()]),
-            _ => {}
+    expr_any(expression, |e| match e {
+        Expr::FunctionCall { name, .. } => {
+            matches!(
+                name.to_ascii_uppercase().as_str(),
+                "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF" | "CHR" | "SPLIT_PART"
+            ) || ConditionalFunction::from_name(name).is_some()
+                || reddb_types::sql_array::is_array_function(name)
         }
-    }
-    false
+        _ => false,
+    })
 }
 
 pub(super) fn try_evaluate_runtime_expr_with_db(
@@ -387,76 +362,34 @@ impl reddb_engine::query::runtime::expression::RuntimeExpressionHost for NativeE
         }
     }
     fn evaluate_function(&self, name: &str, args: &[Value]) -> Option<Value> {
-        // ML and semantic-cache scalars live on the `RedDB` handle
-        // (model registry, shared cache). Route them before the
-        // db-less builtin dispatcher so the values land with full
-        // context.
-        if matches!(
-            name,
-            "ML_CLASSIFY"
-                | "ML_PREDICT_PROBA"
-                | "SEMANTIC_CACHE_GET"
-                | "SEMANTIC_CACHE_PUT"
-                | "EMBED"
-        ) {
-            if let Some(db) = self.db {
-                return dispatch_ml_function(db, name, args);
+        // ML, semantic-cache, CA, hypertable, model, and VCS scalars live on
+        // the `RedDB` handle; route them before the db-less builtin dispatcher.
+        match name {
+            "ML_CLASSIFY" | "ML_PREDICT_PROBA" | "SEMANTIC_CACHE_GET" | "SEMANTIC_CACHE_PUT"
+            | "EMBED" => self.db.and_then(|db| dispatch_ml_function(db, name, args)),
+            "CA_REGISTER" | "CA_DROP" | "CA_STATE" | "CA_LIST" | "CA_REFRESH" | "CA_QUERY" => {
+                self.db.and_then(|db| dispatch_ca_function(db, name, args))
             }
-            return None;
-        }
-        if matches!(
-            name,
-            "CA_REGISTER" | "CA_DROP" | "CA_STATE" | "CA_LIST" | "CA_REFRESH" | "CA_QUERY"
-        ) {
-            if let Some(db) = self.db {
-                return dispatch_ca_function(db, name, args);
+            "LIST_HYPERTABLES" | "LIST_MODELS" | "SHOW_HYPERTABLES" | "SHOW_MODELS" => {
+                self.db.and_then(|db| dispatch_introspection_function(db, name))
             }
-            return None;
-        }
-        if matches!(
-            name,
-            "LIST_HYPERTABLES" | "LIST_MODELS" | "SHOW_HYPERTABLES" | "SHOW_MODELS"
-        ) {
-            if let Some(db) = self.db {
-                return dispatch_introspection_function(db, name);
-            }
-            return None;
-        }
-        if name == "HYPERTABLE_PRUNE_CHUNKS" {
-            if let Some(db) = self.db {
-                return dispatch_hypertable_prune(db, args);
-            }
-            return None;
-        }
-        if matches!(
-            name,
+            "HYPERTABLE_PRUNE_CHUNKS" => self.db.and_then(|db| dispatch_hypertable_prune(db, args)),
             "HYPERTABLE_DROP_CHUNKS_BEFORE"
-                | "HYPERTABLE_SWEEP_EXPIRED"
-                | "HYPERTABLE_SHOW_CHUNKS"
-                | "HYPERTABLE_SWEEP_ALL_EXPIRED"
-                | "HYPERTABLE_SET_TTL"
-                | "HYPERTABLE_GET_TTL"
-                | "HYPERTABLE_CHUNKS_EXPIRING_WITHIN"
-        ) {
-            if let Some(db) = self.db {
-                return dispatch_hypertable_retention(db, name, args);
+            | "HYPERTABLE_SWEEP_EXPIRED"
+            | "HYPERTABLE_SHOW_CHUNKS"
+            | "HYPERTABLE_SWEEP_ALL_EXPIRED"
+            | "HYPERTABLE_SET_TTL"
+            | "HYPERTABLE_GET_TTL"
+            | "HYPERTABLE_CHUNKS_EXPIRING_WITHIN" => {
+                self.db
+                    .and_then(|db| dispatch_hypertable_retention(db, name, args))
             }
-            return None;
-        }
-        if matches!(name, "MODEL_REGISTER" | "MODEL_DROP") {
-            if let Some(db) = self.db {
-                return dispatch_model_function(db, name, args);
+            "MODEL_REGISTER" | "MODEL_DROP" => {
+                self.db.and_then(|db| dispatch_model_function(db, name, args))
             }
-            return None;
+            "RED.LCA" => self.db.and_then(|db| dispatch_vcs_lca_function(db, args)),
+            _ => dispatch_builtin_function(name, args),
         }
-        if name == "RED.LCA" {
-            if let Some(db) = self.db {
-                return dispatch_vcs_lca_function(db, args);
-            }
-            return None;
-        }
-        // The shared walk has already uppercased the function name.
-        dispatch_builtin_function(name, args)
     }
 }
 
@@ -748,15 +681,7 @@ fn embed_text(db: &RedDB, text: &str, provider_hint: Option<&str>) -> Option<Val
     }
 
     let crate::ai::AiConnection { api_key, api_base } =
-        crate::ai::resolve_connection(&provider, None, &|kv_key| {
-            Ok(
-                lookup_latest_kv_value(db, "red.config", kv_key).and_then(|v| match v {
-                    Value::Text(s) => Some(s.to_string()),
-                    _ => None,
-                }),
-            )
-        })
-        .ok()?;
+        crate::ai::resolve_connection(&provider, None, &kv_getter).ok()?;
 
     let model = crate::ai::resolve_embeddings_model(&provider, &kv_getter);
 
@@ -799,38 +724,26 @@ fn dispatch_model_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Val
 
     match name {
         "MODEL_REGISTER" => {
-            let model_name = match args.first()? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
+            let Some(model_name) = text_arg(args.first()?).map(str::to_string) else {
+                return Some(Value::Null);
             };
-            let kind = match args.get(1)? {
-                Value::Text(s) => s.to_ascii_lowercase(),
-                _ => return Some(Value::Null),
+            let Some(kind) = text_arg(args.get(1)?).map(str::to_ascii_lowercase) else {
+                return Some(Value::Null);
             };
-            let weights_json = match args.get(2)? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
+            let Some(weights_json) = text_arg(args.get(2)?).map(str::to_string) else {
+                return Some(Value::Null);
             };
-            let hyperparams_json = match args.get(3) {
-                Some(Value::Text(s)) => {
-                    // Caller-supplied hyperparams; stamp `kind` in if
-                    // not already there so downstream decoding picks
-                    // the right classifier.
-                    if s.contains("\"kind\"") {
-                        s.to_string()
-                    } else if s.trim() == "{}" || s.trim().is_empty() {
-                        format!("{{\"kind\":\"{kind}\"}}")
-                    } else {
-                        let trimmed = s.trim_start_matches('{').to_string();
-                        format!("{{\"kind\":\"{kind}\",{trimmed}")
-                    }
-                }
-                _ => format!("{{\"kind\":\"{kind}\"}}"),
+            let hyperparams_json = match args.get(3).and_then(text_arg) {
+                Some(s) if s.contains("\"kind\"") => s.to_string(),
+                Some(s) if s.trim() == "{}" || s.trim().is_empty() => format!("{{\"kind\":\"{kind}\"}}"),
+                Some(s) => format!("{{\"kind\":\"{kind}\",{}", s.trim_start_matches('{')),
+                None => format!("{{\"kind\":\"{kind}\"}}"),
             };
-            let metrics_json = match args.get(4) {
-                Some(Value::Text(s)) => s.to_string(),
-                _ => "{}".to_string(),
-            };
+            let metrics_json = args
+                .get(4)
+                .and_then(text_arg)
+                .unwrap_or("{}")
+                .to_string();
 
             let version = ModelVersion {
                 model: model_name.clone(),
@@ -853,14 +766,12 @@ fn dispatch_model_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Val
             Some(Value::Integer(v as i64))
         }
         "MODEL_DROP" => {
-            let model_name = match args.first()? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
+            let Some(model_name) = text_arg(args.first()?) else {
+                return Some(Value::Null);
             };
             let reg = db.ml_runtime().registry();
-            let versions = reg.list_versions(&model_name).ok()?;
-            for v in versions {
-                let _ = reg.archive_version(&model_name, v.version);
+            for v in reg.list_versions(model_name).ok()? {
+                let _ = reg.archive_version(model_name, v.version);
             }
             Some(Value::Boolean(true))
         }
@@ -897,82 +808,66 @@ pub(super) fn dispatch_hypertable_retention_public(
 ///   chunk whose `max_ts_ns <= cutoff`. Returns the drop count.
 /// * `HYPERTABLE_SWEEP_EXPIRED(name [, now_ns])` — drops every chunk
 ///   whose effective TTL has fired. Returns the count.
+fn u64_arg(value: &Value) -> Option<u64> {
+    match value {
+        Value::Integer(n) | Value::BigInt(n) => Some(*n as u64),
+        Value::UnsignedInteger(n) => Some(*n),
+        _ => None,
+    }
+}
+
+fn opt_now_ns(arg: Option<&Value>) -> u64 {
+    arg.and_then(u64_arg).unwrap_or_else(super::impl_queue::now_ns)
+}
+
 fn dispatch_hypertable_retention(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
     let registry = db.hypertables();
 
-    // HYPERTABLE_SWEEP_ALL_EXPIRED takes an optional now_ns and
-    // doesn't need a hypertable name — handle before the per-name
-    // dispatch path.
     if name == "HYPERTABLE_SWEEP_ALL_EXPIRED" {
         if db.is_replica_role() {
             return Some(Value::Integer(0));
         }
-        let now_ns = args
-            .first()
-            .and_then(|v| match v {
-                Value::Integer(n) | Value::BigInt(n) => Some(*n as u64),
-                Value::UnsignedInteger(n) => Some(*n),
-                _ => None,
-            })
-            .unwrap_or_else(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0)
-            });
-        let dropped = registry.sweep_all_expired(now_ns).len();
+        let dropped = registry.sweep_all_expired(opt_now_ns(args.first())).len();
         return Some(Value::Integer(dropped as i64));
     }
 
-    let ht_name = match args.first()? {
-        Value::Text(s) => s.to_string(),
-        _ => return Some(Value::Null),
+    let Some(ht_name) = text_arg(args.first()?) else {
+        return Some(Value::Null);
     };
-    match name {
-        "HYPERTABLE_SHOW_CHUNKS" => Some(Value::Array(
-            registry
-                .show_chunks(&ht_name)
+    let format_chunks = |chunks: Vec<crate::storage::timeseries::hypertable::ChunkMeta>| {
+        Value::Array(
+            chunks
                 .into_iter()
                 .map(|c| Value::text(format!("{}:{}", c.id.hypertable, c.id.start_ns)))
                 .collect(),
-        )),
+        )
+    };
+    match name {
+        "HYPERTABLE_SHOW_CHUNKS" => Some(format_chunks(registry.show_chunks(ht_name))),
         "HYPERTABLE_DROP_CHUNKS_BEFORE" => {
             if db.is_replica_role() {
                 return Some(Value::Integer(0));
             }
-            let cutoff = match args.get(1)? {
-                Value::Integer(n) | Value::BigInt(n) => *n as u64,
-                Value::UnsignedInteger(n) => *n,
-                _ => return Some(Value::Null),
+            let Some(cutoff) = u64_arg(args.get(1)?) else {
+                return Some(Value::Null);
             };
-            let dropped = registry.drop_chunks_before(&ht_name, cutoff).len();
-            Some(Value::Integer(dropped as i64))
+            Some(Value::Integer(
+                registry.drop_chunks_before(ht_name, cutoff).len() as i64,
+            ))
         }
         "HYPERTABLE_SWEEP_EXPIRED" => {
             if db.is_replica_role() {
                 return Some(Value::Integer(0));
             }
-            let now_ns = args
-                .get(1)
-                .and_then(|v| match v {
-                    Value::Integer(n) | Value::BigInt(n) => Some(*n as u64),
-                    Value::UnsignedInteger(n) => Some(*n),
-                    _ => None,
-                })
-                .unwrap_or_else(|| {
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(0)
-                });
-            let dropped = registry.sweep_expired(&ht_name, now_ns).len();
+            let dropped = registry
+                .sweep_expired(ht_name, opt_now_ns(args.get(1)))
+                .len();
             Some(Value::Integer(dropped as i64))
         }
         "HYPERTABLE_SET_TTL" => {
             if db.is_replica_role() {
                 return Some(Value::Boolean(false));
             }
-            // HYPERTABLE_SET_TTL(name, duration | null)
             let ttl_ns = match args.get(1)? {
                 Value::Null => None,
                 Value::Text(s) => {
@@ -982,35 +877,19 @@ fn dispatch_hypertable_retention(db: &RedDB, name: &str, args: &[Value]) -> Opti
                 Value::UnsignedInteger(n) => Some(*n),
                 _ => return Some(Value::Null),
             };
-            Some(Value::Boolean(
-                registry.set_default_ttl_ns(&ht_name, ttl_ns),
-            ))
+            Some(Value::Boolean(registry.set_default_ttl_ns(ht_name, ttl_ns)))
         }
         "HYPERTABLE_GET_TTL" => {
-            let spec = registry.get(&ht_name)?;
-            Some(match spec.default_ttl_ns {
-                Some(n) => Value::Integer(n as i64),
-                None => Value::Null,
-            })
+            let spec = registry.get(ht_name)?;
+            Some(spec.default_ttl_ns.map_or(Value::Null, |n| Value::Integer(n as i64)))
         }
         "HYPERTABLE_CHUNKS_EXPIRING_WITHIN" => {
-            // HYPERTABLE_CHUNKS_EXPIRING_WITHIN(name, now_ns, horizon_ns)
-            let now_ns = match args.get(1)? {
-                Value::Integer(n) | Value::BigInt(n) => *n as u64,
-                Value::UnsignedInteger(n) => *n,
-                _ => return Some(Value::Null),
+            let (Some(now_ns), Some(horizon_ns)) = (u64_arg(args.get(1)?), u64_arg(args.get(2)?))
+            else {
+                return Some(Value::Null);
             };
-            let horizon_ns = match args.get(2)? {
-                Value::Integer(n) | Value::BigInt(n) => *n as u64,
-                Value::UnsignedInteger(n) => *n,
-                _ => return Some(Value::Null),
-            };
-            let expiring = registry.chunks_expiring_within(&ht_name, now_ns, horizon_ns);
-            Some(Value::Array(
-                expiring
-                    .into_iter()
-                    .map(|c| Value::text(format!("{}:{}", c.id.hypertable, c.id.start_ns)))
-                    .collect(),
+            Some(format_chunks(
+                registry.chunks_expiring_within(ht_name, now_ns, horizon_ns),
             ))
         }
         _ => None,
@@ -1022,24 +901,17 @@ fn dispatch_hypertable_prune(db: &RedDB, args: &[Value]) -> Option<Value> {
         prune_range, PruneKind, PruneOp, PrunePartitioning, PrunePredicate, PruneValue, RangeChild,
     };
 
-    let ht_name = match args.first()? {
-        Value::Text(s) => s.to_string(),
-        _ => return Some(Value::Null),
-    };
-    let lo = match args.get(1)? {
-        Value::Integer(n) | Value::BigInt(n) => *n as u64,
-        Value::UnsignedInteger(n) => *n,
-        _ => return Some(Value::Null),
-    };
-    let hi = match args.get(2)? {
-        Value::Integer(n) | Value::BigInt(n) => *n as u64,
-        Value::UnsignedInteger(n) => *n,
-        _ => return Some(Value::Null),
+    let (Some(ht_name), Some(lo), Some(hi)) = (
+        text_arg(args.first()?),
+        u64_arg(args.get(1)?),
+        u64_arg(args.get(2)?),
+    ) else {
+        return Some(Value::Null);
     };
 
     let registry = db.hypertables();
-    let spec = registry.get(&ht_name)?;
-    let chunks = registry.show_chunks(&ht_name);
+    let spec = registry.get(ht_name)?;
+    let chunks = registry.show_chunks(ht_name);
 
     // Build RangeChild list — one per chunk — then feed the predicate
     // `spec.time_column >= lo AND spec.time_column < hi` to the
@@ -1108,122 +980,66 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
 
     match name {
         "CA_REGISTER" => {
-            // CA_REGISTER(name, source, bucket_duration, alias, agg, field
-            //             [, refresh_lag, max_interval])
-            let ca_name = match args.first()? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
+            let (Some(ca_name), Some(source), Some(bucket), Some(alias), Some(agg_s), Some(field)) = (
+                text_arg(args.first()?),
+                text_arg(args.get(1)?),
+                text_arg(args.get(2)?),
+                text_arg(args.get(3)?),
+                text_arg(args.get(4)?),
+                text_arg(args.get(5)?),
+            ) else {
+                return Some(Value::Null);
             };
-            let source = match args.get(1)? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
-            };
-            let bucket = match args.get(2)? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
-            };
-            let alias = match args.get(3)? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
-            };
-            let agg = match args.get(4)? {
-                Value::Text(s) => AggregationType::from_str(s)?,
-                _ => return Some(Value::Null),
-            };
-            let field = match args.get(5)? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
-            };
-            let lag = args
-                .get(6)
-                .and_then(|v| match v {
-                    Value::Text(s) => Some(s.to_string()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "0s".to_string());
-            let max_interval = args
-                .get(7)
-                .and_then(|v| match v {
-                    Value::Text(s) => Some(s.to_string()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "365d".to_string());
+            let agg = AggregationType::from_str(agg_s)?;
+            let lag = args.get(6).and_then(text_arg).unwrap_or("0s");
+            let max_interval = args.get(7).and_then(text_arg).unwrap_or("365d");
 
             let spec = ContinuousAggregateSpec::from_durations(
-                ca_name,
-                source,
-                &bucket,
+                ca_name.to_string(),
+                source.to_string(),
+                bucket,
                 vec![ContinuousAggregateColumn {
-                    alias,
-                    source_column: field,
+                    alias: alias.to_string(),
+                    source_column: field.to_string(),
                     agg,
                 }],
-                &lag,
-                &max_interval,
+                lag,
+                max_interval,
             )?;
             engine.register(spec);
             Some(Value::Boolean(true))
         }
         "CA_DROP" => {
-            let ca_name = match args.first()? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
+            let Some(ca_name) = text_arg(args.first()?) else {
+                return Some(Value::Null);
             };
-            engine.drop_aggregate(&ca_name);
+            engine.drop_aggregate(ca_name);
             Some(Value::Boolean(true))
         }
         "CA_STATE" => {
-            // Returns a JSON-ish summary — buckets count + last refreshed.
-            let ca_name = match args.first()? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
+            let Some(ca_name) = text_arg(args.first()?) else {
+                return Some(Value::Null);
             };
-            match engine.state(&ca_name) {
-                Some(state) => Some(Value::text(format!(
+            Some(match engine.state(ca_name) {
+                Some(state) => Value::text(format!(
                     "{{\"last_refreshed_bucket_ns\":{},\"bucket_count\":{}}}",
                     state.last_refreshed_bucket_ns(),
                     state.bucket_count()
-                ))),
-                None => Some(Value::Null),
-            }
+                )),
+                None => Value::Null,
+            })
         }
-        "CA_LIST" => {
-            let names: Vec<Value> = engine
-                .list()
-                .into_iter()
-                .map(|s| Value::text(s.name))
-                .collect();
-            Some(Value::Array(names))
-        }
+        "CA_LIST" => Some(Value::Array(
+            engine.list().into_iter().map(|s| Value::text(s.name)).collect(),
+        )),
         "CA_REFRESH" => {
-            // CA_REFRESH(name [, now_ns]) — scans the source collection
-            // for row entities, extracts the timestamp column from the
-            // spec and every aggregated source_column, folds into
-            // buckets. `now_ns` defaults to wall-clock now.
-            let ca_name = match args.first()? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
+            let Some(ca_name) = text_arg(args.first()?) else {
+                return Some(Value::Null);
             };
-            let now_ns = args
-                .get(1)
-                .and_then(|v| match v {
-                    Value::Integer(n) | Value::BigInt(n) => Some(*n as u64),
-                    Value::UnsignedInteger(n) => Some(*n),
-                    _ => None,
-                })
-                .unwrap_or_else(|| {
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(0)
-                });
-
-            let specs = engine.list();
-            let spec = specs.into_iter().find(|s| s.name == ca_name)?;
+            let now_ns = opt_now_ns(args.get(1));
+            let spec = engine.list().into_iter().find(|s| s.name == ca_name)?;
             let store = db.store();
-            let time_col = "ts".to_string();
             let columns = spec.columns.clone();
-            let source_name = spec.source.clone();
             let source_cb: crate::storage::timeseries::continuous_aggregate::ContinuousAggregateSource =
                 std::sync::Arc::new(move |src: &str, start: u64, end: u64| {
                     let mut out = Vec::new();
@@ -1235,10 +1051,8 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                         else {
                             continue;
                         };
-                        let ts = match row.get_field(&time_col) {
-                            Some(Value::Integer(n) | Value::BigInt(n)) => *n as u64,
-                            Some(Value::UnsignedInteger(n)) => *n,
-                            _ => continue,
+                        let Some(ts) = row.get_field("ts").and_then(u64_arg) else {
+                            continue;
                         };
                         if ts < start || ts >= end {
                             continue;
@@ -1264,28 +1078,17 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                     }
                     out
                 });
-            let _ = source_name;
-            let absorbed = engine.refresh(&ca_name, now_ns, &source_cb);
-            Some(Value::Integer(absorbed as i64))
+            Some(Value::Integer(engine.refresh(ca_name, now_ns, &source_cb) as i64))
         }
         "CA_QUERY" => {
-            // CA_QUERY(name, bucket_start_ns, alias) — returns the
-            // aggregated value for a single bucket using the aggregator
-            // declared at registration time.
-            let ca_name = match args.first()? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
+            let (Some(ca_name), Some(bucket_start), Some(alias)) = (
+                text_arg(args.first()?),
+                u64_arg(args.get(1)?),
+                text_arg(args.get(2)?),
+            ) else {
+                return Some(Value::Null);
             };
-            let bucket_start = match args.get(1)? {
-                Value::Integer(n) | Value::BigInt(n) => *n as u64,
-                Value::UnsignedInteger(n) => *n,
-                _ => return Some(Value::Null),
-            };
-            let alias = match args.get(2)? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
-            };
-            let state = engine.state(&ca_name)?;
+            let state = engine.state(ca_name)?;
             let spec = engine.list().into_iter().find(|s| s.name == ca_name)?;
             let agg = spec
                 .columns
@@ -1293,7 +1096,7 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                 .find(|c| c.alias == alias)
                 .map(|c| c.agg)?;
             state
-                .query(bucket_start, &alias, agg)
+                .query(bucket_start, alias, agg)
                 .map(Value::Float)
                 .or(Some(Value::Null))
         }
@@ -1757,39 +1560,31 @@ mod tests {
     // ─────────────────────────────────────────────────────────────
 
     fn json_text(s: &str) -> Value {
-        Value::text(s.to_string())
+        Value::text(s)
+    }
+
+    fn json_str(v: Value) -> String {
+        match v {
+            Value::Json(bytes) => String::from_utf8(bytes).unwrap(),
+            other => panic!("expected Json, got {other:?}"),
+        }
     }
 
     #[test]
     fn json_extract_scalar_and_nested() {
         let doc = json_text(r#"{"a":1,"b":{"c":"hello","d":[10,20,30]}}"#);
-        // Top-level scalar.
-        assert_eq!(
-            dispatch_builtin_function("JSON_EXTRACT", &[doc.clone(), json_text("$.a")]).unwrap(),
-            Value::text("1".to_string())
-        );
-        // Nested string (quoted for JSON_EXTRACT).
-        assert_eq!(
-            dispatch_builtin_function("JSON_EXTRACT", &[doc.clone(), json_text("$.b.c")]).unwrap(),
-            Value::text("\"hello\"".to_string())
-        );
-        // Unquoted via JSON_EXTRACT_TEXT.
-        assert_eq!(
-            dispatch_builtin_function("JSON_EXTRACT_TEXT", &[doc.clone(), json_text("$.b.c")])
-                .unwrap(),
-            Value::text("hello".to_string())
-        );
-        // Array index.
-        assert_eq!(
-            dispatch_builtin_function("JSON_EXTRACT_TEXT", &[doc.clone(), json_text("$.b.d[1]")])
-                .unwrap(),
-            Value::text("20".to_string())
-        );
-        // Missing path → Null.
-        assert_eq!(
-            dispatch_builtin_function("JSON_EXTRACT", &[doc, json_text("$.missing")]).unwrap(),
-            Value::Null
-        );
+        for (func, path, expected) in [
+            ("JSON_EXTRACT", "$.a", Value::text("1")),
+            ("JSON_EXTRACT", "$.b.c", Value::text("\"hello\"")),
+            ("JSON_EXTRACT_TEXT", "$.b.c", Value::text("hello")),
+            ("JSON_EXTRACT_TEXT", "$.b.d[1]", Value::text("20")),
+            ("JSON_EXTRACT", "$.missing", Value::Null),
+        ] {
+            assert_eq!(
+                dispatch_builtin_function(func, &[doc.clone(), json_text(path)]).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -1799,114 +1594,66 @@ mod tests {
             dispatch_builtin_function("JSON_ARRAY_LENGTH", &[arr.clone()]).unwrap(),
             Value::Integer(4)
         );
-        assert_eq!(
-            dispatch_builtin_function("JSON_TYPEOF", &[arr]).unwrap(),
-            Value::text("array".to_string())
-        );
-        assert_eq!(
-            dispatch_builtin_function("JSON_TYPEOF", &[json_text(r#"{"k":1}"#)]).unwrap(),
-            Value::text("object".to_string())
-        );
-        assert_eq!(
-            dispatch_builtin_function("JSON_TYPEOF", &[json_text("null")]).unwrap(),
-            Value::text("null".to_string())
-        );
+        for (val, expected) in [
+            (arr, "array"),
+            (json_text(r#"{"k":1}"#), "object"),
+            (json_text("null"), "null"),
+        ] {
+            assert_eq!(
+                dispatch_builtin_function("JSON_TYPEOF", &[val]).unwrap(),
+                Value::text(expected)
+            );
+        }
     }
 
     #[test]
     fn json_valid_accepts_and_rejects() {
-        assert_eq!(
-            dispatch_builtin_function("JSON_VALID", &[json_text(r#"{"a":1}"#)]).unwrap(),
-            Value::Boolean(true)
-        );
-        assert_eq!(
-            dispatch_builtin_function("JSON_VALID", &[json_text("not json")]).unwrap(),
-            Value::Boolean(false)
-        );
+        for (input, expected) in [(r#"{"a":1}"#, true), ("not json", false)] {
+            assert_eq!(
+                dispatch_builtin_function("JSON_VALID", &[json_text(input)]).unwrap(),
+                Value::Boolean(expected)
+            );
+        }
     }
 
     #[test]
     fn json_array_and_object_builders() {
-        // JSON_ARRAY(1, "x", true) → [1,"x",true]
         let arr = dispatch_builtin_function(
             "JSON_ARRAY",
-            &[
-                Value::Integer(1),
-                Value::text("x".to_string()),
-                Value::Boolean(true),
-            ],
+            &[Value::Integer(1), Value::text("x"), Value::Boolean(true)],
         )
         .unwrap();
-        if let Value::Json(bytes) = arr {
-            let text = String::from_utf8(bytes).unwrap();
-            assert_eq!(text, r#"[1,"x",true]"#);
-        } else {
-            panic!("expected Json value");
-        }
+        assert_eq!(json_str(arr), r#"[1,"x",true]"#);
 
-        // JSON_OBJECT("k1", 1, "k2", "v") → {"k1":1,"k2":"v"}
         let obj = dispatch_builtin_function(
             "JSON_OBJECT",
             &[
-                Value::text("k1".to_string()),
+                Value::text("k1"),
                 Value::Integer(1),
-                Value::text("k2".to_string()),
-                Value::text("v".to_string()),
+                Value::text("k2"),
+                Value::text("v"),
             ],
         )
         .unwrap();
-        if let Value::Json(bytes) = obj {
-            let text = String::from_utf8(bytes).unwrap();
-            // Map keeps insertion order via BTreeMap (sorted alphabetically).
-            assert_eq!(text, r#"{"k1":1,"k2":"v"}"#);
-        } else {
-            panic!("expected Json value");
-        }
+        assert_eq!(json_str(obj), r#"{"k1":1,"k2":"v"}"#);
     }
 
     #[test]
     fn json_set_updates_existing_and_creates_new() {
         let doc = json_text(r#"{"a":1,"b":{"c":"x"}}"#);
-
-        // Update existing nested field.
-        let out = dispatch_builtin_function(
-            "JSON_SET",
-            &[
-                doc.clone(),
-                json_text("$.b.c"),
-                Value::text("new".to_string()),
-            ],
-        )
-        .unwrap();
-        if let Value::Json(bytes) = out {
-            let text = String::from_utf8(bytes).unwrap();
-            // JSON_EXTRACT_TEXT on result must return "new".
-            let extracted = dispatch_builtin_function(
-                "JSON_EXTRACT_TEXT",
-                &[Value::text(text), json_text("$.b.c")],
-            )
-            .unwrap();
-            assert_eq!(extracted, Value::text("new".to_string()));
-        } else {
-            panic!("expected Json");
-        }
-
-        // Create a new nested path.
-        let out = dispatch_builtin_function(
-            "JSON_SET",
-            &[doc, json_text("$.new.deep"), Value::Integer(42)],
-        )
-        .unwrap();
-        if let Value::Json(bytes) = out {
-            let text = String::from_utf8(bytes).unwrap();
-            let extracted = dispatch_builtin_function(
-                "JSON_EXTRACT_TEXT",
-                &[Value::text(text), json_text("$.new.deep")],
-            )
-            .unwrap();
-            assert_eq!(extracted, Value::text("42".to_string()));
-        } else {
-            panic!("expected Json");
+        for (path, val, expected) in [
+            ("$.b.c", Value::text("new"), "new"),
+            ("$.new.deep", Value::Integer(42), "42"),
+        ] {
+            let text = json_str(
+                dispatch_builtin_function("JSON_SET", &[doc.clone(), json_text(path), val])
+                    .unwrap(),
+            );
+            assert_eq!(
+                dispatch_builtin_function("JSON_EXTRACT_TEXT", &[Value::text(text), json_text(path)])
+                    .unwrap(),
+                Value::text(expected)
+            );
         }
     }
 }

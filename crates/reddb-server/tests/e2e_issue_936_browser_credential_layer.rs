@@ -1,26 +1,4 @@
 //! Issue #936 / PRD #930 — browser credential layer, hybrid token.
-//!
-//! End-to-end coverage of the four acceptance criteria:
-//!
-//!   1. A browser auth flow yields an access JWT (returned in the body,
-//!      kept in memory by the SPA) plus a refresh cookie that is
-//!      `HttpOnly`, `Secure`, and `SameSite` — `POST /auth/browser/login`.
-//!   2. The RedWire WS handshake accepts a valid access token and rejects
-//!      expired / invalid ones — the `oauth-jwt` handshake method carrying
-//!      the access JWT.
-//!   3. Access-token rotation does not tear down in-flight streams: a
-//!      session authenticated with an access token keeps serving queries
-//!      and *opens new streams* even after that access token has expired,
-//!      because the bearer authenticates only the handshake/open and the
-//!      stream lease (ADR 0029) governs delivery thereafter.
-//!   4. mTLS stays native-only — the browser endpoint has no
-//!      client-certificate path (structural guard).
-//!
-//! The HTTP edge here is the clear-text background server (the cookie's
-//! `Secure` attribute is still emitted — the test inspects the header, it
-//! does not require a TLS socket to do so). In production the browser
-//! endpoint is WSS/HTTPS-only (ADR 0036); that gating is exercised by the
-//! issue-#935 WS-edge tests and is orthogonal to the credential shape.
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
@@ -58,35 +36,27 @@ fn build_authority(access_ttl_secs: i64) -> Arc<BrowserTokenAuthority> {
     Arc::new(BrowserTokenAuthority::new(cfg).expect("authority builds"))
 }
 
-/// A runtime with auth enabled, one admin user, and the browser-token
-/// authority wired in. Returned as an `Arc` so it can back both the HTTP
-/// edge and the RedWire listener (they share the same inner state).
-fn build_runtime(authority: Arc<BrowserTokenAuthority>) -> Arc<RedDBRuntime> {
+fn build_runtime(authority: Arc<BrowserTokenAuthority>, with_auth: bool) -> Arc<RedDBRuntime> {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    let store = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        ..Default::default()
-    }));
-    store.create_user("alice", "secret", Role::Admin).unwrap();
-    runtime.set_auth_store(Arc::clone(&store));
+    if with_auth {
+        let store = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            ..Default::default()
+        }));
+        store.create_user("alice", "secret", Role::Admin).unwrap();
+        runtime.set_auth_store(store);
+    }
     runtime.set_browser_token_authority(Some(authority));
     Arc::new(runtime)
 }
 
-/// A runtime with the browser-token authority wired but auth otherwise
-/// open. Used by the in-flight-stream test, whose property (a session
-/// surviving its access token's expiry) is independent of whether the
-/// AuthStore is enabled — keeping the data plane unconditionally open
-/// isolates the test from any orthogonal policy gating.
-fn build_runtime_open(authority: Arc<BrowserTokenAuthority>) -> Arc<RedDBRuntime> {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    runtime.set_browser_token_authority(Some(authority));
-    Arc::new(runtime)
+fn alice_identity(tenant: Option<&str>) -> BrowserIdentity {
+    BrowserIdentity {
+        username: "alice".to_string(),
+        tenant: tenant.map(str::to_string),
+        role: Role::Admin,
+    }
 }
-
-// --------------------------------------------------------------------
-// Minimal blocking HTTP/1.1 client (the SPA's fetch, in Rust).
-// --------------------------------------------------------------------
 
 struct HttpReply {
     status: u16,
@@ -132,13 +102,11 @@ fn http_request(
     stream.write_all(request.as_bytes()).expect("write request");
     let mut raw = String::new();
     stream.read_to_string(&mut raw).expect("read response");
-
     let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
     let mut lines = head.lines();
-    let status_line = lines.next().unwrap_or("");
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
+    let status = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let headers = lines
@@ -155,18 +123,11 @@ fn http_request(
 }
 
 fn json_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
-    // Tiny extractor for `"key":"value"` — sufficient for the flat
-    // response envelopes here without pulling a JSON dep into the test.
     let needle = format!("\"{key}\":\"");
     let start = body.find(&needle)? + needle.len();
     let rest = &body[start..];
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+    Some(&rest[..rest.find('"')?])
 }
-
-// --------------------------------------------------------------------
-// RedWire handshake driver (the browser's WS data channel, over TCP).
-// --------------------------------------------------------------------
 
 async fn read_frame(stream: &mut TcpStream) -> Frame {
     timeout(EXCHANGE_TIMEOUT, read_frame_async(stream))
@@ -179,22 +140,23 @@ async fn write_frame(stream: &mut TcpStream, frame: &Frame) {
     write_frame_async(stream, frame).await.expect("write frame");
 }
 
-/// Drive the `oauth-jwt` handshake to completion with `jwt`. Returns the
-/// connected stream (still open) plus the terminal handshake frame
-/// (`AuthOk` or `AuthFail`).
 async fn oauth_jwt_handshake(addr: SocketAddr, jwt: &str) -> (TcpStream, Frame) {
     let mut stream = TcpStream::connect(addr).await.expect("connect redwire");
-    stream.write_all(&[REDWIRE_MAGIC]).await.unwrap();
-    stream.write_all(&[MAX_KNOWN_MINOR_VERSION]).await.unwrap();
+    stream
+        .write_all(&[REDWIRE_MAGIC, MAX_KNOWN_MINOR_VERSION])
+        .await
+        .unwrap();
     write_frame(
         &mut stream,
         &build_client_hello_frame(1, ["oauth-jwt"], 0, Some("browser-cred-e2e"))
             .expect("hello frame"),
     )
     .await;
-    let ack = read_frame(&mut stream).await;
-    assert_eq!(ack.kind, MessageKind::HelloAck, "expected HelloAck");
-
+    assert_eq!(
+        read_frame(&mut stream).await.kind,
+        MessageKind::HelloAck,
+        "expected HelloAck"
+    );
     write_frame(
         &mut stream,
         &build_auth_response_frame(2, build_auth_response_oauth_jwt_payload(jwt))
@@ -215,24 +177,35 @@ async fn start_redwire(runtime: Arc<RedDBRuntime>) -> SocketAddr {
 }
 
 fn start_http(runtime: &RedDBRuntime) -> SocketAddr {
-    let server = RedDBServer::new(runtime.clone());
     let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind http");
     let addr = listener.local_addr().unwrap();
-    let _ = server.serve_in_background_on(listener);
+    let _ = RedDBServer::new(runtime.clone()).serve_in_background_on(listener);
     addr
 }
 
-// ====================================================================
-// AC #1 — login yields access JWT + HttpOnly/Secure/SameSite refresh
-//          cookie; refresh rotates; logout clears.
-// ====================================================================
+fn refreshed_cookie(reply: &HttpReply) -> String {
+    reply
+        .header("Set-Cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .into()
+}
+
+fn whoami(addr: SocketAddr, token: &str) -> HttpReply {
+    http_request(addr, "GET", "/auth/whoami", "", None, Some(token))
+}
+
+fn rotate(addr: SocketAddr, cookie: &str) -> HttpReply {
+    http_post(addr, "/auth/browser/refresh", "", Some(cookie))
+}
 
 #[test]
 fn browser_login_issues_access_jwt_and_secure_refresh_cookie() {
-    let authority = build_authority(15 * 60);
-    let runtime = build_runtime(authority);
+    let runtime = build_runtime(build_authority(15 * 60), true);
     let addr = start_http(&runtime);
-
     let reply = http_post(
         addr,
         "/auth/browser/login",
@@ -240,26 +213,15 @@ fn browser_login_issues_access_jwt_and_secure_refresh_cookie() {
         None,
     );
     assert_eq!(reply.status, 200, "login body: {}", reply.body);
-
-    // Access JWT in the body (the SPA holds it in memory).
     let access = json_field(&reply.body, "access_token").expect("access_token present");
-    assert!(access.split('.').count() == 3, "access_token is a JWT");
+    assert_eq!(access.split('.').count(), 3, "access_token is a JWT");
     assert!(reply.body.contains("\"token_type\":\"Bearer\""));
     assert!(reply.body.contains("\"role\":\"admin\""));
 
-    // Refresh cookie: HttpOnly + Secure + SameSite, never readable by JS.
     let cookie = reply.header("set-cookie").expect("Set-Cookie present");
-    assert!(cookie.contains("reddb_refresh="), "cookie: {cookie}");
-    assert!(
-        cookie.contains("HttpOnly"),
-        "cookie must be HttpOnly: {cookie}"
-    );
-    assert!(cookie.contains("Secure"), "cookie must be Secure: {cookie}");
-    assert!(
-        cookie.contains("SameSite="),
-        "cookie must set SameSite: {cookie}"
-    );
-    // The access token must NOT appear in any cookie — it lives in memory.
+    for attr in ["reddb_refresh=", "HttpOnly", "Secure", "SameSite="] {
+        assert!(cookie.contains(attr), "missing {attr} in {cookie}");
+    }
     assert!(
         !cookie.contains(access),
         "access token must not be in a cookie"
@@ -268,10 +230,8 @@ fn browser_login_issues_access_jwt_and_secure_refresh_cookie() {
 
 #[test]
 fn browser_login_rejects_bad_password() {
-    let authority = build_authority(15 * 60);
-    let runtime = build_runtime(authority);
+    let runtime = build_runtime(build_authority(15 * 60), true);
     let addr = start_http(&runtime);
-
     let reply = http_post(
         addr,
         "/auth/browser/login",
@@ -291,10 +251,8 @@ fn browser_login_rejects_bad_password() {
 
 #[test]
 fn browser_refresh_rotates_access_and_cookie_then_logout_clears() {
-    let authority = build_authority(15 * 60);
-    let runtime = build_runtime(authority);
+    let runtime = build_runtime(build_authority(15 * 60), true);
     let addr = start_http(&runtime);
-
     let login = http_post(
         addr,
         "/auth/browser/login",
@@ -302,19 +260,11 @@ fn browser_refresh_rotates_access_and_cookie_then_logout_clears() {
         None,
     );
     assert_eq!(login.status, 200);
-    let set_cookie = login.header("set-cookie").expect("cookie").to_string();
-    // Reduce the Set-Cookie to the `name=value` pair the browser echoes.
-    let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_string();
+    let cookie_pair = refreshed_cookie(&login);
     let first_access = json_field(&login.body, "access_token").unwrap().to_string();
 
-    // Tokens encode `iat`/`exp` at one-second granularity and HS256 is
-    // deterministic, so a refresh within the same wall-clock second
-    // reproduces the same access JWT. Wait past the second boundary so
-    // the rotation is observable as a genuinely distinct token.
     std::thread::sleep(Duration::from_millis(1100));
-
-    // Refresh with the cookie → a fresh access token + a rotated cookie.
-    let refresh = http_post(addr, "/auth/browser/refresh", "", Some(&cookie_pair));
+    let refresh = rotate(addr, &cookie_pair);
     assert_eq!(refresh.status, 200, "refresh body: {}", refresh.body);
     let second_access = json_field(&refresh.body, "access_token").expect("refreshed access");
     assert_ne!(
@@ -327,12 +277,10 @@ fn browser_refresh_rotates_access_and_cookie_then_logout_clears() {
             .is_some_and(|c| c.contains("reddb_refresh=")),
         "refresh must rotate the cookie"
     );
-
-    // Refresh without the cookie → 401.
-    let no_cookie = http_post(addr, "/auth/browser/refresh", "", None);
-    assert_eq!(no_cookie.status, 401);
-
-    // Logout clears the cookie (Max-Age=0).
+    assert_eq!(
+        http_post(addr, "/auth/browser/refresh", "", None).status,
+        401
+    );
     let logout = http_post(addr, "/auth/browser/logout", "", Some(&cookie_pair));
     assert_eq!(logout.status, 200);
     let cleared = logout
@@ -341,27 +289,14 @@ fn browser_refresh_rotates_access_and_cookie_then_logout_clears() {
     assert!(cleared.contains("Max-Age=0"), "logout cookie: {cleared}");
 }
 
-// ====================================================================
-// AC #2 — WS handshake accepts a valid access token, rejects expired /
-//          invalid ones.
-// ====================================================================
-
 #[tokio::test]
 async fn ws_handshake_accepts_valid_access_token() {
     let authority = build_authority(15 * 60);
-    let runtime = build_runtime(Arc::clone(&authority));
-    let addr = start_redwire(Arc::clone(&runtime)).await;
-
-    let identity = BrowserIdentity {
-        username: "alice".to_string(),
-        tenant: Some("acme".to_string()),
-        role: Role::Admin,
-    };
+    let addr = start_redwire(build_runtime(Arc::clone(&authority), true)).await;
     let access = authority
-        .issue(&identity, now_unix_secs())
+        .issue(&alice_identity(Some("acme")), now_unix_secs())
         .unwrap()
         .access_token;
-
     let (_stream, frame) = oauth_jwt_handshake(addr, &access).await;
     assert_eq!(
         frame.kind,
@@ -375,23 +310,13 @@ async fn ws_handshake_accepts_valid_access_token() {
 #[tokio::test]
 async fn ws_handshake_rejects_expired_access_token() {
     let authority = build_authority(15 * 60);
-    let runtime = build_runtime(Arc::clone(&authority));
-    let addr = start_redwire(Arc::clone(&runtime)).await;
-
-    let identity = BrowserIdentity {
-        username: "alice".to_string(),
-        tenant: None,
-        role: Role::Admin,
-    };
-    // Issue as-of far in the past so exp is well behind the server's now.
+    let addr = start_redwire(build_runtime(Arc::clone(&authority), true)).await;
     let expired = authority
-        .issue(&identity, now_unix_secs() - 100_000)
+        .issue(&alice_identity(None), now_unix_secs() - 100_000)
         .unwrap()
         .access_token;
-
-    let (_stream, frame) = oauth_jwt_handshake(addr, &expired).await;
     assert_eq!(
-        frame.kind,
+        oauth_jwt_handshake(addr, &expired).await.1.kind,
         MessageKind::AuthFail,
         "expired token must AuthFail"
     );
@@ -400,62 +325,30 @@ async fn ws_handshake_rejects_expired_access_token() {
 #[tokio::test]
 async fn ws_handshake_rejects_garbage_and_refresh_tokens() {
     let authority = build_authority(15 * 60);
-    let runtime = build_runtime(Arc::clone(&authority));
-    let addr = start_redwire(Arc::clone(&runtime)).await;
-
-    // Structurally invalid token.
-    let (_s1, garbage) = oauth_jwt_handshake(addr, "not.a.jwt").await;
-    assert_eq!(garbage.kind, MessageKind::AuthFail);
-
-    // A *valid* refresh token must not authenticate a session — only an
-    // access token may (defence against refresh-token replay on the WS).
-    let identity = BrowserIdentity {
-        username: "alice".to_string(),
-        tenant: None,
-        role: Role::Admin,
-    };
+    let addr = start_redwire(build_runtime(Arc::clone(&authority), true)).await;
     let refresh = authority
-        .issue(&identity, now_unix_secs())
+        .issue(&alice_identity(None), now_unix_secs())
         .unwrap()
         .refresh_token;
-    let (_s2, frame) = oauth_jwt_handshake(addr, &refresh).await;
-    assert_eq!(
-        frame.kind,
-        MessageKind::AuthFail,
-        "a refresh token must never authenticate a WS session"
-    );
+    for token in ["not.a.jwt", refresh.as_str()] {
+        assert_eq!(
+            oauth_jwt_handshake(addr, token).await.1.kind,
+            MessageKind::AuthFail
+        );
+    }
 }
-
-// ====================================================================
-// AC #3 — access-token rotation does not tear down in-flight work.
-//          A session authenticated with an access token keeps serving
-//          queries and opens new streams even after that token expires
-//          (the bearer authenticates only the handshake/open; the stream
-//          lease — ADR 0029 — governs delivery thereafter).
-// ====================================================================
 
 #[tokio::test]
 async fn established_session_survives_access_token_expiry() {
-    // Short access TTL so it expires while the connection stays live.
     let authority = build_authority(2);
-    let runtime = build_runtime_open(Arc::clone(&authority));
-    let addr = start_redwire(Arc::clone(&runtime)).await;
-
-    let identity = BrowserIdentity {
-        username: "alice".to_string(),
-        tenant: None,
-        role: Role::Admin,
-    };
+    let addr = start_redwire(build_runtime(Arc::clone(&authority), false)).await;
     let access = authority
-        .issue(&identity, now_unix_secs())
+        .issue(&alice_identity(None), now_unix_secs())
         .unwrap()
         .access_token;
-
-    // Handshake while the token is still valid.
     let (mut stream, ok) = oauth_jwt_handshake(addr, &access).await;
     assert_eq!(ok.kind, MessageKind::AuthOk);
 
-    // Seed a table on the live session.
     for sql in [
         "CREATE TABLE widgets (id INTEGER, name TEXT)",
         "INSERT INTO widgets (id, name) VALUES (1, 'a')",
@@ -475,29 +368,21 @@ async fn established_session_survives_access_token_expiry() {
         );
     }
 
-    // Let the access token expire (TTL = 2s).
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(
         authority.validate_access(&access, now_unix_secs()).is_err(),
         "precondition: the access token is now expired"
     );
-
-    // The access JWT expired, but its login is still active.
     write_frame(
         &mut stream,
         &build_query_frame(11, "SELECT id, name FROM widgets").expect("query frame"),
     )
     .await;
-    let q = read_frame(&mut stream).await;
     assert_eq!(
-        q.kind,
+        read_frame(&mut stream).await.kind,
         MessageKind::Result,
         "query after token expiry must still succeed"
     );
-
-    // And it still *opens a new stream* after expiry: OpenAck → chunk(s)
-    // → StreamEnd. This is the in-flight-stream guarantee — rotating the
-    // browser's access token never disturbs work on the live connection.
     write_frame(
         &mut stream,
         &build_open_stream_frame(
@@ -511,7 +396,6 @@ async fn established_session_survives_access_token_expiry() {
         .expect("open stream frame"),
     )
     .await;
-
     let ack = read_frame(&mut stream).await;
     assert_eq!(
         ack.kind,
@@ -519,8 +403,6 @@ async fn established_session_survives_access_token_expiry() {
         "stream must open post-expiry: {}",
         String::from_utf8_lossy(&ack.payload)
     );
-
-    // Drain to the terminal StreamEnd.
     let mut saw_chunk = false;
     loop {
         let frame = read_frame(&mut stream).await;
@@ -542,16 +424,8 @@ async fn established_session_survives_access_token_expiry() {
     );
 }
 
-// ====================================================================
-// AC #4 — mTLS stays native-only: the browser WS edge has no client-
-//          certificate path. Structural guard over the edge source.
-// ====================================================================
-
 #[test]
 fn browser_ws_edge_has_no_mtls_path() {
-    // The browser credential layer authenticates exclusively via the
-    // bearer/OAuth-JWT handshake (the access token). mTLS is a native
-    // transport concern (ADR 0036) and must never leak into the WS edge.
     let ws_edge = include_str!("../src/server/ws_edge.rs");
     for forbidden in [
         "client_cert",
@@ -567,8 +441,6 @@ fn browser_ws_edge_has_no_mtls_path() {
     }
 }
 
-// Start a real server process per worker. Each successor opens a fresh local
-// database and recovers users from the same vault checkpoint as its predecessor.
 #[test]
 fn credential_worker_process() {
     let Some(dir) = std::env::var_os("REDDB_TEST_CREDENTIAL_WORKER") else {
@@ -581,10 +453,9 @@ fn credential_worker_process() {
         dir.join("db.rdb")
     } else {
         root.join("db.rdb")
-    });
-    opts = opts
-        .with_storage_profile(reddb_server::StorageDeployPreset::Serverless.selection())
-        .unwrap();
+    })
+    .with_storage_profile(reddb_server::StorageDeployPreset::Serverless.selection())
+    .unwrap();
     if shared {
         let backend = Arc::new(reddb_server::storage::backend::LocalBackend);
         opts = opts
@@ -691,24 +562,6 @@ fn login_pair(addr: SocketAddr, tenant: &str) -> (String, String) {
     )
 }
 
-fn refreshed_cookie(reply: &HttpReply) -> String {
-    reply
-        .header("Set-Cookie")
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .into()
-}
-
-fn whoami(addr: SocketAddr, token: &str) -> HttpReply {
-    http_request(addr, "GET", "/auth/whoami", "", None, Some(token))
-}
-
-fn rotate(addr: SocketAddr, cookie: &str) -> HttpReply {
-    http_post(addr, "/auth/browser/refresh", "", Some(cookie))
-}
-
 #[tokio::test]
 async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
     let tmp = tempfile::tempdir().unwrap();
@@ -716,8 +569,7 @@ async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
     let (session, cookie) = login_pair(first.1, "east");
     let (_, other_login) = login_pair(first.1, "east");
     let (west, west_cookie) = login_pair(first.1, "west");
-    let registry = tmp.path().join("remote/db.rdb.credentials.v1");
-    let records: Vec<_> = std::fs::read_dir(&registry)
+    let records: Vec<_> = std::fs::read_dir(tmp.path().join("remote/db.rdb.credentials.v1"))
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.file_name().unwrap().len() == 64)
@@ -728,6 +580,7 @@ async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
         let bytes = std::fs::read_to_string(record).unwrap();
         assert!(!bytes.contains(&session) && !bytes.contains(refresh_secret));
     }
+
     let second = worker(tmp.path(), "second", false);
     let who = whoami(second.1, &session);
     assert_eq!(who.status, 200);
@@ -737,11 +590,11 @@ async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
         let b = scope.spawn(|| rotate(second.1, &cookie));
         [a.join().unwrap(), b.join().unwrap()]
     });
-    replies.sort_by_key(|reply| reply.status);
+    replies.sort_by_key(|r| r.status);
     assert_eq!(replies.each_ref().map(|r| r.status), [200, 401]);
     assert!(replies[1].header("Set-Cookie").is_none());
     let rotated = refreshed_cookie(&replies[0]);
-    // A failed store read must not acknowledge logout or clear a usable cookie.
+
     let east_record = records
         .iter()
         .find(|p| std::fs::read_to_string(p).unwrap().contains("\"east\""))
@@ -756,14 +609,16 @@ async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
     assert_eq!(handshake.kind, MessageKind::AuthOk);
     write_frame(&mut open, &build_query_frame(11, "SELECT 1").unwrap()).await;
     assert_eq!(read_frame(&mut open).await.kind, MessageKind::Result);
-    // Keep the file length and all grant fields intact, but corrupt its JSON.
+
     let mut damaged = saved.clone();
     *damaged.last_mut().unwrap() = b'!';
     std::fs::write(east_record, damaged).unwrap();
     write_frame(&mut open, &build_query_frame(12, "SELECT 1").unwrap()).await;
     let refused = read_frame(&mut open).await;
-    assert_eq!(refused.kind, MessageKind::Error);
-    assert_eq!(refused.correlation_id, 12);
+    assert_eq!(
+        (refused.kind, refused.correlation_id),
+        (MessageKind::Error, 12)
+    );
     assert_eq!(&refused.payload[..], b"credential registry unavailable");
     assert_eq!(
         oauth_jwt_handshake(wire, access).await.1.kind,
@@ -785,6 +640,7 @@ async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
     assert_eq!(whoami(first.1, &session).status, 401);
     assert_eq!(rotate(first.1, &rotated).status, 401);
     drop((first, second));
+
     let cold = worker(tmp.path(), "expiry", false);
     assert_eq!(whoami(cold.1, &session).status, 401);
     assert_eq!(rotate(cold.1, &cookie).status, 401);
@@ -808,34 +664,33 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
     };
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let wire_addr = |worker: &str| -> SocketAddr {
-        std::fs::read_to_string(root.join(worker).join("redwire"))
+    let wire_addr = |name: &str| -> SocketAddr {
+        std::fs::read_to_string(root.join(name).join("redwire"))
             .unwrap()
             .parse()
             .unwrap()
     };
-    let issuer = worker(root, "first", false);
-    let verifier = worker(root, "second", false);
-    let third = worker(root, "third", false);
-    let fourth = worker(root, "fourth", false);
+    let (issuer, verifier, third, fourth) = (
+        worker(root, "first", false),
+        worker(root, "second", false),
+        worker(root, "third", false),
+        worker(root, "fourth", false),
+    );
     let wire = wire_addr("second");
     let login = || {
-        let response = http_post(
+        let r = http_post(
             issuer.1,
             "/auth/browser/login",
             r#"{"tenant_id":"east","username":"alice","password":"worker-test-password"}"#,
             None,
         );
-        assert_eq!(response.status, 200);
+        assert_eq!(r.status, 200);
         (
-            json_field(&response.body, "access_token")
-                .unwrap()
-                .to_owned(),
-            refreshed_cookie(&response),
+            json_field(&r.body, "access_token").unwrap().to_owned(),
+            refreshed_cookie(&r),
         )
     };
-    let (access, cookie) = login();
-    let (other_access, _) = login();
+    let ((access, cookie), (other_access, _)) = (login(), login());
     let now = now_unix_secs();
     let cfg = BrowserTokenConfig::new(SECRET);
     let legacy = jsonwebtoken::encode(
@@ -849,17 +704,18 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
         oauth_jwt_handshake(wire, &legacy).await.1.kind,
         MessageKind::AuthFail
     );
-    let (mut admitted, handshake) = oauth_jwt_handshake(wire, &access).await;
-    assert_eq!(handshake.kind, MessageKind::AuthOk);
-    let (mut other, handshake) = oauth_jwt_handshake(wire, &other_access).await;
-    assert_eq!(handshake.kind, MessageKind::AuthOk);
+    let (mut admitted, h1) = oauth_jwt_handshake(wire, &access).await;
+    let (mut other, h2) = oauth_jwt_handshake(wire, &other_access).await;
+    assert_eq!(
+        (h1.kind, h2.kind),
+        (MessageKind::AuthOk, MessageKind::AuthOk)
+    );
 
-    // JWT timestamps have second precision. Exercise two distinct signed access tokens.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let rotated = rotate(issuer.1, &cookie);
     assert_eq!(rotated.status, 200);
     let new_access = json_field(&rotated.body, "access_token").unwrap();
-    assert!(new_access != access);
+    assert_ne!(new_access, access);
     for token in [&access[..], new_access] {
         assert_eq!(
             oauth_jwt_handshake(wire, token).await.1.kind,
@@ -870,7 +726,7 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
         write_frame(socket, &build_query_frame(10, "SELECT 1").unwrap()).await;
         assert_eq!(read_frame(socket).await.kind, MessageKind::Result);
     }
-    // Exercise each query format on a separate worker with the same login.
+
     let mut additional = Vec::new();
     for (name, kind, payload) in [
         (
@@ -888,10 +744,10 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
         let (mut socket, ok) = oauth_jwt_handshake(wire_addr(name), new_access).await;
         assert_eq!(ok.kind, MessageKind::AuthOk);
         if kind == MessageKind::ExecutePrepared {
-            let payload = encode_prepare_payload(1, "SELECT 1").unwrap();
+            let prep = encode_prepare_payload(1, "SELECT 1").unwrap();
             write_frame(
                 &mut socket,
-                &build_request_frame(10, MessageKind::Prepare, payload).unwrap(),
+                &build_request_frame(10, MessageKind::Prepare, prep).unwrap(),
             )
             .await;
             assert_eq!(read_frame(&mut socket).await.kind, MessageKind::PreparedOk);
@@ -899,17 +755,17 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
         additional.push((socket, build_request_frame(11, kind, payload).unwrap()));
     }
 
-    // A tab can log out with the cookie from immediately before rotation.
     assert_eq!(
         http_post(issuer.1, "/auth/browser/logout", "", Some(&cookie)).status,
         200
     );
-    // These are the same two sockets on the second worker, with no reconnect.
     let query = build_query_frame(11, "SELECT 1").unwrap();
     write_frame(&mut admitted, &query).await;
     let refused = read_frame(&mut admitted).await;
-    assert_eq!(refused.kind, MessageKind::Error);
-    assert_eq!(refused.correlation_id, query.correlation_id);
+    assert_eq!(
+        (refused.kind, refused.correlation_id),
+        (MessageKind::Error, query.correlation_id)
+    );
     assert_eq!(&refused.payload[..], b"browser credential has been revoked");
     assert_eq!(
         timeout(EXCHANGE_TIMEOUT, admitted.read_u8())
@@ -921,13 +777,17 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
     );
     write_frame(&mut other, &query).await;
     let result = read_frame(&mut other).await;
-    assert_eq!(result.kind, MessageKind::Result);
-    assert_eq!(result.correlation_id, query.correlation_id);
+    assert_eq!(
+        (result.kind, result.correlation_id),
+        (MessageKind::Result, query.correlation_id)
+    );
     for (mut socket, request) in additional {
         write_frame(&mut socket, &request).await;
         let refused = read_frame(&mut socket).await;
-        assert_eq!(refused.correlation_id, request.correlation_id);
-        assert_eq!(refused.kind, MessageKind::Error);
+        assert_eq!(
+            (refused.kind, refused.correlation_id),
+            (MessageKind::Error, request.correlation_id)
+        );
         assert_eq!(&refused.payload[..], b"browser credential has been revoked");
     }
     for token in [&access[..], new_access] {

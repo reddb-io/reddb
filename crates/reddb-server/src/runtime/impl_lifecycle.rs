@@ -92,42 +92,12 @@ pub(super) fn system_keyed_collection_contract(
     name: &str,
     model: crate::catalog::CollectionModel,
 ) -> crate::physical::CollectionContract {
-    let now = crate::utils::now_unix_millis() as u128;
-    crate::physical::CollectionContract {
-        graph_contract: None,
-        name: name.to_string(),
-        description: None,
-        description_generated: false,
-        declared_model: model,
-        schema_mode: crate::catalog::SchemaMode::Dynamic,
-        origin: crate::physical::ContractOrigin::Implicit,
-        version: 1,
-        created_at_unix_ms: now,
-        updated_at_unix_ms: now,
-        default_ttl_ms: None,
-        vector_dimension: None,
-        vector_metric: None,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
-        append_only: false,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
-
-        ai_policy: None,
-    }
+    super::impl_ddl::base_collection_contract(
+        name.to_string(),
+        model,
+        crate::catalog::SchemaMode::Dynamic,
+        crate::physical::ContractOrigin::Implicit,
+    )
 }
 
 pub(crate) fn table_row_index_fields(
@@ -415,6 +385,25 @@ impl RedDBRuntime {
         let control_event_ledger: Arc<dyn crate::runtime::control_events::ControlEventLedger> =
             Arc::clone(&runtime_ledger)
                 as Arc<dyn crate::runtime::control_events::ControlEventLedger>;
+        let lock_manager = Arc::new({
+            let timeout_ms = env_config_overrides
+                .get("concurrency.locking.deadlock_timeout_ms")
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .unwrap_or_else(|| {
+                    match crate::runtime::config_matrix::default_for(
+                        "concurrency.locking.deadlock_timeout_ms",
+                    ) {
+                        Some(crate::serde_json::Value::Number(n)) => n as u64,
+                        _ => 5000,
+                    }
+                });
+            crate::runtime::lock_manager::LockManager::new(
+                crate::runtime::lock_manager::LockConfig {
+                    default_timeout: std::time::Duration::from_millis(timeout_ms),
+                    ..Default::default()
+                },
+            )
+        });
         let runtime = Self {
             background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::default())),
             inner: Arc::new(RuntimeInner {
@@ -437,10 +426,6 @@ impl RedDBRuntime {
                 last_accounting_fingerprint: AtomicU64::new(0),
                 accounting_has_pending_reservations: std::sync::atomic::AtomicBool::new(false),
                 mvcc_maintenance: parking_lot::Mutex::new(Default::default()),
-                indices: IndexCatalog::register_default_vector_graph(
-                    options.has_capability(crate::api::Capability::Table),
-                    options.has_capability(crate::api::Capability::Graph),
-                ),
                 pool_config,
                 pool: Mutex::new(PoolState::default()),
                 execution_admission: parking_lot::RwLock::new(
@@ -522,29 +507,7 @@ impl RedDBRuntime {
                 ),
                 transaction_state: crate::runtime::transaction_state::TransactionState::new(),
                 env_config_overrides,
-                lock_manager: Arc::new({
-                    // Sourced from the matrix: Tier B key
-                    // `concurrency.locking.deadlock_timeout_ms`
-                    // (default 5000). Env var wins at boot so
-                    // operators can tune without touching red.config.
-                    let env = crate::runtime::config_overlay::collect_env_overrides();
-                    let timeout_ms = env
-                        .get("concurrency.locking.deadlock_timeout_ms")
-                        .and_then(|raw| raw.parse::<u64>().ok())
-                        .unwrap_or_else(|| {
-                            match crate::runtime::config_matrix::default_for(
-                                "concurrency.locking.deadlock_timeout_ms",
-                            ) {
-                                Some(crate::serde_json::Value::Number(n)) => n as u64,
-                                _ => 5000,
-                            }
-                        });
-                    let cfg = crate::runtime::lock_manager::LockConfig {
-                        default_timeout: std::time::Duration::from_millis(timeout_ms),
-                        ..Default::default()
-                    };
-                    crate::runtime::lock_manager::LockManager::new(cfg)
-                }),
+                lock_manager,
                 rls_policies: parking_lot::RwLock::new(HashMap::new()),
                 rls_enabled_tables: parking_lot::RwLock::new(HashSet::new()),
                 rls_requires_policy: parking_lot::RwLock::new(HashSet::new()),
@@ -1234,94 +1197,39 @@ impl RedDBRuntime {
             }
         }
 
-        // Start background maintenance thread (context index refresh +
-        // session purge). Held by a WEAK reference to `RuntimeInner`
-        // to avoid an ownership cycle. The last foreground owner unparks
-        // and joins the worker before releasing its inner reference, so
-        // an active weak upgrade cannot retain the pager lock after close.
-        // The 60-second work cadence is tracked via `last_work`.
-        //
-        // The previous version captured `rt = runtime.clone()` by
-        // strong reference and ran an unterminated `loop`, which held
-        // Arc<RuntimeInner> forever — reopening a persistent database
-        // in the same process failed with "Database is locked" because
-        // the pager could never drop. See the regression test
-        // `finding_1_select_after_bulk_insert_persistent_reopen`.
+        // Background maintenance & cache-sweeper tickers (weakly bound to
+        // `RuntimeInner` so foreground close drains and drops storage cleanly).
         {
-            let weak = Arc::downgrade(&runtime.inner);
-            runtime
-                .background_tasks
-                .as_ref()
-                .expect("foreground runtime")
-                .spawn(
-                    std::thread::Builder::new().name("reddb-maintenance".into()),
-                    move |stopped| {
-                        let tick = std::time::Duration::from_millis(200);
-                        let work_interval = std::time::Duration::from_secs(60);
-                        let mut last_work = std::time::Instant::now();
-                        let mut allocator_pressure =
-                            super::allocator_pressure::AllocatorPressure::default();
-                        loop {
-                            std::thread::park_timeout(tick);
-                            if stopped.load(AtomicOrdering::Acquire) {
-                                break;
-                            }
-                            let Some(inner) = weak.upgrade() else {
-                                // All strong references dropped — the
-                                // runtime is gone, exit cleanly.
-                                break;
-                            };
-                            if last_work.elapsed() >= work_interval {
-                                let _stats = inner.db.snapshot().store().context_index().stats();
-                                last_work = std::time::Instant::now();
-                            }
-                            let rt = RedDBRuntime {
-                                background_tasks: None,
-                                inner,
-                            };
-                            rt.try_reclaim_history_tick();
-                            allocator_pressure.tick();
-                        }
+            let work_interval = std::time::Duration::from_secs(60);
+            let mut last_work = std::time::Instant::now();
+            let mut allocator_pressure = super::allocator_pressure::AllocatorPressure::default();
+            runtime.spawn_weak_ticker(
+                std::thread::Builder::new().name("reddb-maintenance".into()),
+                std::time::Duration::from_millis(200),
+                move |rt| {
+                    if last_work.elapsed() >= work_interval {
+                        let _stats = rt.inner.db.snapshot().store().context_index().stats();
+                        last_work = std::time::Instant::now();
+                    }
+                    rt.try_reclaim_history_tick();
+                    allocator_pressure.tick();
+                },
+            );
+        }
+        runtime.spawn_weak_ticker(
+            std::thread::Builder::new().name("reddb-cache-sweeper".into()),
+            std::time::Duration::from_millis(250),
+            |rt| {
+                let _ = crate::storage::cache::sweeper::BlobCacheSweeper::sweep_expired(
+                    &rt.inner.result_blob_cache,
+                    crate::storage::cache::sweeper::SweepLimit::Either {
+                        entries: 512,
+                        millis: 5,
                     },
                 );
-        }
-
-        // Blob Cache expiration is active maintenance, not a read-path side
-        // effect. Each pulse scans a rotating bounded slice so expired keys
-        // release their L1 budget even when they are never accessed again.
-        // A dedicated low-priority worker keeps this work isolated from query
-        // execution workers.
-        {
-            let weak = Arc::downgrade(&runtime.inner);
-            runtime
-                .background_tasks
-                .as_ref()
-                .expect("foreground runtime")
-                .spawn(
-                    std::thread::Builder::new().name("reddb-cache-sweeper".into()),
-                    move |stopped| loop {
-                        std::thread::park_timeout(std::time::Duration::from_millis(250));
-                        if stopped.load(AtomicOrdering::Acquire) {
-                            break;
-                        }
-                        let Some(inner) = weak.upgrade() else {
-                            break;
-                        };
-                        let _ = crate::storage::cache::sweeper::BlobCacheSweeper::sweep_expired(
-                            &inner.result_blob_cache,
-                            crate::storage::cache::sweeper::SweepLimit::Either {
-                                entries: 512,
-                                millis: 5,
-                            },
-                        );
-                        let rt = RedDBRuntime {
-                            background_tasks: None,
-                            inner,
-                        };
-                        rt.promote_volatile_result_cache_entry();
-                    },
-                );
-        }
+                rt.promote_volatile_result_cache_entry();
+            },
+        );
 
         // Start backup scheduler if enabled via red.config
         {
@@ -1421,89 +1329,28 @@ impl RedDBRuntime {
             runtime.start_count_projection_worker();
         }
 
-        // Issue #583 slice 10 — ContinuousMaterializedView scheduler.
-        // Low-priority background ticker that drains the cache's
-        // `claim_due_at` set every ~50ms. Holds only a Weak<RuntimeInner>
-        // to avoid an ownership cycle; foreground close unparks and drains
-        // an active refresh before releasing storage. Materialized views without
-        // a `REFRESH EVERY` clause stay on the manual-refresh path
-        // and are skipped by `claim_due_at`, so the loop is a no-op
-        // when no scheduled views exist.
-        {
-            let weak_inner = Arc::downgrade(&runtime.inner);
-            runtime
-                .background_tasks
-                .as_ref()
-                .expect("foreground runtime")
-                .spawn(
-                    std::thread::Builder::new()
-                        .name("reddb-mv-scheduler".into())
-                        // Rust's default for spawned threads is 2 MiB, which is too
-                        // small for the query-execution path that refresh_due_materialized_views
-                        // runs (StatementExecutionFrame + guards per view). Match the
-                        // 8 MiB that the OS gives the main thread.
-                        .stack_size(8 * 1024 * 1024),
-                    move |stopped| loop {
-                        std::thread::park_timeout(std::time::Duration::from_millis(50));
-                        if stopped.load(AtomicOrdering::Acquire) {
-                            break;
-                        }
-                        let Some(inner) = weak_inner.upgrade() else {
-                            break;
-                        };
-                        let rt = RedDBRuntime {
-                            background_tasks: None,
-                            inner,
-                        };
-                        rt.refresh_due_materialized_views();
-                    },
-                );
-        }
+        // Issue #583 slice 10 — ContinuousMaterializedView scheduler (8 MiB
+        // stack matches main thread for StatementExecutionFrame + guards).
+        runtime.spawn_weak_ticker(
+            std::thread::Builder::new()
+                .name("reddb-mv-scheduler".into())
+                .stack_size(8 * 1024 * 1024),
+            std::time::Duration::from_millis(50),
+            |rt| rt.refresh_due_materialized_views(),
+        );
 
         // Issue #584 slice 12 — DeclarativeRetention background sweeper.
-        // Low-priority ticker that physically reclaims rows whose
-        // timestamp has fallen beyond the retention window. Holds a
-        // `Weak<RuntimeInner>`; foreground close drains an active tick
-        // before releasing storage (shutdown leaves storage consistent
-        // because each tick goes through the standard DELETE path —
-        // there is no half-finished mutation state to clean up). The
-        // tick interval is intentionally longer than the MV scheduler
-        // (500ms) because retention is order-of-seconds at minimum.
-        // Always spawn the retention sweeper (skips ticks while read-only) so
-        // a node booted as Replica and later hot-promoted to Primary runs
-        // retention sweeps without requiring a process restart.
-        {
-            let weak_inner = Arc::downgrade(&runtime.inner);
-            runtime
-                .background_tasks
-                .as_ref()
-                .expect("foreground runtime")
-                .spawn(
-                    std::thread::Builder::new().name("reddb-retention-sweeper".into()),
-                    move |stopped| loop {
-                        std::thread::park_timeout(std::time::Duration::from_millis(500));
-                        if stopped.load(AtomicOrdering::Acquire) {
-                            break;
-                        }
-                        let Some(inner) = weak_inner.upgrade() else {
-                            break;
-                        };
-                        let rt = RedDBRuntime {
-                            background_tasks: None,
-                            inner,
-                        };
-                        if rt.write_gate().is_read_only() {
-                            continue;
-                        }
-                        rt.sweep_retention_tick(
-                            crate::runtime::retention_sweeper::DEFAULT_SWEEPER_BATCH,
-                        );
-                        rt.sweep_individual_ttl_tick(
-                            crate::runtime::retention_sweeper::DEFAULT_SWEEPER_BATCH,
-                        );
-                    },
-                );
-        }
+        runtime.spawn_weak_ticker(
+            std::thread::Builder::new().name("reddb-retention-sweeper".into()),
+            std::time::Duration::from_millis(500),
+            |rt| {
+                if !rt.write_gate().is_read_only() {
+                    let batch = crate::runtime::retention_sweeper::DEFAULT_SWEEPER_BATCH;
+                    rt.sweep_retention_tick(batch);
+                    rt.sweep_individual_ttl_tick(batch);
+                }
+            },
+        );
 
         // #1369 — reserve the fixed internal-id floor only after every boot
         // stage has finished. Some persistent-only startup paths publish
@@ -1519,6 +1366,32 @@ impl RedDBRuntime {
             ));
 
         Ok(runtime)
+    }
+
+    fn spawn_weak_ticker(
+        &self,
+        builder: std::thread::Builder,
+        interval: std::time::Duration,
+        mut tick: impl FnMut(&RedDBRuntime) + Send + 'static,
+    ) {
+        let weak = Arc::downgrade(&self.inner);
+        self.background_tasks
+            .as_ref()
+            .expect("foreground runtime")
+            .spawn(builder, move |stopped| loop {
+                std::thread::park_timeout(interval);
+                if stopped.load(AtomicOrdering::Acquire) {
+                    break;
+                }
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let rt = RedDBRuntime {
+                    background_tasks: None,
+                    inner,
+                };
+                tick(&rt);
+            });
     }
 
     pub(super) fn rehydrate_snapshot_xid_floor(&self) -> RedDBResult<()> {
@@ -1821,23 +1694,54 @@ mod cache_boot_tests {
         assert_eq!(stats.max_namespaces(), 7);
     }
 
+    fn put_l2_only(
+        runtime: &RedDBRuntime,
+        namespace: &str,
+        key: impl Into<String>,
+        payload: Vec<u8>,
+        expires_at: Option<u64>,
+    ) {
+        let mut policy = crate::storage::cache::BlobCachePolicy::default()
+            .l1_admission(crate::storage::cache::L1Admission::Never);
+        if let Some(ts) = expires_at {
+            policy = policy.expires_at_unix_ms(ts);
+        }
+        runtime
+            .result_blob_cache()
+            .put(
+                namespace,
+                key.into(),
+                crate::storage::cache::BlobCachePut::new(payload).with_policy(policy),
+            )
+            .expect("write L2 entry");
+    }
+
+    fn assert_zero_cache_limit_rejected(key: &str, filename: &str) {
+        let directory = tempfile::tempdir().expect("cache config fixture");
+        let options = RedDBOptions::persistent(directory.path().join(filename));
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("initial runtime");
+        runtime
+            .db()
+            .store()
+            .set_config_tree(key, &crate::json!(0));
+        runtime.flush().expect("persist cache config");
+        drop(runtime);
+        let error = match RedDBRuntime::with_options(options) {
+            Ok(_) => panic!("zero limit must fail boot"),
+            Err(error) => error,
+        };
+        assert!(error
+            .to_string()
+            .contains(&format!("{key} must be greater than zero")));
+    }
+
     #[test]
     fn single_file_l2_survives_runtime_restart_without_sidecar() {
         let directory = tempfile::tempdir().expect("single-file L2 fixture");
         let path = directory.path().join("cache-l2.rdb");
         let options = RedDBOptions::persistent(&path);
         let runtime = RedDBRuntime::with_options(options.clone()).expect("initial runtime");
-        runtime
-            .result_blob_cache()
-            .put(
-                "tenant",
-                "key",
-                crate::storage::cache::BlobCachePut::new(b"durable".to_vec()).with_policy(
-                    crate::storage::cache::BlobCachePolicy::default()
-                        .l1_admission(crate::storage::cache::L1Admission::Never),
-                ),
-            )
-            .expect("write internal L2");
+        put_l2_only(&runtime, "tenant", "key", b"durable".to_vec(), None);
         assert!(runtime.result_blob_cache().l2_path().is_none());
         runtime.flush().expect("checkpoint internal L2");
         drop(runtime);
@@ -1868,18 +1772,7 @@ mod cache_boot_tests {
         let options = RedDBOptions::persistent(&path);
         let mut runtime = RedDBRuntime::with_options(options.clone()).expect("initial runtime");
         drop(runtime.background_tasks.take());
-        runtime
-            .result_blob_cache()
-            .put(
-                "tenant",
-                "expired",
-                crate::storage::cache::BlobCachePut::new(b"expired".to_vec()).with_policy(
-                    crate::storage::cache::BlobCachePolicy::default()
-                        .expires_at_unix_ms(1)
-                        .l1_admission(crate::storage::cache::L1Admission::Never),
-                ),
-            )
-            .expect("write expiring L2 entry");
+        put_l2_only(&runtime, "tenant", "expired", b"expired".to_vec(), Some(1));
         runtime.flush().expect("checkpoint L2 deadline");
         drop(runtime);
 
@@ -1893,9 +1786,6 @@ mod cache_boot_tests {
         assert_eq!(manager.scheduled_metadata_expiry_count(), 1);
         let bytes_before = reopened.result_blob_cache().stats().l2_bytes_in_use();
         assert!(bytes_before > 0);
-
-        // Generic row TTL must not bypass the cache's atomic byte-counter
-        // update. The dedicated cache sweeper owns this collection.
         assert_eq!(reopened.sweep_individual_ttl_tick_at(64, u64::MAX), 0);
         assert_eq!(
             reopened.result_blob_cache().stats().l2_bytes_in_use(),
@@ -1929,18 +1819,7 @@ mod cache_boot_tests {
         .take(64 * 1024)
         .collect();
         for id in 0..8 {
-            runtime
-                .result_blob_cache()
-                .put(
-                    "reuse",
-                    format!("expired-{id}"),
-                    crate::storage::cache::BlobCachePut::new(payload.clone()).with_policy(
-                        crate::storage::cache::BlobCachePolicy::default()
-                            .expires_at_unix_ms(1)
-                            .l1_admission(crate::storage::cache::L1Admission::Never),
-                    ),
-                )
-                .expect("expired L2 payload");
+            put_l2_only(&runtime, "reuse", format!("expired-{id}"), payload.clone(), Some(1));
         }
         runtime.checkpoint().expect("initial L2 checkpoint");
         let (initial_pages, initial_in_use) = {
@@ -1948,10 +1827,7 @@ mod cache_boot_tests {
             let store = db.store();
             let pager = store.pager().expect("pager");
             let pages = pager.page_count().expect("initial page count");
-            (
-                pages,
-                pages - pager.free_page_count().expect("initial free pages"),
-            )
+            (pages, pages - pager.free_page_count().expect("initial free pages"))
         };
         drop(runtime);
 
@@ -1992,27 +1868,18 @@ mod cache_boot_tests {
         let pages_before_reuse = pager.page_count().expect("page count before reuse");
 
         for id in 0..8 {
-            runtime
-                .result_blob_cache()
-                .put(
-                    "reuse",
-                    format!("replacement-{id}"),
-                    crate::storage::cache::BlobCachePut::new(payload.clone()).with_policy(
-                        crate::storage::cache::BlobCachePolicy::default()
-                            .expires_at_unix_ms(u64::MAX)
-                            .l1_admission(crate::storage::cache::L1Admission::Never),
-                    ),
-                )
-                .expect("replacement L2 payload");
+            put_l2_only(
+                &runtime,
+                "reuse",
+                format!("replacement-{id}"),
+                payload.clone(),
+                Some(u64::MAX),
+            );
         }
         runtime.checkpoint().expect("replacement L2 checkpoint");
         let pages_after_reuse = pager.page_count().expect("page count after reuse");
         let in_use_after_reuse =
             pages_after_reuse - pager.free_page_count().expect("free pages after reuse");
-        // Pages a checkpoint retires are free from the next publication, so
-        // the file may grow by one checkpoint's rewrite after the sweep. The
-        // replacement payloads must fit in the pages the reclaim returned,
-        // and no reclaimed page may stay in use.
         assert!(
             pages_after_reuse <= pages_before_reuse.saturating_add(16)
                 && in_use_after_reuse <= initial_in_use.saturating_add(16),
@@ -2024,44 +1891,12 @@ mod cache_boot_tests {
 
     #[test]
     fn zero_cache_namespace_limit_is_rejected_on_boot() {
-        let directory = tempfile::tempdir().expect("cache config fixture");
-        let options = RedDBOptions::persistent(directory.path().join("cache-config-zero.rdb"));
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("initial runtime");
-        runtime
-            .db()
-            .store()
-            .set_config_tree("cache.blob.max_namespaces", &crate::json!(0));
-        runtime.flush().expect("persist cache config");
-        drop(runtime);
-
-        let error = match RedDBRuntime::with_options(options) {
-            Ok(_) => panic!("zero limit must fail boot"),
-            Err(error) => error,
-        };
-        assert!(error
-            .to_string()
-            .contains("cache.blob.max_namespaces must be greater than zero"));
+        assert_zero_cache_limit_rejected("cache.blob.max_namespaces", "cache-config-zero.rdb");
     }
 
     #[test]
     fn zero_cache_namespace_memory_limit_is_rejected_on_boot() {
-        let directory = tempfile::tempdir().expect("cache config fixture");
-        let options = RedDBOptions::persistent(directory.path().join("cache-bytes-zero.rdb"));
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("initial runtime");
-        runtime
-            .db()
-            .store()
-            .set_config_tree("cache.blob.namespace_bytes_max", &crate::json!(0));
-        runtime.flush().expect("persist cache config");
-        drop(runtime);
-
-        let error = match RedDBRuntime::with_options(options) {
-            Ok(_) => panic!("zero namespace memory limit must fail boot"),
-            Err(error) => error,
-        };
-        assert!(error
-            .to_string()
-            .contains("cache.blob.namespace_bytes_max must be greater than zero"));
+        assert_zero_cache_limit_rejected("cache.blob.namespace_bytes_max", "cache-bytes-zero.rdb");
     }
 }
 

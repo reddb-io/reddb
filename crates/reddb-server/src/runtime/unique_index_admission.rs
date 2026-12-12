@@ -20,17 +20,15 @@ fn matches_target(index: &RegisteredIndex, target: Option<&[String]>) -> bool {
 }
 
 fn duplicate_key_error(index: &RegisteredIndex, collection: &str) -> RedDBError {
-    if index.name.starts_with("__pk_idx_") {
-        RedDBError::Query(format!(
-            "duplicate key violates primary key index '{}' on collection '{}'",
-            index.name, collection
-        ))
+    let kind = if index.name.starts_with("__pk_idx_") {
+        "primary key"
     } else {
-        RedDBError::Query(format!(
-            "duplicate key violates unique index '{}' on collection '{}'",
-            index.name, collection
-        ))
-    }
+        "unique"
+    };
+    RedDBError::Query(format!(
+        "duplicate key violates {kind} index '{}' on collection '{}'",
+        index.name, collection
+    ))
 }
 
 impl RedDBRuntime {
@@ -86,6 +84,39 @@ impl RedDBRuntime {
         Ok(None)
     }
 
+    fn first_non_paged_columnar_conflict(
+        &self,
+        collection: &str,
+        index: &RegisteredIndex,
+        pocket: &str,
+        slot: usize,
+        rows: &[Vec<Value>],
+    ) -> RedDBResult<Option<EntityId>> {
+        let mut conflict_keys: Vec<Vec<u8>> = Vec::new();
+        self.index_store_ref()
+            .hash
+            .with_index(collection, pocket, |opt_idx| {
+                if let Some(hash_idx) = opt_idx {
+                    let mut stack = [0u8; 16];
+                    for row in rows {
+                        let Some(val) = row.get(slot).filter(|v| !matches!(v, Value::Null)) else {
+                            continue;
+                        };
+                        let key = super::index_store::value_to_bytes_cow(val, &mut stack);
+                        if hash_idx.contains_key(&key) {
+                            conflict_keys.push(key.into_owned());
+                        }
+                    }
+                }
+            });
+        for key in conflict_keys {
+            if let Some(id) = self.unique_key_conflict(index, &key, None)? {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
     /// Zero-allocation single-column unique-index conflict probe for the
     /// Hoisted single-column batch conflict check for `normalize_and_check_columnar_batch`:
     /// resolves covering unique indexes once and probes all `rows` under a single
@@ -119,38 +150,16 @@ impl RedDBRuntime {
                 && !has_uuid
                 && !self.index_store_ref().hash.is_paged(collection, &pocket)
             {
-                let mut conflict_keys: Vec<Vec<u8>> = Vec::new();
-                self.index_store_ref()
-                    .hash
-                    .with_index(collection, &pocket, |opt_idx| {
-                        if let Some(hash_idx) = opt_idx {
-                            for row in rows {
-                                let Some(val) = row.get(slot) else {
-                                    continue;
-                                };
-                                if matches!(val, Value::Null) {
-                                    continue;
-                                }
-                                let key = super::index_store::value_to_bytes_cow(val, &mut stack);
-                                if hash_idx.contains_key(&key) {
-                                    conflict_keys.push(key.into_owned());
-                                }
-                            }
-                        }
-                    });
-                for key in conflict_keys {
-                    if let Some(id) = self.unique_key_conflict(&index, &key, None)? {
-                        return Ok(Some(id));
-                    }
+                if let Some(id) =
+                    self.first_non_paged_columnar_conflict(collection, &index, &pocket, slot, rows)?
+                {
+                    return Ok(Some(id));
                 }
             } else {
                 for row in rows {
-                    let Some(val) = row.get(slot) else {
+                    let Some(val) = row.get(slot).filter(|v| !matches!(v, Value::Null)) else {
                         continue;
                     };
-                    if matches!(val, Value::Null) {
-                        continue;
-                    }
                     let bound = self
                         .index_store_ref()
                         .bind_column_value(collection, column, val);
@@ -160,34 +169,6 @@ impl RedDBRuntime {
                         return Ok(Some(id));
                     }
                 }
-            }
-        }
-        Ok(None)
-    }
-
-    /// Single-column value conflict probe for non-columnar single-row paths.
-    pub(crate) fn unique_conflict_for_single_column_value(
-        &self,
-        collection: &str,
-        column: &str,
-        value: &Value,
-    ) -> RedDBResult<Option<EntityId>> {
-        if matches!(value, Value::Null) {
-            return Ok(None);
-        }
-        let target = [column.to_string()];
-        let mut stack = [0u8; 16];
-        for index in self.index_store_ref().unique_indexes(collection) {
-            if !matches_target(&index, Some(&target)) {
-                continue;
-            }
-            let bound = self
-                .index_store_ref()
-                .bind_column_value(collection, column, value);
-            let val_ref = bound.as_ref().unwrap_or(value);
-            let key = super::index_store::value_to_bytes_cow(val_ref, &mut stack);
-            if let Some(id) = self.unique_key_conflict(&index, &key, None)? {
-                return Ok(Some(id));
             }
         }
         Ok(None)
@@ -498,41 +479,21 @@ impl RedDBRuntime {
                 // Single read-lock probe across the whole batch when existing rows exist.
                 if has_existing {
                     if !is_paged {
-                        let mut conflict_keys: Vec<Vec<u8>> = Vec::new();
-                        self.index_store_ref()
-                            .hash
-                            .with_index(collection, &pocket, |opt_idx| {
-                                if let Some(hash_idx) = opt_idx {
-                                    let mut stack = [0u8; 16];
-                                    for row in rows {
-                                        let Some(val) = row.get(slot) else {
-                                            continue;
-                                        };
-                                        if matches!(val, Value::Null) {
-                                            continue;
-                                        }
-                                        let key =
-                                            super::index_store::value_to_bytes_cow(val, &mut stack);
-                                        if hash_idx.contains_key(&key) {
-                                            conflict_keys.push(key.into_owned());
-                                        }
-                                    }
-                                }
-                            });
-                        for key in conflict_keys {
-                            if self.unique_key_conflict(&index, &key, None)?.is_some() {
-                                return Err(duplicate_key_error(&index, collection));
-                            }
+                        if self
+                            .first_non_paged_columnar_conflict(
+                                collection, &index, &pocket, slot, rows,
+                            )?
+                            .is_some()
+                        {
+                            return Err(duplicate_key_error(&index, collection));
                         }
                     } else {
                         let mut stack = [0u8; 16];
                         for row in rows {
-                            let Some(val) = row.get(slot) else {
+                            let Some(val) = row.get(slot).filter(|v| !matches!(v, Value::Null))
+                            else {
                                 continue;
                             };
-                            if matches!(val, Value::Null) {
-                                continue;
-                            }
                             let key = super::index_store::value_to_bytes_cow(val, &mut stack);
                             if self.unique_key_conflict(&index, &key, None)?.is_some() {
                                 return Err(duplicate_key_error(&index, collection));
@@ -733,6 +694,33 @@ mod tests {
             .collect()
     }
 
+    fn assert_pk_err(runtime: &RedDBRuntime, sql: &str, msg: &str) {
+        let error = runtime.execute_query(sql).expect_err(msg);
+        assert!(error.to_string().contains("primary key"), "{error}");
+    }
+
+    fn assert_accounts_disk_pk_basics(runtime: &RedDBRuntime) {
+        assert_pk_err(
+            runtime,
+            "INSERT INTO accounts (id, v) VALUES ('a', 'duplicate')",
+            "a primary key on disk must still reject its duplicate",
+        );
+        // An upsert must find the row on disk and update it, not append.
+        runtime
+            .execute_query(
+                "INSERT INTO accounts (id, v) VALUES ('b', 'upserted') \
+                 ON CONFLICT (id) DO UPDATE SET v = 'upserted'",
+            )
+            .expect("upsert over a row on disk");
+        assert_eq!(
+            values(runtime, "SELECT v FROM accounts WHERE id = 'b'", "v"),
+            vec![Value::text("upserted")]
+        );
+        assert!(runtime
+            .execute_query("UPDATE accounts SET id = 'a' WHERE id = 'b'")
+            .is_err());
+    }
+
     #[test]
     fn an_update_that_keeps_its_key_is_not_refused_for_a_duplicate_it_did_not_create() {
         let (_directory, runtime) = cold_table(&[
@@ -780,24 +768,24 @@ mod tests {
             )
             .expect("an unchanged key cannot newly violate its constraint");
         assert_eq!(updated.affected_rows, 2);
-        assert!(values(
-            &runtime,
-            "SELECT payload FROM snapshots WHERE seq = 7",
-            "payload"
-        )
-        .iter()
-        .all(|payload| matches!(payload, Value::Null)),);
+        assert!(
+            values(&runtime, "SELECT payload FROM snapshots WHERE seq = 7", "payload")
+                .iter()
+                .all(|payload| matches!(payload, Value::Null))
+        );
 
         // Moving a row onto a key another row holds is still refused,
-        let error = runtime
-            .execute_query("UPDATE snapshots SET id = '0008' WHERE seq = 7")
-            .expect_err("an update must not take a key in use");
-        assert!(error.to_string().contains("primary key"), "{error}");
+        assert_pk_err(
+            &runtime,
+            "UPDATE snapshots SET id = '0008' WHERE seq = 7",
+            "an update must not take a key in use",
+        );
         // and so is inserting the duplicate key again.
-        let error = runtime
-            .execute_query("INSERT INTO snapshots (id, seq, payload) VALUES ('0007', 7, 'again')")
-            .expect_err("the key is taken");
-        assert!(error.to_string().contains("primary key"), "{error}");
+        assert_pk_err(
+            &runtime,
+            "INSERT INTO snapshots (id, seq, payload) VALUES ('0007', 7, 'again')",
+            "the key is taken",
+        );
     }
 
     #[test]
@@ -806,36 +794,15 @@ mod tests {
             "CREATE TABLE accounts (id TEXT PRIMARY KEY, v TEXT)",
             "INSERT INTO accounts (id, v) VALUES ('a', '1'), ('b', '2')",
         ]);
-        let error = runtime
-            .execute_query("INSERT INTO accounts (id, v) VALUES ('a', 'duplicate')")
-            .expect_err("a primary key on disk must still reject its duplicate");
-        assert!(error.to_string().contains("primary key"), "{error}");
-        // An upsert must find the row on disk and update it, not append.
-        runtime
-            .execute_query(
-                "INSERT INTO accounts (id, v) VALUES ('b', 'upserted') \
-                 ON CONFLICT (id) DO UPDATE SET v = 'upserted'",
-            )
-            .expect("upsert over a row on disk");
-        assert_eq!(
-            values(&runtime, "SELECT v FROM accounts WHERE id = 'b'", "v"),
-            vec![Value::text("upserted")]
-        );
-        // An UPDATE may not move a row onto a key held on disk either, but
-        // rewriting a row under its own key stays legal.
-        assert!(runtime
-            .execute_query("UPDATE accounts SET id = 'a' WHERE id = 'b'")
-            .is_err());
-        runtime
-            .execute_query("UPDATE accounts SET v = 'again' WHERE id = 'a'")
-            .expect("update that keeps its key");
-        // A key freed by a delete can be taken again.
-        runtime
-            .execute_query("DELETE FROM accounts WHERE id = 'a'")
-            .expect("delete");
-        runtime
-            .execute_query("INSERT INTO accounts (id, v) VALUES ('a', 'reborn')")
-            .expect("key freed by delete");
+        assert_accounts_disk_pk_basics(&runtime);
+        for sql in [
+            // Rewriting a row under its own key stays legal; a key freed by delete can be retaken.
+            "UPDATE accounts SET v = 'again' WHERE id = 'a'",
+            "DELETE FROM accounts WHERE id = 'a'",
+            "INSERT INTO accounts (id, v) VALUES ('a', 'reborn')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
         assert_eq!(
             values(&runtime, "SELECT id FROM accounts ORDER BY id", "id"),
             vec![Value::text("a"), Value::text("b")]
@@ -851,23 +818,7 @@ mod tests {
             "CREATE INDEX accounts_id ON accounts (id) USING HASH",
             "INSERT INTO accounts (id, v) VALUES ('a', '1'), ('b', '2')",
         ]);
-        let error = runtime
-            .execute_query("INSERT INTO accounts (id, v) VALUES ('a', 'duplicate')")
-            .expect_err("duplicate primary key on disk");
-        assert!(error.to_string().contains("primary key"), "{error}");
-        runtime
-            .execute_query(
-                "INSERT INTO accounts (id, v) VALUES ('b', 'upserted') \
-                 ON CONFLICT (id) DO UPDATE SET v = 'upserted'",
-            )
-            .expect("upsert over a row on disk");
-        assert_eq!(
-            values(&runtime, "SELECT v FROM accounts WHERE id = 'b'", "v"),
-            vec![Value::text("upserted")]
-        );
-        assert!(runtime
-            .execute_query("UPDATE accounts SET id = 'a' WHERE id = 'b'")
-            .is_err());
+        assert_accounts_disk_pk_basics(&runtime);
         // Deleting and re-inserting a key inside one transaction, then
         // rolling back, leaves the original row holding it.
         for sql in [

@@ -1,6 +1,6 @@
 //! Collection pages must clone only the requested payload window, over runtime and HTTP.
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[path = "support/tracked_alloc.rs"]
+mod tracked_alloc;
 
 use reddb_server::{EntityData, RedDBOptions, RedDBRuntime, RedDBServer, ScanCursor};
 use reddb_types::Value;
@@ -8,55 +8,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::time::Duration;
 
-struct TrackedAllocator;
-
-#[global_allocator]
-static ALLOCATOR: TrackedAllocator = TrackedAllocator;
-static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
-static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 static MEASUREMENT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn account_allocated(bytes: usize) {
-    let live = LIVE_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
-    PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
-}
-
-// Test-only accounting delegates every allocation to System with its original
-// layout; it never allocates bookkeeping objects or changes pointer ownership.
-unsafe impl GlobalAlloc for TrackedAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
-        if !pointer.is_null() {
-            account_allocated(layout.size());
-        }
-        pointer
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc_zeroed(layout) };
-        if !pointer.is_null() {
-            account_allocated(layout.size());
-        }
-        pointer
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) };
-        LIVE_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let replacement = unsafe { System.realloc(pointer, layout, size) };
-        if !replacement.is_null() {
-            if size >= layout.size() {
-                account_allocated(size - layout.size());
-            } else {
-                LIVE_BYTES.fetch_sub(layout.size() - size, Ordering::Relaxed);
-            }
-        }
-        replacement
-    }
-}
 
 fn get(addr: std::net::SocketAddr, path: &str) -> serde_json::Value {
     let mut stream = TcpStream::connect(addr).expect("connect to owned fixture");
@@ -108,12 +60,11 @@ fn collection_pages_bound_payload_memory_and_preserve_cursor_and_row_schema() {
             .unwrap();
     }
     for offset in [0, 511, 1023, 1024, usize::MAX] {
-        let baseline = LIVE_BYTES.load(Ordering::Relaxed);
-        PEAK_BYTES.store(baseline, Ordering::Relaxed);
-        let page = runtime
-            .scan_collection("wide_rows", Some(ScanCursor { offset }), 1)
-            .unwrap();
-        let extra = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
+        let (page, extra, _) = tracked_alloc::measure(|| {
+            runtime
+                .scan_collection("wide_rows", Some(ScanCursor { offset }), 1)
+                .unwrap()
+        });
         eprintln!("runtime_collection_offset={offset} extra_peak_bytes={extra}");
         assert!(
             extra < 2 * 1024 * 1024,
@@ -147,13 +98,8 @@ fn collection_pages_bound_payload_memory_and_preserve_cursor_and_row_schema() {
     let expected_payload = first["items"][0]["data"]["columns"][1].clone();
     drop(first);
     for offset in [511, 1023, 1024, usize::MAX] {
-        let baseline = LIVE_BYTES.load(Ordering::Relaxed);
-        PEAK_BYTES.store(baseline, Ordering::Relaxed);
-        let page = get(
-            addr,
-            &format!("/collections/wide_rows/scan?limit=1&offset={offset}"),
-        );
-        let extra = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
+        let path = format!("/collections/wide_rows/scan?limit=1&offset={offset}");
+        let (page, extra, _) = tracked_alloc::measure(|| get(addr, &path));
         eprintln!("http_collection_offset={offset} extra_peak_bytes={extra}");
         assert!(
             extra < 2 * 1024 * 1024,
@@ -247,10 +193,8 @@ fn cold_vault_reads_do_not_retain_all_version_payloads() {
         "LIST VAULT secrets",
     ] {
         runtime.invalidate_result_cache();
-        let baseline = LIVE_BYTES.load(Ordering::Relaxed);
-        PEAK_BYTES.store(baseline, Ordering::Relaxed);
-        let result = runtime.execute_query(query).expect("Vault read");
-        let extra = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
+        let (result, extra, _) =
+            tracked_alloc::measure(|| runtime.execute_query(query).expect("Vault read"));
         eprintln!("cold_vault_versions={VERSIONS} query={query} extra_peak_bytes={extra}");
         assert!(
             extra < 8 * 1024 * 1024,
@@ -629,10 +573,8 @@ fn cold_config_current_reads_and_writes_do_not_retain_old_payloads() {
     drop(large);
     for query in ["GET CONFIG cfg_versions seed", "LIST CONFIG cfg_versions"] {
         runtime.invalidate_result_cache();
-        let baseline = LIVE_BYTES.load(Ordering::Relaxed);
-        PEAK_BYTES.store(baseline, Ordering::Relaxed);
-        let result = runtime.execute_query(query).expect("current Config read");
-        let extra = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
+        let (result, extra, _) =
+            tracked_alloc::measure(|| runtime.execute_query(query).expect("current Config read"));
         eprintln!("cold_config_versions={VERSIONS} query={query} extra_peak_bytes={extra}");
         assert!(
             extra < 8 * 1024 * 1024,
@@ -644,12 +586,11 @@ fn cold_config_current_reads_and_writes_do_not_retain_old_payloads() {
             Some(&Value::text("latest"))
         );
     }
-    let baseline = LIVE_BYTES.load(Ordering::Relaxed);
-    PEAK_BYTES.store(baseline, Ordering::Relaxed);
-    runtime
-        .execute_query("PUT CONFIG cfg_versions seed = 'updated'")
-        .expect("next version");
-    let extra = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
+    let (_, extra, _) = tracked_alloc::measure(|| {
+        runtime
+            .execute_query("PUT CONFIG cfg_versions seed = 'updated'")
+            .expect("next version")
+    });
     eprintln!("cold_config_versions={VERSIONS} mutation=PUT extra_peak_bytes={extra}");
     assert!(
         extra < 8 * 1024 * 1024,

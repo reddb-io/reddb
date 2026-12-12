@@ -114,48 +114,34 @@ fn write_bytes(out: &mut Vec<u8>, value: &[u8]) -> Option<()> {
     Some(())
 }
 
-fn read_u8(input: &mut &[u8]) -> Option<u8> {
-    let (&value, rest) = input.split_first()?;
-    *input = rest;
-    Some(value)
-}
-
-fn read_u32(input: &mut &[u8]) -> Option<usize> {
-    if input.len() < 4 {
-        return None;
-    }
-    let value = u32::from_le_bytes(input[..4].try_into().ok()?) as usize;
-    *input = &input[4..];
-    Some(value)
-}
-
-fn read_u64(input: &mut &[u8]) -> Option<u64> {
-    if input.len() < 8 {
-        return None;
-    }
-    let value = u64::from_le_bytes(input[..8].try_into().ok()?);
-    *input = &input[8..];
-    Some(value)
-}
-
-fn read_string(input: &mut &[u8]) -> Option<String> {
-    let len = read_u32(input)?;
+fn read_slice<'a>(input: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
     if input.len() < len {
         return None;
     }
-    let value = String::from_utf8(input[..len].to_vec()).ok()?;
-    *input = &input[len..];
-    Some(value)
+    let (head, rest) = input.split_at(len);
+    *input = rest;
+    Some(head)
+}
+
+fn read_u8(input: &mut &[u8]) -> Option<u8> {
+    read_slice(input, 1).map(|b| b[0])
+}
+
+fn read_u32(input: &mut &[u8]) -> Option<usize> {
+    Some(u32::from_le_bytes(read_slice(input, 4)?.try_into().ok()?) as usize)
+}
+
+fn read_u64(input: &mut &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(read_slice(input, 8)?.try_into().ok()?))
 }
 
 fn read_bytes<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
     let len = read_u32(input)?;
-    if input.len() < len {
-        return None;
-    }
-    let value = &input[..len];
-    *input = &input[len..];
-    Some(value)
+    read_slice(input, len)
+}
+
+fn read_string(input: &mut &[u8]) -> Option<String> {
+    String::from_utf8(read_bytes(input)?.to_vec()).ok()
 }
 
 fn encode_result_cache_payload(entry: &RuntimeResultCacheEntry) -> Option<Vec<u8>> {
@@ -192,13 +178,17 @@ fn encode_result_cache_payload(entry: &RuntimeResultCacheEntry) -> Option<Vec<u8
     for column in &result.result.columns {
         write_string(&mut out, column)?;
     }
-    out.extend_from_slice(&result.result.stats.nodes_scanned.to_le_bytes());
-    out.extend_from_slice(&result.result.stats.edges_scanned.to_le_bytes());
-    out.extend_from_slice(&result.result.stats.rows_scanned.to_le_bytes());
-    out.extend_from_slice(&result.result.stats.segments_total.to_le_bytes());
-    out.extend_from_slice(&result.result.stats.segments_scanned.to_le_bytes());
-    out.extend_from_slice(&result.result.stats.segments_pruned.to_le_bytes());
-    out.extend_from_slice(&result.result.stats.exec_time_us.to_le_bytes());
+    for stat in [
+        result.result.stats.nodes_scanned,
+        result.result.stats.edges_scanned,
+        result.result.stats.rows_scanned,
+        result.result.stats.segments_total,
+        result.result.stats.segments_scanned,
+        result.result.stats.segments_pruned,
+        result.result.stats.exec_time_us,
+    ] {
+        out.extend_from_slice(&stat.to_le_bytes());
+    }
 
     write_u32(&mut out, result.result.records.len())?;
     for record in &result.result.records {
@@ -543,7 +533,7 @@ impl RedDBRuntime {
         if !self.result_cache_enabled() {
             return None;
         }
-        let hit = self.get_result_cache_entry_inner(key, epoch);
+        let hit = epoch.and_then(|epoch| self.get_blob_result_cache_entry_from_blob_cache(key, epoch));
         let counter = if hit.is_some() {
             &self.inner.result_cache_hits
         } else {
@@ -553,12 +543,58 @@ impl RedDBRuntime {
         hit
     }
 
-    fn get_result_cache_entry_inner(
-        &self,
+    fn insert_l1_cache_entry(
+        cache: &mut (
+            HashMap<String, RuntimeResultCacheEntry>,
+            VecDeque<String>,
+            bool,
+            u64,
+            HashSet<String>,
+            Option<std::time::Instant>,
+            u64,
+        ),
         key: &str,
-        epoch: Option<u64>,
-    ) -> Option<RuntimeQueryResult> {
-        epoch.and_then(|epoch| self.get_blob_result_cache_entry(key, epoch))
+        entry: RuntimeResultCacheEntry,
+        capacity: usize,
+        bump_revision: bool,
+    ) -> u64 {
+        let (ref mut map, ref mut order, ref mut untracked, ref mut revision, ..) = *cache;
+        match map.entry(key.to_string()) {
+            Entry::Occupied(mut slot) => {
+                slot.insert(entry);
+            }
+            Entry::Vacant(slot) => {
+                order.push_back(slot.key().clone());
+                slot.insert(entry);
+            }
+        }
+        let evicted = trim_result_cache(map, order, capacity);
+        *untracked |= evicted > 0;
+        if bump_revision {
+            *revision = revision.wrapping_add(1);
+        }
+        if evicted > 0 {
+            let (ref map, _, _, _, ref mut volatile_keys, ..) = *cache;
+            volatile_keys.retain(|k| map.contains_key(k));
+        }
+        evicted
+    }
+
+    fn clear_ask_answer_cache(&self) {
+        if !self.inner.ask_answer_cache_entries.read().0.is_empty() {
+            let mut ask_entries = self.inner.ask_answer_cache_entries.write();
+            ask_entries.0.clear();
+            ask_entries.1.clear();
+        }
+        if self
+            .inner
+            .result_blob_cache
+            .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
+        {
+            self.inner
+                .result_blob_cache
+                .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
+        }
     }
 
     fn result_cache_entry_reusable(&self, entry: &RuntimeResultCacheEntry) -> bool {
@@ -595,10 +631,6 @@ impl RedDBRuntime {
         } else {
             store.result_cache_unchanged_since(entry.data_epoch, &entry.scopes)
         }
-    }
-
-    fn get_blob_result_cache_entry(&self, key: &str, epoch: u64) -> Option<RuntimeQueryResult> {
-        self.get_blob_result_cache_entry_from_blob_cache(key, epoch)
     }
 
     fn get_blob_result_cache_entry_from_blob_cache(
@@ -657,23 +689,13 @@ impl RedDBRuntime {
         if cache.3 != revision {
             return None;
         }
-        let (ref mut map, ref mut order, ref mut untracked, ..) = *cache;
-        // Single hash lookup: drive the LRU-order push_back only on Vacant.
-        match map.entry(key.to_string()) {
-            Entry::Occupied(mut slot) => {
-                slot.insert(new_entry);
-            }
-            Entry::Vacant(slot) => {
-                order.push_back(slot.key().clone());
-                slot.insert(new_entry);
-            }
-        }
-        let evicted = trim_result_cache(map, order, self.result_cache_capacity());
-        *untracked |= evicted > 0;
-        if evicted > 0 {
-            let (ref map, _, _, _, ref mut volatile_keys, ..) = *cache;
-            volatile_keys.retain(|key| map.contains_key(key));
-        }
+        let evicted = Self::insert_l1_cache_entry(
+            &mut cache,
+            key,
+            new_entry,
+            self.result_cache_capacity(),
+            false,
+        );
         drop(cache);
         self.record_result_cache_evictions(evicted);
         Some(result)
@@ -797,25 +819,8 @@ impl RedDBRuntime {
             cache.5 = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
         }
         cache.4.insert(key.to_string());
-        let capacity = self.result_cache_capacity();
-        let (ref mut map, ref mut order, ref mut untracked, ref mut revision, ..) = *cache;
-        // Single hash lookup: drive the LRU-order push_back only on Vacant.
-        match map.entry(key.to_string()) {
-            Entry::Occupied(mut slot) => {
-                slot.insert(entry);
-            }
-            Entry::Vacant(slot) => {
-                order.push_back(slot.key().clone());
-                slot.insert(entry);
-            }
-        }
-        let evicted = trim_result_cache(map, order, capacity);
-        *untracked |= evicted > 0;
-        *revision = revision.wrapping_add(1);
-        if evicted > 0 {
-            let (ref map, _, _, _, ref mut volatile_keys, ..) = *cache;
-            volatile_keys.retain(|key| map.contains_key(key));
-        }
+        let evicted =
+            Self::insert_l1_cache_entry(&mut cache, key, entry, self.result_cache_capacity(), true);
         drop(cache);
         self.record_result_cache_evictions(evicted);
     }
@@ -860,20 +865,8 @@ impl RedDBRuntime {
         }
         blob_entries.2 = self.invalidate_blob_result_namespace();
         blob_entries.3 = blob_entries.3.wrapping_add(1);
-        if !self.inner.ask_answer_cache_entries.read().0.is_empty() {
-            let mut ask_entries = self.inner.ask_answer_cache_entries.write();
-            ask_entries.0.clear();
-            ask_entries.1.clear();
-        }
-        if self
-            .inner
-            .result_blob_cache
-            .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
-        {
-            self.inner
-                .result_blob_cache
-                .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
-        }
+        drop(blob_entries);
+        self.clear_ask_answer_cache();
     }
 
     pub(crate) fn invalidate_result_cache_for_table(&self, table: &str) {
@@ -967,166 +960,116 @@ impl RedDBRuntime {
                 blob_entries.5 = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
             }
         }
-        if !self.inner.ask_answer_cache_entries.read().0.is_empty() {
-            let mut ask_entries = self.inner.ask_answer_cache_entries.write();
-            ask_entries.0.clear();
-            ask_entries.1.clear();
-        }
-        if self
-            .inner
-            .result_blob_cache
-            .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
-        {
-            self.inner
-                .result_blob_cache
-                .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
-        }
+        self.clear_ask_answer_cache();
     }
 }
 
 #[cfg(test)]
 mod crash_tests {
     use crate::{RedDBOptions, RedDBRuntime};
-    use std::sync::Arc;
+    use std::path::Path;
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
 
     const CHILD_PATH: &str = "REDDB_RESULT_CACHE_COMMIT_GAP_TEST_PATH";
     const CHILD_OPERATION: &str = "REDDB_RESULT_CACHE_COMMIT_GAP_TEST_OPERATION";
+    const CRASH_TEST_NAME: &str = "runtime::result_cache_runtime::crash_tests::committed_insert_before_cache_invalidation_does_not_recover_stale_result";
 
-    #[test]
-    fn payload_without_a_data_epoch_is_not_rehydrated() {
-        assert!(super::decode_result_cache_payload(b"invalid-payload").is_none());
+    fn mem_rt() -> RedDBRuntime {
+        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime")
+    }
+
+    fn exec_all(rt: &RedDBRuntime, sqls: &[&str]) {
+        for sql in sqls {
+            rt.execute_query(sql).expect(sql);
+        }
+    }
+
+    fn run_crash_child(path: &Path, operation: &str) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", CRASH_TEST_NAME, "--nocapture"])
+            .env(CHILD_PATH, path)
+            .env(CHILD_OPERATION, operation)
+            .output()
+            .expect("run child")
     }
 
     #[test]
-    fn result_cache_format_waits_for_wal_capture_to_finish() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    fn result_cache_format_gates_and_payload_validation() {
+        use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
+
+        // Payload without a valid magic/epoch is rejected
+        assert!(super::decode_result_cache_payload(b"invalid-payload").is_none());
+
+        // Format activation waits for deferred WAL capture to finish
+        let rt = mem_rt();
         crate::storage::UnifiedStore::begin_deferred_store_wal_capture();
-        let during_capture = runtime.result_cache_snapshot().0;
+        let during_capture = rt.result_cache_snapshot().0;
         let actions = crate::storage::UnifiedStore::take_deferred_store_wal_capture();
         assert!(actions.is_empty());
         assert_eq!(during_capture, None);
-        assert!(!runtime.db().store().result_cache_format_fenced());
-        assert!(runtime.result_cache_snapshot().0.is_some());
-        assert!(runtime.db().store().result_cache_format_fenced());
-    }
+        assert!(!rt.db().store().result_cache_format_fenced());
+        assert!(rt.result_cache_snapshot().0.is_some());
+        assert!(rt.db().store().result_cache_format_fenced());
 
-    #[test]
-    fn write_and_control_statements_do_not_initialize_result_cache_format() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        // Write/control/uncached statements do not initialize format; SELECT does
+        let rt = mem_rt();
         for sql in [
             "CREATE TABLE cache_format_gate (id INT)",
             "INSERT INTO cache_format_gate (id) VALUES (1)",
             "BEGIN",
             "ROLLBACK",
+            "SCRUB",
+            "SELECT * FROM red.stats WHERE collection = 'cache_format_gate'",
+            "SHOW STATS",
         ] {
-            runtime.execute_query(sql).expect("non-read statement");
-            assert!(!runtime.db().store().result_cache_format_fenced(), "{sql}");
+            rt.execute_query(sql).expect(sql);
+            assert!(!rt.db().store().result_cache_format_fenced(), "{sql}");
         }
-        runtime.execute_query("SCRUB").expect("uncached scrub");
-        assert!(!runtime.db().store().result_cache_format_fenced());
-        runtime
-            .execute_query("SELECT * FROM red.stats WHERE collection = 'cache_format_gate'")
-            .expect("computed stats read");
-        assert!(!runtime.db().store().result_cache_format_fenced());
-        runtime.execute_query("SHOW STATS").expect("show stats");
-        assert!(!runtime.db().store().result_cache_format_fenced());
-        runtime
-            .execute_query("SELECT id FROM cache_format_gate")
-            .expect("read statement");
-        assert!(runtime.db().store().result_cache_format_fenced());
-    }
-
-    #[test]
-    fn uncached_native_read_frame_does_not_initialize_result_cache_format() {
-        use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
-
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        let _frame = StatementExecutionFrame::build(
-            &runtime,
-            StatementIdentity::UncachedText("SEARCH CONTEXT"),
-        )
-        .expect("native read frame");
-        assert!(!runtime.db().store().result_cache_format_fenced());
+        let _frame = StatementExecutionFrame::build(&rt, StatementIdentity::UncachedText("SEARCH CONTEXT"))
+            .expect("native read frame");
+        assert!(!rt.db().store().result_cache_format_fenced());
+        rt.execute_query("SELECT id FROM cache_format_gate").expect("read statement");
+        assert!(rt.db().store().result_cache_format_fenced());
     }
 
     #[test]
     fn a_statement_leaves_the_durable_tier_to_the_sweeper() {
         use std::sync::atomic::Ordering;
-        use std::time::Duration;
-
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        for sql in [
+        let rt = mem_rt();
+        exec_all(&rt, &[
             "CREATE TABLE cached_rows (id INT)",
             "INSERT INTO cached_rows (id) VALUES (1)",
-        ] {
-            runtime.execute_query(sql).expect(sql);
-        }
-        // Writes have been quiet: a read used to publish its own result to the
-        // durable tier here, waiting for the WAL under the publication fence.
+        ]);
         std::thread::sleep(super::RESULT_CACHE_WRITE_QUIET_PERIOD + Duration::from_millis(50));
         let sql = "SELECT id FROM cached_rows ORDER BY id";
-        runtime.execute_query(sql).expect("read");
-        assert_eq!(
-            runtime.inner.result_blob_entries.read().4.len(),
-            1,
-            "the result waits in memory for the sweeper"
-        );
+        rt.execute_query(sql).expect("read");
+        assert_eq!(rt.inner.result_blob_entries.read().4.len(), 1, "waits in memory for sweeper");
 
-        let hits = runtime.inner.result_cache_hits.load(Ordering::Relaxed);
-        assert_eq!(
-            runtime
-                .execute_query(sql)
-                .expect("hit")
-                .result
-                .records
-                .len(),
-            1
-        );
-        assert_eq!(
-            runtime.inner.result_cache_hits.load(Ordering::Relaxed),
-            hits + 1,
-            "a result held in memory answers the next statement"
-        );
+        let hits = rt.inner.result_cache_hits.load(Ordering::Relaxed);
+        assert_eq!(rt.execute_query(sql).expect("hit").result.records.len(), 1);
+        assert_eq!(rt.inner.result_cache_hits.load(Ordering::Relaxed), hits + 1);
 
         std::thread::sleep(super::RESULT_CACHE_WRITE_QUIET_PERIOD + Duration::from_millis(50));
-        runtime.promote_volatile_result_cache_entry();
-        assert!(
-            runtime.inner.result_blob_entries.read().4.is_empty(),
-            "the sweeper moves it to the durable tier"
-        );
-        assert_eq!(
-            runtime
-                .execute_query(sql)
-                .expect("hit")
-                .result
-                .records
-                .len(),
-            1
-        );
-        assert_eq!(
-            runtime.inner.result_cache_hits.load(Ordering::Relaxed),
-            hits + 2
-        );
+        rt.promote_volatile_result_cache_entry();
+        assert!(rt.inner.result_blob_entries.read().4.is_empty(), "sweeper promoted to L2");
+        assert_eq!(rt.execute_query(sql).expect("hit").result.records.len(), 1);
+        assert_eq!(rt.inner.result_cache_hits.load(Ordering::Relaxed), hits + 2);
     }
 
     #[test]
     fn promotion_gate_does_not_block_hits_and_orders_invalidation() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        for sql in [
+        let rt = mem_rt();
+        exec_all(&rt, &[
             "CREATE TABLE promotion_gate (id INT)",
             "INSERT INTO promotion_gate (id) VALUES (1)",
             "SELECT id FROM promotion_gate ORDER BY id",
             "INSERT INTO promotion_gate (id) VALUES (2)",
             "SELECT id FROM promotion_gate ORDER BY id",
-        ] {
-            runtime.execute_query(sql).expect("prepare volatile result");
-        }
+        ]);
 
-        let guard = runtime.inner.result_blob_promotion.lock();
-        let reader = runtime.clone();
+        let guard = rt.inner.result_blob_promotion.lock();
+        let reader = rt.clone();
         let (read_tx, read_rx) = mpsc::channel();
         let reader_thread = std::thread::spawn(move || {
             let rows = reader
@@ -1142,8 +1085,8 @@ mod crash_tests {
         reader_thread.join().expect("reader thread");
         assert_eq!(read.expect("hit blocked by promotion gate"), 2);
 
-        let guard = runtime.inner.result_blob_promotion.lock();
-        let invalidator = runtime.clone();
+        let guard = rt.inner.result_blob_promotion.lock();
+        let invalidator = rt.clone();
         let (started_tx, started_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let invalidator_thread = std::thread::spawn(move || {
@@ -1155,260 +1098,162 @@ mod crash_tests {
         let completed_early = done_rx.recv_timeout(Duration::from_millis(100));
         drop(guard);
         assert!(started.is_ok(), "invalidation did not start");
-        assert!(
-            matches!(completed_early, Err(mpsc::RecvTimeoutError::Timeout)),
-            "invalidation must wait for an in-flight promotion"
-        );
-        done_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("invalidation did not finish");
+        assert!(matches!(completed_early, Err(mpsc::RecvTimeoutError::Timeout)));
+        done_rx.recv_timeout(Duration::from_secs(3)).expect("invalidation finished");
         invalidator_thread.join().expect("invalidator thread");
-        let before = runtime.result_cache_metrics();
+        let before = rt.result_cache_metrics();
         assert_eq!(
-            runtime
-                .execute_query("SELECT id FROM promotion_gate ORDER BY id")
-                .expect("read after invalidation")
-                .result
-                .records
-                .len(),
+            rt.execute_query("SELECT id FROM promotion_gate ORDER BY id").expect("read").result.records.len(),
             2
         );
-        assert_eq!(
-            runtime.result_cache_metrics().1 - before.1,
-            1,
-            "invalidation must remove the cached result"
-        );
+        assert_eq!(rt.result_cache_metrics().1 - before.1, 1);
     }
 
     #[test]
     fn durable_cache_publication_and_write_invalidation_do_not_invert_locks() {
-        use std::sync::mpsc;
-        use std::time::{Duration, Instant};
-
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(
-            directory.path().join("cache-lock-order.rdb"),
-        ))
-        .expect("runtime");
-        for sql in [
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("cache-lock-order.rdb")))
+            .expect("runtime");
+        exec_all(&rt, &[
             "CREATE TABLE locked_write (id INT)",
             "CREATE TABLE cache_fill (id INT)",
             "INSERT INTO locked_write (id) VALUES (1)",
             "INSERT INTO cache_fill (id) VALUES (1)",
-        ] {
-            runtime.execute_query(sql).expect(sql);
-        }
-        runtime.result_cache_snapshot();
+        ]);
+        rt.result_cache_snapshot();
         std::thread::sleep(super::RESULT_CACHE_WRITE_QUIET_PERIOD + Duration::from_millis(50));
 
         let (write_paused_tx, write_paused_rx) = mpsc::channel();
         let (resume_write_tx, resume_write_rx) = mpsc::channel();
-        let writer = runtime.clone();
         let (writer_done_tx, writer_done_rx) = mpsc::channel();
+        let writer = rt.clone();
         let writer_thread = std::thread::spawn(move || {
             let store = writer.db().store();
             let _publication = store.vault_publication_lock.lock();
-            write_paused_tx
-                .send(store.vault_publication_lock.is_owned_by_current_thread())
-                .expect("report paused writer");
-            resume_write_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("resume writer");
+            write_paused_tx.send(store.vault_publication_lock.is_owned_by_current_thread()).unwrap();
+            resume_write_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             writer.invalidate_result_cache_for_table("locked_write");
-            writer_done_tx.send(()).expect("report writer result");
+            writer_done_tx.send(()).unwrap();
         });
-        assert!(
-            write_paused_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("writer did not reach invalidation"),
-            "write invalidation must still own the durable publication fence"
-        );
+        assert!(write_paused_rx.recv_timeout(Duration::from_secs(5)).unwrap());
 
-        let cache_filler = runtime.clone();
         let (cache_done_tx, cache_done_rx) = mpsc::channel();
+        let cache_filler = rt.clone();
         let cache_thread = std::thread::spawn(move || {
-            let result = cache_filler.execute_query("SELECT id FROM cache_fill ORDER BY id");
-            cache_done_tx
-                .send(result)
-                .expect("report cache publication result");
+            cache_done_tx.send(cache_filler.execute_query("SELECT id FROM cache_fill ORDER BY id")).unwrap();
         });
-
-        // Before the fix, a result-cache fill takes the promotion gate and then
-        // waits for the durable publication fence. Resuming the writer makes it
-        // wait for that same promotion gate and closes the AB/BA cycle. With the
-        // canonical order, the fill waits for the durable fence without holding
-        // the promotion gate, so the writer can always finish.
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if runtime.inner.result_blob_promotion.try_lock().is_none() {
-                break;
-            }
+        while Instant::now() < deadline && rt.inner.result_blob_promotion.try_lock().is_some() {
             std::thread::sleep(Duration::from_millis(10));
         }
-        resume_write_tx.send(()).expect("resume writer");
-
+        resume_write_tx.send(()).unwrap();
         let writer_result = writer_done_rx.recv_timeout(Duration::from_secs(3));
         let cache_result = cache_done_rx.recv_timeout(Duration::from_secs(3));
-        assert!(
-            writer_result.is_ok() && cache_result.is_ok(),
-            "durable cache publication deadlocked with write invalidation"
-        );
-        writer_result.unwrap();
+        assert!(writer_result.is_ok() && cache_result.is_ok(), "deadlock between fill and invalidation");
         cache_result.unwrap().expect("cache publication result");
-        writer_thread.join().expect("writer thread");
-        cache_thread.join().expect("cache thread");
+        writer_thread.join().unwrap();
+        cache_thread.join().unwrap();
     }
 
     #[test]
     fn published_write_cannot_return_an_old_in_memory_result() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(
-            directory.path().join("live-gap.rdb"),
-        ))
-        .expect("runtime");
-        for sql in [
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("live-gap.rdb")))
+            .expect("runtime");
+        exec_all(&rt, &[
             "CREATE TABLE live_gap (id INT)",
             "INSERT INTO live_gap (id) VALUES (1)",
             "SELECT id FROM live_gap ORDER BY id",
-        ] {
-            runtime.execute_query(sql).expect("prepare cache");
-        }
+        ]);
         let (published_tx, published_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         let resume_rx = Arc::new(parking_lot::Mutex::new(resume_rx));
-        *runtime.index_store_ref().mutation_hook.lock() =
-            Some(Arc::new(move |collection, phase| {
-                if collection == "live_gap"
-                    && phase == super::super::index_store::MutationTestPhase::StoragePublished
-                {
-                    published_tx.send(()).expect("report publication");
-                    resume_rx
-                        .lock()
-                        .recv_timeout(Duration::from_secs(10))
-                        .expect("resume writer");
-                }
-            }));
-        let writer = runtime.clone();
-        let writer_thread = std::thread::spawn(move || {
-            writer.execute_query("INSERT INTO live_gap (id) VALUES (2)")
-        });
-        published_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("storage publication");
-        let reader = runtime.clone();
+        *rt.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |collection, phase| {
+            if collection == "live_gap"
+                && phase == super::super::index_store::MutationTestPhase::StoragePublished
+            {
+                published_tx.send(()).unwrap();
+                resume_rx.lock().recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        }));
+        let writer = rt.clone();
+        let writer_thread = std::thread::spawn(move || writer.execute_query("INSERT INTO live_gap (id) VALUES (2)"));
+        published_rx.recv_timeout(Duration::from_secs(10)).expect("storage publication");
+        let reader = rt.clone();
         let (read_tx, read_rx) = mpsc::channel();
         let reader_thread = std::thread::spawn(move || {
             let rows = reader
                 .execute_query("SELECT id FROM live_gap ORDER BY id")
-                .expect("read during publication")
+                .expect("read")
                 .result
                 .records
                 .len();
-            read_tx.send(rows).expect("report rows");
+            read_tx.send(rows).unwrap();
         });
         let early = read_rx.recv_timeout(Duration::from_secs(2));
-        resume_tx.send(()).expect("resume writer");
-        writer_thread.join().expect("writer thread").expect("write");
+        resume_tx.send(()).unwrap();
+        writer_thread.join().unwrap().expect("write");
         let rows = match early {
             Ok(rows) => rows,
-            Err(mpsc::RecvTimeoutError::Timeout) => read_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("reader finished"),
+            Err(mpsc::RecvTimeoutError::Timeout) => read_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
             Err(error) => panic!("reader failed: {error}"),
         };
-        reader_thread.join().expect("reader thread");
-        assert_eq!(
-            rows, 2,
-            "old cached result was returned after storage publication"
-        );
+        reader_thread.join().unwrap();
+        assert_eq!(rows, 2, "old cached result was returned after storage publication");
     }
 
     #[test]
     fn unrelated_pending_write_keeps_a_cached_read_available() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(
-            directory.path().join("pending-unrelated.rdb"),
-        ))
-        .expect("runtime");
-        for sql in [
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("pending-unrelated.rdb")))
+            .expect("runtime");
+        exec_all(&rt, &[
             "CREATE TABLE cached_items (id INT)",
             "CREATE TABLE unrelated_items (id INT)",
             "INSERT INTO cached_items (id) VALUES (1)",
             "INSERT INTO unrelated_items (id) VALUES (1)",
             "SELECT id FROM cached_items ORDER BY id",
             "SELECT id FROM cached_items ORDER BY id",
-        ] {
-            runtime.execute_query(sql).expect(sql);
-        }
-        let before = runtime.result_cache_metrics();
-        runtime
-            .execute_query("SELECT id FROM cached_items ORDER BY id")
-            .expect("warm hit");
-        assert_eq!(runtime.result_cache_metrics().0 - before.0, 1);
+        ]);
+        let before = rt.result_cache_metrics();
+        rt.execute_query("SELECT id FROM cached_items ORDER BY id").expect("warm hit");
+        assert_eq!(rt.result_cache_metrics().0 - before.0, 1);
+
         let (pending_tx, pending_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         let resume_rx = Arc::new(parking_lot::Mutex::new(resume_rx));
-        runtime
-            .db()
-            .store()
-            .set_result_cache_pending_hook(Some(Arc::new(move || {
-                pending_tx.send(()).expect("report pending");
-                resume_rx
-                    .lock()
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("resume");
-            })));
-        let writer = runtime.clone();
+        rt.db().store().set_result_cache_pending_hook(Some(Arc::new(move || {
+            pending_tx.send(()).unwrap();
+            resume_rx.lock().recv_timeout(Duration::from_secs(10)).unwrap();
+        })));
+        let writer = rt.clone();
         let writer_thread = std::thread::spawn(move || {
             writer.execute_query("UPDATE unrelated_items SET id = 2 WHERE id = 1")
         });
-        pending_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("publication pending");
-        let before = runtime.result_cache_metrics();
-        let reader = runtime.clone();
+        pending_rx.recv_timeout(Duration::from_secs(10)).expect("publication pending");
+        let before = rt.result_cache_metrics();
+        let reader = rt.clone();
         let (read_tx, read_rx) = mpsc::channel();
         let reader_thread = std::thread::spawn(move || {
-            read_tx
-                .send(reader.execute_query("SELECT id FROM cached_items ORDER BY id"))
-                .unwrap();
+            read_tx.send(reader.execute_query("SELECT id FROM cached_items ORDER BY id")).unwrap();
         });
         let result = read_rx.recv_timeout(Duration::from_secs(3));
-        runtime.db().store().set_result_cache_pending_hook(None);
-        resume_tx.send(()).expect("resume writer");
+        rt.db().store().set_result_cache_pending_hook(None);
+        resume_tx.send(()).unwrap();
         writer_thread.join().unwrap().expect("write");
         reader_thread.join().unwrap();
-        assert_eq!(
-            result
-                .expect("cached read must not wait")
-                .expect("read")
-                .result
-                .records
-                .len(),
-            1
-        );
-        assert_eq!(
-            runtime.result_cache_metrics().0 - before.0,
-            1,
-            "unrelated pending write must preserve the hit"
-        );
+        assert_eq!(result.expect("no wait").expect("read").result.records.len(), 1);
+        assert_eq!(rt.result_cache_metrics().0 - before.0, 1, "unrelated pending write must preserve the hit");
     }
 
     #[test]
     fn committed_insert_before_cache_invalidation_does_not_recover_stale_result() {
         if let Some(path) = std::env::var_os(CHILD_PATH) {
-            let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path))
-                .expect("open child database");
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("open child db");
             let operation = std::env::var(CHILD_OPERATION).expect("child operation");
             if operation.starts_with("format_crash:") || operation.starts_with("format_seal:") {
-                let store = runtime.db().store();
-                store
+                rt.db()
+                    .store()
                     .insert_auto(
                         "format_data",
                         crate::storage::UnifiedEntity::table_row(
@@ -1423,68 +1268,46 @@ mod crash_tests {
                     std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", point);
                 } else {
                     let point = operation.strip_prefix("format_seal:").unwrap().to_owned();
-                    *runtime.index_store_ref().mutation_hook.lock() = Some(Arc::new(
-                        move |_, phase| {
-                            if phase == super::super::index_store::MutationTestPhase::ResultCacheFormatCheckpointed {
+                    *rt.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |_, phase| {
+                        if phase == super::super::index_store::MutationTestPhase::ResultCacheFormatCheckpointed {
                             if point == "before" {
                                 std::process::exit(86);
                             }
                             std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", &point);
                         }
-                        },
-                    ));
+                    }));
                 }
-                runtime
-                    .execute_query("SELECT * FROM format_data")
-                    .expect("format activation");
+                rt.execute_query("SELECT * FROM format_data").expect("format activation");
                 panic!("format crash point was not reached");
             }
-            for sql in [
+            exec_all(&rt, &[
                 "CREATE TABLE cache_gap (id INT)",
                 "INSERT INTO cache_gap (id) VALUES (1)",
                 "SELECT id FROM cache_gap ORDER BY id",
-            ] {
-                runtime.execute_query(sql).expect("prepare cache");
-            }
+            ]);
             if operation == "format_fence" {
-                assert!(runtime.db().store().result_cache_format_fenced());
+                assert!(rt.db().store().result_cache_format_fenced());
                 std::process::exit(86);
             }
             if operation == "transaction" {
                 let (key, mut old_entry) = {
-                    let cache = runtime.inner.result_blob_entries.read();
+                    let cache = rt.inner.result_blob_entries.read();
                     let (key, entry) = cache.0.iter().next().expect("warm original result");
                     (key.clone(), entry.clone())
                 };
                 super::super::execution_context::set_current_connection_id(901);
-                runtime.execute_query("BEGIN").expect("begin transaction");
-                runtime
-                    .execute_query("INSERT INTO cache_gap (id) VALUES (2)")
-                    .expect("stage insert");
-                let reader = runtime.clone();
+                exec_all(&rt, &["BEGIN", "INSERT INTO cache_gap (id) VALUES (2)"]);
+                let reader = rt.clone();
                 std::thread::spawn(move || {
                     super::super::execution_context::set_current_connection_id(902);
-                    let read = reader
-                        .execute_query("SELECT id FROM cache_gap ORDER BY id")
-                        .expect("cache committed view");
-                    assert_eq!(
-                        read.result.records.len(),
-                        1,
-                        "uncommitted row must not be visible"
-                    );
-                    // Fault-inject an old durable result after transaction DML.
-                    // Normal queries bypass the cache while any xid is active.
+                    let read = reader.execute_query("SELECT id FROM cache_gap ORDER BY id").expect("read");
+                    assert_eq!(read.result.records.len(), 1, "uncommitted row must not be visible");
                     old_entry.data_epoch = reader.db().store().result_cache_epoch().expect("epoch");
-                    let payload =
-                        super::encode_result_cache_payload(&old_entry).expect("encode old result");
+                    let payload = super::encode_result_cache_payload(&old_entry).expect("encode");
                     reader
                         .inner
                         .result_blob_cache
-                        .put(
-                            super::RESULT_CACHE_BLOB_NAMESPACE,
-                            &key,
-                            crate::storage::cache::BlobCachePut::new(payload),
-                        )
+                        .put(super::RESULT_CACHE_BLOB_NAMESPACE, &key, crate::storage::cache::BlobCachePut::new(payload))
                         .expect("persist old result");
                     reader.checkpoint().expect("persist cached result");
                     let hit = reader
@@ -1497,39 +1320,46 @@ mod crash_tests {
                 .join()
                 .expect("pre-commit reader");
             } else {
-                runtime.checkpoint().expect("persist cached result");
+                rt.checkpoint().expect("persist cached result");
             }
             let transaction = operation == "transaction";
-            *runtime.index_store_ref().mutation_hook.lock() = Some(Arc::new(
-                move |collection, phase| {
-                    if (transaction && phase == super::super::index_store::MutationTestPhase::TransactionWalCommitted)
-                        || (!transaction && collection == "cache_gap"
-                            && phase == super::super::index_store::MutationTestPhase::BeforeResultCacheInvalidation)
-                    {
-                        std::process::exit(86);
-                    }
-                },
-            ));
+            *rt.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |collection, phase| {
+                if (transaction && phase == super::super::index_store::MutationTestPhase::TransactionWalCommitted)
+                    || (!transaction
+                        && collection == "cache_gap"
+                        && phase == super::super::index_store::MutationTestPhase::BeforeResultCacheInvalidation)
+                {
+                    std::process::exit(86);
+                }
+            }));
             if operation.starts_with("wal_") {
                 std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", &operation);
             }
             let sql = match operation.as_str() {
-                "insert"
-                | "wal_after_frame_write"
-                | "wal_after_frame_sync"
-                | "wal_after_superblock_write" => "INSERT INTO cache_gap (id) VALUES (2)",
+                "insert" | "wal_after_frame_write" | "wal_after_frame_sync" | "wal_after_superblock_write" => {
+                    "INSERT INTO cache_gap (id) VALUES (2)"
+                }
                 "update" => "UPDATE cache_gap SET id = 2 WHERE id = 1",
                 "delete" => "DELETE FROM cache_gap WHERE id = 1",
                 "transaction" => "COMMIT",
                 _ => panic!("unknown operation"),
             };
-            runtime
-                .execute_query(sql)
-                .expect("hook must terminate before return");
+            rt.execute_query(sql).expect("hook must terminate before return");
             panic!("storage-published hook was not reached");
         }
 
-        let dir = tempfile::tempdir().expect("temporary directory");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let extract_ids = |result: &crate::runtime::RuntimeQueryResult| {
+            result
+                .result
+                .records
+                .iter()
+                .map(|r| match r.get("id") {
+                    Some(reddb_types::Value::Integer(v)) => *v,
+                    other => panic!("expected id, got {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
         for (operation, expected) in [
             ("insert", Some(vec![1, 2])),
             ("update", Some(vec![2])),
@@ -1540,155 +1370,72 @@ mod crash_tests {
             ("wal_after_superblock_write", None),
         ] {
             let path = dir.path().join(format!("cache-gap-{operation}.rdb"));
-            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
-                .args([
-                    "--exact",
-                    "runtime::result_cache_runtime::crash_tests::committed_insert_before_cache_invalidation_does_not_recover_stale_result",
-                    "--nocapture",
-                ])
-                .env(CHILD_PATH, &path)
-                .env(CHILD_OPERATION, operation)
-                .output()
-                .expect("run child");
+            let output = run_crash_child(&path, operation);
             assert_eq!(
                 output.status.code(),
-                Some(if operation.starts_with("wal_") {
-                    173
-                } else {
-                    86
-                }),
+                Some(if operation.starts_with("wal_") { 173 } else { 86 }),
                 "{operation} child did not reach crash hook: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let runtime =
-                RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
-            let before = runtime.result_cache_metrics();
-            let cached = runtime
-                .execute_query("SELECT id FROM cache_gap ORDER BY id")
-                .expect("cached read");
-            let after = runtime.result_cache_metrics();
-            let values = |result: &crate::runtime::RuntimeQueryResult| {
-                result
-                    .result
-                    .records
-                    .iter()
-                    .map(|record| match record.get("id") {
-                        Some(reddb_types::Value::Integer(value)) => *value,
-                        other => panic!("expected id, got {other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-            };
-            runtime
-                .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable cache");
-            let actual = runtime
-                .execute_query("SELECT id FROM cache_gap ORDER BY id")
-                .expect("authoritative read");
-            let actual = values(&actual);
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
+            let before = rt.result_cache_metrics();
+            let cached = rt.execute_query("SELECT id FROM cache_gap ORDER BY id").expect("cached read");
+            let after = rt.result_cache_metrics();
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false").expect("disable cache");
+            let actual = extract_ids(&rt.execute_query("SELECT id FROM cache_gap ORDER BY id").expect("auth read"));
             if let Some(expected) = expected {
                 assert_eq!(actual, expected, "{operation} committed data must survive");
             } else {
-                assert!(
-                    actual == vec![1] || actual == vec![1, 2],
-                    "{operation} recovered a partial write"
-                );
+                assert!(actual == vec![1] || actual == vec![1, 2], "{operation} recovered partial write");
             }
-            assert_eq!(
-                values(&cached),
-                actual,
-                "{operation} recovered a stale result"
-            );
+            assert_eq!(extract_ids(&cached), actual, "{operation} recovered a stale result");
             if actual != vec![1] {
-                assert_eq!(
-                    after.1 - before.1,
-                    1,
-                    "{operation} must reject the old L2 entry"
-                );
+                assert_eq!(after.1 - before.1, 1, "{operation} must reject the old L2 entry");
             }
         }
     }
 
     #[test]
-    fn result_cache_format_fences_both_embedded_superblocks() {
+    fn result_cache_format_fences_superblocks_and_survives_restart_and_crash() {
         use std::io::{Seek, SeekFrom, Write};
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let path = directory.path().join("format-fence.rdb");
-        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
-            .args([
-                "--exact",
-                "runtime::result_cache_runtime::crash_tests::committed_insert_before_cache_invalidation_does_not_recover_stale_result",
-                "--nocapture",
-            ])
-            .env(CHILD_PATH, &path)
-            .env(CHILD_OPERATION, "format_fence")
-            .status()
-            .expect("run child");
-        assert_eq!(status.code(), Some(86));
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Both embedded superblocks fenced at >= V13
+        let path = dir.path().join("format-fence.rdb");
+        assert_eq!(run_crash_child(&path, "format_fence").status.code(), Some(86));
         for index in 0..2 {
-            let copy = directory.path().join(format!("format-fence-{index}.rdb"));
-            std::fs::copy(&path, &copy).expect("copy database");
+            let copy = dir.path().join(format!("format-fence-{index}.rdb"));
+            std::fs::copy(&path, &copy).expect("copy db");
             let mut file = std::fs::OpenOptions::new().write(true).open(&copy).unwrap();
-            file.seek(SeekFrom::Start(
-                index * reddb_file::EMBEDDED_RDB_SUPERBLOCK_SIZE + 64,
-            ))
-            .unwrap();
+            file.seek(SeekFrom::Start(index * reddb_file::EMBEDDED_RDB_SUPERBLOCK_SIZE + 64)).unwrap();
             file.write_all(&[0xff]).unwrap();
             file.sync_all().unwrap();
             drop(file);
             let open = crate::storage::EmbeddedRdbArtifact::open(&copy).expect("other superblock");
-            let snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&open)
-                .unwrap()
-                .unwrap();
-            assert!(
-                reddb_file::decode_native_store_header(&snapshot).unwrap()
-                    >= reddb_file::STORE_VERSION_V13
-            );
+            let snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&open).unwrap().unwrap();
+            assert!(reddb_file::decode_native_store_header(&snapshot).unwrap() >= reddb_file::STORE_VERSION_V13);
         }
-    }
 
-    #[test]
-    fn result_cache_format_fence_and_warm_result_survive_restart() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let path = directory.path().join("warm-fenced.rdb");
+        // Warm fenced result survives restart
+        let warm_path = dir.path().join("warm-fenced.rdb");
         {
-            let runtime =
-                RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
-            for sql in [
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&warm_path)).expect("runtime");
+            exec_all(&rt, &[
                 "CREATE TABLE warm_fence (id INT)",
                 "INSERT INTO warm_fence (id) VALUES (1)",
                 "SELECT id FROM warm_fence ORDER BY id",
-            ] {
-                runtime.execute_query(sql).expect(sql);
-            }
-            assert!(runtime.db().store().result_cache_format_fenced());
-            runtime.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
-            runtime.promote_volatile_result_cache_entry();
+            ]);
+            assert!(rt.db().store().result_cache_format_fenced());
+            rt.inner.result_blob_entries.write().5 = Some(Instant::now());
+            rt.promote_volatile_result_cache_entry();
         }
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
-        assert!(
-            runtime.db().store().result_cache_format_fenced(),
-            "durable fence must load before the first query"
-        );
-        let before = runtime.result_cache_metrics();
-        assert_eq!(
-            runtime
-                .execute_query("SELECT id FROM warm_fence ORDER BY id")
-                .expect("read")
-                .result
-                .records
-                .len(),
-            1
-        );
-        assert_eq!(
-            runtime.result_cache_metrics().0 - before.0,
-            1,
-            "valid result must recover warm"
-        );
-    }
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&warm_path)).expect("reopen");
+        assert!(rt.db().store().result_cache_format_fenced());
+        let before = rt.result_cache_metrics();
+        assert_eq!(rt.execute_query("SELECT id FROM warm_fence ORDER BY id").expect("read").result.records.len(), 1);
+        assert_eq!(rt.result_cache_metrics().0 - before.0, 1, "valid result must recover warm");
 
-    #[test]
-    fn result_cache_format_checkpoint_survives_interrupted_publication() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        // Format checkpoint survives every interrupted publication crash point
         for (operation, expected_status) in [
             ("format_crash:snapshot_after_image_write", 173),
             ("format_crash:snapshot_after_image_sync", 173),
@@ -1700,34 +1447,12 @@ mod crash_tests {
             ("format_seal:wal_after_frame_sync", 173),
             ("format_seal:wal_after_superblock_write", 173),
         ] {
-            let path = directory
-                .path()
-                .join(format!("{}.rdb", operation.replace(':', "-")));
-            let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
-                .args([
-                    "--exact",
-                    "runtime::result_cache_runtime::crash_tests::committed_insert_before_cache_invalidation_does_not_recover_stale_result",
-                    "--nocapture",
-                ])
-                .env(CHILD_PATH, &path)
-                .env(CHILD_OPERATION, operation)
-                .status().expect("run child");
-            assert_eq!(status.code(), Some(expected_status), "crash at {operation}");
-            let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-                .expect("recover database");
-            assert_eq!(
-                runtime
-                    .db()
-                    .store()
-                    .get_collection("format_data")
-                    .expect("recovered table")
-                    .count(),
-                1
-            );
-            runtime
-                .execute_query("SELECT * FROM format_data")
-                .expect("activate format after recovery");
-            assert!(runtime.db().store().result_cache_format_fenced());
+            let p = dir.path().join(format!("{}.rdb", operation.replace(':', "-")));
+            assert_eq!(run_crash_child(&p, operation).status.code(), Some(expected_status), "crash at {operation}");
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&p)).expect("recover db");
+            assert_eq!(rt.db().store().get_collection("format_data").expect("table").count(), 1);
+            rt.execute_query("SELECT * FROM format_data").expect("activate format after recovery");
+            assert!(rt.db().store().result_cache_format_fenced());
         }
     }
 }

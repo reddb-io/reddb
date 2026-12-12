@@ -1,7 +1,9 @@
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::sync::Mutex;
+#[path = "support/control_events.rs"]
+mod control_events_support;
 
+use std::borrow::Cow;
+
+use control_events_support::{CapturingLedger, FailingLedger};
 use reddb_server::auth::policies::{
     ActionPattern, Effect, EvalContext, Policy, ResourcePattern, Statement,
 };
@@ -12,56 +14,8 @@ use reddb_server::auth::registry::{
 use reddb_server::auth::store::{AuthStore, PolicyMutationControl, PrincipalRef};
 use reddb_server::auth::{AuthConfig, UserId};
 use reddb_server::runtime::control_events::{
-    ActorRef, ControlEvent, ControlEventCtx, ControlEventError, ControlEventLedger, EventId,
-    EventKind, Outcome,
+    ActorRef, ControlEventConfig, ControlEventCtx, ControlEventLedger, EventKind, Outcome,
 };
-
-#[derive(Debug, Clone)]
-struct CapturedEvent {
-    kind: EventKind,
-    outcome: Outcome,
-    action: String,
-    resource: Option<String>,
-    reason: Option<String>,
-    matched_policy_id: Option<String>,
-    fields: HashMap<String, reddb_server::runtime::control_events::Sensitivity>,
-}
-
-#[derive(Default)]
-struct CapturingLedger {
-    events: Mutex<Vec<CapturedEvent>>,
-}
-
-impl ControlEventLedger for CapturingLedger {
-    fn emit(
-        &self,
-        _ctx: &ControlEventCtx<'_>,
-        event: ControlEvent,
-    ) -> Result<EventId, ControlEventError> {
-        self.events.lock().unwrap().push(CapturedEvent {
-            kind: event.kind,
-            outcome: event.outcome,
-            action: event.action.to_string(),
-            resource: event.resource,
-            reason: event.reason,
-            matched_policy_id: event.matched_policy_id,
-            fields: event.fields,
-        });
-        Ok(EventId("test-event".to_string()))
-    }
-}
-
-struct FailingLedger;
-
-impl ControlEventLedger for FailingLedger {
-    fn emit(
-        &self,
-        _ctx: &ControlEventCtx<'_>,
-        _event: ControlEvent,
-    ) -> Result<EventId, ControlEventError> {
-        Err(ControlEventError::Persistence("ledger down".to_string()))
-    }
-}
 
 fn allow_policy(id: &str, action: &str, resource_kind: &str, resource_name: &str) -> Policy {
     Policy {
@@ -83,20 +37,104 @@ fn allow_policy(id: &str, action: &str, resource_kind: &str, resource_name: &str
     }
 }
 
-fn control<'a>(
-    ctx: &'a ControlEventCtx<'a>,
-    ledger: &'a dyn ControlEventLedger,
-    registry: &'a ConfigRegistry,
-    actor: &'a UserId,
-    eval_ctx: &'a EvalContext,
-) -> PolicyMutationControl<'a> {
-    PolicyMutationControl {
-        ctx,
-        ledger,
-        config: Default::default(),
-        registry: Some(registry),
-        actor,
-        eval_ctx,
+fn actor_ctx<'a>(actor: &'a UserId) -> ControlEventCtx<'a> {
+    ControlEventCtx {
+        actor: ActorRef::User(actor),
+        scope: None,
+        request_id: Some(Cow::Borrowed("test-request")),
+        trace_id: None,
+    }
+}
+
+struct PolicyEnv {
+    store: AuthStore,
+    registry: ConfigRegistry,
+    ledger: CapturingLedger,
+    actor: UserId,
+    eval_ctx: EvalContext,
+}
+
+impl PolicyEnv {
+    fn new(actor: &str) -> Self {
+        Self {
+            store: AuthStore::new(AuthConfig::default()),
+            registry: ConfigRegistry::new(),
+            ledger: CapturingLedger::default(),
+            actor: UserId::platform(actor),
+            eval_ctx: EvalContext::default(),
+        }
+    }
+
+    fn seed(&self, id: &str) {
+        self.store
+            .put_policy(allow_policy(id, "select", "table", "orders"))
+            .unwrap();
+    }
+
+    fn register_managed(&self, policy_id: &str) {
+        let seeder = UserId::platform("seeder");
+        self.store
+            .put_policy(allow_policy(
+                "p-registry-register",
+                "red.registry:register",
+                "registry",
+                policy_id,
+            ))
+            .expect("registry allow policy");
+        self.store
+            .attach_policy(PrincipalRef::User(seeder.clone()), "p-registry-register")
+            .expect("attach registry allow policy");
+        let ctx = EvalContext {
+            principal_is_admin_role: true,
+            principal_is_platform_scoped: true,
+            ..EvalContext::default()
+        };
+        self.registry
+            .register(
+                &self.store,
+                &seeder,
+                &ctx,
+                ConfigRegistryDraft {
+                    id: policy_id.to_string(),
+                    resource_type: reddb_server::auth::managed_policy::RESOURCE_TYPE_POLICY
+                        .to_string(),
+                    schema: "iam-policy-v1".to_string(),
+                    mutability: Mutability::MutableViaGovernance,
+                    sensitivity: RegistrySensitivity::Internal,
+                    managed: true,
+                    required_action: "policy:put".to_string(),
+                    required_resource: format!("policy:{policy_id}"),
+                    evidence_requirement: EvidenceRequirement::Metadata,
+                },
+                1_000,
+            )
+            .expect("managed policy registry entry");
+    }
+
+    fn with_control<R>(&self, f: impl FnOnce(&PolicyMutationControl<'_>) -> R) -> R {
+        let ctx = actor_ctx(&self.actor);
+        let ctrl = PolicyMutationControl {
+            ctx: &ctx,
+            ledger: &self.ledger,
+            config: Default::default(),
+            registry: Some(&self.registry),
+            actor: &self.actor,
+            eval_ctx: &self.eval_ctx,
+        };
+        f(&ctrl)
+    }
+
+    fn assert_last(&self, kind: EventKind, outcome: Outcome, action: &str, policy_id: &str) {
+        let guard = self.ledger.events.lock().unwrap();
+        let (_, event) = guard.last().unwrap();
+        assert_eq!(
+            (event.kind, event.outcome, event.action.as_ref()),
+            (kind, outcome, action)
+        );
+        assert_eq!(
+            event.resource.as_deref(),
+            Some(format!("policy:{policy_id}").as_str())
+        );
     }
 }
 
@@ -110,7 +148,7 @@ fn compliance_control<'a>(
     PolicyMutationControl {
         ctx,
         ledger,
-        config: reddb_server::runtime::control_events::ControlEventConfig {
+        config: ControlEventConfig {
             compliance_mode: true,
         },
         registry: Some(registry),
@@ -119,138 +157,60 @@ fn compliance_control<'a>(
     }
 }
 
-fn actor_ctx<'a>(actor: &'a UserId) -> ControlEventCtx<'a> {
-    ControlEventCtx {
-        actor: ActorRef::User(actor),
-        scope: None,
-        request_id: Some(Cow::Borrowed("test-request")),
-        trace_id: None,
-    }
-}
-
-fn register_managed_policy(registry: &ConfigRegistry, store: &AuthStore, policy_id: &str) {
-    let seeder = UserId::platform("seeder");
-    store
-        .put_policy(allow_policy(
-            "p-registry-register",
-            "red.registry:register",
-            "registry",
-            policy_id,
-        ))
-        .expect("registry allow policy");
-    store
-        .attach_policy(PrincipalRef::User(seeder.clone()), "p-registry-register")
-        .expect("attach registry allow policy");
-    let mut ctx = EvalContext::default();
-    ctx.principal_is_admin_role = true;
-    ctx.principal_is_platform_scoped = true;
-    registry
-        .register(
-            store,
-            &seeder,
-            &ctx,
-            ConfigRegistryDraft {
-                id: policy_id.to_string(),
-                resource_type: reddb_server::auth::managed_policy::RESOURCE_TYPE_POLICY.to_string(),
-                schema: "iam-policy-v1".to_string(),
-                mutability: Mutability::MutableViaGovernance,
-                sensitivity: RegistrySensitivity::Internal,
-                managed: true,
-                required_action: "policy:put".to_string(),
-                required_resource: format!("policy:{policy_id}"),
-                evidence_requirement: EvidenceRequirement::Metadata,
-            },
-            1_000,
-        )
-        .expect("managed policy registry entry");
-}
-
-fn ordinary_eval_ctx() -> EvalContext {
-    EvalContext::default()
-}
-
-fn last_event(ledger: &CapturingLedger) -> CapturedEvent {
-    ledger.events.lock().unwrap().last().unwrap().clone()
-}
-
-fn assert_event(
-    event: &CapturedEvent,
-    kind: EventKind,
-    outcome: Outcome,
-    action: &str,
-    policy_id: &str,
-) {
-    assert_eq!(event.kind, kind);
-    assert_eq!(event.outcome, outcome);
-    assert_eq!(event.action, action);
-    assert_eq!(
-        event.resource.as_deref(),
-        Some(format!("policy:{policy_id}").as_str())
-    );
-}
-
 #[test]
 fn create_policy_allowed_emits_control_event() {
-    let store = AuthStore::new(AuthConfig::default());
-    let registry = ConfigRegistry::new();
-    let ledger = CapturingLedger::default();
-    let actor = UserId::platform("operator");
-    let event_ctx = actor_ctx(&actor);
-    let eval_ctx = EvalContext::default();
-    let policy = allow_policy("p-read", "select", "table", "orders");
-
-    store
-        .put_policy_with_control_events(
-            policy,
-            &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
-        )
-        .expect("policy create succeeds");
-
-    assert!(store.get_policy("p-read").is_some());
-    let events = ledger.events.lock().unwrap();
-    assert_eq!(events.len(), 1);
-    let event = &events[0];
-    assert_eq!(event.kind, EventKind::PolicyCreate);
-    assert_eq!(event.outcome, Outcome::Allowed);
-    assert_eq!(event.action, "policy:put");
-    assert_eq!(event.resource.as_deref(), Some("policy:p-read"));
-    assert_eq!(event.reason, None);
-    assert_eq!(event.matched_policy_id, None);
-    assert!(event.fields.contains_key("policy_id"));
-    assert!(event.fields.contains_key("effect"));
-    assert!(event.fields.contains_key("action"));
-    assert!(event.fields.contains_key("resource"));
+    let env = PolicyEnv::new("operator");
+    env.with_control(|c| {
+        env.store
+            .put_policy_with_control_events(allow_policy("p-read", "select", "table", "orders"), c)
+    })
+    .expect("policy create succeeds");
+    assert!(env.store.get_policy("p-read").is_some());
+    let guard = env.ledger.events.lock().unwrap();
+    assert_eq!(guard.len(), 1);
+    let (_, event) = &guard[0];
+    assert_eq!(
+        (event.kind, event.outcome, event.action.as_ref()),
+        (EventKind::PolicyCreate, Outcome::Allowed, "policy:put")
+    );
+    assert_eq!(
+        (
+            event.resource.as_deref(),
+            &event.reason,
+            &event.matched_policy_id
+        ),
+        (Some("policy:p-read"), &None, &None)
+    );
+    for key in ["policy_id", "effect", "action", "resource"] {
+        assert!(event.fields.contains_key(key), "missing field {key}");
+    }
 }
 
 #[test]
 fn create_policy_denied_emits_control_event() {
-    let store = AuthStore::new(AuthConfig::default());
-    let registry = ConfigRegistry::new();
-    register_managed_policy(&registry, &store, "p-managed");
-    let ledger = CapturingLedger::default();
-    let actor = UserId::platform("ordinary");
-    let event_ctx = actor_ctx(&actor);
-    let eval_ctx = ordinary_eval_ctx();
-
-    let err = store
-        .put_policy_with_control_events(
-            allow_policy("p-managed", "select", "table", "orders"),
-            &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
-        )
+    let env = PolicyEnv::new("ordinary");
+    env.register_managed("p-managed");
+    let err = env
+        .with_control(|c| {
+            env.store.put_policy_with_control_events(
+                allow_policy("p-managed", "select", "table", "orders"),
+                c,
+            )
+        })
         .expect_err("managed create is denied");
-
     assert!(err.to_string().contains("managed policy mutation blocked"));
-    assert!(store.get_policy("p-managed").is_none());
-    let event = last_event(&ledger);
-    assert_event(
-        &event,
+    assert!(env.store.get_policy("p-managed").is_none());
+    env.assert_last(
         EventKind::PolicyCreate,
         Outcome::Denied,
         "policy:put",
         "p-managed",
     );
+    let guard = env.ledger.events.lock().unwrap();
+    let (_, event) = guard.last().unwrap();
     assert!(event
         .reason
+        .as_deref()
         .unwrap()
         .contains("required IAM permission was denied"));
     assert_eq!(event.matched_policy_id.as_deref(), Some("p-managed"));
@@ -258,24 +218,17 @@ fn create_policy_denied_emits_control_event() {
 
 #[test]
 fn create_policy_error_emits_control_event() {
-    let store = AuthStore::new(AuthConfig::default());
-    let registry = ConfigRegistry::new();
-    let ledger = CapturingLedger::default();
-    let actor = UserId::platform("operator");
-    let event_ctx = actor_ctx(&actor);
-    let eval_ctx = ordinary_eval_ctx();
-
-    let err = store
-        .put_policy_with_control_events(
-            allow_policy("_grant_reserved", "select", "table", "orders"),
-            &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
-        )
+    let env = PolicyEnv::new("operator");
+    let err = env
+        .with_control(|c| {
+            env.store.put_policy_with_control_events(
+                allow_policy("_grant_reserved", "select", "table", "orders"),
+                c,
+            )
+        })
         .expect_err("reserved policy id is rejected");
-
     assert!(err.to_string().contains("reserved"));
-    let event = last_event(&ledger);
-    assert_event(
-        &event,
+    env.assert_last(
         EventKind::PolicyCreate,
         Outcome::Error,
         "policy:put",
@@ -285,26 +238,14 @@ fn create_policy_error_emits_control_event() {
 
 #[test]
 fn update_policy_allowed_emits_control_event() {
-    let store = AuthStore::new(AuthConfig::default());
-    store
-        .put_policy(allow_policy("p-read", "select", "table", "orders"))
-        .unwrap();
-    let registry = ConfigRegistry::new();
-    let ledger = CapturingLedger::default();
-    let actor = UserId::platform("operator");
-    let event_ctx = actor_ctx(&actor);
-    let eval_ctx = ordinary_eval_ctx();
-
-    store
-        .put_policy_with_control_events(
-            allow_policy("p-read", "insert", "table", "orders"),
-            &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
-        )
-        .expect("policy update succeeds");
-
-    let event = last_event(&ledger);
-    assert_event(
-        &event,
+    let env = PolicyEnv::new("operator");
+    env.seed("p-read");
+    env.with_control(|c| {
+        env.store
+            .put_policy_with_control_events(allow_policy("p-read", "insert", "table", "orders"), c)
+    })
+    .expect("policy update succeeds");
+    env.assert_last(
         EventKind::PolicyUpdate,
         Outcome::Allowed,
         "policy:put",
@@ -314,27 +255,17 @@ fn update_policy_allowed_emits_control_event() {
 
 #[test]
 fn update_policy_denied_emits_control_event() {
-    let store = AuthStore::new(AuthConfig::default());
-    store
-        .put_policy(allow_policy("p-managed", "select", "table", "orders"))
-        .unwrap();
-    let registry = ConfigRegistry::new();
-    register_managed_policy(&registry, &store, "p-managed");
-    let ledger = CapturingLedger::default();
-    let actor = UserId::platform("ordinary");
-    let event_ctx = actor_ctx(&actor);
-    let eval_ctx = ordinary_eval_ctx();
-
-    store
-        .put_policy_with_control_events(
+    let env = PolicyEnv::new("ordinary");
+    env.seed("p-managed");
+    env.register_managed("p-managed");
+    env.with_control(|c| {
+        env.store.put_policy_with_control_events(
             allow_policy("p-managed", "insert", "table", "orders"),
-            &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
+            c,
         )
-        .expect_err("managed update is denied");
-
-    let event = last_event(&ledger);
-    assert_event(
-        &event,
+    })
+    .expect_err("managed update is denied");
+    env.assert_last(
         EventKind::PolicyUpdate,
         Outcome::Denied,
         "policy:put",
@@ -344,26 +275,16 @@ fn update_policy_denied_emits_control_event() {
 
 #[test]
 fn update_policy_error_emits_control_event() {
-    let store = AuthStore::new(AuthConfig::default());
-    store
-        .put_policy(allow_policy("p-read", "select", "table", "orders"))
-        .unwrap();
-    let registry = ConfigRegistry::new();
-    let ledger = CapturingLedger::default();
-    let actor = UserId::platform("operator");
-    let event_ctx = actor_ctx(&actor);
-    let eval_ctx = ordinary_eval_ctx();
-
-    store
-        .put_policy_with_control_events(
+    let env = PolicyEnv::new("operator");
+    env.seed("p-read");
+    env.with_control(|c| {
+        env.store.put_policy_with_control_events(
             allow_policy("p-read", "not-an-action", "table", "orders"),
-            &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
+            c,
         )
-        .expect_err("invalid policy update is rejected");
-
-    let event = last_event(&ledger);
-    assert_event(
-        &event,
+    })
+    .expect_err("invalid policy update is rejected");
+    env.assert_last(
         EventKind::PolicyUpdate,
         Outcome::Error,
         "policy:put",
@@ -373,27 +294,12 @@ fn update_policy_error_emits_control_event() {
 
 #[test]
 fn delete_policy_allowed_emits_control_event() {
-    let store = AuthStore::new(AuthConfig::default());
-    store
-        .put_policy(allow_policy("p-read", "select", "table", "orders"))
-        .unwrap();
-    let registry = ConfigRegistry::new();
-    let ledger = CapturingLedger::default();
-    let actor = UserId::platform("operator");
-    let event_ctx = actor_ctx(&actor);
-    let eval_ctx = ordinary_eval_ctx();
-
-    store
-        .delete_policy_with_control_events(
-            "p-read",
-            &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
-        )
+    let env = PolicyEnv::new("operator");
+    env.seed("p-read");
+    env.with_control(|c| env.store.delete_policy_with_control_events("p-read", c))
         .expect("policy delete succeeds");
-
-    assert!(store.get_policy("p-read").is_none());
-    let event = last_event(&ledger);
-    assert_event(
-        &event,
+    assert!(env.store.get_policy("p-read").is_none());
+    env.assert_last(
         EventKind::PolicyDelete,
         Outcome::Allowed,
         "policy:drop",
@@ -403,28 +309,13 @@ fn delete_policy_allowed_emits_control_event() {
 
 #[test]
 fn delete_policy_denied_emits_control_event() {
-    let store = AuthStore::new(AuthConfig::default());
-    store
-        .put_policy(allow_policy("p-managed", "select", "table", "orders"))
-        .unwrap();
-    let registry = ConfigRegistry::new();
-    register_managed_policy(&registry, &store, "p-managed");
-    let ledger = CapturingLedger::default();
-    let actor = UserId::platform("ordinary");
-    let event_ctx = actor_ctx(&actor);
-    let eval_ctx = ordinary_eval_ctx();
-
-    store
-        .delete_policy_with_control_events(
-            "p-managed",
-            &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
-        )
+    let env = PolicyEnv::new("ordinary");
+    env.seed("p-managed");
+    env.register_managed("p-managed");
+    env.with_control(|c| env.store.delete_policy_with_control_events("p-managed", c))
         .expect_err("managed delete is denied");
-
-    assert!(store.get_policy("p-managed").is_some());
-    let event = last_event(&ledger);
-    assert_event(
-        &event,
+    assert!(env.store.get_policy("p-managed").is_some());
+    env.assert_last(
         EventKind::PolicyDelete,
         Outcome::Denied,
         "policy:drop",
@@ -434,23 +325,10 @@ fn delete_policy_denied_emits_control_event() {
 
 #[test]
 fn delete_policy_error_emits_control_event() {
-    let store = AuthStore::new(AuthConfig::default());
-    let registry = ConfigRegistry::new();
-    let ledger = CapturingLedger::default();
-    let actor = UserId::platform("operator");
-    let event_ctx = actor_ctx(&actor);
-    let eval_ctx = ordinary_eval_ctx();
-
-    store
-        .delete_policy_with_control_events(
-            "missing",
-            &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
-        )
+    let env = PolicyEnv::new("operator");
+    env.with_control(|c| env.store.delete_policy_with_control_events("missing", c))
         .expect_err("missing policy delete is rejected");
-
-    let event = last_event(&ledger);
-    assert_event(
-        &event,
+    env.assert_last(
         EventKind::PolicyDelete,
         Outcome::Error,
         "policy:drop",
@@ -460,29 +338,16 @@ fn delete_policy_error_emits_control_event() {
 
 #[test]
 fn attach_policy_allowed_emits_control_event() {
-    let store = AuthStore::new(AuthConfig::default());
-    store
-        .put_policy(allow_policy("p-read", "select", "table", "orders"))
-        .unwrap();
-    let registry = ConfigRegistry::new();
-    let ledger = CapturingLedger::default();
-    let actor = UserId::platform("operator");
-    let event_ctx = actor_ctx(&actor);
-    let eval_ctx = ordinary_eval_ctx();
+    let env = PolicyEnv::new("operator");
+    env.seed("p-read");
     let target = UserId::platform("alice");
-
-    store
-        .attach_policy_with_control_events(
-            PrincipalRef::User(target.clone()),
-            "p-read",
-            &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
-        )
-        .expect("policy attach succeeds");
-
-    assert_eq!(store.effective_policies(&target).len(), 1);
-    let event = last_event(&ledger);
-    assert_event(
-        &event,
+    env.with_control(|c| {
+        env.store
+            .attach_policy_with_control_events(PrincipalRef::User(target.clone()), "p-read", c)
+    })
+    .expect("policy attach succeeds");
+    assert_eq!(env.store.effective_policies(&target).len(), 1);
+    env.assert_last(
         EventKind::PolicyAttach,
         Outcome::Allowed,
         "policy:attach",
@@ -492,28 +357,18 @@ fn attach_policy_allowed_emits_control_event() {
 
 #[test]
 fn attach_policy_denied_emits_control_event() {
-    let store = AuthStore::new(AuthConfig::default());
-    store
-        .put_policy(allow_policy("p-managed", "select", "table", "orders"))
-        .unwrap();
-    let registry = ConfigRegistry::new();
-    register_managed_policy(&registry, &store, "p-managed");
-    let ledger = CapturingLedger::default();
-    let actor = UserId::platform("ordinary");
-    let event_ctx = actor_ctx(&actor);
-    let eval_ctx = ordinary_eval_ctx();
-
-    store
-        .attach_policy_with_control_events(
+    let env = PolicyEnv::new("ordinary");
+    env.seed("p-managed");
+    env.register_managed("p-managed");
+    env.with_control(|c| {
+        env.store.attach_policy_with_control_events(
             PrincipalRef::User(UserId::platform("alice")),
             "p-managed",
-            &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
+            c,
         )
-        .expect_err("managed attach is denied");
-
-    let event = last_event(&ledger);
-    assert_event(
-        &event,
+    })
+    .expect_err("managed attach is denied");
+    env.assert_last(
         EventKind::PolicyAttach,
         Outcome::Denied,
         "policy:attach",
@@ -523,24 +378,16 @@ fn attach_policy_denied_emits_control_event() {
 
 #[test]
 fn attach_policy_error_emits_control_event() {
-    let store = AuthStore::new(AuthConfig::default());
-    let registry = ConfigRegistry::new();
-    let ledger = CapturingLedger::default();
-    let actor = UserId::platform("operator");
-    let event_ctx = actor_ctx(&actor);
-    let eval_ctx = ordinary_eval_ctx();
-
-    store
-        .attach_policy_with_control_events(
+    let env = PolicyEnv::new("operator");
+    env.with_control(|c| {
+        env.store.attach_policy_with_control_events(
             PrincipalRef::User(UserId::platform("alice")),
             "missing",
-            &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
+            c,
         )
-        .expect_err("missing policy attach is rejected");
-
-    let event = last_event(&ledger);
-    assert_event(
-        &event,
+    })
+    .expect_err("missing policy attach is rejected");
+    env.assert_last(
         EventKind::PolicyAttach,
         Outcome::Error,
         "policy:attach",
@@ -550,32 +397,19 @@ fn attach_policy_error_emits_control_event() {
 
 #[test]
 fn detach_policy_allowed_emits_control_event() {
-    let store = AuthStore::new(AuthConfig::default());
+    let env = PolicyEnv::new("operator");
     let target = UserId::platform("alice");
-    store
-        .put_policy(allow_policy("p-read", "select", "table", "orders"))
-        .unwrap();
-    store
+    env.seed("p-read");
+    env.store
         .attach_policy(PrincipalRef::User(target.clone()), "p-read")
         .unwrap();
-    let registry = ConfigRegistry::new();
-    let ledger = CapturingLedger::default();
-    let actor = UserId::platform("operator");
-    let event_ctx = actor_ctx(&actor);
-    let eval_ctx = ordinary_eval_ctx();
-
-    store
-        .detach_policy_with_control_events(
-            PrincipalRef::User(target.clone()),
-            "p-read",
-            &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
-        )
-        .expect("policy detach succeeds");
-
-    assert!(store.effective_policies(&target).is_empty());
-    let event = last_event(&ledger);
-    assert_event(
-        &event,
+    env.with_control(|c| {
+        env.store
+            .detach_policy_with_control_events(PrincipalRef::User(target.clone()), "p-read", c)
+    })
+    .expect("policy detach succeeds");
+    assert!(env.store.effective_policies(&target).is_empty());
+    env.assert_last(
         EventKind::PolicyDetach,
         Outcome::Allowed,
         "policy:detach",
@@ -585,28 +419,18 @@ fn detach_policy_allowed_emits_control_event() {
 
 #[test]
 fn detach_policy_denied_emits_control_event() {
-    let store = AuthStore::new(AuthConfig::default());
-    store
-        .put_policy(allow_policy("p-managed", "select", "table", "orders"))
-        .unwrap();
-    let registry = ConfigRegistry::new();
-    register_managed_policy(&registry, &store, "p-managed");
-    let ledger = CapturingLedger::default();
-    let actor = UserId::platform("ordinary");
-    let event_ctx = actor_ctx(&actor);
-    let eval_ctx = ordinary_eval_ctx();
-
-    store
-        .detach_policy_with_control_events(
+    let env = PolicyEnv::new("ordinary");
+    env.seed("p-managed");
+    env.register_managed("p-managed");
+    env.with_control(|c| {
+        env.store.detach_policy_with_control_events(
             PrincipalRef::User(UserId::platform("alice")),
             "p-managed",
-            &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
+            c,
         )
-        .expect_err("managed detach is denied");
-
-    let event = last_event(&ledger);
-    assert_event(
-        &event,
+    })
+    .expect_err("managed detach is denied");
+    env.assert_last(
         EventKind::PolicyDetach,
         Outcome::Denied,
         "policy:detach",
@@ -616,24 +440,16 @@ fn detach_policy_denied_emits_control_event() {
 
 #[test]
 fn detach_policy_error_emits_control_event() {
-    let store = AuthStore::new(AuthConfig::default());
-    let registry = ConfigRegistry::new();
-    let ledger = CapturingLedger::default();
-    let actor = UserId::platform("operator");
-    let event_ctx = actor_ctx(&actor);
-    let eval_ctx = ordinary_eval_ctx();
-
-    store
-        .detach_policy_with_control_events(
+    let env = PolicyEnv::new("operator");
+    env.with_control(|c| {
+        env.store.detach_policy_with_control_events(
             PrincipalRef::User(UserId::platform("alice")),
             "missing",
-            &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
+            c,
         )
-        .expect_err("missing policy detach is rejected");
-
-    let event = last_event(&ledger);
-    assert_event(
-        &event,
+    })
+    .expect_err("missing policy detach is rejected");
+    env.assert_last(
         EventKind::PolicyDetach,
         Outcome::Error,
         "policy:detach",
@@ -648,14 +464,15 @@ fn compliance_mode_rolls_back_policy_mutations_when_ledger_fails() {
     let ledger = FailingLedger;
     let actor = UserId::platform("operator");
     let event_ctx = actor_ctx(&actor);
-    let eval_ctx = ordinary_eval_ctx();
+    let eval_ctx = EvalContext::default();
+    let ctrl = compliance_control(&event_ctx, &ledger, &registry, &actor, &eval_ctx);
 
     store
         .put_policy_with_control_events(
             allow_policy("p-create", "select", "table", "orders"),
-            &compliance_control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
+            &ctrl,
         )
-        .expect_err("create rolls back when allowed event cannot persist");
+        .expect_err("create");
     assert!(store.get_policy("p-create").is_none());
 
     store
@@ -664,22 +481,20 @@ fn compliance_mode_rolls_back_policy_mutations_when_ledger_fails() {
     store
         .put_policy_with_control_events(
             allow_policy("p-update", "insert", "table", "orders"),
-            &compliance_control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
+            &ctrl,
         )
-        .expect_err("update rolls back when allowed event cannot persist");
-    let restored = store.get_policy("p-update").unwrap();
-    let action = restored.statements[0].actions[0].clone();
-    assert_eq!(action, ActionPattern::Exact("select".to_string()));
+        .expect_err("update");
+    assert_eq!(
+        store.get_policy("p-update").unwrap().statements[0].actions[0],
+        ActionPattern::Exact("select".to_string())
+    );
 
     store
         .put_policy(allow_policy("p-delete", "select", "table", "orders"))
         .unwrap();
     store
-        .delete_policy_with_control_events(
-            "p-delete",
-            &compliance_control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
-        )
-        .expect_err("delete rolls back when allowed event cannot persist");
+        .delete_policy_with_control_events("p-delete", &ctrl)
+        .expect_err("delete");
     assert!(store.get_policy("p-delete").is_some());
 
     store
@@ -687,23 +502,15 @@ fn compliance_mode_rolls_back_policy_mutations_when_ledger_fails() {
         .unwrap();
     let target = UserId::platform("alice");
     store
-        .attach_policy_with_control_events(
-            PrincipalRef::User(target.clone()),
-            "p-attach",
-            &compliance_control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
-        )
-        .expect_err("attach rolls back when allowed event cannot persist");
+        .attach_policy_with_control_events(PrincipalRef::User(target.clone()), "p-attach", &ctrl)
+        .expect_err("attach");
     assert!(store.effective_policies(&target).is_empty());
 
     store
         .attach_policy(PrincipalRef::User(target.clone()), "p-attach")
         .unwrap();
     store
-        .detach_policy_with_control_events(
-            PrincipalRef::User(target.clone()),
-            "p-attach",
-            &compliance_control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
-        )
-        .expect_err("detach rolls back when allowed event cannot persist");
+        .detach_policy_with_control_events(PrincipalRef::User(target.clone()), "p-attach", &ctrl)
+        .expect_err("detach");
     assert_eq!(store.effective_policies(&target).len(), 1);
 }

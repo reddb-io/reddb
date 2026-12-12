@@ -222,6 +222,85 @@ fn statement_family(expr: &reddb_rql::ast::QueryExpr) -> &'static str {
     }
 }
 
+fn scoped_resource(
+    kind: &str,
+    name: &str,
+    tenant: Option<&str>,
+) -> crate::auth::policies::ResourceRef {
+    let resource = crate::auth::policies::ResourceRef::new(kind, name);
+    match tenant {
+        Some(t) => resource.with_tenant(t),
+        None => resource,
+    }
+}
+
+fn check_iam_op(
+    auth_store: &crate::auth::store::AuthStore,
+    principal: &crate::auth::UserId,
+    role: crate::auth::Role,
+    tenant: Option<&str>,
+    action: &str,
+    kind: &str,
+    name: &str,
+) -> Result<(), String> {
+    if !auth_store.iam_authorization_enabled() {
+        return Ok(());
+    }
+    let resource = scoped_resource(kind, name, tenant);
+    let ctx = runtime_iam_context(role, tenant);
+    if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
+        Ok(())
+    } else {
+        Err(format!(
+            "principal=`{principal}` action=`{action}` resource=`{kind}:{name}` denied by IAM policy"
+        ))
+    }
+}
+
+fn check_iam_permission_denied(
+    auth_store: &crate::auth::store::AuthStore,
+    principal: &crate::auth::UserId,
+    role: crate::auth::Role,
+    tenant: Option<&str>,
+    action: &str,
+    kind: &str,
+    name: &str,
+) -> RedDBResult<()> {
+    let resource = scoped_resource(kind, name, tenant);
+    let ctx = runtime_iam_context(role, tenant);
+    if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
+        Ok(())
+    } else {
+        Err(RedDBError::Query(format!(
+            "permission denied: principal=`{principal}` action=`{action}` resource=`{kind}:{name}` denied by IAM policy"
+        )))
+    }
+}
+
+fn check_column_policy_outcome(
+    auth_store: &crate::auth::store::AuthStore,
+    principal_id: &crate::auth::UserId,
+    iam_ctx: &crate::auth::policies::EvalContext,
+    username: &str,
+    action: &str,
+    request: &crate::auth::ColumnAccessRequest,
+) -> Result<(), String> {
+    let outcome = auth_store.check_column_projection_authz(principal_id, request, iam_ctx);
+    if let Some(denied) = outcome.first_denied_column() {
+        return Err(format!(
+            "principal=`{username}` action=`{action}` resource=`{}:{}` denied by IAM column policy",
+            denied.resource.kind, denied.resource.name
+        ));
+    }
+    if !outcome.allowed() {
+        return Err(format!(
+            "principal=`{username}` action=`{action}` resource=`{}:{}` denied by IAM policy",
+            outcome.table_resource.kind, outcome.table_resource.name
+        ));
+    }
+    Ok(())
+}
+
 impl RedDBRuntime {
     pub(crate) fn check_collection_privilege(
         &self,
@@ -478,6 +557,30 @@ impl RedDBRuntime {
             tenant: tenant.as_deref(),
         };
         let principal_id = UserId::from_parts(tenant.as_deref(), &username);
+        let ddl = |action, kind, name: &str, min_role| {
+            self.check_ddl_object_privilege(
+                &auth_store,
+                &principal_id,
+                role,
+                tenant.as_deref(),
+                &username,
+                action,
+                kind,
+                name,
+                min_role,
+            )
+        };
+        let policy_gate = |action, id: &str| {
+            self.check_policy_management_privilege(
+                &auth_store,
+                &principal_id,
+                role,
+                tenant.as_deref(),
+                action,
+                "policy",
+                id,
+            )
+        };
 
         // Map QueryExpr → (Action, Resource).
         let (action, resource) = match expr {
@@ -496,12 +599,7 @@ impl RedDBRuntime {
                         definition,
                         replace,
                     } => {
-                        return self.check_ddl_object_privilege(
-                            &auth_store,
-                            &principal_id,
-                            role,
-                            tenant.as_deref(),
-                            &username,
+                        return ddl(
                             if *replace { "alter" } else { "create" },
                             "function",
                             &definition.name,
@@ -509,17 +607,7 @@ impl RedDBRuntime {
                         )
                     }
                     FunctionCommand::Drop { name, .. } => {
-                        return self.check_ddl_object_privilege(
-                            &auth_store,
-                            &principal_id,
-                            role,
-                            tenant.as_deref(),
-                            &username,
-                            "drop",
-                            "function",
-                            name,
-                            crate::auth::Role::Write,
-                        )
+                        return ddl("drop", "function", name, crate::auth::Role::Write)
                     }
                 }
             }
@@ -750,626 +838,87 @@ impl RedDBRuntime {
                     ))
                 };
             }
-            QueryExpr::CreateIamPolicy { id, .. } => {
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:put",
-                    "policy",
-                    id,
-                );
-            }
-            QueryExpr::DropIamPolicy { id } => {
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:drop",
-                    "policy",
-                    id,
-                );
-            }
+            QueryExpr::CreateIamPolicy { id, .. } => return policy_gate("policy:put", id),
+            QueryExpr::DropIamPolicy { id } => return policy_gate("policy:drop", id),
             QueryExpr::AttachPolicy { policy_id, .. } => {
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:attach",
-                    "policy",
-                    policy_id,
-                );
+                return policy_gate("policy:attach", policy_id)
             }
             QueryExpr::DetachPolicy { policy_id, .. } => {
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:detach",
-                    "policy",
-                    policy_id,
-                );
+                return policy_gate("policy:detach", policy_id)
             }
             // A principal may always inspect its own effective set; anything
             // wider (every policy, or another principal's set — including one
             // in another tenant, since the target tenant comes from the
             // statement text) is policy management.
             QueryExpr::ShowPolicies { filter } => {
-                // Admins inspect policies as part of managing them; the
-                // explicit-allow requirement below is for everyone else.
-                if role == crate::auth::Role::Admin {
-                    return Ok(());
-                }
                 let self_only = matches!(
                     filter,
                     Some(reddb_rql::ast::PolicyPrincipalRef::User(u))
-                        if u.username == username && u.tenant.as_deref().or(tenant.as_deref()) == tenant.as_deref()
+                        if u.username == username
+                            && u.tenant.as_deref().or(tenant.as_deref()) == tenant.as_deref()
                 );
-                if self_only {
+                if role == crate::auth::Role::Admin || self_only {
                     return Ok(());
                 }
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:simulate",
-                    "policy",
-                    "*",
-                );
+                return policy_gate("policy:simulate", "*");
             }
             QueryExpr::ShowEffectivePermissions { user, .. } => {
-                // Admins inspect policies as part of managing them; the
-                // explicit-allow requirement below is for everyone else.
-                if role == crate::auth::Role::Admin {
+                let self_only = user.username == username
+                    && user.tenant.as_deref().or(tenant.as_deref()) == tenant.as_deref();
+                if role == crate::auth::Role::Admin || self_only {
                     return Ok(());
                 }
-                if user.username == username
-                    && user.tenant.as_deref().or(tenant.as_deref()) == tenant.as_deref()
-                {
-                    return Ok(());
-                }
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:simulate",
-                    "policy",
-                    "*",
-                );
+                return policy_gate("policy:simulate", "*");
             }
-            QueryExpr::SimulatePolicy { .. } => {
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:simulate",
-                    "policy",
-                    "*",
-                );
-            }
-            QueryExpr::LintPolicy { .. } => {
-                // Linting is a read-only inspection — gate it like
-                // simulate (policy management role).
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:simulate",
-                    "policy",
-                    "*",
-                );
+            QueryExpr::SimulatePolicy { .. } | QueryExpr::LintPolicy { .. } => {
+                return policy_gate("policy:simulate", "*");
             }
             QueryExpr::MigratePolicyMode { dry_run, .. } => {
-                // DRY RUN is a pre-flight inspection (policy:simulate).
-                // The actual mode flip is a privileged mutation under
-                // the policy:put action (it persists a new enforcement
-                // mode to the vault KV through `set_enforcement_mode`).
                 let action = if *dry_run {
                     "policy:simulate"
                 } else {
                     "policy:put"
                 };
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    action,
-                    "policy",
-                    "*",
-                );
+                return policy_gate(action, "*");
             }
-            // DROP and TRUNCATE — Write-role gate + per-collection IAM policy
-            // when IAM mode is active. Other DDL stays role-only for now.
-            QueryExpr::DropTable(q) => {
-                return self.check_ddl_collection_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    &q.name,
-                );
-            }
-            QueryExpr::DropGraph(q) => {
-                return self.check_ddl_collection_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    &q.name,
-                );
-            }
-            QueryExpr::DropVector(q) => {
-                return self.check_ddl_collection_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    &q.name,
-                );
-            }
-            QueryExpr::DropDocument(q) => {
-                return self.check_ddl_collection_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    &q.name,
-                );
-            }
-            QueryExpr::DropKv(q) => {
-                return self.check_ddl_collection_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    &q.name,
-                );
-            }
-            QueryExpr::DropCollection(q) => {
-                return self.check_ddl_collection_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    &q.name,
-                );
-            }
-            QueryExpr::Truncate(q) => {
-                return self.check_ddl_collection_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "truncate",
-                    &q.name,
-                );
-            }
-            // Remaining DDL (#753) — hybrid policy-aware gate. Specific
-            // create/alter/drop verbs gate operations with a clear
-            // per-collection target so Red UI can author fine-grained
-            // policies (`create on collection:users`). Namespace-level
-            // and grouped DDL fall back to broader `schema:admin` /
-            // `schema:write` verbs against a `schema:<name>` resource.
-            // All branches share the [`check_ddl_object_privilege`]
-            // helper so allows / denies produce the same structured
-            // "principal=… action=… resource=<kind>:<name> denied by
-            // IAM policy" reason the Red UI security read contracts
-            // (#740) already render.
-            QueryExpr::CreateTable(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateCollection(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateVector(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::AlterTable(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "alter",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateIndex(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.table,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::DropIndex(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    "collection",
-                    &q.table,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateSchema(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "schema:admin",
-                    "schema",
-                    &q.name,
-                    crate::auth::Role::Admin,
-                );
-            }
-            QueryExpr::DropSchema(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "schema:admin",
-                    "schema",
-                    &q.name,
-                    crate::auth::Role::Admin,
-                );
-            }
-            QueryExpr::CreateSequence(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::DropSequence(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateView(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::DropView(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::RefreshMaterializedView(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "alter",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreatePolicy(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.table,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::DropPolicy(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    "collection",
-                    &q.table,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateServer(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "schema:admin",
-                    "schema",
-                    &q.name,
-                    crate::auth::Role::Admin,
-                );
-            }
-            QueryExpr::DropServer(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "schema:admin",
-                    "schema",
-                    &q.name,
-                    crate::auth::Role::Admin,
-                );
-            }
-            QueryExpr::CreateForeignTable(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "schema:write",
-                    "schema",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::DropForeignTable(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "schema:write",
-                    "schema",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateTimeSeries(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateMetric(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.path,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::AlterMetric(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "alter",
-                    "collection",
-                    &q.path,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateSlo(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.path,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::DropTimeSeries(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateQueue(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::AlterQueue(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "alter",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::DropQueue(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateTree(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.collection,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::DropTree(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    "collection",
-                    &q.collection,
-                    crate::auth::Role::Write,
-                );
-            }
-            // Migration DDL — CREATE MIGRATION is grouped DDL on the
-            // schema namespace; uses the `schema:write` fallback verb
-            // (no obvious per-collection target).
-            QueryExpr::CreateMigration(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "schema:write",
-                    "schema",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
+            // DROP, TRUNCATE and remaining DDL (#753) — hybrid policy-aware gate.
+            QueryExpr::DropTable(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::DropGraph(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::DropVector(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::DropDocument(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::DropKv(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::DropCollection(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::Truncate(q) => return ddl("truncate", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::CreateTable(q) => return ddl("create", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::CreateCollection(q) => return ddl("create", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::CreateVector(q) => return ddl("create", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::AlterTable(q) => return ddl("alter", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::CreateIndex(q) => return ddl("create", "collection", &q.table, crate::auth::Role::Write),
+            QueryExpr::DropIndex(q) => return ddl("drop", "collection", &q.table, crate::auth::Role::Write),
+            QueryExpr::CreateSchema(q) => return ddl("schema:admin", "schema", &q.name, crate::auth::Role::Admin),
+            QueryExpr::DropSchema(q) => return ddl("schema:admin", "schema", &q.name, crate::auth::Role::Admin),
+            QueryExpr::CreateSequence(q) => return ddl("create", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::DropSequence(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::CreateView(q) => return ddl("create", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::DropView(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::RefreshMaterializedView(q) => return ddl("alter", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::CreatePolicy(q) => return ddl("create", "collection", &q.table, crate::auth::Role::Write),
+            QueryExpr::DropPolicy(q) => return ddl("drop", "collection", &q.table, crate::auth::Role::Write),
+            QueryExpr::CreateServer(q) => return ddl("schema:admin", "schema", &q.name, crate::auth::Role::Admin),
+            QueryExpr::DropServer(q) => return ddl("schema:admin", "schema", &q.name, crate::auth::Role::Admin),
+            QueryExpr::CreateForeignTable(q) => return ddl("schema:write", "schema", &q.name, crate::auth::Role::Write),
+            QueryExpr::DropForeignTable(q) => return ddl("schema:write", "schema", &q.name, crate::auth::Role::Write),
+            QueryExpr::CreateTimeSeries(q) => return ddl("create", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::CreateMetric(q) => return ddl("create", "collection", &q.path, crate::auth::Role::Write),
+            QueryExpr::AlterMetric(q) => return ddl("alter", "collection", &q.path, crate::auth::Role::Write),
+            QueryExpr::CreateSlo(q) => return ddl("create", "collection", &q.path, crate::auth::Role::Write),
+            QueryExpr::DropTimeSeries(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::CreateQueue(q) => return ddl("create", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::AlterQueue(q) => return ddl("alter", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::DropQueue(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
+            QueryExpr::CreateTree(q) => return ddl("create", "collection", &q.collection, crate::auth::Role::Write),
+            QueryExpr::DropTree(q) => return ddl("drop", "collection", &q.collection, crate::auth::Role::Write),
+            QueryExpr::CreateMigration(q) => return ddl("schema:write", "schema", &q.name, crate::auth::Role::Write),
             // APPLY / ROLLBACK change data and schema — require Admin.
             QueryExpr::ApplyMigration(_) | QueryExpr::RollbackMigration(_) => {
                 return if role == crate::auth::Role::Admin {
@@ -1567,41 +1116,26 @@ impl RedDBRuntime {
                 let columns = update_set_target_columns(update);
                 if !columns.is_empty() {
                     let request = column_access_request_for_table_update(&update.table, columns);
-                    let outcome =
-                        auth_store.check_column_projection_authz(&principal_id, &request, &iam_ctx);
-                    if let Some(denied) = outcome.first_denied_column() {
-                        return Err(format!(
-                            "principal=`{}` action=`{}` resource=`{}:{}` denied by IAM column policy",
-                            username, iam_action, denied.resource.kind, denied.resource.name
-                        ));
-                    }
-                    if !outcome.allowed() {
-                        return Err(format!(
-                            "principal=`{}` action=`{}` resource=`{}:{}` denied by IAM policy",
-                            username,
-                            iam_action,
-                            outcome.table_resource.kind,
-                            outcome.table_resource.name
-                        ));
-                    }
+                    check_column_policy_outcome(
+                        &auth_store,
+                        &principal_id,
+                        &iam_ctx,
+                        &username,
+                        iam_action,
+                        &request,
+                    )?;
                 }
 
                 if let Some(columns) = update_returning_columns_for_policy(self, update) {
                     let request = column_access_request_for_table_select(&update.table, columns);
-                    let outcome =
-                        auth_store.check_column_projection_authz(&principal_id, &request, &iam_ctx);
-                    if let Some(denied) = outcome.first_denied_column() {
-                        return Err(format!(
-                            "principal=`{}` action=`select` resource=`{}:{}` denied by IAM column policy",
-                            username, denied.resource.kind, denied.resource.name
-                        ));
-                    }
-                    if !outcome.allowed() {
-                        return Err(format!(
-                            "principal=`{}` action=`select` resource=`{}:{}` denied by IAM policy",
-                            username, outcome.table_resource.kind, outcome.table_resource.name
-                        ));
-                    }
+                    check_column_policy_outcome(
+                        &auth_store,
+                        &principal_id,
+                        &iam_ctx,
+                        &username,
+                        "select",
+                        &request,
+                    )?;
                 }
             }
 
@@ -1746,13 +1280,7 @@ impl RedDBRuntime {
             return Ok(());
         }
 
-        let mut resource = crate::auth::policies::ResourceRef::new(
-            resource_kind.to_string(),
-            resource_name.to_string(),
-        );
-        if let Some(t) = tenant {
-            resource = resource.with_tenant(t.to_string());
-        }
+        let resource = scoped_resource(resource_kind, resource_name, tenant);
         if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
             Ok(())
         } else {
@@ -1796,25 +1324,15 @@ impl RedDBRuntime {
         };
         let tenant = current_tenant();
         let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
-        let mut resource =
-            crate::auth::policies::ResourceRef::new("secret".to_string(), key.to_string());
-        if let Some(tenant) = &tenant {
-            resource = resource.with_tenant(tenant.clone());
-        }
-        let ctx = runtime_iam_context(role, tenant.as_deref());
-        if auth_store.check_policy_authz_with_role(
+        check_iam_permission_denied(
+            auth_store,
             &principal,
-            "secret:write",
-            &resource,
-            &ctx,
             role,
-        ) {
-            return Ok(());
-        }
-        Err(RedDBError::Query(format!(
-            "permission denied: principal=`{}` action=`secret:write` resource=`secret:{}` denied by IAM policy",
-            principal, key
-        )))
+            tenant.as_deref(),
+            "secret:write",
+            "secret",
+            key,
+        )
     }
 
     /// Gate for `SET CONFIG key = value`. Under IAM the principal needs
@@ -1859,27 +1377,15 @@ impl RedDBRuntime {
         let tenant = current_tenant();
         if auth_store.iam_authorization_enabled() {
             let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
-            let mut resource = crate::auth::policies::ResourceRef::new(
-                "config".to_string(),
-                iam_resource.to_string(),
-            );
-            if let Some(tenant) = &tenant {
-                resource = resource.with_tenant(tenant.clone());
-            }
-            let ctx = runtime_iam_context(role, tenant.as_deref());
-            if auth_store.check_policy_authz_with_role(
+            return check_iam_permission_denied(
+                &auth_store,
                 &principal,
-                "config:write",
-                &resource,
-                &ctx,
                 role,
-            ) {
-                return Ok(());
-            }
-            return Err(RedDBError::Query(format!(
-                "permission denied: principal=`{}` action=`config:write` resource=`config:{}` denied by IAM policy",
-                principal, iam_resource
-            )));
+                tenant.as_deref(),
+                "config:write",
+                "config",
+                iam_resource,
+            );
         }
         // Namespaces that steer where data goes or who may read it: the AI
         // egress (which vault secret is sent to which host), backup and WAL
@@ -1934,20 +1440,15 @@ impl RedDBRuntime {
         };
         let tenant = current_tenant();
         let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
-        let mut resource =
-            crate::auth::policies::ResourceRef::new("config".to_string(), "*".to_string());
-        if let Some(tenant) = &tenant {
-            resource = resource.with_tenant(tenant.clone());
-        }
-        let ctx = runtime_iam_context(role, tenant.as_deref());
-        if auth_store.check_policy_authz_with_role(&principal, "config:read", &resource, &ctx, role)
-        {
-            return Ok(());
-        }
-        Err(RedDBError::Query(format!(
-            "permission denied: principal=`{}` action=`config:read` resource=`config:*` denied by IAM policy",
-            principal
-        )))
+        check_iam_permission_denied(
+            &auth_store,
+            &principal,
+            role,
+            tenant.as_deref(),
+            "config:read",
+            "config",
+            "*",
+        )
     }
 
     /// Gate for the VCS commands that are dispatched before the statement
@@ -2061,20 +1562,15 @@ impl RedDBRuntime {
             FieldOverride::Set(user) => user.as_str(),
             _ => principal.username.as_str(),
         };
-        let resource = crate::auth::policies::ResourceRef::new("user", target);
-        let ctx = runtime_iam_context(role, principal.tenant.as_deref());
-        if auth_store.check_policy_authz_with_role(
+        check_iam_permission_denied(
+            &auth_store,
             &principal,
-            "identity:assume",
-            &resource,
-            &ctx,
             role,
-        ) {
-            return Ok(());
-        }
-        Err(RedDBError::Query(format!(
-            "permission denied: principal=`{principal}` action=`identity:assume` resource=`user:{target}` denied by IAM policy"
-        )))
+            principal.tenant.as_deref(),
+            "identity:assume",
+            "user",
+            target,
+        )
     }
 
     pub(crate) fn check_scope_tenant_privilege(&self, target: Option<&str>) -> RedDBResult<()> {
@@ -2098,22 +1594,15 @@ impl RedDBRuntime {
         let Some(auth_store) = self.inner.auth_store.read().clone() else {
             return Ok(());
         };
-        let resource =
-            crate::auth::policies::ResourceRef::new("tenant", target.unwrap_or("platform"));
-        let ctx = runtime_iam_context(role, None);
-        if auth_store.check_policy_authz_with_role(
+        check_iam_permission_denied(
+            &auth_store,
             &principal,
-            "tenant:assume",
-            &resource,
-            &ctx,
             role,
-        ) {
-            return Ok(());
-        }
-        Err(RedDBError::Query(format!(
-            "permission denied: principal=`{principal}` action=`tenant:assume` resource=`tenant:{}` denied by IAM policy",
-            target.unwrap_or("platform")
-        )))
+            None,
+            "tenant:assume",
+            "tenant",
+            target.unwrap_or("platform"),
+        )
     }
 
     /// IAM gate for `SET KV` / `DELETE KV` writes (#1602). Mirrors
@@ -2131,36 +1620,18 @@ impl RedDBRuntime {
         };
         let tenant = current_tenant();
         let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
-        let mut resource =
-            crate::auth::policies::ResourceRef::new("kv".to_string(), key.to_string());
-        if let Some(tenant) = &tenant {
-            resource = resource.with_tenant(tenant.clone());
-        }
-        let ctx = runtime_iam_context(role, tenant.as_deref());
-        if auth_store.check_policy_authz_with_role(&principal, "kv:write", &resource, &ctx, role) {
-            return Ok(());
-        }
-        Err(RedDBError::Query(format!(
-            "permission denied: principal=`{}` action=`kv:write` resource=`kv:{}` denied by IAM policy",
-            principal, key
-        )))
+        check_iam_permission_denied(
+            auth_store,
+            &principal,
+            role,
+            tenant.as_deref(),
+            "kv:write",
+            "kv",
+            key,
+        )
     }
 
-    /// IAM privilege check for a granular queue operation (issue #755 /
-    /// PRD #735).
-    ///
-    /// Each queue operation maps to a stable verb in
-    /// [`crate::auth::action_catalog`] (`queue:enqueue`, `queue:read`,
-    /// `queue:peek`, `queue:ack`, `queue:nack`, `queue:retry`,
-    /// `queue:dlq:move`, `queue:purge`, `queue:presence:read`). The
-    /// resource is `queue:<name>` scoped to the current tenant. In
-    /// legacy mode (no IAM authorization configured) the check is a
-    /// no-op — the role gates in `execute_queue_command` still apply
-    /// and the legacy `select` / `write` grant table continues to
-    /// govern queue access. In IAM-enabled mode a missing granular
-    /// grant yields a structured, UI-safe error of the form
-    /// `principal=… action=queue:… resource=queue:… denied by IAM
-    /// policy` so Red UI can surface the failing toolbar action.
+    /// IAM privilege check for a granular queue operation (issue #755 / PRD #735).
     pub(crate) fn check_queue_op_privilege(
         &self,
         auth_store: &Arc<crate::auth::store::AuthStore>,
@@ -2170,44 +1641,10 @@ impl RedDBRuntime {
         action: &str,
         queue: &str,
     ) -> Result<(), String> {
-        if !auth_store.iam_authorization_enabled() {
-            return Ok(());
-        }
-        let mut resource =
-            crate::auth::policies::ResourceRef::new("queue".to_string(), queue.to_string());
-        if let Some(t) = tenant {
-            resource = resource.with_tenant(t.to_string());
-        }
-        let ctx = runtime_iam_context(role, tenant);
-        if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
-            Ok(())
-        } else {
-            Err(format!(
-                "principal=`{}` action=`{}` resource=`queue:{}` denied by IAM policy",
-                principal, action, queue
-            ))
-        }
+        check_iam_op(auth_store, principal, role, tenant, action, "queue", queue)
     }
 
-    /// IAM privilege check for a graph operation (issue #757 / PRD
-    /// #735).
-    ///
-    /// Each graph operation maps to a stable verb in
-    /// [`crate::auth::action_catalog`] — `graph:read` for
-    /// metadata/property lookups, `graph:traverse` for MATCH / PATH /
-    /// NEIGHBORHOOD / TRAVERSE / SHORTEST_PATH, and
-    /// `graph:algorithm:run` for analytics algorithms (centrality,
-    /// community, components, cycles, clustering, topological sort).
-    /// The resource is `graph:*` scoped to the current tenant — the
-    /// runtime today operates on a singleton graph store so the name
-    /// has no concrete identifier; policies grant the explorer
-    /// surface by writing `graph:*` as the resource pattern.
-    ///
-    /// In legacy mode (no IAM authorization configured) the check is
-    /// a no-op so the existing role-based defaults continue to
-    /// govern. In IAM-enabled mode a missing grant produces the
-    /// UI-safe envelope `principal=… action=graph:… resource=graph:*
-    /// denied by IAM policy` Red UI keys on.
+    /// IAM privilege check for a graph operation (issue #757 / PRD #735).
     pub(crate) fn check_graph_op_privilege(
         &self,
         auth_store: &Arc<crate::auth::store::AuthStore>,
@@ -2216,39 +1653,10 @@ impl RedDBRuntime {
         tenant: Option<&str>,
         action: &str,
     ) -> Result<(), String> {
-        if !auth_store.iam_authorization_enabled() {
-            return Ok(());
-        }
-        let mut resource =
-            crate::auth::policies::ResourceRef::new("graph".to_string(), "*".to_string());
-        if let Some(t) = tenant {
-            resource = resource.with_tenant(t.to_string());
-        }
-        let ctx = runtime_iam_context(role, tenant);
-        if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
-            Ok(())
-        } else {
-            Err(format!(
-                "principal=`{}` action=`{}` resource=`graph:*` denied by IAM policy",
-                principal, action
-            ))
-        }
+        check_iam_op(auth_store, principal, role, tenant, action, "graph", "*")
     }
 
-    /// IAM privilege check for a granular vector operation (issue #756
-    /// / PRD #735).
-    ///
-    /// Each vector operation maps to a stable verb in
-    /// [`crate::auth::action_catalog`] (`vector:read`, `vector:search`,
-    /// `vector:artifact:read`, `vector:artifact:rebuild`,
-    /// `vector:admin`). The resource is `vector:<collection>` scoped to
-    /// the current tenant. In legacy mode (no IAM authorization
-    /// configured) the check is a no-op — the role gates and existing
-    /// `select` / column-projection grants continue to govern access.
-    /// In IAM-enabled mode a missing granular grant yields a
-    /// structured, UI-safe error of the form `principal=…
-    /// action=vector:… resource=vector:… denied by IAM policy` so Red
-    /// UI can surface the failing toolbar action.
+    /// IAM privilege check for a granular vector operation (issue #756 / PRD #735).
     pub(crate) fn check_vector_op_privilege(
         &self,
         auth_store: &Arc<crate::auth::store::AuthStore>,
@@ -2258,23 +1666,7 @@ impl RedDBRuntime {
         action: &str,
         collection: &str,
     ) -> Result<(), String> {
-        if !auth_store.iam_authorization_enabled() {
-            return Ok(());
-        }
-        let mut resource =
-            crate::auth::policies::ResourceRef::new("vector".to_string(), collection.to_string());
-        if let Some(t) = tenant {
-            resource = resource.with_tenant(t.to_string());
-        }
-        let ctx = runtime_iam_context(role, tenant);
-        if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
-            Ok(())
-        } else {
-            Err(format!(
-                "principal=`{}` action=`{}` resource=`vector:{}` denied by IAM policy",
-                principal, action, collection
-            ))
-        }
+        check_iam_op(auth_store, principal, role, tenant, action, "vector", collection)
     }
 
     /// IAM privilege check for DROP / TRUNCATE on a named collection.
@@ -2361,31 +1753,20 @@ impl RedDBRuntime {
             return Ok(());
         }
 
-        let mut resource = crate::auth::policies::ResourceRef::new(
-            resource_kind.to_string(),
-            resource_name.to_string(),
-        );
-        if let Some(t) = tenant {
-            resource = resource.with_tenant(t.to_string());
-        }
+        let resource = scoped_resource(resource_kind, resource_name, tenant);
         let ctx = runtime_iam_context(role, tenant);
-        if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
-            self.inner.audit_log.record(
-                action,
-                username,
-                resource_name,
-                "ok",
-                crate::json::Value::Null,
-            );
+        let allowed =
+            auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role);
+        self.inner.audit_log.record(
+            action,
+            username,
+            resource_name,
+            if allowed { "ok" } else { "denied" },
+            crate::json::Value::Null,
+        );
+        if allowed {
             Ok(())
         } else {
-            self.inner.audit_log.record(
-                action,
-                username,
-                resource_name,
-                "denied",
-                crate::json::Value::Null,
-            );
             Err(format!(
                 "principal=`{}` action=`{}` resource=`{}:{}` denied by IAM policy",
                 username, action, resource_kind, resource_name

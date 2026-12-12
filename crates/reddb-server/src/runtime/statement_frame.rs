@@ -212,26 +212,16 @@ fn statement_kind(query: &str) -> &'static str {
     let mut tokens = trimmed.split(|c: char| c.is_whitespace() || c == '(' || c == ';');
     let first = tokens.next().unwrap_or("");
     let second = tokens.next().unwrap_or("");
+    let is_any = |s: &str, words: &[&str]| words.iter().any(|w| s.eq_ignore_ascii_case(w));
     if first.eq_ignore_ascii_case("KV") {
-        if second.eq_ignore_ascii_case("GET")
-            || second.eq_ignore_ascii_case("LIST")
-            || second.eq_ignore_ascii_case("WATCH")
-        {
-            return "read";
-        }
-        return "write";
+        return if is_any(second, &["GET", "LIST", "WATCH"]) { "read" } else { "write" };
     }
     if first.eq_ignore_ascii_case("VAULT") {
-        if second.eq_ignore_ascii_case("GET")
-            || second.eq_ignore_ascii_case("REVEAL")
-            || second.eq_ignore_ascii_case("UNSEAL")
-            || second.eq_ignore_ascii_case("LIST")
-            || second.eq_ignore_ascii_case("WATCH")
-            || second.eq_ignore_ascii_case("HISTORY")
-        {
-            return "read";
-        }
-        return "write";
+        return if is_any(second, &["GET", "REVEAL", "UNSEAL", "LIST", "WATCH", "HISTORY"]) {
+            "read"
+        } else {
+            "write"
+        };
     }
     // ASCII-uppercase compare without allocating: SQL keywords are ASCII.
     let mut buf = [0u8; 16];
@@ -575,22 +565,8 @@ impl StatementExecutionFrame {
         let required_privilege = classify_privilege(query);
         let lock_intent = classify_lock_intent(query);
 
-        // Issue #119: resolve the visible-collections set for the
-        // active (tenant, role) scope. Only meaningful when an auth
-        // store is wired *and* an identity was captured — embedded
-        // anonymous callers fall back to `None`, and AI search call
-        // sites refuse on `None`.
-        let visible_collections = match (runtime.inner.auth_store.read().clone(), identity.as_ref())
-        {
-            (Some(store), Some((principal, role))) => Some(scope_visible_collections(
-                &runtime.inner.db.snapshot(),
-                &store,
-                effective_scope.as_deref(),
-                *role,
-                principal,
-            )),
-            _ => None,
-        };
+        let visible_collections =
+            runtime.resolve_visible_collections(effective_scope.as_deref(), identity.as_ref());
 
         Ok(Self {
             sql_time_ms: tx_context
@@ -630,24 +606,19 @@ impl StatementExecutionFrame {
     }
 
     pub(super) fn install(&self, runtime: &RedDBRuntime) -> StatementFrameGuards {
+        let auth_store = runtime.inner.auth_store.read().clone();
         StatementFrameGuards {
             _sql_time: SqlTimeGuard(SQL_TIME_MS.with(|time| time.replace(Some(self.sql_time_ms)))),
             _tx_local_guard: TxLocalTenantGuard::install(self.tx_local_tenant.clone()),
             _config_snapshot_guard: ConfigSnapshotGuard::install(
                 runtime.inner.db.snapshot(),
-                runtime.inner.auth_store.read().clone(),
+                auth_store.clone(),
             ),
             _secret_store_guard: SecretStoreGuard::install(runtime),
-            _kv_store_guard: KvStoreGuard::install(runtime.inner.auth_store.read().clone()),
-            _snapshot_guard: CurrentSnapshotGuard::install(SnapshotContext {
-                branch: self.branch.clone(),
-                snapshot: self.snapshot.clone(),
-                manager: runtime.inner.transaction_state.snapshot_manager(),
-                own_xids: self.own_xids.clone(),
-                requires_index_fallback: self.requires_index_fallback,
-                hidden_writers_only: self.hidden_writers_only,
-                serializable_reader: self.serializable_reader,
-            }),
+            _kv_store_guard: KvStoreGuard::install(auth_store),
+            _snapshot_guard: CurrentSnapshotGuard::install(
+                <Self as ReadFrame>::snapshot_context(self, runtime),
+            ),
         }
     }
 
@@ -1191,11 +1162,25 @@ fn own_transaction_xids(
 }
 
 impl RedDBRuntime {
+    fn resolve_visible_collections(
+        &self,
+        tenant: Option<&str>,
+        identity: Option<&(String, Role)>,
+    ) -> Option<HashSet<String>> {
+        match (self.inner.auth_store.read().clone(), identity) {
+            (Some(store), Some((principal, role))) => Some(scope_visible_collections(
+                &self.inner.db.snapshot(),
+                &store,
+                tenant,
+                *role,
+                principal,
+            )),
+            _ => None,
+        }
+    }
+
     /// Build the AI command `EffectiveScope` from the current
     /// statement thread-locals + auth store.
-    ///
-    /// Returns `None` for embedded callers (no auth store, no
-    /// identity) — `AuthorizedSearch` treats `None` as deny-default.
     pub(crate) fn ai_scope(&self) -> EffectiveScope {
         let tenant = super::impl_core::current_tenant();
         let identity = super::impl_core::current_auth_identity();
@@ -1205,16 +1190,8 @@ impl RedDBRuntime {
             || self.current_snapshot(),
             |context| context.snapshot.clone(),
         );
-        let visible_collections = match (self.inner.auth_store.read().clone(), identity.as_ref()) {
-            (Some(store), Some((principal, role))) => Some(scope_visible_collections(
-                &self.inner.db.snapshot(),
-                &store,
-                tenant.as_deref(),
-                *role,
-                principal,
-            )),
-            _ => None,
-        };
+        let visible_collections =
+            self.resolve_visible_collections(tenant.as_deref(), identity.as_ref());
         EffectiveScope {
             captured_snapshot,
             tenant,
@@ -1338,8 +1315,8 @@ impl RedDBRuntime {
         query: &str,
         identity: StatementIdentity<'_>,
     ) -> RedDBResult<(Snapshot, Option<Xid>, SnapshotRetentionGuard)> {
-        match peek_top_level_as_of_with_table(query) {
-            Some((spec, Some(table))) => {
+        if let Some((spec, table)) = peek_top_level_as_of_with_table(query) {
+            if let Some(table) = table {
                 if !table.starts_with("red_")
                     && !table.starts_with("red.")
                     && !self.vcs_is_versioned(&table)?
@@ -1350,32 +1327,22 @@ impl RedDBRuntime {
                          Call vcs.set_versioned(\"{table}\", true) first."
                     )));
                 }
-                let snapshot = self.vcs_resolve_snapshot(spec)?;
-                let xid = snapshot.xid;
-                let (snapshot, retention) = self.snapshot_manager().retain_snapshot(snapshot);
-                Ok((snapshot, Some(xid), retention))
             }
-            Some((spec, None)) => {
-                let snapshot = self.vcs_resolve_snapshot(spec)?;
-                let xid = snapshot.xid;
-                let (snapshot, retention) = self.snapshot_manager().retain_snapshot(snapshot);
-                Ok((snapshot, Some(xid), retention))
-            }
-            None => match (identity, capture_current_snapshot()) {
-                (StatementIdentity::Expr(_), Some(outer)) => {
-                    let (snapshot, retention) =
-                        self.snapshot_manager().retain_snapshot(outer.snapshot);
-                    Ok((snapshot, None, retention))
-                }
-                _ => {
-                    let (snapshot, retention) = self
-                        .inner
-                        .transaction_state
-                        .retained_current_snapshot(current_connection_id());
-                    Ok((snapshot, None, retention))
-                }
-            },
+            let snapshot = self.vcs_resolve_snapshot(spec)?;
+            let xid = snapshot.xid;
+            let (snapshot, retention) = self.snapshot_manager().retain_snapshot(snapshot);
+            return Ok((snapshot, Some(xid), retention));
         }
+        let (snapshot, retention) = match (identity, capture_current_snapshot()) {
+            (StatementIdentity::Expr(_), Some(outer)) => {
+                self.snapshot_manager().retain_snapshot(outer.snapshot)
+            }
+            _ => self
+                .inner
+                .transaction_state
+                .retained_current_snapshot(current_connection_id()),
+        };
+        Ok((snapshot, None, retention))
     }
 
     pub(super) fn result_cache_safe(&self, conn_id: u64) -> bool {
@@ -1417,288 +1384,215 @@ mod tests {
         clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
         set_current_tenant,
     };
+    use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     use crate::runtime::RedDBRuntime;
 
     fn fresh_runtime() -> RedDBRuntime {
+        reset_thread_locals();
         RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
     }
 
+    fn reset_thread_locals() {
+        clear_current_tenant();
+        clear_current_auth_identity();
+    }
+
+    fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
+        rt.execute_query(sql).expect(sql)
+    }
+
+    fn exec_conn(rt: &RedDBRuntime, conn: u64, sql: &str) -> RuntimeQueryResult {
+        set_current_connection_id(conn);
+        let res = rt.execute_query(sql);
+        clear_current_connection_id();
+        res.expect(sql)
+    }
+
+    fn parse_table_query(sql: &str) -> reddb_rql::ast::TableQuery {
+        match parse_multi(sql).expect(sql) {
+            QueryExpr::Table(q) => q,
+            _ => panic!("expected table query for {sql}"),
+        }
+    }
+
+    fn indexed_scan_records(
+        rt: &RedDBRuntime,
+        frame: &StatementExecutionFrame,
+        sql: &str,
+    ) -> Vec<reddb_types::Record> {
+        let query = parse_table_query(sql);
+        let _guards = frame.install(rt);
+        super::super::query_exec::table::execute_runtime_canonical_table_query_indexed(
+            &rt.db(),
+            &query,
+            Some(rt.index_store_ref()),
+        )
+        .expect("read captured snapshot")
+    }
+
+    fn dml_targets_for(
+        rt: &RedDBRuntime,
+        frame: &StatementExecutionFrame,
+        table: &str,
+        select_sql: &str,
+    ) -> Vec<crate::storage::EntityId> {
+        let query = parse_table_query(select_sql);
+        let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("filter");
+        let _guards = frame.install(rt);
+        super::super::dml_target_scan::DmlTargetScan::new(rt, table, Some(&filter), None)
+            .find_target_ids()
+            .expect("find DML targets")
+    }
+
+    #[derive(Clone, Copy)]
     enum HeldFrame {
         Ordinary,
         Nested,
         Historical,
     }
 
-    fn verify_frame_survives_vacuum(delete: bool, kind: HeldFrame) {
-        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-
-        reset_thread_locals();
-        clear_current_connection_id();
-        let runtime = fresh_runtime();
-        let execute = |connection, sql: &str| {
-            set_current_connection_id(connection);
-            let result = runtime.execute_query(sql);
+    #[test]
+    fn held_frames_retain_versions_across_vacuum() {
+        for (delete, kind) in [
+            (false, HeldFrame::Ordinary),
+            (true, HeldFrame::Ordinary),
+            (false, HeldFrame::Nested),
+            (true, HeldFrame::Historical),
+        ] {
             clear_current_connection_id();
-            result.expect("valid frame retention fixture statement")
-        };
-        execute(1, "CREATE TABLE frame_rows (id TEXT, n INTEGER)");
-        execute(1, "INSERT INTO frame_rows (id, n) VALUES ('row', 1)");
-        let historical_xid = runtime.current_snapshot().xid;
-        if matches!(kind, HeldFrame::Historical) {
-            runtime
-                .vcs_set_versioned("frame_rows", true)
-                .expect("enable historical reads");
-        }
-        execute(2, "BEGIN");
-        let query = if matches!(kind, HeldFrame::Historical) {
-            format!("SELECT id, n FROM frame_rows AS OF SNAPSHOT {historical_xid}")
-        } else {
-            "SELECT id, n FROM frame_rows".to_string()
-        };
-        let frame = StatementExecutionFrame::build(&runtime, StatementIdentity::Text(&query))
-            .expect("frame captures its snapshot");
-        let frame = if matches!(kind, HeldFrame::Nested) {
-            let guards = frame.install(&runtime);
-            let expr = QueryExpr::Table(reddb_rql::ast::TableQuery::new("frame_rows"));
-            let nested = StatementExecutionFrame::build(&runtime, StatementIdentity::Expr(&expr))
-                .expect("nested frame inherits the protected snapshot");
-            drop(guards);
-            drop(frame);
-            nested
-        } else {
-            frame
-        };
-        // Pause after capture and before install/scan: GC must also protect
-        // this gap, rather than starting retention only at TLS installation.
-        execute(
-            2,
-            if delete {
-                "DELETE FROM frame_rows WHERE id = 'row'"
+            let rt = fresh_runtime();
+            exec_conn(&rt, 1, "CREATE TABLE frame_rows (id TEXT, n INTEGER)");
+            exec_conn(&rt, 1, "INSERT INTO frame_rows (id, n) VALUES ('row', 1)");
+            let historical_xid = rt.current_snapshot().xid;
+            if matches!(kind, HeldFrame::Historical) {
+                rt.vcs_set_versioned("frame_rows", true).expect("enable historical reads");
+            }
+            exec_conn(&rt, 2, "BEGIN");
+            let query = if matches!(kind, HeldFrame::Historical) {
+                format!("SELECT id, n FROM frame_rows AS OF SNAPSHOT {historical_xid}")
             } else {
-                "UPDATE frame_rows SET n = 2 WHERE id = 'row'"
-            },
-        );
-        execute(2, "COMMIT");
-        execute(1, "VACUUM frame_rows");
-        {
-            let _guards = frame.install(&runtime);
-            let records = super::super::record_search::scan_runtime_table_source_records_limited(
-                &runtime.db(),
-                "frame_rows",
-                None,
-            )
-            .expect("captured frame scan succeeds after vacuum");
-            assert_eq!(
-                records.len(),
-                1,
-                "vacuum reclaimed an active frame's visible row"
+                "SELECT id, n FROM frame_rows".to_string()
+            };
+            let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(&query))
+                .expect("frame captures its snapshot");
+            let frame = if matches!(kind, HeldFrame::Nested) {
+                let guards = frame.install(&rt);
+                let expr = QueryExpr::Table(reddb_rql::ast::TableQuery::new("frame_rows"));
+                let nested = StatementExecutionFrame::build(&rt, StatementIdentity::Expr(&expr))
+                    .expect("nested frame inherits the protected snapshot");
+                drop((guards, frame));
+                nested
+            } else {
+                frame
+            };
+            exec_conn(
+                &rt,
+                2,
+                if delete {
+                    "DELETE FROM frame_rows WHERE id = 'row'"
+                } else {
+                    "UPDATE frame_rows SET n = 2 WHERE id = 'row'"
+                },
             );
-            assert_eq!(
-                records[0]
-                    .get("n")
-                    .expect("selected value exists")
-                    .to_string(),
-                "1"
-            );
+            exec_conn(&rt, 2, "COMMIT");
+            exec_conn(&rt, 1, "VACUUM frame_rows");
+            {
+                let _guards = frame.install(&rt);
+                let records = super::super::record_search::scan_runtime_table_source_records_limited(
+                    &rt.db(),
+                    "frame_rows",
+                    None,
+                )
+                .expect("captured frame scan succeeds after vacuum");
+                assert_eq!(records.len(), 1, "vacuum reclaimed an active frame's visible row");
+                assert_eq!(records[0].get("n").expect("n").to_string(), "1");
+            }
+            drop(frame);
+            exec_conn(&rt, 1, "VACUUM frame_rows");
+            let physical = rt
+                .db()
+                .store()
+                .get_collection("frame_rows")
+                .expect("fixture collection")
+                .query_all(|_| true)
+                .len();
+            assert_eq!(physical, usize::from(!delete), "completed frame leaked its retention pin");
+            clear_current_connection_id();
         }
-        drop(frame);
-        execute(1, "VACUUM frame_rows");
-        let physical = runtime
-            .db()
-            .store()
-            .get_collection("frame_rows")
-            .expect("fixture collection exists")
-            .query_all(|_| true)
-            .len();
-        assert_eq!(
-            physical,
-            usize::from(!delete),
-            "completed frame leaked its retention pin"
-        );
-        clear_current_connection_id();
     }
 
     #[test]
-    fn autocommit_frame_retains_update_until_scan_completes() {
-        verify_frame_survives_vacuum(false, HeldFrame::Ordinary);
-    }
-
-    #[test]
-    fn autocommit_frame_retains_delete_until_scan_completes() {
-        verify_frame_survives_vacuum(true, HeldFrame::Ordinary);
-    }
-
-    #[test]
-    fn nested_frame_retains_history_after_parent_frame_drops() {
-        verify_frame_survives_vacuum(false, HeldFrame::Nested);
-    }
-
-    #[test]
-    fn historical_frame_retains_history_until_scan_completes() {
-        verify_frame_survives_vacuum(true, HeldFrame::Historical);
-    }
-
-    /// Ensure thread-local state from a prior test can't leak into
-    /// the next one — tests in the same binary share the thread.
-    fn reset_thread_locals() {
-        clear_current_tenant();
-        clear_current_auth_identity();
-    }
-
-    #[test]
-    fn autocommit_select_takes_live_snapshot() {
-        reset_thread_locals();
+    fn autocommit_select_takes_live_snapshot_and_survives_index_publication() {
         let rt = fresh_runtime();
         let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text("SELECT 1"))
             .expect("frame builds for SELECT 1");
-
-        // The inclusive bound excludes the next unallocated writer xid.
-        // A pristine manager therefore has a valid empty snapshot at zero.
         let f: &dyn ReadFrame = &frame;
         assert!(f.as_of_floor().is_none(), "live read has no AS OF floor");
         assert_eq!(f.snapshot().xid, rt.snapshot_manager().peek_next_xid() - 1);
         assert!(!f.snapshot().sees(rt.snapshot_manager().peek_next_xid(), 0));
-    }
 
-    #[test]
-    fn autocommit_snapshot_does_not_lose_rows_after_index_publication() {
-        reset_thread_locals();
-        let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE frame_index_race (id INT PRIMARY KEY, status TEXT)")
-            .expect("create fixture");
-        rt.execute_query("INSERT INTO frame_index_race (id, status) VALUES (1, 'old'), (2, 'old')")
-            .expect("insert fixture");
-        rt.execute_query("CREATE INDEX frame_status_hash ON frame_index_race (status) USING HASH")
-            .expect("create index");
+        // Hash index update after snapshot capture
+        exec(&rt, "CREATE TABLE frame_index_race (id INT PRIMARY KEY, status TEXT)");
+        exec(&rt, "INSERT INTO frame_index_race (id, status) VALUES (1, 'old'), (2, 'old')");
+        exec(&rt, "CREATE INDEX frame_status_hash ON frame_index_race (status) USING HASH");
         let sql = "SELECT id FROM frame_index_race WHERE status = 'old'";
-        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql))
-            .expect("capture autocommit snapshot");
-        rt.execute_query("UPDATE frame_index_race SET status = 'new' WHERE id = 1")
-            .expect("publish changed index entry");
-        let reddb_rql::ast::QueryExpr::Table(query) =
-            reddb_rql::modes::parse_multi(sql).expect("parse")
-        else {
-            panic!("expected table query");
-        };
-        let _guards = frame.install(&rt);
-        let records =
-            super::super::query_exec::table::execute_runtime_canonical_table_query_indexed(
-                &rt.db(),
-                &query,
-                Some(rt.index_store_ref()),
-            )
-            .expect("read captured snapshot");
-        let mut ids = records
+        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql)).expect("capture");
+        exec(&rt, "UPDATE frame_index_race SET status = 'new' WHERE id = 1");
+        let mut ids: Vec<_> = indexed_scan_records(&rt, &frame, sql)
             .iter()
-            .map(|record| record.get("id").expect("id").to_string())
-            .collect::<Vec<_>>();
+            .map(|r| r.get("id").expect("id").to_string())
+            .collect();
         ids.sort();
-        assert_eq!(
-            ids,
-            ["1", "2"],
-            "current index omitted a visible historical row"
-        );
-    }
+        assert_eq!(ids, ["1", "2"], "current index omitted a visible historical row");
 
-    #[test]
-    fn captured_dml_snapshot_finds_rows_after_index_publication() {
-        reset_thread_locals();
-        let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE frame_dml_race (id INT PRIMARY KEY, status TEXT)")
-            .expect("create fixture");
-        rt.execute_query("INSERT INTO frame_dml_race (id, status) VALUES (1, 'old'), (2, 'old')")
-            .expect("insert fixture");
-        rt.execute_query("CREATE INDEX frame_dml_status ON frame_dml_race (status) USING HASH")
-            .expect("create index");
-        let sql = "DELETE FROM frame_dml_race WHERE status = 'old'";
-        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql))
-            .expect("capture DML snapshot");
-        rt.execute_query("UPDATE frame_dml_race SET status = 'new' WHERE id = 1")
-            .expect("publish new indexed value");
-        let reddb_rql::ast::QueryExpr::Table(query) =
-            reddb_rql::modes::parse_multi("SELECT id FROM frame_dml_race WHERE status = 'old'")
-                .expect("parse filter")
-        else {
-            panic!("expected table query")
-        };
-        let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("filter");
-        let _guards = frame.install(&rt);
-        let ids = super::super::dml_target_scan::DmlTargetScan::new(
-            &rt,
-            "frame_dml_race",
-            Some(&filter),
-            None,
-        )
-        .find_target_ids()
-        .expect("find DML targets");
-        assert_eq!(
-            ids.len(),
-            2,
-            "DML target scan must discover both snapshot-visible rows"
-        );
-    }
-
-    #[test]
-    fn captured_snapshot_survives_indexed_update_and_delete_for_range_queries() {
-        reset_thread_locals();
-        let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE frame_range_race (id INT PRIMARY KEY, score INT)")
-            .expect("create fixture");
-        rt.execute_query("INSERT INTO frame_range_race (id, score) VALUES (1, 10), (2, 20)")
-            .expect("insert fixture");
-        rt.execute_query("CREATE INDEX frame_score_range ON frame_range_race (score)")
-            .expect("create index");
-        let sql = "SELECT id FROM frame_range_race WHERE score >= 10 AND score <= 20 ORDER BY id";
-        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql))
-            .expect("capture read snapshot");
-        rt.execute_query("UPDATE frame_range_race SET score = 99 WHERE id = 1")
-            .expect("update row");
-        rt.execute_query("DELETE FROM frame_range_race WHERE id = 2")
-            .expect("delete row");
-        let reddb_rql::ast::QueryExpr::Table(query) =
-            reddb_rql::modes::parse_multi(sql).expect("parse")
-        else {
-            panic!("expected table query");
-        };
-        let _guards = frame.install(&rt);
-        let records =
-            super::super::query_exec::table::execute_runtime_canonical_table_query_indexed(
-                &rt.db(),
-                &query,
-                Some(rt.index_store_ref()),
-            )
-            .expect("read captured snapshot");
-        let ids = records
+        // Range index update + delete after snapshot capture
+        exec(&rt, "CREATE TABLE frame_range_race (id INT PRIMARY KEY, score INT)");
+        exec(&rt, "INSERT INTO frame_range_race (id, score) VALUES (1, 10), (2, 20)");
+        exec(&rt, "CREATE INDEX frame_score_range ON frame_range_race (score)");
+        let rsql = "SELECT id FROM frame_range_race WHERE score >= 10 AND score <= 20 ORDER BY id";
+        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(rsql)).expect("capture");
+        exec(&rt, "UPDATE frame_range_race SET score = 99 WHERE id = 1");
+        exec(&rt, "DELETE FROM frame_range_race WHERE id = 2");
+        let ids: Vec<_> = indexed_scan_records(&rt, &frame, rsql)
             .iter()
-            .map(|record| record.get("id").expect("id").to_string())
-            .collect::<Vec<_>>();
+            .map(|r| r.get("id").expect("id").to_string())
+            .collect();
         assert_eq!(ids, ["1", "2"]);
     }
 
     #[test]
-    fn dml_target_scan_does_not_retry_inside_stored_function_budget() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-        reset_thread_locals();
+    fn dml_target_scan_preserves_snapshot_and_respects_function_budget() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+
+        // Post-capture index update still finds both rows
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE dml_budget_guard (id INT, status TEXT)")
-            .expect("create fixture");
-        rt.execute_query("INSERT INTO dml_budget_guard (id, status) VALUES (1, 'old')")
-            .expect("insert fixture");
-        rt.execute_query("CREATE INDEX dml_budget_status ON dml_budget_guard (status) USING HASH")
-            .expect("create index");
+        exec(&rt, "CREATE TABLE frame_dml_race (id INT PRIMARY KEY, status TEXT)");
+        exec(&rt, "INSERT INTO frame_dml_race (id, status) VALUES (1, 'old'), (2, 'old')");
+        exec(&rt, "CREATE INDEX frame_dml_status ON frame_dml_race (status) USING HASH");
+        let frame = StatementExecutionFrame::build(
+            &rt,
+            StatementIdentity::Text("DELETE FROM frame_dml_race WHERE status = 'old'"),
+        )
+        .expect("capture DML snapshot");
+        exec(&rt, "UPDATE frame_dml_race SET status = 'new' WHERE id = 1");
+        assert_eq!(
+            dml_targets_for(&rt, &frame, "frame_dml_race", "SELECT id FROM frame_dml_race WHERE status = 'old'").len(),
+            2,
+            "DML target scan must discover both snapshot-visible rows"
+        );
+
+        // Stored function budget skips indexed retry
+        let rt = fresh_runtime();
+        exec(&rt, "CREATE TABLE dml_budget_guard (id INT, status TEXT)");
+        exec(&rt, "INSERT INTO dml_budget_guard (id, status) VALUES (1, 'old')");
+        exec(&rt, "CREATE INDEX dml_budget_status ON dml_budget_guard (status) USING HASH");
         let frame = StatementExecutionFrame::build(
             &rt,
             StatementIdentity::Text("DELETE FROM dml_budget_guard WHERE status = 'old'"),
         )
         .expect("capture snapshot");
-        let reddb_rql::ast::QueryExpr::Table(query) =
-            reddb_rql::modes::parse_multi("SELECT id FROM dml_budget_guard WHERE status = 'old'")
-                .expect("parse filter")
-        else {
-            panic!("expected table query")
-        };
-        let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("filter");
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&calls);
         *rt.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |collection, phase| {
@@ -1708,100 +1602,55 @@ mod tests {
                 observed.fetch_add(1, Ordering::SeqCst);
             }
         }));
-        let _budget = super::super::function_budget::Scope::enter(1_000, 10_000)
-            .expect("stored function budget");
-        let _guards = frame.install(&rt);
-        let ids = super::super::dml_target_scan::DmlTargetScan::new(
-            &rt,
-            "dml_budget_guard",
-            Some(&filter),
-            None,
-        )
-        .find_target_ids()
-        .expect("find DML targets");
-        assert_eq!(ids.len(), 1);
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            0,
-            "bounded stored functions must not retry indexed discovery"
-        );
+        {
+            let _budget = super::super::function_budget::Scope::enter(1_000, 10_000).expect("budget");
+            assert_eq!(
+                dml_targets_for(&rt, &frame, "dml_budget_guard", "SELECT id FROM dml_budget_guard WHERE status = 'old'").len(),
+                1
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "bounded stored functions must not retry indexed discovery");
         *rt.index_store_ref().mutation_hook.lock() = None;
-    }
 
-    #[test]
-    fn dml_target_selection_preserves_snapshot_when_publication_races() {
-        use std::sync::{mpsc, Arc, Mutex};
-        use std::time::Duration;
-        reset_thread_locals();
+        // Racing publication during target selection still sees both rows
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE dml_lookup_race (id INT PRIMARY KEY, status TEXT)")
-            .expect("create fixture");
-        rt.execute_query("INSERT INTO dml_lookup_race (id, status) VALUES (1, 'old'), (2, 'old')")
-            .expect("insert fixture");
-        rt.execute_query("CREATE INDEX dml_lookup_status ON dml_lookup_race (status) USING HASH")
-            .expect("create index");
+        exec(&rt, "CREATE TABLE dml_lookup_race (id INT PRIMARY KEY, status TEXT)");
+        exec(&rt, "INSERT INTO dml_lookup_race (id, status) VALUES (1, 'old'), (2, 'old')");
+        exec(&rt, "CREATE INDEX dml_lookup_status ON dml_lookup_race (status) USING HASH");
         let frame = StatementExecutionFrame::build(
             &rt,
             StatementIdentity::Text("DELETE FROM dml_lookup_race WHERE status = 'old'"),
         )
         .expect("capture snapshot");
-        let reddb_rql::ast::QueryExpr::Table(query) =
-            reddb_rql::modes::parse_multi("SELECT id FROM dml_lookup_race WHERE status = 'old'")
-                .expect("parse filter")
-        else {
-            panic!("expected table query")
-        };
-        let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("filter");
         let (started_tx, started_rx) = mpsc::channel();
         let (published_tx, published_rx) = mpsc::channel();
         let published_rx = Mutex::new(published_rx);
-        let first = std::sync::atomic::AtomicBool::new(true);
+        let first = AtomicBool::new(true);
         *rt.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |collection, phase| {
             if collection == "dml_lookup_race"
                 && phase == super::super::index_store::MutationTestPhase::DmlTargetSelectionStarted
-                && first.swap(false, std::sync::atomic::Ordering::SeqCst)
+                && first.swap(false, Ordering::SeqCst)
             {
                 started_tx.send(()).expect("notify writer");
-                published_rx
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("writer published");
+                published_rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).expect("writer published");
             }
         }));
         std::thread::scope(|scope| {
             let writer_rt = &rt;
             let writer = scope.spawn(move || {
-                started_rx
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("lookup started");
-                writer_rt
-                    .execute_query("UPDATE dml_lookup_race SET status = 'new' WHERE id = 1")
-                    .expect("publish update");
+                started_rx.recv_timeout(Duration::from_secs(10)).expect("lookup started");
+                exec(writer_rt, "UPDATE dml_lookup_race SET status = 'new' WHERE id = 1");
                 published_tx.send(()).expect("release lookup");
             });
             let limits = super::super::resource_limits::ResourceLimits {
                 max_query_duration: Some(Duration::from_secs(30)),
                 ..Default::default()
             };
-            let slots = std::sync::atomic::AtomicU64::new(0);
-            let _budget = super::super::query_budget::Scope::enter(&limits, &slots)
-                .expect("query deadline scope");
-            let _guards = frame.install(&rt);
-            let ids = super::super::dml_target_scan::DmlTargetScan::new(
-                &rt,
-                "dml_lookup_race",
-                Some(&filter),
-                None,
-            )
-            .find_target_ids()
-            .expect("find DML targets");
+            let slots = AtomicU64::new(0);
+            let _budget = super::super::query_budget::Scope::enter(&limits, &slots).expect("deadline scope");
+            let ids = dml_targets_for(&rt, &frame, "dml_lookup_race", "SELECT id FROM dml_lookup_race WHERE status = 'old'");
             writer.join().expect("writer thread");
-            assert_eq!(
-                ids.len(),
-                2,
-                "racing publication must not omit a snapshot-visible row"
-            );
+            assert_eq!(ids.len(), 2, "racing publication must not omit a snapshot-visible row");
         });
         *rt.index_store_ref().mutation_hook.lock() = None;
     }
@@ -1810,41 +1659,16 @@ mod tests {
     fn replica_replay_preserves_snapshots_across_insert_update_and_delete() {
         use crate::replication::cdc::{change_record_from_entity, ChangeOperation};
         use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
-        reset_thread_locals();
         let source = fresh_runtime();
         let replica = fresh_runtime();
         for rt in [&source, &replica] {
-            rt.execute_query("CREATE TABLE replica_snapshot (id INT, status TEXT)")
-                .expect("schema");
+            exec(rt, "CREATE TABLE replica_snapshot (id INT, status TEXT)");
         }
-        replica
-            .execute_query(
-                "CREATE INDEX replica_snapshot_status ON replica_snapshot (status) USING HASH",
-            )
-            .expect("index");
+        exec(&replica, "CREATE INDEX replica_snapshot_status ON replica_snapshot (status) USING HASH");
         let sql = "SELECT id FROM replica_snapshot WHERE status = 'old'";
-        let capture = || {
-            StatementExecutionFrame::build(&replica, StatementIdentity::Text(sql)).expect("capture")
-        };
-        let read = |frame: &StatementExecutionFrame| {
-            let reddb_rql::ast::QueryExpr::Table(query) =
-                reddb_rql::modes::parse_multi(sql).expect("parse")
-            else {
-                panic!("table")
-            };
-            let _guards = frame.install(&replica);
-            super::super::query_exec::table::execute_runtime_canonical_table_query_indexed(
-                &replica.db(),
-                &query,
-                Some(replica.index_store_ref()),
-            )
-            .expect("snapshot read")
-            .len()
-        };
-        let empty = capture();
-        source
-            .execute_query("INSERT INTO replica_snapshot (id, status) VALUES (1, 'old')")
-            .expect("insert");
+        let capture = |q: &str| StatementExecutionFrame::build(&replica, StatementIdentity::Text(q)).expect("capture");
+        let empty = capture(sql);
+        exec(&source, "INSERT INTO replica_snapshot (id, status) VALUES (1, 'old')");
         let applier = LogicalChangeApplier::new(0);
         let replay = |lsn, op| {
             let entity = source
@@ -1852,376 +1676,145 @@ mod tests {
                 .store()
                 .get_collection("replica_snapshot")
                 .unwrap()
-                .query_all(|entity| entity.xmax == 0)
+                .query_all(|e| e.xmax == 0)
                 .pop()
                 .unwrap();
             applier
                 .apply(
                     &replica.db(),
-                    &change_record_from_entity(
-                        lsn,
-                        1,
-                        op,
-                        "replica_snapshot",
-                        "table",
-                        &entity,
-                        12,
-                        None,
-                    ),
+                    &change_record_from_entity(lsn, 1, op, "replica_snapshot", "table", &entity, 12, None),
                     ApplyMode::Replica,
                 )
                 .expect("replay");
         };
         replay(1, ChangeOperation::Insert);
-        assert_eq!(
-            read(&empty),
-            0,
-            "replay must not backdate an insert into an earlier snapshot"
-        );
-        let inserted = capture();
-        source
-            .execute_query("UPDATE replica_snapshot SET status = 'new' WHERE id = 1")
-            .expect("update");
+        assert_eq!(indexed_scan_records(&replica, &empty, sql).len(), 0, "replay must not backdate insert");
+        let inserted = capture(sql);
+        exec(&source, "UPDATE replica_snapshot SET status = 'new' WHERE id = 1");
         replay(2, ChangeOperation::Update);
-        assert_eq!(read(&inserted), 1, "old version remains visible");
-        assert_eq!(read(&capture()), 0, "fresh snapshot uses the updated index");
-        // A snapshot of all rows must retain the deleted version as well.
+        assert_eq!(indexed_scan_records(&replica, &inserted, sql).len(), 1, "old version remains visible");
+        assert_eq!(indexed_scan_records(&replica, &capture(sql), sql).len(), 0, "fresh snapshot uses updated index");
         let all_sql = "SELECT id FROM replica_snapshot";
-        let before_delete =
-            StatementExecutionFrame::build(&replica, StatementIdentity::Text(all_sql)).unwrap();
+        let before_delete = capture(all_sql);
         replay(3, ChangeOperation::Delete);
-        let reddb_rql::ast::QueryExpr::Table(query) =
-            reddb_rql::modes::parse_multi(all_sql).unwrap()
-        else {
-            panic!("table")
-        };
-        {
-            let _guards = before_delete.install(&replica);
-            assert_eq!(
-                super::super::query_exec::table::execute_runtime_canonical_table_query_indexed(
-                    &replica.db(),
-                    &query,
-                    Some(replica.index_store_ref())
-                )
-                .unwrap()
-                .len(),
-                1
-            );
-        }
-        assert_eq!(
-            replica.execute_query(all_sql).unwrap().result.records.len(),
-            0
-        );
+        assert_eq!(indexed_scan_records(&replica, &before_delete, all_sql).len(), 1);
+        assert_eq!(exec(&replica, all_sql).result.records.len(), 0);
     }
 
     #[test]
     fn autocommit_index_reads_keep_old_rows_while_another_transaction_is_open() {
-        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-        reset_thread_locals();
         let rt = fresh_runtime();
-        let execute = |connection, sql: &str| {
-            set_current_connection_id(connection);
-            let result = rt.execute_query(sql);
-            clear_current_connection_id();
-            result.expect("statement")
-        };
-        execute(1, "CREATE TABLE active_writer_rows (id INT, status TEXT)");
-        execute(
-            1,
-            "INSERT INTO active_writer_rows (id, status) VALUES (1, 'old')",
-        );
-        execute(
-            1,
-            "CREATE INDEX active_writer_status ON active_writer_rows (status) USING HASH",
-        );
-        execute(2, "BEGIN");
-        execute(
-            2,
-            "UPDATE active_writer_rows SET status = 'new' WHERE id = 1",
-        );
-        assert_eq!(
-            execute(1, "SELECT id FROM active_writer_rows WHERE status = 'old'")
-                .result
-                .records
-                .len(),
-            1
-        );
-        assert_eq!(
-            execute(1, "SELECT id FROM active_writer_rows WHERE status = 'new'")
-                .result
-                .records
-                .len(),
-            0
-        );
-        execute(2, "ROLLBACK");
-        assert_eq!(
-            execute(1, "SELECT id FROM active_writer_rows WHERE status = 'old'")
-                .result
-                .records
-                .len(),
-            1
-        );
+        exec_conn(&rt, 1, "CREATE TABLE active_writer_rows (id INT, status TEXT)");
+        exec_conn(&rt, 1, "INSERT INTO active_writer_rows (id, status) VALUES (1, 'old')");
+        exec_conn(&rt, 1, "CREATE INDEX active_writer_status ON active_writer_rows (status) USING HASH");
+        exec_conn(&rt, 2, "BEGIN");
+        exec_conn(&rt, 2, "UPDATE active_writer_rows SET status = 'new' WHERE id = 1");
+        assert_eq!(exec_conn(&rt, 1, "SELECT id FROM active_writer_rows WHERE status = 'old'").result.records.len(), 1);
+        assert_eq!(exec_conn(&rt, 1, "SELECT id FROM active_writer_rows WHERE status = 'new'").result.records.len(), 0);
+        exec_conn(&rt, 2, "ROLLBACK");
+        assert_eq!(exec_conn(&rt, 1, "SELECT id FROM active_writer_rows WHERE status = 'old'").result.records.len(), 1);
     }
 
     #[test]
-    fn frame_captures_identity_and_scope() {
-        reset_thread_locals();
-        set_current_tenant("acme".to_string());
-        set_current_auth_identity("alice".to_string(), Role::Write);
-
+    fn frame_captures_identity_scope_and_routes_result_cache_with_volatility() {
+        // Scope + identity captured and folded into cache key
         let rt = fresh_runtime();
-        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text("SELECT 1"))
-            .expect("frame builds");
+        set_current_tenant("acme".into());
+        set_current_auth_identity("alice".into(), Role::Write);
+        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text("SELECT 1")).expect("frame");
         let f: &dyn ReadFrame = &frame;
-
         assert_eq!(f.effective_scope(), Some("acme"));
-        let id = f.identity().expect("identity captured");
-        assert_eq!(id.0, "alice");
-        assert!(matches!(id.1, Role::Write));
+        assert_eq!(f.identity(), Some(("alice", Role::Write)));
+        assert!(f.cache_key().contains("acme") && f.cache_key().contains("alice"));
 
-        // Cache key mixes scope + identity so two callers under
-        // different tenants never share a cache slot.
-        assert!(
-            f.cache_key().contains("acme") && f.cache_key().contains("alice"),
-            "cache key folds in scope + identity, got {:?}",
-            f.cache_key()
-        );
+        // SELECT populates scoped cache key
+        set_current_auth_identity("alice".into(), Role::Read);
+        assert_eq!(exec(&rt, "SELECT 1").statement_type, "select");
+        {
+            let cache = rt.inner.result_blob_entries.read();
+            assert!(cache.0.keys().any(|k| k.contains("acme") && k.contains("alice")));
+        }
 
-        reset_thread_locals();
-    }
-
-    #[test]
-    fn as_of_rejects_non_versioned_user_collection() {
-        reset_thread_locals();
+        // Plain SELECT populates blob backend after promotion
         let rt = fresh_runtime();
-
-        // `not_versioned` is a plain user collection — the frame
-        // builder must reject AS OF until the caller opts in via
-        // `vcs.set_versioned`.
-        let err = match StatementExecutionFrame::build(
-            &rt,
-            StatementIdentity::Text("SELECT * FROM not_versioned AS OF COMMIT 'deadbeef'"),
-        ) {
-            Err(e) => e,
-            Ok(_) => panic!("AS OF on non-versioned user collection rejected"),
-        };
-
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("AS OF requires a versioned collection"),
-            "expected AS OF rejection, got: {msg}"
-        );
-    }
-
-    /// End-to-end proof that the SELECT path consumes a `ReadFrame`.
-    ///
-    /// Sets a tenant + identity via the public thread-local API the
-    /// runtime uses for ambient scope, drives a real `SELECT` through
-    /// `execute_query`, then inspects the result cache that the SELECT
-    /// path populates via `frame.cache_key()`. The key only carries
-    /// the tenant + identity *because* it was built through the frame —
-    /// reverting the wiring to inline `current_tenant()` /
-    /// `current_auth_identity()` reads would still pass this test, but
-    /// dropping the frame entirely (so the SELECT path stopped touching
-    /// `cache_key`) would break it.
-    #[test]
-    fn select_path_routes_through_frame_cache_key() {
-        reset_thread_locals();
-        set_current_tenant("acme".to_string());
-        set_current_auth_identity("alice".to_string(), Role::Read);
-
-        let rt = fresh_runtime();
-        let result = rt
-            .execute_query("SELECT 1")
-            .expect("SELECT 1 executes under tenant=acme/identity=alice");
-        assert_eq!(result.statement_type, "select");
-
-        // The textual SELECT path builds a frame and
-        // writes its result through `frame.cache_key()`. That key folds
-        // tenant + identity in via `result_cache_key`, so finding "acme"
-        // and "alice" inside any cached key proves the frame was the
-        // seam used.
-        let cache = rt.inner.result_blob_entries.read();
-        let any_keyed_with_scope = cache
-            .0
-            .keys()
-            .any(|k| k.contains("acme") && k.contains("alice"));
-        assert!(
-            any_keyed_with_scope,
-            "expected at least one result-cache key carrying tenant+identity, \
-             got keys: {:?}",
-            cache.0.keys().collect::<Vec<_>>()
-        );
-
-        reset_thread_locals();
-    }
-
-    /// A SELECT that calls a volatile builtin (here:
-    /// `pg_advisory_unlock`, the volatile token the runtime currently
-    /// recognises in `query_has_volatile_builtin`) must NOT populate
-    /// the result cache. Any caller hitting the cache after this would
-    /// see a stale answer for an inherently-volatile query, so the
-    /// SELECT path gates writes through `frame.should_cache_result()`.
-    ///
-    /// Deletion test: removing `ReadFrame::should_cache_result`, or
-    /// reverting the SELECT path to skip its safety gate, would let
-    /// the result cache silently absorb this statement and break the
-    /// assertion below.
-    #[test]
-    fn volatile_select_does_not_populate_result_cache() {
-        reset_thread_locals();
-        let rt = fresh_runtime();
-
-        // Frame-level invariant: the volatile-builtin signal collapses
-        // `should_cache_result` to false even for an autocommit /
-        // out-of-tx connection.
-        let frame = StatementExecutionFrame::build(
-            &rt,
-            StatementIdentity::Text("SELECT pg_advisory_unlock(1)"),
-        )
-        .expect("frame");
-        let f: &dyn ReadFrame = &frame;
-        assert!(
-            !f.should_cache_result(),
-            "volatile builtin must disable result-cache safety"
-        );
-
-        // End-to-end: drive the volatile SELECT through `execute_query`
-        // and confirm no entry was stamped under its cache key. Other
-        // entries from prior tests sharing the binary may exist, so we
-        // assert specifically on this query's key.
-        let _ = rt
-            .execute_query("SELECT pg_advisory_unlock(1)")
-            .expect("volatile SELECT executes");
-        let cache = rt.inner.result_blob_entries.read();
-        let key = result_cache_key("SELECT pg_advisory_unlock(1)");
-        assert!(
-            !cache.0.contains_key(&key),
-            "volatile SELECT must not populate result cache, found key {key:?} in {:?}",
-            cache.0.keys().collect::<Vec<_>>()
-        );
-
-        reset_thread_locals();
-    }
-
-    #[test]
-    fn result_cache_populates_blob_path() {
-        reset_thread_locals();
-        let rt = fresh_runtime();
-        let result = rt.execute_query("SELECT 1").expect("SELECT 1 executes");
-        assert_eq!(result.statement_type, "select");
-
+        assert_eq!(exec(&rt, "SELECT 1").statement_type, "select");
         let key = result_cache_key("SELECT 1");
         rt.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
         rt.promote_volatile_result_cache_entry();
-        assert!(
-            rt.inner
-                .result_blob_cache
-                .get("runtime.result_cache", &key)
-                .is_some(),
-            "blob backend should stamp the Blob Cache path"
-        );
+        assert!(rt.inner.result_blob_cache.get("runtime.result_cache", &key).is_some());
         assert!(rt.inner.result_blob_entries.read().0.contains_key(&key));
+
+        // Volatile SELECT is kept out of both map and blob cache
+        let vq = "SELECT pg_advisory_unlock(1)";
+        let vframe = StatementExecutionFrame::build(&rt, StatementIdentity::Text(vq)).expect("frame");
+        assert!(!ReadFrame::should_cache_result(&vframe));
+        let _ = exec(&rt, vq);
+        let vkey = result_cache_key(vq);
+        assert!(!rt.inner.result_blob_entries.read().0.contains_key(&vkey));
+        assert!(rt.inner.result_blob_cache.get("runtime.result_cache", &vkey).is_none());
+
+        // Expr frame opts out of result cache
+        let expr = QueryExpr::Table(reddb_rql::ast::TableQuery::new("t"));
+        let eframe = StatementExecutionFrame::build(&rt, StatementIdentity::Expr(&expr)).expect("expr frame");
+        assert!(eframe.cache_key().is_empty() && !eframe.can_read_result_cache());
+        reset_thread_locals();
     }
 
     #[test]
-    fn blob_cache_backend_keeps_volatile_select_out_of_blob_path() {
-        reset_thread_locals();
-        let rt = fresh_runtime();
-        let _ = rt
-            .execute_query("SELECT pg_advisory_unlock(1)")
-            .expect("volatile SELECT executes");
-        let key = result_cache_key("SELECT pg_advisory_unlock(1)");
-        assert!(
-            rt.inner
-                .result_blob_cache
-                .get("runtime.result_cache", &key)
-                .is_none(),
-            "volatile SELECT must not populate blob result cache"
-        );
-        assert!(!rt.inner.result_blob_entries.read().0.contains_key(&key));
-    }
-
-    #[test]
-    fn as_of_on_red_collection_records_floor() {
-        reset_thread_locals();
+    fn as_of_frame_enforces_versioning_records_floor_and_rejects_expr() {
         let rt = fresh_runtime();
 
-        // `red_*` collections always allow AS OF. The frame should
-        // resolve to a concrete xid and surface it via the Interface.
+        // Non-versioned user collection rejected
+        let err = StatementExecutionFrame::build(
+            &rt,
+            StatementIdentity::Text("SELECT * FROM not_versioned AS OF COMMIT 'deadbeef'"),
+        )
+        .err()
+        .expect("non-versioned AS OF rejected");
+        assert!(err.to_string().contains("AS OF requires a versioned collection"), "got: {err}");
+
+        // red.* collection allowed and records xid floor
         let frame = StatementExecutionFrame::build(
             &rt,
             StatementIdentity::Text("SELECT * FROM red.vcs.commits AS OF SNAPSHOT 1"),
         )
-        .expect("AS OF SNAPSHOT 1 on red.vcs.commits resolves");
-
+        .expect("AS OF SNAPSHOT 1 resolves");
         let f: &dyn ReadFrame = &frame;
-        assert_eq!(
-            f.as_of_floor(),
-            Some(1),
-            "AS OF SNAPSHOT 1 records xid=1 as the floor"
-        );
+        assert_eq!(f.as_of_floor(), Some(1));
         assert_eq!(f.snapshot().xid, 1);
+        assert!(f.snapshot().in_progress.is_empty());
+
+        // Pre-parsed expr with AS OF refused loudly
+        let mut table = reddb_rql::ast::TableQuery::new("red.vcs.commits");
+        table.as_of = Some(reddb_rql::ast::AsOfClause::Snapshot(1));
+        let expr = QueryExpr::Table(table);
+        let err = StatementExecutionFrame::build(&rt, StatementIdentity::Expr(&expr))
+            .err()
+            .expect("expr AS OF refused");
         assert!(
-            f.snapshot().in_progress.is_empty(),
-            "historical reads have no in-progress set"
+            err.to_string().contains("AS OF cannot be resolved from a pre-parsed expression"),
+            "got: {err}"
         );
     }
 
-    /// The frame classifies common SQL prefixes into the coarse
-    /// `Privilege` / `LockIntent` buckets at build time. This test
-    /// pins the mapping so a regression that silently re-routes
-    /// (e.g. INSERT classified as Read) surfaces here, not at a
-    /// downstream privilege gate.
     #[test]
-    fn frame_classifies_privilege_and_lock_intent_from_prefix() {
-        reset_thread_locals();
+    fn frame_classifies_privilege_lock_intent_and_enforces_gates() {
         let rt = fresh_runtime();
-
         let cases = [
             ("SELECT 1", Privilege::Read, LockIntent::Shared),
             ("LIST KV settings", Privilege::Read, LockIntent::Shared),
-            (
-                "KV GET settings.feature",
-                Privilege::Read,
-                LockIntent::Shared,
-            ),
+            ("KV GET settings.feature", Privilege::Read, LockIntent::Shared),
             ("VAULT LIST secrets", Privilege::Read, LockIntent::Shared),
-            (
-                "INSERT INTO t (id) VALUES (1)",
-                Privilege::Write,
-                LockIntent::Exclusive,
-            ),
-            (
-                "KV PUT settings.feature = 'on'",
-                Privilege::Write,
-                LockIntent::Exclusive,
-            ),
-            (
-                "VAULT PUT secrets.api = 'x'",
-                Privilege::Write,
-                LockIntent::Exclusive,
-            ),
-            (
-                "UPDATE t SET x = 1 WHERE id = 1",
-                Privilege::Write,
-                LockIntent::Exclusive,
-            ),
-            (
-                "DELETE FROM t WHERE id = 1",
-                Privilege::Write,
-                LockIntent::Exclusive,
-            ),
-            (
-                "CREATE TABLE foo (id INT)",
-                Privilege::Write,
-                LockIntent::Exclusive,
-            ),
+            ("INSERT INTO t (id) VALUES (1)", Privilege::Write, LockIntent::Exclusive),
+            ("KV PUT settings.feature = 'on'", Privilege::Write, LockIntent::Exclusive),
+            ("VAULT PUT secrets.api = 'x'", Privilege::Write, LockIntent::Exclusive),
+            ("UPDATE t SET x = 1 WHERE id = 1", Privilege::Write, LockIntent::Exclusive),
+            ("DELETE FROM t WHERE id = 1", Privilege::Write, LockIntent::Exclusive),
+            ("CREATE TABLE foo (id INT)", Privilege::Write, LockIntent::Exclusive),
             ("BEGIN", Privilege::None, LockIntent::None),
             ("COMMIT", Privilege::None, LockIntent::None),
             ("SET timezone = 'UTC'", Privilege::None, LockIntent::None),
         ];
-
         for (q, want_priv, want_lock) in cases {
             let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(q))
                 .unwrap_or_else(|e| panic!("frame builds for {q:?}: {e}"));
@@ -2229,325 +1822,90 @@ mod tests {
             assert_eq!(f.required_privilege(), want_priv, "privilege for {q:?}");
             assert_eq!(f.lock_intent(), want_lock, "lock intent for {q:?}");
         }
-    }
 
-    /// Deletion-test for `ReadFrame::required_privilege`: a SELECT
-    /// driven through `execute_query` under an identity whose role
-    /// doesn't satisfy the frame's coarse `Read` privilege gets
-    /// denied with the frame's signal.
-    ///
-    /// We test the gate by classifying an INSERT (which the frame
-    /// reports as `Privilege::Write`) under `Role::Read` — the only
-    /// pair the legacy fallback would also reject, but here the
-    /// rejection comes through `frame.check_query_privilege` BEFORE
-    /// the parsed-expression walker runs. Removing
-    /// `required_privilege` (or the `is_satisfied_by` consult inside
-    /// `check_query_privilege`) would force the deny path back to the
-    /// inline `RedDBRuntime::check_query_privilege` walker — but the
-    /// auth_store gate up there is bypassed when no auth_store is
-    /// wired (embedded test mode), so this test would FLIP from
-    /// denied to permitted and break the assertion below.
-    #[test]
-    fn insert_under_read_role_denied_via_frame_privilege() {
-        reset_thread_locals();
-        set_current_auth_identity("alice".to_string(), Role::Read);
+        // Control statement short-circuits intent locks
+        let begin_frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text("BEGIN")).expect("BEGIN");
+        let expr = QueryExpr::Table(reddb_rql::ast::TableQuery::new("t"));
+        assert!(begin_frame.acquire_intent_locks(&rt, &expr).expect("no lock").is_none());
 
-        let rt = fresh_runtime();
-        // Bypass parser by reaching into the frame directly: the
-        // frame derives privilege from the SQL prefix without
-        // needing an auth_store wired up. Driving end-to-end via
-        // `execute_query` would also reject (no table `t`), but for
-        // a different reason — we want to pin the privilege seam.
-        let frame = StatementExecutionFrame::build(
+        // Role::Read denied for INSERT via frame's coarse privilege gate
+        set_current_auth_identity("alice".into(), Role::Read);
+        let ins_frame = StatementExecutionFrame::build(
             &rt,
             StatementIdentity::Text("INSERT INTO t (id) VALUES (1)"),
         )
-        .expect("frame builds for INSERT");
-        let f: &dyn ReadFrame = &frame;
-        assert_eq!(
-            f.required_privilege(),
-            Privilege::Write,
-            "INSERT classified as Write"
-        );
-        let id = f.identity().expect("identity captured");
-        assert!(
-            !f.required_privilege().is_satisfied_by(id.1),
-            "Role::Read does not satisfy Privilege::Write — frame must deny"
-        );
-
-        // End-to-end: the frame's `check_query_privilege` sees the
-        // (Read role, Write privilege) mismatch and denies before
-        // dispatch. We drive a synthetic `QueryExpr::Table` because
-        // the SELECT/INSERT parser would happen to also fail, and we
-        // want the failure to come from the privilege seam.
-        use reddb_rql::ast::{QueryExpr, TableQuery};
-        let expr = QueryExpr::Table(TableQuery::new("t"));
-        let err = frame
-            .check_query_privilege(&rt, &expr)
-            .expect_err("denied via frame's coarse privilege gate");
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("permission denied") && msg.contains("Write"),
-            "expected frame-level Write deny, got: {msg}"
-        );
-
+        .expect("INSERT frame");
+        let f: &dyn ReadFrame = &ins_frame;
+        assert_eq!(f.required_privilege(), Privilege::Write);
+        assert!(!f.required_privilege().is_satisfied_by(f.identity().expect("id").1));
+        let msg = ins_frame.check_query_privilege(&rt, &expr).expect_err("denied").to_string();
+        assert!(msg.contains("permission denied") && msg.contains("Write"), "got: {msg}");
         reset_thread_locals();
     }
 
-    /// End-to-end proof that the frame-owned row-buffer arena (#885) is
-    /// wired into the SELECT path and produces observable results
-    /// byte-identical to the per-request-allocation baseline.
-    ///
-    /// A table with more rows than the streaming high-water mark
-    /// (`DEFAULT_HIGH_WATER_MARK`) forces the `execute_runtime_table_query_in`
-    /// path to assemble many chunks, each leasing/recycling the frame
-    /// arena's single chunk buffer. Driving it through `execute_query`
-    /// (which builds a `StatementExecutionFrame` and lends its arena)
-    /// must return every inserted row, in order — exactly what the
-    /// allocate-per-chunk path returned. A bug in the arena wiring
-    /// (dropped rows, bled rows, mis-ordering) would surface here.
     #[test]
     fn large_select_through_frame_arena_returns_all_rows_in_order() {
-        reset_thread_locals();
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE big (id INT)")
-            .expect("create table");
-
-        // > DEFAULT_HIGH_WATER_MARK (1024) rows so the streaming channel
-        // spans multiple chunks and the arena buffer is reused.
+        exec(&rt, "CREATE TABLE big (id INT)");
         const N: usize = 2_500;
         for start in (0..N).step_by(250) {
-            let end = (start + 250).min(N);
-            let values = (start..end)
+            let values = (start..(start + 250).min(N))
                 .map(|i| format!("({i})"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            rt.execute_query(&format!("INSERT INTO big (id) VALUES {values}"))
-                .unwrap_or_else(|err| panic!("insert rows {start}..{end}: {err:?}"));
+            exec(&rt, &format!("INSERT INTO big (id) VALUES {values}"));
         }
-
-        let result = rt
-            .execute_query("SELECT id FROM big ORDER BY id")
-            .expect("large SELECT executes through the frame arena path");
+        let result = exec(&rt, "SELECT id FROM big ORDER BY id");
         assert_eq!(result.statement_type, "select");
-        assert_eq!(
-            result.result.records.len(),
-            N,
-            "every inserted row streams back through the arena-backed channel"
-        );
+        assert_eq!(result.result.records.len(), N);
         for (i, record) in result.result.records.iter().enumerate() {
-            assert_eq!(
-                record.get("id"),
-                Some(&reddb_types::Value::Integer(i as i64)),
-                "row {i} is byte-identical to the per-request-allocation baseline"
-            );
+            assert_eq!(record.get("id"), Some(&reddb_types::Value::Integer(i as i64)));
         }
-
-        reset_thread_locals();
     }
 
-    /// Transport adapters may decode their wire-specific parameter value
-    /// shapes, but SQL parsing/binding must stay behind the runtime's
-    /// statement entrypoint. This pins the deeper seam introduced for
-    /// parameterized query execution. HTTP, JSON-RPC, RedWire, and gRPC hand
-    /// a `QueryRequest` to the Request module, as does PG wire through the
-    /// shared prepared registry. All paths install a real
-    /// `StatementExecutionFrame` before dispatch.
-    ///
-    /// The Request transports reach the runtime entrypoint one layer deeper:
-    /// `QueryRequestExecutor` calls `execute_query_with_params` on their
-    /// behalf. Their delegation target is the Request seam, so that is what
-    /// is pinned here — the "no binding in the adapter" half is unchanged
-    /// for all.
     #[test]
     fn parameterized_transport_adapters_delegate_binding_to_runtime() {
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let adapters = [
-            ("src/server/handlers_query.rs", "QueryRequestExecutor"),
-            ("src/rpc_stdio.rs", "QueryRequestExecutor"),
-            ("src/wire/redwire/session.rs", "QueryRequestExecutor"),
-            ("src/wire/postgres/server.rs", "QueryRequestExecutor"),
-            ("src/grpc.rs", "QueryRequestExecutor"),
-        ];
-
-        for (relative, delegation) in adapters {
+        for relative in [
+            "src/server/handlers_query.rs",
+            "src/rpc_stdio.rs",
+            "src/wire/redwire/session.rs",
+            "src/wire/postgres/server.rs",
+            "src/grpc.rs",
+        ] {
             let path = manifest_dir.join(relative);
-            let text = std::fs::read_to_string(&path)
-                .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
-            assert!(
-                text.contains(delegation),
-                "{relative} should delegate parameterized query execution through {delegation}"
-            );
-            assert!(
-                !text.contains("user_params::bind"),
-                "{relative} must not bind SQL params in the transport adapter"
-            );
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            assert!(text.contains("QueryRequestExecutor"), "{relative} should delegate via QueryRequestExecutor");
+            assert!(!text.contains("user_params::bind"), "{relative} must not bind SQL params in adapter");
         }
-
-        // The Request module is the only place RedWire's delegation may
-        // bottom out: it must still reach the runtime entrypoint itself.
         let seam = std::fs::read_to_string(manifest_dir.join("src/runtime/query_request.rs"))
             .expect("read src/runtime/query_request.rs");
-        assert!(
-            seam.contains("execute_query_with_params"),
-            "the Request module must execute text SQL through the runtime entrypoint"
-        );
+        assert!(seam.contains("execute_query_with_params"));
     }
 
-    /// Deletion-test for `ReadFrame::lock_intent`: a transaction
-    /// control statement carries `LockIntent::None` and the
-    /// `acquire_intent_locks` path returns `None` without consulting
-    /// `intent_lock_modes_for`. Removing the method (or its consult
-    /// site in `acquire_intent_locks`) would force the lock-mode
-    /// helper to walk a fabricated parsed expression to reach the
-    /// same conclusion — but the assertion that no guard is allocated
-    /// for a `BEGIN` frame would still hold, so we additionally pin
-    /// the classifier mapping above to make the deletion observable.
     #[test]
-    fn control_statement_skips_intent_locks_via_frame() {
-        reset_thread_locals();
+    fn nested_expr_inherits_outer_snapshot_while_nested_text_mints_fresh() {
         let rt = fresh_runtime();
-
-        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text("BEGIN"))
-            .expect("frame builds for BEGIN");
-        let f: &dyn ReadFrame = &frame;
-        assert_eq!(f.lock_intent(), LockIntent::None);
-
-        // Drive `acquire_intent_locks` against a fabricated SELECT
-        // expression that WOULD normally yield `(IS, IS)`; the frame's
-        // `lock_intent() == None` short-circuit must still suppress
-        // the guard.
-        use reddb_rql::ast::{QueryExpr, TableQuery};
-        let expr = QueryExpr::Table(TableQuery::new("t"));
-        let guard = frame
-            .acquire_intent_locks(&rt, &expr)
-            .expect("no lock is attempted");
-        assert!(
-            guard.is_none(),
-            "BEGIN frame's lock_intent=None must short-circuit lock acquisition"
-        );
-    }
-
-    /// Nested sub-execution inside one statement (CTE prelude,
-    /// materialized-view refresh, inline graph TVF) must read the
-    /// enclosing statement's snapshot. Autocommit is the case that used
-    /// to break: `current_snapshot()` mints a fresh high-water mark per
-    /// call, so an inline graph TVF could materialize its nodes and its
-    /// edges under two different snapshots within one statement.
-    #[test]
-    fn nested_frame_inherits_outer_statement_snapshot() {
-        reset_thread_locals();
-        let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE nested_snap (id INT)")
-            .expect("create table");
-
+        exec(&rt, "CREATE TABLE nested_snap (id INT)");
         let outer = StatementExecutionFrame::build(
             &rt,
             StatementIdentity::Text("SELECT * FROM nested_snap"),
         )
-        .expect("outer frame builds");
+        .expect("outer frame");
         let _outer_guards = outer.install(&rt);
-
-        // A write between the two builds moves the high-water mark, so a
-        // re-minting nested frame would land on a different xid.
-        rt.execute_query("INSERT INTO nested_snap (id) VALUES (1)")
-            .expect("concurrent insert");
+        exec(&rt, "INSERT INTO nested_snap (id) VALUES (1)");
 
         let expr = QueryExpr::Table(reddb_rql::ast::TableQuery::new("nested_snap"));
-        let nested = StatementExecutionFrame::build(&rt, StatementIdentity::Expr(&expr))
-            .expect("nested frame builds");
+        let nested_expr = StatementExecutionFrame::build(&rt, StatementIdentity::Expr(&expr))
+            .expect("nested expr frame");
+        assert_eq!(ReadFrame::snapshot(&nested_expr).xid, ReadFrame::snapshot(&outer).xid);
 
-        assert_eq!(
-            ReadFrame::snapshot(&nested).xid,
-            ReadFrame::snapshot(&outer).xid,
-            "nested execution must inherit the outer statement's snapshot"
-        );
-    }
-
-    /// The other side of the same rule, and the one that matters more:
-    /// a nested statement built from *text* is a statement in its own
-    /// right, not part of the enclosing one, so it must mint a fresh
-    /// snapshot and observe everything committed before it.
-    ///
-    /// `apply_batched` (`impl_migrations.rs`) is the load-bearing caller:
-    /// it drives `APPLY MIGRATION … BATCH N ROWS` by re-running the body
-    /// with `LIMIT N` through `execute_query` until fewer than `N` rows
-    /// are affected. Inheriting the outer `APPLY MIGRATION` statement's
-    /// snapshot froze that loop's view, so every iteration re-selected
-    /// the same rows and the migration never converged — 25 rows at
-    /// `BATCH 7` hung instead of finishing in four iterations.
-    #[test]
-    fn nested_text_statement_sees_commits_made_since_the_outer_frame() {
-        reset_thread_locals();
-        let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE nested_text_snap (id INT)")
-            .expect("create table");
-
-        let outer = StatementExecutionFrame::build(
+        let nested_text = StatementExecutionFrame::build(
             &rt,
-            StatementIdentity::Text("SELECT * FROM nested_text_snap"),
+            StatementIdentity::Text("SELECT * FROM nested_snap"),
         )
-        .expect("outer frame builds");
-        let _outer_guards = outer.install(&rt);
-
-        rt.execute_query("INSERT INTO nested_text_snap (id) VALUES (1)")
-            .expect("concurrent insert");
-
-        let nested = StatementExecutionFrame::build(
-            &rt,
-            StatementIdentity::Text("SELECT * FROM nested_text_snap"),
-        )
-        .expect("nested frame builds");
-
-        assert_ne!(
-            ReadFrame::snapshot(&nested).xid,
-            ReadFrame::snapshot(&outer).xid,
-            "a nested text statement must mint a fresh snapshot, not inherit \
-             the enclosing statement's frozen view"
-        );
-    }
-
-    /// A frame with no statement text must not silently answer an
-    /// `AS OF` read with live data. `TableQuery::as_of` is consumed
-    /// nowhere in the runtime or scan path, so the only correct
-    /// behaviours are "resolve it" (text path) or "refuse".
-    #[test]
-    fn expr_frame_rejects_as_of_instead_of_reading_live() {
-        reset_thread_locals();
-        let rt = fresh_runtime();
-
-        let mut table = reddb_rql::ast::TableQuery::new("red.vcs.commits");
-        table.as_of = Some(reddb_rql::ast::AsOfClause::Snapshot(1));
-        let expr = QueryExpr::Table(table);
-
-        let err = match StatementExecutionFrame::build(&rt, StatementIdentity::Expr(&expr)) {
-            Err(err) => err,
-            Ok(_) => panic!("AS OF without statement text must be refused, not read live"),
-        };
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("AS OF cannot be resolved from a pre-parsed expression"),
-            "expected a loud AS OF refusal, got: {msg}"
-        );
-    }
-
-    /// The expression path has no stable text key, so it must opt out of
-    /// the result cache entirely. A kind label (`"table"`, `"insert"`)
-    /// would key every statement of the same kind to one cache slot.
-    #[test]
-    fn expr_frame_opts_out_of_the_result_cache() {
-        reset_thread_locals();
-        let rt = fresh_runtime();
-
-        let expr = QueryExpr::Table(reddb_rql::ast::TableQuery::new("t"));
-        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Expr(&expr))
-            .expect("expr frame builds");
-
-        assert!(frame.cache_key().is_empty(), "expr frame has no cache key");
-        assert!(
-            !frame.can_read_result_cache(),
-            "expr frame must never serve from the result cache"
-        );
+        .expect("nested text frame");
+        assert_ne!(ReadFrame::snapshot(&nested_text).xid, ReadFrame::snapshot(&outer).xid);
     }
 }
 

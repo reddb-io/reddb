@@ -228,47 +228,22 @@ impl AuditEvent {
     /// Render to a single JSONL line, optionally seeded with a
     /// `prev_hash` for the tamper-evident chain.
     pub fn to_json_line(&self, prev_hash: Option<&str>) -> String {
-        let mut object = Map::new();
-        object.insert("ts".to_string(), JsonValue::Number(self.ts as f64));
-        object.insert(
-            "ts_iso".to_string(),
-            JsonValue::String(format_iso8601(self.ts as u64)),
-        );
-        object.insert(
-            "event_id".to_string(),
-            JsonValue::String(self.event_id.clone()),
-        );
-        if let Some(p) = &self.principal {
-            object.insert("principal".to_string(), JsonValue::String(p.clone()));
+        crate::presentation::json_obj! {
+            "ts": self.ts,
+            "ts_iso": format_iso8601(self.ts as u64),
+            "event_id": &self.event_id,
+            ? "principal": self.principal.as_deref(),
+            "source": self.source.as_str(),
+            ? "tenant": self.tenant.as_deref(),
+            "action": &self.action,
+            ? "resource": self.resource.as_deref(),
+            "outcome": self.outcome.as_str(),
+            if !matches!(self.detail, JsonValue::Null) => "detail": self.detail.clone(),
+            ? "remote_addr": self.remote_addr.as_deref(),
+            ? "correlation_id": self.correlation_id.as_deref(),
+            ? "prev_hash": prev_hash,
         }
-        object.insert(
-            "source".to_string(),
-            JsonValue::String(self.source.as_str().to_string()),
-        );
-        if let Some(t) = &self.tenant {
-            object.insert("tenant".to_string(), JsonValue::String(t.clone()));
-        }
-        object.insert("action".to_string(), JsonValue::String(self.action.clone()));
-        if let Some(r) = &self.resource {
-            object.insert("resource".to_string(), JsonValue::String(r.clone()));
-        }
-        object.insert(
-            "outcome".to_string(),
-            JsonValue::String(self.outcome.as_str().to_string()),
-        );
-        if !matches!(self.detail, JsonValue::Null) {
-            object.insert("detail".to_string(), self.detail.clone());
-        }
-        if let Some(ip) = &self.remote_addr {
-            object.insert("remote_addr".to_string(), JsonValue::String(ip.clone()));
-        }
-        if let Some(cid) = &self.correlation_id {
-            object.insert("correlation_id".to_string(), JsonValue::String(cid.clone()));
-        }
-        if let Some(h) = prev_hash {
-            object.insert("prev_hash".to_string(), JsonValue::String(h.to_string()));
-        }
-        JsonValue::Object(object).to_string_compact()
+        .to_string_compact()
     }
 
     /// Parse one JSONL line back into an `AuditEvent`. Returns `None`
@@ -276,15 +251,11 @@ impl AuditEvent {
     /// in the query path use this to filter.
     pub fn parse_line(line: &str) -> Option<Self> {
         let v: JsonValue = crate::json::from_str(line).ok()?;
-        let action = v.get("action")?.as_str()?.to_string();
-        let outcome_s = v.get("outcome").and_then(|n| n.as_str()).unwrap_or("");
-        let outcome = Outcome::parse(outcome_s)?;
+        let opt_str = |k: &str| v.get(k).and_then(|n| n.as_str()).map(str::to_string);
+        let action = opt_str("action")?;
+        let outcome = Outcome::parse(v.get("outcome").and_then(|n| n.as_str()).unwrap_or(""))?;
         let ts = v.get("ts").and_then(|n| n.as_f64()).unwrap_or(0.0) as u128;
-        let event_id = v
-            .get("event_id")
-            .and_then(|n| n.as_str())
-            .unwrap_or("")
-            .to_string();
+        let event_id = opt_str("event_id").unwrap_or_default();
         let source = v
             .get("source")
             .and_then(|n| n.as_str())
@@ -293,30 +264,15 @@ impl AuditEvent {
         Some(Self {
             ts,
             event_id,
-            principal: v
-                .get("principal")
-                .and_then(|n| n.as_str())
-                .map(|s| s.to_string()),
+            principal: opt_str("principal"),
             source,
-            tenant: v
-                .get("tenant")
-                .and_then(|n| n.as_str())
-                .map(|s| s.to_string()),
+            tenant: opt_str("tenant"),
             action,
-            resource: v
-                .get("resource")
-                .and_then(|n| n.as_str())
-                .map(|s| s.to_string()),
+            resource: opt_str("resource"),
             outcome,
             detail: v.get("detail").cloned().unwrap_or(JsonValue::Null),
-            remote_addr: v
-                .get("remote_addr")
-                .and_then(|n| n.as_str())
-                .map(|s| s.to_string()),
-            correlation_id: v
-                .get("correlation_id")
-                .and_then(|n| n.as_str())
-                .map(|s| s.to_string()),
+            remote_addr: opt_str("remote_addr"),
+            correlation_id: opt_str("correlation_id"),
         })
     }
 }
@@ -442,75 +398,26 @@ impl AuditValue {
     }
 }
 
-impl From<String> for AuditValue {
-    fn from(value: String) -> Self {
-        AuditValue::String(value)
-    }
+macro_rules! impl_audit_value_from {
+    ($($ty:ty => |$v:ident| $body:expr),+ $(,)?) => {
+        $(impl From<$ty> for AuditValue {
+            fn from($v: $ty) -> Self { $body }
+        })+
+    };
 }
 
-impl From<&str> for AuditValue {
-    fn from(value: &str) -> Self {
-        AuditValue::String(value.to_string())
-    }
-}
-
-impl From<&String> for AuditValue {
-    fn from(value: &String) -> Self {
-        AuditValue::String(value.clone())
-    }
-}
-
-impl From<Vec<u8>> for AuditValue {
-    fn from(value: Vec<u8>) -> Self {
-        AuditValue::Bytes(value)
-    }
-}
-
-impl From<&[u8]> for AuditValue {
-    fn from(value: &[u8]) -> Self {
-        AuditValue::Bytes(value.to_vec())
-    }
-}
-
-impl From<i64> for AuditValue {
-    fn from(value: i64) -> Self {
-        AuditValue::Number(value)
-    }
-}
-
-impl From<u64> for AuditValue {
-    fn from(value: u64) -> Self {
-        // Saturate at i64::MAX rather than wrapping; audit fields
-        // are observability data, not arithmetic inputs.
-        AuditValue::Number(if value > i64::MAX as u64 {
-            i64::MAX
-        } else {
-            value as i64
-        })
-    }
-}
-
-impl From<u32> for AuditValue {
-    fn from(value: u32) -> Self {
-        AuditValue::Number(value as i64)
-    }
-}
-
-impl From<usize> for AuditValue {
-    fn from(value: usize) -> Self {
-        AuditValue::Number(if value > i64::MAX as usize {
-            i64::MAX
-        } else {
-            value as i64
-        })
-    }
-}
-
-impl From<bool> for AuditValue {
-    fn from(value: bool) -> Self {
-        AuditValue::Bool(value)
-    }
-}
+impl_audit_value_from!(
+    String => |v| AuditValue::String(v),
+    &str => |v| AuditValue::String(v.to_string()),
+    &String => |v| AuditValue::String(v.clone()),
+    Vec<u8> => |v| AuditValue::Bytes(v),
+    &[u8] => |v| AuditValue::Bytes(v.to_vec()),
+    i64 => |v| AuditValue::Number(v),
+    u64 => |v| AuditValue::Number(i64::try_from(v).unwrap_or(i64::MAX)),
+    u32 => |v| AuditValue::Number(i64::from(v)),
+    usize => |v| AuditValue::Number(i64::try_from(v).unwrap_or(i64::MAX)),
+    bool => |v| AuditValue::Bool(v),
+);
 
 impl<T: Into<AuditValue>> From<Option<T>> for AuditValue {
     fn from(value: Option<T>) -> Self {
@@ -735,7 +642,7 @@ impl AuditLogger {
         if !path.as_os_str().is_empty() {
             if let Ok(body) = std::fs::read_to_string(&path) {
                 if let Some(line) = body.lines().last() {
-                    seed = Some(crate::utils::to_hex(&sha256::sha256(line.as_bytes())));
+                    seed = Some(line_sha256_hex(line));
                 }
             }
         }
@@ -900,7 +807,7 @@ impl AuditLogger {
                 return;
             }
         };
-        let mut new_hash = crate::utils::to_hex(&sha256::sha256(line.as_bytes()));
+        let mut new_hash = line_sha256_hex(&line);
         if let Some(url) = &self.stream_url {
             stream_post(url, &line);
         }
@@ -908,7 +815,7 @@ impl AuditLogger {
         if let Some(pruned) = pruned {
             let line = archive_pruned_event(&pruned).to_json_line(Some(&new_hash));
             if append_line_with_rotation(&self.path, &line, u64::MAX).is_ok() {
-                new_hash = crate::utils::to_hex(&sha256::sha256(line.as_bytes()));
+                new_hash = line_sha256_hex(&line);
                 tracing::info!(target: "reddb::audit", "{line}");
             }
         }
@@ -968,10 +875,16 @@ fn writer_loop(
     let periodic_interval = Duration::from_millis(250);
     let mut last_flush = Instant::now();
     let mut buffered_since_fsync: u64 = 0;
+    let flush_sync = |writer: &mut BufWriter<std::fs::File>,
+                      last_flush: &mut Instant,
+                      buffered: &mut u64| {
+        let _ = writer.flush();
+        let _ = writer.get_ref().sync_data();
+        *last_flush = Instant::now();
+        *buffered = 0;
+    };
 
     loop {
-        // Wake up periodically so the periodic-fsync mode can run even
-        // when no events arrive (compliance-driven).
         let recv_timeout = match fsync_mode {
             FsyncMode::Periodic => periodic_interval,
             FsyncMode::Every | FsyncMode::Off => Duration::from_secs(1),
@@ -981,7 +894,7 @@ fn writer_loop(
                 let prev = last_hash.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let line = event.to_json_line(prev.as_deref());
 
-                let line_bytes = line.len() as u64 + 1; // newline
+                let line_bytes = line.len() as u64 + 1;
                 if let Err(err) = write_line(&mut writer, &line) {
                     tracing::warn!(
                         target: "reddb::audit",
@@ -994,9 +907,8 @@ fn writer_loop(
                     }
                 }
                 bytes_written = bytes_written.saturating_add(line_bytes);
-                let new_hash = crate::utils::to_hex(&sha256::sha256(line.as_bytes()));
                 if let Ok(mut g) = last_hash.lock() {
-                    *g = Some(new_hash);
+                    *g = Some(line_sha256_hex(&line));
                 }
                 if let Some(url) = &stream_url {
                     stream_post(url, &line);
@@ -1011,22 +923,14 @@ fn writer_loop(
                         let _ = writer.get_ref().sync_data();
                         buffered_since_fsync = 0;
                     }
-                    FsyncMode::Periodic => {
-                        if last_flush.elapsed() >= periodic_interval {
-                            let _ = writer.flush();
-                            let _ = writer.get_ref().sync_data();
-                            last_flush = Instant::now();
-                            buffered_since_fsync = 0;
-                        }
+                    FsyncMode::Periodic if last_flush.elapsed() >= periodic_interval => {
+                        flush_sync(&mut writer, &mut last_flush, &mut buffered_since_fsync);
                     }
-                    FsyncMode::Off => {}
+                    FsyncMode::Periodic | FsyncMode::Off => {}
                 }
 
-                // Rotation check based on in-memory accounting; BufWriter
-                // metadata can lag.
                 if bytes_written >= max_bytes {
-                    let _ = writer.flush();
-                    let _ = writer.get_ref().sync_data();
+                    flush_sync(&mut writer, &mut last_flush, &mut buffered_since_fsync);
                     let pruned = match rotate(&path) {
                         Ok(pruned) => pruned,
                         Err(err) => {
@@ -1049,8 +953,6 @@ fn writer_loop(
                             break;
                         }
                     }
-                    last_flush = Instant::now();
-                    buffered_since_fsync = 0;
                     bytes_written = 0;
                     if let Some(pruned) = pruned {
                         let prev = last_hash.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1058,7 +960,7 @@ fn writer_loop(
                         if write_line(&mut writer, &line).is_ok() {
                             bytes_written = line.len() as u64 + 1;
                             if let Ok(mut g) = last_hash.lock() {
-                                *g = Some(crate::utils::to_hex(&sha256::sha256(line.as_bytes())));
+                                *g = Some(line_sha256_hex(&line));
                             }
                             tracing::info!(target: "reddb::audit", "{line}");
                         }
@@ -1066,32 +968,18 @@ fn writer_loop(
                 }
             }
             Ok(WriterMsg::Flush(ack)) => {
-                let _ = writer.flush();
-                let _ = writer.get_ref().sync_data();
-                last_flush = Instant::now();
-                buffered_since_fsync = 0;
-                // Acks are sent only after pending == 0; in this design
-                // every event sent before Flush has already been
-                // processed (channel is FIFO), so we can ack now.
+                flush_sync(&mut writer, &mut last_flush, &mut buffered_since_fsync);
                 let _ = ack.send(());
             }
-            Ok(WriterMsg::Shutdown) => {
+            Ok(WriterMsg::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = writer.flush();
                 let _ = writer.get_ref().sync_data();
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if buffered_since_fsync > 0 {
-                    let _ = writer.flush();
-                    let _ = writer.get_ref().sync_data();
-                    last_flush = Instant::now();
-                    buffered_since_fsync = 0;
+                    flush_sync(&mut writer, &mut last_flush, &mut buffered_since_fsync);
                 }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = writer.flush();
-                let _ = writer.get_ref().sync_data();
-                break;
             }
         }
     }
@@ -1099,17 +987,24 @@ fn writer_loop(
     writer_alive.store(false, Ordering::SeqCst);
 }
 
-fn open_active(path: &Path) -> std::io::Result<BufWriter<std::fs::File>> {
+fn line_sha256_hex(line: &str) -> String {
+    crate::utils::to_hex(&sha256::sha256(line.as_bytes()))
+}
+
+fn open_append_file(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             reddb_file::host::create_private_dir(parent)?;
         }
     }
-    let f = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)?;
-    Ok(BufWriter::new(f))
+        .open(path)
+}
+
+fn open_active(path: &Path) -> std::io::Result<BufWriter<std::fs::File>> {
+    open_append_file(path).map(BufWriter::new)
 }
 
 fn write_line(writer: &mut BufWriter<std::fs::File>, line: &str) -> std::io::Result<()> {
@@ -1123,23 +1018,13 @@ fn append_line_with_rotation(
     line: &str,
     max_bytes: u64,
 ) -> std::io::Result<Option<reddb_file::AuditArchivePrune>> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            reddb_file::host::create_private_dir(parent)?;
-        }
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
+    let mut file = open_append_file(path)?;
     file.write_all(line.as_bytes())?;
     file.write_all(b"\n")?;
     file.sync_data()?;
     drop(file);
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() >= max_bytes {
-            return Ok(rotate(path).ok().flatten());
-        }
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() >= max_bytes) {
+        return Ok(rotate(path).ok().flatten());
     }
     Ok(None)
 }
@@ -1187,22 +1072,14 @@ fn archive_pruned_event(pruned: &reddb_file::AuditArchivePrune) -> AuditEvent {
         .filter_map(|path| path.file_name()?.to_str())
         .map(|name| JsonValue::String(name.to_string()))
         .collect();
-    let mut detail = Map::new();
-    detail.insert(
-        "removed".to_string(),
-        JsonValue::Number(archives.len() as f64),
-    );
-    detail.insert("archives".to_string(), JsonValue::Array(archives));
-    detail.insert(
-        "last_removed_hash".to_string(),
-        pruned
-            .last_removed_hash
-            .clone()
-            .map_or(JsonValue::Null, JsonValue::String),
-    );
+    let detail = crate::presentation::json_obj! {
+        "removed": archives.len(),
+        "archives": archives,
+        "last_removed_hash": pruned.last_removed_hash.as_deref(),
+    };
     AuditEvent::builder("audit.archive_pruned")
         .principal("system")
-        .detail(JsonValue::Object(detail))
+        .detail(detail)
         .build()
 }
 
@@ -1298,23 +1175,30 @@ mod tests {
         p
     }
 
-    fn drain(logger: &AuditLogger) {
+    fn drain_body(logger: &AuditLogger) -> String {
         assert!(logger.wait_idle(Duration::from_secs(30)));
+        std::fs::read_to_string(logger.path()).unwrap()
+    }
+
+    fn temp_logger(tag: &str) -> AuditLogger {
+        AuditLogger::for_data_path(&temp_data_path(tag))
+    }
+
+    fn parse_detail_str(line: &str, key: &str) -> String {
+        let parsed: JsonValue = crate::json::from_str(line).unwrap();
+        parsed
+            .get("detail")
+            .and_then(|d| d.get(key))
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string()
     }
 
     #[test]
     fn record_writes_one_line_per_call() {
-        let data = temp_data_path("one-line");
-        let logger = AuditLogger::for_data_path(&data);
-        logger.record(
-            "admin/readonly",
-            "operator",
-            "instance",
-            "ok",
-            JsonValue::Null,
-        );
-        drain(&logger);
-        let body = std::fs::read_to_string(logger.path()).unwrap();
+        let logger = temp_logger("one-line");
+        logger.record("admin/readonly", "operator", "instance", "ok", JsonValue::Null);
+        let body = drain_body(&logger);
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("\"action\":\"admin/readonly\""));
@@ -1323,48 +1207,45 @@ mod tests {
 
     #[test]
     fn record_appends_across_calls() {
-        let data = temp_data_path("append");
-        let logger = AuditLogger::for_data_path(&data);
+        let logger = temp_logger("append");
         logger.record("admin/drain", "op", "instance", "ok", JsonValue::Null);
         logger.record("admin/shutdown", "op", "instance", "ok", JsonValue::Null);
-        drain(&logger);
-        let lines = std::fs::read_to_string(logger.path()).unwrap();
-        assert_eq!(lines.lines().count(), 2);
+        assert_eq!(drain_body(&logger).lines().count(), 2);
     }
 
     #[test]
     fn record_event_emits_full_schema() {
-        let data = temp_data_path("schema");
-        let logger = AuditLogger::for_data_path(&data);
-        let mut detail = Map::new();
-        detail.insert("ms".to_string(), JsonValue::Number(412.0));
-        let ev = AuditEvent::builder("admin/shutdown")
-            .principal("alice@acme")
-            .source(AuditAuthSource::Session)
-            .tenant("acme")
-            .resource("instance")
-            .outcome(Outcome::Success)
-            .detail(JsonValue::Object(detail))
-            .remote_addr("203.0.113.5")
-            .correlation_id("req-42")
-            .build();
-        logger.record_event(ev);
-        drain(&logger);
-        let body = std::fs::read_to_string(logger.path()).unwrap();
-        assert!(body.contains("\"action\":\"admin/shutdown\""));
-        assert!(body.contains("\"principal\":\"alice@acme\""));
-        assert!(body.contains("\"tenant\":\"acme\""));
-        assert!(body.contains("\"source\":\"session\""));
-        assert!(body.contains("\"correlation_id\":\"req-42\""));
-        assert!(body.contains("\"remote_addr\":\"203.0.113.5\""));
-        assert!(body.contains("\"event_id\":\""));
+        let logger = temp_logger("schema");
+        logger.record_event(
+            AuditEvent::builder("admin/shutdown")
+                .principal("alice@acme")
+                .source(AuditAuthSource::Session)
+                .tenant("acme")
+                .resource("instance")
+                .outcome(Outcome::Success)
+                .detail(crate::presentation::json_obj! { "ms": 412.0 })
+                .remote_addr("203.0.113.5")
+                .correlation_id("req-42")
+                .build(),
+        );
+        let body = drain_body(&logger);
+        for needle in [
+            "\"action\":\"admin/shutdown\"",
+            "\"principal\":\"alice@acme\"",
+            "\"tenant\":\"acme\"",
+            "\"source\":\"session\"",
+            "\"correlation_id\":\"req-42\"",
+            "\"remote_addr\":\"203.0.113.5\"",
+            "\"event_id\":\"",
+        ] {
+            assert!(body.contains(needle), "missing {needle} in {body}");
+        }
         assert!(body.contains("\"prev_hash\":") || body.lines().count() == 1);
     }
 
     #[test]
     fn hash_chain_links_every_event() {
-        let data = temp_data_path("chain");
-        let logger = AuditLogger::for_data_path(&data);
+        let logger = temp_logger("chain");
         for i in 0..5 {
             logger.record_event(
                 AuditEvent::builder(format!("test/event/{i}"))
@@ -1372,8 +1253,7 @@ mod tests {
                     .build(),
             );
         }
-        drain(&logger);
-        let body = std::fs::read_to_string(logger.path()).unwrap();
+        let body = drain_body(&logger);
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(lines.len(), 5);
         let mut prev: Option<String> = None;
@@ -1382,7 +1262,7 @@ mod tests {
             let stored_prev = parsed
                 .get("prev_hash")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+                .map(str::to_string);
             assert_eq!(stored_prev, prev, "line {idx} prev_hash mismatch");
             prev = Some(crate::utils::to_hex(&sha256::sha256(line.as_bytes())));
         }
@@ -1390,8 +1270,7 @@ mod tests {
 
     #[test]
     fn legacy_record_back_compat_maps_outcomes() {
-        let data = temp_data_path("legacy");
-        let logger = AuditLogger::for_data_path(&data);
+        let logger = temp_logger("legacy");
         logger.record(
             "admin/restore",
             "operator",
@@ -1399,24 +1278,19 @@ mod tests {
             "err: disk full",
             JsonValue::Null,
         );
-        drain(&logger);
-        let body = std::fs::read_to_string(logger.path()).unwrap();
+        let body = drain_body(&logger);
         assert!(body.contains("\"outcome\":\"error\""));
         assert!(body.contains("\"result_text\":\"err: disk full\""));
     }
 
     #[test]
     fn iso8601_formats_known_epoch() {
-        assert_eq!(
-            format_iso8601(1_709_210_096_789),
-            "2024-02-29T12:34:56.789Z"
-        );
+        assert_eq!(format_iso8601(1_709_210_096_789), "2024-02-29T12:34:56.789Z");
     }
 
     #[test]
     fn rotation_at_threshold() {
-        let data = temp_data_path("rotate");
-        let parent = data.parent().unwrap().to_path_buf();
+        let parent = temp_data_path("rotate").parent().unwrap().to_path_buf();
         let logger = AuditLogger::with_max_bytes(parent.join(".audit.log"), 1024);
         for i in 0..30 {
             logger.record_event(
@@ -1429,22 +1303,17 @@ mod tests {
                     .build(),
             );
         }
-        drain(&logger);
-        let parent = logger.path().parent().unwrap();
-        let rotated: Vec<_> = std::fs::read_dir(parent)
+        let _ = drain_body(&logger);
+        let rotated: Vec<_> = std::fs::read_dir(logger.path().parent().unwrap())
             .unwrap()
-            .filter_map(|e| e.ok())
+            .filter_map(Result::ok)
             .filter(|e| {
                 e.file_name()
                     .to_str()
-                    .map(|n| n.starts_with(".audit.log.") && n.ends_with(".zst"))
-                    .unwrap_or(false)
+                    .is_some_and(|n| n.starts_with(".audit.log.") && n.ends_with(".zst"))
             })
             .collect();
-        assert!(
-            !rotated.is_empty(),
-            "expected at least one rotated .zst file"
-        );
+        assert!(!rotated.is_empty(), "expected at least one rotated .zst file");
     }
 
     #[test]
@@ -1458,22 +1327,17 @@ mod tests {
                     .build(),
             );
         }
-        drain(&logger);
-        let mut archives = Vec::new();
-        let mut text = std::fs::read_to_string(logger.path()).unwrap();
+        let mut text = drain_body(&logger);
+        let mut archives = 0usize;
         for entry in std::fs::read_dir(directory.path()).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_some_and(|ext| ext == "zst") {
                 let bytes = std::fs::read(&path).unwrap();
                 text.push_str(&String::from_utf8(zstd::decode_all(&bytes[..]).unwrap()).unwrap());
-                archives.push(path);
+                archives += 1;
             }
         }
-        assert!(
-            archives.len() <= DEFAULT_AUDIT_MAX_ARCHIVES,
-            "{} archives kept",
-            archives.len()
-        );
+        assert!(archives <= DEFAULT_AUDIT_MAX_ARCHIVES, "{archives} archives kept");
         let pruned = text
             .lines()
             .filter_map(|line| crate::serde_json::from_str::<crate::serde_json::Value>(line).ok())
@@ -1497,8 +1361,7 @@ mod tests {
             .tenant("acme")
             .outcome(Outcome::Success)
             .build();
-        let line = ev.to_json_line(None);
-        let parsed = AuditEvent::parse_line(&line).expect("round-trip parse");
+        let parsed = AuditEvent::parse_line(&ev.to_json_line(None)).expect("round-trip parse");
         assert_eq!(parsed.action, "auth/login.ok");
         assert_eq!(parsed.principal.as_deref(), Some("alice"));
         assert_eq!(parsed.tenant.as_deref(), Some("acme"));
@@ -1514,9 +1377,7 @@ mod tests {
         assert!(a < b, "event_id ordering broken: {a} >= {b}");
     }
 
-    // -------------------------------------------------------------------
     // AuditFieldEscaper / AuditValue tests (issue #177)
-    // -------------------------------------------------------------------
 
     #[test]
     fn audit_field_escaper_typed_string() {
@@ -1530,37 +1391,29 @@ mod tests {
 
     #[test]
     fn audit_field_escaper_bytes_emit_base64() {
-        let bytes = vec![0xDEu8, 0xAD, 0xBE, 0xEF];
-        let f = AuditFieldEscaper::field("blob", bytes);
-        let ev = AuditEvent::builder("test/bytes").field(f).build();
-        let line = ev.to_json_line(None);
+        let f = AuditFieldEscaper::field("blob", vec![0xDEu8, 0xAD, 0xBE, 0xEF]);
+        let line = AuditEvent::builder("test/bytes").field(f).build().to_json_line(None);
         // base64 of 0xDEADBEEF is "3q2+7w=="
-        assert!(
-            line.contains("\"blob\":\"3q2+7w==\""),
-            "expected base64 emission: {line}"
-        );
+        assert!(line.contains("\"blob\":\"3q2+7w==\""), "expected base64 emission: {line}");
     }
 
     #[test]
     fn audit_field_escaper_number_bool_null() {
-        let ev = AuditEvent::builder("test/types")
+        let line = AuditEvent::builder("test/types")
             .field(AuditFieldEscaper::field("count", 42i64))
             .field(AuditFieldEscaper::field("ok", true))
             .field(AuditFieldEscaper::field("missing", AuditValue::Null))
-            .build();
-        let line = ev.to_json_line(None);
-        assert!(line.contains("\"count\":42"));
-        assert!(line.contains("\"ok\":true"));
-        assert!(line.contains("\"missing\":null"));
+            .build()
+            .to_json_line(None);
+        for needle in ["\"count\":42", "\"ok\":true", "\"missing\":null"] {
+            assert!(line.contains(needle), "missing {needle} in {line}");
+        }
     }
 
     #[test]
     fn audit_field_escaper_adversarial_corpus_preserves_structure() {
-        // The full F-01 / F-02 adversarial corpus: CRLF, NUL,
-        // quote, semicolon, JSON-in-JSON, control bytes 0x00..0x20.
-        // Every payload must encode to a single JSONL row that
-        // round-trips through the in-house parser back to the
-        // original bytes.
+        // The full F-01 / F-02 adversarial corpus: CRLF, NUL, quote, semicolon,
+        // JSON-in-JSON, control bytes 0x00..0x20 (ASCII-only; see proptest note).
         let cases: &[(&str, &str)] = &[
             ("crlf", "line1\r\nline2"),
             ("nul", "before\0after"),
@@ -1571,50 +1424,29 @@ mod tests {
             ("backslash", "C:\\path\\file"),
             ("mixed", "name=\"x\"\n\\path\t\x01end"),
             ("empty", ""),
-            // Note: legal Unicode payloads round-trip through the
-            // RFC 8259 encoder fine; the in-house parser
-            // (`utils::json`) used by `crate::json::from_str` has a
-            // pre-existing byte-oriented bug for multi-byte UTF-8
-            // sequences, which is orthogonal to the F-01 / F-02
-            // boundary-smuggling threat model. ASCII-only here.
         ];
-        let mut survivors = 0usize;
         for (label, payload) in cases {
-            let f = AuditFieldEscaper::field("user_input", *payload);
-            let ev = AuditEvent::builder(format!("test/adv/{label}"))
+            let line = AuditEvent::builder(format!("test/adv/{label}"))
                 .principal("attacker")
-                .field(f)
-                .build();
-            let line = ev.to_json_line(None);
-            // 1. exactly one row, no embedded newline.
-            assert!(
-                !line.contains('\n'),
-                "{label}: embedded newline in JSONL row: {line:?}"
-            );
-            // 2. parse back via the canonical decoder and read user_input.
+                .field(AuditFieldEscaper::field("user_input", *payload))
+                .build()
+                .to_json_line(None);
+            assert!(!line.contains('\n'), "{label}: embedded newline in JSONL row: {line:?}");
             let parsed: JsonValue = crate::json::from_str(&line)
                 .unwrap_or_else(|err| panic!("{label}: line did not parse: {err} :: {line:?}"));
-            let detail = parsed.get("detail").expect("detail present");
-            let recovered = detail.get("user_input").and_then(|v| v.as_str()).unwrap();
-            assert_eq!(
-                recovered, *payload,
-                "{label}: round-trip mismatch: {recovered:?} != {payload:?}"
-            );
-            survivors += 1;
+            let recovered = parsed
+                .get("detail")
+                .expect("detail present")
+                .get("user_input")
+                .and_then(|v| v.as_str())
+                .unwrap();
+            assert_eq!(recovered, *payload, "{label}: round-trip mismatch");
         }
-        assert_eq!(
-            survivors,
-            cases.len(),
-            "adversarial corpus survival rate: {survivors}/{}",
-            cases.len()
-        );
     }
 
     #[test]
     fn audit_emission_emits_one_line_per_call_through_guard() {
-        let data = temp_data_path("guard-emission");
-        let logger = AuditLogger::for_data_path(&data);
-        // Smuggle attempt: NUL + CRLF + JSON-injection in collection name.
+        let logger = temp_logger("guard-emission");
         let attacker = "users\";DROP\r\n{\"x\":1}\0";
         logger.record_event(
             AuditEvent::builder("admin/scan")
@@ -1622,30 +1454,22 @@ mod tests {
                 .field(AuditFieldEscaper::field("collection", attacker))
                 .build(),
         );
-        drain(&logger);
-        let body = std::fs::read_to_string(logger.path()).unwrap();
+        let body = drain_body(&logger);
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(lines.len(), 1, "guard must emit exactly one JSONL row");
-        // The smuggled "{...}" cannot have escaped the JSON string.
-        let parsed: JsonValue = crate::json::from_str(lines[0]).unwrap();
-        let recovered = parsed
-            .get("detail")
-            .and_then(|d| d.get("collection"))
-            .and_then(|v| v.as_str())
-            .unwrap();
-        assert_eq!(recovered, attacker);
+        assert_eq!(parse_detail_str(lines[0], "collection"), attacker);
     }
 
     #[test]
     fn audit_field_escaper_chains_via_builder_fields() {
-        let ev = AuditEvent::builder("test/multi")
+        let line = AuditEvent::builder("test/multi")
             .fields([
                 AuditFieldEscaper::field("a", "x"),
                 AuditFieldEscaper::field("b", 7i64),
                 AuditFieldEscaper::field("c", true),
             ])
-            .build();
-        let line = ev.to_json_line(None);
+            .build()
+            .to_json_line(None);
         let parsed: JsonValue = crate::json::from_str(&line).unwrap();
         let d = parsed.get("detail").unwrap();
         assert_eq!(d.get("a").and_then(|v| v.as_str()), Some("x"));
@@ -1654,54 +1478,30 @@ mod tests {
     }
 
     proptest::proptest! {
-        /// Random user-supplied strings must always round-trip through
-        /// the typed-field guard exactly. No silent drops, no smuggling.
-        ///
-        /// ASCII-only here: the encoder is RFC 8259 §7 compliant for
-        /// arbitrary Unicode, but the in-house decoder shared by
-        /// `crate::json::from_str` (`utils::json::parse_string`) is
-        /// byte-oriented for non-escape characters and does not
-        /// recompose multi-byte UTF-8 sequences. The boundary-smuggling
-        /// threat model is about control bytes (0x00..0x20) and
-        /// structural bytes (`"`, `\`, `\r`, `\n`), not legal Unicode,
-        /// so this restriction does not narrow the security claim.
+        /// Random ASCII strings must always round-trip through the typed-field guard.
         #[test]
         fn prop_audit_field_round_trips_arbitrary_strings(
             payload in proptest::string::string_regex("[\\x00-\\x7f]{0,128}").unwrap()
         ) {
-            let f = AuditFieldEscaper::field("p", payload.as_str());
-            let ev = AuditEvent::builder("prop/test").field(f).build();
-            let line = ev.to_json_line(None);
-            // Single-line invariant.
+            let line = AuditEvent::builder("prop/test")
+                .field(AuditFieldEscaper::field("p", payload.as_str()))
+                .build()
+                .to_json_line(None);
             proptest::prop_assert!(!line.contains('\n'));
-            let parsed: JsonValue = crate::json::from_str(&line)
-                .expect("emission must always parse");
-            let recovered = parsed
-                .get("detail")
-                .and_then(|d| d.get("p"))
-                .and_then(|v| v.as_str())
-                .unwrap();
-            proptest::prop_assert_eq!(recovered, payload.as_str());
+            proptest::prop_assert_eq!(parse_detail_str(&line, "p"), payload);
         }
 
-        /// Random byte sequences via base64 round-trip — non-UTF-8
-        /// payloads must never enter the JSON string channel raw.
+        /// Random byte sequences via base64 round-trip without entering raw JSON strings.
         #[test]
         fn prop_audit_field_bytes_base64_round_trip(
             bytes in proptest::collection::vec(proptest::bits::u8::ANY, 0..64)
         ) {
-            let f = AuditFieldEscaper::field("b", bytes.clone());
-            let ev = AuditEvent::builder("prop/bytes").field(f).build();
-            let line = ev.to_json_line(None);
+            let line = AuditEvent::builder("prop/bytes")
+                .field(AuditFieldEscaper::field("b", bytes.clone()))
+                .build()
+                .to_json_line(None);
             proptest::prop_assert!(!line.contains('\n'));
-            let parsed: JsonValue = crate::json::from_str(&line).unwrap();
-            let recovered_b64 = parsed
-                .get("detail")
-                .and_then(|d| d.get("b"))
-                .and_then(|v| v.as_str())
-                .unwrap()
-                .to_string();
-            proptest::prop_assert_eq!(recovered_b64, base64_encode(&bytes));
+            proptest::prop_assert_eq!(parse_detail_str(&line, "b"), base64_encode(&bytes));
         }
     }
 }

@@ -208,8 +208,8 @@ fn decode_grpc_wal_chunk(
 }
 
 #[cfg(not(target_family = "wasm"))]
-async fn cancellable_sleep(
-    duration: std::time::Duration,
+async fn cancellable_sleep_ms(
+    ms: u64,
     stopped: &std::sync::atomic::AtomicBool,
     shutdown_notify: &tokio::sync::Notify,
 ) -> bool {
@@ -222,7 +222,54 @@ async fn cancellable_sleep(
     }
     tokio::select! {
         _ = notified => false,
-        _ = tokio::time::sleep(duration) => !stopped.load(AtomicOrdering::Acquire),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => !stopped.load(AtomicOrdering::Acquire),
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn report_replica_apply_error(
+    err: &crate::replication::logical::LogicalApplyError,
+    since_lsn: u64,
+    change: &ChangeRecord,
+    range_authority: Option<crate::runtime::write_gate::RangeAuthority>,
+) -> &'static str {
+    use crate::replication::logical::LogicalApplyError as E;
+    use crate::telemetry::operator_event::OperatorEvent;
+    match err {
+        E::Divergence { lsn, .. } => {
+            OperatorEvent::Divergence {
+                peer: "primary".to_string(),
+                leader_lsn: *lsn,
+                follower_lsn: since_lsn,
+            }
+            .emit_global();
+            "divergence"
+        }
+        E::Gap { last, next } => {
+            OperatorEvent::ReplicationBroken {
+                peer: "primary".to_string(),
+                reason: format!("stalled gap last={last} next={next}"),
+            }
+            .emit_global();
+            "stalled_gap"
+        }
+        E::RangeFenced { range_id, lsn, .. } => {
+            if let Some(authority) = range_authority {
+                OperatorEvent::ReplicaAuthorityDivergence {
+                    range_identity: format!("system.global/{range_id}"),
+                    expected_term: authority.min_term,
+                    expected_ownership_epoch: authority.min_ownership_epoch,
+                    observed_term: change.term,
+                    observed_ownership_epoch: change.ownership_epoch.unwrap_or(0),
+                    lsn: *lsn,
+                }
+                .emit_global();
+            }
+            "authority_divergence"
+        }
+        // Issue #835 — stale-term record from returning ex-primary is fenced.
+        E::StaleTermFenced { .. } => "stale_term_fenced",
+        _ => "apply_error",
     }
 }
 
@@ -427,142 +474,115 @@ mod tests {
     use super::*;
     use crate::RedDBOptions;
 
+    fn mem_runtime() -> RedDBRuntime {
+        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    }
+
+    fn set_repl(rt: &RedDBRuntime, cfg: crate::serde_json::Value) {
+        rt.inner.db.snapshot().store().set_config_tree("replication", &cfg);
+    }
+
     #[tokio::test]
     async fn healthy_replica_progress_coalesces_without_blocking_cursor_publication() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-        let writer = ReplicaHealthWriter::start(runtime.clone());
+        let rt = mem_runtime();
+        let writer = ReplicaHealthWriter::start(rt.clone());
         {
             let _write = writer.write_lock.lock();
             writer.publish();
             writer.publish();
             let cursor = RedDBRuntime::replica_cursor_config(10, None, 12, Some(2))
                 .expect("prepare durable replay progress");
-            runtime
-                .inner
-                .db.snapshot()
-                .store()
-                .publish_replica_control(None, &cursor)
+            rt.inner.db.snapshot().store().publish_replica_control(None, &cursor)
                 .expect("replay cursor can publish while the health worker is blocked");
-            assert_eq!(runtime.config_u64("replication.last_applied_lsn", 0), 10);
-            assert_eq!(
-                runtime.config_u64("replication.last_seen_primary_lsn", 0),
-                12
-            );
-            assert_ne!(runtime.config_string("replication.state", ""), "healthy");
+            assert_eq!(rt.config_u64("replication.last_applied_lsn", 0), 10);
+            assert_eq!(rt.config_u64("replication.last_seen_primary_lsn", 0), 12);
+            assert_ne!(rt.config_string("replication.state", ""), "healthy");
         }
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                if runtime.config_string("replication.state", "") == "healthy" {
-                    break;
-                }
+            while rt.config_string("replication.state", "") != "healthy" {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("the queued healthy state is persisted");
-        assert_eq!(
-            runtime.config_u64("replication.last_seen_primary_lsn", 0),
-            12
-        );
-        assert_eq!(runtime.config_u64("replication.last_seen_oldest_lsn", 0), 2);
-        assert_eq!(runtime.config_u64("replication.last_applied_lsn", 0), 10);
+        assert_eq!(rt.config_u64("replication.last_seen_primary_lsn", 0), 12);
+        assert_eq!(rt.config_u64("replication.last_seen_oldest_lsn", 0), 2);
+        assert_eq!(rt.config_u64("replication.last_applied_lsn", 0), 10);
 
         writer.publish();
         writer.discard_pending();
-        runtime.persist_replication_health("ack_error", "ACK failed", None, None);
+        rt.persist_replication_health("ack_error", "ACK failed", None, None);
         assert!(!*writer.pending.borrow());
-        assert_eq!(runtime.config_string("replication.state", ""), "ack_error");
+        assert_eq!(rt.config_string("replication.state", ""), "ack_error");
     }
 
     #[test]
     fn legacy_wal_fallback_is_only_for_old_servers() {
-        assert!(should_fallback_to_legacy_wal(
-            &tonic::Status::unimplemented("old primary")
-        ));
+        assert!(should_fallback_to_legacy_wal(&tonic::Status::unimplemented("old primary")));
         for status in [
             tonic::Status::unauthenticated("bad credential"),
             tonic::Status::permission_denied("missing capability"),
             tonic::Status::resource_exhausted("record too large"),
             tonic::Status::data_loss("invalid chunk"),
         ] {
-            assert!(
-                !should_fallback_to_legacy_wal(&status),
-                "must not downgrade after {status}"
-            );
+            assert!(!should_fallback_to_legacy_wal(&status), "must not downgrade after {status}");
         }
     }
 
     #[test]
     fn catchup_mode_from_wire_defaults_to_basebackup_then_wal() {
+        use reddb_file::ReplicaCatchupMode as FileMode;
+        use reddb_wire::replication::{CatchupMode as WireMode, CatchupModeReply};
+        assert_eq!(catchup_mode_from_wire(None), FileMode::BaseBackupThenWal);
         assert_eq!(
-            catchup_mode_from_wire(None),
-            reddb_file::ReplicaCatchupMode::BaseBackupThenWal
-        );
-        assert_eq!(
-            catchup_mode_from_wire(Some(&reddb_wire::replication::CatchupModeReply {
-                mode: reddb_wire::replication::CatchupMode::BaseBackupThenWal,
+            catchup_mode_from_wire(Some(&CatchupModeReply {
+                mode: WireMode::BaseBackupThenWal,
                 available_from_lsn: Some(10),
                 replica_lsn: Some(3),
                 reason: None,
             })),
-            reddb_file::ReplicaCatchupMode::BaseBackupThenWal
+            FileMode::BaseBackupThenWal
         );
         assert_eq!(
-            catchup_mode_from_wire(Some(&reddb_wire::replication::CatchupModeReply {
-                mode: reddb_wire::replication::CatchupMode::Reclone,
+            catchup_mode_from_wire(Some(&CatchupModeReply {
+                mode: WireMode::Reclone,
                 available_from_lsn: None,
                 replica_lsn: None,
                 reason: Some("slot-invalidated".to_string()),
             })),
-            reddb_file::ReplicaCatchupMode::Reclone
+            FileMode::Reclone
         );
     }
 
     #[test]
     fn replication_health_persists_catchup_mode_for_operator_state() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-        runtime.persist_replication_health_with_catchup_mode(
+        let rt = mem_runtime();
+        rt.persist_replication_health_with_catchup_mode(
             "reclone_required",
             "no usable basebackup is available",
             Some(10),
             Some(3),
             Some(reddb_file::ReplicaCatchupMode::Reclone),
         );
-
-        assert_eq!(
-            runtime.config_string("replication.state", ""),
-            "reclone_required"
-        );
-        assert_eq!(
-            runtime.config_string("replication.catchup_mode", ""),
-            "reclone"
-        );
-        assert_eq!(
-            runtime.config_string("replication.last_error", ""),
-            "no usable basebackup is available"
-        );
+        assert_eq!(rt.config_string("replication.state", ""), "reclone_required");
+        assert_eq!(rt.config_string("replication.catchup_mode", ""), "reclone");
+        assert_eq!(rt.config_string("replication.last_error", ""), "no usable basebackup is available");
     }
 
     #[test]
     fn repeated_replication_health_does_not_persist_a_new_timestamp() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-        runtime.persist_replication_health("connecting", "primary unavailable", None, None);
-        runtime
-            .inner
-            .db.snapshot()
-            .store()
-            .set_config_tree("replication", &crate::json!({ "updated_at_unix_ms": 7 }));
-
-        runtime.persist_replication_health("connecting", "primary unavailable", None, None);
-
+        let rt = mem_runtime();
+        rt.persist_replication_health("connecting", "primary unavailable", None, None);
+        set_repl(&rt, crate::json!({ "updated_at_unix_ms": 7 }));
+        rt.persist_replication_health("connecting", "primary unavailable", None, None);
         assert_eq!(
-            runtime.config_u64("replication.updated_at_unix_ms", 0),
+            rt.config_u64("replication.updated_at_unix_ms", 0),
             7,
             "an unchanged retry must not create durable storage churn"
         );
-        runtime.persist_replication_health("healthy", "", Some(3), Some(1));
+        rt.persist_replication_health("healthy", "", Some(3), Some(1));
         assert_ne!(
-            runtime.config_u64("replication.updated_at_unix_ms", 0),
+            rt.config_u64("replication.updated_at_unix_ms", 0),
             7,
             "a real health transition must still be persisted"
         );
@@ -570,16 +590,11 @@ mod tests {
 
     #[test]
     fn reconnecting_replica_retains_the_last_observed_primary_frontier() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-        runtime.persist_replication_health("healthy", "", Some(42), Some(7));
-
-        runtime.persist_replication_health("connecting", "primary unavailable", None, None);
-
-        assert_eq!(
-            runtime.config_u64("replication.last_seen_primary_lsn", 0),
-            42
-        );
-        assert_eq!(runtime.config_u64("replication.last_seen_oldest_lsn", 0), 7);
+        let rt = mem_runtime();
+        rt.persist_replication_health("healthy", "", Some(42), Some(7));
+        rt.persist_replication_health("connecting", "primary unavailable", None, None);
+        assert_eq!(rt.config_u64("replication.last_seen_primary_lsn", 0), 42);
+        assert_eq!(rt.config_u64("replication.last_seen_oldest_lsn", 0), 7);
     }
 
     #[test]
@@ -596,144 +611,88 @@ mod tests {
 
     #[test]
     fn rejoin_startup_consumes_follow_wal_plan() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-        runtime.inner.db.snapshot().store().set_config_tree(
-            "replication",
-            &crate::json!({
-                "state": "rejoin_follow_wal",
-                "rejoin_start_lsn": 950,
-            }),
-        );
-
+        let rt = mem_runtime();
+        set_repl(&rt, crate::json!({ "state": "rejoin_follow_wal", "rejoin_start_lsn": 950 }));
         assert_eq!(
-            runtime.replica_rejoin_startup(1_200),
-            ReplicaRejoinStartup::Continue {
-                since_lsn: 950,
-                force_reclone: false,
-            }
+            rt.replica_rejoin_startup(1_200),
+            ReplicaRejoinStartup::Continue { since_lsn: 950, force_reclone: false }
         );
-        assert_eq!(runtime.config_u64("replication.last_applied_lsn", 0), 950);
-        assert_eq!(runtime.config_string("replication.state", ""), "rejoining");
+        assert_eq!(rt.config_u64("replication.last_applied_lsn", 0), 950);
+        assert_eq!(rt.config_string("replication.state", ""), "rejoining");
     }
 
     #[test]
     fn rejoin_startup_blocks_until_rewind_or_reclone_is_executed() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-        runtime.inner.db.snapshot().store().set_config_tree(
-            "replication",
-            &crate::json!({
+        let blocked = ReplicaRejoinStartup::Blocked {
+            state: "rejoin_rewind_required",
+            message: "timeline rejoin requires confirmed physical rewind to timeline 3 at LSN 42 before WAL apply can resume".to_string(),
+        };
+        for cfg in [
+            crate::json!({
                 "state": "rejoin_rewind_required",
                 "rejoin_target_timeline": 3,
                 "rejoin_rewind_to_lsn": 42,
             }),
-        );
-
-        assert_eq!(
-            runtime.replica_rejoin_startup(77),
-            ReplicaRejoinStartup::Blocked {
-                state: "rejoin_rewind_required",
-                message:
-                    "timeline rejoin requires confirmed physical rewind to timeline 3 at LSN 42 before WAL apply can resume"
-                        .to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn rejoin_startup_does_not_trust_last_applied_lsn_without_rewind_confirmation() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-        runtime.inner.db.snapshot().store().set_config_tree(
-            "replication",
-            &crate::json!({
+            // Must not trust last_applied_lsn without explicit rewind confirmation.
+            crate::json!({
                 "state": "rejoin_rewind_required",
                 "rejoin_target_timeline": 3,
                 "rejoin_rewind_to_lsn": 42,
                 "last_applied_lsn": 42,
             }),
-        );
-
-        assert_eq!(
-            runtime.replica_rejoin_startup(77),
-            ReplicaRejoinStartup::Blocked {
-                state: "rejoin_rewind_required",
-                message:
-                    "timeline rejoin requires confirmed physical rewind to timeline 3 at LSN 42 before WAL apply can resume"
-                        .to_string(),
-            }
-        );
-        assert_eq!(
-            runtime.config_string("replication.state", ""),
-            "rejoin_rewind_required"
-        );
+        ] {
+            let rt = mem_runtime();
+            set_repl(&rt, cfg);
+            assert_eq!(rt.replica_rejoin_startup(77), blocked);
+            assert_eq!(rt.config_string("replication.state", ""), "rejoin_rewind_required");
+        }
     }
 
     #[test]
     fn rejoin_startup_consumes_rewind_plan_after_confirmed_physical_rewind() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-        runtime.inner.db.snapshot().store().set_config_tree(
-            "replication",
-            &crate::json!({
-                "state": "rejoin_rewind_required",
-                "rejoin_target_timeline": 3,
-                "rejoin_rewind_to_lsn": 42,
-                "last_applied_lsn": 77,
-            }),
-        );
-        runtime.mark_replica_rejoin_rewind_confirmed(3, 42).unwrap();
-
+        let rt = mem_runtime();
+        set_repl(&rt, crate::json!({
+            "state": "rejoin_rewind_required",
+            "rejoin_target_timeline": 3,
+            "rejoin_rewind_to_lsn": 42,
+            "last_applied_lsn": 77,
+        }));
+        rt.mark_replica_rejoin_rewind_confirmed(3, 42).unwrap();
         assert_eq!(
-            runtime.replica_rejoin_startup(77),
-            ReplicaRejoinStartup::Continue {
-                since_lsn: 42,
-                force_reclone: false,
-            }
+            rt.replica_rejoin_startup(77),
+            ReplicaRejoinStartup::Continue { since_lsn: 42, force_reclone: false }
         );
-        assert_eq!(runtime.config_string("replication.state", ""), "rejoining");
-        assert_eq!(runtime.config_u64("replication.last_applied_lsn", 0), 42);
+        assert_eq!(rt.config_string("replication.state", ""), "rejoining");
+        assert_eq!(rt.config_u64("replication.last_applied_lsn", 0), 42);
     }
 
     #[test]
     fn rejoin_startup_schedules_reclone_without_wal_apply() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-        runtime.inner.db.snapshot().store().set_config_tree(
-            "replication",
-            &crate::json!({
-                "state": "reclone_required",
-                "last_applied_lsn": 77,
-            }),
-        );
-
+        let rt = mem_runtime();
+        set_repl(&rt, crate::json!({ "state": "reclone_required", "last_applied_lsn": 77 }));
         assert_eq!(
-            runtime.replica_rejoin_startup(77),
-            ReplicaRejoinStartup::Continue {
-                since_lsn: 0,
-                force_reclone: true,
-            }
+            rt.replica_rejoin_startup(77),
+            ReplicaRejoinStartup::Continue { since_lsn: 0, force_reclone: true }
         );
-        assert_eq!(
-            runtime.config_string("replication.state", ""),
-            "reclone_required"
-        );
-        assert_eq!(runtime.config_u64("replication.last_applied_lsn", 0), 77);
+        assert_eq!(rt.config_string("replication.state", ""), "reclone_required");
+        assert_eq!(rt.config_u64("replication.last_applied_lsn", 0), 77);
     }
 
     #[test]
     fn causal_replay_condvar_wakes_immediately_on_watermark_publish() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("causal_condvar.rdb");
-        // Seed an existing local database so replica boot skips initial network snapshot.
         drop(RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("seed db"));
         let mut options = RedDBOptions::persistent(&path).with_replication(
             crate::replication::ReplicationConfig::replica("http://127.0.0.1:1"),
         );
         options.replica_loop_enabled = false;
-        let runtime = RedDBRuntime::with_options(options).expect("replica runtime");
-        let notifier = runtime.clone();
+        let rt = RedDBRuntime::with_options(options).expect("replica runtime");
+        let notifier = rt.clone();
         let bookmark = crate::replication::CausalBookmark::new(
             crate::replication::DEFAULT_REPLICATION_TERM,
             42,
         );
-
         let started = std::time::Instant::now();
         let handle = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -743,16 +702,12 @@ mod tests {
                 last_lsn: 42,
             }));
         });
-
-        let outcome = runtime
+        let outcome = rt
             .wait_for_causal_replay(&bookmark, std::time::Duration::from_secs(5))
             .expect("wait_for_causal_replay must not error");
         let elapsed = started.elapsed();
         handle.join().expect("notifier thread");
-        assert!(
-            outcome.is_ok(),
-            "expected causal watermark reached, got {outcome:?}"
-        );
+        assert!(outcome.is_ok(), "expected causal watermark reached, got {outcome:?}");
         assert!(
             elapsed < std::time::Duration::from_millis(250),
             "condvar wakeup should complete promptly after publish, took {elapsed:?}"
@@ -763,26 +718,20 @@ mod tests {
     fn replica_runtime_drop_terminates_background_replica_loop_and_releases_lock() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("replica_clean_drop.rdb");
-        // Seed an existing local database so replica boot spawns the background loop directly.
         drop(RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("seed db"));
         let options = RedDBOptions::persistent(&path).with_replication(
             crate::replication::ReplicationConfig::replica("http://127.0.0.1:1"),
         );
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("replica runtime");
+        let rt = RedDBRuntime::with_options(options.clone()).expect("replica runtime");
         std::thread::sleep(std::time::Duration::from_millis(30));
-
         let drop_start = std::time::Instant::now();
-        drop(runtime);
+        drop(rt);
         let drop_elapsed = drop_start.elapsed();
         assert!(
             drop_elapsed < std::time::Duration::from_secs(2),
             "dropping a replica runtime must stop the background loop promptly, took {drop_elapsed:?}"
         );
-
-        // Immediately reopening the same persistent file proves the background
-        // replica thread dropped its `RuntimeInner` and released the file lock.
-        let reopened = RedDBRuntime::with_options(options).expect("reopen replica after drop");
-        drop(reopened);
+        drop(RedDBRuntime::with_options(options).expect("reopen replica after drop"));
     }
 
     #[test]
@@ -791,23 +740,16 @@ mod tests {
             crate::replication::ReplicationConfig::primary()
                 .with_quorum(crate::replication::QuorumConfig::sync(1)),
         );
-        let runtime = RedDBRuntime::with_options(options).expect("primary runtime");
-        runtime.write_gate().flow_control().configure_soft_target(2);
-        runtime
-            .primary_replication()
+        let rt = RedDBRuntime::with_options(options).expect("primary runtime");
+        rt.write_gate().flow_control().configure_soft_target(2);
+        rt.primary_replication()
             .expect("primary replication")
             .register_replica("stalled-sync-replica".to_string());
-
-        runtime
-            .execute_query("CREATE TABLE fc_items (id INT)")
-            .expect("create table");
-        // Write 3 rows without any replica ACK or /metrics scrape.
+        rt.execute_query("CREATE TABLE fc_items (id INT)").expect("create table");
         for i in 1..=3 {
-            let _ = runtime.execute_query(&format!("INSERT INTO fc_items (id) VALUES ({i})"));
+            let _ = rt.execute_query(&format!("INSERT INTO fc_items (id) VALUES ({i})"));
         }
-        // Now lag > soft_target (2); the next write MUST be throttled at check_write
-        // even though no ACK arrived and nobody scraped /metrics.
-        let err = runtime
+        let err = rt
             .execute_query("INSERT INTO fc_items (id) VALUES (999)")
             .expect_err("stalled sync replica must engage flow-control throttle on writes");
         assert!(
@@ -824,10 +766,7 @@ mod tests {
             reddb_wire::replication::WalStreamChunk {
                 records: lsns
                     .iter()
-                    .map(|&lsn| reddb_wire::replication::WalStreamRecord {
-                        lsn,
-                        data: vec![lsn as u8],
-                    })
+                    .map(|&lsn| reddb_wire::replication::WalStreamRecord { lsn, data: vec![lsn as u8] })
                     .collect(),
                 current_lsn,
                 oldest_available_lsn: Some(1),
@@ -838,45 +777,19 @@ mod tests {
                 catchup: None,
             }
         };
-
         let mut target = mk_chunk(&[1], 1, false);
         let mut endpoints = None;
-        // Normal buffered chunk merges cleanly up to max_count=3.
-        assert!(merge_wal_chunk_into(
-            &mut target,
-            &mut endpoints,
-            mk_chunk(&[2, 3], 3, false),
-            None,
-            3
-        )
-        .is_none());
-        assert_eq!(
-            target.records.iter().map(|r| r.lsn).collect::<Vec<_>>(),
-            vec![1, 2, 3]
-        );
+        assert!(merge_wal_chunk_into(&mut target, &mut endpoints, mk_chunk(&[2, 3], 3, false), None, 3).is_none());
+        assert_eq!(target.records.iter().map(|r| r.lsn).collect::<Vec<_>>(), vec![1, 2, 3]);
         assert_eq!(target.current_lsn, 3);
 
-        // Overflow past max_count is deferred rather than dropped.
-        let deferred = merge_wal_chunk_into(
-            &mut target,
-            &mut endpoints,
-            mk_chunk(&[4], 4, false),
-            None,
-            3,
-        )
-        .expect("overflow chunk must be deferred");
+        let deferred = merge_wal_chunk_into(&mut target, &mut endpoints, mk_chunk(&[4], 4, false), None, 3)
+            .expect("overflow chunk must be deferred");
         assert_eq!(deferred.0.records[0].lsn, 4);
 
-        // Rebootstrap notice is never merged into a data chunk.
         let mut target2 = mk_chunk(&[1], 1, false);
-        let deferred_rb = merge_wal_chunk_into(
-            &mut target2,
-            &mut endpoints,
-            mk_chunk(&[], 5, true),
-            None,
-            10,
-        )
-        .expect("rebootstrap notice must be deferred");
+        let deferred_rb = merge_wal_chunk_into(&mut target2, &mut endpoints, mk_chunk(&[], 5, true), None, 10)
+            .expect("rebootstrap notice must be deferred");
         assert!(deferred_rb.0.needs_rebootstrap);
     }
 }
@@ -1040,42 +953,30 @@ impl RedDBRuntime {
     }
 
     fn replica_rejoin_startup(&self, since_lsn: u64) -> ReplicaRejoinStartup {
+        let enter_rejoining = |lsn: u64| {
+            self.inner.db.snapshot().store().set_config_tree(
+                "replication",
+                &crate::json!({ "state": "rejoining", "last_applied_lsn": lsn }),
+            );
+            ReplicaRejoinStartup::Continue {
+                since_lsn: lsn,
+                force_reclone: false,
+            }
+        };
         match self.config_string("replication.state", "").as_str() {
             "rejoin_follow_wal" => {
-                let start_lsn = self.config_u64("replication.rejoin_start_lsn", since_lsn);
-                self.inner.db.snapshot().store().set_config_tree(
-                    "replication",
-                    &crate::json!({
-                        "state": "rejoining",
-                        "last_applied_lsn": start_lsn,
-                    }),
-                );
-                ReplicaRejoinStartup::Continue {
-                    since_lsn: start_lsn,
-                    force_reclone: false,
-                }
+                enter_rejoining(self.config_u64("replication.rejoin_start_lsn", since_lsn))
             }
             "rejoin_rewind_required" => {
                 let rewind_to_lsn = self.config_u64("replication.rejoin_rewind_to_lsn", 0);
                 let target_timeline = self.config_u64("replication.rejoin_target_timeline", 0);
-                let confirmed_lsn = self.config_u64("replication.rejoin_rewind_confirmed_lsn", 0);
-                let confirmed_timeline =
-                    self.config_u64("replication.rejoin_rewind_confirmed_timeline", 0);
-                if confirmed_lsn == rewind_to_lsn
-                    && confirmed_timeline == target_timeline
-                    && rewind_to_lsn > 0
+                if rewind_to_lsn > 0
+                    && self.config_u64("replication.rejoin_rewind_confirmed_lsn", 0)
+                        == rewind_to_lsn
+                    && self.config_u64("replication.rejoin_rewind_confirmed_timeline", 0)
+                        == target_timeline
                 {
-                    self.inner.db.snapshot().store().set_config_tree(
-                        "replication",
-                        &crate::json!({
-                            "state": "rejoining",
-                            "last_applied_lsn": rewind_to_lsn,
-                        }),
-                    );
-                    return ReplicaRejoinStartup::Continue {
-                        since_lsn: rewind_to_lsn,
-                        force_reclone: false,
-                    };
+                    return enter_rejoining(rewind_to_lsn);
                 }
                 ReplicaRejoinStartup::Blocked {
                     state: "rejoin_rewind_required",
@@ -1092,6 +993,45 @@ impl RedDBRuntime {
                 since_lsn,
                 force_reclone: false,
             },
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn try_rebootstrap_step(
+        &self,
+        client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
+        health_writer: &ReplicaHealthWriter,
+        catchup_mode: Option<reddb_file::ReplicaCatchupMode>,
+        fallback_msg: String,
+    ) -> Result<OnlineRebootstrapOutcome, (&'static str, String)> {
+        self.inner.db.begin_rebootstrap();
+        let staged_lsn = if self.config_string("replication.state", "") == "rebootstrap_ready" {
+            Some(self.config_u64("replication.rebootstrap_checkpoint_lsn", 0))
+        } else {
+            self.stage_primary_replica_rebootstrap_from_snapshot(client, 4 * 1024 * 1024)
+                .await
+                .map_err(|err| ("rebootstrap_error", format!("failed to stage basebackup rebootstrap: {err}")))?
+        };
+        let Some(checkpoint_lsn) = staged_lsn else {
+            return Err(("rebootstrap_required", fallback_msg));
+        };
+        health_writer.discard_pending();
+        let rt_swap = self.clone();
+        match tokio::task::spawn_blocking(move || rt_swap.complete_online_rebootstrap(checkpoint_lsn)).await {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(err)) => {
+                let msg = match catchup_mode {
+                    Some(mode) => format!(
+                        "{} (online swap deferred: {err})",
+                        rebootstrap_ready_message(mode, checkpoint_lsn)
+                    ),
+                    None => format!(
+                        "basebackup staged at checkpoint_lsn={checkpoint_lsn}; online swap deferred: {err}"
+                    ),
+                };
+                Err(("rebootstrap_ready", msg))
+            }
+            Err(err) => Err(("rebootstrap_ready", format!("online swap task failed: {err}"))),
         }
     }
 
@@ -1198,13 +1138,7 @@ impl RedDBRuntime {
                             None,
                             None,
                         );
-                        if !cancellable_sleep(
-                            std::time::Duration::from_millis(poll_ms.max(250)),
-                            &stopped,
-                            &shutdown_notify,
-                        )
-                        .await
-                        {
+                        if !cancellable_sleep_ms(poll_ms.max(250), &stopped, &shutdown_notify).await {
                             return;
                         }
                     }
@@ -1212,41 +1146,19 @@ impl RedDBRuntime {
             };
 
             if force_reclone {
-                match self
+                let reclone = reddb_file::ReplicaCatchupMode::Reclone;
+                let (state, msg) = match self
                     .stage_primary_replica_rebootstrap_from_snapshot(&mut client, 4 * 1024 * 1024)
                     .await
                 {
-                    Ok(Some(checkpoint_lsn)) => {
-                        self.persist_replication_health_with_catchup_mode(
-                            "rebootstrap_ready",
-                            &rebootstrap_ready_message(
-                                reddb_file::ReplicaCatchupMode::Reclone,
-                                checkpoint_lsn,
-                            ),
-                            None,
-                            None,
-                            Some(reddb_file::ReplicaCatchupMode::Reclone),
-                        );
-                    }
-                    Ok(None) => {
-                        self.persist_replication_health_with_catchup_mode(
-                            "reclone_required",
-                            "timeline rejoin requires reclone but no primary snapshot is available",
-                            None,
-                            None,
-                            Some(reddb_file::ReplicaCatchupMode::Reclone),
-                        );
-                    }
-                    Err(err) => {
-                        self.persist_replication_health_with_catchup_mode(
-                            "rebootstrap_error",
-                            &format!("failed to stage reclone basebackup: {err}"),
-                            None,
-                            None,
-                            Some(reddb_file::ReplicaCatchupMode::Reclone),
-                        );
-                    }
-                }
+                    Ok(Some(lsn)) => ("rebootstrap_ready", rebootstrap_ready_message(reclone, lsn)),
+                    Ok(None) => (
+                        "reclone_required",
+                        "timeline rejoin requires reclone but no primary snapshot is available".into(),
+                    ),
+                    Err(err) => ("rebootstrap_error", format!("failed to stage reclone basebackup: {err}")),
+                };
+                self.persist_replication_health_with_catchup_mode(state, &msg, None, None, Some(reclone));
                 return;
             }
 
@@ -1366,284 +1278,63 @@ impl RedDBRuntime {
                         if !chunk.needs_rebootstrap && installed_snapshot_token.is_some() {
                             if let Err(error) = self.inner.db.snapshot().store().try_set_config_tree(
                                 "replication",
-                                &crate::json!({
-                                    "rebootstrap_snapshot_token": "",
-                                }),
+                                &crate::json!({ "rebootstrap_snapshot_token": "" }),
                             ) {
                                 active_stream = None;
                                 persist_health(
                                     "cursor_error",
-                                    &format!(
-                                        "failed to retire installed snapshot proof: {error}"
-                                    ),
+                                    &format!("failed to retire installed snapshot proof: {error}"),
                                     current_lsn,
                                     oldest_available_lsn,
                                 );
-                                if !cancellable_sleep(
-                                    std::time::Duration::from_millis(poll_ms),
-                                    &stopped,
-                                    &shutdown_notify,
-                                )
-                                .await
-                                {
+                                if !cancellable_sleep_ms(poll_ms, &stopped, &shutdown_notify).await {
                                     break 'replay;
                                 }
                                 continue;
                             }
                             installed_snapshot_token = None;
                         }
-                        if chunk.needs_rebootstrap {
-                            active_stream = None;
+                        let rebootstrap_trigger = if chunk.needs_rebootstrap {
                             let reason = chunk.invalidation_reason.as_deref().unwrap_or("unknown");
-                            let catchup_mode = catchup_mode_from_wire(chunk.catchup.as_ref());
-                            self.inner.db.begin_rebootstrap();
-                            let staged_lsn = if self.config_string("replication.state", "")
-                                == "rebootstrap_ready"
-                            {
-                                Some(self.config_u64("replication.rebootstrap_checkpoint_lsn", 0))
-                            } else {
-                                match self
-                                    .stage_primary_replica_rebootstrap_from_snapshot(
-                                        &mut client,
-                                        4 * 1024 * 1024,
-                                    )
-                                    .await
-                                {
-                                    Ok(lsn) => lsn,
-                                    Err(err) => {
-                                        persist_health_with_catchup(
-                                            "rebootstrap_error",
-                                            &format!("failed to stage basebackup rebootstrap: {err}"),
-                                            current_lsn,
-                                            oldest_available_lsn,
-                                            Some(catchup_mode),
-                                        );
-                                        if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
-                                            &stopped,
-                                            &shutdown_notify,
-                                        )
-                                        .await
-                                        {
-                                            break 'replay;
-                                        }
-                                        continue;
-                                    }
-                                }
-                            };
-                            if let Some(checkpoint_lsn) = staged_lsn {
-                                health_writer.discard_pending();
-                                let rt_swap = self.clone();
-                                match tokio::task::spawn_blocking(move || {
-                                    rt_swap.complete_online_rebootstrap(checkpoint_lsn)
-                                })
-                                .await
-                                {
-                                    Ok(Ok(outcome)) => {
-                                        since_lsn = outcome.checkpoint_lsn;
-                                        installed_snapshot_token = outcome.snapshot_token;
-                                        replayed_wal = None;
-                                        pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
-                                        applier = LogicalChangeApplier::with_watermark_and_term_store(
-                                            since_lsn,
-                                            self.current_replication_term(),
-                                            self.shared_term_store(),
-                                            self.inner.replica_apply_metrics.clone(),
-                                        );
-                                        persist_health_with_catchup(
-                                            "healthy",
-                                            "",
-                                            current_lsn,
-                                            oldest_available_lsn,
-                                            Some(catchup_mode),
-                                        );
-                                        continue;
-                                    }
-                                    Ok(Err(err)) => {
-                                        persist_health_with_catchup(
-                                            "rebootstrap_ready",
-                                            &format!(
-                                                "{} (online swap deferred: {err})",
-                                                rebootstrap_ready_message(
-                                                    catchup_mode,
-                                                    checkpoint_lsn,
-                                                )
-                                            ),
-                                            current_lsn,
-                                            oldest_available_lsn,
-                                            Some(catchup_mode),
-                                        );
-                                        if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
-                                            &stopped,
-                                            &shutdown_notify,
-                                        )
-                                        .await
-                                        {
-                                            break 'replay;
-                                        }
-                                        continue;
-                                    }
-                                    Err(err) => {
-                                        persist_health_with_catchup(
-                                            "rebootstrap_ready",
-                                            &format!("online swap task failed: {err}"),
-                                            current_lsn,
-                                            oldest_available_lsn,
-                                            Some(catchup_mode),
-                                        );
-                                        if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
-                                            &stopped,
-                                            &shutdown_notify,
-                                        )
-                                        .await
-                                        {
-                                            break 'replay;
-                                        }
-                                        continue;
-                                    }
-                                }
-                            }
-                            persist_health_with_catchup(
-                                "rebootstrap_required",
-                                &format!("replication slot invalidated ({reason}); re-bootstrap required"),
-                                current_lsn,
-                                oldest_available_lsn,
-                                Some(catchup_mode),
-                            );
-                            if !cancellable_sleep(
-                                std::time::Duration::from_millis(poll_ms.max(250)),
-                                &stopped,
-                                &shutdown_notify,
-                            )
-                            .await
-                            {
-                                break 'replay;
-                            }
-                            continue;
-                        }
-                        if since_lsn > 0
-                            && oldest_available_lsn
-                                .map(|oldest| oldest > since_lsn.saturating_add(1))
-                                .unwrap_or(false)
+                            Some((
+                                Some(catchup_mode_from_wire(chunk.catchup.as_ref())),
+                                format!("replication slot invalidated ({reason}); re-bootstrap required"),
+                            ))
+                        } else if since_lsn > 0
+                            && oldest_available_lsn.is_some_and(|oldest| oldest > since_lsn.saturating_add(1))
                         {
+                            Some((
+                                None,
+                                "replica is behind the oldest logical WAL available on primary; re-bootstrap required".to_string(),
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some((catchup_mode, fallback_msg)) = rebootstrap_trigger {
                             active_stream = None;
-                            self.inner.db.begin_rebootstrap();
-                            let staged_lsn = if self.config_string("replication.state", "")
-                                == "rebootstrap_ready"
-                            {
-                                Some(self.config_u64("replication.rebootstrap_checkpoint_lsn", 0))
-                            } else {
-                                match self
-                                    .stage_primary_replica_rebootstrap_from_snapshot(
-                                        &mut client,
-                                        4 * 1024 * 1024,
-                                    )
-                                    .await
-                                {
-                                    Ok(lsn) => lsn,
-                                    Err(err) => {
-                                        persist_health(
-                                            "rebootstrap_error",
-                                            &format!("failed to stage basebackup rebootstrap: {err}"),
-                                            current_lsn,
-                                            oldest_available_lsn,
-                                        );
-                                        if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
-                                            &stopped,
-                                            &shutdown_notify,
-                                        )
-                                        .await
-                                        {
-                                            break 'replay;
-                                        }
-                                        continue;
-                                    }
-                                }
-                            };
-                            if let Some(checkpoint_lsn) = staged_lsn {
-                                health_writer.discard_pending();
-                                let rt_swap = self.clone();
-                                match tokio::task::spawn_blocking(move || {
-                                    rt_swap.complete_online_rebootstrap(checkpoint_lsn)
-                                })
+                            match self
+                                .try_rebootstrap_step(&mut client, &health_writer, catchup_mode, fallback_msg)
                                 .await
-                                {
-                                    Ok(Ok(outcome)) => {
-                                        since_lsn = outcome.checkpoint_lsn;
-                                        installed_snapshot_token = outcome.snapshot_token;
-                                        replayed_wal = None;
-                                        pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
-                                        applier = LogicalChangeApplier::with_watermark_and_term_store(
-                                            since_lsn,
-                                            self.current_replication_term(),
-                                            self.shared_term_store(),
-                                            self.inner.replica_apply_metrics.clone(),
-                                        );
-                                        persist_health(
-                                            "healthy",
-                                            "",
-                                            current_lsn,
-                                            oldest_available_lsn,
-                                        );
-                                        continue;
-                                    }
-                                    Ok(Err(err)) => {
-                                        persist_health(
-                                            "rebootstrap_ready",
-                                            &format!(
-                                                "basebackup staged at checkpoint_lsn={checkpoint_lsn}; online swap deferred: {err}"
-                                            ),
-                                            current_lsn,
-                                            oldest_available_lsn,
-                                        );
-                                        if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
-                                            &stopped,
-                                            &shutdown_notify,
-                                        )
-                                        .await
-                                        {
-                                            break 'replay;
-                                        }
-                                        continue;
-                                    }
-                                    Err(err) => {
-                                        persist_health(
-                                            "rebootstrap_ready",
-                                            &format!("online swap task failed: {err}"),
-                                            current_lsn,
-                                            oldest_available_lsn,
-                                        );
-                                        if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
-                                            &stopped,
-                                            &shutdown_notify,
-                                        )
-                                        .await
-                                        {
-                                            break 'replay;
-                                        }
-                                        continue;
+                            {
+                                Ok(outcome) => {
+                                    since_lsn = outcome.checkpoint_lsn;
+                                    installed_snapshot_token = outcome.snapshot_token;
+                                    replayed_wal = None;
+                                    pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
+                                    applier = LogicalChangeApplier::with_watermark_and_term_store(
+                                        since_lsn,
+                                        self.current_replication_term(),
+                                        self.shared_term_store(),
+                                        self.inner.replica_apply_metrics.clone(),
+                                    );
+                                    persist_health_with_catchup("healthy", "", current_lsn, oldest_available_lsn, catchup_mode);
+                                }
+                                Err((state, msg)) => {
+                                    persist_health_with_catchup(state, &msg, current_lsn, oldest_available_lsn, catchup_mode);
+                                    if !cancellable_sleep_ms(poll_ms.max(250), &stopped, &shutdown_notify).await {
+                                        break 'replay;
                                     }
                                 }
-                            }
-                            persist_health(
-                                "rebootstrap_required",
-                                "replica is behind the oldest logical WAL available on primary; re-bootstrap required",
-                                current_lsn,
-                                oldest_available_lsn,
-                            );
-                            if !cancellable_sleep(
-                                std::time::Duration::from_millis(poll_ms.max(250)),
-                                &stopped,
-                                &shutdown_notify,
-                            )
-                            .await
-                            {
-                                break 'replay;
                             }
                             continue;
                         }
@@ -1658,13 +1349,7 @@ impl RedDBRuntime {
                                     current_lsn,
                                     oldest_available_lsn,
                                 );
-                                if !cancellable_sleep(
-                                    std::time::Duration::from_millis(poll_ms.max(250)),
-                                    &stopped,
-                                    &shutdown_notify,
-                                )
-                                .await
-                                {
+                                if !cancellable_sleep_ms(poll_ms.max(250), &stopped, &shutdown_notify).await {
                                     break 'replay;
                                 }
                                 continue;
@@ -1686,13 +1371,7 @@ impl RedDBRuntime {
                                     current_lsn,
                                     oldest_available_lsn,
                                 );
-                                if !cancellable_sleep(
-                                    std::time::Duration::from_millis(poll_ms),
-                                    &stopped,
-                                    &shutdown_notify,
-                                )
-                                .await
-                                {
+                                if !cancellable_sleep_ms(poll_ms, &stopped, &shutdown_notify).await {
                                     break 'replay;
                                 }
                                 continue;
@@ -1768,13 +1447,7 @@ impl RedDBRuntime {
                                             current_lsn,
                                             oldest_available_lsn,
                                         );
-                                        if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms),
-                                            &stopped,
-                                            &shutdown_notify,
-                                        )
-                                        .await
-                                        {
+                                        if !cancellable_sleep_ms(poll_ms, &stopped, &shutdown_notify).await {
                                             break 'replay;
                                         }
                                         continue 'replay;
@@ -1782,73 +1455,20 @@ impl RedDBRuntime {
                                     Err(err) => {
                                         active_stream = None;
                                         self.inner.replica_apply_metrics.record(err.kind());
-                                        // Issue #205 — emit operator-grade event
-                                        // for the two replication-fatal kinds. `Gap`
-                                        // / `Apply` / `Decode` already persist via
-                                        // `persist_replication_health`; the
-                                        // OperatorEvent variants only cover the
-                                        // two "stream is broken" / "follower
-                                        // diverged" conditions an operator must act
-                                        // on out-of-band.
-                                        match &err {
-                                            crate::replication::logical::LogicalApplyError::Divergence { lsn, expected: _, got: _, .. } => {
-                                                crate::telemetry::operator_event::OperatorEvent::Divergence {
-                                                    peer: "primary".to_string(),
-                                                    leader_lsn: *lsn,
-                                                    follower_lsn: since_lsn,
-                                                }
-                                                .emit_global();
-                                            }
-                                            crate::replication::logical::LogicalApplyError::Gap { last, next } => {
-                                                crate::telemetry::operator_event::OperatorEvent::ReplicationBroken {
-                                                    peer: "primary".to_string(),
-                                                    reason: format!("stalled gap last={last} next={next}"),
-                                                }
-                                                .emit_global();
-                                            }
-                                            crate::replication::logical::LogicalApplyError::RangeFenced { range_id, lsn, .. } => {
-                                                if let Some(authority) = range_authority {
-                                                    crate::telemetry::operator_event::OperatorEvent::ReplicaAuthorityDivergence {
-                                                        range_identity: format!("system.global/{range_id}"),
-                                                        expected_term: authority.min_term,
-                                                        expected_ownership_epoch: authority.min_ownership_epoch,
-                                                        observed_term: change.term,
-                                                        observed_ownership_epoch: change.ownership_epoch.unwrap_or(0),
-                                                        lsn: *lsn,
-                                                    }
-                                                    .emit_global();
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                        let kind = match &err {
-                                            crate::replication::logical::LogicalApplyError::Gap { .. } => "stalled_gap",
-                                            crate::replication::logical::LogicalApplyError::Divergence { .. } => "divergence",
-                                            // Issue #835 — a stale-term record from a
-                                            // returning ex-primary was fenced. The
-                                            // replica stays put (no apply, no watermark
-                                            // advance) until the legitimate primary's
-                                            // current-term stream resumes.
-                                            crate::replication::logical::LogicalApplyError::StaleTermFenced { .. } => "stale_term_fenced",
-                                            crate::replication::logical::LogicalApplyError::RangeFenced { .. } => "authority_divergence",
-                                            _ => "apply_error",
-                                        };
+                                        let kind = report_replica_apply_error(
+                                            &err,
+                                            since_lsn,
+                                            &change,
+                                            range_authority,
+                                        );
                                         persist_health(
                                             kind,
                                             &format!("replica apply rejected: {err}"),
                                             current_lsn,
                                             oldest_available_lsn,
                                         );
-                                        // Stop applying this batch. The
-                                        // outer loop will retry on next
-                                        // pull, which on a real Gap will
-                                        // not magically heal — operator
-                                        // must rebootstrap. For
-                                        // Divergence, we explicitly do
-                                        // not advance; this keeps the
-                                        // replica visibly unhealthy
-                                        // instead of silently swallowing
-                                        // corruption.
+                                        // Stop applying this batch so Gaps/Divergence keep the
+                                        // replica visibly unhealthy instead of advancing.
                                         break;
                                     }
                                 }
@@ -1890,13 +1510,7 @@ impl RedDBRuntime {
                                         current_lsn,
                                         oldest_available_lsn,
                                     );
-                                    if !cancellable_sleep(
-                                        std::time::Duration::from_millis(poll_ms),
-                                        &stopped,
-                                        &shutdown_notify,
-                                    )
-                                    .await
-                                    {
+                                    if !cancellable_sleep_ms(poll_ms, &stopped, &shutdown_notify).await {
                                         break 'replay;
                                     }
                                 } else {
@@ -1975,13 +1589,7 @@ impl RedDBRuntime {
                                                 current_lsn,
                                                 oldest_available_lsn,
                                             );
-                                            if !cancellable_sleep(
-                                                std::time::Duration::from_millis(poll_ms),
-                                                &stopped,
-                                                &shutdown_notify,
-                                            )
-                                            .await
-                                            {
+                                            if !cancellable_sleep_ms(poll_ms, &stopped, &shutdown_notify).await {
                                                 break 'replay;
                                             }
                                         }
@@ -1993,13 +1601,7 @@ impl RedDBRuntime {
                         persist_health("healthy", "", current_lsn, oldest_available_lsn);
                     }
                     Err(_) => {
-                        if !cancellable_sleep(
-                            std::time::Duration::from_millis(poll_ms.max(250)),
-                            &stopped,
-                            &shutdown_notify,
-                        )
-                        .await
-                        {
+                        if !cancellable_sleep_ms(poll_ms.max(250), &stopped, &shutdown_notify).await {
                             break 'replay;
                         }
                     }

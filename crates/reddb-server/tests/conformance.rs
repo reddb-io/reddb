@@ -1,10 +1,4 @@
 //! Conformance test runner for the RQL parser.
-//!
-//! Reads every `*.toml` file under `tests/conformance/`, parses each as a
-//! `ConformanceCase`, and verifies the parser output matches `expected_kind`.
-//!
-//! To add a case: copy any existing `.toml` file, edit `input` / `expected_kind`
-//! / `source`. No code changes required. See `tests/conformance/README.md`.
 
 mod support {
     #[path = "../support/parser_hardening/mod.rs"]
@@ -36,170 +30,143 @@ struct ConformanceCase {
 
 impl ConformanceCase {
     fn expanded_input(&self) -> String {
-        let mut input = String::new();
-        if let Some(prefix) = &self.input_prefix {
-            input.push_str(prefix);
-        }
-        for _ in 0..self.input_repeat_count.unwrap_or(1) {
-            input.push_str(&self.input);
-        }
-        if let Some(suffix) = &self.input_suffix {
-            input.push_str(suffix);
-        }
-        input
-    }
-
-    fn parser_limits(&self) -> ParserLimits {
-        let mut limits = ParserLimits::default();
-        if let Some(max_depth) = self.max_depth {
-            limits.max_depth = max_depth;
-        }
-        if let Some(max_input_bytes) = self.max_input_bytes {
-            limits.max_input_bytes = max_input_bytes;
-        }
-        if let Some(max_identifier_chars) = self.max_identifier_chars {
-            limits.max_identifier_chars = max_identifier_chars;
-        }
-        limits
+        format!(
+            "{}{}{}",
+            self.input_prefix.as_deref().unwrap_or(""),
+            self.input.repeat(self.input_repeat_count.unwrap_or(1)),
+            self.input_suffix.as_deref().unwrap_or("")
+        )
     }
 
     fn parse(&self, input: &str) -> Result<QueryWithCte, ParseError> {
-        if self.max_depth.is_some()
-            || self.max_input_bytes.is_some()
-            || self.max_identifier_chars.is_some()
+        if self.max_depth.is_none()
+            && self.max_input_bytes.is_none()
+            && self.max_identifier_chars.is_none()
         {
-            let mut parser = Parser::with_limits(input, self.parser_limits())?;
-            parser.parse_with_cte()
-        } else {
-            parser::parse(input)
+            return parser::parse(input);
         }
+        let mut limits = ParserLimits::default();
+        if let Some(v) = self.max_depth {
+            limits.max_depth = v;
+        }
+        if let Some(v) = self.max_input_bytes {
+            limits.max_input_bytes = v;
+        }
+        if let Some(v) = self.max_identifier_chars {
+            limits.max_identifier_chars = v;
+        }
+        Parser::with_limits(input, limits)?.parse_with_cte()
     }
 }
 
 fn variant_name(q: &QueryExpr) -> &'static str {
+    use QueryExpr::*;
     match q {
-        QueryExpr::Table(_) => "Table",
-        QueryExpr::Graph(_) => "Graph",
-        QueryExpr::Join(_) => "Join",
-        QueryExpr::Path(_) => "Path",
-        QueryExpr::Vector(_) => "Vector",
-        QueryExpr::Hybrid(_) => "Hybrid",
-        QueryExpr::Insert(_) => "Insert",
-        QueryExpr::Update(_) => "Update",
-        QueryExpr::Delete(_) => "Delete",
-        QueryExpr::CreateTable(_) => "CreateTable",
-        QueryExpr::DropTable(_) => "DropTable",
-        QueryExpr::DropGraph(_) => "DropGraph",
-        QueryExpr::DropVector(_) => "DropVector",
-        QueryExpr::DropDocument(_) => "DropDocument",
-        QueryExpr::DropKv(_) => "DropKv",
-        QueryExpr::DropCollection(_) => "DropCollection",
-        QueryExpr::Truncate(_) => "Truncate",
-        QueryExpr::AlterTable(_) => "AlterTable",
-        QueryExpr::GraphCommand(_) => "GraphCommand",
-        QueryExpr::SearchCommand(_) => "SearchCommand",
-        QueryExpr::Ask(_) => "Ask",
-        QueryExpr::CreateIndex(_) => "CreateIndex",
-        QueryExpr::DropIndex(_) => "DropIndex",
-        QueryExpr::ProbabilisticCommand(_) => "ProbabilisticCommand",
-        QueryExpr::CreateTimeSeries(_) => "CreateTimeSeries",
-        QueryExpr::DropTimeSeries(_) => "DropTimeSeries",
-        QueryExpr::CreateQueue(_) => "CreateQueue",
-        QueryExpr::AlterQueue(_) => "AlterQueue",
-        QueryExpr::DropQueue(_) => "DropQueue",
-        QueryExpr::QueueCommand(_) => "QueueCommand",
-        QueryExpr::CreateTree(_) => "CreateTree",
-        QueryExpr::DropTree(_) => "DropTree",
-        QueryExpr::TreeCommand(_) => "TreeCommand",
-        QueryExpr::SetConfig { .. } => "SetConfig",
-        QueryExpr::ShowConfig { .. } => "ShowConfig",
-        QueryExpr::SetSecret { .. } => "SetSecret",
-        QueryExpr::DeleteSecret { .. } => "DeleteSecret",
-        QueryExpr::ShowSecrets { .. } => "ShowSecrets",
-        QueryExpr::SetTenant(_) => "SetTenant",
-        QueryExpr::ShowTenant => "ShowTenant",
-        QueryExpr::ExplainAlter(_) => "ExplainAlter",
-        QueryExpr::CreateMigration(_) => "CreateMigration",
-        QueryExpr::ApplyMigration(_) => "ApplyMigration",
-        QueryExpr::RollbackMigration(_) => "RollbackMigration",
-        QueryExpr::ExplainMigration(_) => "ExplainMigration",
-        QueryExpr::Explain(_) => "Explain",
-        QueryExpr::TransactionControl(_) => "TransactionControl",
-        QueryExpr::MaintenanceCommand(_) => "MaintenanceCommand",
-        QueryExpr::CreateSchema(_) => "CreateSchema",
-        QueryExpr::DropSchema(_) => "DropSchema",
-        QueryExpr::CreateSequence(_) => "CreateSequence",
-        QueryExpr::DropSequence(_) => "DropSequence",
-        QueryExpr::CopyFrom(_) => "CopyFrom",
-        QueryExpr::CreateView(_) => "CreateView",
-        QueryExpr::DropView(_) => "DropView",
-        QueryExpr::RefreshMaterializedView(_) => "RefreshMaterializedView",
-        QueryExpr::CreatePolicy(_) => "CreatePolicy",
-        QueryExpr::DropPolicy(_) => "DropPolicy",
-        QueryExpr::CreateServer(_) => "CreateServer",
-        QueryExpr::DropServer(_) => "DropServer",
-        QueryExpr::CreateForeignTable(_) => "CreateForeignTable",
-        QueryExpr::DropForeignTable(_) => "DropForeignTable",
-        QueryExpr::Grant(_) => "Grant",
-        QueryExpr::Revoke(_) => "Revoke",
-        QueryExpr::CreateIamPolicy { .. } => "CreateIamPolicy",
-        QueryExpr::DropIamPolicy { .. } => "DropIamPolicy",
-        QueryExpr::AttachPolicy { .. } => "AttachPolicy",
-        QueryExpr::DetachPolicy { .. } => "DetachPolicy",
-        QueryExpr::ShowPolicies { .. } => "ShowPolicies",
-        QueryExpr::ShowEffectivePermissions { .. } => "ShowEffectivePermissions",
-        QueryExpr::SimulatePolicy { .. } => "SimulatePolicy",
+        Table(_) => "Table",
+        Graph(_) => "Graph",
+        Join(_) => "Join",
+        Path(_) => "Path",
+        Vector(_) => "Vector",
+        Hybrid(_) => "Hybrid",
+        Insert(_) => "Insert",
+        Update(_) => "Update",
+        Delete(_) => "Delete",
+        CreateTable(_) => "CreateTable",
+        DropTable(_) => "DropTable",
+        DropGraph(_) => "DropGraph",
+        DropVector(_) => "DropVector",
+        DropDocument(_) => "DropDocument",
+        DropKv(_) => "DropKv",
+        DropCollection(_) => "DropCollection",
+        Truncate(_) => "Truncate",
+        AlterTable(_) => "AlterTable",
+        GraphCommand(_) => "GraphCommand",
+        SearchCommand(_) => "SearchCommand",
+        Ask(_) => "Ask",
+        CreateIndex(_) => "CreateIndex",
+        DropIndex(_) => "DropIndex",
+        ProbabilisticCommand(_) => "ProbabilisticCommand",
+        CreateTimeSeries(_) => "CreateTimeSeries",
+        DropTimeSeries(_) => "DropTimeSeries",
+        CreateQueue(_) => "CreateQueue",
+        AlterQueue(_) => "AlterQueue",
+        DropQueue(_) => "DropQueue",
+        QueueCommand(_) => "QueueCommand",
+        CreateTree(_) => "CreateTree",
+        DropTree(_) => "DropTree",
+        TreeCommand(_) => "TreeCommand",
+        SetConfig { .. } => "SetConfig",
+        ShowConfig { .. } => "ShowConfig",
+        SetSecret { .. } => "SetSecret",
+        DeleteSecret { .. } => "DeleteSecret",
+        ShowSecrets { .. } => "ShowSecrets",
+        SetTenant(_) => "SetTenant",
+        ShowTenant => "ShowTenant",
+        ExplainAlter(_) => "ExplainAlter",
+        CreateMigration(_) => "CreateMigration",
+        ApplyMigration(_) => "ApplyMigration",
+        RollbackMigration(_) => "RollbackMigration",
+        ExplainMigration(_) => "ExplainMigration",
+        Explain(_) => "Explain",
+        TransactionControl(_) => "TransactionControl",
+        MaintenanceCommand(_) => "MaintenanceCommand",
+        CreateSchema(_) => "CreateSchema",
+        DropSchema(_) => "DropSchema",
+        CreateSequence(_) => "CreateSequence",
+        DropSequence(_) => "DropSequence",
+        CopyFrom(_) => "CopyFrom",
+        CreateView(_) => "CreateView",
+        DropView(_) => "DropView",
+        RefreshMaterializedView(_) => "RefreshMaterializedView",
+        CreatePolicy(_) => "CreatePolicy",
+        DropPolicy(_) => "DropPolicy",
+        CreateServer(_) => "CreateServer",
+        DropServer(_) => "DropServer",
+        CreateForeignTable(_) => "CreateForeignTable",
+        DropForeignTable(_) => "DropForeignTable",
+        Grant(_) => "Grant",
+        Revoke(_) => "Revoke",
+        CreateIamPolicy { .. } => "CreateIamPolicy",
+        DropIamPolicy { .. } => "DropIamPolicy",
+        AttachPolicy { .. } => "AttachPolicy",
+        DetachPolicy { .. } => "DetachPolicy",
+        ShowPolicies { .. } => "ShowPolicies",
+        ShowEffectivePermissions { .. } => "ShowEffectivePermissions",
+        SimulatePolicy { .. } => "SimulatePolicy",
         _ => "Unknown",
     }
 }
 
-fn conformance_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("conformance")
-}
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("crate lives under <repo>/crates/reddb-server")
-        .to_path_buf()
-}
-
 fn collect_toml_cases(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in
-        std::fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {}", dir.display(), e))
+        std::fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
     {
-        let entry = entry.unwrap_or_else(|e| panic!("read_dir entry under {}: {e}", dir.display()));
-        let path = entry.path();
+        let path = entry.unwrap().path();
         if path.is_dir() {
             collect_toml_cases(&path, out);
-        } else if path.extension().map(|x| x == "toml").unwrap_or(false) {
+        } else if path.extension().is_some_and(|x| x == "toml") {
             out.push(path);
         }
     }
 }
 
 fn conformance_cases() -> Vec<(PathBuf, ConformanceCase)> {
-    let dir = conformance_dir();
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/conformance");
     let mut entries = Vec::new();
     collect_toml_cases(&dir, &mut entries);
     entries.sort();
-
     assert!(
         !entries.is_empty(),
         "no *.toml cases found in {}",
         dir.display()
     );
-
     entries
         .into_iter()
         .map(|path| {
             let raw = std::fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("read {}: {}", path.display(), e));
-            let case: ConformanceCase = toml::from_str(&raw)
-                .unwrap_or_else(|e| panic!("parse toml {}: {}", path.display(), e));
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let case = toml::from_str(&raw)
+                .unwrap_or_else(|e| panic!("parse toml {}: {e}", path.display()));
             (path, case)
         })
         .collect()
@@ -210,55 +177,38 @@ fn format_secret_violation(path: &Path, content: &str, hit: &UnmaskedHit) -> Str
     let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
     let col = prefix.rsplit('\n').next().map(|s| s.len()).unwrap_or(0) + 1;
     format!(
-        "  {}:{}:{} - pattern={} matched={:?}",
+        "  {}:{}:{col} - pattern={} matched={:?}",
         path.display(),
         line,
-        col,
         hit.pattern,
         hit.matched
     )
 }
 
-fn has_case<F>(cases: &[(PathBuf, ConformanceCase)], predicate: F) -> bool
-where
-    F: Fn(&str, &str) -> bool,
-{
-    cases.iter().any(|(_, case)| {
-        if case.kind != "positive" {
-            return false;
-        }
-        let input = case.expanded_input();
-        let upper = input.to_ascii_uppercase();
-        predicate(input.as_str(), upper.as_str())
-    })
-}
-
-fn validate_source_reference(root: &std::path::Path, source: &str) -> Result<(), String> {
+fn validate_source_reference(root: &Path, source: &str) -> Result<(), String> {
     if source.starts_with("proptest-regression:") {
         return Ok(());
     }
-
-    let Some((file, line)) = source.rsplit_once(':') else {
-        return Err("expected source in file:line form".to_string());
-    };
+    let (file, line) = source
+        .rsplit_once(':')
+        .ok_or("expected source in file:line form")?;
     let line: usize = line
         .parse()
         .map_err(|_| format!("source line is not numeric: {line:?}"))?;
     if line == 0 {
-        return Err("source line must be 1-based".to_string());
+        return Err("source line must be 1-based".into());
     }
-
     let path = root.join(file);
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let count = raw.lines().count();
+    let count = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?
+        .lines()
+        .count();
     if line > count {
         return Err(format!(
             "source line {line} is past end of {} ({count} lines)",
             path.display()
         ));
     }
-
     Ok(())
 }
 
@@ -277,11 +227,9 @@ fn parse_error_kind_name(kind: &ParseErrorKind) -> &'static str {
 #[test]
 fn conformance_corpus() {
     let mut failures = Vec::new();
-
     for (path, case) in conformance_cases() {
-        let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let name = path.file_name().unwrap().to_string_lossy();
         let input = case.expanded_input();
-
         match case.kind.as_str() {
             "positive" => match case.parse(&input) {
                 Ok(qwc) => {
@@ -289,175 +237,142 @@ fn conformance_corpus() {
                     let expected = case.expected_kind.as_deref().unwrap_or("<missing>");
                     if got != expected {
                         failures.push(format!(
-                            "[{}] (source: {})\n  input:    {}\n  expected: {}\n  got:      {}",
-                            file_name, case.source, input, expected, got
+                            "[{name}] ({}) input={input} expected={expected} got={got}",
+                            case.source
                         ));
                     }
                 }
-                Err(e) => {
-                    let expected = case.expected_kind.as_deref().unwrap_or("<missing>");
-                    failures.push(format!(
-                        "[{}] (source: {})\n  input:    {}\n  expected: {} — parse error: {}",
-                        file_name, case.source, input, expected, e
-                    ));
-                }
+                Err(e) => failures.push(format!(
+                    "[{name}] ({}) input={input} parse error: {e}",
+                    case.source
+                )),
             },
             "negative" => match case.parse(&input) {
-                Ok(_) => {
-                    failures.push(format!(
-                        "[{}] (source: {})\n  input:    {}\n  expected: parse failure, but it succeeded",
-                        file_name, case.source, input
-                    ));
-                }
+                Ok(_) => failures.push(format!(
+                    "[{name}] ({}) input={input} expected parse failure",
+                    case.source
+                )),
                 Err(e) => {
                     let rendered = e.to_string();
-                    let Some(expected_substring) = case.expected_error_substring.as_deref() else {
-                        failures.push(format!(
-                            "[{}] negative case is missing expected_error_substring",
-                            file_name
-                        ));
-                        continue;
-                    };
-                    if !rendered.contains(expected_substring) {
-                        failures.push(format!(
-                            "[{}] (source: {})\n  input:    {}\n  expected error substring: {:?}\n  got:      {}",
-                            file_name, case.source, input, expected_substring, rendered
-                        ));
-                    }
-                    if let Some(expected_kind) = case.expected_error_kind.as_deref() {
-                        let got_kind = parse_error_kind_name(&e.kind);
-                        if got_kind != expected_kind {
+                    match case.expected_error_substring.as_deref() {
+                        None => failures.push(format!("[{name}] missing expected_error_substring")),
+                        Some(sub) if !rendered.contains(sub) => {
                             failures.push(format!(
-                                "[{}] (source: {})\n  input:    {}\n  expected error kind: {}\n  got:      {} ({:?})",
-                                file_name, case.source, input, expected_kind, got_kind, e.kind
+                                "[{name}] ({}) expected substring {sub:?} got {rendered}",
+                                case.source
                             ));
+                        }
+                        _ => {
+                            if let Some(ek) = case.expected_error_kind.as_deref() {
+                                let got = parse_error_kind_name(&e.kind);
+                                if got != ek {
+                                    failures.push(format!(
+                                        "[{name}] ({}) expected kind {ek} got {got} ({:?})",
+                                        case.source, e.kind
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
             },
-            other => {
-                failures.push(format!(
-                    "[{}] unknown kind {:?} — must be 'positive' or 'negative'",
-                    file_name, other
-                ));
-            }
+            other => failures.push(format!("[{name}] unknown kind {other:?}")),
         }
     }
-
-    if !failures.is_empty() {
-        panic!("conformance failures:\n\n{}", failures.join("\n\n"));
-    }
+    assert!(
+        failures.is_empty(),
+        "conformance failures:\n\n{}",
+        failures.join("\n\n")
+    );
 }
 
 #[test]
 fn conformance_sources_exist() {
-    let root = repo_root();
-    let mut failures = Vec::new();
-
-    for (path, case) in conformance_cases() {
-        if let Err(e) = validate_source_reference(&root, &case.source) {
-            let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
-            failures.push(format!("[{}] source {:?}: {}", file_name, case.source, e));
-        }
-    }
-
-    if !failures.is_empty() {
-        panic!(
-            "conformance source reference failures:\n\n{}",
-            failures.join("\n\n")
-        );
-    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("crate lives under <repo>/crates/reddb-server")
+        .to_path_buf();
+    let failures: Vec<_> = conformance_cases()
+        .into_iter()
+        .filter_map(|(path, case)| {
+            validate_source_reference(&root, &case.source)
+                .err()
+                .map(|e| {
+                    format!(
+                        "[{}] source {:?}: {e}",
+                        path.file_name().unwrap().to_string_lossy(),
+                        case.source
+                    )
+                })
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "conformance source reference failures:\n\n{}",
+        failures.join("\n\n")
+    );
 }
 
 #[test]
 fn positive_conformance_corpus_covers_documented_parser_surface() {
-    let cases = conformance_cases();
-    let positive_count = cases
-        .iter()
-        .filter(|(_, case)| case.kind == "positive")
-        .count();
-
-    assert!(
-        positive_count >= 40,
-        "expected at least 40 positive conformance cases for issue #231, found {positive_count}"
-    );
-
-    let required: &[(&str, fn(&str, &str) -> bool)] = &[
-        ("SELECT", |_: &str, upper: &str| {
-            upper.starts_with("SELECT ")
-        }),
-        ("INSERT", |_: &str, upper: &str| {
-            upper.starts_with("INSERT ")
-        }),
-        ("CREATE TABLE", |_: &str, upper: &str| {
-            upper.starts_with("CREATE TABLE ")
-        }),
-        ("CREATE INDEX", |_: &str, upper: &str| {
-            upper.starts_with("CREATE INDEX ")
-        }),
-        ("CREATE QUEUE", |_: &str, upper: &str| {
-            upper.starts_with("CREATE QUEUE ")
-        }),
-        ("CREATE TIMESERIES", |_: &str, upper: &str| {
-            upper.starts_with("CREATE TIMESERIES ")
-        }),
-        ("CREATE VIEW", |_: &str, upper: &str| {
-            upper.starts_with("CREATE VIEW ")
-        }),
-        ("UPDATE", |_: &str, upper: &str| {
-            upper.starts_with("UPDATE ")
-        }),
-        ("DELETE", |_: &str, upper: &str| {
-            upper.starts_with("DELETE ")
-        }),
-        ("QUEUE command", |_: &str, upper: &str| {
-            upper.starts_with("QUEUE ")
-        }),
-        ("GRAPH", |_: &str, upper: &str| {
-            upper.starts_with("MATCH ") || upper.starts_with("PATH ")
-        }),
-        ("VECTOR SEARCH", |_: &str, upper: &str| {
-            upper.contains("VECTOR SEARCH") || upper.starts_with("SEARCH SIMILAR ")
-        }),
-        ("HYBRID", |_: &str, upper: &str| upper.contains("HYBRID")),
-        ("FROM ANY", |_: &str, upper: &str| {
-            upper.starts_with("FROM ANY ")
-        }),
-    ];
-
-    let missing: Vec<&str> = required
-        .iter()
-        .filter_map(|(label, predicate)| (!has_case(&cases, *predicate)).then_some(*label))
+    let positives: Vec<String> = conformance_cases()
+        .into_iter()
+        .filter(|(_, c)| c.kind == "positive")
+        .map(|(_, c)| c.expanded_input().to_ascii_uppercase())
         .collect();
-
+    assert!(
+        positives.len() >= 40,
+        "expected >= 40 positive cases, found {}",
+        positives.len()
+    );
+    let required: &[(&str, fn(&str) -> bool)] = &[
+        ("SELECT", |u| u.starts_with("SELECT ")),
+        ("INSERT", |u| u.starts_with("INSERT ")),
+        ("CREATE TABLE", |u| u.starts_with("CREATE TABLE ")),
+        ("CREATE INDEX", |u| u.starts_with("CREATE INDEX ")),
+        ("CREATE QUEUE", |u| u.starts_with("CREATE QUEUE ")),
+        ("CREATE TIMESERIES", |u| u.starts_with("CREATE TIMESERIES ")),
+        ("CREATE VIEW", |u| u.starts_with("CREATE VIEW ")),
+        ("UPDATE", |u| u.starts_with("UPDATE ")),
+        ("DELETE", |u| u.starts_with("DELETE ")),
+        ("QUEUE command", |u| u.starts_with("QUEUE ")),
+        ("GRAPH", |u| {
+            u.starts_with("MATCH ") || u.starts_with("PATH ")
+        }),
+        ("VECTOR SEARCH", |u| {
+            u.contains("VECTOR SEARCH") || u.starts_with("SEARCH SIMILAR ")
+        }),
+        ("HYBRID", |u| u.contains("HYBRID")),
+        ("FROM ANY", |u| u.starts_with("FROM ANY ")),
+    ];
+    let missing: Vec<_> = required
+        .iter()
+        .filter_map(|(label, pred)| (!positives.iter().any(|u| pred(u))).then_some(*label))
+        .collect();
     assert!(
         missing.is_empty(),
-        "positive conformance corpus is missing required parser surfaces: {}",
+        "missing required parser surfaces: {}",
         missing.join(", ")
     );
 }
 
 #[test]
 fn conformance_corpus_contains_no_unmasked_secret_shapes() {
-    let cases = conformance_cases();
     let mut violations = Vec::new();
-
-    for (path, case) in cases {
-        let raw = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("read {}: {}", path.display(), e));
+    for (path, case) in conformance_cases() {
+        let raw = std::fs::read_to_string(&path).unwrap();
         for hit in find_unmasked_secrets(&raw) {
             violations.push(format_secret_violation(&path, &raw, &hit));
         }
-
         let input = case.expanded_input();
         for hit in find_unmasked_secrets(&input) {
             violations.push(format_secret_violation(&path, &input, &hit));
         }
     }
-
     assert!(
         violations.is_empty(),
-        "conformance corpus contains unmasked secret-shaped substrings for issue #97:\n{}",
+        "unmasked secret-shaped substrings:\n{}",
         violations.join("\n")
     );
 }

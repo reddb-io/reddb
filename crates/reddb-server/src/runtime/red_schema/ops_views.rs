@@ -1,7 +1,6 @@
 //! Analytics / ops `red.*` snapshot builders.
 //!
-//! Extracted from the `red_schema` dispatcher (issue #1639). Serves
-//! `red.analytics.metrics`, `red.analytics.slos`, `red.analytics.sources`,
+//! Serves `red.analytics.metrics`, `red.analytics.slos`, `red.analytics.sources`,
 //! `red.schema_registry`, `red.subscriptions`, `red.retention`,
 //! `red.materialized_views`, `red.queue_pending`, and `red.queues`.
 
@@ -10,17 +9,12 @@ use super::*;
 
 pub(super) fn schema_registry_snapshot(runtime: &RedDBRuntime) -> Vec<UnifiedRecord> {
     let store = runtime.db().store();
-    let schema = Arc::new(
-        SCHEMA_REGISTRY_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::SchemaRegistry.columns());
     super::analytics_schema_registry::list(store.as_ref())
         .into_iter()
         .map(|entry| {
-            UnifiedRecord::with_schema(
-                Arc::clone(&schema),
+            record(
+                &schema,
                 vec![
                     Value::text(entry.event_name),
                     Value::UnsignedInteger(entry.version as u64),
@@ -31,49 +25,41 @@ pub(super) fn schema_registry_snapshot(runtime: &RedDBRuntime) -> Vec<UnifiedRec
         })
         .collect()
 }
+
 pub(super) fn analytics_metrics_snapshot(runtime: &RedDBRuntime) -> Vec<UnifiedRecord> {
     let store = runtime.db().store();
-    let schema = Arc::new(
-        ANALYTICS_METRIC_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::AnalyticsMetrics.columns());
     super::metric_descriptor_catalog::list(store.as_ref())
         .into_iter()
         .map(|entry| {
-            UnifiedRecord::with_schema(
-                Arc::clone(&schema),
+            record(
+                &schema,
                 vec![
                     Value::text(entry.path),
                     Value::text(entry.kind),
                     Value::text(entry.role),
                     timestamp_ms_value(entry.created_at_ms),
-                    entry.source.map(Value::text).unwrap_or(Value::Null),
-                    entry.query.map(Value::text).unwrap_or(Value::Null),
+                    opt_text(entry.source),
+                    opt_text(entry.query),
                     entry
                         .window_ms
                         .map(|ms| Value::Integer(ms as i64))
                         .unwrap_or(Value::Null),
-                    entry.time_field.map(Value::text).unwrap_or(Value::Null),
+                    opt_text(entry.time_field),
                 ],
             )
         })
         .collect()
 }
+
 pub(super) fn analytics_slos_snapshot(runtime: &RedDBRuntime) -> Vec<UnifiedRecord> {
     let store = runtime.db().store();
-    let schema = Arc::new(
-        ANALYTICS_SLO_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::AnalyticsSlos.columns());
     super::slo_descriptor_catalog::list(store.as_ref())
         .into_iter()
         .map(|entry| {
-            UnifiedRecord::with_schema(
-                Arc::clone(&schema),
+            record(
+                &schema,
                 vec![
                     Value::text(entry.path),
                     Value::text(entry.metric_path),
@@ -85,38 +71,27 @@ pub(super) fn analytics_slos_snapshot(runtime: &RedDBRuntime) -> Vec<UnifiedReco
         })
         .collect()
 }
+
 pub(super) fn analytics_sources_snapshot(
     runtime: &RedDBRuntime,
-    visible_collections: Option<&std::collections::HashSet<String>>,
+    visible_collections: Option<&HashSet<String>>,
 ) -> Vec<UnifiedRecord> {
     let store = runtime.db().store();
-    let schema = Arc::new(
-        ANALYTICS_SOURCE_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::AnalyticsSources.columns());
     super::analytics_source_catalog::list(store.as_ref())
         .into_iter()
-        .filter(|entry| {
-            visible_collections
-                .map(|visible| visible.contains(&entry.collection))
-                .unwrap_or(true)
-        })
+        .filter(|entry| collection_is_visible(&entry.collection, visible_collections))
         .map(|entry| {
-            UnifiedRecord::with_schema(
-                Arc::clone(&schema),
+            record(
+                &schema,
                 vec![
                     Value::text(entry.name),
                     Value::text(entry.collection),
                     Value::text(entry.time_field),
                     Value::text(entry.event_field),
                     Value::text(entry.actor_field),
-                    entry.session_field.map(Value::text).unwrap_or(Value::Null),
-                    entry
-                        .properties_field
-                        .map(Value::text)
-                        .unwrap_or(Value::Null),
+                    opt_text(entry.session_field),
+                    opt_text(entry.properties_field),
                     timestamp_ms_value(entry.created_at_ms),
                 ],
             )
@@ -125,18 +100,13 @@ pub(super) fn analytics_sources_snapshot(
 }
 
 pub(super) fn forks_snapshot(runtime: &RedDBRuntime) -> RedDBResult<Vec<UnifiedRecord>> {
-    let schema = Arc::new(
-        FORK_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
-    let forks = runtime.list_store_forks()?;
-    Ok(forks
+    let schema = schema_arc(VirtualTableKind::Forks.columns());
+    Ok(runtime
+        .list_store_forks()?
         .into_iter()
         .map(|fork| {
-            UnifiedRecord::with_schema(
-                Arc::clone(&schema),
+            record(
+                &schema,
                 vec![
                     Value::text(fork.name),
                     Value::text(fork.parent_store),
@@ -154,20 +124,15 @@ pub(super) fn forks_snapshot(runtime: &RedDBRuntime) -> RedDBResult<Vec<UnifiedR
 
 pub(super) fn subscriptions_snapshot(
     runtime: &RedDBRuntime,
-    visible_collections: Option<&std::collections::HashSet<String>>,
+    visible_collections: Option<&HashSet<String>>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let snapshot = runtime.try_catalog()?;
-    let schema = Arc::new(
-        SUBSCRIPTION_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::Subscriptions.columns());
     let store = runtime.db().store();
     let contracts = runtime.db().collection_contracts();
     let created_at_by_collection: HashMap<&str, u128> = contracts
         .iter()
-        .map(|contract| (contract.name.as_str(), contract.created_at_unix_ms))
+        .map(|c| (c.name.as_str(), c.created_at_unix_ms))
         .collect();
     let mut records = Vec::new();
 
@@ -175,115 +140,77 @@ pub(super) fn subscriptions_snapshot(
         if !collection_is_visible(&collection.name, visible_collections) {
             continue;
         }
-
         let created_at = created_at_by_collection
             .get(collection.name.as_str())
             .copied()
             .unwrap_or(0);
-        for subscription in collection.subscriptions {
-            let mode = subscription_queue_mode(store.as_ref(), &subscription.target_queue)
+        for sub in collection.subscriptions {
+            let mode = subscription_queue_mode(store.as_ref(), &sub.target_queue)
                 .to_ascii_uppercase();
-            let name = if subscription.name.is_empty() {
-                format!("{}_to_{}", subscription.source, subscription.target_queue)
+            let name = if sub.name.is_empty() {
+                format!("{}_to_{}", sub.source, sub.target_queue)
             } else {
-                subscription.name.clone()
+                sub.name.clone()
             };
-            records.push(UnifiedRecord::with_schema(
-                Arc::clone(&schema),
+            records.push(record(
+                &schema,
                 vec![
                     Value::text(name),
-                    Value::text(subscription.source),
-                    Value::text(subscription.target_queue.clone()),
+                    Value::text(sub.source),
+                    Value::text(sub.target_queue.clone()),
                     Value::text(mode),
-                    Value::Array(
-                        subscription
-                            .ops_filter
-                            .iter()
-                            .map(|op| Value::text(op.as_str()))
-                            .collect(),
-                    ),
-                    subscription
-                        .where_filter
-                        .map(Value::text)
-                        .unwrap_or(Value::Null),
-                    Value::Array(
-                        subscription
-                            .redact_fields
-                            .into_iter()
-                            .map(Value::text)
-                            .collect(),
-                    ),
-                    Value::Boolean(subscription.enabled),
+                    text_array(sub.ops_filter.iter().map(|op| op.as_str())),
+                    opt_text(sub.where_filter),
+                    text_array(sub.redact_fields),
+                    Value::Boolean(sub.enabled),
                     Value::UnsignedInteger(0),
-                    Value::UnsignedInteger(outbox_dlq_count(
-                        store.as_ref(),
-                        &subscription.target_queue,
-                    )),
+                    Value::UnsignedInteger(outbox_dlq_count(store.as_ref(), &sub.target_queue)),
                     Value::TimestampMs(created_at as i64),
                 ],
             ));
         }
     }
-
     Ok(records)
 }
+
 fn outbox_dlq_count(store: &UnifiedStore, target_queue: &str) -> u64 {
     let dlq = format!("{target_queue}_outbox_dlq");
-    let Some(manager) = store.get_collection(&dlq) else {
-        return 0;
-    };
-    manager
-        .query_all(|entity| matches!(&entity.kind, crate::storage::EntityKind::QueueMessage { queue, .. } if queue == &dlq))
-        .len() as u64
+    store.get_collection(&dlq).map_or(0, |manager| {
+        manager
+            .query_all(|entity| {
+                matches!(&entity.kind, crate::storage::EntityKind::QueueMessage { queue, .. } if queue == &dlq)
+            })
+            .len() as u64
+    })
 }
+
 fn subscription_queue_mode(store: &UnifiedStore, queue: &str) -> String {
     match store.get_config(&format!("queue.{queue}.mode")) {
         Some(Value::Text(value)) => value.to_string(),
         _ => super::impl_queue::queue_mode_str(store, queue).to_string(),
     }
 }
-/// Issue #580 — DeclarativeRetention slice 1. Per-collection retention
-/// state: `(name, retention_duration, oldest_row_ts,
-/// expired_row_count_estimate)`. Materialised views are not subject to
-/// source retention in this slice.
+
 pub(super) fn retention_snapshot(
     runtime: &RedDBRuntime,
-    visible_collections: Option<&std::collections::HashSet<String>>,
+    visible_collections: Option<&HashSet<String>>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let snapshot = runtime.try_catalog()?;
-    let schema = Arc::new(
-        RETENTION_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
-    let store = runtime.db().store();
+    let schema = schema_arc(VirtualTableKind::Retention.columns());
     let db = runtime.db();
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+    let store = db.store();
+    let now_ms = now_unix_ms();
 
     Ok(snapshot
         .collections
         .into_iter()
-        .filter(|collection| {
-            visible_collections.is_none_or(|visible| visible.contains(&collection.name))
-        })
+        .filter(|c| collection_is_visible(&c.name, visible_collections))
         .map(|collection| {
             let contract = db.collection_contract(&collection.name);
             let retention_ms = contract.as_ref().and_then(|c| c.retention_duration_ms);
             let ts_column = contract
                 .as_ref()
                 .and_then(crate::runtime::retention_filter::resolve_timestamp_column);
-
-            // Cheap-ish single pass: walk the collection once,
-            // tracking the min timestamp and counting expired rows.
-            // The acceptance criterion explicitly allows an
-            // approximation here; we deliberately keep the scan
-            // simple rather than reach for zone-map min lookups
-            // that don't exist on the schemaless `created_at`
-            // axis yet.
             let cutoff = retention_ms.map(|ret| {
                 super::super::retention_sweeper::cutoff_ms(
                     u64::try_from(now_ms).unwrap_or(u64::MAX),
@@ -295,12 +222,12 @@ pub(super) fn retention_snapshot(
             if let Some(manager) = store.get_collection(&collection.name) {
                 manager.for_each_entity(|entity| {
                     let ts = match ts_column.as_deref() {
-                        Some("created_at") => i64::try_from(entity.created_at)
-                            .ok()
-                            .and_then(|value| value.checked_mul(1_000)),
-                        Some("updated_at") => i64::try_from(entity.updated_at)
-                            .ok()
-                            .and_then(|value| value.checked_mul(1_000)),
+                        Some("created_at") => {
+                            i64::try_from(entity.created_at).ok().and_then(|v| v.checked_mul(1_000))
+                        }
+                        Some("updated_at") => {
+                            i64::try_from(entity.updated_at).ok().and_then(|v| v.checked_mul(1_000))
+                        }
                         Some(name) => entity
                             .data
                             .as_row()
@@ -309,138 +236,105 @@ pub(super) fn retention_snapshot(
                         None => Some(entity.created_at as i64),
                     };
                     if let Some(t) = ts {
-                        oldest_ts = Some(match oldest_ts {
-                            Some(prev) => prev.min(t),
-                            None => t,
-                        });
-                        if let Some(c) = cutoff {
-                            if t < c {
-                                expired_count = expired_count.saturating_add(1);
-                            }
+                        oldest_ts = Some(oldest_ts.map_or(t, |prev| prev.min(t)));
+                        if cutoff.is_some_and(|c| t < c) {
+                            expired_count = expired_count.saturating_add(1);
                         }
                     }
                     true
                 });
             }
 
-            let retention_value = retention_ms
-                .map(Value::UnsignedInteger)
-                .unwrap_or(Value::Null);
-            let oldest_value = oldest_ts.map(Value::BigInt).unwrap_or(Value::Null);
-            // Issue #584 slice 12 — sweeper state. `last_sweep_at == 0`
-            // means the collection has never been ticked; surface as
-            // NULL rather than the unix epoch.
-            let sweeper_state = runtime.inner.retention_sweeper.read().get(&collection.name);
-            let last_sweep_at = if sweeper_state.last_sweep_at_ms == 0 {
+            let sweeper = runtime.inner.retention_sweeper.read().get(&collection.name);
+            let last_sweep_at = if sweeper.last_sweep_at_ms == 0 {
                 Value::Null
             } else {
-                Value::TimestampMs(sweeper_state.last_sweep_at_ms as i64)
+                Value::TimestampMs(sweeper.last_sweep_at_ms as i64)
             };
-            UnifiedRecord::with_schema(
-                Arc::clone(&schema),
+            record(
+                &schema,
                 vec![
                     Value::text(collection.name),
-                    retention_value,
-                    oldest_value,
+                    opt_uint(retention_ms),
+                    oldest_ts.map(Value::BigInt).unwrap_or(Value::Null),
                     Value::UnsignedInteger(expired_count),
                     last_sweep_at,
-                    Value::UnsignedInteger(sweeper_state.rows_swept_total),
-                    Value::UnsignedInteger(sweeper_state.segments_retired_total),
-                    Value::UnsignedInteger(sweeper_state.last_pending_estimate),
-                    Value::UnsignedInteger(sweeper_state.ttl_rows_swept_total),
-                    Value::UnsignedInteger(sweeper_state.ttl_pending_estimate),
-                    Value::UnsignedInteger(sweeper_state.ttl_last_sweep_duration_ms),
+                    Value::UnsignedInteger(sweeper.rows_swept_total),
+                    Value::UnsignedInteger(sweeper.segments_retired_total),
+                    Value::UnsignedInteger(sweeper.last_pending_estimate),
+                    Value::UnsignedInteger(sweeper.ttl_rows_swept_total),
+                    Value::UnsignedInteger(sweeper.ttl_pending_estimate),
+                    Value::UnsignedInteger(sweeper.ttl_last_sweep_duration_ms),
                 ],
             )
         })
         .collect())
 }
+
 pub(super) fn materialized_views_snapshot(runtime: &RedDBRuntime) -> Vec<UnifiedRecord> {
-    let schema = Arc::new(
-        MATERIALIZED_VIEW_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
-    let entries = runtime.materialized_view_metadata();
-    entries
+    let schema = schema_arc(VirtualTableKind::MaterializedViews.columns());
+    runtime
+        .materialized_view_metadata()
         .into_iter()
         .map(|m| {
-            let refresh_every = m
-                .refresh_every_ms
-                .map(Value::UnsignedInteger)
-                .unwrap_or(Value::Null);
             let last_refresh_at = if m.last_refresh_at_ms == 0 {
                 Value::Null
             } else {
                 Value::TimestampMs(m.last_refresh_at_ms as i64)
             };
-            let last_error = m.last_error.clone().map(Value::text).unwrap_or(Value::Null);
-            UnifiedRecord::with_schema(
-                Arc::clone(&schema),
+            record(
+                &schema,
                 vec![
                     Value::text(m.name),
                     Value::text(m.query_text),
-                    refresh_every,
+                    opt_uint(m.refresh_every_ms),
                     last_refresh_at,
                     Value::UnsignedInteger(m.last_refresh_duration_ms),
-                    last_error,
+                    opt_text(m.last_error),
                     Value::UnsignedInteger(m.current_row_count),
                 ],
             )
         })
         .collect()
 }
-/// Issue #536 — per-row pending-delivery drill-down.
-///
-/// Reads from the `red.queue.meta` rows that the user-facing
-/// `QUEUE READ` path writes (`kind = "queue_pending"` legacy and
-/// `kind = "queue_pending_lc"` lifecycle). Cold scan, no caching:
-/// every read walks the live meta collection.
-///
-/// Field mapping from the meta-row schema to the public columns:
-/// - `consumer`            -> `locked_by`
-/// - `delivery_count - 1`  -> `attempts` (delivery_count is incremented
-///   to 1 on the first deliver, so attempts
-///   starts at 0 and rises on NACK/redelivery)
-/// - `delivered_at_ns + queue.lock_deadline_ms`
-///   -> `lock_deadline` (the legacy plumbing does
-///   not persist the deadline; derive it
-///   from the queue descriptor's
-///   `lock_deadline_ms`).
-/// - opaque `delivery_id`  composed from `(queue, group, message_id,
-///   delivery_count)`. The legacy plumbing has
-///   no first-class delivery_id; this string
-///   is stable for a given delivery instance
-///   and changes when the message is
-///   re-delivered (delivery_count bumps).
+
+fn queue_lock_deadlines(
+    collections: &[crate::catalog::CollectionDescriptor],
+) -> HashMap<String, u64> {
+    collections
+        .iter()
+        .filter_map(|c| c.queue_lock_deadline_ms.map(|ms| (c.name.clone(), ms)))
+        .collect()
+}
+
+fn queue_meta_pending_entities(
+    manager: &crate::storage::unified::SegmentManager,
+) -> Vec<UnifiedEntity> {
+    manager.query_all(|entity| {
+        entity.data.as_row().is_some_and(|row| {
+            matches!(
+                row_text(row, "kind").as_deref(),
+                Some("queue_pending") | Some("queue_pending_lc")
+            )
+        })
+    })
+}
+
+/// Issue #536 — per-row pending-delivery drill-down from `red.queue.meta`.
 pub(super) fn queue_pending_snapshot(
     runtime: &RedDBRuntime,
     visible_collections: Option<&HashSet<String>>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     use reddb_rql::ast::DEFAULT_QUEUE_LOCK_DEADLINE_MS;
 
-    let schema = Arc::new(
-        QUEUE_PENDING_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::QueuePending.columns());
     let store = runtime.db().store();
     let Some(manager) = store.get_collection("red.queue.meta") else {
         return Ok(Vec::new());
     };
-
-    // Queue → lock_deadline_ms lookup from the catalog descriptor hot
-    // fields. Falls back to the engine-wide default when unset.
     let snapshot = runtime.try_catalog()?;
-    let queue_lock_ms: HashMap<String, u64> = snapshot
-        .collections
-        .iter()
-        .filter_map(|c| c.queue_lock_deadline_ms.map(|ms| (c.name.clone(), ms)))
-        .collect();
+    let queue_lock_ms = queue_lock_deadlines(&snapshot.collections);
 
-    let mut records = Vec::new();
     let attempts_by_key: HashMap<(String, String, u64), u64> = manager
         .query_all(|entity| {
             entity
@@ -461,37 +355,22 @@ pub(super) fn queue_pending_snapshot(
             ))
         })
         .collect();
+
+    let mut records = Vec::new();
     let mut seen_pending: HashSet<(String, String, u64)> = HashSet::new();
-    let entities = manager.query_all(|entity| {
-        entity.data.as_row().is_some_and(|row| {
-            matches!(
-                row_text(row, "kind").as_deref(),
-                Some("queue_pending") | Some("queue_pending_lc")
-            )
-        })
-    });
-    for entity in entities {
-        let Some(row) = entity.data.as_row() else {
-            continue;
-        };
-        let Some(queue) = row_text(row, "queue") else {
-            continue;
-        };
+    for entity in queue_meta_pending_entities(&manager) {
+        let Some(row) = entity.data.as_row() else { continue };
+        let Some(queue) = row_text(row, "queue") else { continue };
         if !collection_is_visible(&queue, visible_collections) {
             continue;
         }
-        let Some(group) = row_text(row, "group") else {
-            continue;
-        };
-        let Some(message_id) = row_u64(row, "message_id") else {
-            continue;
-        };
+        let Some(group) = row_text(row, "group") else { continue };
+        let Some(message_id) = row_u64(row, "message_id") else { continue };
         if !seen_pending.insert((queue.clone(), group.clone(), message_id)) {
             continue;
         }
         let kind = row_text(row, "kind").unwrap_or_default();
         let consumer = row_text(row, "consumer").unwrap_or_default();
-
         let lock_ms = queue_lock_ms
             .get(&queue)
             .copied()
@@ -502,33 +381,34 @@ pub(super) fn queue_pending_snapshot(
                 .get(&(queue.clone(), group.clone(), message_id))
                 .copied()
                 .unwrap_or(1);
-            let delivery_id = row_text(row, "delivery_id").unwrap_or_default();
-            (deadline_ns / 1_000_000, delivery_count, delivery_id)
+            (
+                deadline_ns / 1_000_000,
+                delivery_count,
+                row_text(row, "delivery_id").unwrap_or_default(),
+            )
         } else {
             let delivered_at_ns = row_u64(row, "delivered_at_ns").unwrap_or(0);
             let delivery_count = row_u64(row, "delivery_count").unwrap_or(1);
-            let lock_deadline_ms = (delivered_at_ns / 1_000_000).saturating_add(lock_ms);
-            let delivery_id = format!("{queue}:{group}:{message_id}:{delivery_count}");
-            (lock_deadline_ms, delivery_count, delivery_id)
+            (
+                (delivered_at_ns / 1_000_000).saturating_add(lock_ms),
+                delivery_count,
+                format!("{queue}:{group}:{message_id}:{delivery_count}"),
+            )
         };
-        let attempts = delivery_count.saturating_sub(1);
-        let ordering_key = super::super::impl_queue::read_message_ordering_key(
+        let ordering_key = opt_text(super::super::impl_queue::read_message_ordering_key(
             store.as_ref(),
             &queue,
             EntityId::new(message_id),
-        )
-        .map(Value::text)
-        .unwrap_or(Value::Null);
-
-        records.push(UnifiedRecord::with_schema(
-            Arc::clone(&schema),
+        ));
+        records.push(record(
+            &schema,
             vec![
                 Value::text(queue),
                 Value::text(group),
                 Value::UnsignedInteger(message_id),
                 Value::text(delivery_id),
                 ordering_key,
-                Value::UnsignedInteger(attempts),
+                Value::UnsignedInteger(delivery_count.saturating_sub(1)),
                 Value::TimestampMs(lock_deadline_ms as i64),
                 Value::text(consumer),
             ],
@@ -536,16 +416,8 @@ pub(super) fn queue_pending_snapshot(
     }
     Ok(records)
 }
-/// Issue #535 — QueueLifecycle slice 8.
-///
-/// Per-queue introspection backing `red.queues` and the repointed
-/// `SHOW QUEUES` desugar. Hot fields (`mode`, `depth`, `dlq_target`,
-/// `attention`) come from the catalog descriptor — sub-ms reads, no
-/// B-tree walk per row. `total_pending` and `oldest_pending_age` are
-/// derived from a single pass over `red.queue.meta` queue_pending
-/// rows so they cannot drift from the source of truth that
-/// `red.queue_pending` and `queue_pending_gauge` already render
-/// from.
+
+/// Issue #535 — per-queue introspection backing `red.queues` and `SHOW QUEUES`.
 pub(super) fn queues_snapshot(
     runtime: &RedDBRuntime,
     tenant: Option<&str>,
@@ -554,44 +426,18 @@ pub(super) fn queues_snapshot(
     use reddb_rql::ast::DEFAULT_QUEUE_LOCK_DEADLINE_MS;
 
     let snapshot = runtime.try_catalog()?;
-    let schema = Arc::new(
-        QUEUE_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let schema = schema_arc(VirtualTableKind::Queues.columns());
     let store = runtime.db().store();
     let internal_registry = InternalCollectionRegistry::from_store(store.as_ref());
+    let now_ms = now_unix_ms() as u64;
+    let queue_lock_ms = queue_lock_deadlines(&snapshot.collections);
 
-    let now_ms: u64 = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-
-    // Single pass: per-queue (count, oldest delivered_at_ns).
-    let queue_lock_ms: HashMap<String, u64> = snapshot
-        .collections
-        .iter()
-        .filter_map(|c| c.queue_lock_deadline_ms.map(|ms| (c.name.clone(), ms)))
-        .collect();
     let mut per_queue: HashMap<String, (u64, u64)> = HashMap::new();
     let mut seen_pending: HashSet<(String, String, u64)> = HashSet::new();
     if let Some(manager) = store.get_collection("red.queue.meta") {
-        let entities = manager.query_all(|entity| {
-            entity.data.as_row().is_some_and(|row| {
-                matches!(
-                    row_text(row, "kind").as_deref(),
-                    Some("queue_pending") | Some("queue_pending_lc")
-                )
-            })
-        });
-        for entity in entities {
-            let Some(row) = entity.data.as_row() else {
-                continue;
-            };
-            let Some(queue) = row_text(row, "queue") else {
-                continue;
-            };
+        for entity in queue_meta_pending_entities(&manager) {
+            let Some(row) = entity.data.as_row() else { continue };
+            let Some(queue) = row_text(row, "queue") else { continue };
             let group = row_text(row, "group").unwrap_or_default();
             let message_id = row_u64(row, "message_id").unwrap_or(0);
             if !seen_pending.insert((queue.clone(), group, message_id)) {
@@ -620,52 +466,37 @@ pub(super) fn queues_snapshot(
     Ok(snapshot
         .collections
         .into_iter()
-        .filter(|c| c.model == CollectionModel::Queue)
-        .filter(|c| visible_collections.is_none_or(|visible| visible.contains(&c.name)))
         .filter(|c| {
-            tenant.is_none_or(|tenant| {
-                collection_tenant(store.as_ref(), &c.name)
-                    .as_deref()
-                    .is_none_or(|owner| owner == tenant)
-            })
+            c.model == CollectionModel::Queue
+                && collection_matches_scope(store.as_ref(), &c.name, tenant, visible_collections)
         })
         .map(|collection| {
-            let mode_value = collection
-                .queue_mode
-                .map(|m| Value::text(m.as_str().to_ascii_uppercase()))
-                .unwrap_or_else(|| {
-                    Value::text(
+            let mode_value = Value::text(
+                collection
+                    .queue_mode
+                    .map(|m| m.as_str())
+                    .unwrap_or_else(|| {
                         super::impl_queue::queue_mode_str(store.as_ref(), &collection.name)
-                            .to_ascii_uppercase(),
-                    )
-                });
+                    })
+                    .to_ascii_uppercase(),
+            );
             let (total_pending, oldest_age_ms) = match per_queue.get(&collection.name) {
                 Some(&(count, oldest_ns)) if count > 0 && oldest_ns != u64::MAX => {
-                    let oldest_ms = oldest_ns / 1_000_000;
-                    let age = now_ms.saturating_sub(oldest_ms);
-                    (count, Some(age))
+                    (count, Some(now_ms.saturating_sub(oldest_ns / 1_000_000)))
                 }
                 Some(&(count, _)) => (count, None),
                 None => (0, None),
             };
-            let oldest_value = oldest_age_ms
-                .map(Value::UnsignedInteger)
-                .unwrap_or(Value::Null);
-            let dlq_value = collection
-                .queue_dlq_target
-                .clone()
-                .map(Value::text)
-                .unwrap_or(Value::Null);
             let internal = internal_registry.is_internal(&collection.name);
-            UnifiedRecord::with_schema(
-                Arc::clone(&schema),
+            record(
+                &schema,
                 vec![
-                    Value::text(collection.name.clone()),
+                    Value::text(collection.name),
                     mode_value,
                     Value::UnsignedInteger(collection.entities as u64),
                     Value::UnsignedInteger(total_pending),
-                    oldest_value,
-                    dlq_value,
+                    opt_uint(oldest_age_ms),
+                    opt_text(collection.queue_dlq_target),
                     Value::Boolean(collection.attention_required),
                     Value::Boolean(internal),
                 ],
@@ -673,6 +504,7 @@ pub(super) fn queues_snapshot(
         })
         .collect())
 }
+
 fn row_u64(row: &crate::storage::unified::entity::RowData, field: &str) -> Option<u64> {
     match row.get_field(field)? {
         Value::UnsignedInteger(v) => Some(*v),

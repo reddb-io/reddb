@@ -35,16 +35,12 @@ impl Snapshot {
     fn bytes(&self, record: &UnifiedRecord) -> usize {
         // Account for retained values and the simultaneously live projection /
         // ordinary ordering keys. Decode scratch has its own reservation.
-        CONTROL_EVENT_COLUMNS
-            .iter()
+        let cols = VirtualTableKind::ControlEvents.columns();
+        cols.iter()
             .filter_map(|column| record.get(column))
             .map(value_heap_bytes)
             .fold(0, usize::saturating_add)
-            .saturating_add(
-                CONTROL_EVENT_COLUMNS
-                    .len()
-                    .saturating_mul(size_of::<Value>()),
-            )
+            .saturating_add(cols.len().saturating_mul(size_of::<Value>()))
             .saturating_mul(2usize.saturating_add(self.sort_columns))
             .saturating_add(self.sort_columns.saturating_mul(128))
     }
@@ -128,12 +124,8 @@ pub(super) fn read(
     let _scratch = runtime
         .try_reserve_query_buffer_from_sample(read_bytes * 2)
         .ok_or_else(|| denied(runtime))?;
-    let schema = Arc::new(
-        CONTROL_EVENT_COLUMNS
-            .iter()
-            .map(|name| Arc::<str>::from(*name))
-            .collect::<Vec<_>>(),
-    );
+    let cols = VirtualTableKind::ControlEvents.columns();
+    let schema = helpers::schema_arc(cols);
     let filter = effective_table_filter(query);
     let offset = usize::try_from(query.offset.unwrap_or(0)).unwrap_or(usize::MAX);
     let limit = query
@@ -168,10 +160,9 @@ pub(super) fn read(
                 return Ok(false);
             }
         }
-        let record = UnifiedRecord::with_schema(
-            Arc::clone(&schema),
-            CONTROL_EVENT_COLUMNS
-                .iter()
+        let record = helpers::record(
+            &schema,
+            cols.iter()
                 .map(|column| row.get_field(column).cloned().unwrap_or(Value::Null))
                 .collect(),
         );
