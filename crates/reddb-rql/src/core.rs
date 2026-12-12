@@ -3150,6 +3150,11 @@ pub struct HypertableDdl {
     pub chunk_interval_ns: u64,
     /// Per-chunk default TTL in nanoseconds (`None` = no TTL).
     pub default_ttl_ns: Option<u64>,
+    /// Optional 2D space-partitioning column (`SPACE_COLUMN <col>` or
+    /// `PARTITION BY HASH (<col>)`) used by sharded clusters to distribute live
+    /// `NOW()` writes horizontally across all nodes while each node maintains
+    /// local time-chunking, temporal pruning, and RDCC columnar sealing.
+    pub space_column: Option<String>,
 }
 
 /// DROP TIMESERIES [IF EXISTS] name

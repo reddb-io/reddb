@@ -2128,9 +2128,19 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
         });
     }
     // Schema prevalidation does not admit standalone index keys. Route these
-    // collections through the guarded row kernel before installing any row.
+    // collections through the guarded columnar kernel (O(1) batch uniqueness +
+    // zero per-row tuple cloning) before installing any row.
     if runtime.index_store_ref().has_unique_index(&collection) {
-        return runtime.create_rows_batch_columnar_with_outputs(collection, column_names, rows);
+        return runtime
+            .create_rows_batch_columnar_count(collection, column_names, rows, false)
+            .map(|count| {
+                (0..count)
+                    .map(|_| CreateEntityOutput {
+                        id: EntityId::new(0),
+                        entity: None,
+                    })
+                    .collect()
+            });
     }
     runtime.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
     runtime.check_batch_size(rows.len())?;
@@ -2156,9 +2166,35 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
         Vec::new()
     };
 
+    let hypertable_ts_col_idx: Option<usize> = db.hypertables().get(&collection).and_then(|spec| {
+        column_names
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(&spec.time_column))
+    });
+    let mut hypertable_timestamps: Vec<u64> = if hypertable_ts_col_idx.is_some() {
+        Vec::with_capacity(rows.len())
+    } else {
+        Vec::new()
+    };
+
     let entities: Vec<UnifiedEntity> = rows
         .into_iter()
         .map(|values| {
+            if let Some(ts_idx) = hypertable_ts_col_idx {
+                match values.get(ts_idx) {
+                    Some(
+                        reddb_types::Value::Integer(v)
+                        | reddb_types::Value::BigInt(v)
+                        | reddb_types::Value::Timestamp(v),
+                    ) if *v >= 0 => {
+                        hypertable_timestamps.push(*v as u64);
+                    }
+                    Some(reddb_types::Value::UnsignedInteger(v)) => {
+                        hypertable_timestamps.push(*v);
+                    }
+                    _ => {}
+                }
+            }
             if has_secondary_indexes {
                 let mut snap: Vec<(String, reddb_types::Value)> =
                     Vec::with_capacity(indexed_cols.len());
@@ -2185,6 +2221,13 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
     let ids = store
         .bulk_insert(&collection, entities)
         .map_err(|e| crate::RedDBError::Internal(format!("{e:?}")))?;
+
+    if !hypertable_timestamps.is_empty() {
+        let registry = db.hypertables();
+        for ts_ns in hypertable_timestamps {
+            let _ = registry.route(&collection, ts_ns);
+        }
+    }
 
     if has_secondary_indexes {
         let index_rows: Vec<(EntityId, Vec<(String, reddb_types::Value)>)> = ids
@@ -2279,8 +2322,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         column_names: std::sync::Arc<Vec<String>>,
         rows: Vec<Vec<reddb_types::Value>>,
     ) -> RedDBResult<usize> {
-        self.create_rows_batch_columnar_with_outputs(collection, column_names, rows)
-            .map(|outputs| outputs.len())
+        self.create_rows_batch_columnar_count(collection, column_names, rows, false)
     }
 
     fn create_rows_batch_columnar_with_outputs(

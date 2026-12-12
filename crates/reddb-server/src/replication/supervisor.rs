@@ -23,13 +23,13 @@ use reddb_file::{
 };
 use reddb_grpc_proto::supervisor::red_db_supervisor_client::RedDbSupervisorClient;
 use reddb_grpc_proto::supervisor::{
-    ClusterDdlSyncReply, ClusterDdlSyncRequest, ClusterForwardReply, ClusterForwardRequest,
-    ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterTopologyReply, ClusterTopologyRequest,
-    SupervisorControlPlaneEntry, SupervisorControlPlaneProposal, SupervisorControlPlaneReply,
-    SupervisorHeartbeatReply, SupervisorHeartbeatRequest, SupervisorSignalFrame,
-    SupervisorSignalMessage, SupervisorSignalReply, SupervisorStatusReply,
-    SupervisorSwitchoverReply, SupervisorSwitchoverRequest, SupervisorVoteReply,
-    SupervisorVoteRequest,
+    ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
+    ClusterForwardReply, ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest,
+    ClusterTopologyReply, ClusterTopologyRequest, SupervisorControlPlaneEntry,
+    SupervisorControlPlaneProposal, SupervisorControlPlaneReply, SupervisorHeartbeatReply,
+    SupervisorHeartbeatRequest, SupervisorSignalFrame, SupervisorSignalMessage,
+    SupervisorSignalReply, SupervisorStatusReply, SupervisorSwitchoverReply,
+    SupervisorSwitchoverRequest, SupervisorVoteReply, SupervisorVoteRequest,
 };
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
@@ -370,6 +370,9 @@ pub struct SupervisorNode {
     /// Persistent multiplexed HTTP/2 client channels per peer address so
     /// heartbeats and votes avoid per-RPC TCP/HTTP2 handshake overhead.
     peer_channels: Mutex<HashMap<String, tonic::transport::Channel>>,
+    /// Dynamically joined peers added online via cluster membership events
+    /// (`JoinMember`) without restarting existing nodes.
+    dynamic_peers: Mutex<Vec<SupervisorPeer>>,
     /// In-memory mirror of `control_log.commit_index` so hot-path cluster
     /// queries skip disk I/O (`FileControlPlaneLog::load_state`) whenever no
     /// new control-plane entry has been committed.
@@ -498,6 +501,7 @@ impl SupervisorNode {
             }),
             cluster_coordinator: Mutex::new(None),
             peer_channels: Mutex::new(HashMap::new()),
+            dynamic_peers: Mutex::new(Vec::new()),
             cached_cp_commit_index: AtomicU64::new(initial_cp_commit_index),
             outbound_auth,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -567,6 +571,7 @@ impl SupervisorNode {
             }),
             cluster_coordinator: Mutex::new(None),
             peer_channels: Mutex::new(HashMap::new()),
+            dynamic_peers: Mutex::new(Vec::new()),
             cached_cp_commit_index: AtomicU64::new(initial_cp_commit_index),
             outbound_auth,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -577,6 +582,47 @@ impl SupervisorNode {
 
     pub fn config(&self) -> &SupervisorConfig {
         &self.config
+    }
+
+    /// Return all remote peers (static startup config + dynamically joined
+    /// members), deduplicated by `node_id` and excluding `self`.
+    pub fn remote_peers(&self) -> Vec<SupervisorPeer> {
+        let mut out = self.config.remote_peers();
+        let dyn_peers = self.dynamic_peers.lock();
+        for peer in dyn_peers.iter() {
+            if peer.id == self.config.node_id {
+                continue;
+            }
+            if let Some(existing) = out.iter_mut().find(|p| p.id == peer.id) {
+                existing.addr = peer.addr.clone();
+                existing.kind = peer.kind;
+            } else {
+                out.push(peer.clone());
+            }
+        }
+        out
+    }
+
+    /// Register or update a peer dynamically added online (e.g., scale-out
+    /// `POST /cluster/join`) and immediately wake the supervisor heartbeat loop.
+    pub fn add_dynamic_peer(&self, peer: SupervisorPeer) {
+        if peer.id == self.config.node_id {
+            return;
+        }
+        {
+            let mut dyn_peers = self.dynamic_peers.lock();
+            if let Some(existing) = dyn_peers.iter_mut().find(|p| p.id == peer.id) {
+                existing.addr = peer.addr.clone();
+                existing.kind = peer.kind;
+            } else {
+                dyn_peers.push(peer.clone());
+            }
+        }
+        {
+            let mut tracker = self.tracker.lock();
+            tracker.peer_last_seen.insert(peer.id, Instant::now());
+        }
+        self.wake.notify_waiters();
     }
 
     pub fn node_id(&self) -> &str {
@@ -690,7 +736,6 @@ impl SupervisorNode {
         if target_addr.is_empty() {
             // Try any remote data peer if leader_addr isn't learned yet.
             target_addr = self
-                .config
                 .remote_peers()
                 .into_iter()
                 .find(|p| matches!(p.kind, MemberKind::Data))
@@ -1296,9 +1341,20 @@ impl SupervisorNode {
             }
         };
 
-        // Replicate immediately via a heartbeat round and verify quorum.
-        let acks = self.broadcast_heartbeat_once().await;
+        // Replicate immediately via heartbeat round(s) and verify quorum.
+        // Retry up to 3 rounds to absorb transient peer disk-fsync spikes without
+        // failing DDL/membership proposals unnecessarily.
         let needed = quorum_threshold(&self.voting_members());
+        let mut acks = 0usize;
+        for attempt in 0..3 {
+            acks = self.broadcast_heartbeat_once().await;
+            if acks >= needed {
+                break;
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }
         if acks >= needed {
             if self.control_log().advance_commit_index(entry.index).is_ok() {
                 self.cached_cp_commit_index
@@ -1531,13 +1587,14 @@ impl SupervisorNode {
     }
 
     fn voting_members(&self) -> Vec<Member> {
-        let mut members = Vec::with_capacity(self.config.peers.len() + 1);
+        let remotes = self.remote_peers();
+        let mut members = Vec::with_capacity(remotes.len() + 1);
         let self_member = match self.profile() {
             RuntimeProfile::Data => Member::data_voting(&self.config.node_id),
             RuntimeProfile::Witness => Member::witness(&self.config.node_id),
         };
         members.push(self_member);
-        for peer in self.config.remote_peers() {
+        for peer in remotes {
             members.push(peer.to_member());
         }
         members
@@ -1616,8 +1673,7 @@ impl SupervisorNode {
                                 Duration::from_millis(coord.config().failover_unreachable_ms);
                             let dead_peers: Vec<String> = {
                                 let tracker = self.tracker.lock();
-                                self.config
-                                    .remote_peers()
+                                self.remote_peers()
                                     .into_iter()
                                     .filter(|p| matches!(p.kind, MemberKind::Data))
                                     .filter(|p| {
@@ -1790,7 +1846,7 @@ impl SupervisorNode {
             leader_head_lsn: head_lsn,
         };
 
-        let peers = self.config.remote_peers();
+        let peers = self.remote_peers();
         // Raft §5.6: a single dead or slow peer must never stall heartbeats
         // to healthy peers longer than half the election timeout.
         let max_hb_timeout_ms = (self.config.election_timeout_base_ms / 2).clamp(80, 500);
@@ -2081,6 +2137,32 @@ impl SupervisorNode {
         }
     }
 
+    pub async fn send_forward_bulk_insert_rpc(
+        &self,
+        addr: &str,
+        req: ClusterBulkForwardRequest,
+        timeout: Duration,
+    ) -> Result<ClusterBulkForwardReply, String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let mut client = RedDbSupervisorClient::new(channel);
+        match tokio::time::timeout(
+            timeout,
+            client.forward_bulk_insert(self.decorate_outbound(req)),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) => {
+                self.evict_peer_channel(addr);
+                Err(err.to_string())
+            }
+            Err(_) => {
+                self.evict_peer_channel(addr);
+                Err("forward_bulk_insert timeout".to_string())
+            }
+        }
+    }
+
     pub async fn send_replicate_range_batch_rpc(
         &self,
         addr: &str,
@@ -2196,7 +2278,7 @@ impl GrpcElectionTransport {
         if self.prefetched.contains_key(&key) {
             return;
         }
-        let peers = self.node.config.remote_peers();
+        let peers = self.node.remote_peers();
         let needed = quorum_threshold(&self.node.voting_members());
         let node = Arc::clone(&self.node);
         let rpc_timeout = self.rpc_timeout;
@@ -2346,7 +2428,7 @@ impl ElectionTransport for GrpcElectionTransport {
             tracker.ownership_epoch = tracker.ownership_epoch.saturating_add(1);
             // Reset peer timestamps so the newly elected leader gives healthy
             // peers one heartbeat round while quickly detecting any crashed peer.
-            for peer in self.node.config.remote_peers() {
+            for peer in self.node.remote_peers() {
                 tracker.peer_last_seen.entry(peer.id).or_insert(now);
             }
             return;

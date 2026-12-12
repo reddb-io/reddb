@@ -344,10 +344,38 @@ impl<'rt> MutationEngine<'rt> {
         } else {
             Vec::new()
         };
+        let hypertable_ts_col_idx: Option<usize> = self
+            .runtime
+            .db()
+            .hypertables()
+            .get(&collection)
+            .and_then(|spec| {
+                schema
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&spec.time_column))
+            });
+        let mut hypertable_timestamps: Vec<u64> = if hypertable_ts_col_idx.is_some() {
+            Vec::with_capacity(n)
+        } else {
+            Vec::new()
+        };
         let mut entities: Vec<UnifiedEntity> = Vec::with_capacity(n);
         let batch_now = UnifiedEntity::now_unix_secs();
         let batch_bloom = UnifiedEntity::schema_field_bloom(&target_schema);
         for values in rows {
+            if let Some(ts_idx) = hypertable_ts_col_idx {
+                match values.get(ts_idx) {
+                    Some(Value::Integer(v) | Value::BigInt(v) | Value::Timestamp(v))
+                        if *v >= 0 =>
+                    {
+                        hypertable_timestamps.push(*v as u64);
+                    }
+                    Some(Value::UnsignedInteger(v)) => {
+                        hypertable_timestamps.push(*v);
+                    }
+                    _ => {}
+                }
+            }
             if has_secondary_indexes {
                 let mut snap = Vec::with_capacity(indexed_slots.len());
                 for &slot in &indexed_slots {
@@ -401,6 +429,14 @@ impl<'rt> MutationEngine<'rt> {
                 ids.len(),
                 n
             )));
+        }
+
+        if !hypertable_timestamps.is_empty() {
+            let db_snap = self.runtime.db();
+            let registry = db_snap.hypertables();
+            for ts_ns in hypertable_timestamps {
+                let _ = registry.route(&collection, ts_ns);
+            }
         }
 
         if ci_enabled {

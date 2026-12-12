@@ -1229,12 +1229,17 @@ impl LogicalChangeApplier {
                 // replays them all (the observed 22× inflation). Before
                 // upserting the incoming version, mark any *other* live
                 // version of the same logical id superseded — mirroring
-                // `install_versioned_table_row_update` on the primary. This
-                // is idempotent under re-pull: re-applying a record updates
-                // its version in place (resetting its `xmax` from the
-                // serialized bytes), and the last writer per logical id in
-                // LSN order wins, converging on the primary's live set.
-                if matches!(entity.kind, EntityKind::TableRow { .. }) {
+                // `install_versioned_table_row_update` on the primary.
+                //
+                // Perf: fresh `INSERT`s always have `logical_id == entity.id`
+                // (a brand-new unique `EntityId` with zero prior physical
+                // versions), so skip the O(N) `table_row_versions_by_logical_id`
+                // full-collection scan unless this record is an `Update` or a
+                // versioned MVCC successor (`logical_id != entity.id`).
+                if matches!(entity.kind, EntityKind::TableRow { .. })
+                    && (record.operation == ChangeOperation::Update
+                        || entity.logical_id() != entity.id)
+                {
                     let logical = entity.logical_id();
                     let new_id = entity.id;
                     let superseding_xid = if entity.xmin != 0 { entity.xmin } else { 1 };
@@ -1301,6 +1306,36 @@ impl LogicalChangeApplier {
                 store
                     .context_index()
                     .index_entity(&record.collection, &entity);
+                // Keep HypertableRegistry chunk bounds synchronized on hot-mirrors
+                // and rebalanced nodes so promoted owners retain accurate chunk
+                // pruning and columnar sealing metadata without full scans.
+                if let Some(spec) = db.hypertables().get(&record.collection) {
+                    if let crate::storage::EntityData::Row(ref row) = entity.data {
+                        let ts_val = if let Some(ref named) = row.named {
+                            named.get(&spec.time_column)
+                        } else if let Some(ref schema) = row.schema {
+                            schema
+                                .iter()
+                                .position(|c| c == &spec.time_column)
+                                .and_then(|idx| row.columns.get(idx))
+                        } else {
+                            None
+                        };
+                        match ts_val {
+                            Some(&reddb_types::Value::Integer(n))
+                            | Some(&reddb_types::Value::BigInt(n))
+                            | Some(&reddb_types::Value::Timestamp(n))
+                                if n >= 0 =>
+                            {
+                                let _ = db.hypertables().route(&record.collection, n as u64);
+                            }
+                            Some(&reddb_types::Value::UnsignedInteger(n)) => {
+                                let _ = db.hypertables().route(&record.collection, n);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 // Publish the visibility floor only after this record's WAL
                 // batch and metadata have become durable.
                 replayed_xid = entity.max_transaction_id();

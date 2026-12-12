@@ -176,6 +176,27 @@ const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
         admin_blob_cache_sweep,
     ),
     RouteEntry::with_aliases(
+        "admin.cluster.join",
+        RouteMethod::Post,
+        "/cluster/join",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/join"),
+        admin_cluster_join,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.split",
+        RouteMethod::Post,
+        "/cluster/split",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/split"),
+        admin_cluster_split,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.rebalance",
+        RouteMethod::Post,
+        "/cluster/rebalance",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/rebalance"),
+        admin_cluster_rebalance,
+    ),
+    RouteEntry::with_aliases(
         "admin.blob_cache.flush_namespace",
         RouteMethod::Post,
         "/admin/blob_cache/flush_namespace",
@@ -637,6 +658,154 @@ fn client_cluster_topology(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
 
 fn admin_drain(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(server.handle_admin_drain())
+}
+
+fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let body: serde_json::Value = match serde_json::from_slice(req.body) {
+        Ok(v) => v,
+        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+    };
+    let node_id = body
+        .get("node_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let grpc_addr = body
+        .get("grpc_addr")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let http_addr = body
+        .get("http_addr")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let redwire_addr = body
+        .get("redwire_addr")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let is_witness = body
+        .get("is_witness")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if node_id.is_empty() || grpc_addr.is_empty() {
+        return Some(json_error(
+            400,
+            "cluster join requires non-empty `node_id` and `grpc_addr`",
+        ));
+    }
+    let peer = if is_witness {
+        crate::cluster::ClusterPeerInfo::witness(node_id, grpc_addr)
+    } else {
+        crate::cluster::ClusterPeerInfo::data(node_id, grpc_addr, http_addr, redwire_addr)
+    };
+    match coord.join_member_blocking(peer) {
+        Ok(_) => Some(json_response(200, coord.topology_json(""))),
+        Err(err) => Some(json_error(500, &err.to_string())),
+    }
+}
+
+fn admin_cluster_split(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let body: serde_json::Value = match serde_json::from_slice(req.body) {
+        Ok(v) => v,
+        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+    };
+    let collection = body
+        .get("collection")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let range_id = body
+        .get("range_id")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let target_replica_id = body
+        .get("target_replica_id")
+        .and_then(serde_json::Value::as_str);
+    if collection.is_empty() || range_id == 0 {
+        return Some(json_error(
+            400,
+            "cluster split requires `collection` and `range_id` > 0",
+        ));
+    }
+    match coord.split_range_online_blocking(collection, range_id, target_replica_id) {
+        Ok((retained, moved)) => {
+            let payload = serde_json::json!({
+                "ok": true,
+                "retained": retained,
+                "moved": moved,
+            });
+            Some(json_response(
+                200,
+                crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+            ))
+        }
+        Err(err) => Some(json_error(400, &err.to_string())),
+    }
+}
+
+fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let body: serde_json::Value = if req.body.is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_slice(req.body) {
+            Ok(v) => v,
+            Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+        }
+    };
+    let collection = body.get("collection").and_then(serde_json::Value::as_str);
+    let range_id = body.get("range_id").and_then(serde_json::Value::as_u64);
+    let new_owner_id = body.get("new_owner_id").and_then(serde_json::Value::as_str);
+
+    if let (Some(coll), Some(rid), Some(owner)) = (collection, range_id, new_owner_id) {
+        return match coord.rebalance_range_online_blocking(coll, rid, owner) {
+            Ok(moved) => {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "moved_ranges": [moved],
+                });
+                Some(json_response(
+                    200,
+                    crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+                ))
+            }
+            Err(err) => Some(json_error(400, &err.to_string())),
+        };
+    }
+
+    match coord.rebalance_cluster_online_blocking(collection) {
+        Ok(moved_ranges) => {
+            let payload = serde_json::json!({
+                "ok": true,
+                "moved_count": moved_ranges.len(),
+                "moved_ranges": moved_ranges,
+            });
+            Some(json_response(
+                200,
+                crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+            ))
+        }
+        Err(err) => Some(json_error(500, &err.to_string())),
+    }
 }
 
 fn admin_restore(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
