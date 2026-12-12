@@ -20,53 +20,13 @@ const GEO_USER: RouteGroupDefaults = RouteGroupDefaults {
     middlewares: STANDARD_MIDDLEWARE,
 };
 
-macro_rules! geo_aliases {
-    ($method:expr, $pattern:expr) => {
-        &[RouteAlias::canonical(
-            $method,
-            $pattern,
-            "canonical v1 geo path",
-        )]
-    };
-}
-
-const GEO_ROUTES: &[RouteEntry] = &[
-    RouteEntry::with_aliases(
-        "geo.distance",
-        RouteMethod::Post,
-        "/geo/distance",
-        geo_aliases!(RouteMethod::Post, "/v1/geo/distance"),
-        geo_distance,
-    ),
-    RouteEntry::with_aliases(
-        "geo.bearing",
-        RouteMethod::Post,
-        "/geo/bearing",
-        geo_aliases!(RouteMethod::Post, "/v1/geo/bearing"),
-        geo_bearing,
-    ),
-    RouteEntry::with_aliases(
-        "geo.midpoint",
-        RouteMethod::Post,
-        "/geo/midpoint",
-        geo_aliases!(RouteMethod::Post, "/v1/geo/midpoint"),
-        geo_midpoint,
-    ),
-    RouteEntry::with_aliases(
-        "geo.destination",
-        RouteMethod::Post,
-        "/geo/destination",
-        geo_aliases!(RouteMethod::Post, "/v1/geo/destination"),
-        geo_destination,
-    ),
-    RouteEntry::with_aliases(
-        "geo.bounding_box",
-        RouteMethod::Post,
-        "/geo/bounding-box",
-        geo_aliases!(RouteMethod::Post, "/v1/geo/bounding-box"),
-        geo_bounding_box,
-    ),
-];
+const GEO_ROUTES: &[RouteEntry] = route_table! {
+    Post "/geo/distance" => geo_distance, "geo.distance", "geo";
+    Post "/geo/bearing" => geo_bearing, "geo.bearing", "geo";
+    Post "/geo/midpoint" => geo_midpoint, "geo.midpoint", "geo";
+    Post "/geo/destination" => geo_destination, "geo.destination", "geo";
+    Post "/geo/bounding-box" => geo_bounding_box, "geo.bounding_box", "geo";
+};
 
 pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(GEO_USER, GEO_ROUTES);

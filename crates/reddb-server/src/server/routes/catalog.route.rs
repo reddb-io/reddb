@@ -25,151 +25,42 @@ const CATALOG_DEPRECATED: RouteGroupDefaults = RouteGroupDefaults {
     middlewares: STANDARD_MIDDLEWARE,
 };
 
-const CATALOG_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Get,
-    "/v1/catalog",
-    "canonical v1 catalog path",
-)];
-const COLLECTION_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Get,
-    "/v1/catalog/collections/:name",
-    "canonical v1 catalog collection path",
-)];
+const CATALOG_ROUTES: &[RouteEntry] = route_table! {
+    Get "/catalog" => catalog_snapshot, "catalog.snapshot", "catalog";
+    Get "/catalog/readiness" => catalog_readiness, "catalog.readiness", "catalog";
+    Get "/catalog/attention" => catalog_attention, "catalog.attention", "catalog";
+    Get "/catalog/consistency" => catalog_consistency, "catalog.consistency", "catalog";
+    Get "/catalog/collections/:name"
+        => catalog_collections_metadata, "catalog.collections.metadata", "catalog collection";
+};
 
-macro_rules! catalog_aliases {
-    ($method:expr, $pattern:expr) => {
-        &[RouteAlias::canonical(
-            $method,
-            $pattern,
-            "canonical v1 catalog path",
-        )]
-    };
-}
-
-const CATALOG_ROUTES: &[RouteEntry] = &[
-    RouteEntry::with_aliases(
-        "catalog.snapshot",
-        RouteMethod::Get,
-        "/catalog",
-        CATALOG_ALIASES,
-        catalog_snapshot,
-    ),
-    RouteEntry::with_aliases(
-        "catalog.readiness",
-        RouteMethod::Get,
-        "/catalog/readiness",
-        catalog_aliases!(RouteMethod::Get, "/v1/catalog/readiness"),
-        catalog_readiness,
-    ),
-    RouteEntry::with_aliases(
-        "catalog.attention",
-        RouteMethod::Get,
-        "/catalog/attention",
-        catalog_aliases!(RouteMethod::Get, "/v1/catalog/attention"),
-        catalog_attention,
-    ),
-    RouteEntry::with_aliases(
-        "catalog.consistency",
-        RouteMethod::Get,
-        "/catalog/consistency",
-        catalog_aliases!(RouteMethod::Get, "/v1/catalog/consistency"),
-        catalog_consistency,
-    ),
-    RouteEntry::with_aliases(
-        "catalog.collections.metadata",
-        RouteMethod::Get,
-        "/catalog/collections/:name",
-        COLLECTION_ALIASES,
-        catalog_collections_metadata,
-    ),
-];
-
-const DEPRECATED_CATALOG_ROUTES: &[RouteEntry] = &[
-    RouteEntry::new(
-        "catalog.collections.readiness",
-        RouteMethod::Get,
-        "/catalog/collections/readiness",
-        catalog_collections_readiness,
-    ),
-    RouteEntry::new(
-        "catalog.collections.readiness_attention",
-        RouteMethod::Get,
-        "/catalog/collections/readiness/attention",
-        catalog_collections_readiness_attention,
-    ),
-    RouteEntry::new(
-        "catalog.indexes.declared",
-        RouteMethod::Get,
-        "/catalog/indexes/declared",
-        catalog_indexes_declared,
-    ),
-    RouteEntry::new(
-        "catalog.indexes.operational",
-        RouteMethod::Get,
-        "/catalog/indexes/operational",
-        catalog_indexes_operational,
-    ),
-    RouteEntry::new(
-        "catalog.indexes.status",
-        RouteMethod::Get,
-        "/catalog/indexes/status",
-        catalog_indexes_status,
-    ),
-    RouteEntry::new(
-        "catalog.indexes.attention",
-        RouteMethod::Get,
-        "/catalog/indexes/attention",
-        catalog_indexes_attention,
-    ),
-    RouteEntry::new(
-        "catalog.graph.projections.declared",
-        RouteMethod::Get,
-        "/catalog/graph/projections/declared",
-        catalog_graph_projections_declared,
-    ),
-    RouteEntry::new(
-        "catalog.graph.projections.operational",
-        RouteMethod::Get,
-        "/catalog/graph/projections/operational",
-        catalog_graph_projections_operational,
-    ),
-    RouteEntry::new(
-        "catalog.graph.projections.status",
-        RouteMethod::Get,
-        "/catalog/graph/projections/status",
-        catalog_graph_projections_status,
-    ),
-    RouteEntry::new(
-        "catalog.graph.projections.attention",
-        RouteMethod::Get,
-        "/catalog/graph/projections/attention",
-        catalog_graph_projections_attention,
-    ),
-    RouteEntry::new(
-        "catalog.analytics_jobs.declared",
-        RouteMethod::Get,
-        "/catalog/analytics-jobs/declared",
-        catalog_analytics_jobs_declared,
-    ),
-    RouteEntry::new(
-        "catalog.analytics_jobs.operational",
-        RouteMethod::Get,
-        "/catalog/analytics-jobs/operational",
-        catalog_analytics_jobs_operational,
-    ),
-    RouteEntry::new(
-        "catalog.analytics_jobs.status",
-        RouteMethod::Get,
-        "/catalog/analytics-jobs/status",
-        catalog_analytics_jobs_status,
-    ),
-    RouteEntry::new(
-        "catalog.analytics_jobs.attention",
-        RouteMethod::Get,
-        "/catalog/analytics-jobs/attention",
-        catalog_analytics_jobs_attention,
-    ),
-];
+const DEPRECATED_CATALOG_ROUTES: &[RouteEntry] = route_table! {
+    Get "/catalog/collections/readiness"
+        => catalog_collections_readiness, "catalog.collections.readiness";
+    Get "/catalog/collections/readiness/attention"
+        => catalog_collections_readiness_attention, "catalog.collections.readiness_attention";
+    Get "/catalog/indexes/declared" => catalog_indexes_declared, "catalog.indexes.declared";
+    Get "/catalog/indexes/operational"
+        => catalog_indexes_operational, "catalog.indexes.operational";
+    Get "/catalog/indexes/status" => catalog_indexes_status, "catalog.indexes.status";
+    Get "/catalog/indexes/attention" => catalog_indexes_attention, "catalog.indexes.attention";
+    Get "/catalog/graph/projections/declared"
+        => catalog_graph_projections_declared, "catalog.graph.projections.declared";
+    Get "/catalog/graph/projections/operational"
+        => catalog_graph_projections_operational, "catalog.graph.projections.operational";
+    Get "/catalog/graph/projections/status"
+        => catalog_graph_projections_status, "catalog.graph.projections.status";
+    Get "/catalog/graph/projections/attention"
+        => catalog_graph_projections_attention, "catalog.graph.projections.attention";
+    Get "/catalog/analytics-jobs/declared"
+        => catalog_analytics_jobs_declared, "catalog.analytics_jobs.declared";
+    Get "/catalog/analytics-jobs/operational"
+        => catalog_analytics_jobs_operational, "catalog.analytics_jobs.operational";
+    Get "/catalog/analytics-jobs/status"
+        => catalog_analytics_jobs_status, "catalog.analytics_jobs.status";
+    Get "/catalog/analytics-jobs/attention"
+        => catalog_analytics_jobs_attention, "catalog.analytics_jobs.attention";
+};
 
 pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(CATALOG_USER, CATALOG_ROUTES);

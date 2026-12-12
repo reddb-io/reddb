@@ -3,6 +3,33 @@ use std::sync::OnceLock;
 
 pub(crate) mod common;
 
+// Keep the method shared by the legacy path and its canonical v1 alias.
+// An explicit alias handles paths moved to a different family or spelling.
+macro_rules! route_table {
+    ($($method:ident $path:literal => $handler:path, $id:literal $(, $family:literal $(, $alias:literal)?)?;)*) => {
+        &[$(route_table!(@entry $method $path, $handler, $id $(, $family $(, $alias)?)?)),*]
+    };
+    (@entry $method:ident $path:literal, $handler:path, $id:literal) => {
+        RouteEntry::new($id, RouteMethod::$method, $path, $handler)
+    };
+    (@entry $method:ident $path:literal, $handler:path, $id:literal, $family:literal) => {
+        route_table!(@entry $method $path, $handler, $id, $family, concat!("/v1", $path))
+    };
+    (@entry $method:ident $path:literal, $handler:path, $id:literal, $family:literal, $alias:expr) => {
+        RouteEntry::with_aliases(
+            $id,
+            RouteMethod::$method,
+            $path,
+            &[RouteAlias::canonical(
+                RouteMethod::$method,
+                $alias,
+                concat!("canonical v1 ", $family, " path"),
+            )],
+            $handler,
+        )
+    };
+}
+
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/route_discovery.rs"));
 }

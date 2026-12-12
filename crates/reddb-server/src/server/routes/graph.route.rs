@@ -16,219 +16,46 @@ const GRAPH_USER: RouteGroupDefaults = RouteGroupDefaults {
     middlewares: STANDARD_MIDDLEWARE,
 };
 
-const GRAPH_NEIGHBORHOOD_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Post,
-    "/v1/graph/neighborhood",
-    "canonical v1 graph path",
-)];
-
-macro_rules! graph_aliases {
-    ($method:expr, $pattern:expr) => {
-        &[RouteAlias::canonical(
-            $method,
-            $pattern,
-            "canonical v1 graph path",
-        )]
-    };
-}
-
-const GRAPH_ROUTES: &[RouteEntry] = &[
-    RouteEntry::with_aliases(
-        "graph.contract.get",
-        RouteMethod::Get,
-        "/collections/:name/graph/contract",
-        graph_aliases!(RouteMethod::Get, "/v1/collections/:name/graph/contract"),
-        graph_contract_get,
-    ),
-    RouteEntry::with_aliases(
-        "graph.contract.put",
-        RouteMethod::Put,
-        "/collections/:name/graph/contract",
-        graph_aliases!(RouteMethod::Put, "/v1/collections/:name/graph/contract"),
-        graph_contract_put,
-    ),
-    RouteEntry::with_aliases(
-        "graph.neighborhood",
-        RouteMethod::Post,
-        "/graph/neighborhood",
-        GRAPH_NEIGHBORHOOD_ALIASES,
-        graph_neighborhood,
-    ),
-    RouteEntry::with_aliases(
-        "graph.traverse",
-        RouteMethod::Post,
-        "/graph/traverse",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/traverse"),
-        graph_traverse,
-    ),
-    RouteEntry::with_aliases(
-        "graph.shortest_path",
-        RouteMethod::Post,
-        "/graph/shortest-path",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/shortest-path"),
-        graph_shortest_path,
-    ),
-    RouteEntry::with_aliases(
-        "graph.analytics.components",
-        RouteMethod::Post,
-        "/graph/analytics/components",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/analytics/components"),
-        graph_analytics_components,
-    ),
-    RouteEntry::with_aliases(
-        "graph.analytics.centrality",
-        RouteMethod::Post,
-        "/graph/analytics/centrality",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/analytics/centrality"),
-        graph_analytics_centrality,
-    ),
-    RouteEntry::with_aliases(
-        "graph.analytics.community",
-        RouteMethod::Post,
-        "/graph/analytics/community",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/analytics/community"),
-        graph_analytics_community,
-    ),
-    RouteEntry::with_aliases(
-        "graph.analytics.clustering",
-        RouteMethod::Post,
-        "/graph/analytics/clustering",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/analytics/clustering"),
-        graph_analytics_clustering,
-    ),
-    RouteEntry::with_aliases(
-        "graph.analytics.pagerank_personalized",
-        RouteMethod::Post,
-        "/graph/analytics/pagerank/personalized",
-        graph_aliases!(
-            RouteMethod::Post,
-            "/v1/graph/analytics/pagerank/personalized"
-        ),
-        graph_analytics_pagerank_personalized,
-    ),
-    RouteEntry::with_aliases(
-        "graph.analytics.hits",
-        RouteMethod::Post,
-        "/graph/analytics/hits",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/analytics/hits"),
-        graph_analytics_hits,
-    ),
-    RouteEntry::with_aliases(
-        "graph.analytics.cycles",
-        RouteMethod::Post,
-        "/graph/analytics/cycles",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/analytics/cycles"),
-        graph_analytics_cycles,
-    ),
-    RouteEntry::with_aliases(
-        "graph.analytics.topological_sort",
-        RouteMethod::Post,
-        "/graph/analytics/topological-sort",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/analytics/topological-sort"),
-        graph_analytics_topological_sort,
-    ),
-    RouteEntry::with_aliases(
-        "graph.analytics.properties",
-        RouteMethod::Post,
-        "/graph/analytics/properties",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/analytics/properties"),
-        graph_analytics_properties,
-    ),
-    RouteEntry::with_aliases(
-        "graph.projections.list",
-        RouteMethod::Get,
-        "/graph/projections",
-        graph_aliases!(RouteMethod::Get, "/v1/graph/projections"),
-        graph_projections_list,
-    ),
-    RouteEntry::with_aliases(
-        "graph.projections.upsert",
-        RouteMethod::Post,
-        "/graph/projections",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/projections"),
-        graph_projections_upsert,
-    ),
-    RouteEntry::with_aliases(
-        "graph.projections.materialize",
-        RouteMethod::Post,
-        "/graph/projections/:name/materialize",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/projections/:name/materialize"),
-        graph_projections_materialize,
-    ),
-    RouteEntry::with_aliases(
-        "graph.projections.materializing",
-        RouteMethod::Post,
-        "/graph/projections/:name/materializing",
-        graph_aliases!(
-            RouteMethod::Post,
-            "/v1/graph/projections/:name/materializing"
-        ),
-        graph_projections_materializing,
-    ),
-    RouteEntry::with_aliases(
-        "graph.projections.fail",
-        RouteMethod::Post,
-        "/graph/projections/:name/fail",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/projections/:name/fail"),
-        graph_projections_fail,
-    ),
-    RouteEntry::with_aliases(
-        "graph.projections.stale",
-        RouteMethod::Post,
-        "/graph/projections/:name/stale",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/projections/:name/stale"),
-        graph_projections_stale,
-    ),
-    RouteEntry::with_aliases(
-        "graph.jobs.list",
-        RouteMethod::Get,
-        "/graph/jobs",
-        graph_aliases!(RouteMethod::Get, "/v1/graph/jobs"),
-        graph_jobs_list,
-    ),
-    RouteEntry::with_aliases(
-        "graph.jobs.upsert",
-        RouteMethod::Post,
-        "/graph/jobs",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/jobs"),
-        graph_jobs_upsert,
-    ),
-    RouteEntry::with_aliases(
-        "graph.jobs.queue",
-        RouteMethod::Post,
-        "/graph/jobs/queue",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/jobs/queue"),
-        graph_jobs_queue,
-    ),
-    RouteEntry::with_aliases(
-        "graph.jobs.start",
-        RouteMethod::Post,
-        "/graph/jobs/start",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/jobs/start"),
-        graph_jobs_start,
-    ),
-    RouteEntry::with_aliases(
-        "graph.jobs.complete",
-        RouteMethod::Post,
-        "/graph/jobs/complete",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/jobs/complete"),
-        graph_jobs_complete,
-    ),
-    RouteEntry::with_aliases(
-        "graph.jobs.stale",
-        RouteMethod::Post,
-        "/graph/jobs/stale",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/jobs/stale"),
-        graph_jobs_stale,
-    ),
-    RouteEntry::with_aliases(
-        "graph.jobs.fail",
-        RouteMethod::Post,
-        "/graph/jobs/fail",
-        graph_aliases!(RouteMethod::Post, "/v1/graph/jobs/fail"),
-        graph_jobs_fail,
-    ),
-];
+const GRAPH_ROUTES: &[RouteEntry] = route_table! {
+    Get "/collections/:name/graph/contract" => graph_contract_get, "graph.contract.get", "graph";
+    Put "/collections/:name/graph/contract" => graph_contract_put, "graph.contract.put", "graph";
+    Post "/graph/neighborhood" => graph_neighborhood, "graph.neighborhood", "graph";
+    Post "/graph/traverse" => graph_traverse, "graph.traverse", "graph";
+    Post "/graph/shortest-path" => graph_shortest_path, "graph.shortest_path", "graph";
+    Post "/graph/analytics/components"
+        => graph_analytics_components, "graph.analytics.components", "graph";
+    Post "/graph/analytics/centrality"
+        => graph_analytics_centrality, "graph.analytics.centrality", "graph";
+    Post "/graph/analytics/community"
+        => graph_analytics_community, "graph.analytics.community", "graph";
+    Post "/graph/analytics/clustering"
+        => graph_analytics_clustering, "graph.analytics.clustering", "graph";
+    Post "/graph/analytics/pagerank/personalized"
+        => graph_analytics_pagerank_personalized, "graph.analytics.pagerank_personalized", "graph";
+    Post "/graph/analytics/hits" => graph_analytics_hits, "graph.analytics.hits", "graph";
+    Post "/graph/analytics/cycles" => graph_analytics_cycles, "graph.analytics.cycles", "graph";
+    Post "/graph/analytics/topological-sort"
+        => graph_analytics_topological_sort, "graph.analytics.topological_sort", "graph";
+    Post "/graph/analytics/properties"
+        => graph_analytics_properties, "graph.analytics.properties", "graph";
+    Get "/graph/projections" => graph_projections_list, "graph.projections.list", "graph";
+    Post "/graph/projections" => graph_projections_upsert, "graph.projections.upsert", "graph";
+    Post "/graph/projections/:name/materialize"
+        => graph_projections_materialize, "graph.projections.materialize", "graph";
+    Post "/graph/projections/:name/materializing"
+        => graph_projections_materializing, "graph.projections.materializing", "graph";
+    Post "/graph/projections/:name/fail"
+        => graph_projections_fail, "graph.projections.fail", "graph";
+    Post "/graph/projections/:name/stale"
+        => graph_projections_stale, "graph.projections.stale", "graph";
+    Get "/graph/jobs" => graph_jobs_list, "graph.jobs.list", "graph";
+    Post "/graph/jobs" => graph_jobs_upsert, "graph.jobs.upsert", "graph";
+    Post "/graph/jobs/queue" => graph_jobs_queue, "graph.jobs.queue", "graph";
+    Post "/graph/jobs/start" => graph_jobs_start, "graph.jobs.start", "graph";
+    Post "/graph/jobs/complete" => graph_jobs_complete, "graph.jobs.complete", "graph";
+    Post "/graph/jobs/stale" => graph_jobs_stale, "graph.jobs.stale", "graph";
+    Post "/graph/jobs/fail" => graph_jobs_fail, "graph.jobs.fail", "graph";
+};
 
 pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(GRAPH_USER, GRAPH_ROUTES);
