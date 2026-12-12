@@ -127,6 +127,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.a
       return { node_id, volume_total_bytes: bytes, volume_available_bytes: bytes };
     });
     const plan = capacity(volumes, Number(values.rf), Number(values.reserve), topology);
+    if (values['status-files'] && volumes.length > 1) {
+      console.warn('Assuming independent volumes. Count shared disk space only once across databases.');
+    }
     console.log(JSON.stringify(plan, null, 2));
   } catch (error) {
     console.error(error.message);
