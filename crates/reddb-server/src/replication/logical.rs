@@ -914,12 +914,26 @@ impl LogicalChangeApplier {
             invalidate_tables();
             return Err(err);
         }
-        store
-            .append_deferred_store_wal_actions(wal_actions)
+        let pending_wal = store
+            .enqueue_deferred_store_wal_actions(wal_actions)
             .map_err(|error| LogicalApplyError::Apply {
                 lsn: last_rec.lsn,
                 source: RedDBError::Internal(error.to_string()),
             })?;
+        // Release `vault_publication_lock` and index topology guards before
+        // awaiting the coalesced `WalDurableGrouped` fsync so concurrent
+        // hot-mirror range streams and local owner writes share ONE fsync!
+        drop(_storage_publication);
+        drop(_topology);
+        drop(_publication);
+        if let Some((mut pending, fallback_actions)) = pending_wal {
+            store
+                .complete_grouped_actions(&mut pending, &fallback_actions)
+                .map_err(|error| LogicalApplyError::Apply {
+                    lsn: last_rec.lsn,
+                    source: RedDBError::Internal(error.to_string()),
+                })?;
+        }
         invalidate_tables();
         self.publish_applied(last_rec, last_hash);
         Ok(to_apply.len())

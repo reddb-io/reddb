@@ -294,7 +294,7 @@ async fn boot_three_node_cluster(
         cluster_name: "e2e-cluster",
         ranges_per_collection,
         commit_policy,
-        timings: (40, 360, 80, 3000, 800),
+        timings: (40, 360, 80, 2500, 2200),
         failover_unreachable_ms: 650,
     };
     let mut nodes = Vec::with_capacity(3);

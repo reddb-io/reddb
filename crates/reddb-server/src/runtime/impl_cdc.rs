@@ -233,7 +233,7 @@ impl RedDBRuntime {
         self.cdc_emit_with_replaced_id(operation, collection, entity_id, entity_kind, None)
     }
 
-    pub(super) fn cdc_emit_with_replaced_id(
+    pub(crate) fn cdc_emit_with_replaced_id(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
         collection: &str,

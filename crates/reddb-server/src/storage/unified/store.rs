@@ -475,6 +475,7 @@ pub(crate) use checkpoint_delta::{
 pub(crate) use checkpoint_delta::{
     DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS, MAINTENANCE_ROWS_PER_CHECKPOINT,
 };
+pub(crate) use commit::{PendingResultCacheAppend, StoreWalAction};
 pub(crate) use impl_pages::paced_primary::PreparedPrimary;
 #[cfg(test)]
 pub(crate) use impl_pages::{
@@ -537,7 +538,7 @@ mod recovery_xid;
 pub mod secondary_index;
 
 pub(crate) use self::commit::{DeferredStoreWalActions, StoreWalCaptureGuard};
-use self::commit::{StoreCommitCoordinator, StoreWalAction};
+use self::commit::StoreCommitCoordinator;
 use self::native_helpers::*;
 
 #[cfg(test)]

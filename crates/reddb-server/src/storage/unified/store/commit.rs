@@ -277,6 +277,7 @@ struct CommitState {
     pending_statements: usize,
     pending_wal_bytes: u64,
     first_pending_at: Option<Instant>,
+    next_pending_at: Option<Instant>,
     flushing: bool,
     shutdown: bool,
     last_error: Option<String>,
@@ -290,6 +291,7 @@ impl CommitState {
             pending_statements: 0,
             pending_wal_bytes: 0,
             first_pending_at: None,
+            next_pending_at: None,
             flushing: false,
             shutdown: false,
             last_error: None,
@@ -313,7 +315,7 @@ impl CommitState {
 pub(crate) struct WalAppendQueue {
     /// Keep reserved offsets valid until their callers observe durability.
     /// Reset also excludes an old flusher publishing state into the new WAL.
-    epoch: parking_lot::RwLock<()>,
+    epoch: Arc<parking_lot::RwLock<()>>,
     /// Tuple of (monotonically-increasing LSN, pending-bytes vec)
     /// protected by one mutex. Keeping the LSN reservation AND the
     /// push under the same lock guarantees that every queue entry
@@ -344,7 +346,7 @@ struct WalQueueState {
 impl WalAppendQueue {
     fn new(initial_lsn: u64) -> Self {
         Self {
-            epoch: parking_lot::RwLock::new(()),
+            epoch: Arc::new(parking_lot::RwLock::new(())),
             pending: parking_lot::Mutex::new(WalQueueState {
                 next_lsn: initial_lsn,
                 entries: Vec::with_capacity(64),
@@ -862,6 +864,55 @@ impl StoreCommitCoordinator {
         self.append_actions_impl(actions, retain, true)
     }
 
+    /// Enqueue a batch into the paged group-commit WAL without blocking on
+    /// `fsync` yet. The caller holds `vault_publication_lock` while calling
+    /// this, receives a `'static` epoch read lease + target LSN, drops
+    /// `vault_publication_lock`, and then awaits `wait_until_durable_batch`
+    /// so concurrent writers coalesce into a single durable `fsync`.
+    pub(super) fn enqueue_paged_actions(
+        &self,
+        actions: &[StoreWalAction],
+        retain: bool,
+    ) -> io::Result<(
+        parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
+        u64,
+        u64,
+        super::checkpoint_wal::CheckpointWalBatch,
+    )> {
+        use super::checkpoint_wal::CheckpointWalBatch;
+        self.check_write_error()?;
+        debug_assert!(matches!(self.mode, DurabilityMode::WalDurableGrouped));
+        let epoch = Arc::clone(&self.queue.epoch).read_arc();
+        let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::SeqCst);
+        let encoded: Vec<Vec<u8>> = actions.iter().map(StoreWalAction::encode).collect();
+        let wal_bytes = encoded.iter().fold(0u64, |total, action| {
+            total.saturating_add(action.len() as u64)
+        });
+        let (blob, mut references) = if retain {
+            CheckpointWalBatch::encode(
+                tx_id,
+                &encoded,
+                self.wal_generation.load(Ordering::Acquire),
+            )?
+        } else {
+            (
+                WalRecord::TxCommitBatch {
+                    tx_id,
+                    actions: encoded,
+                }
+                .encode(),
+                CheckpointWalBatch::default(),
+            )
+        };
+        let length = blob.len() as u64;
+        let end = self.queue.enqueue(blob);
+        let start_lsn = end.checked_sub(length).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid WAL batch offset")
+        })?;
+        references.relocate(start_lsn)?;
+        Ok((epoch, end, wal_bytes, references))
+    }
+
     fn append_actions_impl(
         &self,
         actions: &[StoreWalAction],
@@ -1321,7 +1372,7 @@ impl StoreCommitCoordinator {
     /// Control records need a durable boundary even when user DML is async.
     /// Observe the queue's end under the epoch lease: syncing only WalWriter
     /// would miss records that have been accepted but not drained yet.
-    fn sync_pending(&self) -> io::Result<()> {
+    pub(super) fn sync_pending(&self) -> io::Result<()> {
         if matches!(self.mode, DurabilityMode::Strict) {
             return self.force_sync();
         }
@@ -2104,7 +2155,11 @@ impl StoreCommitCoordinator {
                         .max(self.config.max_statements.max(1));
                 }
                 state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(wal_bytes);
-                state.first_pending_at.get_or_insert_with(Instant::now);
+                if state.flushing {
+                    state.next_pending_at.get_or_insert_with(Instant::now);
+                } else {
+                    state.first_pending_at.get_or_insert_with(Instant::now);
+                }
 
                 // Leader-in-thread direct flush: when the batch is already
                 // formed (`ready`) or group-commit window is zero and no flush
@@ -2112,6 +2167,8 @@ impl StoreCommitCoordinator {
                 // caller thread to avoid two OS thread wakeups per commit.
                 if (ready || self.window.is_zero()) && !state.flushing && !state.shutdown {
                     state.flushing = true;
+                    let drained_stmts = state.pending_statements;
+                    let drained_bytes = state.pending_wal_bytes;
                     drop(state);
 
                     let _epoch = self.queue.epoch.read_recursive();
@@ -2154,10 +2211,18 @@ impl StoreCommitCoordinator {
                     match sync_result {
                         Ok(durable_lsn) => {
                             state.durable_lsn = durable_lsn;
-                            if !more_pending {
+                            if !more_pending && state.pending_target_lsn <= durable_lsn {
                                 state.pending_statements = 0;
                                 state.pending_wal_bytes = 0;
                                 state.first_pending_at = None;
+                                state.next_pending_at = None;
+                            } else {
+                                state.pending_statements =
+                                    state.pending_statements.saturating_sub(drained_stmts);
+                                state.pending_wal_bytes =
+                                    state.pending_wal_bytes.saturating_sub(drained_bytes);
+                                state.first_pending_at =
+                                    state.next_pending_at.take().or_else(|| Some(Instant::now()));
                             }
                             state.last_error = None;
                             cond.notify_all();
@@ -2218,7 +2283,7 @@ impl StoreCommitCoordinator {
         let mut recent_writers: Option<(usize, Instant)> = None;
         let adaptive_sub_ms = window < Duration::from_millis(1);
         loop {
-            let (target_lsn, started) = {
+            let (target_lsn, started, drained_stmts, drained_bytes) = {
                 let mut guard = state_lock.lock();
 
                 while !guard.shutdown
@@ -2288,7 +2353,9 @@ impl StoreCommitCoordinator {
                     continue;
                 }
                 guard.flushing = true;
-                (guard.pending_target_lsn, started)
+                let drained_stmts = guard.pending_statements;
+                let drained_bytes = guard.pending_wal_bytes;
+                (guard.pending_target_lsn, started, drained_stmts, drained_bytes)
             };
 
             // Drain the current epoch even when reset is waiting: outstanding
@@ -2349,15 +2416,29 @@ impl StoreCommitCoordinator {
             match sync_result {
                 Ok(durable_lsn) => {
                     guard.durable_lsn = durable_lsn;
+                    let now = Instant::now();
                     let overlapping_writers = if more_pending {
+                        guard.pending_statements =
+                            guard.pending_statements.saturating_sub(drained_stmts);
+                        guard.pending_wal_bytes =
+                            guard.pending_wal_bytes.saturating_sub(drained_bytes);
+                        guard.first_pending_at = guard.next_pending_at.take().or(Some(now));
                         drained_count.saturating_add(guard.pending_statements.max(1))
                     } else {
-                        guard.pending_statements = 0;
-                        guard.pending_wal_bytes = 0;
-                        guard.first_pending_at = None;
+                        if guard.pending_target_lsn <= durable_lsn {
+                            guard.pending_statements = 0;
+                            guard.pending_wal_bytes = 0;
+                            guard.first_pending_at = None;
+                            guard.next_pending_at = None;
+                        } else {
+                            guard.pending_statements =
+                                guard.pending_statements.saturating_sub(drained_stmts);
+                            guard.pending_wal_bytes =
+                                guard.pending_wal_bytes.saturating_sub(drained_bytes);
+                            guard.first_pending_at = guard.next_pending_at.take().or(Some(now));
+                        }
                         drained_count
                     };
-                    let now = Instant::now();
                     recent_writers = if overlapping_writers > 1 {
                         let hold = now
                             .saturating_duration_since(started)
@@ -2393,12 +2474,32 @@ impl Drop for StoreCommitCoordinator {
     }
 }
 
+struct PendingPagedAppend {
+    commit: Arc<StoreCommitCoordinator>,
+    _epoch: parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
+    target_lsn: u64,
+    wal_bytes: u64,
+    references: super::checkpoint_wal::CheckpointWalBatch,
+    actions: Vec<StoreWalAction>,
+    track: bool,
+}
+
+enum PendingGroupedBackend {
+    Embedded(crate::storage::embedded::PendingEmbeddedAppend),
+    Paged(Option<PendingPagedAppend>),
+}
+
 pub(crate) struct PendingResultCacheAppend {
-    pending: crate::storage::embedded::PendingEmbeddedAppend,
+    backend: PendingGroupedBackend,
     epoch_guard: Option<super::result_cache_epoch::ResultCacheEpochGuard>,
 }
 
 impl UnifiedStore {
+    #[cfg(test)]
+    pub(crate) fn wal_fsync_count(&self) -> u64 {
+        self.commit.as_ref().map_or(0, |c| c.fsync_count())
+    }
+
     #[cfg(test)]
     pub(crate) fn test_fail_wal_flush_after(&self, bytes: usize) {
         self.commit
@@ -2427,6 +2528,74 @@ impl UnifiedStore {
 
     pub(crate) fn take_deferred_store_wal_capture() -> DeferredStoreWalActions {
         take_deferred_store_wal_capture()
+    }
+
+    /// Split-phase variant of [`Self::append_deferred_store_wal_actions`]:
+    /// checks fences and enqueues WAL bytes under `vault_publication_lock`,
+    /// returning a pending group-commit handle when `WalDurableGrouped` mode
+    /// is active (both paged external WAL and embedded single-file WAL) so
+    /// callers (e.g. concurrent hot-mirror range streams) can drop
+    /// `vault_publication_lock` before awaiting `fsync`.
+    pub(crate) fn enqueue_deferred_store_wal_actions(
+        &self,
+        actions: DeferredStoreWalActions,
+    ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
+        if actions.actions.is_empty() {
+            return Ok(None);
+        }
+        self.ensure_pager_writeback_available()?;
+        #[cfg(test)]
+        if self
+            .test_require_deferred_publication_fence
+            .swap(false, Ordering::AcqRel)
+            && !self.vault_publication_lock.is_owned_by_current_thread()
+        {
+            return Err(StoreError::Io(io::Error::other(
+                "deferred WAL missing checkpoint publication fence",
+            )));
+        }
+        #[cfg(test)]
+        if self
+            .test_fail_deferred_wal_append
+            .swap(false, Ordering::AcqRel)
+        {
+            return Err(StoreError::Io(io::Error::other(
+                "injected deferred WAL append failure",
+            )));
+        }
+        if self.config.durability_mode == DurabilityMode::WalDurableGrouped {
+            if self.config.embedded_wal_path.is_some() {
+                if let Some(pending) =
+                    self.enqueue_grouped_actions_with_projection(&actions.actions, true)?
+                {
+                    return Ok(Some((pending, actions.actions)));
+                }
+            } else if let Some(commit) = &self.commit {
+                let _publication = self.vault_publication_lock.lock();
+                let mut actions_vec = actions.actions;
+                let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
+                let (epoch, target_lsn, wal_bytes, references) = commit
+                    .enqueue_paged_actions(&actions_vec, true)
+                    .map_err(StoreError::Io)?;
+                return Ok(Some((
+                    PendingResultCacheAppend {
+                        backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
+                            commit: Arc::clone(commit),
+                            _epoch: epoch,
+                            target_lsn,
+                            wal_bytes,
+                            references,
+                            actions: actions_vec,
+                            track: true,
+                        })),
+                        epoch_guard,
+                    },
+                    Vec::new(),
+                )));
+            }
+        }
+        self.append_deferred_store_wal_actions(actions)?;
+        Ok(None)
     }
 
     pub(crate) fn append_deferred_store_wal_actions(
@@ -2760,44 +2929,79 @@ impl UnifiedStore {
         &self,
         actions: &[StoreWalAction],
     ) -> Result<Option<PendingResultCacheAppend>, StoreError> {
+        let track =
+            self.config.resident_memory_bytes_max.is_some() || self.immutable_paged_base()?;
+        self.enqueue_grouped_actions_with_projection(actions, track)
+    }
+
+    pub(super) fn enqueue_grouped_actions_with_projection(
+        &self,
+        actions: &[StoreWalAction],
+        track: bool,
+    ) -> Result<Option<PendingResultCacheAppend>, StoreError> {
         if self.config.durability_mode != DurabilityMode::WalDurableGrouped
             || deferred_store_wal_capture_active()
+            || self.is_read_only()
+            || actions.is_empty()
         {
             return Ok(None);
         }
-        let Some(path) = self.config.embedded_wal_path.as_deref() else {
+        if let Some(path) = self.config.embedded_wal_path.as_deref() {
+            let session = self
+                .embedded_commit_session
+                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+            let _publication = self.vault_publication_lock.lock();
+            let mut extra_actions = Vec::new();
+            let epoch_guard =
+                self.append_result_cache_epoch_action_for(actions, &mut extra_actions)?;
+            let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(actions.len() + extra_actions.len());
+            for action in actions {
+                payloads.push(action.encode());
+            }
+            for action in &extra_actions {
+                payloads.push(action.encode());
+            }
+            let options = self.config.group_commit;
+            return session
+                .enqueue(
+                    &payloads,
+                    reddb_file::embedded::EmbeddedGroupCommitOptions {
+                        window: StoreCommitCoordinator::resolve_window(&options),
+                        max_statements: options.max_statements,
+                        max_wal_bytes: options.max_wal_bytes,
+                    },
+                )
+                .map(|pending| {
+                    Some(PendingResultCacheAppend {
+                        backend: PendingGroupedBackend::Embedded(pending),
+                        epoch_guard,
+                    })
+                })
+                .map_err(|error| StoreError::Io(io::Error::other(error.to_string())));
+        }
+        let Some(commit) = &self.commit else {
             return Ok(None);
         };
-        let session = self
-            .embedded_commit_session
-            .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+        self.full_compact_clean.store(false, Ordering::Release);
+        self.ensure_pager_writeback_available()?;
         let _publication = self.vault_publication_lock.lock();
-        let mut extra_actions = Vec::new();
-        let epoch_guard = self.append_result_cache_epoch_action_for(actions, &mut extra_actions)?;
-        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(actions.len() + extra_actions.len());
-        for action in actions {
-            payloads.push(action.encode());
-        }
-        for action in &extra_actions {
-            payloads.push(action.encode());
-        }
-        let options = self.config.group_commit;
-        session
-            .enqueue(
-                &payloads,
-                reddb_file::embedded::EmbeddedGroupCommitOptions {
-                    window: StoreCommitCoordinator::resolve_window(&options),
-                    max_statements: options.max_statements,
-                    max_wal_bytes: options.max_wal_bytes,
-                },
-            )
-            .map(|pending| {
-                Some(PendingResultCacheAppend {
-                    pending,
-                    epoch_guard,
-                })
-            })
-            .map_err(|error| StoreError::Io(io::Error::other(error.to_string())))
+        let mut actions_vec = actions.to_vec();
+        let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
+        let (epoch, target_lsn, wal_bytes, references) = commit
+            .enqueue_paged_actions(&actions_vec, track)
+            .map_err(StoreError::Io)?;
+        Ok(Some(PendingResultCacheAppend {
+            backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
+                commit: Arc::clone(commit),
+                _epoch: epoch,
+                target_lsn,
+                wal_bytes,
+                references,
+                actions: if track { actions_vec } else { Vec::new() },
+                track,
+            })),
+            epoch_guard,
+        }))
     }
 
     pub(crate) fn complete_grouped_actions(
@@ -2805,14 +3009,48 @@ impl UnifiedStore {
         pending: &mut PendingResultCacheAppend,
         actions: &[StoreWalAction],
     ) -> Result<(), StoreError> {
-        let result = match pending.pending.wait() {
-            Ok(_) => Ok(()),
-            Err(crate::RedDBError::InvalidOperation(message))
-                if message.contains("embedded wal region full") =>
-            {
-                self.append_embedded_store_wal_actions(actions)
+        let result = match &mut pending.backend {
+            PendingGroupedBackend::Embedded(embedded) => match embedded.wait() {
+                Ok(_) => Ok(()),
+                Err(crate::RedDBError::InvalidOperation(message))
+                    if message.contains("embedded wal region full") =>
+                {
+                    self.append_embedded_store_wal_actions(actions)
+                }
+                Err(error) => Err(StoreError::Io(io::Error::other(error.to_string()))),
+            },
+            PendingGroupedBackend::Paged(slot) => {
+                // Take ownership so `paged._epoch` is ALWAYS released before
+                // returning (including on error), preserving strict canonical
+                // lock order (`vault_publication_lock` -> `queue.epoch`) on
+                // any caller rollback path.
+                let Some(paged) = slot.take() else {
+                    return Ok(());
+                };
+                let PendingPagedAppend {
+                    commit,
+                    _epoch,
+                    target_lsn,
+                    wal_bytes,
+                    references,
+                    actions,
+                    track,
+                } = paged;
+                let wait_res = commit.wait_until_durable_batch(target_lsn, wal_bytes, false);
+                match wait_res {
+                    Ok(()) => {
+                        if track {
+                            self.remember_checkpoint_rows(actions, references);
+                        }
+                        drop(_epoch);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        drop(_epoch);
+                        Err(StoreError::Io(error))
+                    }
+                }
             }
-            Err(error) => Err(StoreError::Io(io::Error::other(error.to_string()))),
         };
         if result.is_ok() {
             if let Some(guard) = pending.epoch_guard.take() {
@@ -4492,5 +4730,63 @@ mod tests {
         std::env::set_var("REDDB_GROUP_COMMIT_WINDOW_US", "0");
         assert_eq!(StoreCommitCoordinator::resolve_window(&cfg), Duration::from_micros(0));
         std::env::remove_var("REDDB_GROUP_COMMIT_WINDOW_US");
+    }
+
+    /// Regression test: sustained overlapping bursts where new writers arrive
+    /// during `wal.sync()` (`more_pending == true`) must reset batch formation
+    /// counters (`pending_statements`, `pending_wal_bytes`, `first_pending_at`)
+    /// at drain handoff so they never monotonically inflate across cycles.
+    #[test]
+    fn overlapping_group_commit_cycles_reset_pending_counters_and_coalesce() {
+        let _env = env_lock().lock().unwrap_or_else(|p| p.into_inner());
+        std::env::remove_var("REDDB_GROUP_COMMIT_WINDOW_US");
+
+        let path = temp_wal("overlapping_reset");
+        let coord = Arc::new(
+            StoreCommitCoordinator::open(
+                path.clone(),
+                DurabilityMode::WalDurableGrouped,
+                GroupCommitOptions::default(),
+            )
+            .expect("open commit coordinator"),
+        );
+
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 20;
+        let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
+        let mut handles = Vec::with_capacity(WRITERS);
+        for w in 0..WRITERS {
+            let coord_c = Arc::clone(&coord);
+            let barrier_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier_c.wait();
+                for r in 0..ROUNDS {
+                    let action = StoreWalAction::CreateCollection {
+                        name: format!("ov_{w}_{r}"),
+                    };
+                    coord_c
+                        .append_actions(std::slice::from_ref(&action))
+                        .expect("append_actions");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread");
+        }
+
+        let total_commits = (WRITERS * ROUNDS) as u64;
+        let fsyncs = coord.fsync_count();
+        assert!(
+            fsyncs < total_commits,
+            "expected sustained concurrent writes to coalesce fsyncs ({fsyncs} < {total_commits})"
+        );
+        let state = coord.state.0.lock();
+        assert_eq!(state.pending_statements, 0, "pending_statements must reset to 0");
+        assert_eq!(state.pending_wal_bytes, 0, "pending_wal_bytes must reset to 0");
+        assert!(state.first_pending_at.is_none(), "first_pending_at must reset to None");
+        drop(state);
+
+        drop(coord);
+        let _ = std::fs::remove_file(&path);
     }
 }

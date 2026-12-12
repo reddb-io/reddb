@@ -41,6 +41,25 @@ pub(crate) struct MutationResult {
     pub ids: Vec<EntityId>,
 }
 
+/// Deferred single-row WAL durability handle returned by
+/// [`MutationEngine::apply_with_deferred_wal`].
+///
+/// The entity and its secondary-index entries are already installed under
+/// `row_constraint_lock`, `topology_lock`, and `vault_publication_lock`, and
+/// the WAL batch is enqueued in the group-commit queue. Completing this handle
+/// *after* dropping collection-wide locks lets concurrent single-row writers
+/// (even on `PRIMARY KEY` / `UNIQUE` tables) coalesce into a single durable
+/// `fsync` while preserving strict uniqueness and crash recovery.
+pub(crate) struct PendingSingleRowCommit {
+    pub(crate) collection: String,
+    pub(crate) id: EntityId,
+    pub(crate) fields: Vec<(String, Value)>,
+    pub(crate) cdc_item_kind: &'static str,
+    pub(crate) suppress_events: bool,
+    pub(crate) wal_pending: crate::storage::unified::store::PendingResultCacheAppend,
+    pub(crate) wal_actions: Vec<crate::storage::unified::store::StoreWalAction>,
+}
+
 impl MutationResult {
     fn empty() -> Self {
         Self { ids: Vec::new() }
@@ -98,37 +117,40 @@ impl<'rt> MutationEngine<'rt> {
         self
     }
 
-    fn with_write_topology<R>(
+    fn with_write_topology<T, R>(
         &self,
-        collection: &str,
-        needs_auto_id: impl Fn() -> bool,
-        f: impl FnOnce(RowIndexTopologyGuard<'_>) -> RedDBResult<R>,
+        collection: String,
+        input: T,
+        needs_auto_id: impl Fn(&str, &T) -> bool,
+        f: impl FnOnce(String, T, RowIndexTopologyGuard<'_>) -> RedDBResult<R>,
     ) -> RedDBResult<R> {
         let topology_lock = self
             .runtime
             .index_store_ref()
-            .collection_topology_lock(collection);
+            .collection_topology_lock(&collection);
         loop {
             let constraint_lock =
                 crate::application::collection_contract_enforcer::row_constraint_lock(
                     self.runtime,
-                    collection,
+                    &collection,
                 );
             let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
             let read_guard = topology_lock.read();
-            let topology_guard = if needs_auto_id() {
+            let topology_guard = if needs_auto_id(&collection, &input) {
+                // Never upgrade in place: another first writer or DDL may be waiting.
                 drop(read_guard);
                 RowIndexTopologyGuard::Write(topology_lock.write())
             } else {
                 RowIndexTopologyGuard::Read(read_guard)
             };
             if constraint_lock.is_none()
-                && self.runtime.index_store_ref().has_unique_index(collection)
+                && self.runtime.index_store_ref().has_unique_index(&collection)
             {
+                // UNIQUE appeared while we waited. Retry in constraint -> topology order.
                 drop(topology_guard);
                 continue;
             }
-            return f(topology_guard);
+            return f(collection, input, topology_guard);
         }
     }
 
@@ -149,8 +171,32 @@ impl<'rt> MutationEngine<'rt> {
     pub(crate) fn apply(
         &self,
         collection: String,
-        mut rows: Vec<MutationRow>,
+        rows: Vec<MutationRow>,
     ) -> RedDBResult<MutationResult> {
+        let (result, pending) = self.apply_inner(collection, rows, false)?;
+        debug_assert!(pending.is_none());
+        Ok(result)
+    }
+
+    /// Variant of [`Self::apply`] that returns a [`PendingSingleRowCommit`]
+    /// when a single-row insert is eligible to release outer
+    /// `row_constraint_lock` before awaiting the coalesced `WalDurableGrouped`
+    /// `fsync`. Callers MUST drop their outer `row_constraint_lock` and then
+    /// invoke [`crate::RedDBRuntime::complete_pending_single_row_commit`].
+    pub(crate) fn apply_with_deferred_wal(
+        &self,
+        collection: String,
+        rows: Vec<MutationRow>,
+    ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
+        self.apply_inner(collection, rows, true)
+    }
+
+    fn apply_inner(
+        &self,
+        collection: String,
+        mut rows: Vec<MutationRow>,
+        defer_wal_wait: bool,
+    ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         let needs_publication_fence = self.runtime.vcs_is_versioned(&collection)?
             || self.runtime.participates_in_foreign_key(&collection);
         self.runtime
@@ -164,18 +210,25 @@ impl<'rt> MutationEngine<'rt> {
 
         let auto_index_id = self.store.config().auto_index_id;
         self.with_write_topology(
-            &collection,
-            || {
+            collection,
+            rows,
+            |collection, rows| {
                 rows.first().is_some_and(|row| {
                     self.runtime.index_store_ref().needs_auto_id_index(
-                        &collection,
+                        collection,
                         &row.fields,
                         auto_index_id,
                     )
                 })
             },
-            |topology_guard| {
-                self.apply_with_topology(collection, rows, needs_publication_fence, topology_guard)
+            |collection, rows, topology_guard| {
+                self.apply_with_topology(
+                    collection,
+                    rows,
+                    needs_publication_fence,
+                    topology_guard,
+                    defer_wal_wait && !needs_publication_fence,
+                )
             },
         )
     }
@@ -199,13 +252,14 @@ impl<'rt> MutationEngine<'rt> {
 
         let auto_index_id = self.store.config().auto_index_id;
         self.with_write_topology(
-            &collection,
-            || {
+            collection,
+            schema,
+            |collection, schema| {
                 self.runtime
                     .index_store_ref()
-                    .needs_auto_id_index_for_schema(&collection, &schema, auto_index_id)
+                    .needs_auto_id_index_for_schema(collection, schema, auto_index_id)
             },
-            |topology_guard| {
+            |collection, schema, topology_guard| {
                 self.apply_columnar_with_topology(collection, schema, rows, has_fk, topology_guard)
             },
         )
@@ -521,7 +575,8 @@ impl<'rt> MutationEngine<'rt> {
         mut rows: Vec<MutationRow>,
         needs_publication_fence: bool,
         topology_guard: RowIndexTopologyGuard<'_>,
-    ) -> RedDBResult<MutationResult> {
+        defer_wal_wait: bool,
+    ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         // Canonical lock order: constraint_lock -> topology_lock -> vault_publication_lock.
         let _branch_publication =
             needs_publication_fence.then(|| self.store.vault_publication_lock.lock());
@@ -566,9 +621,11 @@ impl<'rt> MutationEngine<'rt> {
         }
         let topology_guard = topology_guard.into_read();
         match rows.len() {
-            0 => Ok(MutationResult::empty()),
-            1 => self.append_one(collection, rows.remove(0), topology_guard),
-            _ => self.append_batch(collection, rows, topology_guard),
+            0 => Ok((MutationResult::empty(), None)),
+            1 => self.append_one(collection, rows.remove(0), topology_guard, defer_wal_wait),
+            _ => self
+                .append_batch(collection, rows, topology_guard)
+                .map(|res| (res, None)),
         }
     }
 
@@ -579,7 +636,8 @@ impl<'rt> MutationEngine<'rt> {
         collection: String,
         row: MutationRow,
         topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
-    ) -> RedDBResult<MutationResult> {
+        defer_wal_wait: bool,
+    ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         // Build entity directly in columnar layout when field names are unique
         // (always true for normalized SQL table rows), avoiding a per-row
         // HashMap allocation and preserving columnar storage for subsequent
@@ -637,15 +695,31 @@ impl<'rt> MutationEngine<'rt> {
         } else {
             index_store.begin_insert_publication(&collection, writer_xid)
         };
-        let id = if let Some(previous) = self.keyed_previous {
+        let can_defer_wal = defer_wal_wait
+            && self.keyed_previous.is_none()
+            && row.metadata.is_empty()
+            && !versioned;
+        let (id, deferred_wal) = if can_defer_wal {
+            let (id, pending) = self
+                .store
+                .insert_auto_enqueued(&collection, entity)
+                .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+            (id, pending)
+        } else if let Some(previous) = self.keyed_previous {
             let metadata = (!row.metadata.is_empty())
                 .then(|| Metadata::with_fields(row.metadata.iter().cloned().collect()));
-            self.store
+            let id = self
+                .store
                 .write_keyed_row(&collection, entity, metadata, previous)
+                .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+            (id, None)
         } else {
-            self.store.insert_auto(&collection, entity)
-        }
-        .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+            let id = self
+                .store
+                .insert_auto(&collection, entity)
+                .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+            (id, None)
+        };
 
         #[cfg(test)]
         self.runtime.index_store_ref().mutation_test_hook(
@@ -679,9 +753,24 @@ impl<'rt> MutationEngine<'rt> {
         // Callbacks may write again, including to this collection.
         drop(topology_guard);
 
-        // CDC + cache invalidation (once)
         let cdc_item_kind =
             self.collection_cdc_item_kind_for_fields(&collection, Some(row.fields.as_slice()));
+        if let Some((wal_pending, wal_actions, _unversioned_before)) = deferred_wal {
+            return Ok((
+                MutationResult { ids: vec![id] },
+                Some(PendingSingleRowCommit {
+                    collection,
+                    id,
+                    fields: row.fields,
+                    cdc_item_kind,
+                    suppress_events: self.suppress_events,
+                    wal_pending,
+                    wal_actions,
+                }),
+            ));
+        }
+
+        // CDC + cache invalidation (once)
         let lsn = self.runtime.cdc_emit_with_replaced_id(
             crate::replication::cdc::ChangeOperation::Insert,
             &collection,
@@ -694,7 +783,7 @@ impl<'rt> MutationEngine<'rt> {
                 .emit_insert_events_for_collection(&collection, &[id], &[lsn])?;
         }
 
-        Ok(MutationResult { ids: vec![id] })
+        Ok((MutationResult { ids: vec![id] }, None))
     }
 
     // ── Kernel: batch (micro and bulk share the same code path) ──────────

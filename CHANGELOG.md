@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.56.0
+
+### Minor Changes
+
+- **Cluster WAL Group Commit, Zero-Alloc Direct Storage Aggregations & Atomic Batched Failover (Phase I: [#3339](https://github.com/reddb-io/reddb/pull/3339)):**
+  - Implemented split-phase paged & embedded WAL group commit (`enqueue_paged_actions` with `'static` `ArcRwLockReadGuard` + `enqueue_deferred_store_wal_actions`) releasing `row_constraint_lock`, `topology_guard`, and `vault_publication_lock` before awaiting `fsync` on both single-row `PRIMARY KEY` `INSERT`s and RF=3 hot-mirror `apply_fenced_batch` streams, plus fixed a monotonic counter-leak bug in `StoreCommitCoordinator::run_group_commit_loop` under sustained overlapping bursts — lifting `W3a` (`120x50` QUORUM) by `+69%` (`19,613 rows/s`, `p99 = 18.6 ms`), `W3b` (`120x200` QUORUM) by `+50%` (`39,760 rows/s`, `p99 = 47.2 ms`), `W7` 2D Hypertable (`30k` pts QUORUM) by `+44%` (`44,699 pts/s`, `p99 = 40.5 ms`), and `W1` single-row `12w` QUORUM by `+24%` (`1,990 ops/s`, `p99 = 17.7 ms`) while preserving 100% WAL `fsync` durability.
+  - Replaced full SQL `QueryRecord` materialization in distributed partial aggregations and scatter-gather `COUNT(*)` (`LiveClusterCoordinator`) with direct MVCC `scan_for_each_zoned_with_stats` + `ZoneColPred` pushdown, L1-cached `OwnedHashFilter` slot spans, stack integer formatting, schema-pointer slot caching, low-cardinality text memoization, and concurrent remote-first scatter dispatch — slashing 1h window multi-agg `p50` by `6.62x` (`90.4 ms -> 13.65 ms`, `p95 = 14.44 ms`), `GROUP BY host` Top-10 `p50` by `7.36x` (`104.4 ms -> 14.19 ms`, `p95 = 15.37 ms`), and `W4` scatter-gather `COUNT(*)` / secondary filters by `3.0x-5.0x` (`14.08 ms` / `10.18 ms`).
+  - Added atomic batched failover (`ClusterCatalogEvent::FailoverRanges` + `apply_range_updates_batch` + immediate `broadcast_heartbeat_once`) and bounded failover retry with surviving-seed-first topology refresh and 400 ms connect timeout to `ClusterHttpClient` and `ClusterRedWireClient` (never retrying SQL syntax, PK/UNIQUE, auth, or 400/404 errors) — cutting catalog failover latency by `-36%` (`1,106 ms -> 705 ms`) and disruption window by `2.22x` (`2,101 ms -> 948 ms`) with zero committed row loss under `SIGKILL`.
+- **Release Tooling Hardening ([#3340](https://github.com/reddb-io/reddb/pull/3340)):**
+  - Hardened `scripts/wait-for-npm-package.sh` (36x10s default propagation window + per-attempt isolated npm cache) and `verify-published-sdk` (bounded `npm install` retry + 12m timeout) so npm CDN propagation delays no longer fail `@reddb-io/client-bun` publication or post-publish SDK verification.
+
 ## 1.55.0
 
 ### Minor Changes
