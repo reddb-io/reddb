@@ -705,6 +705,9 @@ pub struct WireTieringPolicy {
     /// Initial full copies including the owner. Independent of background automation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replication_factor: Option<u16>,
+    /// At RF=3 the second hot mirror may spend more CPU compressing its pages.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compress_third_replica: bool,
     #[serde(default = "default_tiering_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -728,6 +731,9 @@ impl WireTieringPolicy {
         }
         if self.replication_factor == Some(0) {
             return Err("replication_factor must include at least the owner".to_string());
+        }
+        if self.compress_third_replica && self.replication_factor != Some(3) {
+            return Err("compress_third_replica requires replication_factor 3".to_string());
         }
         if self.seal_interval_ms > 0 || self.data_shards > 0 || self.parity_shards > 0 {
             let total = usize::from(self.data_shards) + usize::from(self.parity_shards);
@@ -1023,6 +1029,45 @@ impl LiveClusterCoordinator {
 
     pub fn catalog_snapshot(&self) -> ShardOwnershipCatalog {
         self.catalog.read().clone()
+    }
+
+    /// Snapshot placement once per collection. Never hold catalog locks while
+    /// scanning rows or compressing values.
+    pub(crate) fn third_replica_rows(
+        &self,
+        collection: &str,
+    ) -> Option<crate::storage::unified::store::DenseCheckpointRows> {
+        if !self
+            .tiering_policies
+            .read()
+            .get(collection)?
+            .compress_third_replica
+        {
+            return None;
+        }
+        let id = CollectionId::new(collection).ok()?;
+        let mut slots = None;
+        for range in self.catalog.read().ranges_for(&id) {
+            if range.shard_key_mode() != ShardKeyMode::Hash
+                || range.placement().replication_factor() != 3
+                || range.hot_mirror_replicas().len() != 2
+                || range.hot_mirror_replicas()[1] != self.local_identity
+            {
+                continue;
+            }
+            let wire = WireRangeOwnership::from_range(range);
+            let mask =
+                slots.get_or_insert_with(|| vec![false; usize::from(PRODUCTION_HASH_SLOT_COUNT)]);
+            mask.get_mut(usize::from(wire.slot_start)..usize::from(wire.slot_end))?
+                .fill(true);
+        }
+        let slots = slots?;
+        let column = self.shard_column_for(collection);
+        let bucket = self.time_bucket_ns_for(collection);
+        Some(Box::new(move |entity| {
+            extract_entity_shard_key_for_collection(entity, &column, bucket)
+                .is_some_and(|key| slots[usize::from(hash_shard_key_to_slot(&key).value())])
+        }))
     }
 
     pub fn shard_column_for(&self, collection: &str) -> String {
@@ -10277,6 +10322,7 @@ mod tests {
         let valid = WireTieringPolicy {
             collection: "telemetry".to_string(),
             replication_factor: Some(2),
+            compress_third_replica: false,
             enabled: true,
             data_shards: 2,
             parity_shards: 1,
@@ -10294,6 +10340,20 @@ mod tests {
         let legacy: WireTieringPolicy =
             serde_json::from_str(r#"{"collection":"orders"}"#).expect("legacy policy");
         assert_eq!(legacy.replication_factor, None);
+        assert!(!legacy.compress_third_replica);
+        assert!(!encoded.contains("compress_third_replica"));
+        let mut dense = valid.clone();
+        dense.compress_third_replica = true;
+        assert!(dense.validate().is_err());
+        dense.replication_factor = None;
+        assert!(dense.validate().is_err());
+        dense.replication_factor = Some(3);
+        assert!(dense.validate().is_ok());
+        assert_eq!(
+            serde_json::from_slice::<WireTieringPolicy>(&serde_json::to_vec(&dense).unwrap())
+                .unwrap(),
+            dense
+        );
         assert!(!serde_json::to_string(&legacy)
             .expect("serialize legacy policy")
             .contains("replication_factor"));
@@ -10315,6 +10375,7 @@ mod tests {
         let split_only = WireTieringPolicy {
             collection: "hot_events".to_string(),
             replication_factor: None,
+            compress_third_replica: false,
             enabled: true,
             data_shards: 0,
             parity_shards: 0,
@@ -10429,15 +10490,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn failover_ranges_event_applies_atomically_across_all_promoted_ranges() {
+    fn two_mirrored_ranges(
+        runtime: RedDBRuntime,
+    ) -> (Arc<LiveClusterCoordinator>, RangeOwnership, RangeOwnership) {
         let peers = vec![
             ClusterPeerInfo::data("node-1", "127.0.0.1:5001", "127.0.0.1:8001", ""),
             ClusterPeerInfo::data("node-2", "127.0.0.1:5002", "127.0.0.1:8002", ""),
             ClusterPeerInfo::data("node-3", "127.0.0.1:5003", "127.0.0.1:8003", ""),
         ];
-        let runtime =
-            RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("in-memory rt");
         let sup_peers: Vec<_> = peers.iter().map(ClusterPeerInfo::to_supervisor_peer).collect();
         let sup = SupervisorNode::new_data(
             runtime,
@@ -10496,6 +10556,83 @@ mod tests {
             time_bucket_ns: None,
         });
 
+        (coord, r0, r1)
+    }
+
+    #[test]
+    fn compressed_third_replica_selects_by_range_and_reopens_without_a_coordinator() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("third.rdb");
+        let payload = Value::text("sensor-reading:".repeat(80));
+        let key = |upper: bool| {
+            (1..1000i64)
+                .find(|n| {
+                    (hash_shard_key_to_slot(n.to_string().as_bytes()).value() >= 8192) == upper
+                })
+                .unwrap()
+        };
+        {
+            let runtime =
+                RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+            let (coord, _, _) = two_mirrored_ranges(runtime.clone());
+            runtime.attach_cluster_coordinator(Arc::clone(&coord));
+            let db = runtime.db();
+            let store = db.store();
+            store.create_collection("kv").unwrap();
+            let set_policy = |dense: bool| {
+                let policy = serde_json::from_value(serde_json::json!({
+                    "collection": "kv", "replication_factor": 3,
+                    "compress_third_replica": dense, "enabled": false
+                }))
+                .unwrap();
+                coord.apply_catalog_event(ClusterCatalogEvent::SetTieringPolicy { policy });
+            };
+            let insert = |id, upper| {
+                let row = crate::storage::UnifiedEntity::table_row(
+                    EntityId::new(id),
+                    "kv",
+                    id,
+                    vec![Value::Integer(key(upper)), payload.clone()],
+                );
+                store.insert("kv", row).unwrap();
+            };
+            let sizes = || {
+                store.persist().unwrap();
+                let tree = store.get_or_create_btree("kv").unwrap();
+                let mut cursor = tree.cursor_first().unwrap();
+                let mut lengths = Vec::new();
+                while let Some((_, bytes)) = cursor.next().unwrap() {
+                    lengths.push(bytes.len());
+                }
+                lengths
+            };
+            set_policy(true);
+            insert(1, false); // node-1 is the first mirror for the lower half.
+            insert(2, true);
+            let initial = sizes();
+            eprintln!("RF3 checkpoint row bytes [normal, dense]: {initial:?}");
+            assert!(initial[0] > 1200 && initial[1] < 200);
+            set_policy(false);
+            insert(3, true);
+            assert!(sizes()[2] > 1200);
+            set_policy(true);
+            insert(4, true);
+            assert!(sizes()[3] < 200);
+            runtime.detach_cluster_coordinator();
+        }
+        let reopened = UnifiedStore::open(&path).unwrap();
+        for id in 1..=4 {
+            let row = reopened.get("kv", EntityId::new(id)).unwrap();
+            assert_eq!(row.data.as_row().unwrap().columns[1], payload);
+        }
+    }
+
+    #[test]
+    fn failover_ranges_event_applies_atomically_across_all_promoted_ranges() {
+        let runtime =
+            RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("in-memory rt");
+        let (coord, r0, r1) = two_mirrored_ranges(runtime);
+        let coll = CollectionId::new("kv").unwrap();
         // Promote BOTH ranges of dead node-2 in ONE atomic FailoverRanges event.
         let r0_promoted = r0.transfer_to(
             node_identity_for_id("node-1"),

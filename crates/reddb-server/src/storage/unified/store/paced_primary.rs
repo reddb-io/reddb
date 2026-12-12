@@ -15,6 +15,7 @@ struct Input {
 impl Input {
     fn capture(
         store: &UnifiedStore,
+        collection: &str,
         manager: &SegmentManager,
         excluded: &HashSet<u64>,
         pending: &HashSet<EntityId>,
@@ -27,6 +28,7 @@ impl Input {
         let mut used = removed.len() * ENTRY;
         let mut rows: FrozenOverlay = removed.into_iter().map(|id| (id, None)).collect();
         let mut complete = true;
+        let dense_rows = store.dense_checkpoint_rows(collection);
         manager.for_each_entity_with_metadata(|entity, metadata| {
             if !matches!(&entity.kind, EntityKind::TableRow { .. })
                 || entity.branch_version().is_some()
@@ -40,10 +42,11 @@ impl Input {
                 complete = false;
                 return false;
             }
-            let bytes = UnifiedStore::serialize_entity_record(
+            let bytes = serialize_paged_entity_record_with_compression(
                 entity,
                 metadata.as_ref(),
                 store.format_version(),
+                dense_rows.as_ref().is_some_and(|dense| dense(entity)),
             );
             used = used.saturating_add(ENTRY).saturating_add(bytes.len());
             if used > limit {
@@ -82,7 +85,14 @@ impl PreparedPrimary {
         {
             return false;
         }
-        let Some(now) = Input::capture(store, manager, excluded, pending, self.limit) else {
+        let Some(now) = Input::capture(
+            store,
+            &self.collection,
+            manager,
+            excluded,
+            pending,
+            self.limit,
+        ) else {
             return false;
         };
         let same_base = match (&*self.input.base.lock(), &*now.base.lock()) {
@@ -164,7 +174,8 @@ impl UnifiedStore {
                         Some(reason) => reason,
                     },
                 };
-                let Some(input) = Input::capture(self, &manager, &excluded, &pending, limit) else {
+                let Some(input) = Input::capture(self, &name, &manager, &excluded, &pending, limit)
+                else {
                     continue;
                 };
                 if input.overlay.len() <= CHECKPOINT_BATCH_ROWS {

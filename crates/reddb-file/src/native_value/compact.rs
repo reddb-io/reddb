@@ -2,6 +2,25 @@ use super::{invalid, write_native_value, NativeReader, RdbFileResult, Value};
 use crate::native_store::{write_native_varu32, write_native_varu64};
 use std::collections::HashMap;
 
+fn write_dense(out: &mut Vec<u8>, value: &Value, tag: u8, bytes: &[u8]) {
+    // Large fields may already use Zstd level 3. Keep the smaller spelling,
+    // including both length prefixes, even when level 15 does worse.
+    let start = out.len();
+    write_native_value(out, value);
+    let Ok(compressed) = zstd::bulk::compress(bytes, 15) else {
+        return;
+    };
+    let size =
+        1 + var_len(bytes.len() as u64) + var_len(compressed.len() as u64) + compressed.len();
+    if size < out.len() - start {
+        out.truncate(start);
+        out.push(tag);
+        write_native_varu32(out, bytes.len() as u32);
+        write_native_varu32(out, compressed.len() as u32);
+        out.extend_from_slice(&compressed);
+    }
+}
+
 /// One logical record owns its vocabulary. The common single-name case needs
 /// no hash table. Offsets are local to this record, including during WAL replay.
 #[derive(Default)]
@@ -9,9 +28,19 @@ pub struct StorageValueWriter {
     names: Vec<u8>,
     first_name: std::ops::Range<usize>,
     other: HashMap<String, u32>,
+    dense: bool,
 }
 
 impl StorageValueWriter {
+    /// Spend more CPU on text and blobs at checkpoint time. Both encodings
+    /// use the existing native value tags and the same bounded decoder.
+    pub fn dense() -> Self {
+        Self {
+            dense: true,
+            ..Self::default()
+        }
+    }
+
     pub fn names(&self) -> &[u8] {
         &self.names
     }
@@ -52,6 +81,14 @@ impl StorageValueWriter {
 
     pub fn write(&mut self, out: &mut Vec<u8>, value: &Value) {
         let (kind, name, id) = match value {
+            Value::Text(text) if self.dense && text.len() >= 256 => {
+                write_dense(out, value, 0x85, text.as_bytes());
+                return;
+            }
+            Value::Blob(bytes) if self.dense && bytes.len() >= 256 => {
+                write_dense(out, value, 0x86, bytes);
+                return;
+            }
             Value::RowRef(n, id) => (0, n.as_ref(), *id),
             Value::VectorRef(n, id) => (1, n.as_ref(), *id),
             Value::DocRef(n, id) => (2, n.as_ref(), *id),
@@ -224,4 +261,38 @@ pub(super) fn read_array(r: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult
         });
     }
     Ok(Value::Array(items))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_value::read_native_value;
+
+    #[test]
+    fn dense_values_round_trip_using_native_tags_and_never_grow() {
+        for value in [
+            Value::text("a".repeat(255)),
+            Value::text("ação".repeat(160)),
+            Value::Blob(vec![42; 1024]),
+            Value::Blob((0..=255).collect()),
+            Value::text("test".repeat(2048)),
+        ] {
+            let mut normal = Vec::new();
+            StorageValueWriter::default().write(&mut normal, &value);
+            let mut dense = Vec::new();
+            StorageValueWriter::dense().write(&mut dense, &value);
+            assert!(dense.len() <= normal.len());
+            match &value {
+                Value::Text(s) if s.len() == 255 => assert_eq!(dense, normal),
+                Value::Blob(b) if b.len() == 256 => assert_eq!(dense, normal),
+                _ => {
+                    assert!(matches!(dense[0], 0x85 | 0x86));
+                    assert!(dense.len() < 100);
+                }
+            }
+            let mut pos = 0;
+            assert_eq!(read_native_value(&dense, &mut pos).unwrap(), value);
+            assert_eq!(pos, dense.len());
+        }
+    }
 }

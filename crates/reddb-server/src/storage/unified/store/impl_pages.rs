@@ -1671,6 +1671,7 @@ impl UnifiedStore {
             replayed_probabilistic_deltas: parking_lot::Mutex::new(Vec::new()),
             result_cache_epoch: Arc::new(result_cache_epoch::ResultCacheEpochState::default()),
             snapshot_manager: std::sync::OnceLock::new(),
+            checkpoint_compression: std::sync::OnceLock::new(),
             embedded_commit_session: std::sync::OnceLock::new(),
             #[cfg(test)]
             test_fail_deferred_wal_append: std::sync::atomic::AtomicBool::new(false),
@@ -1903,6 +1904,7 @@ impl UnifiedStore {
             replayed_probabilistic_deltas: parking_lot::Mutex::new(Vec::new()),
             result_cache_epoch: Arc::new(result_cache_epoch::ResultCacheEpochState::default()),
             snapshot_manager: std::sync::OnceLock::new(),
+            checkpoint_compression: std::sync::OnceLock::new(),
             embedded_commit_session: std::sync::OnceLock::new(),
             #[cfg(test)]
             test_fail_deferred_wal_append: std::sync::atomic::AtomicBool::new(false),
@@ -3688,6 +3690,7 @@ impl UnifiedStore {
                     "checkpoint republishes a whole collection"
                 );
             }
+            let dense_rows = self.dense_checkpoint_rows(name);
             let btree = self.checkpoint_tree(
                 pager,
                 manager,
@@ -3730,10 +3733,11 @@ impl UnifiedStore {
                                 && !hidden_graph_ids.contains(&reference.target)
                         });
                     }
-                    Some(Self::serialize_entity_record(
+                    Some(serialize_paged_entity_record_with_compression(
                         &normalized,
                         metadata.as_ref(),
                         self.format_version(),
+                        dense_rows.as_ref().is_some_and(|dense| dense(&normalized)),
                     ))
                 },
             )?;

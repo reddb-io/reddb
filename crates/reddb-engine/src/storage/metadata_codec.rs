@@ -50,7 +50,22 @@ pub fn serialize_paged_entity_record(
     metadata: Option<&Metadata>,
     version: u32,
 ) -> Vec<u8> {
-    let mut writer = reddb_file::native_value::StorageValueWriter::default();
+    serialize_paged_entity_record_with_compression(entity, metadata, version, false)
+}
+
+/// Select the native value writer without changing entity or metadata framing.
+pub fn serialize_paged_entity_record_with_compression(
+    entity: &UnifiedEntity,
+    metadata: Option<&Metadata>,
+    version: u32,
+    dense: bool,
+) -> Vec<u8> {
+    use reddb_file::native_value::StorageValueWriter;
+    let mut writer = if dense {
+        StorageValueWriter::dense()
+    } else {
+        StorageValueWriter::default()
+    };
     let mut body = Vec::with_capacity(256);
     super::entity_codec::write_entity_paged(&mut body, entity, version, &mut writer);
     let metadata = metadata

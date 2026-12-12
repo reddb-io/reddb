@@ -717,6 +717,109 @@ async fn multiple_collections_share_owners_before_and_after_a_node_loss() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn compressed_third_replica_can_take_over_and_accept_quorum_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+    let port = nodes[0].http_port;
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http_request(
+            port,
+            "POST",
+            "/cluster/tiering/policy",
+            Some(r#"{"collection":"logs","replication_factor":3,"compress_third_replica":true}"#),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, 200, "{body}");
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt,
+            "CREATE TABLE logs (id BIGINT PRIMARY KEY, payload TEXT) PARTITION BY HASH (id)",
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+    let coll = CollectionId::new("logs").unwrap();
+    let rid = reddb_server::cluster::RangeId::new(2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes.iter().all(|node| {
+        node.coordinator.tiering_policies().iter().any(|p| {
+            p.collection == "logs" && p.replication_factor == Some(3) && p.compress_third_replica
+        }) && node
+            .coordinator
+            .catalog_snapshot()
+            .range(&coll, rid)
+            .is_some_and(|range| {
+                range.owner().as_str() == "CN=node-2"
+                    && range.hot_mirror_replicas().get(1)
+                        == Some(nodes[0].coordinator.local_identity())
+            })
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "policy or placement did not converge"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let id = keys_owned_by(&nodes[0].coordinator, "logs", "node-2", 1, 1)[0];
+    let payload = "sensor-reading:".repeat(80);
+    let sql = format!("INSERT INTO logs (id, payload) VALUES ({id}, '{payload}')");
+    let rt = nodes[1].runtime.clone();
+    tokio::task::spawn_blocking(move || exec_sql(&rt, &sql).unwrap())
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes
+        .iter()
+        .all(|n| n.coordinator.local_range_applied_lsn("logs", 2) > 0)
+    {
+        assert!(Instant::now() < deadline, "replicas did not catch up");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || rt.flush().unwrap())
+        .await
+        .unwrap();
+    // With both mirrors caught up and equally loaded, node-1 wins the tie.
+    nodes.remove(1).kill();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !nodes.iter().all(|n| {
+        n.supervisor.has_valid_cluster_lease()
+            && n.coordinator
+                .catalog_snapshot()
+                .range(&coll, rid)
+                .is_some_and(|r| r.owner().as_str() == "CN=node-1" && r.epoch().value() > 1)
+    }) {
+        assert!(Instant::now() < deadline, "third replica was not promoted");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        let sql = format!("SELECT payload FROM logs WHERE id = {id}");
+        let read = || {
+            exec_sql(&rt, &sql).unwrap().result.records[0]
+                .get("payload")
+                .cloned()
+        };
+        assert_eq!(read(), Some(Value::text(payload)));
+        exec_sql(
+            &rt,
+            &format!("UPDATE logs SET payload = 'ok' WHERE id = {id}"),
+        )
+        .unwrap();
+        assert_eq!(read(), Some(Value::text("ok")));
+    })
+    .await
+    .unwrap();
+    for node in nodes {
+        node.kill();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fencing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;

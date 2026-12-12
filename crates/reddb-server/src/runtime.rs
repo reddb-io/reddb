@@ -1716,6 +1716,17 @@ impl RedDBRuntime {
         &self,
         coordinator: Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>,
     ) {
+        // Resolve the current coordinator after any detach/reattach. The store
+        // must not keep the runtime alive through its checkpoint hook.
+        let weak = Arc::downgrade(&self.inner);
+        let _ = self
+            .db()
+            .store()
+            .checkpoint_compression
+            .set(Box::new(move |name| {
+                let coordinator = weak.upgrade()?.cluster_coordinator.read().clone()?;
+                coordinator.third_replica_rows(name)
+            }));
         *self.inner.cluster_coordinator.write() = Some(coordinator);
         self.inner
             .has_cluster_coordinator
