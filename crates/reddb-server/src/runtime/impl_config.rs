@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::catalog::{CollectionModel, SchemaMode};
-use crate::physical::{CollectionContract, ContractOrigin};
+use crate::physical::ContractOrigin;
 use crate::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
 use reddb_rql::ast::ConfigValueType;
 
@@ -1009,42 +1009,15 @@ impl RedDBRuntime {
         }
         let now = current_unix_ms();
         self.inner
-            .db.snapshot()
-            .save_collection_contract(CollectionContract {
-                graph_contract: None,
-                name: collection.to_string(),
-                description: None,
-                description_generated: false,
-                declared_model: CollectionModel::Config,
-                schema_mode: SchemaMode::Dynamic,
-                origin: ContractOrigin::Explicit,
-                version: 1,
-                created_at_unix_ms: now as u128,
-                updated_at_unix_ms: now as u128,
-                default_ttl_ms: None,
-                vector_dimension: None,
-                vector_metric: None,
-                context_index_fields: Vec::new(),
-                declared_columns: Vec::new(),
-                table_def: None,
-                timestamps_enabled: false,
-                context_index_enabled: false,
-                metrics_raw_retention_ms: None,
-                pg_publications: Vec::new(),
-                metrics_rollup_policies: Vec::new(),
-                metrics_tenant_identity: None,
-                metrics_namespace: None,
-                append_only: false,
-                subscriptions: Vec::new(),
-                analytics_config: Vec::new(),
-                session_key: None,
-                session_gap_ms: None,
-                retention_duration_ms: None,
-                retention_column: None,
-                analytical_storage: None,
-
-                ai_policy: None,
-            })
+            .db
+            .snapshot()
+            .save_collection_contract(super::impl_ddl::base_collection_contract_at(
+                collection.to_string(),
+                CollectionModel::Config,
+                SchemaMode::Dynamic,
+                ContractOrigin::Explicit,
+                now as u128,
+            ))
             .map(|_| ())
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }

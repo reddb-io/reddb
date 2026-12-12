@@ -1230,99 +1230,53 @@ fn hypertable_collection_contract(
         .as_ref()
         .map(|ht| ht.time_column.as_str())
         .unwrap_or("timestamp");
-    crate::physical::CollectionContract {
-        graph_contract: None,
-        name: query.name.clone(),
-        description: None,
-        description_generated: false,
-        // Table model — rows go through the normal INSERT path,
-        // which now calls HypertableRegistry::route after each row
-        // lands. Hypertable-specific behaviour (chunk bounds, TTL
-        // sweeps) lives on the registry, not the contract.
-        declared_model: crate::catalog::CollectionModel::Table,
-        schema_mode: crate::catalog::SchemaMode::SemiStructured,
-        origin: crate::physical::ContractOrigin::Explicit,
-        version: 1,
-        created_at_unix_ms: now,
-        updated_at_unix_ms: now,
-        default_ttl_ms: query.retention_ms,
-        vector_dimension: None,
-        vector_metric: None,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
-        // Hypertable data is conceptually immutable once the chunk
-        // seals. Reject UPDATE / DELETE at parse time and give the
-        // operator a clear message instead of silent coalescing.
-        append_only: true,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: analytical_storage_for(query.columnar, time_key),
-
-        ai_policy: None,
-    }
+    // Table model — rows go through the normal INSERT path,
+    // which now calls HypertableRegistry::route after each row
+    // lands. Hypertable-specific behaviour (chunk bounds, TTL
+    // sweeps) lives on the registry, not the contract.
+    let mut contract = super::impl_ddl::base_collection_contract_at(
+        query.name.clone(),
+        crate::catalog::CollectionModel::Table,
+        crate::catalog::SchemaMode::SemiStructured,
+        crate::physical::ContractOrigin::Explicit,
+        now,
+    );
+    contract.default_ttl_ms = query.retention_ms;
+    // Hypertable data is conceptually immutable once the chunk
+    // seals. Reject UPDATE / DELETE at parse time and give the
+    // operator a clear message instead of silent coalescing.
+    contract.append_only = true;
+    contract.analytical_storage = analytical_storage_for(query.columnar, time_key);
+    contract
 }
 
 fn timeseries_collection_contract(
     query: &CreateTimeSeriesQuery,
 ) -> crate::physical::CollectionContract {
     let now = current_unix_ms();
-    crate::physical::CollectionContract {
-        graph_contract: None,
-        name: query.name.clone(),
-        description: None,
-        description_generated: false,
-        declared_model: crate::catalog::CollectionModel::TimeSeries,
-        schema_mode: crate::catalog::SchemaMode::SemiStructured,
-        origin: crate::physical::ContractOrigin::Explicit,
-        version: 1,
-        created_at_unix_ms: now,
-        updated_at_unix_ms: now,
-        default_ttl_ms: query.retention_ms,
-        vector_dimension: None,
-        vector_metric: None,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
-        // Time-series collections are append-only by nature — the
-        // storage model forbids in-place UPDATE already, so the flag
-        // makes the catalog honest rather than changing semantics.
-        append_only: true,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        // `WITH SESSION_KEY <col> SESSION_GAP <duration>` from the
-        // CREATE TIMESERIES DDL becomes the default partition/gap
-        // pairing for the SESSIONIZE operator (slice 2+). Stored on
-        // the contract so a restart preserves the values without an
-        // extra metadata side-table.
-        session_key: query.session_key.clone(),
-        session_gap_ms: query.session_gap_ms,
-        retention_duration_ms: None,
-        retention_column: None,
-        // Plain timeseries store points under the `timestamp` axis
-        // convention (the `value` column carries the measurement).
-        analytical_storage: analytical_storage_for(query.columnar, "timestamp"),
-
-        ai_policy: None,
-    }
+    let mut contract = super::impl_ddl::base_collection_contract_at(
+        query.name.clone(),
+        crate::catalog::CollectionModel::TimeSeries,
+        crate::catalog::SchemaMode::SemiStructured,
+        crate::physical::ContractOrigin::Explicit,
+        now,
+    );
+    contract.default_ttl_ms = query.retention_ms;
+    // Time-series collections are append-only by nature — the
+    // storage model forbids in-place UPDATE already, so the flag
+    // makes the catalog honest rather than changing semantics.
+    contract.append_only = true;
+    // `WITH SESSION_KEY <col> SESSION_GAP <duration>` from the
+    // CREATE TIMESERIES DDL becomes the default partition/gap
+    // pairing for the SESSIONIZE operator (slice 2+). Stored on
+    // the contract so a restart preserves the values without an
+    // extra metadata side-table.
+    contract.session_key = query.session_key.clone();
+    contract.session_gap_ms = query.session_gap_ms;
+    // Plain timeseries store points under the `timestamp` axis
+    // convention (the `value` column carries the measurement).
+    contract.analytical_storage = analytical_storage_for(query.columnar, "timestamp");
+    contract
 }
 
 fn current_unix_ms() -> u128 {

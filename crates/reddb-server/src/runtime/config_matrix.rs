@@ -49,336 +49,182 @@ pub enum Tier {
     Optional,
 }
 
+const fn setting(key: &'static str, tier: Tier, default: fn() -> JsonValue) -> ConfigDefault {
+    ConfigDefault { key, tier, default }
+}
+
 /// The full matrix. Keep sorted by namespace for readability.
 pub const MATRIX: &[ConfigDefault] = &[
     // ask.*
-    ConfigDefault {
-        key: "ask.max_prompt_tokens",
-        tier: Tier::Optional,
-        default: || num(8192.0),
-    },
-    ConfigDefault {
-        key: "ask.max_completion_tokens",
-        tier: Tier::Optional,
-        default: || num(1024.0),
-    },
-    ConfigDefault {
-        key: "ask.max_sources_bytes",
-        tier: Tier::Optional,
-        default: || num(262_144.0),
-    },
-    ConfigDefault {
-        key: "ask.timeout_ms",
-        tier: Tier::Optional,
-        default: || num(30_000.0),
-    },
-    ConfigDefault {
-        key: "ask.daily_cost_cap_usd",
-        tier: Tier::Optional,
-        default: || text(""),
-    },
-    ConfigDefault {
-        key: "ask.audit.include_answer",
-        tier: Tier::Optional,
-        default: || JsonValue::Bool(false),
-    },
-    ConfigDefault {
-        key: "ask.audit.retention_days",
-        tier: Tier::Optional,
-        default: || num(90.0),
-    },
-    ConfigDefault {
-        key: "ask.cache.enabled",
-        tier: Tier::Optional,
-        default: || JsonValue::Bool(false),
-    },
-    ConfigDefault {
-        key: "ask.cache.default_ttl",
-        tier: Tier::Optional,
-        default: || text(""),
-    },
-    ConfigDefault {
-        key: "ask.cache.max_entries",
-        tier: Tier::Optional,
-        default: || num(1024.0),
-    },
+    setting("ask.max_prompt_tokens", Tier::Optional, || num(8192.0)),
+    setting("ask.max_completion_tokens", Tier::Optional, || num(1024.0)),
+    setting("ask.max_sources_bytes", Tier::Optional, || num(262_144.0)),
+    setting("ask.timeout_ms", Tier::Optional, || num(30_000.0)),
+    setting("ask.daily_cost_cap_usd", Tier::Optional, || text("")),
+    setting("ask.audit.include_answer", Tier::Optional, || {
+        JsonValue::Bool(false)
+    }),
+    setting("ask.audit.retention_days", Tier::Optional, || num(90.0)),
+    setting("ask.cache.enabled", Tier::Optional, || {
+        JsonValue::Bool(false)
+    }),
+    setting("ask.cache.default_ttl", Tier::Optional, || text("")),
+    setting("ask.cache.max_entries", Tier::Optional, || num(1024.0)),
     // control_events.* — issue #2900. Duration (`48h`, `7d`) or `off`.
-    ConfigDefault {
-        key: "control_events.retention",
-        tier: Tier::Optional,
-        default: || text(crate::runtime::control_events_retention::DEFAULT_RETENTION),
-    },
+    setting("control_events.retention", Tier::Optional, || {
+        text(crate::runtime::control_events_retention::DEFAULT_RETENTION)
+    }),
     // cache.blob.*
-    ConfigDefault {
-        key: "cache.blob.l1_bytes_max",
-        tier: Tier::Critical,
-        default: || num(crate::storage::cache::DEFAULT_BLOB_L1_BYTES_MAX as f64),
-    },
-    ConfigDefault {
-        key: "cache.blob.l2_bytes_max",
-        tier: Tier::Critical,
-        default: || num(crate::storage::cache::DEFAULT_BLOB_L2_BYTES_MAX as f64),
-    },
-    ConfigDefault {
-        key: "cache.blob.namespace_bytes_max",
-        tier: Tier::Critical,
-        default: || num(crate::storage::cache::DEFAULT_BLOB_NAMESPACE_BYTES_MAX as f64),
-    },
-    ConfigDefault {
-        key: "cache.blob.max_namespaces",
-        tier: Tier::Critical,
-        default: || num(crate::storage::cache::DEFAULT_BLOB_MAX_NAMESPACES as f64),
-    },
+    setting("cache.blob.l1_bytes_max", Tier::Critical, || {
+        num(crate::storage::cache::DEFAULT_BLOB_L1_BYTES_MAX as f64)
+    }),
+    setting("cache.blob.l2_bytes_max", Tier::Critical, || {
+        num(crate::storage::cache::DEFAULT_BLOB_L2_BYTES_MAX as f64)
+    }),
+    setting("cache.blob.namespace_bytes_max", Tier::Critical, || {
+        num(crate::storage::cache::DEFAULT_BLOB_NAMESPACE_BYTES_MAX as f64)
+    }),
+    setting("cache.blob.max_namespaces", Tier::Critical, || {
+        num(crate::storage::cache::DEFAULT_BLOB_MAX_NAMESPACES as f64)
+    }),
     // Protocol-specific public addresses. Environment overlays keep each
     // node's listeners separate from replicated application configuration.
-    ConfigDefault {
-        key: "routing.red.advertise_addr",
-        tier: Tier::Optional,
-        default: || text(""),
-    },
-    ConfigDefault {
-        key: "routing.reds.advertise_addr",
-        tier: Tier::Optional,
-        default: || text(""),
-    },
-    ConfigDefault {
-        key: "routing.grpc.advertise_addr",
-        tier: Tier::Optional,
-        default: || text(""),
-    },
-    ConfigDefault {
-        key: "routing.grpcs.advertise_addr",
-        tier: Tier::Optional,
-        default: || text(""),
-    },
-    ConfigDefault {
-        key: "routing.http.advertise_addr",
-        tier: Tier::Optional,
-        default: || text(""),
-    },
-    ConfigDefault {
-        key: "routing.https.advertise_addr",
-        tier: Tier::Optional,
-        default: || text(""),
-    },
-    ConfigDefault {
-        key: "routing.ws.advertise_addr",
-        tier: Tier::Optional,
-        default: || text(""),
-    },
-    ConfigDefault {
-        key: "routing.wss.advertise_addr",
-        tier: Tier::Optional,
-        default: || text(""),
-    },
+    setting("routing.red.advertise_addr", Tier::Optional, || text("")),
+    setting("routing.reds.advertise_addr", Tier::Optional, || text("")),
+    setting("routing.grpc.advertise_addr", Tier::Optional, || text("")),
+    setting("routing.grpcs.advertise_addr", Tier::Optional, || text("")),
+    setting("routing.http.advertise_addr", Tier::Optional, || text("")),
+    setting("routing.https.advertise_addr", Tier::Optional, || text("")),
+    setting("routing.ws.advertise_addr", Tier::Optional, || text("")),
+    setting("routing.wss.advertise_addr", Tier::Optional, || text("")),
     // storage.binary_document_body — DOCUMENT native binary body container
     // (PRD-1398, ADR-0063). Production cutover default: document writes store
     // the body as the native binary container; reads decode it back to JSON
     // transparently. (Keyed off `storage.*`, not `document.*`, because
     // `document` is a reserved RQL keyword and would break SET CONFIG.)
-    ConfigDefault {
-        key: "storage.binary_document_body",
-        tier: Tier::Optional,
-        default: || JsonValue::Bool(true),
-    },
+    setting("storage.binary_document_body", Tier::Optional, || {
+        JsonValue::Bool(true)
+    }),
     // durability.*
-    ConfigDefault {
-        key: "durability.mode",
-        tier: Tier::Critical,
-        default: || text("sync"),
-    },
+    setting("durability.mode", Tier::Critical, || text("sync")),
     // runtime.result_cache.*
     // Kill-switch (issue #802). Critical so it self-heals to `true` on
     // boot and is always visible in SHOW CONFIG — operators flip it to
     // `false` to disable result caching wholesale for debugging.
-    ConfigDefault {
-        key: "runtime.result_cache.enabled",
-        tier: Tier::Critical,
-        default: || JsonValue::Bool(true),
-    },
+    setting("runtime.result_cache.enabled", Tier::Critical, || {
+        JsonValue::Bool(true)
+    }),
     // Per-entry freshness window in seconds (issue #802). Mirrors the
     // former `RESULT_CACHE_TTL_SECS` constant.
-    ConfigDefault {
-        key: "runtime.result_cache.ttl_seconds",
-        tier: Tier::Optional,
-        default: || num(30.0),
-    },
+    setting("runtime.result_cache.ttl_seconds", Tier::Optional, || {
+        num(30.0)
+    }),
     // LRU capacity in entries (issue #802). Mirrors the former
     // `RESULT_CACHE_MAX_ENTRIES` constant.
-    ConfigDefault {
-        key: "runtime.result_cache.capacity_entries",
-        tier: Tier::Optional,
-        default: || num(1000.0),
-    },
+    setting(
+        "runtime.result_cache.capacity_entries",
+        Tier::Optional,
+        || num(1000.0),
+    ),
     // concurrency.*
-    ConfigDefault {
-        key: "concurrency.locking.enabled",
-        tier: Tier::Critical,
-        default: || JsonValue::Bool(true),
-    },
-    ConfigDefault {
-        key: "concurrency.locking.deadlock_timeout_ms",
-        tier: Tier::Optional,
-        default: || num(5000.0),
-    },
+    setting("concurrency.locking.enabled", Tier::Critical, || {
+        JsonValue::Bool(true)
+    }),
+    setting(
+        "concurrency.locking.deadlock_timeout_ms",
+        Tier::Optional,
+        || num(5000.0),
+    ),
     // storage.wal.*
-    ConfigDefault {
-        key: "storage.wal.max_interval_ms",
-        tier: Tier::Critical,
-        default: || num(10.0),
-    },
-    ConfigDefault {
-        key: "storage.wal.min_batch_size",
-        tier: Tier::Optional,
-        default: || num(4.0),
-    },
+    setting("storage.wal.max_interval_ms", Tier::Critical, || num(10.0)),
+    setting("storage.wal.min_batch_size", Tier::Optional, || num(4.0)),
     // storage.deploy.* — official deploy/storage profile selection.
-    ConfigDefault {
-        key: "storage.deploy.profile",
-        tier: Tier::Critical,
-        default: || text("embedded"),
-    },
-    ConfigDefault {
-        key: "storage.deploy.packaging",
-        tier: Tier::Critical,
-        default: || text("single-file"),
-    },
-    ConfigDefault {
-        key: "storage.deploy.preset",
-        tier: Tier::Critical,
-        default: || text("embedded"),
-    },
-    ConfigDefault {
-        key: "storage.deploy.replica_count",
-        tier: Tier::Critical,
-        default: || num(0.0),
-    },
-    ConfigDefault {
-        key: "storage.deploy.managed_backup",
-        tier: Tier::Critical,
-        default: || JsonValue::Bool(false),
-    },
-    ConfigDefault {
-        key: "storage.deploy.wal_retention",
-        tier: Tier::Critical,
-        default: || JsonValue::Bool(false),
-    },
+    setting("storage.deploy.profile", Tier::Critical, || {
+        text("embedded")
+    }),
+    setting("storage.deploy.packaging", Tier::Critical, || {
+        text("single-file")
+    }),
+    setting("storage.deploy.preset", Tier::Critical, || text("embedded")),
+    setting("storage.deploy.replica_count", Tier::Critical, || num(0.0)),
+    setting("storage.deploy.managed_backup", Tier::Critical, || {
+        JsonValue::Bool(false)
+    }),
+    setting("storage.deploy.wal_retention", Tier::Critical, || {
+        JsonValue::Bool(false)
+    }),
     // storage.bgwriter.*
-    ConfigDefault {
-        key: "storage.bgwriter.delay_ms",
-        tier: Tier::Critical,
-        default: || num(200.0),
-    },
-    ConfigDefault {
-        key: "storage.bgwriter.max_pages_per_round",
-        tier: Tier::Optional,
-        default: || num(100.0),
-    },
-    ConfigDefault {
-        key: "storage.bgwriter.lru_multiplier",
-        tier: Tier::Optional,
-        default: || num(2.0),
-    },
+    setting("storage.bgwriter.delay_ms", Tier::Critical, || num(200.0)),
+    setting(
+        "storage.bgwriter.max_pages_per_round",
+        Tier::Optional,
+        || num(100.0),
+    ),
+    setting("storage.bgwriter.lru_multiplier", Tier::Optional, || {
+        num(2.0)
+    }),
     // storage.bulk_insert.*
-    ConfigDefault {
-        key: "storage.bulk_insert.max_buffered_rows",
-        tier: Tier::Optional,
-        default: || num(1000.0),
-    },
-    ConfigDefault {
-        key: "storage.bulk_insert.max_buffered_bytes",
-        tier: Tier::Optional,
-        default: || num(65536.0),
-    },
+    setting(
+        "storage.bulk_insert.max_buffered_rows",
+        Tier::Optional,
+        || num(1000.0),
+    ),
+    setting(
+        "storage.bulk_insert.max_buffered_bytes",
+        Tier::Optional,
+        || num(65536.0),
+    ),
     // storage.hot_update.*
-    ConfigDefault {
-        key: "storage.hot_update.max_chain_hops",
-        tier: Tier::Optional,
-        default: || num(32.0),
-    },
+    setting("storage.hot_update.max_chain_hops", Tier::Optional, || {
+        num(32.0)
+    }),
     // storage.time_series.*
-    ConfigDefault {
-        key: "storage.time_series.max_series_per_collection",
-        tier: Tier::Optional,
-        default: || num(1_000_000.0),
-    },
+    setting(
+        "storage.time_series.max_series_per_collection",
+        Tier::Optional,
+        || num(1_000_000.0),
+    ),
     // storage.btree.*
-    ConfigDefault {
-        key: "storage.btree.lehman_yao",
-        tier: Tier::Critical,
-        default: || JsonValue::Bool(true),
-    },
+    setting("storage.btree.lehman_yao", Tier::Critical, || {
+        JsonValue::Bool(true)
+    }),
     // ai.ner.* — opt-in LLM backend for AskPipeline Stage 1 (issue #189).
-    ConfigDefault {
-        key: "ai.collection_descriptions.auto_enrich",
-        tier: Tier::Optional,
-        default: || JsonValue::Bool(false),
-    },
+    setting(
+        "ai.collection_descriptions.auto_enrich",
+        Tier::Optional,
+        || JsonValue::Bool(false),
+    ),
     // Default backend stays heuristic so existing deployments keep
     // their current behaviour without operator action.
-    ConfigDefault {
-        key: "ai.ner.backend",
-        tier: Tier::Optional,
-        default: || text("heuristic"),
-    },
-    ConfigDefault {
-        key: "ai.ner.endpoint",
-        tier: Tier::Optional,
-        default: || text(""),
-    },
-    ConfigDefault {
-        key: "ai.ner.model",
-        tier: Tier::Optional,
-        default: || text(""),
-    },
-    ConfigDefault {
-        key: "ai.ner.timeout_ms",
-        tier: Tier::Optional,
-        default: || num(5000.0),
-    },
-    ConfigDefault {
-        key: "ai.ner.fallback",
-        tier: Tier::Optional,
-        default: || text("use_heuristic"),
-    },
+    setting("ai.ner.backend", Tier::Optional, || text("heuristic")),
+    setting("ai.ner.endpoint", Tier::Optional, || text("")),
+    setting("ai.ner.model", Tier::Optional, || text("")),
+    setting("ai.ner.timeout_ms", Tier::Optional, || num(5000.0)),
+    setting("ai.ner.fallback", Tier::Optional, || text("use_heuristic")),
     // runtime.ai.transport.* — shared outbound AI HTTP client foundation
     // (issue #274). Provider rewiring can opt into these defaults
     // incrementally.
-    ConfigDefault {
-        key: "runtime.ai.transport_pool_size",
-        tier: Tier::Optional,
-        default: || num(16.0),
-    },
-    ConfigDefault {
-        key: "runtime.ai.transport_timeout_ms",
-        tier: Tier::Optional,
-        default: || num(30000.0),
-    },
-    ConfigDefault {
-        key: "runtime.ai.transport_retry_max_attempts",
-        tier: Tier::Optional,
-        default: || num(3.0),
-    },
-    ConfigDefault {
-        key: "runtime.ai.transport_retry_base_ms",
-        tier: Tier::Optional,
-        default: || num(500.0),
-    },
+    setting("runtime.ai.transport_pool_size", Tier::Optional, || {
+        num(16.0)
+    }),
+    setting("runtime.ai.transport_timeout_ms", Tier::Optional, || {
+        num(30000.0)
+    }),
+    setting(
+        "runtime.ai.transport_retry_max_attempts",
+        Tier::Optional,
+        || num(3.0),
+    ),
+    setting("runtime.ai.transport_retry_base_ms", Tier::Optional, || {
+        num(500.0)
+    }),
     // cache.blob.policy.* — extended TTL hot-path opt-in (issue #189).
-    ConfigDefault {
-        key: "cache.blob.policy.extended",
-        tier: Tier::Optional,
-        default: || text("off"),
-    },
+    setting("cache.blob.policy.extended", Tier::Optional, || text("off")),
     // cache.blob.async_promotion — async L2->L1 promotion pool opt-in
     // (issue #193). When "on", L2 hits return bytes to the caller
     // immediately and the L1 install runs on a background worker.
     // Default "off" for safe rollout — legacy synchronous promotion path.
-    ConfigDefault {
-        key: "cache.blob.async_promotion",
-        tier: Tier::Optional,
-        default: || text("off"),
-    },
+    setting("cache.blob.async_promotion", Tier::Optional, || text("off")),
 ];
 
 /// Fetch the JSON default for a matrix key. Returns `None` when the

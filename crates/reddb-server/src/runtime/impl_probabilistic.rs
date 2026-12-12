@@ -84,41 +84,13 @@ fn probabilistic_collection_contract(
     model: crate::catalog::CollectionModel,
 ) -> crate::physical::CollectionContract {
     let now = crate::utils::now_unix_millis() as u128;
-    crate::physical::CollectionContract {
-        graph_contract: None,
-        name: name.to_string(),
-        description: None,
-        description_generated: false,
-        declared_model: model,
-        schema_mode: crate::catalog::SchemaMode::Dynamic,
-        origin: crate::physical::ContractOrigin::Explicit,
-        version: 1,
-        created_at_unix_ms: now,
-        updated_at_unix_ms: now,
-        default_ttl_ms: None,
-        vector_dimension: None,
-        vector_metric: None,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
-        append_only: false,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
-
-        ai_policy: None,
-    }
+    super::impl_ddl::base_collection_contract_at(
+        name.to_string(),
+        model,
+        crate::catalog::SchemaMode::Dynamic,
+        crate::physical::ContractOrigin::Explicit,
+        now,
+    )
 }
 
 fn hll_precision_mismatch_error(

@@ -199,40 +199,16 @@ pub(super) fn ensure_graph_insert_contract(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    db.save_collection_contract(crate::physical::CollectionContract {
-        graph_contract: None,
-        name: collection.to_string(),
-        description: None,
-        description_generated: false,
-        declared_model: crate::catalog::CollectionModel::Graph,
-        schema_mode: crate::catalog::SchemaMode::Dynamic,
-        origin: crate::physical::ContractOrigin::Implicit,
-        version: 1,
-        created_at_unix_ms: now,
-        updated_at_unix_ms: now,
-        default_ttl_ms: db.collection_default_ttl_ms(collection),
-        vector_dimension: None,
-        vector_metric: None,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
-        append_only: false,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
-
-        ai_policy: None,
+    db.save_collection_contract({
+        let mut contract = super::impl_ddl::base_collection_contract_at(
+            collection.to_string(),
+            crate::catalog::CollectionModel::Graph,
+            crate::catalog::SchemaMode::Dynamic,
+            crate::physical::ContractOrigin::Implicit,
+            now,
+        );
+        contract.default_ttl_ms = db.collection_default_ttl_ms(collection);
+        contract
     })
     .map(|_| ())
     .map_err(|err| RedDBError::Internal(err.to_string()))

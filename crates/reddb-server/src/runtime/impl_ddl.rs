@@ -2327,7 +2327,16 @@ pub(super) fn base_collection_contract(
     schema_mode: crate::catalog::SchemaMode,
     origin: crate::physical::ContractOrigin,
 ) -> crate::physical::CollectionContract {
-    let now = current_unix_ms();
+    base_collection_contract_at(name, declared_model, schema_mode, origin, current_unix_ms())
+}
+
+pub(super) fn base_collection_contract_at(
+    name: String,
+    declared_model: crate::catalog::CollectionModel,
+    schema_mode: crate::catalog::SchemaMode,
+    origin: crate::physical::ContractOrigin,
+    now: u128,
+) -> crate::physical::CollectionContract {
     crate::physical::CollectionContract {
         graph_contract: None,
         name,
