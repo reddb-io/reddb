@@ -328,6 +328,10 @@ test('the guides and route lab identify the bundled browser engine', async () =>
       await page.goto(url + path)
       assert.ok((await page.locator('body').innerText()).includes('RedDB ' + version), path)
     }
+    const serverVersion = process.env.REDDB_SERVER_VERSION || version
+    await page.goto(url + 'guide/server/')
+    assert.ok((await page.locator('body').innerText()).includes('ghcr.io/reddb-io/reddb:' + serverVersion))
+    assert.ok(await page.locator(`a[href*="/blob/v${serverVersion}/"]`).count())
   } finally { await page.close() }
 })
 

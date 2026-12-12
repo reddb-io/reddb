@@ -1161,16 +1161,18 @@ jobs:
         run: |
           platform_package="$(node -p '"@reddb-io/red-" + process.platform + "-" + process.arch')"
           bash scripts/wait-for-npm-package.sh "$VERSION" @reddb-io/sdk "$platform_package"
-          consumer="$(mktemp -d)"
+          # npm can exit successfully while omitting an optional package during registry propagation.
           for install_attempt in 1 2 3; do
+            consumer="$(mktemp -d)"
             install_cache="$(mktemp -d)"
-            if npm install --prefix "$consumer" --cache "$install_cache" --prefer-online --include=optional --ignore-scripts --no-audit --no-fund "@reddb-io/sdk@$VERSION"; then
+            if npm install --prefix "$consumer" --cache "$install_cache" --prefer-online --include=optional --ignore-scripts --no-audit --no-fund "@reddb-io/sdk@$VERSION" &&
+              [[ -f "$consumer/node_modules/$platform_package/reddb.node" ]]; then
               rm -rf "$install_cache"
               break
             fi
             rm -rf "$install_cache"
             if (( install_attempt == 3 )); then
-              echo "npm install failed for @reddb-io/sdk@$VERSION after 3 attempts" >&2
+              echo "Failed to install @reddb-io/sdk@$VERSION with $platform_package after 3 attempts" >&2
               exit 1
             fi
             echo "Retrying npm install after transient registry propagation lag (attempt ${install_attempt}/3)"
@@ -1216,7 +1218,7 @@ jobs:
 
   publish-docs:
     name: Deploy the tested release site via main
-    needs: [plan, publish-browser, publish-npm, publish-js-driver, publish-bun-client, publish-mcp, publish-docker, publish-client-image]
+    needs: [plan, publish-browser, publish-npm, verify-published-sdk, publish-bun-client, publish-mcp, publish-docker, publish-client-image]
     if: ${{ !inputs.build_only && !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20

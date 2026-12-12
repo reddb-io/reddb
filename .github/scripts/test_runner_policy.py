@@ -1,4 +1,5 @@
 """Exercise the workflow cost boundary and the real release plan/conditions."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -117,6 +118,55 @@ process.stdout.write(JSON.stringify(results));
         self.assertTrue(modes['false']['publish-cargo'])
         self.assertFalse(modes['false']['publish-python-wheels'])
 
+    def test_sdk_retries_an_incomplete_optional_dependency_install(self):
+        step = RELEASE['jobs']['verify-published-sdk']['steps'][-1]['run']
+        install = step[step.index('for install_attempt'):step.index('cp scripts/test-published-sdk')]
+        fake_npm = r"""
+set -eu
+VERSION=1.2.3
+platform_package=@reddb-io/red-win32-x64
+sleep() { :; }
+npm() {
+  echo "$consumer" >> attempts
+  if [[ "$install_attempt" == 2 ]]; then
+    mkdir -p "$consumer/node_modules/$platform_package"
+    touch "$consumer/node_modules/$platform_package/reddb.node"
+  fi
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(['bash', '-c', fake_npm + install], cwd=directory,
+                                    env={**os.environ, 'TMPDIR': '.'}, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            first, second = (Path(directory) / 'attempts').read_text().splitlines()
+            self.assertNotEqual(first, second)
+
+    def test_pages_accepts_only_the_verified_latest_site(self):
+        docs = yaml.safe_load((ROOT / '.github/workflows/docs.yml').read_text())
+        step = next(s for s in docs['jobs']['build']['steps'] if 'SHA256SUMS' in s.get('run', ''))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'index.html').write_text('release site')
+            archive = 'reddb-docs-1.2.3.tar.gz'
+            subprocess.run(['tar', '-czf', archive, 'index.html'], cwd=root, check=True)
+            digest = hashlib.sha256((root / archive).read_bytes()).hexdigest()
+            (root / 'SHA256SUMS').write_bytes(f'{digest}  {archive}\n'.encode())
+
+            def prepare(tag):
+                return subprocess.run(['bash', '-ec', 'gh() { echo v1.2.3; }\n' + step['run']],
+                                      cwd=root, text=True, capture_output=True,
+                                      env={**os.environ, 'GITHUB_REPOSITORY': 'test/repo', 'RELEASE_TAG': tag})
+
+            result = prepare('v1.2.3')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            page = root / 'dist/docs/index.html'
+            self.assertEqual(page.read_text(), 'release site')
+            page.unlink()
+            self.assertNotEqual(prepare('v1.2.2').returncode, 0)
+            (root / 'SHA256SUMS').write_text('0' * 64 + '  ' + archive + '\n')
+            self.assertNotEqual(prepare('v1.2.3').returncode, 0)
+            self.assertFalse(page.exists())
+
     def test_driver_and_addon_builds_gate_every_registry(self):
         jobs = RELEASE['jobs']
         github = jobs['publish-github']
@@ -126,7 +176,8 @@ process.stdout.write(JSON.stringify(results));
         self.assertIn("needs.browser.result == 'success'", github['if'])
         self.assertIn('documentation', github['needs'])
         self.assertEqual(jobs['documentation']['needs'], ['plan', 'browser'])
-        self.assertTrue({'publish-browser', 'publish-docker', 'publish-bun-client'} <= set(jobs['publish-docs']['needs']))
+        self.assertTrue({'publish-browser', 'publish-docker', 'publish-bun-client',
+                         'verify-published-sdk'} <= set(jobs['publish-docs']['needs']))
         for workflow in ('driver-tests', 'browser'):
             self.assertEqual(jobs[workflow]['with']['version'], '${{ needs.plan.outputs.package_version }}')
         self.assertIn('driver-tests', github['needs'])

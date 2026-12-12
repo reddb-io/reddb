@@ -6,7 +6,7 @@ The [site assets](site/vendor/design-system/) and [native UI components](../pack
 
 Use `{{page:getting-started}}` in a page template to link to the canonical route for that source page. Append a heading fragment after the placeholder for a section link. The navbar uses comfortable density on both the landing and reader pages.
 
-Use `{{browserVersion}}` for the bundled WebAssembly engine and `{{serverVersion}}` for published images and tagged links. The builder reads the Browser version from the workspace. Update `serverVersion` in the builder after verifying the new server tag and container image.
+Use `{{browserVersion}}` for the bundled WebAssembly engine and `{{serverVersion}}` for images and tagged links. Both use the version of the Browser package in the build. A manual documentation rebuild sets `REDDB_SERVER_VERSION` to the latest published server version when `main` is ahead.
 
 Mark SQL blocks with `<pre><code class="language-sql">` in HTML or a fenced `sql` block in Markdown. The site builder highlights them with the playground’s SQL grammar.
 
@@ -40,7 +40,7 @@ node packages/docs-site/build.mjs
 python -m http.server 8000 --bind 127.0.0.1 --directory dist/docs
 ```
 
-Open `http://127.0.0.1:8000/`. The [manual Pages workflow](../.github/workflows/docs.yml) tests the assembled pages and their Wasm examples before deployment.
+Open `http://127.0.0.1:8000/`. Each stable [release](../.github/workflows/release.yml) builds the playground from the tested npm tarball and checks the site in Chromium and Firefox. The [Pages workflow](../.github/workflows/docs.yml) deploys the verified site archive from `main`. To retry that deployment, dispatch it on `main` with `release_tag` set to the latest stable tag. Leave the tag blank for a documentation-only rebuild.
 
 ## Section search
 

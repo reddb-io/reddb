@@ -41,10 +41,15 @@ and write a one-line summary. Commit the generated
      which creates and pushes `v<version>`, then dispatches the publisher
      on that immutable tag. The synchronized manifests and changelog were
      already generated in the release PR by `pnpm release:version`.
-5. The explicit dispatch starts `.github/workflows/release.yml`, which
-   builds every platform binary, creates the GitHub Release with the
-   assets attached, and only **after** that publishes to npm /
-   crates.io / PyPI / GHCR.
+5. `.github/workflows/release.yml` builds the selected binaries, runs the
+   driver tests (including a Python wheel) and tests the Browser npm tarball.
+   The documentation and playground must pass with that same tarball before
+   the GitHub Release is created. The release then publishes to npm, crates.io
+   and GHCR. PyPI upload remains disabled.
+6. After the npm packages and container images publish, the release dispatches
+   `docs.yml` on `main` and waits for Pages. To retry just this step, run
+   `gh workflow run docs.yml --ref main -f release_tag=vX.Y.Z` for the latest
+   stable release.
 
 Checkout uses the workflow token, whose tag pushes do not start other workflows.
 The publisher therefore uses `workflow_dispatch` with Actions write permission.
@@ -361,8 +366,10 @@ before uploading it. The npm packager verifies its SHA-256 checksum and copies
 it into the matching `@reddb-io/red-*` package as `reddb.node`. The cross-compiled
 `-static` musl packages use the `red` subprocess.
 
-Every stable release also publishes two aggregate SHA-256 manifests for the
-downloadable binaries and SBOMs:
+Each stable release includes `reddb-io-browser-X.Y.Z.tgz` and the tested
+`reddb-docs-X.Y.Z.tar.gz` site archive. Pages verifies the archive against
+`SHA256SUMS` before extracting it. Both archives, the binaries and the SBOMs
+are covered by the two aggregate SHA-256 manifests.
 
 - `checksums.txt` is the installer-facing contract. Automatic installers should
   fetch this manifest and verify the selected binary before execution.
