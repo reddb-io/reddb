@@ -1171,28 +1171,32 @@ impl RedDBRuntime {
                     super::control_events_retention::parse_retention(&raw)
                         .map_err(RedDBError::Query)?;
                 }
-                self.check_managed_config_write_for_set_config(key)?;
-                self.check_config_write_privilege(key)?;
-                let store = self.inner.db.snapshot().store();
-                let json_val = match value {
-                    Value::Text(s) => crate::serde_json::Value::String(s.to_string()),
-                    Value::Integer(n) => crate::serde_json::Value::Number(*n as f64),
-                    Value::Float(n) => crate::serde_json::Value::Number(*n),
-                    Value::Boolean(b) => crate::serde_json::Value::Bool(*b),
-                    _ => crate::serde_json::Value::String(value.to_string()),
-                };
-                store
-                    .try_set_config_tree(key, &json_val)
-                    .map_err(RedDBError::from)?;
-                update_current_config_value(key, value.clone());
-                if login_settings {
-                    self.reload_login_settings();
+                // Keep a managed denial in query_result so the audit step records it.
+                if let Err(denied) = self.check_managed_config_write_for_set_config(key) {
+                    Err(denied)
+                } else {
+                    self.check_config_write_privilege(key)?;
+                    let store = self.inner.db.snapshot().store();
+                    let json_val = match value {
+                        Value::Text(s) => crate::serde_json::Value::String(s.to_string()),
+                        Value::Integer(n) => crate::serde_json::Value::Number(*n as f64),
+                        Value::Float(n) => crate::serde_json::Value::Number(*n),
+                        Value::Boolean(b) => crate::serde_json::Value::Bool(*b),
+                        _ => crate::serde_json::Value::String(value.to_string()),
+                    };
+                    store
+                        .try_set_config_tree(key, &json_val)
+                        .map_err(RedDBError::from)?;
+                    update_current_config_value(key, value.clone());
+                    if login_settings {
+                        self.reload_login_settings();
+                    }
+                    if control_events_retention {
+                        self.apply_control_events_retention()?;
+                    }
+                    self.invalidate_result_cache();
+                    ok_msg(&format!("config set: {key}"), "set")
                 }
-                if control_events_retention {
-                    self.apply_control_events_retention()?;
-                }
-                self.invalidate_result_cache();
-                ok_msg(&format!("config set: {key}"), "set")
             }
             // SET SECRET key = value / DELETE SECRET key
             QueryExpr::SetSecret { ref key, ref value } => {
