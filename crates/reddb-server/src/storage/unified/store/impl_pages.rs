@@ -1448,6 +1448,7 @@ impl UnifiedStore {
         }
         let epoch = if let Some(commit) = &self.commit {
             if self.ownership_active_epoch.load(Ordering::Acquire) == 0 {
+                commit.sync_pending().map_err(StoreError::Io)?;
                 commit.force_sync().map_err(StoreError::Io)?;
                 let epoch = commit
                     .next_page_ownership_epoch(self)
@@ -3359,6 +3360,7 @@ impl UnifiedStore {
         }
 
         if let Some(commit) = &self.commit {
+            commit.sync_pending().map_err(StoreError::Io)?;
             commit.force_sync().map_err(StoreError::Io)?;
         }
 

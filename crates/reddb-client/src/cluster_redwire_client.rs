@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value as SerdeValue;
 use tokio::sync::Mutex as AsyncMutex;
@@ -16,6 +16,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::error::{ClientError, ErrorCode, Result};
 use crate::redwire::{Auth, ConnectOptions, RedWireClient};
 use crate::routing_cache::{ClusterRangeRoute, RoutingCache};
+
+const DEFAULT_FAILOVER_RETRY_BUDGET: Duration = Duration::from_millis(2_500);
+const FAILOVER_RETRY_BACKOFF: Duration = Duration::from_millis(30);
 
 /// Topology-aware smart binary RedWire client for sharded RedDB clusters.
 #[derive(Debug, Clone)]
@@ -26,6 +29,7 @@ pub struct ClusterRedWireClient {
     bearer_token: Option<String>,
     http_agent: ureq::Agent,
     conns: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<RedWireClient>>>>>,
+    failover_retry_budget: Duration,
 }
 
 impl ClusterRedWireClient {
@@ -43,6 +47,7 @@ impl ClusterRedWireClient {
         };
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(10)))
+            .timeout_connect(Some(Duration::from_millis(400)))
             .http_status_as_error(false)
             .build();
         Self {
@@ -52,7 +57,16 @@ impl ClusterRedWireClient {
             bearer_token,
             http_agent: ureq::Agent::new_with_config(config),
             conns: Arc::new(AsyncMutex::new(HashMap::new())),
+            failover_retry_budget: DEFAULT_FAILOVER_RETRY_BUDGET,
         }
+    }
+
+    /// Configure how long [`Self::query_for_key`] refreshes topology and retries
+    /// transient owner disconnect / range-failover errors before returning an
+    /// error (`Duration::ZERO` disables multi-attempt failover retries).
+    pub fn with_failover_retry_budget(mut self, budget: Duration) -> Self {
+        self.failover_retry_budget = budget;
+        self
     }
 
     /// Snapshot of the local [`RoutingCache`].
@@ -195,7 +209,8 @@ impl ClusterRedWireClient {
 
     /// Execute a single-key parameterized query in **1 hop** over binary RedWire
     /// TCP directly against the owning node, automatically updating [`RoutingCache`]
-    /// and retrying once on `MessageKind::MovedRedirect` (`0x31`) or owner disconnect.
+    /// on `MessageKind::MovedRedirect` (`0x31`) and transparently retrying owner
+    /// disconnect / failover handoff within `failover_retry_budget`.
     pub async fn query_for_key(
         &self,
         collection: &str,
@@ -204,40 +219,66 @@ impl ClusterRedWireClient {
         params: &[crate::params::Value],
         commit_policy: Option<&str>,
     ) -> Result<SerdeValue> {
-        let Some(target) = self.target_redwire_owner_for(collection, shard_key) else {
+        let deadline = Instant::now() + self.failover_retry_budget;
+        let Some(mut target) = self.target_redwire_owner_for(collection, shard_key) else {
             return Err(ClientError::new(
                 ErrorCode::InvalidUri,
                 format!("no RedWire route cached for collection `{collection}` (call refresh_topology)"),
             ));
         };
+        let mut attempts = 0usize;
 
-        match self.send_on(&target, sql, params, commit_policy).await {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(moved)) => {
-                let retry_addr = {
-                    let mut cache = self.cache.write().expect("routing cache lock");
-                    normalize_redwire_addr(cache.retry_owner_after_moved(&moved))
-                };
-                match self.send_on(&retry_addr, sql, params, commit_policy).await? {
-                    Ok(val) => Ok(val),
-                    Err(m2) => Err(ClientError::new(
-                        ErrorCode::Protocol,
-                        format!("RedWire MOVED retry exhausted (owner {})", m2.owner_addr),
-                    )),
+        loop {
+            attempts += 1;
+            match self.send_on(&target, sql, params, commit_policy).await {
+                Ok(Ok(val)) => return Ok(val),
+                Ok(Err(moved)) => {
+                    let retry_addr = {
+                        let mut cache = self.cache.write().expect("routing cache lock");
+                        normalize_redwire_addr(cache.retry_owner_after_moved(&moved))
+                    };
+                    if retry_addr != target && (attempts <= 4 || Instant::now() < deadline) {
+                        target = retry_addr;
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(ClientError::new(
+                            ErrorCode::Protocol,
+                            format!("RedWire MOVED retry exhausted (owner {})", moved.owner_addr),
+                        ));
+                    }
+                    tokio::time::sleep(FAILOVER_RETRY_BACKOFF).await;
+                    let _ = self.refresh_topology().await;
+                    if let Some(next) = self.target_redwire_owner_for(collection, shard_key) {
+                        target = next;
+                    }
                 }
-            }
-            Err(_) => {
-                self.drop_connection(&target).await;
-                let _ = self.refresh_topology().await;
-                let fallback = self
-                    .target_redwire_owner_for(collection, shard_key)
-                    .unwrap_or(target);
-                match self.send_on(&fallback, sql, params, commit_policy).await? {
-                    Ok(val) => Ok(val),
-                    Err(m2) => Err(ClientError::new(
-                        ErrorCode::Protocol,
-                        format!("RedWire failover MOVED (owner {})", m2.owner_addr),
-                    )),
+                Err(err) => {
+                    if !is_retryable_redwire_failover_error(&err)
+                        || (attempts > 1 && Instant::now() >= deadline)
+                    {
+                        if matches!(err.code, ErrorCode::Network | ErrorCode::ClientClosed) {
+                            self.drop_connection(&target).await;
+                        }
+                        return Err(err);
+                    }
+                    self.drop_connection(&target).await;
+                    let prev_target = target.clone();
+                    let _ = self.refresh_topology().await;
+                    if let Some(next) = self.target_redwire_owner_for(collection, shard_key) {
+                        target = next;
+                    }
+                    if target == prev_target {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(err);
+                        }
+                        tokio::time::sleep(FAILOVER_RETRY_BACKOFF.min(remaining)).await;
+                        let _ = self.refresh_topology().await;
+                        if let Some(next) = self.target_redwire_owner_for(collection, shard_key) {
+                            target = next;
+                        }
+                    }
                 }
             }
         }
@@ -282,6 +323,36 @@ impl ClusterRedWireClient {
         guard
             .query_with_options_or_moved(sql, params, commit_policy)
             .await
+    }
+}
+
+fn is_retryable_redwire_failover_error(err: &ClientError) -> bool {
+    match err.code {
+        ErrorCode::Network | ErrorCode::Overloaded | ErrorCode::ClientClosed => true,
+        ErrorCode::AuthRefused
+        | ErrorCode::NotFound
+        | ErrorCode::InvalidArgument
+        | ErrorCode::InvalidUri => false,
+        ErrorCode::QueryError | ErrorCode::Engine | ErrorCode::Internal | ErrorCode::Protocol => {
+            let msg = err.message.to_ascii_lowercase();
+            if msg.contains("unique")
+                || msg.contains("primary key")
+                || msg.contains("syntax")
+                || msg.contains("constraint")
+            {
+                return false;
+            }
+            msg.contains("fenced")
+                || msg.contains("not owner")
+                || msg.contains("ownership epoch")
+                || msg.contains("quorum")
+                || msg.contains("moved")
+                || msg.contains("connection refused")
+                || msg.contains("connection reset")
+                || msg.contains("broken pipe")
+                || msg.contains("eof")
+        }
+        _ => false,
     }
 }
 
@@ -335,5 +406,25 @@ mod tests {
             parse_host_port("red://127.0.0.1:5050").unwrap(),
             ("127.0.0.1".to_string(), 5050)
         );
+    }
+
+    #[test]
+    fn redwire_retry_predicate_distinguishes_failover_from_sql_errors() {
+        assert!(is_retryable_redwire_failover_error(&ClientError::new(
+            ErrorCode::Network,
+            "socket EOF",
+        )));
+        assert!(is_retryable_redwire_failover_error(&ClientError::new(
+            ErrorCode::Engine,
+            "fenced during ownership epoch handoff",
+        )));
+        assert!(!is_retryable_redwire_failover_error(&ClientError::new(
+            ErrorCode::Engine,
+            "UNIQUE constraint violation on primary key",
+        )));
+        assert!(!is_retryable_redwire_failover_error(&ClientError::new(
+            ErrorCode::AuthRefused,
+            "invalid credentials",
+        )));
     }
 }
