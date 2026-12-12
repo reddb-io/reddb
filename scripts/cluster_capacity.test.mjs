@@ -55,6 +55,10 @@ test('a fourth node can receive mirrors even when all owners are balanced', () =
   assert.deepEqual(preview.before, { a: 11, b: 11, c: 11, d: 3 });
   assert.deepEqual(preview.after, { a: 9, b: 9, c: 9, d: 9 });
   assert.equal(preview.moves.length, 6);
+  const expanded = volumes.map(v => v.node_id === 'd' ? { ...v, ...volume(100) } : v);
+  const weighted = capacity(expanded, 3, 0, topology).equal_range_preview;
+  assert.deepEqual(weighted.after, { a: 8, b: 8, c: 8, d: 12 });
+  assert.equal(weighted.moves.length, 9);
   const full = volumes.map(v => v.node_id === 'd' ? { ...v, volume_available_bytes: 0 } : v);
   assert.deepEqual(capacity(full, 3, 0, topology).equal_range_preview.moves, []);
   for (const move of preview.moves) {

@@ -35,6 +35,7 @@ function mirrorPreview(topology, nodes, rf) {
       throw Error('Expected complete, distinct replica sets matching RF on known data nodes');
     }
     for (const id of holders) byId.get(id).copies++;
+    for (const id of range.hot_mirror_replicas) byId.get(id).mirrorsLeft++;
   }
   const counts = () => Object.fromEntries(nodes.map(n => [n.id, n.copies]));
   const before = counts();
@@ -43,6 +44,7 @@ function mirrorPreview(topology, nodes, rf) {
   const share = n => topology.ranges.length * rf * (n.budget / totalBudget);
   for (const range of topology.ranges) {
     const mirrors = range.hot_mirror_replicas.map(id => byId.get(id));
+    for (const n of mirrors) n.mirrorsLeft--;
     // Avoid shuffling copies between already-full members while a new
     // member is catching up. Transfers to a full disk are never suggested.
     const targets = nodes.filter(n => n.free > 0 && n.copies < share(n)
@@ -51,7 +53,12 @@ function mirrorPreview(topology, nodes, rf) {
     // A transfer must strictly decrease the sum of copies² / byte budget.
     const removal = n => (2 * n.copies - 1) / n.budget;
     const addition = n => (2 * n.copies + 1) / n.budget;
-    const from = mirrors.reduce((a, b) => removal(a) >= removal(b) ? a : b);
+    // Break a tie in favor of the source with fewer remaining chances
+    // to shed a mirror. Owners cannot move in this preview.
+    const from = mirrors.reduce((a, b) => {
+      if (removal(a) === removal(b)) return a.mirrorsLeft <= b.mirrorsLeft ? a : b;
+      return removal(a) > removal(b) ? a : b;
+    });
     const to = targets.reduce((a, b) => addition(a) <= addition(b) ? a : b);
     if (from.copies <= share(from) || removal(from) <= addition(to)) continue;
     moves.push({ collection: range.collection, range_id: range.range_id, from: from.id, to: to.id });
@@ -76,7 +83,10 @@ export function capacity(volumes, rf, reserve, topology) {
     raw += total;
     if (!Number.isSafeInteger(raw)) throw Error('Total exceeds the safe integer range');
     const budget = Number(BigInt(total) * BigInt(100 - reserve) / 100n);
-    return { id: node_id, budget, free: Math.max(0, available - (total - budget)), copies: 0 };
+    return {
+      id: node_id, budget, free: Math.max(0, available - (total - budget)),
+      copies: 0, mirrorsLeft: 0,
+    };
   });
   // Removing the largest budget leaves the least capacity for rebuilding.
   const budgets = nodes.map(n => n.budget).sort((a, b) => a - b);
