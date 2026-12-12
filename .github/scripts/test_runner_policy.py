@@ -143,6 +143,7 @@ npm() {
 
     def test_pages_accepts_only_the_verified_latest_site(self):
         docs = yaml.safe_load((ROOT / '.github/workflows/docs.yml').read_text())
+        self.assertEqual(docs['jobs']['deploy']['if'], "github.ref == 'refs/heads/main'")
         step = next(s for s in docs['jobs']['build']['steps'] if 'SHA256SUMS' in s.get('run', ''))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

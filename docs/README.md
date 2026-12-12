@@ -40,7 +40,7 @@ node packages/docs-site/build.mjs
 python -m http.server 8000 --bind 127.0.0.1 --directory dist/docs
 ```
 
-Open `http://127.0.0.1:8000/`. Each stable [release](../.github/workflows/release.yml) builds the playground from the tested npm tarball and checks the site in Chromium and Firefox. The [Pages workflow](../.github/workflows/docs.yml) deploys the verified site archive from `main`. To retry that deployment, dispatch it on `main` with `release_tag` set to the latest stable tag. Leave the tag blank for a documentation-only rebuild.
+Open `http://127.0.0.1:8000/`. Each stable [release](../.github/workflows/release.yml) builds the playground from the tested npm tarball and checks the site in Chromium and Firefox. The [Pages workflow](../.github/workflows/docs.yml) deploys the verified site archive from `main`. To retry that deployment, dispatch it on `main` with `release_tag` set to the latest stable tag. Leave the tag blank for a documentation-only rebuild. On a topic branch, the workflow only builds and tests the site.
 
 ## Section search
 
