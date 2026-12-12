@@ -812,7 +812,7 @@ mod radix_tests {
         assert_eq!(rows.len(), 6144);
         let mut by_id = vec![Vec::new(); 4096];
         for row in rows {
-            let Some(Value::Integer(id)) = row.get("lhs") else {
+            let Some(Value::BigInt(id)) = row.get("lhs") else {
                 panic!("missing left id");
             };
             by_id[*id as usize].push(row.get("rhs").unwrap().clone());
@@ -821,7 +821,7 @@ mod radix_tests {
             if id % 2 == 0 {
                 assert_eq!(values, [Value::Null]);
             } else {
-                assert_eq!(values, [Value::Integer(20), Value::Integer(10)]);
+                assert_eq!(values, [Value::BigInt(20), Value::BigInt(10)]);
             }
         }
     }
