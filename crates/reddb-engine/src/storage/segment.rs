@@ -2838,8 +2838,43 @@ impl UnifiedSegment for GrowingSegment {
             return Err(SegmentError::NotWritable);
         }
 
-        if self.entities.contains_key(&entity.id) {
-            return Err(SegmentError::AlreadyExists(entity.id));
+        let id = entity.id;
+        let was_deleted = self.deleted.contains_key(&id);
+        if !was_deleted && self.entities.contains_key(&id) {
+            return Err(SegmentError::AlreadyExists(id));
+        }
+
+        // If `id` occupies a flat-mode slot, distinguish a live duplicate from
+        // a previously tombstoned slot being re-inserted (e.g. range snapshot
+        // restore or replication catch-up after local eviction).
+        if self.use_flat && id.raw() >= self.base_entity_id {
+            let idx = (id.raw() - self.base_entity_id) as usize;
+            if idx < self.flat_entities.len() && self.flat_entities[idx].id == id {
+                if !was_deleted {
+                    return Err(SegmentError::AlreadyExists(id));
+                }
+                self.deleted.remove(&id);
+                self.invalidate_unique_key_lookup();
+                self.mark_checkpoint_entity_dirty(id);
+                entity.sequence_id = self.next_sequence();
+                let old_size = Self::estimate_entity_size(&self.flat_entities[idx]);
+                let new_size = Self::estimate_entity_size(&entity);
+                self.dead_entity_bytes = self.dead_entity_bytes.saturating_sub(old_size as u64);
+                self.dead_resident_count = self.dead_resident_count.saturating_sub(1);
+                self.replace_entity_memory(old_size, new_size);
+                self.index_entity(&entity, false);
+                self.update_col_zones_from_entity(&entity);
+                self.flat_entities[idx] = entity;
+                self.publish_count();
+                self.last_write_at = current_unix_secs();
+                return Ok(id);
+            }
+        }
+
+        if was_deleted {
+            self.deleted.remove(&id);
+            self.invalidate_unique_key_lookup();
+            self.mark_checkpoint_entity_dirty(id);
         }
 
         // Assign sequence ID
@@ -2863,7 +2898,6 @@ impl UnifiedSegment for GrowingSegment {
         self.update_col_zones_from_entity(&entity);
 
         // Store
-        let id = entity.id;
         if append_flat {
             self.reserve_flat_entities(1);
             self.flat_entities.push(entity);
@@ -4118,5 +4152,58 @@ mod tests {
 
         let hit = Value::Integer(1000);
         assert!(!segment.can_skip_zone_preds(&[("age", ZoneColPred::Eq(&hit))]));
+    }
+
+    #[test]
+    fn reinsert_same_entity_id_after_delete_clears_tombstone_in_hashmap_and_flat_modes() {
+        // 1. HashMap mode: delete -> re-insert -> delete -> re-insert must stay visible & countable.
+        let mut hm = GrowingSegment::new(1, "events");
+        hm.insert(keyed_row(100, "v1", 1, 0)).unwrap();
+        assert_eq!(hm.entity_count(), 1);
+        assert!(hm.delete(EntityId::new(100)).unwrap());
+        assert_eq!(hm.entity_count(), 0);
+        assert!(hm.get(EntityId::new(100)).is_none());
+
+        hm.insert(keyed_row(100, "v2", 2, 0)).unwrap();
+        assert_eq!(hm.entity_count(), 1);
+        assert!(hm.get(EntityId::new(100)).is_some());
+        assert!(matches!(
+            hm.insert(keyed_row(100, "dup", 3, 0)),
+            Err(SegmentError::AlreadyExists(id)) if id == EntityId::new(100)
+        ));
+        assert!(hm.delete(EntityId::new(100)).unwrap());
+        hm.insert(keyed_row(100, "v3", 4, 0)).unwrap();
+        assert_eq!(hm.entity_count(), 1);
+        assert!(hm.get(EntityId::new(100)).is_some());
+
+        // 2. Flat mode (activated by bulk_insert): tombstoned flat slot must
+        //    re-accept the same EntityId cleanly in place with exact count & scan!
+        let mut flat = GrowingSegment::new(2, "events");
+        flat.bulk_insert(vec![
+            keyed_row(50, "a", 1, 0),
+            keyed_row(51, "b", 2, 0),
+            keyed_row(52, "c", 3, 0),
+        ])
+        .unwrap();
+        assert_eq!(flat.entity_count(), 3);
+        let deleted = flat.delete_batch(&[EntityId::new(51)]).unwrap();
+        assert_eq!(deleted, vec![EntityId::new(51)]);
+        assert_eq!(flat.entity_count(), 2);
+        assert!(flat.get(EntityId::new(51)).is_none());
+
+        flat.insert(keyed_row(51, "b_restored", 2, 0)).unwrap();
+        assert_eq!(flat.entity_count(), 3);
+        assert!(flat.get(EntityId::new(51)).is_some());
+        let mut scanned = 0usize;
+        flat.for_each_fast(|_| {
+            scanned += 1;
+            true
+        });
+        assert_eq!(scanned, 3);
+        // Live duplicate in flat mode must still reject with AlreadyExists.
+        assert!(matches!(
+            flat.insert(keyed_row(51, "dup", 2, 0)),
+            Err(SegmentError::AlreadyExists(id)) if id == EntityId::new(51)
+        ));
     }
 }

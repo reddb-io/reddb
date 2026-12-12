@@ -63,6 +63,31 @@ impl ChangeOperation {
     pub fn is_catalog_create(self) -> bool {
         matches!(self, Self::CreateKv | Self::CreateTenantTable)
     }
+
+    pub fn to_wire_byte(self) -> u8 {
+        match self {
+            Self::Insert => 1,
+            Self::Update => 2,
+            Self::Delete => 3,
+            Self::Refresh => 4,
+            Self::Transaction => 5,
+            Self::CreateKv => 6,
+            Self::CreateTenantTable => 7,
+        }
+    }
+
+    pub fn from_wire_byte(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::Insert),
+            2 => Some(Self::Update),
+            3 => Some(Self::Delete),
+            4 => Some(Self::Refresh),
+            5 => Some(Self::Transaction),
+            6 => Some(Self::CreateKv),
+            7 => Some(Self::CreateTenantTable),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -302,6 +327,429 @@ impl ChangeRecord {
             ownership_epoch: value.get("ownership_epoch").and_then(JsonValue::as_u64),
         })
     }
+
+    /// Encode this record into a compact little-endian binary frame (no JSON
+    /// formatting, no hex expansion of `entity_bytes`).
+    pub fn encode_binary_into(&self, out: &mut Vec<u8>) {
+        let mut flags: u16 = 0;
+        if self.entity_bytes.is_some() {
+            flags |= BIN_FLAG_ENTITY_BYTES;
+        }
+        if self.metadata.is_some() {
+            flags |= BIN_FLAG_METADATA;
+        }
+        if self.publication.is_some() {
+            flags |= BIN_FLAG_PUBLICATION;
+        }
+        if self.old_key.is_some() {
+            flags |= BIN_FLAG_OLD_KEY;
+        }
+        if self.refresh_records.is_some() {
+            flags |= BIN_FLAG_REFRESH_RECORDS;
+        }
+        if self.range_id.is_some() {
+            flags |= BIN_FLAG_RANGE_ID;
+        }
+        if self.ownership_epoch.is_some() {
+            flags |= BIN_FLAG_OWNERSHIP_EPOCH;
+        }
+        let kind_norm = public_item_kind(&self.entity_kind);
+        if kind_norm != "row" {
+            flags |= BIN_FLAG_CUSTOM_KIND;
+        }
+
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.push(self.operation.to_wire_byte());
+        out.extend_from_slice(&self.term.to_le_bytes());
+        out.extend_from_slice(&self.lsn.to_le_bytes());
+        out.extend_from_slice(&self.timestamp.to_le_bytes());
+        out.extend_from_slice(&self.entity_id.to_le_bytes());
+        put_len_bytes(out, self.collection.as_bytes());
+        if (flags & BIN_FLAG_CUSTOM_KIND) != 0 {
+            put_len_bytes(out, kind_norm.as_bytes());
+        }
+        if let Some(range_id) = self.range_id {
+            out.extend_from_slice(&range_id.to_le_bytes());
+        }
+        if let Some(epoch) = self.ownership_epoch {
+            out.extend_from_slice(&epoch.to_le_bytes());
+        }
+        if let Some(bytes) = &self.entity_bytes {
+            put_len_bytes(out, bytes);
+        }
+        if let Some(metadata) = &self.metadata {
+            let meta_bytes = serde_json::to_vec(metadata).unwrap_or_else(|_| b"null".to_vec());
+            put_len_bytes(out, &meta_bytes);
+        }
+        if let Some(rel) = &self.publication {
+            out.extend_from_slice(&(rel.names.len() as u32).to_le_bytes());
+            for name in &rel.names {
+                put_len_bytes(out, name.as_bytes());
+            }
+            out.extend_from_slice(&(rel.columns.len() as u32).to_le_bytes());
+            for (col_name, oid, in_replica_id) in &rel.columns {
+                put_len_bytes(out, col_name.as_bytes());
+                out.extend_from_slice(&oid.to_le_bytes());
+                out.push(u8::from(*in_replica_id));
+            }
+        }
+        if let Some(old_key) = &self.old_key {
+            out.extend_from_slice(&(old_key.len() as u32).to_le_bytes());
+            for (k, v) in old_key {
+                put_len_bytes(out, k.as_bytes());
+                put_len_bytes(out, v.as_bytes());
+            }
+        }
+        if let Some(records) = &self.refresh_records {
+            out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+            for rec in records {
+                put_len_bytes(out, rec);
+            }
+        }
+    }
+
+    pub fn encode_binary(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(
+            64 + self.collection.len() + self.entity_bytes.as_ref().map_or(0, Vec::len),
+        );
+        self.encode_binary_into(&mut buf);
+        buf
+    }
+
+    pub fn decode_binary_from(cursor: &mut &[u8]) -> Result<Self, String> {
+        let flags = take_u16(cursor)?;
+        if (flags & !BIN_FLAG_KNOWN_MASK) != 0 {
+            return Err(format!("unknown ChangeRecord binary flags 0x{flags:04x}"));
+        }
+        let op_byte = take_u8(cursor)?;
+        let operation = ChangeOperation::from_wire_byte(op_byte)
+            .ok_or_else(|| format!("invalid ChangeRecord binary operation byte {op_byte}"))?;
+        let term = take_u64(cursor)?;
+        let lsn = take_u64(cursor)?;
+        let timestamp = take_u64(cursor)?;
+        let entity_id = take_u64(cursor)?;
+        let collection = take_string(cursor)?;
+        let entity_kind = if (flags & BIN_FLAG_CUSTOM_KIND) != 0 {
+            take_string(cursor)?
+        } else {
+            "row".to_string()
+        };
+        let range_id = if (flags & BIN_FLAG_RANGE_ID) != 0 {
+            Some(take_u64(cursor)?)
+        } else {
+            None
+        };
+        let ownership_epoch = if (flags & BIN_FLAG_OWNERSHIP_EPOCH) != 0 {
+            Some(take_u64(cursor)?)
+        } else {
+            None
+        };
+        let entity_bytes = if (flags & BIN_FLAG_ENTITY_BYTES) != 0 {
+            Some(take_len_bytes(cursor)?.to_vec())
+        } else {
+            None
+        };
+        let metadata = if (flags & BIN_FLAG_METADATA) != 0 {
+            let meta_raw = take_len_bytes(cursor)?;
+            let parsed: JsonValue = serde_json::from_slice(meta_raw)
+                .map_err(|err| format!("invalid binary ChangeRecord metadata JSON: {err}"))?;
+            Some(parsed)
+        } else {
+            None
+        };
+        let publication = if (flags & BIN_FLAG_PUBLICATION) != 0 {
+            let name_count = take_u32(cursor)? as usize;
+            if name_count > MAX_BINARY_COLLECTION_ITEMS {
+                return Err(format!("publication names count {name_count} exceeds limit"));
+            }
+            let mut names = Vec::with_capacity(name_count);
+            for _ in 0..name_count {
+                names.push(take_string(cursor)?);
+            }
+            let col_count = take_u32(cursor)? as usize;
+            if col_count > MAX_BINARY_COLLECTION_ITEMS {
+                return Err(format!("publication columns count {col_count} exceeds limit"));
+            }
+            let mut columns = Vec::with_capacity(col_count);
+            for _ in 0..col_count {
+                let col_name = take_string(cursor)?;
+                let oid = take_u32(cursor)?;
+                let in_replica_id = take_u8(cursor)? != 0;
+                columns.push((col_name, oid, in_replica_id));
+            }
+            Some(PublishedRelation { names, columns })
+        } else {
+            None
+        };
+        let old_key = if (flags & BIN_FLAG_OLD_KEY) != 0 {
+            let key_count = take_u32(cursor)? as usize;
+            if key_count > MAX_BINARY_COLLECTION_ITEMS {
+                return Err(format!("old_key count {key_count} exceeds limit"));
+            }
+            let mut pairs = Vec::with_capacity(key_count);
+            for _ in 0..key_count {
+                let k = take_string(cursor)?;
+                let v = take_string(cursor)?;
+                pairs.push((k, v));
+            }
+            Some(pairs)
+        } else {
+            None
+        };
+        let refresh_records = if (flags & BIN_FLAG_REFRESH_RECORDS) != 0 {
+            let rec_count = take_u32(cursor)? as usize;
+            if rec_count > MAX_BINARY_BATCH_RECORDS {
+                return Err(format!("refresh_records count {rec_count} exceeds limit"));
+            }
+            let mut recs = Vec::with_capacity(rec_count);
+            for _ in 0..rec_count {
+                recs.push(take_len_bytes(cursor)?.to_vec());
+            }
+            Some(recs)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            term,
+            lsn,
+            timestamp,
+            operation,
+            collection,
+            entity_id,
+            entity_kind,
+            entity_bytes,
+            metadata,
+            old_key,
+            publication,
+            refresh_records,
+            range_id,
+            ownership_epoch,
+        })
+    }
+
+    pub fn decode_binary(bytes: &[u8]) -> Result<Self, String> {
+        let mut cursor = bytes;
+        let rec = Self::decode_binary_from(&mut cursor)?;
+        if !cursor.is_empty() {
+            return Err(format!(
+                "trailing {} bytes after binary ChangeRecord",
+                cursor.len()
+            ));
+        }
+        Ok(rec)
+    }
+}
+
+pub const CHANGE_BATCH_MAGIC: [u8; 4] = *b"RDCB";
+pub const CHANGE_BATCH_VERSION: u8 = 1;
+pub const CHANGE_BATCH_CODEC_RAW: u8 = 0;
+pub const CHANGE_BATCH_CODEC_ZSTD: u8 = 1;
+/// Default raw byte threshold above which binary replication batches try fast
+/// zstd level-1 compression. Small OLTP writes stay uncompressed (zero CPU).
+pub const DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD: usize = 4_096;
+
+const MAX_BINARY_BATCH_RECORDS: usize = 1_000_000;
+const MAX_BINARY_COLLECTION_ITEMS: usize = 65_536;
+const MAX_BINARY_UNCOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+
+const BIN_FLAG_ENTITY_BYTES: u16 = 1 << 0;
+const BIN_FLAG_METADATA: u16 = 1 << 1;
+const BIN_FLAG_PUBLICATION: u16 = 1 << 2;
+const BIN_FLAG_OLD_KEY: u16 = 1 << 3;
+const BIN_FLAG_REFRESH_RECORDS: u16 = 1 << 4;
+const BIN_FLAG_RANGE_ID: u16 = 1 << 5;
+const BIN_FLAG_OWNERSHIP_EPOCH: u16 = 1 << 6;
+const BIN_FLAG_CUSTOM_KIND: u16 = 1 << 7;
+const BIN_FLAG_KNOWN_MASK: u16 = 0x00ff;
+
+fn put_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn take_u8(cursor: &mut &[u8]) -> Result<u8, String> {
+    if cursor.is_empty() {
+        return Err("unexpected EOF reading u8".to_string());
+    }
+    let val = cursor[0];
+    *cursor = &cursor[1..];
+    Ok(val)
+}
+
+fn take_u16(cursor: &mut &[u8]) -> Result<u16, String> {
+    if cursor.len() < 2 {
+        return Err("unexpected EOF reading u16".to_string());
+    }
+    let val = u16::from_le_bytes([cursor[0], cursor[1]]);
+    *cursor = &cursor[2..];
+    Ok(val)
+}
+
+fn take_u32(cursor: &mut &[u8]) -> Result<u32, String> {
+    if cursor.len() < 4 {
+        return Err("unexpected EOF reading u32".to_string());
+    }
+    let val = u32::from_le_bytes([cursor[0], cursor[1], cursor[2], cursor[3]]);
+    *cursor = &cursor[4..];
+    Ok(val)
+}
+
+fn take_u64(cursor: &mut &[u8]) -> Result<u64, String> {
+    if cursor.len() < 8 {
+        return Err("unexpected EOF reading u64".to_string());
+    }
+    let val = u64::from_le_bytes([
+        cursor[0], cursor[1], cursor[2], cursor[3], cursor[4], cursor[5], cursor[6], cursor[7],
+    ]);
+    *cursor = &cursor[8..];
+    Ok(val)
+}
+
+fn take_len_bytes<'a>(cursor: &mut &'a [u8]) -> Result<&'a [u8], String> {
+    let len = take_u32(cursor)? as usize;
+    if len > cursor.len() {
+        return Err(format!(
+            "binary ChangeRecord length {len} exceeds remaining {} bytes",
+            cursor.len()
+        ));
+    }
+    let (head, rest) = cursor.split_at(len);
+    *cursor = rest;
+    Ok(head)
+}
+
+fn take_string(cursor: &mut &[u8]) -> Result<String, String> {
+    let raw = take_len_bytes(cursor)?;
+    std::str::from_utf8(raw)
+        .map(ToOwned::to_owned)
+        .map_err(|err| format!("invalid UTF-8 in binary ChangeRecord: {err}"))
+}
+
+/// Encode a slice of `ChangeRecord`s into raw concatenated binary fragments
+/// (without the outer `RDCB` batch header) so coalescing mirror shippers can
+/// encode ONCE for all `RF - 1` replicas and concatenate queued fragments in
+/// O(memcpy) without re-encoding.
+pub fn encode_change_record_fragments(records: &[ChangeRecord]) -> Vec<u8> {
+    let est_bytes: usize = records
+        .iter()
+        .map(|r| 64 + r.collection.len() + r.entity_bytes.as_ref().map_or(0, Vec::len))
+        .sum();
+    let mut out = Vec::with_capacity(est_bytes);
+    for rec in records {
+        rec.encode_binary_into(&mut out);
+    }
+    out
+}
+
+/// Frame one or more raw binary record fragments into a single `RDCB` binary
+/// wire batch, opportunistically applying fast zstd level-1 compression when
+/// total payload >= `compress_threshold` and compression saves >= 15%.
+pub fn frame_change_record_fragments(
+    record_count: u32,
+    raw_fragments: &[&[u8]],
+    compress_threshold: usize,
+) -> Vec<u8> {
+    let raw_len: usize = raw_fragments.iter().map(|f| f.len()).sum();
+    if raw_len >= compress_threshold && raw_len <= MAX_BINARY_UNCOMPRESSED_BYTES {
+        let mut raw = Vec::with_capacity(raw_len);
+        for frag in raw_fragments {
+            raw.extend_from_slice(frag);
+        }
+        if let Ok(compressed) = zstd::bulk::compress(&raw, 1) {
+            if compressed.len() + 4 < raw_len - (raw_len / 7) {
+                let mut out = Vec::with_capacity(14 + compressed.len());
+                out.extend_from_slice(&CHANGE_BATCH_MAGIC);
+                out.push(CHANGE_BATCH_VERSION);
+                out.push(CHANGE_BATCH_CODEC_ZSTD);
+                out.extend_from_slice(&record_count.to_le_bytes());
+                out.extend_from_slice(&(raw_len as u32).to_le_bytes());
+                out.extend_from_slice(&compressed);
+                return out;
+            }
+        }
+        let mut out = Vec::with_capacity(10 + raw.len());
+        out.extend_from_slice(&CHANGE_BATCH_MAGIC);
+        out.push(CHANGE_BATCH_VERSION);
+        out.push(CHANGE_BATCH_CODEC_RAW);
+        out.extend_from_slice(&record_count.to_le_bytes());
+        out.extend_from_slice(&raw);
+        return out;
+    }
+
+    let mut out = Vec::with_capacity(10 + raw_len);
+    out.extend_from_slice(&CHANGE_BATCH_MAGIC);
+    out.push(CHANGE_BATCH_VERSION);
+    out.push(CHANGE_BATCH_CODEC_RAW);
+    out.extend_from_slice(&record_count.to_le_bytes());
+    for frag in raw_fragments {
+        out.extend_from_slice(frag);
+    }
+    out
+}
+
+/// Encode a slice of `ChangeRecord`s into a framed `RDCB` binary batch.
+pub fn encode_change_batch_binary(records: &[ChangeRecord]) -> Vec<u8> {
+    let fragments = encode_change_record_fragments(records);
+    frame_change_record_fragments(
+        records.len() as u32,
+        &[fragments.as_slice()],
+        DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
+    )
+}
+
+/// Decode a framed `RDCB` binary batch back into `ChangeRecord`s.
+pub fn decode_change_batch_binary(bytes: &[u8]) -> Result<Vec<ChangeRecord>, String> {
+    if bytes.len() < 10 {
+        return Err("binary ChangeRecord batch shorter than 10-byte header".to_string());
+    }
+    if bytes[0..4] != CHANGE_BATCH_MAGIC {
+        return Err("invalid binary ChangeRecord batch magic".to_string());
+    }
+    let version = bytes[4];
+    if version != CHANGE_BATCH_VERSION {
+        return Err(format!("unsupported binary ChangeRecord batch version {version}"));
+    }
+    let codec = bytes[5];
+    let count = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
+    if count > MAX_BINARY_BATCH_RECORDS {
+        return Err(format!(
+            "binary ChangeRecord batch count {count} exceeds limit {MAX_BINARY_BATCH_RECORDS}"
+        ));
+    }
+
+    let owned_uncompressed: Vec<u8>;
+    let mut cursor: &[u8] = match codec {
+        CHANGE_BATCH_CODEC_RAW => &bytes[10..],
+        CHANGE_BATCH_CODEC_ZSTD => {
+            if bytes.len() < 14 {
+                return Err("compressed ChangeRecord batch missing uncompressed length".to_string());
+            }
+            let expected_len =
+                u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+            if expected_len > MAX_BINARY_UNCOMPRESSED_BYTES {
+                return Err(format!(
+                    "compressed ChangeRecord batch claims {expected_len} bytes (> {MAX_BINARY_UNCOMPRESSED_BYTES})"
+                ));
+            }
+            owned_uncompressed = zstd::bulk::decompress(&bytes[14..], expected_len)
+                .map_err(|err| format!("zstd decompress ChangeRecord batch: {err}"))?;
+            owned_uncompressed.as_slice()
+        }
+        other => return Err(format!("unsupported ChangeRecord batch codec {other}")),
+    };
+
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(ChangeRecord::decode_binary_from(&mut cursor)?);
+    }
+    if !cursor.is_empty() {
+        return Err(format!(
+            "trailing {} bytes after decoding {count} binary ChangeRecords",
+            cursor.len()
+        ));
+    }
+    Ok(out)
 }
 
 /// Issue #991 — the range-authority watermark a replica or recovery target
@@ -584,5 +1032,111 @@ mod tests {
 
         assert_eq!(decoded.term, DEFAULT_REPLICATION_TERM);
         assert_eq!(decoded.lsn, 9);
+    }
+
+    #[test]
+    fn binary_codec_round_trips_all_fields_and_compressed_batches() {
+        let full = ChangeRecord {
+            term: 7,
+            lsn: 42,
+            timestamp: 1_700_000_000_000,
+            operation: ChangeOperation::Update,
+            collection: "metrics_prod".to_string(),
+            entity_id: 0x0002_0000_0000_0099,
+            entity_kind: "document".to_string(),
+            entity_bytes: Some(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]),
+            metadata: Some(serde_json::json!({"tenant": "acme", "ttl": 3600})),
+            publication: Some(PublishedRelation {
+                names: vec!["pub_a".to_string()],
+                columns: vec![("id".to_string(), 23, true), ("cpu".to_string(), 701, false)],
+            }),
+            old_key: Some(vec![("id".to_string(), "42".to_string())]),
+            refresh_records: Some(vec![vec![1, 2, 3], vec![4, 5]]),
+            range_id: Some(9),
+            ownership_epoch: Some(3),
+        };
+        let single_raw = full.encode_binary();
+        let single_dec = ChangeRecord::decode_binary(&single_raw).expect("decode full binary");
+        assert_eq!(single_dec.term, full.term);
+        assert_eq!(single_dec.lsn, full.lsn);
+        assert_eq!(single_dec.timestamp, full.timestamp);
+        assert_eq!(single_dec.operation, full.operation);
+        assert_eq!(single_dec.collection, full.collection);
+        assert_eq!(single_dec.entity_id, full.entity_id);
+        assert_eq!(single_dec.entity_kind, full.entity_kind);
+        assert_eq!(single_dec.entity_bytes, full.entity_bytes);
+        assert_eq!(single_dec.metadata, full.metadata);
+        assert_eq!(single_dec.old_key, full.old_key);
+        assert_eq!(single_dec.refresh_records, full.refresh_records);
+        assert_eq!(single_dec.range_id, full.range_id);
+        assert_eq!(single_dec.ownership_epoch, full.ownership_epoch);
+        let pub_dec = single_dec.publication.expect("publication preserved");
+        assert_eq!(pub_dec.names, vec!["pub_a".to_string()]);
+        assert_eq!(pub_dec.columns.len(), 2);
+
+        // Coalesced multi-fragment batch > 4 KiB triggers zstd compression and
+        // shrinks dramatically compared to JSON hex encoding.
+        let mut batch_a = Vec::new();
+        let mut batch_b = Vec::new();
+        for i in 0..100u64 {
+            let rec = ChangeRecord {
+                term: 2,
+                lsn: i + 1,
+                timestamp: 1_700_000_000_000 + i,
+                operation: ChangeOperation::Insert,
+                collection: "cluster_metrics".to_string(),
+                entity_id: 1000 + i,
+                entity_kind: "row".to_string(),
+                entity_bytes: Some(vec![b'x'; 96]),
+                metadata: None,
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+                range_id: Some(4),
+                ownership_epoch: Some(1),
+            };
+            if i < 50 {
+                batch_a.push(rec);
+            } else {
+                batch_b.push(rec);
+            }
+        }
+        let frag_a = encode_change_record_fragments(&batch_a);
+        let frag_b = encode_change_record_fragments(&batch_b);
+        let framed = frame_change_record_fragments(
+            100,
+            &[frag_a.as_slice(), frag_b.as_slice()],
+            DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
+        );
+        assert_eq!(framed[5], CHANGE_BATCH_CODEC_ZSTD, "repetitive telemetry batch must compress");
+        let json_size: usize = batch_a
+            .iter()
+            .chain(batch_b.iter())
+            .map(|r| r.encode().len())
+            .sum();
+        assert!(
+            framed.len() * 4 < json_size,
+            "compressed binary batch ({}) should be >4x smaller than JSON ({})",
+            framed.len(),
+            json_size
+        );
+        let decoded = decode_change_batch_binary(&framed).expect("decode compressed batch");
+        assert_eq!(decoded.len(), 100);
+        assert_eq!(decoded[0].lsn, 1);
+        assert_eq!(decoded[99].lsn, 100);
+        assert_eq!(decoded[99].entity_kind, "row");
+        assert_eq!(decoded[99].entity_bytes.as_deref(), Some(&[b'x'; 96][..]));
+    }
+
+    #[test]
+    fn binary_codec_rejects_corrupt_and_truncated_frames() {
+        assert!(decode_change_batch_binary(b"short").is_err());
+        assert!(decode_change_batch_binary(b"BADM\x01\x00\x00\x00\x00\x00").is_err());
+        assert!(decode_change_batch_binary(b"RDCB\x99\x00\x00\x00\x00\x00").is_err());
+        assert!(decode_change_batch_binary(b"RDCB\x01\x09\x00\x00\x00\x00").is_err());
+        // Claims 1 record with 0 payload bytes.
+        assert!(decode_change_batch_binary(b"RDCB\x01\x00\x01\x00\x00\x00").is_err());
+        // Valid 0-record batch with trailing garbage rejected.
+        assert!(decode_change_batch_binary(b"RDCB\x01\x00\x00\x00\x00\x00\xff").is_err());
     }
 }

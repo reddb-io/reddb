@@ -23,13 +23,14 @@ use reddb_file::{
 };
 use reddb_grpc_proto::supervisor::red_db_supervisor_client::RedDbSupervisorClient;
 use reddb_grpc_proto::supervisor::{
-    ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
-    ClusterForwardReply, ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest,
-    ClusterTopologyReply, ClusterTopologyRequest, SupervisorControlPlaneEntry,
-    SupervisorControlPlaneProposal, SupervisorControlPlaneReply, SupervisorHeartbeatReply,
-    SupervisorHeartbeatRequest, SupervisorSignalFrame, SupervisorSignalMessage,
-    SupervisorSignalReply, SupervisorStatusReply, SupervisorSwitchoverReply,
-    SupervisorSwitchoverRequest, SupervisorVoteReply, SupervisorVoteRequest,
+    ClusterBackfillRangeReply, ClusterBackfillRangeRequest, ClusterBulkForwardReply,
+    ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest, ClusterForwardReply,
+    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterTopologyReply,
+    ClusterTopologyRequest, SupervisorControlPlaneEntry, SupervisorControlPlaneProposal,
+    SupervisorControlPlaneReply, SupervisorHeartbeatReply, SupervisorHeartbeatRequest,
+    SupervisorSignalFrame, SupervisorSignalMessage, SupervisorSignalReply, SupervisorStatusReply,
+    SupervisorSwitchoverReply, SupervisorSwitchoverRequest, SupervisorVoteReply,
+    SupervisorVoteRequest,
 };
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
@@ -1636,6 +1637,12 @@ impl SupervisorNode {
         if let Some(handle) = self.loop_handle.lock().take() {
             handle.abort();
         }
+        if let Some(coord) = self.cluster_coordinator() {
+            coord.clear_mirror_shippers();
+        }
+        if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
+            runtime.detach_cluster_coordinator();
+        }
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -1691,6 +1698,10 @@ impl SupervisorNode {
                             for dead_id in dead_peers {
                                 let _ = coord.failover_unreachable_member(&dead_id).await;
                             }
+                            let coord_heal = Arc::clone(&coord);
+                            tokio::spawn(async move {
+                                coord_heal.reconcile_cluster_health().await;
+                            });
                         }
                     }
                 } else {
@@ -1847,61 +1858,37 @@ impl SupervisorNode {
         };
 
         let peers = self.remote_peers();
-        // Raft §5.6: a single dead or slow peer must never stall heartbeats
-        // to healthy peers longer than half the election timeout.
-        let max_hb_timeout_ms = (self.config.election_timeout_base_ms / 2).clamp(80, 500);
-        let rpc_timeout = Duration::from_millis(
-            (self.config.heartbeat_interval_ms * 3).clamp(80, max_hb_timeout_ms),
-        );
+        // Raft §5.6: a single dead or slow peer must never stall leader lease
+        // renewal past `quorum_grace`, YET a restarting or cross-AZ peer doing
+        // a cold TCP+HTTP/2 handshake + control-log fsync must be allowed up to
+        // `peer_rpc_timeout` to complete in the background instead of being
+        // aborted at 40ms forever!
+        let peer_rpc_timeout =
+            Duration::from_millis((self.config.election_timeout_base_ms * 2).clamp(300, 1500));
         let quorum_grace = Duration::from_millis(self.config.heartbeat_interval_ms.clamp(25, 100));
-        let mut set = JoinSet::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let spawned = peers.len();
         for peer in peers {
             let node = Arc::clone(self);
             let req = request.clone();
-            set.spawn(async move {
-                let res = node.send_heartbeat_rpc(&peer.addr, req, rpc_timeout).await;
-                (peer, res)
-            });
-        }
-
-        let needed = quorum_threshold(&self.voting_members());
-        let mut acks = 1usize; // self
-        let mut reachable = 0u32;
-        let mut higher_term: Option<(u64, String)> = None;
-        let mut lease_renewed_early = false;
-        let mut post_quorum_deadline: Option<Instant> = None;
-
-        loop {
-            let joined = if let Some(deadline) = post_quorum_deadline {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    set.abort_all();
-                    break;
-                }
-                match tokio::time::timeout(rem, set.join_next()).await {
-                    Ok(Some(item)) => item,
-                    Ok(None) => break,
-                    Err(_) => {
-                        set.abort_all();
-                        break;
-                    }
-                }
-            } else {
-                match set.join_next().await {
-                    Some(item) => item,
-                    None => break,
-                }
-            };
-            if let Ok((peer, Ok(reply))) = joined {
-                reachable += 1;
-                {
-                    let mut tracker = self.tracker.lock();
+            let tx_peer = tx.clone();
+            tokio::spawn(async move {
+                let res = node
+                    .send_heartbeat_rpc(&peer.addr, req, peer_rpc_timeout)
+                    .await;
+                if let Ok(ref reply) = res {
+                    // Always record liveness and range watermarks even if
+                    // `broadcast_heartbeat_once` already returned after quorum_grace!
+                    let mut tracker = node.tracker.lock();
                     let responder_id = if reply.peer_id.is_empty() {
                         peer.id.clone()
                     } else {
                         reply.peer_id.clone()
                     };
                     tracker.peer_last_seen.insert(responder_id.clone(), Instant::now());
+                    tracker
+                        .peer_range_watermarks
+                        .retain(|(pid, _, _), _| pid != &responder_id);
                     for wm in &reply.peer_range_watermarks {
                         tracker.peer_range_watermarks.insert(
                             (responder_id.clone(), wm.collection.clone(), wm.range_id),
@@ -1909,6 +1896,38 @@ impl SupervisorNode {
                         );
                     }
                 }
+                let _ = tx_peer.send((peer, res));
+            });
+        }
+        drop(tx);
+
+        let needed = quorum_threshold(&self.voting_members());
+        let mut acks = 1usize; // self
+        let mut reachable = 0u32;
+        let mut higher_term: Option<(u64, String)> = None;
+        let mut lease_renewed_early = false;
+        let mut post_quorum_deadline: Option<Instant> = None;
+        let mut completed = 0usize;
+        let round_deadline = Instant::now() + peer_rpc_timeout;
+
+        while completed < spawned {
+            let wait_until = match post_quorum_deadline {
+                Some(d) => d.min(round_deadline),
+                None => round_deadline,
+            };
+            let rem = wait_until.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                // Leave slower/restarting peer tasks running detached so they
+                // finish their TCP+HTTP/2 handshake & update `peer_last_seen`.
+                break;
+            }
+            let received = match tokio::time::timeout(rem, rx.recv()).await {
+                Ok(Some(item)) => item,
+                Ok(None) | Err(_) => break,
+            };
+            completed += 1;
+            if let (_peer, Ok(reply)) = received {
+                reachable += 1;
                 if reply.accepted {
                     acks += 1;
                     // Renew the primary/cluster lease the instant majority acks
@@ -2211,6 +2230,29 @@ impl SupervisorNode {
             Err(_) => {
                 self.evict_peer_channel(addr);
                 Err("replicate_range_ddl timeout".to_string())
+            }
+        }
+    }
+
+    pub async fn send_backfill_range_rpc(
+        &self,
+        addr: &str,
+        req: ClusterBackfillRangeRequest,
+        timeout: Duration,
+    ) -> Result<ClusterBackfillRangeReply, String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let mut client = RedDbSupervisorClient::new(channel);
+        match tokio::time::timeout(timeout, client.backfill_range(self.decorate_outbound(req)))
+            .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) => {
+                self.evict_peer_channel(addr);
+                Err(err.to_string())
+            }
+            Err(_) => {
+                self.evict_peer_channel(addr);
+                Err("backfill_range timeout".to_string())
             }
         }
     }

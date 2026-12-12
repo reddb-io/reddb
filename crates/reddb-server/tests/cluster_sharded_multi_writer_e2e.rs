@@ -724,6 +724,7 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
             ownership_epoch: 1,
             owner_id: "node-2".into(),
             change_records_json: vec![stale_record.encode()],
+            ..Default::default()
         })
         .await
         .expect("replicate_range_batch rpc")
@@ -1973,5 +1974,780 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
 
     for n in nodes {
         n.kill();
+    }
+}
+
+/// Phase F Pillar 3: Distributed two-phase partial-state metrics aggregations
+/// (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `ORDER BY`, `LIMIT`,
+/// `OFFSET`) over a 2D Space×Time Hypertable with RF=3 hot-mirrors.
+/// Proves zero mirror double-counting and exact weighted `AVG = SUM(sums)/SUM(counts)`
+/// (not naive average-of-averages!) across hosts with skewed point counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
+
+    const HOUR_NS: i64 = 3_600_000_000_000;
+    let h0: i64 = 1_700_000_000_000_000_000 - (1_700_000_000_000_000_000 % HOUR_NS);
+    let h1: i64 = h0 + HOUR_NS;
+    let h2: i64 = h1 + HOUR_NS;
+    let h3: i64 = h2 + HOUR_NS;
+
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt0,
+            "CREATE HYPERTABLE customer_metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' PARTITION BY HASH (db_id)",
+        )
+        .expect("create 2D customer_metrics hypertable");
+    })
+    .await
+    .expect("join create");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if nodes
+            .iter()
+            .all(|n| n.coordinator.catalog_snapshot().range_count() >= 6)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Insert 10 customer databases with skewed point counts (db-0 has 1 pt/hr,
+    // db-9 has 10 pts/hr => total = 55 pts/hr × 3 hours = 165 pts!) so any
+    // naive average-of-averages or mirror double-count fails immediately.
+    let mut expected_h1_cnt = 0i64;
+    let mut expected_h1_reqs = 0i64;
+    let mut expected_h1_cpu_sum = 0.0f64;
+    let mut expected_h1_cpu_min = f64::INFINITY;
+    let mut expected_h1_cpu_max = f64::NEG_INFINITY;
+
+    let mut per_db: std::collections::BTreeMap<String, (i64, i64, f64, f64, f64)> =
+        std::collections::BTreeMap::new();
+
+    for hour_idx in 0..3i64 {
+        let base_ts = h0 + hour_idx * 3_600_000_000_000;
+        let mut rows = Vec::new();
+        for db_idx in 0..10i64 {
+            let db_id = format!("db-{db_idx:02}");
+            let pts_for_db = db_idx + 1;
+            for p in 0..pts_for_db {
+                let ts = base_ts + (db_idx * 100 + p + 1) * 1_000_000_000;
+                let cpu = 10.0 + (db_idx as f64) * 7.5 + (hour_idx as f64) * 2.0 + (p as f64) * 0.5;
+                let reqs = (db_idx + 1) * 100 + hour_idx * 10 + p;
+                rows.push((ts, db_id.clone(), cpu, reqs));
+                if hour_idx == 1 {
+                    expected_h1_cnt += 1;
+                    expected_h1_reqs += reqs;
+                    expected_h1_cpu_sum += cpu;
+                    expected_h1_cpu_min = expected_h1_cpu_min.min(cpu);
+                    expected_h1_cpu_max = expected_h1_cpu_max.max(cpu);
+                }
+                let e = per_db.entry(db_id.clone()).or_insert((
+                    0,
+                    0,
+                    0.0,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                ));
+                e.0 += 1;
+                e.1 += reqs;
+                e.2 += cpu;
+                e.3 = e.3.min(cpu);
+                e.4 = e.4.max(cpu);
+            }
+        }
+        let rt_target = nodes[(hour_idx as usize) % 3].runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            for (ts, db_id, cpu, reqs) in rows {
+                exec_sql(
+                    &rt_target,
+                    &format!(
+                        "INSERT INTO customer_metrics (ts, db_id, cpu, reqs) VALUES ({ts}, '{db_id}', {cpu:.4}, {reqs})"
+                    ),
+                )
+                .expect("insert metric");
+            }
+        })
+        .await
+        .expect("join hour insert");
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let expected_h1_avg = expected_h1_cpu_sum / (expected_h1_cnt as f64);
+
+    // Verify from EVERY cluster node (any-node scatter-gather + partial merge).
+    for n in &nodes {
+        let rt = n.runtime.clone();
+        let nid = n.node_id.clone();
+        let per_db_clone = per_db.clone();
+        tokio::task::spawn_blocking(move || {
+            // 1. Global time-window multi-aggregate (with hypertable chunk pruning!).
+            let global = exec_sql(
+                &rt,
+                &format!(
+                    "SELECT COUNT(*) AS cnt, SUM(reqs) AS total_reqs, AVG(cpu) AS mean_cpu, \
+                     MIN(cpu) AS min_cpu, MAX(cpu) AS max_cpu \
+                     FROM customer_metrics WHERE ts >= {h1} AND ts < {h2}"
+                ),
+            )
+            .expect("global multi-agg");
+            assert_eq!(global.result.records.len(), 1, "single global agg row on {nid}");
+            let r = &global.result.records[0];
+            assert_eq!(val_as_i64(r.get("cnt")), Some(expected_h1_cnt), "cnt on {nid}");
+            assert_eq!(
+                val_as_i64(r.get("total_reqs")),
+                Some(expected_h1_reqs),
+                "total_reqs on {nid}"
+            );
+            let mean_cpu = match r.get("mean_cpu") {
+                Some(Value::Float(f)) => *f,
+                other => panic!("expected Float mean_cpu on {nid}, got {other:?}"),
+            };
+            assert!(
+                (mean_cpu - expected_h1_avg).abs() < 1e-6,
+                "mean_cpu mismatch on {nid}: got {mean_cpu}, expected {expected_h1_avg}"
+            );
+            let min_cpu = match r.get("min_cpu") {
+                Some(Value::Float(f)) => *f,
+                other => panic!("expected Float min_cpu on {nid}, got {other:?}"),
+            };
+            let max_cpu = match r.get("max_cpu") {
+                Some(Value::Float(f)) => *f,
+                other => panic!("expected Float max_cpu on {nid}, got {other:?}"),
+            };
+            assert!((min_cpu - expected_h1_cpu_min).abs() < 1e-6);
+            assert!((max_cpu - expected_h1_cpu_max).abs() < 1e-6);
+
+            // 2. Grouped dashboard query: GROUP BY db_id ORDER BY avg_cpu DESC LIMIT 4 OFFSET 1.
+            let grouped = exec_sql(
+                &rt,
+                "SELECT db_id, COUNT(*) AS pts, SUM(reqs) AS total_reqs, \
+                 AVG(cpu) AS avg_cpu, MIN(cpu) AS min_cpu, MAX(cpu) AS max_cpu \
+                 FROM customer_metrics GROUP BY db_id ORDER BY avg_cpu DESC LIMIT 4 OFFSET 1",
+            )
+            .expect("grouped metrics agg");
+            assert_eq!(grouped.result.records.len(), 4, "top-4 after offset 1 on {nid}");
+
+            let mut expected_ranked: Vec<(String, i64, i64, f64, f64, f64)> = per_db_clone
+                .iter()
+                .map(|(k, &(cnt, reqs, sum, mn, mx))| {
+                    (k.clone(), cnt, reqs, sum / (cnt as f64), mn, mx)
+                })
+                .collect();
+            expected_ranked.sort_by(|a, b| b.3.total_cmp(&a.3));
+            let expected_slice = &expected_ranked[1..5];
+
+            for (idx, exp) in expected_slice.iter().enumerate() {
+                let row = &grouped.result.records[idx];
+                let got_db: &str = match row.get("db_id") {
+                    Some(Value::Text(s)) => s.as_ref(),
+                    other => panic!("expected Text db_id, got {other:?}"),
+                };
+                assert_eq!(got_db, exp.0.as_str(), "rank {idx} db_id on {nid}");
+                assert_eq!(val_as_i64(row.get("pts")), Some(exp.1));
+                assert_eq!(val_as_i64(row.get("total_reqs")), Some(exp.2));
+                let got_avg = match row.get("avg_cpu") {
+                    Some(Value::Float(f)) => *f,
+                    other => panic!("expected Float avg_cpu, got {other:?}"),
+                };
+                assert!(
+                    (got_avg - exp.3).abs() < 1e-6,
+                    "db {} avg mismatch: got {}, expected {}",
+                    exp.0,
+                    got_avg,
+                    exp.3
+                );
+            }
+
+            // 3. Empty window returns standard SQL 1-row ungrouped result (cnt=0, avg=NULL).
+            let empty_res = exec_sql(
+                &rt,
+                &format!(
+                    "SELECT COUNT(*) AS cnt, AVG(cpu) AS mean_cpu, SUM(reqs) AS total_reqs \
+                     FROM customer_metrics WHERE ts >= {}",
+                    h3 + 36_000_000_000_000
+                ),
+            )
+            .expect("empty window agg");
+            assert_eq!(empty_res.result.records.len(), 1);
+            assert_eq!(val_as_i64(empty_res.result.records[0].get("cnt")), Some(0));
+            assert_eq!(empty_res.result.records[0].get("mean_cpu"), Some(&Value::Null));
+            assert_eq!(empty_res.result.records[0].get("total_reqs"), Some(&Value::Null));
+        })
+        .await
+        .expect("join agg check");
+    }
+
+    for n in nodes {
+        n.kill();
+    }
+}
+
+/// Phase F Pillar 2A: One-call automatic elastic scale-out (`join_member_with_options(..., true)`),
+/// automatic eviction of unowned range rows when a node leaves a range's replica set,
+/// and 4-node node-kill chaos -> automatic under-replicated RF=3 self-healing onto
+/// the surviving 3 nodes with zero human intervention!
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
+
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt0,
+            "CREATE TABLE telemetry (id BIGINT PRIMARY KEY, val TEXT) PARTITION BY HASH (id)",
+        )
+        .expect("create telemetry");
+    })
+    .await
+    .expect("join create");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if nodes
+            .iter()
+            .all(|n| n.coordinator.catalog_snapshot().range_count() == 6)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for k in 1..=96i64 {
+            exec_sql(
+                &rt0,
+                &format!("INSERT INTO telemetry (id, val) VALUES ({k}, 'row-{k}')"),
+            )
+            .expect("insert telemetry");
+        }
+    })
+    .await
+    .expect("join inserts");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Boot a fresh 4th node (`node-4`) and join with `auto_rebalance = true` (ONE call!).
+    let (grpc4_l, grpc4_port) = bind_free_tcp();
+    let (http4_l, http4_port) = bind_free_tcp();
+    let grpc4_addr = format!("http://127.0.0.1:{grpc4_port}");
+    let http4_addr = format!("http://127.0.0.1:{http4_port}");
+    let peer4 = ClusterPeerInfo::data("node-4", grpc4_addr.clone(), http4_addr.clone(), "");
+
+    let mut all_four_peers: Vec<ClusterPeerInfo> = nodes
+        .iter()
+        .map(|n| {
+            ClusterPeerInfo::data(
+                n.node_id.clone(),
+                n.grpc_addr.clone(),
+                format!("http://127.0.0.1:{}", n.http_port),
+                "",
+            )
+        })
+        .collect();
+    all_four_peers.push(peer4.clone());
+    let sup4_peers: Vec<_> = all_four_peers
+        .iter()
+        .map(ClusterPeerInfo::to_supervisor_peer)
+        .collect();
+
+    let db4_path = dir.path().join("node-4").join("data.rdb");
+    std::fs::create_dir_all(db4_path.parent().unwrap()).expect("mkdir node-4");
+    let rt4 = tokio::task::spawn_blocking(move || {
+        RedDBRuntime::with_options(RedDBOptions::persistent(&db4_path))
+    })
+    .await
+    .expect("join rt4")
+    .expect("open rt4");
+    let sup4_cfg = SupervisorConfig::from_failover_profile(
+        "node-4",
+        grpc4_addr.clone(),
+        sup4_peers,
+        FailoverProfile::AGGRESSIVE,
+    )
+    .with_mode(SupervisorMode::ShardedCluster)
+    .with_timings(40, 360, 80, 2000, 1400);
+    let sup4 = SupervisorNode::new_data(rt4.clone(), sup4_cfg);
+    let cluster4_cfg = ClusterConfig::new(
+        "e2e-cluster",
+        "node-4",
+        grpc4_addr.clone(),
+        http4_addr.clone(),
+        "",
+        all_four_peers,
+    )
+    .with_replication_factor(3)
+    .with_ranges_per_collection(6)
+    .with_default_commit_policy(CommitPolicy::Quorum)
+    .with_failover_unreachable_ms(650);
+    let coord4 = LiveClusterCoordinator::new(cluster4_cfg, Arc::clone(&sup4));
+    coord4.attach_runtime(rt4.clone(), tokio::runtime::Handle::current());
+
+    let auth4 = Arc::new(AuthStore::new(AuthConfig {
+        require_auth: false,
+        ..AuthConfig::default()
+    }));
+    let grpc4_srv = RedDBGrpcServer::with_options(
+        rt4.clone(),
+        GrpcServerOptions {
+            bind_addr: format!("127.0.0.1:{grpc4_port}"),
+            tls: None,
+        },
+        auth4,
+    )
+    .with_supervisor(Arc::clone(&sup4));
+    let grpc4_task = tokio::spawn(async move {
+        let _ = grpc4_srv.serve_on(grpc4_l).await;
+    });
+    let http4_srv = RedDBServer::with_options(
+        rt4.clone(),
+        ServerOptions {
+            bind_addr: format!("127.0.0.1:{http4_port}"),
+            ..ServerOptions::default()
+        },
+    );
+    let http4_thread = http4_srv.serve_in_background_on(http4_l);
+    nodes.push(LiveClusterNode {
+        node_id: "node-4".to_string(),
+        grpc_addr: grpc4_addr,
+        http_port: http4_port,
+        runtime: rt4,
+        supervisor: sup4,
+        coordinator: coord4,
+        grpc_task: grpc4_task,
+        _http_thread: http4_thread,
+    });
+
+    // ONE call joins `node-4` AND automatically rebalances ranges across all 4 nodes!
+    let topo = nodes[0]
+        .coordinator
+        .join_member_with_options(peer4, true)
+        .await
+        .expect("auto-rebalance join_member_with_options");
+    assert!(
+        topo.ranges.iter().any(|r| r.owner_id == "node-4"),
+        "node-4 must automatically own live ranges immediately after join"
+    );
+
+    // Wait for heartbeats to propagate UpdateRange to all 4 nodes (triggering eviction!).
+    let evict_deadline = Instant::now() + Duration::from_secs(4);
+    let mut total_evicted = 0u64;
+    while Instant::now() < evict_deadline {
+        for n in &nodes {
+            n.coordinator.sync_from_supervisor_log();
+        }
+        total_evicted = nodes
+            .iter()
+            .map(|n| n.coordinator.evicted_range_rows_total())
+            .sum();
+        if total_evicted > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        total_evicted > 0,
+        "nodes leaving a range's replica set after 3->4 rebalance must automatically evict unowned rows"
+    );
+
+    // Verify all 96 rows remain 100% readable across all 4 nodes!
+    for n in &nodes {
+        let rt = n.runtime.clone();
+        let nid = n.node_id.clone();
+        let cnt = tokio::task::spawn_blocking(move || read_count_star(&rt, "telemetry"))
+            .await
+            .expect("join count");
+        assert_eq!(cnt, 96, "exact 96 rows on {nid} after auto-rebalance + eviction");
+    }
+
+    // Node-kill chaos test: hard-kill `node-2` in the 4-node cluster!
+    // Expect automatic failover AND automatic under-replicated RF=3 self-healing
+    // onto the 3 surviving healthy nodes {node-1, node-3, node-4}!
+    let dead_n2 = nodes.remove(1);
+    dead_n2.kill();
+
+    let heal_deadline = Instant::now() + Duration::from_secs(8);
+    let mut all_rf3_restored = false;
+    while Instant::now() < heal_deadline {
+        let topo = nodes[0].coordinator.build_topology_reply("telemetry");
+        all_rf3_restored = !topo.ranges.is_empty()
+            && topo.ranges.iter().all(|r| {
+                r.owner_id != "node-2"
+                    && r.hot_mirror_replicas.len() == 2
+                    && !r.hot_mirror_replicas.iter().any(|m| m == "node-2")
+            });
+        if all_rf3_restored {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        all_rf3_restored,
+        "after killing node-2 in a 4-node cluster, self-healing must restore full RF=3 on {{node-1, node-3, node-4}}; topology={:?}",
+        nodes[0].coordinator.build_topology_reply("telemetry").ranges
+    );
+    assert!(
+        nodes[0].coordinator.healed_ranges_total() > 0,
+        "healed_ranges_total must reflect automatic under-replicated RF=3 repairs"
+    );
+
+    // Write 24 MORE rows under RF=3 QUORUM on the healed 3-node survivor set!
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for k in 97..=120i64 {
+            exec_sql(
+                &rt0,
+                &format!("INSERT INTO telemetry (id, val) VALUES ({k}, 'post-heal-{k}')"),
+            )
+            .expect("post-heal insert");
+        }
+    })
+    .await
+    .expect("join post-heal inserts");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    for n in &nodes {
+        let rt = n.runtime.clone();
+        let nid = n.node_id.clone();
+        let cnt = tokio::task::spawn_blocking(move || read_count_star(&rt, "telemetry"))
+            .await
+            .expect("join count");
+        assert_eq!(cnt, 120, "exact 120 rows on survivor {nid} after RF=3 self-healing");
+    }
+
+    for n in nodes {
+        n.kill();
+    }
+}
+
+/// Phase F Pillar 2B (Node Crash & Restart Chaos Test):
+/// 3-node RF=3 QUORUM cluster -> write 60 rows -> hard-kill `node-2` ->
+/// keep writing 40 NEW rows AND deleting 10 OLD rows while `node-2` is down ->
+/// RESTART `node-2` on its SAME `.rdb` file and SAME gRPC port ->
+/// automatic self-healing detects `node-2` is back, streams fenced binary range
+/// snapshots, eliminates the 10 deleted rows (zero resurrection!), catches up all
+/// 40 missed writes, restores RF=3 across ALL 6 ranges, and survives a subsequent
+/// kill of `node-3` with 0 data loss!
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
+    struct GrpcOnlyNode {
+        grpc_port: u16,
+        db_path: std::path::PathBuf,
+        runtime: RedDBRuntime,
+        supervisor: Arc<SupervisorNode>,
+        coordinator: Arc<LiveClusterCoordinator>,
+        grpc_task: tokio::task::JoinHandle<()>,
+    }
+
+    impl GrpcOnlyNode {
+        async fn shutdown(self) {
+            self.supervisor.stop();
+            self.grpc_task.abort();
+            let _ = self.grpc_task.await;
+            drop(self.coordinator);
+            drop(self.supervisor);
+            drop(self.runtime);
+            // Allow OS TCP listener & Windows file handle cleanup before re-binding.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+
+    async fn spawn_node(
+        node_id: &str,
+        grpc_port: u16,
+        grpc_listener: std::net::TcpListener,
+        db_path: std::path::PathBuf,
+        peers: Vec<ClusterPeerInfo>,
+    ) -> GrpcOnlyNode {
+        let grpc_addr = format!("http://127.0.0.1:{grpc_port}");
+        std::fs::create_dir_all(db_path.parent().unwrap()).expect("mkdir node");
+        let db_open = db_path.clone();
+        let runtime = tokio::task::spawn_blocking(move || {
+            RedDBRuntime::with_options(RedDBOptions::persistent(&db_open))
+        })
+        .await
+        .expect("join open")
+        .expect("open runtime");
+
+        let sup_peers: Vec<_> = peers.iter().map(ClusterPeerInfo::to_supervisor_peer).collect();
+        let sup_cfg = SupervisorConfig::from_failover_profile(
+            node_id,
+            grpc_addr.clone(),
+            sup_peers,
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster)
+        .with_timings(40, 320, 60, 1800, 1300);
+        let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
+        let cluster_cfg = ClusterConfig::new(
+            "chaos-cluster",
+            node_id,
+            grpc_addr,
+            String::new(),
+            String::new(),
+            peers,
+        )
+        .with_replication_factor(3)
+        .with_ranges_per_collection(6)
+        .with_default_commit_policy(CommitPolicy::Quorum)
+        .with_failover_unreachable_ms(450);
+        let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
+        coordinator.attach_runtime(runtime.clone(), tokio::runtime::Handle::current());
+
+        let auth_store = Arc::new(AuthStore::new(AuthConfig {
+            require_auth: false,
+            ..AuthConfig::default()
+        }));
+        let grpc_server = RedDBGrpcServer::with_options(
+            runtime.clone(),
+            GrpcServerOptions {
+                bind_addr: format!("127.0.0.1:{grpc_port}"),
+                tls: None,
+            },
+            auth_store,
+        )
+        .with_supervisor(Arc::clone(&supervisor));
+        let grpc_task = tokio::spawn(async move {
+            let _ = grpc_server.serve_on(grpc_listener).await;
+        });
+
+        GrpcOnlyNode {
+            grpc_port,
+            db_path,
+            runtime,
+            supervisor,
+            coordinator,
+            grpc_task,
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut listeners = Vec::new();
+    let mut peers = Vec::new();
+    for idx in 1..=3usize {
+        let (gl, gp) = bind_free_tcp();
+        let id = format!("node-{idx}");
+        let gaddr = format!("http://127.0.0.1:{gp}");
+        peers.push(ClusterPeerInfo::data(id.clone(), gaddr, "", ""));
+        listeners.push((id, gp, gl));
+    }
+    let mut nodes = Vec::new();
+    for (id, gp, gl) in listeners {
+        let db_path = dir.path().join(&id).join("data.rdb");
+        nodes.push(spawn_node(&id, gp, gl, db_path, peers.clone()).await);
+    }
+
+    // Wait for initial supervisor leader & quorum.
+    let boot_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < boot_deadline {
+        if nodes
+            .iter()
+            .any(|n| n.supervisor.is_control_leader() && n.supervisor.handle_status().peers_reachable >= 2)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt0,
+            "CREATE TABLE events (id BIGINT PRIMARY KEY, body TEXT) PARTITION BY HASH (id)",
+        )
+        .expect("create events");
+    })
+    .await
+    .expect("join create");
+
+    let place_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < place_deadline {
+        if nodes
+            .iter()
+            .all(|n| n.coordinator.catalog_snapshot().range_count() == 6)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1. Insert 60 initial rows under RF=3 QUORUM.
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for k in 1..=60i64 {
+            exec_sql(
+                &rt0,
+                &format!("INSERT INTO events (id, body) VALUES ({k}, 'init-{k}')"),
+            )
+            .expect("init insert");
+        }
+    })
+    .await
+    .expect("join init inserts");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // 2. Hard-kill `node-2` (remembering its port & `.rdb` path for restart!).
+    let killed_n2 = nodes.remove(1);
+    let n2_port = killed_n2.grpc_port;
+    let n2_db_path = killed_n2.db_path.clone();
+    killed_n2.shutdown().await;
+
+    // Wait for automatic failover of `node-2`'s ranges to surviving hot-mirrors.
+    let fo_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < fo_deadline {
+        let topo = nodes[0].coordinator.build_topology_reply("events");
+        if topo.ranges.len() == 6 && topo.ranges.iter().all(|r| r.owner_id != "node-2") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 3. While `node-2` is DEAD: insert 40 new rows (61..=100) AND delete 10 old rows (1..=10)!
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for k in 61..=100i64 {
+            exec_sql(
+                &rt0,
+                &format!("INSERT INTO events (id, body) VALUES ({k}, 'while-down-{k}')"),
+            )
+            .expect("insert while node-2 down");
+        }
+        for k in 1..=10i64 {
+            exec_sql(&rt0, &format!("DELETE FROM events WHERE id = {k}"))
+                .expect("delete while node-2 down");
+        }
+    })
+    .await
+    .expect("join down-period mutations");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let rt0 = nodes[0].runtime.clone();
+    let down_count = tokio::task::spawn_blocking(move || read_count_star(&rt0, "events"))
+        .await
+        .expect("join count");
+    assert_eq!(down_count, 90, "expected 60 + 40 - 10 = 90 rows while node-2 is dead");
+
+    // 4. RESTART `node-2` on its SAME `.rdb` file and SAME gRPC port!
+    let std_rebind = std::net::TcpListener::bind(("127.0.0.1", n2_port))
+        .expect("rebind node-2 exact same grpc port");
+    let restarted_n2 = spawn_node("node-2", n2_port, std_rebind, n2_db_path, peers.clone()).await;
+    nodes.insert(1, restarted_n2);
+
+    // 5. Wait for automatic self-healing to restore RF=3 across ALL 6 ranges AND
+    //    catch `node-2`'s local physical storage up to exact 90 rows (zero resurrection!).
+    let rejoin_deadline = Instant::now() + Duration::from_secs(10);
+    let mut healed_exact = false;
+    while Instant::now() < rejoin_deadline {
+        let topo = nodes[0].coordinator.build_topology_reply("events");
+        let rf3_ok = topo.ranges.len() == 6
+            && topo
+                .ranges
+                .iter()
+                .all(|r| r.hot_mirror_replicas.len() == 2);
+        let n2_physical_rows = nodes[1]
+            .runtime
+            .db()
+            .store()
+            .get_collection("events")
+            .map(|c| {
+                let mut cnt = 0usize;
+                c.scan_for_each(None, |_| {
+                    cnt += 1;
+                    true
+                });
+                cnt
+            })
+            .unwrap_or(0);
+        if rf3_ok && n2_physical_rows == 90 {
+            healed_exact = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let last_topo = nodes[0].coordinator.build_topology_reply("events");
+    let last_n2_rows = nodes[1]
+        .runtime
+        .db()
+        .store()
+        .get_collection("events")
+        .map(|c| {
+            let mut cnt = 0usize;
+            c.scan_for_each(None, |_| {
+                cnt += 1;
+                true
+            });
+            cnt
+        })
+        .unwrap_or(0);
+    assert!(
+        healed_exact,
+        "restarted node-2 must auto-heal back to RF=3 and exact 90 physical rows (no deleted-row resurrection!); \
+         n2_rows={last_n2_rows}, leaders=[{},{},{}], healed=[{},{},{}], n1_rf={:?}, n3_rf={:?}, n2_wms={:?}, ranges={:?}",
+        nodes[0].supervisor.is_control_leader(),
+        nodes[1].supervisor.is_control_leader(),
+        nodes[2].supervisor.is_control_leader(),
+        nodes[0].coordinator.healed_ranges_total(),
+        nodes[1].coordinator.healed_ranges_total(),
+        nodes[2].coordinator.healed_ranges_total(),
+        nodes[0].coordinator.catalog_snapshot().entries().map(|r| (r.range_id().value(), r.placement().replication_factor())).collect::<Vec<_>>(),
+        nodes[2].coordinator.catalog_snapshot().entries().map(|r| (r.range_id().value(), r.placement().replication_factor())).collect::<Vec<_>>(),
+        nodes[1].coordinator.local_range_watermarks_proto(),
+        last_topo.ranges
+    );
+
+    // 6. Write 20 MORE rows AFTER rejoin -> live incremental binary replication
+    //    must flow seamlessly to `node-2` (total = 110 rows on every node!).
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for k in 101..=120i64 {
+            exec_sql(
+                &rt0,
+                &format!("INSERT INTO events (id, body) VALUES ({k}, 'post-rejoin-{k}')"),
+            )
+            .expect("post-rejoin insert");
+        }
+    })
+    .await
+    .expect("join post-rejoin inserts");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // 7. Kill `node-3` next! `node-1` + healed `node-2` must serve all 110 rows
+    //    with 0 data loss and 0 resurrected deletes!
+    let killed_n3 = nodes.remove(2);
+    killed_n3.shutdown().await;
+
+    let fo3_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < fo3_deadline {
+        let topo = nodes[0].coordinator.build_topology_reply("events");
+        if topo.ranges.len() == 6 && topo.ranges.iter().all(|r| r.owner_id != "node-3") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let rt_n2 = nodes[1].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(
+            read_count_star(&rt_n2, "events"),
+            110,
+            "node-1 + healed node-2 must serve exact 110 rows after second failure (node-3 kill)"
+        );
+        // Spot-check a deleted row (id=5) is GONE and a down-period row (id=88) + post-rejoin row (id=115) exist!
+        let del_res = exec_sql(&rt_n2, "SELECT id FROM events WHERE id = 5").expect("read deleted");
+        assert!(del_res.result.records.is_empty(), "deleted row id=5 must never resurrect!");
+        let miss_res = exec_sql(&rt_n2, "SELECT body FROM events WHERE id = 88").expect("read missed");
+        assert_eq!(miss_res.result.records.len(), 1);
+        let post_res = exec_sql(&rt_n2, "SELECT body FROM events WHERE id = 115").expect("read post");
+        assert_eq!(post_res.result.records.len(), 1);
+    })
+    .await
+    .expect("join post-second-kill verify");
+
+    for n in nodes {
+        n.shutdown().await;
     }
 }

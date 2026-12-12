@@ -581,6 +581,16 @@ impl LogicalChangeApplier {
         self.last_applied_term.load(Ordering::Acquire)
     }
 
+    /// Advance this applier's watermark after a fenced full-range snapshot
+    /// install so subsequent incremental LSNs continue monotonically with zero gap.
+    pub fn set_snapshot_watermark(&self, term: u64, lsn: u64) {
+        self.last_applied_term.store(term, Ordering::Release);
+        self.last_applied_lsn.store(lsn, Ordering::Release);
+        self.received_frontier_lsn.store(lsn, Ordering::Release);
+        let _guard = self.apply_wait.0.lock().expect("apply wait mutex");
+        self.apply_wait.1.notify_all();
+    }
+
     pub fn wait_for_bookmark(
         &self,
         bookmark: &crate::replication::CausalBookmark,
