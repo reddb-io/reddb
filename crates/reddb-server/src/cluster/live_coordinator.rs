@@ -702,6 +702,9 @@ fn default_tiering_min_rows() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WireTieringPolicy {
     pub collection: String,
+    /// Initial full copies including the owner. Independent of background automation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication_factor: Option<u16>,
     #[serde(default = "default_tiering_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -722,6 +725,9 @@ impl WireTieringPolicy {
     pub fn validate(&self) -> Result<(), String> {
         if self.collection.trim().is_empty() {
             return Err("tiering policy requires a non-empty `collection`".to_string());
+        }
+        if self.replication_factor == Some(0) {
+            return Err("replication_factor must include at least the owner".to_string());
         }
         if self.seal_interval_ms > 0 || self.data_shards > 0 || self.parity_shards > 0 {
             let total = usize::from(self.data_shards) + usize::from(self.parity_shards);
@@ -898,6 +904,8 @@ pub struct LiveClusterCoordinator {
     /// Replicated per-collection cold-tier archival & hot-range auto-split
     /// policies keyed by collection name.
     tiering_policies: RwLock<BTreeMap<String, WireTieringPolicy>>,
+    /// Serialize policy changes with first placement on the control leader.
+    placement_proposal: tokio::sync::Mutex<()>,
     /// Monotonic sequence suffix for auto-sealed archive IDs.
     auto_seal_seq: AtomicU64,
     /// Total cold-tier erasure archives sealed automatically by policy.
@@ -959,6 +967,7 @@ impl LiveClusterCoordinator {
             healed_ranges_total: AtomicU64::new(0),
             range_archives: RwLock::new(BTreeMap::new()),
             tiering_policies: RwLock::new(BTreeMap::new()),
+            placement_proposal: tokio::sync::Mutex::new(()),
             auto_seal_seq: AtomicU64::new(0),
             auto_sealed_archives_total: AtomicU64::new(0),
             auto_splits_total: AtomicU64::new(0),
@@ -1526,6 +1535,71 @@ impl LiveClusterCoordinator {
         self.auto_splits_total.load(Ordering::Relaxed)
     }
 
+    fn initial_replication_factor(&self, collection: &str, members: usize) -> usize {
+        self.tiering_policies
+            .read()
+            .get(collection)
+            .and_then(|p| p.replication_factor)
+            .map(usize::from)
+            .unwrap_or_else(|| self.config.replication_factor.clamp(1, members))
+    }
+
+    /// A follower may have built its placement before seeing a committed policy.
+    /// Check at the leader and retain the guard through the commit decision.
+    pub(crate) async fn guard_placement_proposal(
+        &self,
+        payload: &[u8],
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, String> {
+        use ClusterCatalogEvent::{EstablishCollection, SetTieringPolicy};
+        let proposal = match serde_json::from_slice::<ClusterCatalogEvent>(payload) {
+            Ok(event @ (SetTieringPolicy { .. } | EstablishCollection { .. })) => event,
+            _ => return Ok(None),
+        };
+        let guard = self.placement_proposal.lock().await;
+        self.sync_from_supervisor_log();
+        let members = self.peers.read().values().filter(|p| !p.is_witness).count();
+        match proposal {
+            SetTieringPolicy { policy } => {
+                policy.validate()?;
+                if let Some(rf) = policy.replication_factor.map(usize::from) {
+                    if rf > members {
+                        return Err(format!(
+                            "replication_factor {rf} requires {rf} data members, only {members} configured"
+                        ));
+                    }
+                    let id = CollectionId::new(&policy.collection).map_err(|e| e.to_string())?;
+                    if self
+                        .catalog
+                        .read()
+                        .ranges_for(&id)
+                        .any(|range| range.placement().replication_factor() != rf)
+                    {
+                        return Err(format!(
+                            "cannot change replication_factor for already placed collection `{id}`"
+                        ));
+                    }
+                }
+            }
+            EstablishCollection {
+                collection, ranges, ..
+            } => {
+                let rf = self.initial_replication_factor(&collection, members);
+                if rf > members
+                    || ranges.iter().any(|r| {
+                        usize::from(r.replication_factor) != rf
+                            || r.hot_mirror_replicas.len() + 1 != rf
+                    })
+                {
+                    return Err(format!(
+                        "placement for `{collection}` must match replication_factor {rf} on the leader"
+                    ));
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(Some(guard))
+    }
+
     /// Persist a collection-level cold-tier archival & hot-range auto-split
     /// policy through the Supervisor control-plane log so every node (including
     /// future leaders after failover) enforces it identically.
@@ -1551,11 +1625,20 @@ impl LiveClusterCoordinator {
                 reply.error
             )));
         }
-        self.apply_catalog_event(event);
-        if self.supervisor.is_control_leader() {
-            let _ = self.supervisor.broadcast_heartbeat_once().await;
+        // Apply in log order. A newer policy may already have committed.
+        let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
+        loop {
+            self.sync_from_supervisor_log();
+            if self.applied_cp_index.load(Ordering::Acquire) >= reply.index {
+                return Ok(policy);
+            }
+            if Instant::now() >= deadline {
+                return Err(RedDBError::Internal(
+                    "tiering policy committed but local catalog has not caught up".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        Ok(policy)
     }
 
     pub fn set_tiering_policy_blocking(
@@ -1566,9 +1649,8 @@ impl LiveClusterCoordinator {
     }
 
     /// Partition a collection evenly across all active data members spanning
-    /// `0..16_384` hash slots with `RF = min(replication_factor, data_nodes)`
-    /// clockwise hot-mirror replicas and commit the placement via the
-    /// Supervisor control-plane log.
+    /// `0..16_384` hash slots. Explicit collection RF must fit the data
+    /// members. Only the inherited cluster default may be capped.
     pub async fn ensure_collection_placed(
         self: &Arc<Self>,
         collection: &str,
@@ -1621,7 +1703,12 @@ impl LiveClusterCoordinator {
             member_count.max(1)
         }
         .clamp(1, usize::from(PRODUCTION_HASH_SLOT_COUNT));
-        let rf = self.config.replication_factor.clamp(1, member_count);
+        let rf = self.initial_replication_factor(collection, member_count);
+        if rf > member_count {
+            return Err(RedDBError::InvalidConfig(format!(
+                "replication_factor {rf} for `{collection}` exceeds {member_count} data members"
+            )));
+        }
 
         // Continue the round robin across collections so the remainder of
         // every uneven split does not always land on the same data members.
@@ -2792,10 +2879,7 @@ impl LiveClusterCoordinator {
                     .cloned()
                     .unwrap_or_else(|| owner_id.clone());
 
-                match self
-                    .split_range_online(&policy.collection, rid, Some(&target_node_id))
-                    .await
-                {
+                match self.split_range_online(&policy.collection, rid, None).await {
                     Ok((_retained, moved)) => {
                         if target_node_id != owner_id {
                             let _ = self
@@ -4342,19 +4426,12 @@ impl LiveClusterCoordinator {
         let mid_slot = wire_orig.slot_start + (wire_orig.slot_end - wire_orig.slot_start) / 2;
         let new_range_id = RangeId::new(max_range_id.saturating_add(1));
 
-        let owner_id = node_id_from_identity(range.owner());
-        let target_node_id = if let Some(explicit) = target_replica_id.filter(|s| !s.is_empty()) {
-            explicit.to_string()
-        } else {
-            self.peers
-                .read()
-                .values()
-                .filter(|p| !p.is_witness && p.node_id != owner_id)
-                .map(|p| p.node_id.clone())
-                .next()
-                .unwrap_or_else(|| owner_id.clone())
-        };
-        let target_identity = node_identity_for_id(&target_node_id);
+        // An untargeted split inherits exactly the parent's copies. A later
+        // owner transfer backfills its own target before changing placement.
+        let target_identity = target_replica_id
+            .filter(|s| !s.is_empty())
+            .map(node_identity_for_id)
+            .unwrap_or_else(|| range.owner().clone());
 
         let split = split_range(
             &range,
@@ -10221,6 +10298,7 @@ mod tests {
     fn wire_tiering_policy_validates_and_round_trips() {
         let valid = WireTieringPolicy {
             collection: "telemetry".to_string(),
+            replication_factor: Some(2),
             enabled: true,
             data_shards: 2,
             parity_shards: 1,
@@ -10235,6 +10313,16 @@ mod tests {
             serde_json::from_str(&encoded).expect("deserialize policy");
         assert_eq!(decoded, valid);
 
+        let legacy: WireTieringPolicy =
+            serde_json::from_str(r#"{"collection":"orders"}"#).expect("legacy policy");
+        assert_eq!(legacy.replication_factor, None);
+        assert!(!serde_json::to_string(&legacy)
+            .expect("serialize legacy policy")
+            .contains("replication_factor"));
+        let mut invalid = valid.clone();
+        invalid.replication_factor = Some(0);
+        assert!(invalid.validate().is_err());
+
         // Empty collection must be rejected.
         let mut empty_coll = valid.clone();
         empty_coll.collection = "   ".to_string();
@@ -10248,6 +10336,7 @@ mod tests {
         // Split-only policy (seal_interval_ms == 0, k == 0, m == 0) is valid.
         let split_only = WireTieringPolicy {
             collection: "hot_events".to_string(),
+            replication_factor: None,
             enabled: true,
             data_shards: 0,
             parity_shards: 0,

@@ -7,6 +7,14 @@
 <p>The three-member Compose example uses the same server image on every node. Each member sets <code>REDDB_TOPOLOGY=cluster</code>, <code>REDDB_NODE_ROLE=cluster-member</code> and <code>REDDB_STORAGE_PRESET=cluster</code>. Give each a unique, stable <code>REDDB_CLUSTER_NODE_ID</code>, a hostname reachable from its peers and its own volume at <code>/data</code>. All members receive the same discovery list.</p>
 <pre><code>REDDB_CLUSTER_NODE_ID=cluster-0
 REDDB_CLUSTER_PEERS=cluster-0:55055,cluster-1:55055,cluster-2:55055</code></pre>
+<h2 id="collection-replication">Choose the number of copies for a collection</h2>
+<p>Upgrade every member before using collection replication settings. Before creating the collection, send its policy to <code>POST /cluster/tiering/policy</code>. For example, on a cluster with a default of three copies, this request gives <code>events</code> two copies per range. A new <code>orders</code> collection with no override still gets three.</p>
+<pre><code>{
+  "collection": "events",
+  "replication_factor": 2
+}</code></pre>
+<p>The count includes the owner. Set it between one and the number of configured data members. Witnesses do not count. One copy has no mirror for failover. With two copies, a quorum write needs both members holding the range. With three copies it needs two. Confirm the saved value in the response and check <code>GET /cluster/topology?collection=events</code> before issuing the create on another member. After creation, check the owner and hot mirrors for each range.</p>
+<p>Each policy request replaces the policy. Omit <code>replication_factor</code> before initial placement to inherit the cluster default. After placement the copy count is fixed. A conflicting value is rejected and omitting it leaves the existing ranges unchanged. The <code>enabled</code> flag controls background splitting and archival. Archive settings such as <code>data_shards</code> and <code>parity_shards</code> create additional recovery data and do not remove active copies.</p>
 <h2 id="capacity">Plan disk growth and another member</h2>
 <p>For hot data with three full copies, each range needs three distinct data members. Three 50 GB disks hold at most 50 GB of logical data. Adding a fourth raises that ceiling to 66.7 GB. To be able to rebuild all three copies after any one member fails, keep the dataset within the surviving members’ 50 GB ceiling. Budget separately for WAL, indexes, temporary copies and other databases.</p>
 <p>Start a joining member with its own storage and the existing cluster identity and peers. Check available space for incoming copies first. Submit its addresses and unique node ID to <code>POST /cluster/join</code> with <code>auto_rebalance</code> enabled. After balancing owners, RedDB tries up to 64 mirror transfers per pass. It counts full copies across collections and treats each range as equally sized. Neither disk size nor free space weights the automatic placement.</p>

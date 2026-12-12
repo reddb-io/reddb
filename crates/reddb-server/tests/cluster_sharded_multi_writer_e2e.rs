@@ -550,6 +550,124 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn collection_replication_factor_is_checked_at_placement_and_survives_splits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+    let port = nodes[0].http_port;
+    let policy = |collection: &str, rf: u16| {
+        let body = serde_json::json!({
+            "collection": collection,
+            "replication_factor": rf,
+            "auto_split_rows": 1_000
+        })
+        .to_string();
+        tokio::task::spawn_blocking(move || {
+            http_request(port, "POST", "/cluster/tiering/policy", Some(&body))
+        })
+    };
+    for rf in [0, 4] {
+        let (status, _, body) = policy("events", rf).await.expect("invalid policy");
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("replication_factor"), "{body}");
+    }
+    let (status, _, body) = policy("events", 2).await.expect("set policy");
+    assert_eq!(status, 200, "{body}");
+    let saved: serde_json::Value = serde_json::from_str(&body).expect("policy JSON");
+    assert_eq!(saved["policy"]["replication_factor"], 2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes.iter().all(|n| {
+        let policies = n.coordinator.tiering_policies();
+        policies.len() == 1 && policies[0].replication_factor == Some(2)
+    }) {
+        assert!(Instant::now() < deadline, "policy failed to replicate");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // A lagging member still proposing the old default must not win a CREATE.
+    let stale = serde_json::json!({
+        "type": "EstablishCollection", "collection": "events",
+        "shard_column": "id", "shard_key_mode": "hash",
+        "ranges": [{
+            "collection": "events", "range_id": 1, "shard_key_mode": "hash",
+            "slot_start": 0, "slot_end": 16384, "owner_id": "node-1",
+            "hot_mirror_replicas": ["node-2", "node-3"], "replication_factor": 3,
+            "ownership_epoch": 1, "catalog_version": 1
+        }]
+    });
+    let reply = nodes[2]
+        .supervisor
+        .propose_to_leader(
+            reddb_file::DurableControlPlaneKind::OwnershipTransition,
+            stale.to_string().into_bytes(),
+        )
+        .await
+        .expect("stale placement response");
+    assert!(!reply.committed);
+    assert!(reply.error.contains("replication_factor 2"), "{reply:?}");
+
+    // Create on another member. Only events overrides the cluster's RF=3.
+    let rt = nodes[1].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for table in ["orders", "events"] {
+            exec_sql(
+                &rt,
+                &format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY) PARTITION BY HASH (id)"),
+            )
+            .expect("create collection");
+            for id in 1..=12 {
+                exec_sql(&rt, &format!("INSERT INTO {table} (id) VALUES ({id})"))
+                    .expect("write with quorum");
+            }
+        }
+    })
+    .await
+    .expect("join create");
+    let coord = &nodes[1].coordinator;
+    let (left, right) = coord
+        .split_range_online("events", 2, None)
+        .await
+        .expect("split without adding a mirror");
+    assert_eq!(left.hot_mirror_replicas, right.hot_mirror_replicas);
+    for (name, rf, count) in [("orders", 3, 3), ("events", 2, 4)] {
+        let id = CollectionId::new(name).expect("collection");
+        let catalog = coord.catalog_snapshot();
+        assert_eq!(catalog.ranges_for(&id).count(), count);
+        for range in catalog.ranges_for(&id) {
+            assert_eq!(range.placement().replication_factor(), rf);
+            assert_eq!(range.hot_mirror_replicas().len() + 1, rf);
+        }
+        // QUORUM can return before the last RF=3 mirror applies its batch.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut rows = 0;
+            for node in &nodes {
+                let db = node.runtime.db();
+                let table = db.store().get_collection(name).expect("local collection");
+                table.scan_for_each(None, |_| {
+                    rows += 1;
+                    true
+                });
+            }
+            if rows == 12 * rf {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{name} has {rows} physical rows");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    for (name, rf) in [("events", 3), ("orders", 2)] {
+        let (status, _, body) = policy(name, rf).await.expect("change placed RF");
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("already placed"), "{body}");
+    }
+    let (status, _, body) = policy("events", 2).await.expect("same RF");
+    assert_eq!(status, 200, "{body}");
+    for node in nodes {
+        node.kill();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn multiple_collections_share_owners_before_and_after_a_node_loss() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 4).await;

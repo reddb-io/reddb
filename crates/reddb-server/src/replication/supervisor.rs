@@ -1408,6 +1408,24 @@ impl SupervisorNode {
             }
         };
 
+        let coordinator = self.cluster_coordinator();
+        let _placement = match (kind, coordinator.as_ref()) {
+            (DurableControlPlaneKind::OwnershipTransition, Some(coord)) => {
+                match coord.guard_placement_proposal(&req.payload).await {
+                    Ok(guard) if guard.is_none() || self.is_control_leader() => guard,
+                    outcome => {
+                        return SupervisorControlPlaneReply {
+                            term: self.current_term(),
+                            error: outcome.err().unwrap_or_else(|| "not leader".into()),
+                            leader_id: self.leader_id().unwrap_or_default(),
+                            leader_addr: self.leader_addr().unwrap_or_default(),
+                            ..Default::default()
+                        };
+                    }
+                }
+            }
+            _ => None,
+        };
         let term = self.current_term();
         let entry = match self.control_log().append(term, kind, req.payload) {
             Ok(e) => e,
