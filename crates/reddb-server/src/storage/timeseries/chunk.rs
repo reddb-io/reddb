@@ -4,6 +4,7 @@
 //! compressed timestamps and values for efficient range queries.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use super::compression::{
     delta_decode_timestamps, delta_encode_timestamps, xor_decode_values, xor_encode_values,
@@ -14,7 +15,7 @@ use crate::storage::unified::column_block::{
     read_column_block, read_column_block_frame_filtered, write_column_block, ColumnBlockError,
     ColumnInput,
 };
-use crate::storage::unified::segment_codec::ColumnSemantics;
+use crate::storage::unified::segment_codec::{decode_bytes, ColumnSemantics};
 use reddb_types::types::DataType;
 
 /// Stable column id of the timestamp column within a v1 columnar chunk.
@@ -562,6 +563,89 @@ pub fn query_column_block_range(
     })
 }
 
+/// Count rows in the inclusive time window of a block from
+/// [`TimeSeriesChunk::seal_columnar`]. Only the timestamp stream is decoded.
+pub fn count_column_block_range(
+    bytes: &[u8],
+    start_ns: u64,
+    end_ns: u64,
+) -> Result<usize, ColumnBlockError> {
+    Ok(select_column_block_range(bytes, start_ns, end_ns)?
+        .map_or(0, |selection| selection.rows.len()))
+}
+
+/// Sum values in timestamp order over the inclusive time window of a block
+/// from [`TimeSeriesChunk::seal_columnar`]. An empty window returns `None`.
+pub fn sum_column_block_range(
+    bytes: &[u8],
+    start_ns: u64,
+    end_ns: u64,
+) -> Result<Option<f64>, ColumnBlockError> {
+    let Some(selection) = select_column_block_range(bytes, start_ns, end_ns)? else {
+        return Ok(None);
+    };
+    let values = decode_bytes(selection.value_stream)?;
+    let (values, remainder) = values.as_chunks::<8>();
+    if !remainder.is_empty() || values.len() != selection.row_count {
+        return Err(ColumnBlockError::BadDirectory);
+    }
+    Ok(Some(
+        values[selection.rows]
+            .iter()
+            .map(|&bytes| f64::from_le_bytes(bytes))
+            .sum(),
+    ))
+}
+
+struct ColumnBlockSelection<'a> {
+    rows: Range<usize>,
+    row_count: usize,
+    value_stream: &'a [u8],
+}
+
+fn select_column_block_range(
+    bytes: &[u8],
+    start_ns: u64,
+    end_ns: u64,
+) -> Result<Option<ColumnBlockSelection<'_>>, ColumnBlockError> {
+    let frame = reddb_file::decode_column_block_frame(bytes)?;
+    if start_ns > end_ns || range_without_matching_granules(&frame, start_ns, end_ns).is_some() {
+        return Ok(None);
+    }
+    let timestamps = frame
+        .columns
+        .iter()
+        .find(|col| {
+            col.column_id == COLUMNAR_TS_COLUMN_ID
+                && col.logical_type == DataType::UnsignedInteger.to_byte()
+        })
+        .ok_or(ColumnBlockError::BadDirectory)?;
+    let values = frame
+        .columns
+        .iter()
+        .find(|col| {
+            col.column_id == COLUMNAR_VALUE_COLUMN_ID
+                && col.logical_type == DataType::Float.to_byte()
+        })
+        .ok_or(ColumnBlockError::BadDirectory)?;
+
+    let timestamps = decode_bytes(timestamps.stream)?;
+    let (timestamps, remainder) = timestamps.as_chunks::<8>();
+    if !remainder.is_empty() || timestamps.len() as u64 != frame.row_count {
+        return Err(ColumnBlockError::BadDirectory);
+    }
+
+    // The seal sorts the timestamp column and applies the same permutation to
+    // values. Keep duplicates at both inclusive endpoints.
+    let start = timestamps.partition_point(|&bytes| u64::from_le_bytes(bytes) < start_ns);
+    let end = timestamps.partition_point(|&bytes| u64::from_le_bytes(bytes) <= end_ns);
+    Ok((start < end).then_some(ColumnBlockSelection {
+        rows: start..end,
+        row_count: timestamps.len(),
+        value_stream: values.stream,
+    }))
+}
+
 // Only prune without decoding when a complete timestamp index proves every
 // granule misses. Unrecognized or incomplete metadata keeps the normal path.
 fn range_without_matching_granules(
@@ -1000,6 +1084,9 @@ mod tests {
         assert!(scan.points.is_empty());
         assert_eq!((scan.granules_scanned, scan.granules_total), (0, 2));
         assert!(query_column_block_range(&block, 0, 10).is_err());
+        assert_eq!(count_column_block_range(&block, 0, 10).unwrap(), 11);
+        assert!(sum_column_block_range(&block, 0, 10).is_err());
+        assert_eq!(sum_column_block_range(&block, 1_000, 9_000).unwrap(), None);
 
         // An index that cannot cover the declared row count cannot justify
         // skipping the streams: the regular decode must report the error.
@@ -1019,6 +1106,49 @@ mod tests {
             query_column_block_range(&corrupted, 1_000, 9_000),
             Err(ColumnBlockError::ChecksumMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn column_block_aggregates_match_range_scan() {
+        for granule_size in [0, 3] {
+            let mut chunk = TimeSeriesChunk::with_max_points("m", HashMap::new(), 7);
+            for (ts, value) in [
+                (30, 9.0),
+                (10, 1e16),
+                (20, -1e16),
+                (20, 1.0),
+                (10, 0.0),
+                (40, 7.5),
+                (30, -9.0),
+            ] {
+                assert!(chunk.append(ts, value));
+            }
+            let block = chunk
+                .seal_columnar_with_granule_size(1, 0, granule_size)
+                .unwrap();
+
+            for (start, end, expected_count) in [
+                (0, 9, 0),
+                (11, 19, 0),
+                (30, 20, 0),
+                (20, 20, 2),
+                (10, 30, 6),
+                (0, u64::MAX, 7),
+            ] {
+                let scan = query_column_block_range(&block, start, end).unwrap();
+                let expected_sum =
+                    (!scan.points.is_empty()).then(|| scan.points.iter().map(|p| p.value).sum());
+                assert_eq!(scan.points.len(), expected_count);
+                assert_eq!(
+                    count_column_block_range(&block, start, end).unwrap(),
+                    expected_count
+                );
+                assert_eq!(
+                    sum_column_block_range(&block, start, end).unwrap(),
+                    expected_sum
+                );
+            }
+        }
     }
 
     /// Criterion 3: pruning NEVER drops a row that matches the predicate,
