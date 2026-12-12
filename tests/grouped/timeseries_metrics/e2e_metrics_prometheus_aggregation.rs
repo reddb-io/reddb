@@ -1,16 +1,10 @@
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::{exec_ok as exec, prometheus::query_range};
 
 use reddb::RedDBRuntime;
 use serde_json::Value as JsonValue;
-use support::prometheus::{
+use crate::support::prometheus::{
     encode_query_value, get, label, post_remote_write, sample, TimeSeries, WriteRequest,
 };
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"));
-}
 
 fn ingest_fixture(rt: &RedDBRuntime) {
     exec(rt, "CREATE METRICS sre RETENTION 30 d");
@@ -70,27 +64,6 @@ fn prom_query(rt: &RedDBRuntime, promql: &str, time: &str) -> (u16, JsonValue) {
     let (status, body) = get(rt.clone(), &path);
     let json = serde_json::from_str(&body).unwrap_or_else(|err| {
         panic!("Prometheus response should be JSON, status={status}, err={err}, body={body}")
-    });
-    (status, json)
-}
-
-fn query_range(
-    rt: &RedDBRuntime,
-    promql: &str,
-    start: &str,
-    end: &str,
-    step: &str,
-) -> (u16, JsonValue) {
-    let path = format!(
-        "/api/v1/query_range?query={}&start={}&end={}&step={}",
-        encode_query_value(promql),
-        encode_query_value(start),
-        encode_query_value(end),
-        encode_query_value(step)
-    );
-    let (status, body) = get(rt.clone(), &path);
-    let json = serde_json::from_str(&body).unwrap_or_else(|err| {
-        panic!("Prometheus range response should be JSON, status={status}, err={err}, body={body}")
     });
     (status, json)
 }

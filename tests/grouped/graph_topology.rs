@@ -6,6 +6,9 @@
 
 #![allow(dead_code, unexpected_cfgs)]
 
+#[path = "../support/mod.rs"]
+mod support;
+
 #[path = "graph_analytics/e2e_graph_materialization_allocations.rs"]
 mod e2e_graph_materialization_allocations;
 

@@ -26,9 +26,7 @@
 //!
 //! Each test maps to one acceptance bullet on the issue.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::{
     fold_dwb_into_wal_enabled, meta_json_sidecar_enabled, seqn_journal_enabled,

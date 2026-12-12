@@ -5,19 +5,18 @@
 //! separate flat-map with no vault encryption, so projected values are
 //! returned verbatim (not masked with `***`).
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::as_user;
+use crate::support;
 
 use std::sync::Arc;
 
 use reddb::auth::enforcement_mode::PolicyEnforcementMode;
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
-use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb::storage::StorageDeployPreset;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
-use support::TempDbFile;
+use crate::support::TempDbFile;
 
 const TEST_CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
@@ -46,13 +45,6 @@ fn open_runtime_with_auth(name: &str) -> (TempDbFile, RedDBRuntime, Arc<AuthStor
     );
     rt.set_auth_store(Arc::clone(&auth));
     (path, rt, auth)
-}
-
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
-    out
 }
 
 fn attach_policy_to_user(

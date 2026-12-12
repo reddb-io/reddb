@@ -11,15 +11,11 @@
 //! * `CREATE OR REPLACE VIEW x AS ...` — re-point the view
 //! * `CREATE MATERIALIZED VIEW` + `REFRESH MATERIALIZED VIEW`
 
+use crate::support::exec;
 use reddb::{RedDBOptions, RedDBRuntime};
 
 fn open_runtime() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
 }
 
 fn run_with_large_stack(name: &str, f: fn()) {

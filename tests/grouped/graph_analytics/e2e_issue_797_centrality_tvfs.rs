@@ -11,13 +11,12 @@
 //! `<collection>` argument is NOT resolved — the TVF runs over the WHOLE graph
 //! store. This test therefore places the whole structure in one collection.
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::graph_node_id;
 
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 use std::collections::BTreeMap;
-use support::PersistentDbPath;
+use crate::support::PersistentDbPath;
 
 /// Run a centrality TVF and return a map of node_id -> score, asserting the
 /// `(node_id, score)` shape and TVF routing.
@@ -201,18 +200,3 @@ fn make_edge(rt: &RedDBRuntime, collection: &str, from: &str, to: &str) {
     .unwrap_or_else(|err| panic!("insert edge {from}->{to}: {err:?}"));
 }
 
-/// Resolve a graph node's storage id by its label.
-fn graph_node_id(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
-    use reddb::storage::EntityKind;
-    rt.db()
-        .store()
-        .get_collection(collection)
-        .unwrap_or_else(|| panic!("collection '{collection}' should exist"))
-        .query_all(|_| true)
-        .into_iter()
-        .find_map(|entity| match &entity.kind {
-            EntityKind::GraphNode(node) if node.label == label => Some(entity.id.raw().to_string()),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("graph node '{label}' not found in '{collection}'"))
-}

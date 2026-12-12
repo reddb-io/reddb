@@ -1,11 +1,9 @@
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::{as_user, text};
+use crate::support;
 
 use std::sync::Arc;
 
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
-use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
 
@@ -41,13 +39,6 @@ fn runtime_with_vault(name: &str) -> (support::TempDbFile, RedDBRuntime, Arc<Aut
     (path, rt, auth)
 }
 
-fn text(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> String {
-    match row.get(name) {
-        Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text field {name}, got {other:?}"),
-    }
-}
-
 fn boolean(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> bool {
     match row.get(name) {
         Some(Value::Boolean(value)) => *value,
@@ -65,13 +56,6 @@ fn assert_system_schema_denied(rt: &RedDBRuntime, sql: &str) {
         message.contains("system schema is read-only"),
         "{sql} returned {message}"
     );
-}
-
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
-    out
 }
 
 fn attach_user_policy(auth: &AuthStore, user: &str, id: &str, statements: &str) {

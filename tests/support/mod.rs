@@ -302,125 +302,49 @@ pub struct QueueMessageSnapshot {
 }
 
 pub fn build_sql_fixture(rt: &RedDBRuntime) {
-    let query = rt;
-
-    exec(
-        &query,
+    for sql in [
         "CREATE TABLE accounts (id TEXT PRIMARY KEY, username TEXT UNIQUE, status TEXT NOT NULL DEFAULT = 'active', tier TEXT DEFAULT = 'basic', score FLOAT) WITH TTL 24 h WITH CONTEXT INDEX ON (username, status) WITH timestamps = true",
-    );
-    exec(
-        &query,
         "INSERT INTO accounts (id, username, status, score) VALUES ('u1', 'alice', 'active', 91.5)",
-    );
-    exec(
-        &query,
         "INSERT INTO accounts (id, username, status, tier, score) VALUES ('u2', 'bob', 'suspended', 'enterprise', 72.0)",
-    );
-    exec(
-        &query,
         "INSERT INTO accounts (id, username, status, tier, score) VALUES ('u3', 'carol', 'active', 'pro', 88.25)",
-    );
-
-    exec(
-        &query,
         "INSERT INTO docs DOCUMENT VALUES ({\"category\":\"ops\",\"slug\":\"guide\",\"title\":\"Guide\"})",
-    );
-    exec(
-        &query,
         "INSERT INTO docs DOCUMENT VALUES ({\"category\":\"db\",\"slug\":\"runbook\",\"title\":\"Runbook\"})",
-    );
-
-    exec(
-        &query,
         "INSERT INTO settings KV (key, value) VALUES ('feature_flag', true)",
-    );
-    exec(
-        &query,
         "INSERT INTO settings KV (key, value) VALUES ('max_retries', 3)",
-    );
-
-    exec(
-        &query,
         "CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 3",
-    );
-    exec(&query, "QUEUE GROUP CREATE tasks workers");
-    exec(&query, "QUEUE PUSH tasks 'job-1'");
-    exec(&query, "QUEUE PUSH tasks 'job-2'");
-
-    exec(
-        &query,
+        "QUEUE GROUP CREATE tasks workers",
+        "QUEUE PUSH tasks 'job-1'",
+        "QUEUE PUSH tasks 'job-2'",
         "INSERT INTO network NODE (label, node_type, role) VALUES ('gateway', 'Host', 'gateway')",
-    );
-    exec(
-        &query,
         "INSERT INTO network NODE (label, node_type, role) VALUES ('app', 'Host', 'application')",
-    );
-    exec(
-        &query,
         "INSERT INTO network NODE (label, node_type, role) VALUES ('db', 'Host', 'database')",
-    );
+    ] {
+        exec(rt, sql);
+    }
 
     let gateway = graph_node_id(rt, "network", "gateway");
     let app = graph_node_id(rt, "network", "app");
     let db = graph_node_id(rt, "network", "db");
+    for (from, to, weight) in [(&gateway, &app, 1.0), (&app, &db, 1.0), (&gateway, &db, 5.0)] {
+        exec(
+            rt,
+            &format!("INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', {from}, {to}, {weight:.1})"),
+        );
+    }
 
-    exec(
-        &query,
-        &format!(
-            "INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', {gateway}, {app}, 1.0)"
-        ),
-    );
-    exec(
-        &query,
-        &format!(
-            "INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', {app}, {db}, 1.0)"
-        ),
-    );
-    exec(
-        &query,
-        &format!(
-            "INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', {gateway}, {db}, 5.0)"
-        ),
-    );
-
-    exec(
-        &query,
+    for sql in [
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'gateway guide')",
-    );
-    exec(
-        &query,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([0.0, 1.0], 'database manual')",
-    );
-    exec(
-        &query,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([0.5, 0.5], 'shared note')",
-    );
-
-    exec(
-        &query,
         "CREATE TIMESERIES metrics RETENTION 7 d CHUNK_SIZE 64 DOWNSAMPLE 1h:5m:avg",
-    );
-    exec(
-        &query,
         "INSERT INTO metrics (metric, value, tags, timestamp) VALUES ('cpu.usage', 10.0, '{\"host\":\"srv-a\",\"region\":\"sa\"}', 0)",
-    );
-    exec(
-        &query,
         "INSERT INTO metrics (metric, value, tags, timestamp) VALUES ('cpu.usage', 20.0, '{\"host\":\"srv-a\",\"region\":\"sa\"}', 60000000000)",
-    );
-    exec(
-        &query,
         "INSERT INTO metrics (metric, value, tags, timestamp) VALUES ('cpu.usage', 30.0, '{\"host\":\"srv-b\",\"region\":\"sa\"}', 300000000000)",
-    );
-
-    exec(
-        &query,
         "CREATE TABLE auth_accounts (username TEXT PRIMARY KEY, pw PASSWORD)",
-    );
-    exec(
-        &query,
         "INSERT INTO auth_accounts (username, pw) VALUES ('alice', PASSWORD('MyP@ss123'))",
-    );
+    ] {
+        exec(rt, sql);
+    }
 }
 
 pub fn logical_insert_record(
@@ -458,72 +382,30 @@ pub fn logical_insert_record(
 pub fn build_api_fixture(rt: &RedDBRuntime) {
     let schema = SchemaUseCases::new(rt);
     let entity = EntityUseCases::new(rt);
-    let query = rt;
+    let col = |name: &str, data_type: &str, primary_key, unique, not_null, default: Option<&str>| {
+        CreateTableColumnInput {
+            name: name.into(),
+            data_type: data_type.into(),
+            not_null,
+            default: default.map(Into::into),
+            compress: None,
+            unique,
+            primary_key,
+            enum_variants: Vec::new(),
+            array_element: None,
+            decimal_precision: None,
+        }
+    };
 
     schema
         .create_table(CreateTableInput {
             name: "accounts".into(),
             columns: vec![
-                CreateTableColumnInput {
-                    name: "id".into(),
-                    data_type: "TEXT".into(),
-                    not_null: false,
-                    default: None,
-                    compress: None,
-                    unique: false,
-                    primary_key: true,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
-                },
-                CreateTableColumnInput {
-                    name: "username".into(),
-                    data_type: "TEXT".into(),
-                    not_null: false,
-                    default: None,
-                    compress: None,
-                    unique: true,
-                    primary_key: false,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
-                },
-                CreateTableColumnInput {
-                    name: "status".into(),
-                    data_type: "TEXT".into(),
-                    not_null: true,
-                    default: Some("active".into()),
-                    compress: None,
-                    unique: false,
-                    primary_key: false,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
-                },
-                CreateTableColumnInput {
-                    name: "tier".into(),
-                    data_type: "TEXT".into(),
-                    not_null: false,
-                    default: Some("basic".into()),
-                    compress: None,
-                    unique: false,
-                    primary_key: false,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
-                },
-                CreateTableColumnInput {
-                    name: "score".into(),
-                    data_type: "FLOAT".into(),
-                    not_null: false,
-                    default: None,
-                    compress: None,
-                    unique: false,
-                    primary_key: false,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
-                },
+                col("id", "TEXT", true, false, false, None),
+                col("username", "TEXT", false, true, false, None),
+                col("status", "TEXT", false, false, true, Some("active")),
+                col("tier", "TEXT", false, false, false, Some("basic")),
+                col("score", "FLOAT", false, false, false, None),
             ],
             if_not_exists: false,
             default_ttl_ms: Some(ACCOUNTS_TTL_MS),
@@ -535,204 +417,109 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
         })
         .expect("api create_table accounts should succeed");
 
-    entity
-        .create_row(CreateRowInput {
-            collection: "accounts".into(),
-            fields: vec![
-                ("id".into(), Value::text("u1")),
-                ("username".into(), Value::text("alice")),
-                ("status".into(), Value::text("active")),
-                ("score".into(), Value::Float(91.5)),
-            ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
-        })
-        .expect("api row alice should succeed");
-    entity
-        .create_row(CreateRowInput {
-            collection: "accounts".into(),
-            fields: vec![
-                ("id".into(), Value::text("u2")),
-                ("username".into(), Value::text("bob")),
-                ("status".into(), Value::text("suspended")),
-                ("tier".into(), Value::text("enterprise")),
-                ("score".into(), Value::Float(72.0)),
-            ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
-        })
-        .expect("api row bob should succeed");
-    entity
-        .create_row(CreateRowInput {
-            collection: "accounts".into(),
-            fields: vec![
-                ("id".into(), Value::text("u3")),
-                ("username".into(), Value::text("carol")),
-                ("status".into(), Value::text("active")),
-                ("tier".into(), Value::text("pro")),
-                ("score".into(), Value::Float(88.25)),
-            ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
-        })
-        .expect("api row carol should succeed");
+    for (label, fields) in [
+        ("alice", vec![("id", Value::text("u1")), ("username", Value::text("alice")), ("status", Value::text("active")), ("score", Value::Float(91.5))]),
+        ("bob", vec![("id", Value::text("u2")), ("username", Value::text("bob")), ("status", Value::text("suspended")), ("tier", Value::text("enterprise")), ("score", Value::Float(72.0))]),
+        ("carol", vec![("id", Value::text("u3")), ("username", Value::text("carol")), ("status", Value::text("active")), ("tier", Value::text("pro")), ("score", Value::Float(88.25))]),
+    ] {
+        entity
+            .create_row(CreateRowInput {
+                collection: "accounts".into(),
+                fields: fields.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+                metadata: vec![],
+                node_links: vec![],
+                vector_links: vec![],
+            })
+            .unwrap_or_else(|e| panic!("api row {label} should succeed: {e:?}"));
+    }
 
-    entity
-        .create_document(CreateDocumentInput {
-            collection: "docs".into(),
-            body: json!({
-                "category": "ops",
-                "slug": "guide",
-                "title": "Guide"
-            }),
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
-        })
-        .expect("api document guide should succeed");
-    entity
-        .create_document(CreateDocumentInput {
-            collection: "docs".into(),
-            body: json!({
-                "category": "db",
-                "slug": "runbook",
-                "title": "Runbook"
-            }),
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
-        })
-        .expect("api document runbook should succeed");
+    for (category, slug, title) in [("ops", "guide", "Guide"), ("db", "runbook", "Runbook")] {
+        entity
+            .create_document(CreateDocumentInput {
+                collection: "docs".into(),
+                body: json!({ "category": category, "slug": slug, "title": title }),
+                metadata: vec![],
+                node_links: vec![],
+                vector_links: vec![],
+            })
+            .unwrap_or_else(|e| panic!("api document {slug} should succeed: {e:?}"));
+    }
 
-    entity
-        .create_kv(CreateKvInput {
-            collection: "settings".into(),
-            key: "feature_flag".into(),
-            value: Value::Boolean(true),
-            metadata: vec![],
-        })
-        .expect("api kv feature_flag should succeed");
-    entity
-        .create_kv(CreateKvInput {
-            collection: "settings".into(),
-            key: "max_retries".into(),
-            value: Value::Integer(3),
-            metadata: vec![],
-        })
-        .expect("api kv max_retries should succeed");
+    for (key, value) in [
+        ("feature_flag", Value::Boolean(true)),
+        ("max_retries", Value::Integer(3)),
+    ] {
+        entity
+            .create_kv(CreateKvInput {
+                collection: "settings".into(),
+                key: key.into(),
+                value,
+                metadata: vec![],
+            })
+            .unwrap_or_else(|e| panic!("api kv {key} should succeed: {e:?}"));
+    }
 
-    exec(
-        &query,
+    for sql in [
         "CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 3",
-    );
-    exec(&query, "QUEUE GROUP CREATE tasks workers");
-    exec(&query, "QUEUE PUSH tasks 'job-1'");
-    exec(&query, "QUEUE PUSH tasks 'job-2'");
+        "QUEUE GROUP CREATE tasks workers",
+        "QUEUE PUSH tasks 'job-1'",
+        "QUEUE PUSH tasks 'job-2'",
+    ] {
+        exec(rt, sql);
+    }
 
-    let gateway = entity
-        .create_node(CreateNodeInput {
-            collection: "network".into(),
-            label: "gateway".into(),
-            node_type: Some("Host".into()),
-            properties: vec![("role".into(), Value::text("gateway"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
-        })
-        .expect("api graph node gateway should succeed");
-    let app = entity
-        .create_node(CreateNodeInput {
-            collection: "network".into(),
-            label: "app".into(),
-            node_type: Some("Host".into()),
-            properties: vec![("role".into(), Value::text("application"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
-        })
-        .expect("api graph node app should succeed");
-    let db = entity
-        .create_node(CreateNodeInput {
-            collection: "network".into(),
-            label: "db".into(),
-            node_type: Some("Host".into()),
-            properties: vec![("role".into(), Value::text("database"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
-        })
-        .expect("api graph node db should succeed");
+    let mk_node = |label: &str, role: &str| {
+        entity
+            .create_node(CreateNodeInput {
+                collection: "network".into(),
+                label: label.into(),
+                node_type: Some("Host".into()),
+                properties: vec![("role".into(), Value::text(role))],
+                metadata: vec![],
+                embeddings: vec![],
+                table_links: vec![],
+                node_links: vec![],
+            })
+            .unwrap_or_else(|e| panic!("api graph node {label} should succeed: {e:?}"))
+    };
+    let gateway = mk_node("gateway", "gateway");
+    let app = mk_node("app", "application");
+    let db = mk_node("db", "database");
 
-    entity
-        .create_edge(CreateEdgeInput {
-            collection: "network".into(),
-            label: "connects".into(),
-            from: gateway.id,
-            to: app.id,
-            weight: Some(1.0),
-            properties: vec![],
-            metadata: vec![],
-        })
-        .expect("api graph edge gateway->app should succeed");
-    entity
-        .create_edge(CreateEdgeInput {
-            collection: "network".into(),
-            label: "connects".into(),
-            from: app.id,
-            to: db.id,
-            weight: Some(1.0),
-            properties: vec![],
-            metadata: vec![],
-        })
-        .expect("api graph edge app->db should succeed");
-    entity
-        .create_edge(CreateEdgeInput {
-            collection: "network".into(),
-            label: "connects".into(),
-            from: gateway.id,
-            to: db.id,
-            weight: Some(5.0),
-            properties: vec![],
-            metadata: vec![],
-        })
-        .expect("api graph edge gateway->db should succeed");
+    for (from, to, weight) in [
+        (gateway.id, app.id, 1.0),
+        (app.id, db.id, 1.0),
+        (gateway.id, db.id, 5.0),
+    ] {
+        entity
+            .create_edge(CreateEdgeInput {
+                collection: "network".into(),
+                label: "connects".into(),
+                from,
+                to,
+                weight: Some(weight),
+                properties: vec![],
+                metadata: vec![],
+            })
+            .expect("api graph edge should succeed");
+    }
 
-    entity
-        .create_vector(CreateVectorInput {
-            collection: "embeddings".into(),
-            dense: vec![1.0, 0.0],
-            content: Some("gateway guide".into()),
-            metadata: vec![],
-            link_row: None,
-            link_node: None,
-        })
-        .expect("api vector gateway should succeed");
-    entity
-        .create_vector(CreateVectorInput {
-            collection: "embeddings".into(),
-            dense: vec![0.0, 1.0],
-            content: Some("database manual".into()),
-            metadata: vec![],
-            link_row: None,
-            link_node: None,
-        })
-        .expect("api vector database should succeed");
-    entity
-        .create_vector(CreateVectorInput {
-            collection: "embeddings".into(),
-            dense: vec![0.5, 0.5],
-            content: Some("shared note".into()),
-            metadata: vec![],
-            link_row: None,
-            link_node: None,
-        })
-        .expect("api vector shared should succeed");
+    for (dense, content) in [
+        (vec![1.0, 0.0], "gateway guide"),
+        (vec![0.0, 1.0], "database manual"),
+        (vec![0.5, 0.5], "shared note"),
+    ] {
+        entity
+            .create_vector(CreateVectorInput {
+                collection: "embeddings".into(),
+                dense,
+                content: Some(content.into()),
+                metadata: vec![],
+                link_row: None,
+                link_node: None,
+            })
+            .expect("api vector should succeed");
+    }
 
     schema
         .create_timeseries(CreateTimeSeriesInput {
@@ -744,45 +531,22 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
         })
         .expect("api create_timeseries should succeed");
 
-    entity
-        .create_timeseries_point(CreateTimeSeriesPointInput {
-            collection: "metrics".into(),
-            metric: "cpu.usage".into(),
-            value: 10.0,
-            timestamp_ns: Some(0),
-            tags: vec![
-                ("host".into(), "srv-a".into()),
-                ("region".into(), "sa".into()),
-            ],
-            metadata: vec![],
-        })
-        .expect("api timeseries point 1 should succeed");
-    entity
-        .create_timeseries_point(CreateTimeSeriesPointInput {
-            collection: "metrics".into(),
-            metric: "cpu.usage".into(),
-            value: 20.0,
-            timestamp_ns: Some(60_000_000_000),
-            tags: vec![
-                ("host".into(), "srv-a".into()),
-                ("region".into(), "sa".into()),
-            ],
-            metadata: vec![],
-        })
-        .expect("api timeseries point 2 should succeed");
-    entity
-        .create_timeseries_point(CreateTimeSeriesPointInput {
-            collection: "metrics".into(),
-            metric: "cpu.usage".into(),
-            value: 30.0,
-            timestamp_ns: Some(FIVE_MINUTES_NS),
-            tags: vec![
-                ("host".into(), "srv-b".into()),
-                ("region".into(), "sa".into()),
-            ],
-            metadata: vec![],
-        })
-        .expect("api timeseries point 3 should succeed");
+    for (value, timestamp_ns, host) in [
+        (10.0, 0, "srv-a"),
+        (20.0, 60_000_000_000, "srv-a"),
+        (30.0, FIVE_MINUTES_NS, "srv-b"),
+    ] {
+        entity
+            .create_timeseries_point(CreateTimeSeriesPointInput {
+                collection: "metrics".into(),
+                metric: "cpu.usage".into(),
+                value,
+                timestamp_ns: Some(timestamp_ns),
+                tags: vec![("host".into(), host.into()), ("region".into(), "sa".into())],
+                metadata: vec![],
+            })
+            .expect("api timeseries point should succeed");
+    }
 }
 
 pub fn checkpoint_and_reopen(path: &PersistentDbPath, rt: RedDBRuntime) -> RedDBRuntime {
@@ -956,108 +720,48 @@ pub fn assert_shared_query_behavior(rt: &RedDBRuntime) {
 }
 
 pub fn apply_end_to_end_mutations(rt: &RedDBRuntime) {
-    let query = rt;
-
-    exec(
-        &query,
+    for sql in [
         "UPDATE accounts SET tier = 'team' WHERE username = 'alice'",
-    );
-    exec(
-        &query,
         "UPDATE accounts SET status = 'active', tier = 'enterprise', score = 80.0 WHERE username = 'bob'",
-    );
-    exec(&query, "DELETE FROM accounts WHERE username = 'carol'");
-    exec(
-        &query,
+        "DELETE FROM accounts WHERE username = 'carol'",
         "INSERT INTO accounts (id, username, status, tier, score) VALUES ('u4', 'dora', 'suspended', 'basic', 66.0)",
-    );
-
-    exec(&query, "DELETE FROM docs WHERE slug = 'runbook'");
-    exec(
-        &query,
+        "DELETE FROM docs WHERE slug = 'runbook'",
         "INSERT INTO docs DOCUMENT VALUES ({\"category\":\"ops\",\"slug\":\"faq\",\"title\":\"FAQ\"})",
-    );
-
-    exec(&query, "DELETE FROM settings WHERE key = 'feature_flag'");
-    exec(
-        &query,
+        "DELETE FROM settings WHERE key = 'feature_flag'",
         "INSERT INTO settings KV (key, value) VALUES ('feature_flag', false)",
-    );
-    exec(&query, "DELETE FROM settings WHERE key = 'max_retries'");
-    exec(
-        &query,
+        "DELETE FROM settings WHERE key = 'max_retries'",
         "INSERT INTO settings KV (key, value) VALUES ('max_retries', 5)",
-    );
-
-    exec(
-        &query,
         "CREATE QUEUE workflow WITH DLQ workflow_failed MAX_ATTEMPTS 3 LOCK_DEADLINE_MS 1",
-    );
-    exec(&query, "QUEUE GROUP CREATE workflow workers");
-    exec(&query, "QUEUE PUSH workflow 'task-a'");
+        "QUEUE GROUP CREATE workflow workers",
+        "QUEUE PUSH workflow 'task-a'",
+    ] {
+        exec(rt, sql);
+    }
 
-    let delivered = exec(
-        &query,
-        "QUEUE READ workflow GROUP workers CONSUMER worker1 COUNT 1",
-    );
-    let message_id = text(&delivered.result.records[0], "message_id");
-    assert_eq!(
-        text(&delivered.result.records[0], "payload"),
-        "task-a",
-        "workflow read should deliver the inserted payload"
-    );
-    assert_eq!(
-        text(&delivered.result.records[0], "consumer"),
-        "worker1",
-        "workflow read should bind the first consumer"
-    );
+    let delivered = exec(rt, "QUEUE READ workflow GROUP workers CONSUMER worker1 COUNT 1");
+    let rec = &delivered.result.records[0];
+    let message_id = text(rec, "message_id");
+    assert_eq!(text(rec, "payload"), "task-a", "workflow read should deliver the inserted payload");
+    assert_eq!(text(rec, "consumer"), "worker1", "workflow read should bind the first consumer");
 
     std::thread::sleep(Duration::from_millis(5));
-    let claimed = exec(
-        &query,
-        "QUEUE CLAIM workflow GROUP workers CONSUMER worker2 MIN_IDLE 0",
-    );
-    assert_eq!(
-        text(&claimed.result.records[0], "message_id"),
-        message_id,
-        "workflow claim should keep the same message id"
-    );
-    assert_eq!(
-        text(&claimed.result.records[0], "consumer"),
-        "worker2",
-        "workflow claim should transfer the pending message"
-    );
-    exec(
-        &query,
-        &format!("QUEUE ACK workflow GROUP workers '{message_id}'"),
-    );
+    let claimed = exec(rt, "QUEUE CLAIM workflow GROUP workers CONSUMER worker2 MIN_IDLE 0");
+    let crec = &claimed.result.records[0];
+    assert_eq!(text(crec, "message_id"), message_id, "workflow claim should keep the same message id");
+    assert_eq!(text(crec, "consumer"), "worker2", "workflow claim should transfer the pending message");
 
-    exec(
-        &query,
-        "INSERT INTO network NODE (label, node_type, role) VALUES ('cache', 'Host', 'cache')",
-    );
+    exec(rt, &format!("QUEUE ACK workflow GROUP workers '{message_id}'"));
+    exec(rt, "INSERT INTO network NODE (label, node_type, role) VALUES ('cache', 'Host', 'cache')");
     let app = graph_node_id(rt, "network", "app");
     let cache = graph_node_id(rt, "network", "cache");
-    exec(
-        &query,
-        &format!(
-            "INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', {app}, {cache}, 0.5)"
-        ),
-    );
-
-    exec(
-        &query,
+    exec(rt, &format!("INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', {app}, {cache}, 0.5)"));
+    for sql in [
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([0.9, 0.1], 'gateway followup')",
-    );
-
-    exec(
-        &query,
         "INSERT INTO metrics (metric, value, tags, timestamp) VALUES ('cpu.usage', 50.0, '{\"host\":\"srv-a\",\"region\":\"sa\"}', 600000000000)",
-    );
-    exec(
-        &query,
         "INSERT INTO metrics (metric, value, tags, timestamp) VALUES ('mem.usage', 70.0, '{\"host\":\"srv-a\",\"region\":\"sa\"}', 0)",
-    );
+    ] {
+        exec(rt, sql);
+    }
 }
 
 pub fn assert_end_to_end_query_behavior(rt: &RedDBRuntime) {
@@ -1414,7 +1118,7 @@ pub fn assert_native_consistency(rt: &RedDBRuntime) {
     );
 }
 
-fn exec(query: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
+pub fn exec(query: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
     query
         .execute(ExecuteQueryInput {
             query: sql.to_string(),
@@ -1422,7 +1126,26 @@ fn exec(query: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
         .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
 }
 
-fn graph_node_id(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
+pub fn exec_ok(query: &RedDBRuntime, sql: &str) {
+    let _ = exec(query, sql);
+}
+
+pub fn in_memory_runtime() -> RedDBRuntime {
+    RedDBRuntime::in_memory().expect("failed to create in-memory runtime")
+}
+
+pub fn only_record(result: &reddb::runtime::RuntimeQueryResult) -> &UnifiedRecord {
+    assert_eq!(
+        result.result.records.len(),
+        1,
+        "expected one row for query `{}`, got {}",
+        result.query,
+        result.result.records.len(),
+    );
+    &result.result.records[0]
+}
+
+pub fn graph_node_id(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
     collection_entities(rt, collection)
         .into_iter()
         .find_map(|entity| match &entity.kind {
@@ -1681,7 +1404,7 @@ fn value_repr(value: &Value) -> String {
     }
 }
 
-fn text(record: &UnifiedRecord, column: &str) -> String {
+pub fn text(record: &UnifiedRecord, column: &str) -> String {
     match record.get(column) {
         Some(Value::Text(value)) => value.to_string(),
         Some(Value::UnsignedInteger(value)) => value.to_string(),
@@ -1690,7 +1413,14 @@ fn text(record: &UnifiedRecord, column: &str) -> String {
     }
 }
 
-fn uint(record: &UnifiedRecord, column: &str) -> u64 {
+pub fn text_ref<'a>(record: &'a UnifiedRecord, column: &str) -> &'a str {
+    match record.get(column) {
+        Some(Value::Text(value)) => value.as_ref(),
+        other => panic!("expected text value for {column}, got {other:?}"),
+    }
+}
+
+pub fn uint(record: &UnifiedRecord, column: &str) -> u64 {
     match record.get(column) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
@@ -1698,7 +1428,7 @@ fn uint(record: &UnifiedRecord, column: &str) -> u64 {
     }
 }
 
-fn float(record: &UnifiedRecord, column: &str) -> f64 {
+pub fn float(record: &UnifiedRecord, column: &str) -> f64 {
     match record.get(column) {
         Some(Value::Float(value)) => *value,
         Some(Value::Integer(value)) => *value as f64,
@@ -1707,14 +1437,181 @@ fn float(record: &UnifiedRecord, column: &str) -> f64 {
     }
 }
 
-fn boolean(record: &UnifiedRecord, column: &str) -> bool {
+pub fn boolean(record: &UnifiedRecord, column: &str) -> bool {
     match record.get(column) {
         Some(Value::Boolean(value)) => *value,
         other => panic!("expected boolean for {column}, got {other:?}"),
     }
 }
 
-#[allow(dead_code)]
-fn _exists(path: &Path) -> bool {
-    path.exists()
+pub fn pick_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local_addr").port();
+    drop(listener);
+    port
+}
+
+pub async fn wait_for_port(port: u16, max_ms: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_millis(max_ms);
+    while std::time::Instant::now() < deadline {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("server never came up on port {port}");
+}
+
+pub fn as_user<T>(name: &str, role: reddb::auth::Role, f: impl FnOnce() -> T) -> T {
+    reddb::runtime::mvcc::set_current_auth_identity(name.to_string(), role);
+    let out = f();
+    reddb::runtime::mvcc::clear_current_auth_identity();
+    out
+}
+
+pub fn attach_alice_policy(store: &reddb::auth::AuthStore, id: &str, statements: &str) {
+    let policy = format!(r#"{{"id":"{id}","version":1,"statements":{statements}}}"#);
+    store
+        .put_policy(
+            reddb::auth::policies::Policy::from_json_str(&policy).expect("valid policy json"),
+        )
+        .expect("put policy");
+    store
+        .attach_policy(
+            reddb::auth::store::PrincipalRef::User(reddb::auth::UserId::platform("alice")),
+            id,
+        )
+        .expect("attach policy");
+}
+
+pub fn open_runtime_with_vault(
+    path: &Path,
+    certificate: &str,
+) -> (RedDBRuntime, Arc<reddb::auth::AuthStore>) {
+    let options = RedDBOptions::persistent(path)
+        .with_storage_profile(StorageDeployPreset::Serverless.selection())
+        .expect("serverless storage profile should expose pager");
+    let rt = RedDBRuntime::with_options(options).expect("runtime should open");
+    let pager = Arc::clone(
+        rt.db()
+            .store()
+            .pager()
+            .expect("persistent runtime should expose pager"),
+    );
+    let auth = Arc::new(
+        reddb::auth::AuthStore::with_vault_certificate(
+            reddb::auth::AuthConfig::default(),
+            pager,
+            certificate,
+        )
+        .expect("vault should open"),
+    );
+    rt.set_auth_store(Arc::clone(&auth));
+    (rt, auth)
+}
+
+pub fn spawn_http_server_for(rt: RedDBRuntime) -> String {
+    let server = reddb::server::RedDBServer::new(rt);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    server.serve_in_background_on(listener);
+    addr.to_string()
+}
+
+pub fn spawn_persistent_http_server(tag: &str) -> (TempDbFile, RedDBRuntime, String) {
+    let (db, rt) = persistent_runtime(tag);
+    let addr = spawn_http_server_for(rt.clone());
+    (db, rt, addr)
+}
+
+pub fn http_request_str(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+    use std::io::{Read, Write};
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    if let Some(body) = body {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        ));
+    } else {
+        request.push_str("\r\n");
+    }
+    let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .expect("set write timeout");
+    stream.write_all(request.as_bytes()).expect("write request");
+    stream.flush().expect("flush request");
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let response = String::from_utf8_lossy(&buf).into_owned();
+    let status = response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|part| part.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    (status, body)
+}
+
+pub fn http_request_json(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<::serde_json::Value>,
+) -> (u16, ::serde_json::Value) {
+    let body_text = body.map(|b| b.to_string());
+    let (status, raw) = http_request_str(addr, method, path, body_text.as_deref());
+    let parsed = ::serde_json::from_str(&raw)
+        .unwrap_or_else(|_| ::serde_json::json!({ "raw": raw }));
+    (status, parsed)
+}
+
+pub fn http_get_json(addr: &str, path: &str) -> (u16, ::serde_json::Value) {
+    http_request_json(addr, "GET", path, None)
+}
+
+pub fn post_query_json(addr: &str, query: &str) -> ::serde_json::Value {
+    let payload = ::serde_json::json!({ "query": query });
+    let (status, parsed) = http_request_json(addr, "POST", "/query", Some(payload));
+    assert_eq!(status, 200, "expected 200 for query {query:?}, got {parsed}");
+    assert_eq!(
+        parsed.get("ok").and_then(::serde_json::Value::as_bool),
+        Some(true),
+        "expected ok=true for query {query:?}, got {parsed}"
+    );
+    parsed
+}
+
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn b64url(bytes: &[u8]) -> String {
+    const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    for chunk in bytes.chunks(3) {
+        let n = ((chunk[0] as u32) << 16)
+            | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
+            | (*chunk.get(2).unwrap_or(&0) as u32);
+        out.push(ALPHA[((n >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHA[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHA[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHA[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
 }

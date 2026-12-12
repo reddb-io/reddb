@@ -1,8 +1,6 @@
 //! Legacy sidecar toggles cannot override the runtime single-database contract.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::{
     set_meta_json_sidecar_enabled, PhysicalMetadataFile, RedDBOptions, RedDBRuntime,

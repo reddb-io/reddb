@@ -9,8 +9,6 @@
 // Everything here is exercised through the high-level RQL seam
 // (`RedDBRuntime::execute_query`), the same surface every client speaks.
 
-#[path = "../../support/mod.rs"]
-mod support;
 
 use std::collections::BTreeSet;
 

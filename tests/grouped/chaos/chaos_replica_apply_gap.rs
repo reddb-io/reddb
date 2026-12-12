@@ -12,9 +12,7 @@ use reddb::replication::logical::{
 };
 use reddb::storage::RedDB;
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 fn temp_path(prefix: &str) -> support::TempDbFile {
     support::temp_db_file(prefix)

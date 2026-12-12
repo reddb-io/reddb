@@ -11,9 +11,7 @@
 //!   4. Manifests written before the checksum field was introduced
 //!      (`snapshot_sha256: None`) still restore — backward compat.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::storage::backend::LocalBackend;
 use reddb::storage::wal::{archive_snapshot, publish_snapshot_manifest, PointInTimeRecovery};

@@ -14,15 +14,14 @@
 //! Those quoted-number and stringified-array shapes are exactly the
 //! "placeholder strings" user-story 26 calls out as broken.
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::{exec, in_memory_runtime as runtime, only_record};
+use crate::support;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use reddb::json::Value as JsonValue;
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
 use reddb::server::RedDBServer;
 use reddb::storage::query::unified::UnifiedRecord;
 use reddb_types::Value;
@@ -36,26 +35,6 @@ const SETUP_SQL: [&str; 2] = [
        roles: ['edge', 'cache'], owner: {team: 'ops', tier: 2}}, \
       1704067200000000000)",
 ];
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn only_record(result: &RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected exactly one row, got {} for `{}`",
-        result.result.records.len(),
-        result.query
-    );
-    &result.result.records[0]
-}
 
 fn tags_object(row: &UnifiedRecord) -> JsonValue {
     match row.get("tags") {

@@ -28,14 +28,9 @@
 //!   `parser/table.rs`. Must point at `SELECT *` / bare columns / queue
 //!   verbs.
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::in_memory_runtime as runtime;
 
 use reddb::runtime::RedDBRuntime;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn err_text(rt: &RedDBRuntime, sql: &str) -> String {
     let err = rt

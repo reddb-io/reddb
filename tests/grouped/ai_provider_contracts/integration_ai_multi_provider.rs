@@ -11,23 +11,17 @@
 //! We do not hit real network. Compatible providers reach the HTTP
 //! transport and fail there, which proves the guard was passed.
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::{in_memory_runtime as rt, spawn_http_server_for as spawn_http_server};
+use crate::support;
 
 use reddb::ai::{grpc_embeddings, parse_provider, AiProvider};
 use reddb::application::{ExecuteQueryInput, SearchSimilarInput};
 use reddb::json::{Map, Value as JsonValue};
 use reddb::runtime::ai::local_embedding::clear_local_embedding_backend_for_tests;
 use reddb::runtime::ai::provider_capabilities::{Modality, Registry};
-use reddb::server::RedDBServer;
-use reddb::RedDBRuntime;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::time::Duration;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 fn assert_local_models_disabled_error(msg: &str) {
     let lower = msg.to_ascii_lowercase();
@@ -35,14 +29,6 @@ fn assert_local_models_disabled_error(msg: &str) {
     assert!(lower.contains("local-models"), "{msg}");
     assert!(lower.contains("feature"), "{msg}");
     assert!(lower.contains("ollama"), "{msg}");
-}
-
-fn spawn_http_server(rt: RedDBRuntime) -> String {
-    let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr");
-    server.serve_in_background_on(listener);
-    addr.to_string()
 }
 
 fn spawn_persistent_http_server(tag: &str) -> (support::TempDbFile, String) {

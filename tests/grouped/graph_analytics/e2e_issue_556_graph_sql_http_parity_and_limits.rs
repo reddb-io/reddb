@@ -25,35 +25,15 @@
 //! 4. Regression tests for parity + limit behavior — the above five
 //!    tests collectively satisfy this bullet.
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::{exec, in_memory_runtime as runtime, post_query_json as post_query, text};
+use crate::support;
 
-use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::PathBuf;
-use std::time::Duration;
 
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
+use reddb::runtime::RedDBRuntime;
 use reddb::server::RedDBServer;
-use reddb::storage::query::UnifiedRecord;
-use reddb_types::Value;
-use serde_json::{json, Value as JsonValue};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn text(record: &UnifiedRecord, column: &str) -> String {
-    match record.get(column) {
-        Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text column {column}, got {other:?}"),
-    }
-}
+use serde_json::json;
 
 // ---------------------------------------------------------------------------
 // HTTP helpers (kept local so the test file remains self-contained, mirroring
@@ -67,45 +47,6 @@ fn spawn_http_server() -> (support::TempDbFile, String) {
     let addr = listener.local_addr().expect("local addr");
     server.serve_in_background_on(listener);
     (db, addr.to_string())
-}
-
-fn post_query(addr: &str, query: &str) -> JsonValue {
-    let body = json!({ "query": query }).to_string();
-    let request = format!(
-        "POST /query HTTP/1.1\r\n\
-         Host: localhost\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\
-         \r\n\
-         {}",
-        body.len(),
-        body
-    );
-
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("set write timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
-
-    let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
-    assert!(
-        response.starts_with("HTTP/1.1 200"),
-        "expected 200 for query {query:?}, got:\n{response}"
-    );
-    let body = response
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body)
-        .expect("HTTP response has body");
-    let parsed: JsonValue = serde_json::from_str(body).expect("json body");
-    assert_eq!(parsed.get("ok").and_then(JsonValue::as_bool), Some(true));
-    parsed
 }
 
 // ---------------------------------------------------------------------------

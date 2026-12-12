@@ -1,15 +1,13 @@
+use crate::support::{as_user, attach_alice_policy, text};
 use std::path::Path;
 use std::sync::Arc;
 
 use reddb::auth::{AuthConfig, AuthStore, Role};
 use reddb::replication::cdc::ChangeOperation;
-use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 const TEST_CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
@@ -41,13 +39,6 @@ fn field<'a>(row: &'a reddb::storage::query::unified::UnifiedRecord, name: &str)
         .unwrap_or_else(|| panic!("missing field {name}: {row:?}"))
 }
 
-fn text(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> String {
-    match field(row, name) {
-        Value::Text(value) => value.to_string(),
-        other => panic!("expected text field {name}, got {other:?}"),
-    }
-}
-
 fn integer(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> i64 {
     match field(row, name) {
         Value::Integer(value) => *value,
@@ -66,30 +57,6 @@ fn tags(row: &reddb::storage::query::unified::UnifiedRecord) -> Vec<String> {
             .collect(),
         other => panic!("expected tag array, got {other:?}"),
     }
-}
-
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
-    out
-}
-
-fn attach_alice_policy(auth: &AuthStore, id: &str, statements: &str) {
-    let policy = format!(
-        r#"{{
-        "id":"{id}",
-        "version":1,
-        "statements":{statements}
-    }}"#
-    );
-    auth.put_policy(reddb::auth::policies::Policy::from_json_str(&policy).unwrap())
-        .unwrap();
-    auth.attach_policy(
-        reddb::auth::store::PrincipalRef::User(reddb::auth::UserId::platform("alice")),
-        id,
-    )
-    .unwrap();
 }
 
 #[test]

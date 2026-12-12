@@ -6,6 +6,9 @@
 
 #![allow(dead_code, unexpected_cfgs)]
 
+#[path = "../support/mod.rs"]
+mod support;
+
 #[path = "timeseries_remaining/shared.rs"]
 mod timeseries_remaining_shared;
 

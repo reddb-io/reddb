@@ -5,9 +5,7 @@
 //! absolute expiry has already passed while they are still waiting for
 //! that delete to arrive.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::path::Path;
 

@@ -12,8 +12,6 @@
 // count verification (incl. the abort-on-mismatch path), atomic swap with a
 // retained backup, and post-swap reads equalling pre-swap reads.
 
-#[path = "../../support/mod.rs"]
-mod support;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

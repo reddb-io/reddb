@@ -1,121 +1,61 @@
 #[path = "../../support/mod.rs"]
 mod support;
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
-
 use reddb::api::DurabilityMode;
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
-use reddb::server::RedDBServer;
-use reddb::storage::query::UnifiedRecord;
+use reddb::runtime::RedDBRuntime;
 use reddb::storage::wal::{WalReader, WalRecord};
 use reddb::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
 use reddb::{RedDBOptions, StorageDeployPreset};
 use reddb_types::Value;
 use serde_json::{json, Value as JsonValue};
-use support::{checkpoint_and_reopen, PersistentDbPath};
+use std::path::Path;
+use support::{
+    boolean as bool_value, checkpoint_and_reopen, exec, in_memory_runtime as runtime, only_record,
+    post_query_json as post_query, spawn_persistent_http_server, uint as uint_value,
+    PersistentDbPath,
+};
 
 const PROB_HLL_STATE_PREFIX: &str = "probabilistic.hll.";
 const PROB_SKETCH_STATE_PREFIX: &str = "probabilistic.sketch.";
 const PROB_FILTER_STATE_PREFIX: &str = "probabilistic.filter.";
 const PROB_ENCODING_MARKER_KEY: &str = "probabilistic.state_encoding";
 
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn only_record(result: &RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected one row for query `{}`",
-        result.query
-    );
-    &result.result.records[0]
-}
-
-fn uint_value(row: &UnifiedRecord, column: &str) -> u64 {
-    match row.get(column) {
-        Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned integer column {column}, got {other:?}"),
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
-}
-
-fn bool_value(row: &UnifiedRecord, column: &str) -> bool {
-    match row.get(column) {
-        Some(Value::Boolean(value)) => *value,
-        other => panic!("expected bool column {column}, got {other:?}"),
-    }
+    out
 }
 
 fn state_key(prefix: &str, name: &str) -> String {
     format!("{prefix}{}", hex_encode(name.as_bytes()))
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn config_values(rt: &RedDBRuntime, key: &str) -> Vec<Value> {
-    let Some(manager) = rt.db().store().get_collection("red.config") else {
-        return Vec::new();
-    };
-    manager
-        .query_all(|_| true)
+fn config_rows(rt: &RedDBRuntime, key: &str) -> Vec<(EntityId, Value)> {
+    let Some(mgr) = rt.db().store().get_collection("red.config") else { return Vec::new() };
+    mgr.query_all(|_| true)
         .into_iter()
-        .filter_map(|entity| {
-            let EntityData::Row(row) = entity.data else {
-                return None;
-            };
+        .filter_map(|e| {
+            let EntityData::Row(row) = e.data else { return None };
             let named = row.named?;
-            let Some(Value::Text(candidate)) = named.get("key") else {
-                return None;
-            };
-            if candidate.as_ref() == key {
-                named.get("value").cloned()
-            } else {
-                None
-            }
+            matches!(named.get("key"), Some(Value::Text(k)) if k.as_ref() == key)
+                .then(|| Some((e.id, named.get("value")?.clone())))
+                .flatten()
         })
         .collect()
 }
 
+fn config_values(rt: &RedDBRuntime, key: &str) -> Vec<Value> {
+    config_rows(rt, key).into_iter().map(|(_, v)| v).collect()
+}
+
 fn delete_config_key(rt: &RedDBRuntime, key: &str) {
     let store = rt.db().store();
-    let Some(manager) = store.get_collection("red.config") else {
-        return;
-    };
-    let ids: Vec<EntityId> = manager
-        .query_all(|_| true)
-        .into_iter()
-        .filter_map(|entity| {
-            let EntityData::Row(row) = &entity.data else {
-                return None;
-            };
-            let named = row.named.as_ref()?;
-            let Some(Value::Text(candidate)) = named.get("key") else {
-                return None;
-            };
-            (candidate.as_ref() == key).then_some(entity.id)
-        })
-        .collect();
-    for id in ids {
-        store
-            .delete("red.config", id)
-            .expect("delete seeded config row");
+    for (id, _) in config_rows(rt, key) {
+        store.delete("red.config", id).expect("delete seeded config row");
     }
 }
 
@@ -124,36 +64,23 @@ fn insert_config_value(rt: &RedDBRuntime, key: &str, value: Value) {
     let _ = store.get_or_create_collection("red.config");
     let entity = UnifiedEntity::new(
         EntityId::new(0),
-        EntityKind::TableRow {
-            table: std::sync::Arc::from("red.config"),
-            row_id: 0,
-        },
+        EntityKind::TableRow { table: std::sync::Arc::from("red.config"), row_id: 0 },
         EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(Box::new(
-                [
-                    ("key".to_string(), Value::text(key.to_string())),
-                    ("value".to_string(), value),
-                ]
-                .into_iter()
-                .collect(),
-            )),
+            named: Some(Box::new([("key".into(), Value::text(key)), ("value".into(), value)].into_iter().collect())),
             schema: None,
         }),
     );
-    store
-        .insert_auto("red.config", entity)
-        .expect("insert seeded config row");
+    store.insert_auto("red.config", entity).expect("insert seeded config row");
 }
 
-fn open_persistent_runtime(path: &std::path::Path) -> Result<RedDBRuntime, String> {
-    let path = path.to_string_lossy().to_string();
-    let options = RedDBOptions::persistent(&path)
+fn open_persistent_runtime(path: &Path) -> Result<RedDBRuntime, String> {
+    let options = RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())?;
     RedDBRuntime::with_options(options).map_err(|err| format!("{err:?}"))
 }
 
-fn open_wal_durable_runtime(path: &std::path::Path) -> RedDBRuntime {
+fn open_wal_durable_runtime(path: &Path) -> RedDBRuntime {
     let options = RedDBOptions::persistent(path)
         .with_durability_mode(DurabilityMode::WalDurableGrouped)
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
@@ -161,76 +88,32 @@ fn open_wal_durable_runtime(path: &std::path::Path) -> RedDBRuntime {
     RedDBRuntime::with_options(options).expect("open WAL-durable runtime")
 }
 
-fn wal_file_len(path: &std::path::Path) -> u64 {
-    std::fs::metadata(reddb_file::unified_wal_path(path))
-        .expect("WAL metadata")
-        .len()
+fn wal_file_len(path: &Path) -> u64 {
+    std::fs::metadata(reddb_file::unified_wal_path(path)).expect("WAL metadata").len()
 }
 
-fn spawn_http_server() -> (support::TempDbFile, String) {
-    let (db, rt) = support::persistent_runtime("probabilistic-http");
-    let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr");
-    server.serve_in_background_on(listener);
-    (db, addr.to_string())
+fn assert_err_contains(rt: &RedDBRuntime, sql: &str, needle: &str) {
+    let err = rt.execute_query(sql).expect_err(&format!("expected failure for {sql}"));
+    let msg = format!("{err:?}");
+    assert!(msg.contains(needle), "expected `{needle}` in `{msg}`");
 }
 
-fn post_query(addr: &str, query: &str) -> JsonValue {
-    let body = json!({ "query": query }).to_string();
-    let request = format!(
-        "POST /query HTTP/1.1\r\n\
-         Host: localhost\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\
-         \r\n\
-         {}",
-        body.len(),
-        body
-    );
-
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("set write timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
-
-    let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
-    assert!(
-        response.starts_with("HTTP/1.1 200"),
-        "expected 200 for query {query:?}, got:\n{response}"
-    );
-    let body = response
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body)
-        .expect("HTTP response has body");
-    let parsed: JsonValue = serde_json::from_str(body).expect("json body");
-    assert_eq!(parsed.get("ok").and_then(JsonValue::as_bool), Some(true));
-    parsed
-}
-
-fn http_only_record(response: &JsonValue) -> &JsonValue {
-    let records = response["result"]["records"]
-        .as_array()
-        .expect("result.records array");
+fn http_val<'a>(response: &'a JsonValue, column: &str) -> &'a JsonValue {
+    let records = response["result"]["records"].as_array().expect("result.records array");
     assert_eq!(records.len(), 1, "expected one record in {response}");
-    &records[0]
+    &records[0]["values"][column]
 }
 
-fn http_value<'a>(record: &'a JsonValue, column: &str) -> &'a JsonValue {
-    &record["values"][column]
+fn hll_raw_blob(rt: &RedDBRuntime, key: &str) -> Vec<u8> {
+    match config_values(rt, key).pop() {
+        Some(Value::Blob(bytes)) => bytes,
+        other => panic!("expected raw HLL blob for {key}, got {other:?}"),
+    }
 }
 
 #[test]
 fn probabilistic_sql_read_forms_have_default_columns_and_star_guidance() {
     let rt = runtime();
-
     exec(&rt, "CREATE HLL visitors");
     exec(&rt, "HLL ADD visitors 'alice' 'bob' 'alice'");
     let hll = exec(&rt, "SELECT CARDINALITY FROM visitors");
@@ -249,13 +132,10 @@ fn probabilistic_sql_read_forms_have_default_columns_and_star_guidance() {
     assert_eq!(filter.result.columns, vec!["contains"]);
     assert!(bool_value(only_record(&filter), "contains"));
 
-    let star = rt
-        .execute_query("SELECT * FROM visitors")
-        .expect_err("SELECT * from a probabilistic collection should guide callers");
-    let message = format!("{star:?}");
-    assert!(
-        message.contains("SELECT CARDINALITY, FREQ(...), or CONTAINS(...) read forms"),
-        "unexpected error: {message}"
+    assert_err_contains(
+        &rt,
+        "SELECT * FROM visitors",
+        "SELECT CARDINALITY, FREQ(...), or CONTAINS(...) read forms",
     );
 }
 
@@ -263,45 +143,34 @@ fn probabilistic_sql_read_forms_have_default_columns_and_star_guidance() {
 fn probabilistic_state_survives_reopen_for_commands_and_sql_read_forms() {
     let path = PersistentDbPath::new("probabilistic_public_contract");
     let rt = path.open_runtime();
-
-    exec(&rt, "CREATE HLL visitors");
-    exec(&rt, "HLL ADD visitors 'alice' 'bob' 'alice'");
-
-    exec(&rt, "CREATE SKETCH clicks");
-    exec(&rt, "SKETCH ADD clicks 'signup' 5");
-    exec(&rt, "SKETCH ADD clicks 'login' 2");
-
-    exec(&rt, "CREATE FILTER sessions");
-    exec(&rt, "FILTER ADD sessions 'sess:abc'");
-    exec(&rt, "FILTER ADD sessions 'sess:def'");
+    for sql in [
+        "CREATE HLL visitors",
+        "HLL ADD visitors 'alice' 'bob' 'alice'",
+        "CREATE SKETCH clicks",
+        "SKETCH ADD clicks 'signup' 5",
+        "SKETCH ADD clicks 'login' 2",
+        "CREATE FILTER sessions",
+        "FILTER ADD sessions 'sess:abc'",
+        "FILTER ADD sessions 'sess:def'",
+    ] {
+        exec(&rt, sql);
+    }
 
     let reopened = checkpoint_and_reopen(&path, rt);
-
-    let hll_command = exec(&reopened, "HLL COUNT visitors");
-    assert_eq!(uint_value(only_record(&hll_command), "count"), 2);
-    let hll_sql = exec(
-        &reopened,
-        "SELECT CARDINALITY AS unique_count FROM visitors",
-    );
+    assert_eq!(uint_value(only_record(&exec(&reopened, "HLL COUNT visitors")), "count"), 2);
+    let hll_sql = exec(&reopened, "SELECT CARDINALITY AS unique_count FROM visitors");
     assert_eq!(hll_sql.result.columns, vec!["unique_count"]);
     assert_eq!(uint_value(only_record(&hll_sql), "unique_count"), 2);
 
-    let sketch_command = exec(&reopened, "SKETCH COUNT clicks 'signup'");
-    assert_eq!(uint_value(only_record(&sketch_command), "estimate"), 5);
-    let sketch_info = exec(&reopened, "SKETCH INFO clicks");
-    assert_eq!(uint_value(only_record(&sketch_info), "total"), 7);
+    assert_eq!(uint_value(only_record(&exec(&reopened, "SKETCH COUNT clicks 'signup'")), "estimate"), 5);
+    assert_eq!(uint_value(only_record(&exec(&reopened, "SKETCH INFO clicks")), "total"), 7);
     let sketch_sql = exec(&reopened, "SELECT FREQ('signup') AS freq FROM clicks");
     assert_eq!(sketch_sql.result.columns, vec!["freq"]);
     assert_eq!(uint_value(only_record(&sketch_sql), "freq"), 5);
 
-    let filter_command = exec(&reopened, "FILTER CHECK sessions 'sess:abc'");
-    assert!(bool_value(only_record(&filter_command), "exists"));
-    let filter_info = exec(&reopened, "FILTER INFO sessions");
-    assert_eq!(uint_value(only_record(&filter_info), "count"), 2);
-    let filter_sql = exec(
-        &reopened,
-        "SELECT CONTAINS('sess:abc') AS hit FROM sessions",
-    );
+    assert!(bool_value(only_record(&exec(&reopened, "FILTER CHECK sessions 'sess:abc'")), "exists"));
+    assert_eq!(uint_value(only_record(&exec(&reopened, "FILTER INFO sessions")), "count"), 2);
+    let filter_sql = exec(&reopened, "SELECT CONTAINS('sess:abc') AS hit FROM sessions");
     assert_eq!(filter_sql.result.columns, vec!["hit"]);
     assert!(bool_value(only_record(&filter_sql), "hit"));
 }
@@ -309,19 +178,12 @@ fn probabilistic_state_survives_reopen_for_commands_and_sql_read_forms() {
 #[test]
 fn probabilistic_state_writes_raw_blobs_and_compacts_superseded_rows() {
     let rt = runtime();
-
     exec(&rt, "CREATE HLL visitors");
-    for i in 0..8 {
-        exec(&rt, &format!("HLL ADD visitors 'user-{i}'"));
-    }
-
     exec(&rt, "CREATE SKETCH clicks WIDTH 16 DEPTH 3");
-    for i in 0..8 {
-        exec(&rt, &format!("SKETCH ADD clicks 'button-{i}' {}", i + 1));
-    }
-
     exec(&rt, "CREATE FILTER sessions CAPACITY 100");
     for i in 0..8 {
+        exec(&rt, &format!("HLL ADD visitors 'user-{i}'"));
+        exec(&rt, &format!("SKETCH ADD clicks 'button-{i}' {}", i + 1));
         exec(&rt, &format!("FILTER ADD sessions 'sess-{i}'"));
     }
 
@@ -331,15 +193,8 @@ fn probabilistic_state_writes_raw_blobs_and_compacts_superseded_rows() {
         state_key(PROB_FILTER_STATE_PREFIX, "sessions"),
     ] {
         let values = config_values(&rt, &key);
-        assert_eq!(
-            values.len(),
-            1,
-            "expected compacted single state row for {key}"
-        );
-        assert!(
-            matches!(values.first(), Some(Value::Blob(_))),
-            "expected raw Blob state for {key}, got {values:?}"
-        );
+        assert_eq!(values.len(), 1, "expected compacted single state row for {key}");
+        assert!(matches!(values.first(), Some(Value::Blob(_))), "expected raw Blob for {key}, got {values:?}");
     }
 }
 
@@ -347,74 +202,47 @@ fn probabilistic_state_writes_raw_blobs_and_compacts_superseded_rows() {
 fn hll_add_persists_delta_bytes_and_recovers_from_wal_tail() {
     let db = support::temp_db_file("probabilistic-hll-delta-wal");
     let rt = open_wal_durable_runtime(db.path());
-
     exec(&rt, "CREATE HLL visitors");
-    let before_add_len = wal_file_len(db.path());
+    let before = wal_file_len(db.path());
     exec(&rt, "HLL ADD visitors 'alice'");
-    let add_bytes = wal_file_len(db.path()) - before_add_len;
-
-    assert!(
-        add_bytes < 4096,
-        "single HLL ADD should persist a delta, not the full 16 KiB sketch; wrote {add_bytes} bytes"
-    );
+    let add_bytes = wal_file_len(db.path()) - before;
+    assert!(add_bytes < 4096, "single HLL ADD wrote {add_bytes} bytes");
 
     drop(rt);
     let reopened = open_wal_durable_runtime(db.path());
-    let hll_command = exec(&reopened, "HLL COUNT visitors");
-    assert_eq!(uint_value(only_record(&hll_command), "count"), 1);
+    assert_eq!(uint_value(only_record(&exec(&reopened, "HLL COUNT visitors")), "count"), 1);
 
     let records: Vec<_> = WalReader::open(reddb_file::unified_wal_path(db.path()))
         .expect("open WAL")
         .iter()
-        .map(|record| record.expect("valid WAL record").1)
+        .map(|r| r.expect("valid WAL record").1)
         .collect();
-    assert!(
-        records
-            .iter()
-            .any(|record| matches!(record, WalRecord::ProbabilisticDelta { .. })),
-        "WAL should carry a dedicated probabilistic delta record"
-    );
+    assert!(records.iter().any(|r| matches!(r, WalRecord::ProbabilisticDelta { .. })));
 }
 
 #[test]
 fn probabilistic_legacy_hex_state_migrates_once_to_raw_blob() {
     let path = PersistentDbPath::new("probabilistic_legacy_migration");
     let rt = path.open_runtime();
-
     exec(&rt, "CREATE HLL visitors");
     exec(&rt, "HLL ADD visitors 'alice' 'bob'");
     rt.checkpoint().expect("checkpoint full HLL snapshot");
     let key = state_key(PROB_HLL_STATE_PREFIX, "visitors");
-    let raw = match config_values(&rt, &key).pop() {
-        Some(Value::Blob(bytes)) => bytes,
-        other => panic!("expected raw HLL state before legacy seed, got {other:?}"),
-    };
+    let raw = hll_raw_blob(&rt, &key);
     delete_config_key(&rt, PROB_ENCODING_MARKER_KEY);
     delete_config_key(&rt, &key);
     insert_config_value(&rt, &key, Value::text(hex_encode(&raw)));
 
     drop(rt);
     let reopened = path.open_runtime();
-    let hll_command = exec(&reopened, "HLL COUNT visitors");
-    assert_eq!(uint_value(only_record(&hll_command), "count"), 2);
-
+    assert_eq!(uint_value(only_record(&exec(&reopened, "HLL COUNT visitors")), "count"), 2);
     let values = config_values(&reopened, &key);
-    assert_eq!(
-        values.len(),
-        1,
-        "legacy row should be compacted during migration"
-    );
-    assert!(
-        matches!(values.first(), Some(Value::Blob(bytes)) if bytes == &raw),
-        "expected migrated raw HLL state, got {values:?}"
-    );
-    assert!(
-        matches!(
-            config_values(&reopened, PROB_ENCODING_MARKER_KEY).last(),
-            Some(Value::Text(value)) if value.as_ref() == "raw-v1"
-        ),
-        "migration should stamp the raw encoding marker"
-    );
+    assert_eq!(values.len(), 1);
+    assert!(matches!(values.first(), Some(Value::Blob(bytes)) if bytes == &raw));
+    assert!(matches!(
+        config_values(&reopened, PROB_ENCODING_MARKER_KEY).last(),
+        Some(Value::Text(v)) if v.as_ref() == "raw-v1"
+    ));
 }
 
 #[test]
@@ -425,40 +253,30 @@ fn probabilistic_legacy_hex_state_is_rejected_after_raw_marker() {
         .expect("temp dir");
     let path = dir.path().join("data.rdb");
     let rt = open_persistent_runtime(&path).expect("open runtime");
-
     exec(&rt, "CREATE HLL visitors");
     exec(&rt, "HLL ADD visitors 'alice'");
     rt.checkpoint().expect("checkpoint full HLL snapshot");
     let key = state_key(PROB_HLL_STATE_PREFIX, "visitors");
-    let raw = match config_values(&rt, &key).pop() {
-        Some(Value::Blob(bytes)) => bytes,
-        other => panic!("expected raw HLL state before legacy append, got {other:?}"),
-    };
+    let raw = hll_raw_blob(&rt, &key);
     insert_config_value(&rt, &key, Value::text(hex_encode(&raw)));
     drop(rt);
 
-    let message = match open_persistent_runtime(&path) {
-        Ok(_) => panic!("raw-marked legacy state should fail"),
-        Err(err) => err,
-    };
-    assert!(
-        message.contains("legacy hex-encoded HLL state for 'visitors' is rejected"),
-        "unexpected error: {message}"
-    );
+    let msg = open_persistent_runtime(&path).expect_err("raw-marked legacy state should fail");
+    assert!(msg.contains("legacy hex-encoded HLL state for 'visitors' is rejected"), "{msg}");
 }
 
 #[test]
 fn hll_union_preserves_non_default_precision() {
     let rt = runtime();
-
-    exec(&rt, "CREATE HLL visitors_a PRECISION 12");
-    exec(&rt, "CREATE HLL visitors_b PRECISION 12");
-    exec(&rt, "HLL ADD visitors_a 'alice' 'bob'");
-    exec(&rt, "HLL ADD visitors_b 'carol' 'dave'");
-
-    let count = exec(&rt, "HLL COUNT visitors_a visitors_b");
-    assert_eq!(uint_value(only_record(&count), "count"), 4);
-
+    for sql in [
+        "CREATE HLL visitors_a PRECISION 12",
+        "CREATE HLL visitors_b PRECISION 12",
+        "HLL ADD visitors_a 'alice' 'bob'",
+        "HLL ADD visitors_b 'carol' 'dave'",
+    ] {
+        exec(&rt, sql);
+    }
+    assert_eq!(uint_value(only_record(&exec(&rt, "HLL COUNT visitors_a visitors_b")), "count"), 4);
     exec(&rt, "HLL MERGE visitors_all visitors_a visitors_b");
     let info = exec(&rt, "HLL INFO visitors_all");
     let row = only_record(&info);
@@ -469,89 +287,40 @@ fn hll_union_preserves_non_default_precision() {
 #[test]
 fn hll_union_rejects_precision_mismatch() {
     let rt = runtime();
-
     exec(&rt, "CREATE HLL visitors_a PRECISION 12");
     exec(&rt, "CREATE HLL visitors_b PRECISION 14");
-
-    let count_err = rt
-        .execute_query("HLL COUNT visitors_a visitors_b")
-        .expect_err("multi-HLL count must reject mixed precision");
-    let count_message = format!("{count_err:?}");
-    assert!(
-        count_message.contains("HLL COUNT requires matching precision"),
-        "unexpected error: {count_message}"
-    );
-
-    let merge_err = rt
-        .execute_query("HLL MERGE visitors_all visitors_a visitors_b")
-        .expect_err("HLL merge must reject mixed precision");
-    let merge_message = format!("{merge_err:?}");
-    assert!(
-        merge_message.contains("HLL MERGE requires matching precision"),
-        "unexpected error: {merge_message}"
-    );
+    assert_err_contains(&rt, "HLL COUNT visitors_a visitors_b", "HLL COUNT requires matching precision");
+    assert_err_contains(&rt, "HLL MERGE visitors_all visitors_a visitors_b", "HLL MERGE requires matching precision");
 }
 
 #[test]
 fn hll_count_and_merge_require_operands() {
     let rt = runtime();
-
-    let count_err = rt
-        .execute_query("HLL COUNT")
-        .expect_err("HLL COUNT without names should fail");
-    let count_message = format!("{count_err:?}");
-    assert!(
-        count_message.contains("HLL COUNT requires at least one HLL name"),
-        "unexpected error: {count_message}"
-    );
-
-    let merge_err = rt
-        .execute_query("HLL MERGE visitors_all")
-        .expect_err("HLL MERGE without sources should fail");
-    let merge_message = format!("{merge_err:?}");
-    assert!(
-        merge_message.contains("HLL MERGE requires at least one source HLL"),
-        "unexpected error: {merge_message}"
-    );
+    assert_err_contains(&rt, "HLL COUNT", "HLL COUNT requires at least one HLL name");
+    assert_err_contains(&rt, "HLL MERGE visitors_all", "HLL MERGE requires at least one source HLL");
 }
 
 #[test]
 fn http_query_covers_probabilistic_commands_and_sql_read_forms() {
-    let (_db, addr) = spawn_http_server();
-
-    post_query(&addr, "CREATE HLL visitors");
-    post_query(&addr, "HLL ADD visitors 'alice' 'bob' 'alice'");
-    let hll_command = post_query(&addr, "HLL COUNT visitors");
-    assert_eq!(
-        http_value(http_only_record(&hll_command), "count"),
-        &json!(2)
-    );
-    let hll_sql = post_query(&addr, "SELECT CARDINALITY AS unique_count FROM visitors");
-    assert_eq!(
-        http_value(http_only_record(&hll_sql), "unique_count"),
-        &json!(2)
-    );
-
-    post_query(&addr, "CREATE SKETCH clicks");
-    post_query(&addr, "SKETCH ADD clicks 'signup' 5");
-    let sketch_command = post_query(&addr, "SKETCH COUNT clicks 'signup'");
-    assert_eq!(
-        http_value(http_only_record(&sketch_command), "estimate"),
-        &json!(5)
-    );
-    let sketch_sql = post_query(&addr, "SELECT FREQ('signup') AS freq FROM clicks");
-    assert_eq!(http_value(http_only_record(&sketch_sql), "freq"), &json!(5));
-
-    post_query(&addr, "CREATE FILTER sessions");
-    post_query(&addr, "FILTER ADD sessions 'sess:abc'");
-    let filter_command = post_query(&addr, "FILTER CHECK sessions 'sess:abc'");
-    assert_eq!(
-        http_value(http_only_record(&filter_command), "exists"),
-        &json!(true)
-    );
-    let filter_sql = post_query(&addr, "SELECT CONTAINS('sess:abc') AS hit FROM sessions");
-    assert_eq!(
-        http_value(http_only_record(&filter_sql), "hit"),
-        &json!(true)
-    );
+    let (_db, _rt, addr) = spawn_persistent_http_server("probabilistic-http");
+    for sql in [
+        "CREATE HLL visitors",
+        "HLL ADD visitors 'alice' 'bob' 'alice'",
+        "CREATE SKETCH clicks",
+        "SKETCH ADD clicks 'signup' 5",
+        "CREATE FILTER sessions",
+        "FILTER ADD sessions 'sess:abc'",
+    ] {
+        post_query(&addr, sql);
+    }
+    for (sql, col, expected) in [
+        ("HLL COUNT visitors", "count", json!(2)),
+        ("SELECT CARDINALITY AS unique_count FROM visitors", "unique_count", json!(2)),
+        ("SKETCH COUNT clicks 'signup'", "estimate", json!(5)),
+        ("SELECT FREQ('signup') AS freq FROM clicks", "freq", json!(5)),
+        ("FILTER CHECK sessions 'sess:abc'", "exists", json!(true)),
+        ("SELECT CONTAINS('sess:abc') AS hit FROM sessions", "hit", json!(true)),
+    ] {
+        assert_eq!(http_val(&post_query(&addr, sql), col), &expected, "{sql}");
+    }
 }

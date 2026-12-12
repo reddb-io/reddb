@@ -120,6 +120,54 @@ pub fn encode_query_value(value: &str) -> String {
     out
 }
 
+pub fn query_instant(
+    rt: &RedDBRuntime,
+    promql: &str,
+    time: Option<&str>,
+) -> (u16, ::serde_json::Value) {
+    let path = match time {
+        Some(t) => format!(
+            "/api/v1/query?query={}&time={}",
+            encode_query_value(promql),
+            encode_query_value(t)
+        ),
+        None => format!("/api/v1/query?query={}", encode_query_value(promql)),
+    };
+    let (status, body) = get(rt.clone(), &path);
+    let json = ::serde_json::from_str(&body).unwrap_or_else(|err| {
+        panic!("Prometheus response should be JSON, status={status}, err={err}, body={body}")
+    });
+    (status, json)
+}
+
+pub fn query_range(
+    rt: &RedDBRuntime,
+    promql: &str,
+    start: &str,
+    end: &str,
+    step: &str,
+) -> (u16, ::serde_json::Value) {
+    let path = format!(
+        "/api/v1/query_range?query={}&start={}&end={}&step={}",
+        encode_query_value(promql),
+        encode_query_value(start),
+        encode_query_value(end),
+        encode_query_value(step)
+    );
+    let (status, body) = get(rt.clone(), &path);
+    let json = ::serde_json::from_str(&body).unwrap_or_else(|err| {
+        panic!("Prometheus range response should be JSON, status={status}, err={err}, body={body}")
+    });
+    (status, json)
+}
+
+pub fn series(labels: &[(&str, &str)], samples: &[(f64, i64)]) -> TimeSeries {
+    TimeSeries {
+        labels: labels.iter().map(|(k, v)| label(k, v)).collect(),
+        samples: samples.iter().map(|(v, t)| sample(*v, *t)).collect(),
+    }
+}
+
 fn with_one_request_server(
     rt: RedDBRuntime,
     send: impl FnOnce(&str) -> (u16, String),

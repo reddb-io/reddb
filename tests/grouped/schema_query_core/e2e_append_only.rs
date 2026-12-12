@@ -10,17 +10,9 @@
 //! and verifies the DML surface reacts correctly — the contract
 //! mutator is the only moving piece.
 
+use crate::support::{exec_ok as exec, in_memory_runtime as rt};
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
-fn exec(q: &RedDBRuntime, sql: &str) {
-    q.execute(ExecuteQueryInput { query: sql.into() })
-        .unwrap_or_else(|err| panic!("{sql}: {err}"));
-}
 
 fn exec_err(q: &RedDBRuntime, sql: &str) -> String {
     match q.execute(ExecuteQueryInput { query: sql.into() }) {

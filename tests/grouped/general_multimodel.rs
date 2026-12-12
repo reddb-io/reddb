@@ -6,6 +6,9 @@
 
 #![allow(dead_code, unexpected_cfgs)]
 
+#[path = "../support/mod.rs"]
+mod support;
+
 #[path = "schema_query_core/e2e_append_only.rs"]
 mod e2e_append_only;
 

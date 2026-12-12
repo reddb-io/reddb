@@ -4,6 +4,7 @@
 //! They may fail on this branch until the parser/runtime workers land the
 //! `red.collections` implementation and `SHOW COLLECTIONS` parser support.
 
+use crate::support::{exec_ok as exec, http_get_json as http_get, text_ref as text_field};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
@@ -43,11 +44,6 @@ fn open_runtime() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
 }
 
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
-
 fn seed_collection_inventory(rt: &RedDBRuntime) {
     exec(rt, "SET TENANT 'acme'");
     exec(
@@ -74,13 +70,6 @@ fn assert_collection_columns(columns: &[String]) {
         columns, expected,
         "red.collections should expose only the accepted system columns"
     );
-}
-
-fn text_field<'a>(record: &'a UnifiedRecord, field: &str) -> &'a str {
-    match record.get(field) {
-        Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
-    }
 }
 
 fn bool_field(record: &UnifiedRecord, field: &str) -> bool {
@@ -294,32 +283,6 @@ fn http_post_query(addr: &str, query: &str) -> (u16, serde_json::Value) {
          {}",
         body.len(),
         body
-    );
-    tcp.write_all(req.as_bytes()).unwrap();
-    tcp.flush().unwrap();
-    let mut buf = Vec::new();
-    let _ = tcp.read_to_end(&mut buf);
-    let resp = String::from_utf8_lossy(&buf).to_string();
-    let status = resp
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body_idx = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
-    let json = serde_json::from_str(&resp[body_idx..])
-        .unwrap_or_else(|err| panic!("HTTP body should be JSON: {err}: {resp}"));
-    (status, json)
-}
-
-fn http_get(addr: &str, path: &str) -> (u16, serde_json::Value) {
-    let mut tcp = TcpStream::connect(addr).expect("connect");
-    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
-    let req = format!(
-        "GET {path} HTTP/1.1\r\n\
-         Host: localhost\r\n\
-         Connection: close\r\n\
-         \r\n"
     );
     tcp.write_all(req.as_bytes()).unwrap();
     tcp.flush().unwrap();

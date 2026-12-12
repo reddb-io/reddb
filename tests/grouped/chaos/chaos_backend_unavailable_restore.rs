@@ -7,9 +7,7 @@
 //! crash, not silently produce an empty DB. This is the exact case
 //! a freshly-rotated bucket or misconfigured `RED_BACKEND` would hit.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::storage::backend::{BackendError, LocalBackend};
 use reddb::storage::wal::PointInTimeRecovery;

@@ -1,18 +1,12 @@
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::exec_ok as exec;
 
 use reddb::storage::EntityData;
 use reddb::RedDBRuntime;
 use serde_json::Value as JsonValue;
-use support::prometheus::{
+use crate::support::prometheus::{
     encode_query_value, get, get_with_headers, label, post_remote_write_with_headers, sample,
     TimeSeries, WriteRequest,
 };
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"));
-}
 
 fn write_same_label_series(rt: &RedDBRuntime, tenant: &str, namespace: &str, value: f64) {
     let request = WriteRequest {

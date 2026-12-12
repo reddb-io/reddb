@@ -1,3 +1,4 @@
+use crate::support::{exec, only_record, text_ref as text_field};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
@@ -10,23 +11,6 @@ use reddb_types::Value;
 
 fn runtime() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
-
-fn only_record(result: &reddb::runtime::RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(result.result.records.len(), 1, "expected one row");
-    &result.result.records[0]
-}
-
-fn text_field<'a>(record: &'a UnifiedRecord, field: &str) -> &'a str {
-    match record.get(field) {
-        Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
-    }
 }
 
 fn uint_field(record: &UnifiedRecord, field: &str) -> u64 {

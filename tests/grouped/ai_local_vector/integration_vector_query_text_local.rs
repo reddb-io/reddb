@@ -6,6 +6,7 @@
 //! real candle/onnx engine so the runtime contract is exercised
 //! without downloading anything.
 
+use crate::support::{exec, in_memory_runtime as rt, text};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -14,7 +15,6 @@ use reddb::runtime::ai::local_embedding::{
     clear_local_embedding_backend_for_tests, install_local_embedding_backend,
     LocalEmbeddingBackend, LocalEmbeddingRequest,
 };
-use reddb::storage::query::UnifiedRecord;
 use reddb::{RedDBError, RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 
@@ -56,30 +56,12 @@ impl Drop for EnvGuard {
     }
 }
 
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
-}
-
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> RedDBError {
     rt.execute(ExecuteQueryInput {
         query: sql.to_string(),
     })
     .err()
     .unwrap_or_else(|| panic!("query should fail: {sql}"))
-}
-
-fn text(record: &UnifiedRecord, column: &str) -> String {
-    match record.get(column) {
-        Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text value for {column}, got {other:?}"),
-    }
 }
 
 /// Register a local embedding model entry in `red.config` and stamp it

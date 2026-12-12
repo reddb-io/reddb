@@ -6,26 +6,17 @@
 //! and the audit log (`operator/queue_dlq_promoted`) reflect the
 //! promotion.
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::exec;
+use crate::support;
 
 use std::time::Duration;
 
-use reddb::application::ExecuteQueryInput;
-use reddb::RedDBRuntime;
 use reddb_types::Value;
 
-use support::prometheus::get;
+use crate::support::prometheus::get;
 
 fn rt(tag: &str) -> support::PersistentRuntime {
     support::persistent_test_runtime(tag)
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
 }
 
 fn message_id_of(result: &reddb::runtime::RuntimeQueryResult) -> String {

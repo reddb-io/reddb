@@ -3,9 +3,7 @@
 //! closed. Select a live payload page rather than the file tail, which may be
 //! free after tree replacement or live after sparse checkpoint reuse.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::storage::engine::{Page, PAGE_SIZE};
 use reddb::{

@@ -8,6 +8,7 @@
 //!    global IX is compatible across collections; only `(Collection
 //!    A, X)` is exclusive.
 
+use crate::support::exec_ok as exec;
 use std::sync::Arc;
 use std::thread;
 
@@ -15,11 +16,6 @@ use reddb::{RedDBOptions, RedDBRuntime};
 
 fn open_runtime() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 #[test]

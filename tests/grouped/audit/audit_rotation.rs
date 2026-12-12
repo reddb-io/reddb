@@ -6,9 +6,7 @@
 //! the active file and the rotated archives; that is verified in
 //! `audit_query_endpoint.rs`.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::path::PathBuf;
 use std::time::Duration;

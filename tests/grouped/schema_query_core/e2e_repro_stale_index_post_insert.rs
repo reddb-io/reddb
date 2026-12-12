@@ -9,9 +9,7 @@
 //!
 //! Expect: all 2N rows considered; bench reports about half are missing.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::application::{CreateRowInput, CreateRowsBatchInput, RuntimeEntityPort};
 use reddb::{RedDBOptions, RedDBRuntime};

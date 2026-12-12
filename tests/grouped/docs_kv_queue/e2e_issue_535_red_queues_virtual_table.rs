@@ -14,19 +14,14 @@
 //!    `oldest_pending_age` becomes non-NULL — derived from
 //!    `red.queue.meta`, not the catalog descriptor's hot fields.
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::{exec, in_memory_runtime as runtime, text, uint};
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
+use reddb::runtime::RuntimeQueryResult;
 use reddb::storage::query::UnifiedRecord;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn red_queues_test_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -41,11 +36,6 @@ fn unique_ident(prefix: &str) -> String {
     format!("{prefix}_{unique}")
 }
 
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
 fn rows(result: &RuntimeQueryResult) -> &[UnifiedRecord] {
     &result.result.records
 }
@@ -55,21 +45,6 @@ fn find_row<'a>(result: &'a RuntimeQueryResult, name: &str) -> Option<&'a Unifie
         Some(Value::Text(value)) => value.as_ref() == name,
         _ => false,
     })
-}
-
-fn text(row: &UnifiedRecord, column: &str) -> String {
-    match row.get(column) {
-        Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text column `{column}`, got {other:?}"),
-    }
-}
-
-fn uint(row: &UnifiedRecord, column: &str) -> u64 {
-    match row.get(column) {
-        Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned column `{column}`, got {other:?}"),
-    }
 }
 
 fn message_id_of(result: &RuntimeQueryResult) -> String {

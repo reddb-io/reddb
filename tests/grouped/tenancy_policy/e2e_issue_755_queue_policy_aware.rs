@@ -12,14 +12,12 @@
 //!
 //! Refs #755 — child of PRD #735.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::{as_user, attach_alice_policy};
+use crate::support;
 
 use std::sync::Arc;
 
 use reddb::auth::{AuthConfig, AuthStore, Role};
-use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb::{RedDBOptions, RedDBRuntime};
 
 fn runtime_with_auth() -> (RedDBRuntime, Arc<AuthStore>, support::TempDataDir) {
@@ -32,32 +30,6 @@ fn runtime_with_auth() -> (RedDBRuntime, Arc<AuthStore>, support::TempDataDir) {
     store.create_user("alice", "p", Role::Write).unwrap();
     rt.set_auth_store(Arc::clone(&store));
     (rt, store, dir)
-}
-
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
-    out
-}
-
-fn attach_alice_policy(store: &AuthStore, id: &str, statements: &str) {
-    let policy = format!(
-        r#"{{
-        "id":"{id}",
-        "version":1,
-        "statements":{statements}
-    }}"#
-    );
-    store
-        .put_policy(reddb::auth::policies::Policy::from_json_str(&policy).unwrap())
-        .unwrap();
-    store
-        .attach_policy(
-            reddb::auth::store::PrincipalRef::User(reddb::auth::UserId::platform("alice")),
-            id,
-        )
-        .unwrap();
 }
 
 fn err_string<T: std::fmt::Debug>(result: Result<T, reddb::RedDBError>) -> String {

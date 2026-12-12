@@ -1,16 +1,12 @@
 //! Runtime contract for nested query composition across SQL, graph TVFs,
 //! joins, and JSON literals.
 
+use crate::support::exec;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn runtime() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
 }
 
 fn first_record<'a>(

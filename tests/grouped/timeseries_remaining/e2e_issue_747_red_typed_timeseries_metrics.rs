@@ -22,6 +22,7 @@
 //! 5. Tenant scope is respected for `red.timeseries` like the other
 //!    `red.*` collection surfaces.
 
+use crate::support::exec_ok as exec;
 use std::collections::HashSet;
 
 use reddb::runtime::RedDBRuntime;
@@ -69,11 +70,6 @@ const METRICS_COLUMNS: [&str; 8] = [
 
 fn open_runtime() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 fn select(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {

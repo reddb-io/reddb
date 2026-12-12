@@ -3,9 +3,7 @@
 //! and surfaces it through the catalog descriptor (and `red.collections`)
 //! across an engine restart.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;

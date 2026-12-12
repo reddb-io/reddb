@@ -1,3 +1,4 @@
+use crate::support::in_memory_runtime as runtime;
 // Regression coverage for issue #1721 — ADR 0067 point 9: no runtime
 // string→JSON coercion. The parser already rejects a quoted-string document
 // body literal; these tests pin the two *runtime* positions the parser cannot
@@ -5,15 +6,8 @@
 // JSON-typed table column — and prove `JSON_PARSE(<expr>)` is the sanctioned
 // escape hatch for both.
 
-#[path = "../../support/mod.rs"]
-mod support;
 
-use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 // --- Document body via parameter -------------------------------------------
 

@@ -11,17 +11,13 @@
 //! delete) and are pruned out of time-range queries exactly like row
 //! chunks. No new TTL/partition subsystem is involved.
 
+use crate::support::in_memory_runtime as rt;
 use reddb::application::ExecuteQueryInput;
 use reddb::storage::engine::PageLocation;
 use reddb::storage::timeseries::{ChunkId, ChunkMeta};
-use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 const HOUR_NS: u64 = 3_600_000_000_000;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 /// A sealed columnar chunk: carries an RDCC `columnar_page` and one row at
 /// `max_ts_ns` so it has a finite TTL expiry.

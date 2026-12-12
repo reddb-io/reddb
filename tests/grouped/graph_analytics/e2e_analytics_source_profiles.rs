@@ -1,21 +1,8 @@
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::{exec, text_ref as text};
 
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-use support::{checkpoint_and_reopen, PersistentDbPath};
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn text<'a>(row: &'a reddb::storage::query::UnifiedRecord, field: &str) -> &'a str {
-    match row.get(field) {
-        Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected {field} text, got {other:?} in {row:?}"),
-    }
-}
+use crate::support::{checkpoint_and_reopen, PersistentDbPath};
 
 fn null_or_text<'a>(row: &'a reddb::storage::query::UnifiedRecord, field: &str) -> Option<&'a str> {
     match row.get(field) {
