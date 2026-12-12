@@ -218,17 +218,20 @@ test("verify-release-assets gates every npm publish on the binary contract (#418
   assert.match(script, /BINS=\(red red_client\)/);
   assert.match(
     script,
-    /EXTRA_ASSETS=\(\s+checksums\.txt\s+SHA256SUMS\s+"red-\$\{TAG\}\.spdx\.json"\s+"red-\$\{TAG\}\.cyclonedx\.json"\s+\)/,
+    /EXTRA_ASSETS=\(\s+checksums\.txt\s+SHA256SUMS\s+"reddb-io-browser-\$\{TAG#v\}\.tgz"\s+"reddb-docs-\$\{TAG#v\}\.tar\.gz"\s+"red-\$\{TAG\}\.spdx\.json"\s+"red-\$\{TAG\}\.cyclonedx\.json"\s+\)/,
   );
   assert.match(script, /gh release view "\$TAG" --repo "\$REPO" --json assets/);
 
   assert.match(workflow, /verify-release-assets:/);
+  assert.match(workflow, /-name 'reddb-io-browser-\*\.tgz'/);
+  assert.match(workflow, /-name 'reddb-docs-\*\.tar\.gz'/);
   assert.match(workflow, /bash scripts\/verify-release-assets\.sh "\$RELEASE_TAG"/);
   for (const job of [
     "publish-npm",
     "publish-js-driver",
     "publish-js-client",
     "publish-bun-client",
+    "publish-browser",
   ]) {
     const re = new RegExp(`${job}:[\\s\\S]*?needs: \\[plan, publish-github, verify-release-assets(, publish-(npm-platforms|js-client))?\\]`);
     assert.match(workflow, re, `${job} must depend on verify-release-assets`);
@@ -309,7 +312,7 @@ test("release workflows publish aggregate checksum manifests for installers", ()
 
   for (const workflow of [releaseWorkflow, rcWorkflow]) {
     assert.match(workflow, /name: Generate checksum manifest/);
-    assert.match(workflow, new RegExp(`uses: ${actionRef("anchore/sbom-action/download-syft", "v0.24.2")}`));
+    assert.match(workflow, new RegExp(`uses: ${actionRef("anchore/sbom-action/download-syft", "v0.24.3")}`));
     assert.match(workflow, /syft-version: v1\.46\.0/);
     assert.match(workflow, /name: Generate source SBOMs/);
     assert.match(workflow, /--exclude '\.\/\.git\/\*\*'/);
@@ -355,7 +358,7 @@ test("changesets checkout uses the default token before release PAT handoff", ()
   const checkoutStep = workflow.match(new RegExp(`- uses: actions/checkout@(?:v\\d+|[0-9a-f]{40} # v\\d+)[\\s\\S]*?(?=\\n\\n      - uses: pnpm/action-setup@(?:v[\\d.]+|[0-9a-f]{40} # v[\\d.]+))`))?.[0] ?? "";
 
   assert.match(checkoutStep, /fetch-depth: 0/);
-  assert.doesNotMatch(checkoutStep, /\n\s+token:/);
+  assert.match(checkoutStep, /token: \$\{\{ github\.token \}\}/);
   assert.match(workflow, /GITHUB_TOKEN: \$\{\{ secrets\.RELEASE_PAT \|\| secrets\.GITHUB_TOKEN \}\}/);
 });
 

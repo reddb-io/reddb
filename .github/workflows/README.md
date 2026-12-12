@@ -34,7 +34,8 @@ gh workflow run release.yml --repo reddb-io/reddb --ref <branch> \
 
 `build_only` defaults to the checked-out version and skips every publishing
 job plus public-release asset verification. Binary builds, native smoke tests,
-checksums and the non-blocking artifact-size report still execute. Normal tag/manual releases
+checksums, driver tests, the Browser package, the site with its playground
+and the non-blocking artifact-size report still execute. Normal tag/manual releases
 retain their publication conditions. Rust compilation uses two concurrent jobs
 on standard runners; the native runner capacity is recorded in job summaries.
 
@@ -95,7 +96,10 @@ identity and version requirements; this policy does not publish anything itself.
 | `wire-coverage.yml` | workflow_dispatch |
 
 Full CI and stable releases run `browser-release.yml` to test the packed
-Browser engines in Chromium. The stable release publishes that same tarball.
+Browser engines in Chromium. The stable release builds the playground and
+documentation with that same tarball before publishing. The Pages deployment
+on `main` verifies the site archive against `SHA256SUMS` and deploys it without
+rebuilding. The release waits for the deployment result.
 The extended browser and interoperability suites remain in `browser.yml`.
 Compatibility runtime behavior checks run in `grpc-runtime-checks.yml`.
 
