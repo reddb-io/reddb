@@ -142,8 +142,8 @@ async fn boot_three_node_cluster(
             40,   // heartbeat_interval_ms
             360,  // election_timeout_base_ms
             80,   // election_timeout_jitter_ms
-            3000, // lease_window_ms
-            800,  // lease_safety_margin_ms
+            2500, // lease_window_ms
+            2200, // lease_safety_margin_ms (direct leader lease TTL in supervisor.rs)
         );
         let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
 

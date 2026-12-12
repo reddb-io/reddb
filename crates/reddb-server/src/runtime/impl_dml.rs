@@ -735,7 +735,7 @@ impl RedDBRuntime {
             self,
             &query.table,
         );
-        let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+        let mut outer_constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
         // CollectionContract gate (#49): single entry point for the
         // operator's collection-level write rules. Today this is a
         // no-op for INSERT (APPEND ONLY permits insert); routing
@@ -1454,6 +1454,21 @@ impl RedDBRuntime {
                 let out = self.create_rows_batch(batch)?;
                 inserted_count += out.len() as u64;
                 Some(out)
+            } else if !chain_mode
+                && !signed_mode
+                && query.on_conflict.is_none()
+                && _branch_publication.is_none()
+                && batch.rows.len() == 1
+            {
+                let (cnt, pending_wal) = self.create_rows_batch_count_deferred(batch)?;
+                inserted_count += cnt as u64;
+                // Release the outer collection-wide `row_constraint_lock` before
+                // awaiting the coalesced `WalDurableGrouped` fsync!
+                drop(outer_constraint_guard.take());
+                if let Some(pending) = pending_wal {
+                    self.complete_pending_single_row_commit(pending)?;
+                }
+                None
             } else {
                 inserted_count += self.create_rows_batch_count(batch)? as u64;
                 None

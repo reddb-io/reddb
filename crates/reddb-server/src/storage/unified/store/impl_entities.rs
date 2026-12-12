@@ -1177,6 +1177,53 @@ impl UnifiedStore {
         collection: &str,
         entity: UnifiedEntity,
     ) -> Result<EntityId, StoreError> {
+        let (id, mut pending) = self.insert_auto_enqueued(collection, entity)?;
+        if let Some((mut wal_pending, actions, unversioned_before)) = pending.take() {
+            if let Err(error) = self.complete_grouped_actions(&mut wal_pending, &actions) {
+                let _publication = self.vault_publication_lock.lock();
+                self.apply_replayed_action(
+                    &StoreWalAction::DeleteEntityRecord {
+                        collection: Self::canonical_collection(collection).to_string(),
+                        entity_id: id.raw(),
+                    },
+                    true,
+                )?;
+                return Err(error);
+            }
+            if let Some((manager, before)) = unversioned_before {
+                self.note_paged_insert(
+                    Self::canonical_collection(collection),
+                    &manager,
+                    &before,
+                    id,
+                );
+            }
+        }
+        Ok(id)
+    }
+
+    /// Split-phase variant of [`Self::insert_auto`] for `WalDurableGrouped`
+    /// mode: installs the entity in memory and enqueues its WAL batch under
+    /// `vault_publication_lock`, then releases `vault_publication_lock` and
+    /// returns the pending durability handle so callers (e.g. `MutationEngine`)
+    /// can populate secondary indexes and release collection constraint locks
+    /// before awaiting the coalesced group-commit `fsync`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn insert_auto_enqueued(
+        &self,
+        collection: &str,
+        entity: UnifiedEntity,
+    ) -> Result<
+        (
+            EntityId,
+            Option<(
+                super::commit::PendingResultCacheAppend,
+                Vec<StoreWalAction>,
+                Option<(Arc<SegmentManager>, Vec<(u64, u64)>)>,
+            )>,
+        ),
+        StoreError,
+    > {
         let collection = Self::canonical_collection(collection);
         super::config_keys::validate_config_entity(collection, &entity)?;
         // Include the WAL append in the checkpoint publication fence.
@@ -1287,28 +1334,39 @@ impl UnifiedStore {
             if registry_dirty {
                 self.mark_paged_registry_dirty();
             }
-            // Retain an embedded failure ticket until rollback completes, so
-            // a checkpoint cannot publish the staged row in between.
-            let mut pending = None;
-            let persisted = (|| {
-                pending = self.enqueue_grouped_actions(&actions)?;
-                if let Some(pending) = pending.as_mut() {
+            match self.enqueue_grouped_actions(&actions) {
+                Ok(Some(pending)) => {
                     drop(publication.take());
-                    self.complete_grouped_actions(pending, &actions)
-                } else {
-                    self.finish_paged_write(actions)
+                    let unversioned_before = (unversioned
+                        && !Self::deferred_store_wal_capture_active())
+                    .then(|| before.map(|b| (manager, b)))
+                    .flatten();
+                    return Ok((id, Some((pending, actions, unversioned_before))));
                 }
-            })();
-            if let Err(error) = persisted {
-                let _publication = self.vault_publication_lock.lock();
-                self.apply_replayed_action(
-                    &StoreWalAction::DeleteEntityRecord {
-                        collection: collection.to_string(),
-                        entity_id: id.raw(),
-                    },
-                    true,
-                )?;
-                return Err(error);
+                Ok(None) => {
+                    if let Err(error) = self.finish_paged_write(actions) {
+                        let _publication = self.vault_publication_lock.lock();
+                        self.apply_replayed_action(
+                            &StoreWalAction::DeleteEntityRecord {
+                                collection: collection.to_string(),
+                                entity_id: id.raw(),
+                            },
+                            true,
+                        )?;
+                        return Err(error);
+                    }
+                }
+                Err(error) => {
+                    let _publication = self.vault_publication_lock.lock();
+                    self.apply_replayed_action(
+                        &StoreWalAction::DeleteEntityRecord {
+                            collection: collection.to_string(),
+                            entity_id: id.raw(),
+                        },
+                        true,
+                    )?;
+                    return Err(error);
+                }
             }
         } else {
             self.note_in_memory_result_mutation(collection)?;
@@ -1318,7 +1376,7 @@ impl UnifiedStore {
                 self.note_paged_insert(collection, &manager, &before, id);
             }
         }
-        Ok(id)
+        Ok((id, None))
     }
 
     /// Get an entity from a collection
@@ -1692,7 +1750,7 @@ impl UnifiedStore {
             collection: collection.to_string(),
             records,
         }];
-        if let Some(pending) = self.enqueue_grouped_actions(&actions)? {
+        if let Some(pending) = self.enqueue_grouped_actions_with_projection(&actions, true)? {
             return Ok(Some((pending, actions)));
         }
         self.finish_paged_write_for_projection(actions, true)?;

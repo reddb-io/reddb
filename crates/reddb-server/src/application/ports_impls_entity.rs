@@ -2276,18 +2276,40 @@ impl RuntimeEntityPort for RedDBRuntime {
         contract.apply_default_ttl(&mut metadata);
         let fields = contract.normalize_insert_fields(fields)?;
         contract.enforce_row_uniqueness(&fields, None)?;
-        // Route through MutationEngine for unified hot path.
+        // Route through MutationEngine for unified hot path. Release
+        // `row_constraint_lock` before awaiting `WalDurableGrouped` fsync so
+        // concurrent single-row inserts coalesce into one durable WAL flush.
         let engine = self.mutation_engine();
-        let result = engine.apply(
-            collection.clone(),
-            vec![crate::runtime::mutation::MutationRow {
-                fields,
-                metadata,
-                node_links,
-                vector_links,
-            }],
-        )?;
+        let (result, pending_wal) = if _branch_publication.is_none() {
+            engine.apply_with_deferred_wal(
+                collection.clone(),
+                vec![crate::runtime::mutation::MutationRow {
+                    fields,
+                    metadata,
+                    node_links,
+                    vector_links,
+                }],
+            )?
+        } else {
+            (
+                engine.apply(
+                    collection.clone(),
+                    vec![crate::runtime::mutation::MutationRow {
+                        fields,
+                        metadata,
+                        node_links,
+                        vector_links,
+                    }],
+                )?,
+                None,
+            )
+        };
         let id = result.ids[0];
+        drop(_constraint_guard);
+        drop(_branch_publication);
+        if let Some(pending) = pending_wal {
+            self.complete_pending_single_row_commit(pending)?;
+        }
         // Perf: `db.get(id)` does a *cross-collection* scan (get_any)
         // that also takes a write lock on the entity cache. We know
         // the collection — hit the manager directly. Cuts
@@ -2302,7 +2324,8 @@ impl RuntimeEntityPort for RedDBRuntime {
         &self,
         input: CreateRowsBatchInput,
     ) -> RedDBResult<Vec<CreateEntityOutput>> {
-        let (_, outputs) = self.create_rows_batch_internal(input, true)?;
+        let (_, outputs, pending) = self.create_rows_batch_internal(input, true, false)?;
+        debug_assert!(pending.is_none());
         Ok(outputs)
     }
 
@@ -3093,15 +3116,36 @@ impl RedDBRuntime {
         &self,
         input: CreateRowsBatchInput,
     ) -> RedDBResult<usize> {
-        let (count, _) = self.create_rows_batch_internal(input, false)?;
+        let (count, _, pending) = self.create_rows_batch_internal(input, false, false)?;
+        debug_assert!(pending.is_none());
         Ok(count)
+    }
+
+    /// Variant of [`Self::create_rows_batch_count`] that returns an unawaited
+    /// [`crate::runtime::mutation::PendingSingleRowCommit`] when a single-row
+    /// insert can release outer `row_constraint_lock` in `execute_insert`
+    /// before awaiting the coalesced `WalDurableGrouped` `fsync`.
+    pub(crate) fn create_rows_batch_count_deferred(
+        &self,
+        input: CreateRowsBatchInput,
+    ) -> RedDBResult<(
+        usize,
+        Option<crate::runtime::mutation::PendingSingleRowCommit>,
+    )> {
+        let (count, _, pending) = self.create_rows_batch_internal(input, false, true)?;
+        Ok((count, pending))
     }
 
     fn create_rows_batch_internal(
         &self,
         input: CreateRowsBatchInput,
         fetch_entities: bool,
-    ) -> RedDBResult<(usize, Vec<CreateEntityOutput>)> {
+        return_pending_to_caller: bool,
+    ) -> RedDBResult<(
+        usize,
+        Vec<CreateEntityOutput>,
+        Option<crate::runtime::mutation::PendingSingleRowCommit>,
+    )> {
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection))
@@ -3112,7 +3156,7 @@ impl RedDBRuntime {
         );
         let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
         if input.rows.is_empty() {
-            return Ok((0, Vec::new()));
+            return Ok((0, Vec::new(), None));
         }
         self.check_batch_size(input.rows.len())?;
         self.check_db_size()?;
@@ -3150,11 +3194,26 @@ impl RedDBRuntime {
                 e
             }
         };
-        let result = engine.apply(collection.clone(), mutation_rows)?;
+        let (result, pending_wal) = if mutation_rows.len() == 1 && _branch_publication.is_none() {
+            engine.apply_with_deferred_wal(collection.clone(), mutation_rows)?
+        } else {
+            (engine.apply(collection.clone(), mutation_rows)?, None)
+        };
         let count = result.ids.len();
+        // Release `row_constraint_lock` before awaiting the coalesced
+        // `WalDurableGrouped` fsync so concurrent writers on PRIMARY KEY /
+        // UNIQUE tables overlap into a single durable WAL flush.
+        drop(_constraint_guard);
+        drop(_branch_publication);
+        if return_pending_to_caller {
+            return Ok((count, Vec::new(), pending_wal));
+        }
+        if let Some(pending) = pending_wal {
+            self.complete_pending_single_row_commit(pending)?;
+        }
 
         if !fetch_entities {
-            return Ok((count, Vec::new()));
+            return Ok((count, Vec::new(), None));
         }
 
         let store = db.store();
@@ -3166,6 +3225,55 @@ impl RedDBRuntime {
                 entity: store.get(&collection, id),
             })
             .collect();
-        Ok((count, outputs))
+        Ok((count, outputs, None))
+    }
+
+    pub(crate) fn complete_pending_single_row_commit(
+        &self,
+        mut pending: crate::runtime::mutation::PendingSingleRowCommit,
+    ) -> RedDBResult<()> {
+        let store = self.db().store();
+        if let Err(error) =
+            store.complete_grouped_actions(&mut pending.wal_pending, &pending.wal_actions)
+        {
+            // Canonical lock order for rollback: constraint_lock ->
+            // topology_lock -> vault_publication_lock. `complete_grouped_actions`
+            // already released any paged WAL epoch lease before returning Err.
+            let constraint_lock =
+                crate::application::collection_contract_enforcer::row_constraint_lock(
+                    self,
+                    &pending.collection,
+                );
+            let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+            let topology_lock = self
+                .index_store_ref()
+                .collection_topology_lock(&pending.collection);
+            let _topology_guard = topology_lock.read();
+            let _publication = store.vault_publication_lock.lock();
+            let _ = self.index_store_ref().index_entity_delete(
+                &pending.collection,
+                pending.id,
+                &pending.fields,
+            );
+            let _ = store.apply_replayed_action(
+                &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
+                    collection: pending.collection.clone(),
+                    entity_id: pending.id.raw(),
+                },
+                true,
+            );
+            return Err(crate::RedDBError::Internal(error.to_string()));
+        }
+        let lsn = self.cdc_emit_with_replaced_id(
+            crate::replication::cdc::ChangeOperation::Insert,
+            &pending.collection,
+            pending.id.raw(),
+            pending.cdc_item_kind,
+            None,
+        )?;
+        if !pending.suppress_events {
+            self.emit_insert_events_for_collection(&pending.collection, &[pending.id], &[lsn])?;
+        }
+        Ok(())
     }
 }
