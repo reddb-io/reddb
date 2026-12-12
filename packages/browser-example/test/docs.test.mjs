@@ -320,6 +320,17 @@ test('navbar search opens the matching heading from the landing, reader and mobi
   } finally { await page.close() }
 })
 
+test('the guides and route lab identify the bundled browser engine', async () => {
+  const { version } = JSON.parse(await readFile(new URL('../../browser/package.json', import.meta.url), 'utf8'))
+  const page = await browser.newPage()
+  try {
+    for (const path of ['guide/getting-started/', 'guide/drivers/', 'reference/directed-path-edges/']) {
+      await page.goto(url + path)
+      assert.ok((await page.locator('body').innerText()).includes('RedDB ' + version), path)
+    }
+  } finally { await page.close() }
+})
+
 test('published reference pages execute their own examples, including stored and scalar SQL', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   const paths = ['', 'lab/', 'guide/getting-started/', 'guide/collection-models/', 'types/', 'types/flight-fares/', 'algorithms/']
@@ -342,6 +353,7 @@ test('published reference pages execute their own examples, including stored and
         assert.equal(values.length, 1)
         assert.ok(Math.abs(Number(values[0]) - 1839.55) < 0.01, values[0])
       }
+      if (path === 'types/temperature/') assert.deepEqual(values, ['68'])
       if (path === 'types/locale/') assert.deepEqual(values, [
         'GIG', 'BR', 'BRA', 'BRL', 'GRU', 'BR', 'BRA', 'BRL',
         'LHR', 'GB', 'GBR', 'GBP', 'MCO', 'US', 'USA', 'USD',
