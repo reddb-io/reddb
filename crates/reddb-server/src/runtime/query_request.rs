@@ -702,6 +702,7 @@ impl<'a> QueryRequestExecutor<'a> {
             }
             effective = Some(policy);
         }
+        #[cfg(not(target_family = "wasm"))]
         if let Some(cluster) = self.runtime.cluster_coordinator() {
             let (sql_ref, params_slice, preparsed): (&str, &[Value], Option<&QueryExpr>) =
                 match &bound.statement {

@@ -58,7 +58,7 @@ identity and version requirements; this policy does not publish anything itself.
 | --- | --- |
 | `blacksmith-testbox.yml` | workflow_dispatch |
 | `browser-example.yml` | workflow_dispatch |
-| `browser-release.yml` | push, workflow_dispatch |
+| `browser-release.yml` | workflow_call, workflow_dispatch |
 | `browser.yml` | workflow_dispatch |
 | `changesets.yml` | workflow_dispatch |
 | `ci-docs.yml` | workflow_dispatch |
@@ -94,7 +94,9 @@ identity and version requirements; this policy does not publish anything itself.
 | `types-coverage.yml` | workflow_dispatch |
 | `wire-coverage.yml` | workflow_dispatch |
 
-Browser behavior/distribution checks run independently in `browser.yml`.
+Full CI and stable releases run `browser-release.yml` to test the packed
+Browser engines in Chromium. The stable release publishes that same tarball.
+The extended browser and interoperability suites remain in `browser.yml`.
 Compatibility runtime behavior checks run in `grpc-runtime-checks.yml`.
 
 ## Platform switches

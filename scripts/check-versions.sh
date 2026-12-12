@@ -106,6 +106,7 @@ check "drivers/python/Cargo.lock reddb-io-client" "$(lock_version drivers/python
 check_optional "drivers/python/Cargo.lock reddb-io-client-connector" "$(lock_version drivers/python/Cargo.lock reddb-io-client-connector)"
 check "drivers/python/Cargo.lock reddb-io-python" "$(lock_version drivers/python/Cargo.lock reddb-io-python)"
 check "drivers/js (@reddb-io/sdk)"  "$(grep -m1 '"version"' drivers/js/package.json | sed -E 's/.*"([0-9][^"]+)".*/\1/')"
+check "packages/browser (@reddb-io/browser)" "$(grep -m1 '"version"' packages/browser/package.json | sed -E 's/.*"([0-9][^"]+)".*/\1/')"
 check "drivers/bun (@reddb-io/client-bun)"  "$(grep -m1 '"version"' drivers/bun/package.json | sed -E 's/.*"([0-9][^"]+)".*/\1/')"
 check "packages/internal-asset-fetcher" "$(grep -m1 '"version"' packages/internal-asset-fetcher/package.json | sed -E 's/.*"([0-9][^"]+)".*/\1/')"
 check "packages/internal-bin-resolver"  "$(grep -m1 '"version"' packages/internal-bin-resolver/package.json | sed -E 's/.*"([0-9][^"]+)".*/\1/')"

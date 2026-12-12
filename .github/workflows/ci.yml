@@ -114,6 +114,11 @@ jobs:
 
     needs:
       - platforms
+  browser:
+    needs: gate
+    if: inputs.full_ci && needs.gate.outputs.run_heavy == 'true'
+    uses: ./.github/workflows/browser-release.yml
+
   serialization-lint:
     # Issue #180 / ADR 0010 — grep-based preflight that flags new
     # untyped serialization across the four boundaries hardened by

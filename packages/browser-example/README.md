@@ -2,10 +2,9 @@
 
 [Open the deployed example](https://reddb-io.github.io/reddb/browser/).
 
-This is a real Svelte 5/TypeScript/Vite application using the **published**
-`@reddb-io/browser@0.9.0` package, including its Worker and WASM.
+This Svelte 5/TypeScript/Vite application bundles the workspace build of
+`@reddb-io/browser`, including its Worker and both WASM engines.
 No Rust build, RedDB server, CDN, account or external API is required at runtime.
-The build pins the registry distribution, not a link to unpublished workspace source.
 
 The interface opens a local SQL database with `openDatabase`, creates an empty
 `notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)` table if missing, and executes
@@ -36,10 +35,12 @@ for integration, supported table SQL and current engine limits.
 
 ## Run locally
 
-From the repository root:
+Install the [Browser build prerequisites](../browser/README.md#build-and-verify)
+and run these commands from the repository root.
 
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/browser-example...
+pnpm --filter @reddb-io/browser build
 pnpm --filter @reddb-io/browser-example dev
 ```
 

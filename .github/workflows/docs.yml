@@ -29,10 +29,10 @@ jobs:
       - name: Verify documentation assets and bookmarks
         run: node --test scripts/docs-site.test.mjs
 
+      - run: pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/docs-site --filter @reddb-io/browser-example...
+      - uses: ./.github/actions/build-browser
       - name: Build the self-contained browser example
-        run: |
-          pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/docs-site --filter @reddb-io/browser-example...
-          pnpm --filter @reddb-io/browser-example build
+        run: pnpm --filter @reddb-io/browser-example build
 
       - name: Assemble the static documentation site
         env:
