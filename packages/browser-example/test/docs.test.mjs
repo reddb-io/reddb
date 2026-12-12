@@ -1699,8 +1699,9 @@ test('download, restore into a copy, cancel and confirm deletion of only the cho
   await page.getByRole('button', { name: 'Download backup' }).click()
   const saved = await download
   assert.equal(saved.suggestedFilename(), original + '.rdb')
+  await page.getByText('Backup downloaded.').waitFor()
   const stats = page.locator('.db-stats')
-  assert.ok(await stats.getByText('User collections').isVisible())
+  await stats.getByText('User collections').waitFor()
   assert.match(await stats.innerText(), /Data file\s+[\d.,]+ MiB/)
   assert.match(await stats.innerText(), /User collections\s+[1-9]\d*/)
   const file = await saved.path()
