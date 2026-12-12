@@ -3700,6 +3700,10 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         ranges1.len()
     );
     assert!(
+        ranges1.iter().all(|r| r["ownership_epoch"] == 1),
+        "automatic splits must preserve the writer during ingestion"
+    );
+    assert!(
         !archives1.is_empty(),
         "tiering policy must automatically seal at least one RS 2+1 archive: {topo_body}"
     );
@@ -3721,7 +3725,7 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         .expect("join count wave 1");
     assert_eq!(
         count_w1, 90,
-        "live auto-split and rebalance must preserve all 90 rows"
+        "live auto-split must preserve all 90 rows"
     );
 
     let first_gen_ids: std::collections::HashSet<String> = archives1

@@ -2754,14 +2754,8 @@ impl LiveClusterCoordinator {
         //    and hot-range online auto-split (bounded so background policy work
         //    never competes with crash recovery or hot-path writes).
         if repairs_this_pass == 0 && self.supervisor.is_control_leader() {
-            self.reconcile_tiering_and_auto_split(
-                &live_data_ids,
-                &live_set,
-                &local_wms,
-                &peer_wms,
-                &mut replica_load,
-            )
-            .await;
+            self.reconcile_tiering_and_auto_split(&live_set, &local_wms, &peer_wms)
+                .await;
         }
     }
 
@@ -2796,11 +2790,9 @@ impl LiveClusterCoordinator {
 
     async fn reconcile_tiering_and_auto_split(
         self: &Arc<Self>,
-        live_data_ids: &[String],
         live_set: &BTreeSet<String>,
         local_wms: &HashMap<(String, u64), (u64, u64, u64)>,
         peer_wms: &HashMap<(String, String, u64), (u64, u64)>,
-        replica_load: &mut BTreeMap<String, usize>,
     ) {
         let policies: Vec<WireTieringPolicy> = self
             .tiering_policies
@@ -2872,26 +2864,12 @@ impl LiveClusterCoordinator {
                     continue;
                 }
 
-                let target_node_id = live_data_ids
-                    .iter()
-                    .filter(|id| *id != &owner_id)
-                    .min_by_key(|id| (replica_load.get(*id).copied().unwrap_or(0), id.as_str()))
-                    .cloned()
-                    .unwrap_or_else(|| owner_id.clone());
-
+                // A fresh child has inherited rows but starts at LSN zero.
+                // Resetting a live mirror for immediate handoff can race the
+                // first writes. Leave owner changes to the rebalance pass.
                 match self.split_range_online(&policy.collection, rid, None).await {
                     Ok((_retained, moved)) => {
-                        if target_node_id != owner_id {
-                            let _ = self
-                                .rebalance_range_online(
-                                    &policy.collection,
-                                    moved.range_id,
-                                    &target_node_id,
-                                )
-                                .await;
-                        }
                         self.auto_splits_total.fetch_add(1, Ordering::Relaxed);
-                        *replica_load.entry(target_node_id.clone()).or_insert(0) += 1;
                         tracing::info!(
                             target: "reddb::cluster",
                             collection = %policy.collection,
@@ -2899,7 +2877,7 @@ impl LiveClusterCoordinator {
                             new_range_id = moved.range_id,
                             row_count,
                             threshold = policy.auto_split_rows,
-                            target_node = %target_node_id,
+                            owner = %owner_id,
                             "tiering policy auto-split hot range"
                         );
                         break 'split_policies;
@@ -2928,7 +2906,7 @@ impl LiveClusterCoordinator {
             }
             let needed_nodes =
                 usize::from(policy.data_shards) + usize::from(policy.parity_shards);
-            if needed_nodes == 0 || live_data_ids.len() < needed_nodes {
+            if needed_nodes == 0 || live_set.len() < needed_nodes {
                 continue;
             }
             let Ok(coll_id) = CollectionId::new(&policy.collection) else {
