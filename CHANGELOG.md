@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.55.0
+
+### Minor Changes
+
+- **Live Multi-Writer Sharded Cluster (`LiveClusterCoordinator`) & Raft-Equivalent Supervisor Quorum ([#3329](https://github.com/reddb-io/reddb/pull/3329), [#3330](https://github.com/reddb-io/reddb/pull/3330), [#3331](https://github.com/reddb-io/reddb/pull/3331), [#3332](https://github.com/reddb-io/reddb/pull/3332), [#3333](https://github.com/reddb-io/reddb/pull/3333)):**
+  - Shipped live multi-writer cluster sharding across 16,384 BLAKE3 hash slots (`ShardOwnershipCatalog`) with 16-bit node-prefixed `EntityId` collision isolation, durable `FileControlPlaneLog` / `FileTermStore` / `FileLastVoteStore` / `FileWatermarkStore` consensus, standalone Witness voting nodes (`--role witness`), hot in-process failover (`SwapDb`), and automatic per-range hot-mirror failover with `(range_id, term, ownership_epoch)` fencing.
+  - Added any-node routing (`ForwardQuery`, `ForwardBulkInsert`), typed `MOVED` redirects (`HTTP 421` + `X-RedDB-Moved` / RedWire `0x31`), smart topology-aware `ClusterHttpClient` and `ClusterRedWireClient`, zero-double-parse prepared statement routing, coalesced `QUORUM` mirror shippers, and transactional `apply_fenced_batch`.
+  - Added distributed 2D Space×Time Hypertable sharding (`CREATE HYPERTABLE ... TIME_COLUMN ts CHUNK_INTERVAL '...' PARTITION BY HASH (space_col)`) with synchronized chunk metadata across owners and hot mirrors plus local event-time chunk pruning.
+- **Compact Binary+Zstd Mirror Codec, Elastic Scaling, Self-Healing & Distributed Metrics Aggregations (Phase F: [#3334](https://github.com/reddb-io/reddb/pull/3334), [#3336](https://github.com/reddb-io/reddb/pull/3336)):**
+  - Replaced JSON replication wire records with compact binary + opportunistic zstd (`RDCB` v1) framing (`crates/reddb-wire/src/replication/change_record.rs`).
+  - Added one-call elastic cluster join (`POST /cluster/join`, `auto_rebalance` enabled by default for data nodes), online `POST /cluster/split` & `POST /cluster/rebalance` via fenced binary `BackfillRange` snapshots (`716 ms` 3→4 auto-scale), async eviction of unowned range rows, and automatic RF=3 self-healing + crash-rejoin catch-up in `reconcile_cluster_health` (with active-mirror checkpoint stall grace preventing false snapshot storms during `.rdb` checkpoints).
+  - Implemented bounded scatter-gather reads with two-phase partial-state distributed aggregations (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `ORDER BY`, `OFFSET`, `LIMIT`) and zero RF=3 mirror double-counting.
+- **Cold-Tier Reed-Solomon `k+m` Erasure Coding & Isolated Physical Range Backup/Restore (Phase G: [#3335](https://github.com/reddb-io/reddb/pull/3335)):**
+  - Added pure-Rust `GF(2^8)` systematic Cauchy Reed-Solomon erasure coding (`crates/reddb-server/src/cluster/erasure.rs`) with `RDES` v1 per-shard CRC32 integrity verification and bit-rot self-healing, cutting cold storage amplification from `3.0x` (RF=3) to `1.5x` (`2+1` / `4+2`; `-50.0%` vs RF=3 zstd, `-93.5%` vs raw RF=3).
+  - Wired live `ArchivedRangeReplica` recovery (`StoreArchiveShard`, `FetchArchiveShard`, `DeleteArchiveShard`, `ExportRangeArchive` RPCs), `POST /cluster/range/backup` (`erasure` or self-contained `RDAR` v1 `file`), and `POST /cluster/range/restore` with RPO watermark guard and isolated single-range quarantine/repair.
+- **Hot-Path Mirror Apply Optimization, Automated Cold-Tiering & Auto-Split, and Rebalance Consistency Hardening (Phase H: [#3337](https://github.com/reddb-io/reddb/pull/3337)):**
+  - Eliminated a hidden `O(N^2)` `table_row_versions_by_logical_id` scan on fresh replicated `INSERT`s, eliminated redundant `store.get` and duplicate `UPDATE` scans, switched `apply_fenced_batch` to lazy SHA-256 tail/duplicate hashing, hoisted batch guards/cache invalidation, and added `IndexStore::has_any_index_for_collection` zero-index fast path — reaching `30,488 rows/s` (`p99 = 68.0 ms`) on `120x200` bulk ingest and `36,520 pts/s` (`p99 = 55.6 ms`) on 30k 2D Hypertable telemetry (`3-node RF=3 QUORUM`, `57.1 MB` idle cluster RAM).
+  - Added replicated `WireTieringPolicy`, `POST /cluster/tiering/policy`, `ClusterCatalogEvent::SetTieringPolicy` & `RemoveArchive`, and bounded background automation in `reconcile_cluster_health` for scheduled cold-tier Reed-Solomon sealing, archive retention rotation GC, and hot-range online auto-splitting.
+  - Hardened live rebalance & scatter consistency: exact disjoint scatter-gather partition invariant (`scatter_partition_is_exact` + atomic `handle_forward_query`), authoritative owner-watermark backfill guard in `rebalance_range_online` (`rebalance_target_proven_caught_up`), uncommitted insert rollback + transparent epoch-transition retry on hot-mirror fences, and immediate `broadcast_heartbeat_once` after control-plane transitions.
+
 ## 1.54.0
 
 ### Minor Changes
