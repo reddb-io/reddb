@@ -14,6 +14,11 @@
 //! 4. Explicit `BEGIN` transaction spanning two writers rejected cleanly with
 //!    `WriteTransactionReject::CrossRange`.
 
+extern crate reddb_server as reddb;
+#[allow(dead_code)]
+#[path = "../../../tests/support/prometheus.rs"]
+mod prometheus;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -246,6 +251,161 @@ fn keys_owned_by(
         k += 1;
     }
     found
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn remote_write_quorum_survives_owner_loss_and_preserves_tenant() {
+    use prometheus::{get_with_headers, label, post_remote_write_with_headers, sample};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 1).await;
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || exec_sql(&rt, "CREATE METRICS telemetry").unwrap())
+        .await
+        .unwrap();
+    let collection = CollectionId::new("telemetry").unwrap();
+    let owner = |node: &LiveClusterNode| {
+        let catalog = node.coordinator.catalog_snapshot();
+        let range = catalog.route_shard_key(&collection, b"any")?;
+        Some((range.owner().as_str().to_owned(), range.epoch().value()))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes.iter().all(|node| owner(node).is_some()) {
+        assert!(Instant::now() < deadline, "missing metrics placement");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (first_owner, epoch) = owner(&nodes[0]).unwrap();
+    let index = nodes
+        .iter()
+        .position(|n| first_owner == format!("CN={}", n.node_id))
+        .unwrap();
+    let rt = nodes[index].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        let request = prometheus::WriteRequest {
+            timeseries: vec![prometheus::TimeSeries {
+                labels: vec![label("__name__", "up"), label("database_id", "orders")],
+                samples: vec![sample(42.0, 1_704_067_200_000)],
+            }],
+        };
+        let (status, body) = post_remote_write_with_headers(
+            rt,
+            "telemetry",
+            &request,
+            &[("X-RedDB-Tenant", "south")],
+        );
+        assert_eq!(status, 204, "{body}");
+    })
+    .await
+    .unwrap();
+    nodes.remove(index).kill();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !nodes
+        .iter()
+        .all(|node| owner(node).is_some_and(|(id, current)| id != first_owner && current > epoch))
+    {
+        assert!(Instant::now() < deadline, "metrics owner was not promoted");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (promoted, _) = owner(&nodes[0]).unwrap();
+    let rt = nodes
+        .iter()
+        .find(|n| promoted == format!("CN={}", n.node_id))
+        .unwrap()
+        .runtime
+        .clone();
+    tokio::task::spawn_blocking(move || {
+        let read = |tenant: &str| {
+            let (status, body) = get_with_headers(
+                rt.clone(),
+                "/api/v1/query_range?query=up&start=1704067200&end=1704067260&step=60",
+                &[("X-RedDB-Tenant", tenant)],
+            );
+            assert_eq!(status, 200, "{body}");
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["data"]["result"].clone()
+        };
+        assert_eq!(read("north"), serde_json::json!([]));
+        let series = read("south");
+        assert_eq!(series[0]["values"][0][1], "42", "{series}");
+        assert_eq!(series[0]["metric"]["database_id"], "orders");
+        assert_eq!(read_count_star(&rt, "telemetry"), 1);
+    })
+    .await
+    .unwrap();
+    for node in nodes {
+        node.kill();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
+    use prometheus::{label, post_remote_write_with_headers, sample};
+
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || exec_sql(&rt, "CREATE METRICS telemetry").unwrap())
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes
+        .iter()
+        .all(|n| n.coordinator.catalog_snapshot().range_count() == 3)
+    {
+        assert!(Instant::now() < deadline, "missing metrics ranges");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // All three requests target the same tenant and namespace, so at least two
+    // must forward. The first is larger than the SQL CDC poll window.
+    for (index, node) in nodes.iter().enumerate() {
+        let rt = node.runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            let samples = if index == 0 { 4097 } else { 1 };
+            let request = prometheus::WriteRequest {
+                timeseries: vec![prometheus::TimeSeries {
+                    labels: vec![
+                        label("__name__", "up"),
+                        label("instance", &index.to_string()),
+                    ],
+                    samples: (0..samples)
+                        .map(|i| sample(1.0, 1_704_067_200_000 + i))
+                        .collect(),
+                }],
+            };
+            let headers = [("X-RedDB-Tenant", "south"), ("X-RedDB-Namespace", "prod")];
+            let (status, body) =
+                post_remote_write_with_headers(rt.clone(), "telemetry", &request, &headers);
+            assert_eq!(status, 204, "{body}");
+            let mut invalid = request;
+            invalid.timeseries[0].samples = vec![sample(2.0, 1_704_067_300_000), sample(1.0, -1)];
+            let (status, body) =
+                post_remote_write_with_headers(rt, "telemetry", &invalid, &headers);
+            assert_eq!(status, 400, "{body}");
+        })
+        .await
+        .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    for node in &nodes {
+        let store = node.runtime.db().store();
+        let metrics = store.get_collection("telemetry").unwrap();
+        while metrics.count() != 4099 {
+            assert!(
+                Instant::now() < deadline,
+                "{} has {} samples",
+                node.node_id,
+                metrics.count()
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || assert_eq!(read_count_star(&rt, "telemetry"), 4099))
+        .await
+        .unwrap();
+    for node in nodes {
+        node.kill();
+    }
 }
 
 fn val_as_i64(val: Option<&Value>) -> Option<i64> {

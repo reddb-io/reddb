@@ -40,8 +40,9 @@ use reddb_grpc_proto::supervisor::{
     ClusterArchiveShardStoreRequest, ClusterBackfillRangeReply, ClusterBackfillRangeRequest,
     ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
     ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest, ClusterForwardReply,
-    ClusterForwardRequest, ClusterPeerEndpoint, ClusterRangeBatchReply, ClusterRangeBatchRequest,
-    ClusterTopologyRange, ClusterTopologyReply, ClusterTopologyRequest, RangeWatermark,
+    ClusterForwardRequest, ClusterMetricsWrite, ClusterPeerEndpoint, ClusterRangeBatchReply,
+    ClusterRangeBatchRequest, ClusterTopologyRange, ClusterTopologyReply, ClusterTopologyRequest,
+    RangeWatermark,
 };
 use reddb_rql::ast::{
     BinOp, CompareOp, Expr, Filter, InsertQuery, KvCommand, Projection, QueryExpr, SelectItem,
@@ -5295,6 +5296,41 @@ impl LiveClusterCoordinator {
             };
         }
 
+        self.execute_local_range_write(
+            coll_id,
+            shard_key,
+            range_id,
+            epoch,
+            requested_commit_policy,
+            || {
+                let before = runtime.cdc_current_lsn();
+                let result = match parsed_expr {
+                    Some(expr) => runtime.execute_prepared_query(sql, expr)?,
+                    None => runtime.execute_query_with_params(sql, params)?,
+                };
+                let changes = runtime
+                    .cdc_poll(before, 4096)
+                    .into_iter()
+                    .filter(|event| event.collection == coll_id.as_str())
+                    .map(|event| (event.operation, event.entity_id, event.entity_kind));
+                Ok((result, changes))
+            },
+        )
+    }
+
+    fn execute_local_range_write<R, I>(
+        self: &Arc<Self>,
+        coll_id: &CollectionId,
+        shard_key: &[u8],
+        range_id: RangeId,
+        epoch: OwnershipEpoch,
+        requested_commit_policy: Option<CommitPolicy>,
+        write: impl FnOnce() -> RedDBResult<(R, I)>,
+    ) -> RedDBResult<R>
+    where
+        I: Iterator<Item = (ChangeOperation, u64, String)>,
+    {
+        let runtime = self.runtime_ref()?;
         // Select mirrors and enqueue under the same lock as a mirror cutover.
         let _write = self.track_write();
         let range_lock = self.range_write_lock(coll_id.as_str(), range_id.value());
@@ -5370,15 +5406,10 @@ impl LiveClusterCoordinator {
             // Capture `term` INSIDE `range_write_lock` so concurrent writers
             // during a supervisor election emit strictly monotonic `(term, lsn)`.
             let term = self.supervisor.current_term().max(1);
-            let before_cdc_lsn = runtime.cdc_current_lsn();
-            let result = {
+            let (result, changes) = {
                 let _guard = LocalExecGuard::enter();
-                match parsed_expr {
-                    Some(expr) => runtime.execute_prepared_query(sql, expr)?,
-                    None => runtime.execute_query_with_params(sql, params)?,
-                }
+                write()?
             };
-            let events = runtime.cdc_poll(before_cdc_lsn, 4096);
             let db_snap = runtime.db();
             let store = db_snap.store();
             let format_version = store.format_version();
@@ -5390,14 +5421,11 @@ impl LiveClusterCoordinator {
             let mut records = Vec::new();
             let mut inserted_ids = Vec::new();
             let mut highest_lsn = 0u64;
-            for event in events {
-                if event.collection != coll_name {
-                    continue;
-                }
-                let entity_opt = if event.operation == ChangeOperation::Delete {
+            for (operation, entity_id, entity_kind) in changes {
+                let entity_opt = if operation == ChangeOperation::Delete {
                     None
                 } else {
-                    store.get(&coll_name, EntityId::new(event.entity_id))
+                    store.get(&coll_name, EntityId::new(entity_id))
                 };
                 // Filter out concurrent writes to OTHER ranges of the same
                 // collection on this node so range streams never cross-contaminate.
@@ -5413,8 +5441,8 @@ impl LiveClusterCoordinator {
                         }
                     }
                 }
-                if event.operation == ChangeOperation::Insert {
-                    inserted_ids.push(EntityId::new(event.entity_id));
+                if operation == ChangeOperation::Insert {
+                    inserted_ids.push(EntityId::new(entity_id));
                 }
                 let range_lsn = self.next_range_lsn(&coll_name, range_id.value());
                 highest_lsn = highest_lsn.max(range_lsn);
@@ -5422,7 +5450,7 @@ impl LiveClusterCoordinator {
                     .as_ref()
                     .map(|e| UnifiedStore::serialize_entity(e, format_version));
                 let metadata = store
-                    .get_metadata(&coll_name, EntityId::new(event.entity_id))
+                    .get_metadata(&coll_name, EntityId::new(entity_id))
                     .map(|m| {
                         crate::replication::cdc::server_json_to_wire_json(
                             crate::application::entity::metadata_to_json(&m),
@@ -5432,10 +5460,10 @@ impl LiveClusterCoordinator {
                     term,
                     lsn: range_lsn,
                     timestamp,
-                    operation: event.operation,
+                    operation,
                     collection: coll_name.clone(),
-                    entity_id: event.entity_id,
-                    entity_kind: event.entity_kind,
+                    entity_id,
+                    entity_kind,
                     entity_bytes,
                     metadata,
                     publication: None,
@@ -5472,7 +5500,7 @@ impl LiveClusterCoordinator {
         };
         drop(write_state);
 
-        if needed_remote_acks > 0 && !ack_waiters.is_empty() {
+        if needed_remote_acks > 0 && highest_range_lsn > 0 {
             // Wait for `needed_remote_acks` ordered shippers to confirm durable
             // mirror application. Dropping remaining `oneshot::Receiver`s does
             // NOT cancel the remaining shipper tasks — every RF=3 mirror still
@@ -6880,6 +6908,7 @@ impl LiveClusterCoordinator {
                                 prevalidated,
                                 commit_policy: cp,
                                 hop: u32::from(incoming_hops.saturating_add(1)),
+                                metrics: None,
                             },
                             Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
                         )
@@ -7214,11 +7243,77 @@ impl LiveClusterCoordinator {
         Ok(inserted)
     }
 
+    /// Only the authenticated ingress may forward. A stale recipient fails
+    /// instead of bouncing the write between two catalog versions.
+    pub(crate) fn execute_metrics_write(
+        self: &Arc<Self>,
+        collection: &str,
+        write: ClusterMetricsWrite,
+        forwarded: bool,
+    ) -> RedDBResult<u64> {
+        self.sync_from_supervisor_log();
+        let id = CollectionId::new(collection)
+            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+        let key = metrics_shard_key(&write.tenant, &write.namespace);
+        let (owner, range_id, epoch) = {
+            let catalog = self.catalog.read();
+            let range = catalog.route_shard_key(&id, &key).ok_or_else(|| {
+                RedDBError::Internal(format!("missing metrics placement for {collection}"))
+            })?;
+            (range.owner().clone(), range.range_id(), range.epoch())
+        };
+        if owner != self.local_identity {
+            if forwarded {
+                return Err(RedDBError::Internal(
+                    "metrics owner changed during forward".into(),
+                ));
+            }
+            let peer = self
+                .peer_info(&node_id_from_identity(&owner))
+                .ok_or_else(|| RedDBError::Internal("metrics owner unavailable".into()))?;
+            let request = ClusterBulkForwardRequest {
+                collection: collection.to_string(),
+                metrics: Some(write),
+                hop: 1,
+                ..Default::default()
+            };
+            let reply = self
+                .block_on_cluster(self.supervisor.send_forward_bulk_insert_rpc(
+                    &peer.grpc_addr,
+                    request,
+                    Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
+                ))?
+                .map_err(RedDBError::Internal)?;
+            return match (reply.ok, reply.invalid_request) {
+                (true, _) => Ok(reply.inserted),
+                (false, true) => Err(RedDBError::Query(reply.error)),
+                (false, false) => Err(RedDBError::Internal(reply.error)),
+            };
+        }
+
+        let runtime = self.runtime_ref()?;
+        let policy =
+            runtime.validated_request_commit_policy(Some(self.config.default_commit_policy))?;
+        self.execute_local_range_write(&id, &key, range_id, epoch, Some(policy), || {
+            // Use exactly the IDs returned by this WAL batch. A CDC poll can include
+            // concurrent writers or truncate a large Prometheus request.
+            let ids = runtime.insert_cluster_metrics(collection, write)?;
+            let count = ids.len() as u64;
+            let changes = ids
+                .into_iter()
+                .map(|id| (ChangeOperation::Insert, id.raw(), "timeseries".to_string()));
+            Ok((count, changes))
+        })
+    }
+
     /// Handle inbound `RedDbSupervisor::ForwardBulkInsert` RPC.
     pub fn handle_forward_bulk_insert(
         self: &Arc<Self>,
         req: ClusterBulkForwardRequest,
     ) -> ClusterBulkForwardReply {
+        if let Some(write) = req.metrics {
+            return Self::bulk_reply(self.execute_metrics_write(&req.collection, write, true));
+        }
         let flavor = if req.prevalidated {
             BulkBinaryFlavor::Prevalidated
         } else {
@@ -7228,10 +7323,8 @@ impl LiveClusterCoordinator {
             Ok(d) => d,
             Err(err) => {
                 return ClusterBulkForwardReply {
-                    ok: false,
-                    inserted: 0,
                     error: err.to_string(),
-                    moved_json: Vec::new(),
+                    ..Default::default()
                 };
             }
         };
@@ -7240,31 +7333,32 @@ impl LiveClusterCoordinator {
         } else {
             CommitPolicy::parse_strict(&req.commit_policy)
         };
-        match self.execute_cluster_bulk_insert(
+        Self::bulk_reply(self.execute_cluster_bulk_insert(
             decoded.collection,
             decoded.columns,
             decoded.rows,
             req.prevalidated,
             commit_policy,
             req.hop.min(u32::from(u8::MAX)) as u8,
-        ) {
+        ))
+    }
+
+    fn bulk_reply(result: RedDBResult<u64>) -> ClusterBulkForwardReply {
+        match result {
             Ok(inserted) => ClusterBulkForwardReply {
                 ok: true,
                 inserted,
-                error: String::new(),
-                moved_json: Vec::new(),
+                ..Default::default()
             },
             Err(RedDBError::MovedRedirect(moved)) => ClusterBulkForwardReply {
-                ok: false,
-                inserted: 0,
                 error: format!("MOVED {}", moved.owner_addr),
                 moved_json: reddb_wire::encode_moved_redirect(&moved),
+                ..Default::default()
             },
             Err(err) => ClusterBulkForwardReply {
-                ok: false,
-                inserted: 0,
                 error: err.to_string(),
-                moved_json: Vec::new(),
+                invalid_request: matches!(err, RedDBError::Query(_)),
+                ..Default::default()
             },
         }
     }
@@ -8710,6 +8804,12 @@ fn value_as_u64_ns(val: &Value) -> Option<u64> {
     }
 }
 
+// A remote_write request has exactly one authenticated tenant and namespace.
+// Keep that batch on one range, including during backfill, split and failover.
+fn metrics_shard_key(tenant: &str, namespace: &str) -> Vec<u8> {
+    format!("{}:{tenant}{namespace}", tenant.len()).into_bytes()
+}
+
 fn extract_entity_shard_key_for_collection(
     entity: &crate::storage::UnifiedEntity,
     shard_col: &str,
@@ -8736,6 +8836,14 @@ fn extract_entity_shard_key_for_collection(
             row.columns
                 .first()
                 .map(|v| value_to_shard_key_bytes_bucketed(v, time_bucket_ns))
+        }
+        crate::storage::EntityData::TimeSeries(point)
+            if point.tags.contains_key("__reddb_kind") =>
+        {
+            match (point.tags.get("__tenant_id"), point.tags.get("__namespace")) {
+                (Some(tenant), Some(namespace)) => Some(metrics_shard_key(tenant, namespace)),
+                _ => Some(entity.id.raw().to_be_bytes().to_vec()),
+            }
         }
         crate::storage::EntityData::Node(node) => node
             .properties

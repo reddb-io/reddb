@@ -52,11 +52,31 @@ struct PromSample {
 
 struct DecodedMetricBatch {
     entities: Vec<UnifiedEntity>,
+    stats: MetricBatchStats,
+}
+
+struct MetricBatchStats {
     accepted_series: u64,
     accepted_samples: u64,
     rejected_series: u64,
     rejected_samples: u64,
     cardinality_budget_rejected_series: u64,
+}
+
+impl MetricBatchStats {
+    fn record(self, runtime: &RedDBRuntime) {
+        runtime.record_metrics_ingest(
+            self.accepted_samples,
+            self.accepted_series,
+            self.rejected_samples,
+            self.rejected_series,
+        );
+        if self.cardinality_budget_rejected_series > 0 {
+            runtime.record_metrics_cardinality_budget_rejections(
+                self.cardinality_budget_rejected_series,
+            );
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -613,7 +633,8 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> HttpResponse {
-        match self.ingest_prometheus_remote_write(query, headers, &body) {
+        let request_bytes = body.len();
+        match self.ingest_prometheus_remote_write(query, headers, body) {
             Ok(()) => HttpResponse {
                 status: 204,
                 body: Vec::new().into(),
@@ -626,7 +647,7 @@ impl RedDBServer {
                     tracing::error!(
                         operation = "prometheus_remote_write",
                         status,
-                        request_bytes = body.len(),
+                        request_bytes,
                         error = %err,
                         "metrics write failed"
                     );
@@ -642,7 +663,7 @@ impl RedDBServer {
         &self,
         query: &BTreeMap<String, String>,
         headers: &BTreeMap<String, String>,
-        body: &[u8],
+        body: Vec<u8>,
     ) -> RedDBResult<()> {
         let (mut scope, caller) = self.metrics_request_scope(headers, "default")?;
         self.authorize_metrics_write_scope(caller.as_ref(), &scope)?;
@@ -670,9 +691,17 @@ impl RedDBServer {
             }
         }
 
-        let decoded = snap::raw::Decoder::new()
-            .decompress_vec(body)
-            .map_err(|err| RedDBError::Query(format!("invalid remote_write snappy body: {err}")))?;
+        if let Some(coord) = self.runtime.cluster_coordinator() {
+            let write = reddb_grpc_proto::supervisor::ClusterMetricsWrite {
+                tenant: scope.tenant,
+                namespace: scope.namespace,
+                snappy_write_request: body,
+            };
+            return coord
+                .execute_metrics_write(&collection, write, false)
+                .map(|_| ());
+        }
+        let decoded = decompress_remote_write(&body)?;
         self.runtime
             .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let store = self.runtime.db().store();
@@ -706,25 +735,9 @@ impl RedDBServer {
             }
         }
 
-        let request = PromWriteRequest::decode(decoded.as_slice()).map_err(|err| {
-            RedDBError::Query(format!("invalid remote_write protobuf body: {err}"))
-        })?;
-        let rejected_samples = request
-            .timeseries
-            .iter()
-            .map(|series| series.samples.len() as u64)
-            .sum::<u64>();
-        let rejected_series = request.timeseries.len() as u64;
-        let batch = match decode_metric_batch(&self.runtime, &collection, &scope, request) {
-            Ok(batch) => batch,
-            Err(err) => {
-                self.runtime
-                    .record_metrics_ingest(0, 0, rejected_samples, rejected_series);
-                return Err(err);
-            }
-        };
-        self.runtime
-            .record_metrics_tenant_activity(&scope.tenant, &scope.namespace, "ingest");
+        let batch = self
+            .runtime
+            .decode_remote_write(&collection, &scope, &decoded)?;
         let mut commit_lsn = 0;
         if !batch.entities.is_empty() {
             if let (Some(lsn), Some(key)) = (replication_lsn, receipt_key) {
@@ -789,17 +802,7 @@ impl RedDBServer {
             }
             materialize_metrics_rollups(&self.runtime, &collection, &contract)?;
         }
-        self.runtime.record_metrics_ingest(
-            batch.accepted_samples,
-            batch.accepted_series,
-            batch.rejected_samples,
-            batch.rejected_series,
-        );
-        if batch.cardinality_budget_rejected_series > 0 {
-            self.runtime.record_metrics_cardinality_budget_rejections(
-                batch.cardinality_budget_rejected_series,
-            );
-        }
+        batch.stats.record(&self.runtime);
         drop(publication);
         self.runtime
             .enforce_commit_policy_for_policy(commit_lsn, policy)?;
@@ -2588,11 +2591,13 @@ fn decode_metric_batch(
 
     Ok(DecodedMetricBatch {
         entities,
-        accepted_series,
-        accepted_samples,
-        rejected_series,
-        rejected_samples,
-        cardinality_budget_rejected_series,
+        stats: MetricBatchStats {
+            accepted_series,
+            accepted_samples,
+            rejected_series,
+            rejected_samples,
+            cardinality_budget_rejected_series,
+        },
     })
 }
 
@@ -2603,21 +2608,82 @@ fn metrics_series_budget_per_metric() -> Option<usize> {
         .filter(|value| *value > 0)
 }
 
+fn decompress_remote_write(body: &[u8]) -> RedDBResult<Vec<u8>> {
+    snap::raw::Decoder::new()
+        .decompress_vec(body)
+        .map_err(|err| RedDBError::Query(format!("invalid remote_write snappy body: {err}")))
+}
+
 impl RedDBRuntime {
+    fn decode_remote_write(
+        &self,
+        collection: &str,
+        scope: &MetricsRequestScope,
+        decoded: &[u8],
+    ) -> RedDBResult<DecodedMetricBatch> {
+        let request = PromWriteRequest::decode(decoded).map_err(|err| {
+            RedDBError::Query(format!("invalid remote_write protobuf body: {err}"))
+        })?;
+        let rejected_samples = request
+            .timeseries
+            .iter()
+            .map(|s| s.samples.len() as u64)
+            .sum();
+        let rejected_series = request.timeseries.len() as u64;
+        let batch = decode_metric_batch(self, collection, scope, request).inspect_err(|_| {
+            self.record_metrics_ingest(0, 0, rejected_samples, rejected_series);
+        })?;
+        self.record_metrics_tenant_activity(&scope.tenant, &scope.namespace, "ingest");
+        Ok(batch)
+    }
+
+    pub(crate) fn insert_cluster_metrics(
+        &self,
+        collection: &str,
+        write: reddb_grpc_proto::supervisor::ClusterMetricsWrite,
+    ) -> RedDBResult<Vec<EntityId>> {
+        let contract = self
+            .db()
+            .collection_contract(collection)
+            .ok_or_else(|| RedDBError::NotFound(collection.to_string()))?;
+        if contract.declared_model != CollectionModel::Metrics {
+            return Err(RedDBError::Query(format!(
+                "collection '{collection}' is not a metrics collection"
+            )));
+        }
+        let scope = MetricsRequestScope {
+            tenant: write.tenant,
+            namespace: write.namespace,
+            allowed_collections: None,
+        };
+        let decoded = decompress_remote_write(&write.snappy_write_request)?;
+        let batch = self.decode_remote_write(collection, &scope, &decoded)?;
+        let ids = if batch.entities.is_empty() {
+            Vec::new()
+        } else {
+            let ids = self.insert_metrics_samples(collection, batch.entities)?;
+            materialize_metrics_rollups(self, collection, &contract)?;
+            ids
+        };
+        batch.stats.record(self);
+        Ok(ids)
+    }
+
     pub(crate) fn insert_metrics_samples(
         &self,
         collection: &str,
         mut entities: Vec<UnifiedEntity>,
-    ) -> RedDBResult<()> {
+    ) -> RedDBResult<Vec<EntityId>> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let store = self.db().store();
-        if let Some(xid) = self.current_xid() {
+        let ids = if let Some(xid) = self.current_xid() {
             for entity in &mut entities {
                 entity.set_xmin(xid);
                 self.stamp_vcs_creation(collection, entity)?;
             }
             let ids = store.bulk_insert(collection, entities)?;
             self.cdc_emit_insert_batch_no_cache_invalidate(collection, &ids, "timeseries")?;
+            ids
         } else if self.vcs_is_versioned(collection)? {
             let _publication = store.vault_publication_lock.lock();
             self.with_versioned_graph_insert(|| {
@@ -2629,14 +2695,13 @@ impl RedDBRuntime {
                     entity.set_xmin(xid);
                     self.stamp_vcs_creation(collection, entity)?;
                 }
-                store.bulk_insert(collection, entities)?;
-                Ok(())
-            })?;
+                Ok(store.bulk_insert(collection, entities)?)
+            })?
         } else {
-            store.bulk_insert(collection, entities)?;
-        }
+            store.bulk_insert(collection, entities)?
+        };
         self.invalidate_result_cache();
-        Ok(())
+        Ok(ids)
     }
 }
 
