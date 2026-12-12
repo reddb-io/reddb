@@ -533,7 +533,7 @@ impl RedDBRuntime {
         if !self.result_cache_enabled() {
             return None;
         }
-        let hit = epoch.and_then(|epoch| self.get_blob_result_cache_entry_from_blob_cache(key, epoch));
+        let hit = epoch.and_then(|epoch| self.get_blob_result_cache_entry(key, epoch));
         let counter = if hit.is_some() {
             &self.inner.result_cache_hits
         } else {
@@ -633,11 +633,7 @@ impl RedDBRuntime {
         }
     }
 
-    fn get_blob_result_cache_entry_from_blob_cache(
-        &self,
-        key: &str,
-        epoch: u64,
-    ) -> Option<RuntimeQueryResult> {
+    fn get_blob_result_cache_entry(&self, key: &str, epoch: u64) -> Option<RuntimeQueryResult> {
         {
             let cache = self.inner.result_blob_entries.read();
             if cache.4.contains(key) {
@@ -1396,11 +1392,10 @@ mod crash_tests {
     }
 
     #[test]
-    fn result_cache_format_fences_superblocks_and_survives_restart_and_crash() {
+    fn result_cache_format_fences_both_embedded_superblocks() {
         use std::io::{Seek, SeekFrom, Write};
         let dir = tempfile::tempdir().expect("tempdir");
 
-        // Both embedded superblocks fenced at >= V13
         let path = dir.path().join("format-fence.rdb");
         assert_eq!(run_crash_child(&path, "format_fence").status.code(), Some(86));
         for index in 0..2 {
@@ -1415,8 +1410,11 @@ mod crash_tests {
             let snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&open).unwrap().unwrap();
             assert!(reddb_file::decode_native_store_header(&snapshot).unwrap() >= reddb_file::STORE_VERSION_V13);
         }
+    }
 
-        // Warm fenced result survives restart
+    #[test]
+    fn result_cache_format_fence_and_warm_result_survive_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let warm_path = dir.path().join("warm-fenced.rdb");
         {
             let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&warm_path)).expect("runtime");
@@ -1434,8 +1432,11 @@ mod crash_tests {
         let before = rt.result_cache_metrics();
         assert_eq!(rt.execute_query("SELECT id FROM warm_fence ORDER BY id").expect("read").result.records.len(), 1);
         assert_eq!(rt.result_cache_metrics().0 - before.0, 1, "valid result must recover warm");
+    }
 
-        // Format checkpoint survives every interrupted publication crash point
+    #[test]
+    fn result_cache_format_checkpoint_survives_interrupted_publication() {
+        let dir = tempfile::tempdir().expect("tempdir");
         for (operation, expected_status) in [
             ("format_crash:snapshot_after_image_write", 173),
             ("format_crash:snapshot_after_image_sync", 173),
