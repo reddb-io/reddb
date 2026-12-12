@@ -1019,11 +1019,17 @@ impl AuthStore {
         mut deliver: impl FnMut(&str) -> Result<(), AuthError>,
     ) -> Result<BootstrapResult, AuthError> {
         let delivery: &mut dyn FnMut(&str) -> Result<(), AuthError> = &mut deliver;
-        self.run_with_default_control(
-            true,
-            |c| self.bootstrap_controlled(username, password, c, Some(delivery)),
-            || self.bootstrap_unaudited_with_delivery(username, password, Some(delivery)),
-        )
+        if let Some(configured) = self.configured_control_events() {
+            let ctx = lifecycle_ctx(crate::runtime::control_events::ActorRef::System("bootstrap"));
+            let control = UserLifecycleControl {
+                ctx: &ctx,
+                ledger: configured.ledger.as_ref(),
+                config: configured.config,
+            };
+            self.bootstrap_controlled(username, password, &control, Some(delivery))
+        } else {
+            self.bootstrap_unaudited_with_delivery(username, password, Some(delivery))
+        }
     }
 
     pub fn bootstrap_with_control_events(
@@ -4831,7 +4837,10 @@ impl AuthStore {
     // IAM persistence — vault_kv backed under `red.iam.*` keys
     // -----------------------------------------------------------------
 
-    fn parse_kv_json_object(&self, key: &str) -> Option<crate::serde_json::Map> {
+    fn parse_kv_json_object(
+        &self,
+        key: &str,
+    ) -> Option<crate::serde_json::Map<String, crate::serde_json::Value>> {
         let blob = self.vault_kv_get(key)?;
         match crate::serde_json::from_str::<crate::serde_json::Value>(&blob) {
             Ok(crate::serde_json::Value::Object(obj)) => Some(obj),
@@ -4862,7 +4871,7 @@ impl AuthStore {
             *rw_write(&self.policies) = map;
         }
         fn decode_attachments<K: Eq + std::hash::Hash>(
-            obj: crate::serde_json::Map,
+            obj: crate::serde_json::Map<String, crate::serde_json::Value>,
             decode_key: impl Fn(String) -> Option<K>,
         ) -> HashMap<K, Vec<String>> {
             obj.into_iter()

@@ -79,7 +79,7 @@ fn entity_data_json(data: &EntityData) -> JsonValue {
     match data {
         EntityData::Row(row) => json_obj! {
             "columns": json_array(&row.columns, storage_value_to_json),
-            "named": row.named.as_ref().map(named_fields_json),
+            "named": row.named.as_deref().map(named_fields_json),
         },
         EntityData::Node(node) => json_obj! { "properties": properties_json(&node.properties) },
         EntityData::Edge(edge) => json_obj! {

@@ -534,230 +534,218 @@ impl Filter {
 mod tests {
     use super::*;
 
+    fn txt(s: &str) -> Value {
+        Value::text(s.to_string())
+    }
+
     fn make_row() -> impl Fn(&str) -> Option<Value> {
-        |col: &str| -> Option<Value> {
-            match col {
-                "name" => Some(Value::text("Alice".to_string())),
-                "age" => Some(Value::Integer(25)),
-                "score" => Some(Value::Float(95.5)),
-                "active" => Some(Value::Boolean(true)),
-                "email" => Some(Value::text("alice@example.com".to_string())),
-                "nullable" => Some(Value::Null),
-                _ => None,
-            }
+        |col: &str| match col {
+            "name" => Some(txt("Alice")),
+            "age" => Some(Value::Integer(25)),
+            "score" => Some(Value::Float(95.5)),
+            "active" => Some(Value::Boolean(true)),
+            "email" => Some(txt("alice@example.com")),
+            "nullable" => Some(Value::Null),
+            _ => None,
+        }
+    }
+
+    fn assert_pred(pred: &Predicate, yes: &[Value], no: &[Value]) {
+        for v in yes {
+            assert!(pred.evaluate(v), "expected true for {v:?}");
+        }
+        for v in no {
+            assert!(!pred.evaluate(v), "expected false for {v:?}");
         }
     }
 
     #[test]
     fn test_predicate_eq() {
-        let pred = Predicate::eq("name", Value::text("Alice".to_string()));
-        assert!(pred.evaluate(&Value::text("Alice".to_string())));
-        assert!(!pred.evaluate(&Value::text("Bob".to_string())));
+        assert_pred(&Predicate::eq("name", txt("Alice")), &[txt("Alice")], &[txt("Bob")]);
     }
 
     #[test]
     fn test_predicate_ne() {
-        let pred = Predicate::ne("name", Value::text("Bob".to_string()));
-        assert!(pred.evaluate(&Value::text("Alice".to_string())));
-        assert!(!pred.evaluate(&Value::text("Bob".to_string())));
+        assert_pred(&Predicate::ne("name", txt("Bob")), &[txt("Alice")], &[txt("Bob")]);
     }
 
     #[test]
     fn test_predicate_lt() {
-        let pred = Predicate::lt("age", Value::Integer(30));
-        assert!(pred.evaluate(&Value::Integer(25)));
-        assert!(!pred.evaluate(&Value::Integer(30)));
-        assert!(!pred.evaluate(&Value::Integer(35)));
+        assert_pred(
+            &Predicate::lt("age", Value::Integer(30)),
+            &[Value::Integer(25)],
+            &[Value::Integer(30), Value::Integer(35)],
+        );
     }
 
     #[test]
     fn test_predicate_le() {
-        let pred = Predicate::le("age", Value::Integer(30));
-        assert!(pred.evaluate(&Value::Integer(25)));
-        assert!(pred.evaluate(&Value::Integer(30)));
-        assert!(!pred.evaluate(&Value::Integer(35)));
+        assert_pred(
+            &Predicate::le("age", Value::Integer(30)),
+            &[Value::Integer(25), Value::Integer(30)],
+            &[Value::Integer(35)],
+        );
     }
 
     #[test]
     fn test_predicate_gt() {
-        let pred = Predicate::gt("age", Value::Integer(20));
-        assert!(pred.evaluate(&Value::Integer(25)));
-        assert!(!pred.evaluate(&Value::Integer(20)));
-        assert!(!pred.evaluate(&Value::Integer(15)));
+        assert_pred(
+            &Predicate::gt("age", Value::Integer(20)),
+            &[Value::Integer(25)],
+            &[Value::Integer(20), Value::Integer(15)],
+        );
     }
 
     #[test]
     fn test_predicate_ge() {
-        let pred = Predicate::ge("age", Value::Integer(20));
-        assert!(pred.evaluate(&Value::Integer(25)));
-        assert!(pred.evaluate(&Value::Integer(20)));
-        assert!(!pred.evaluate(&Value::Integer(15)));
+        assert_pred(
+            &Predicate::ge("age", Value::Integer(20)),
+            &[Value::Integer(25), Value::Integer(20)],
+            &[Value::Integer(15)],
+        );
     }
 
     #[test]
     fn test_predicate_between() {
-        let pred = Predicate::between("age", Value::Integer(20), Value::Integer(30));
-        assert!(pred.evaluate(&Value::Integer(25)));
-        assert!(pred.evaluate(&Value::Integer(20)));
-        assert!(pred.evaluate(&Value::Integer(30)));
-        assert!(!pred.evaluate(&Value::Integer(19)));
-        assert!(!pred.evaluate(&Value::Integer(31)));
+        assert_pred(
+            &Predicate::between("age", Value::Integer(20), Value::Integer(30)),
+            &[Value::Integer(25), Value::Integer(20), Value::Integer(30)],
+            &[Value::Integer(19), Value::Integer(31)],
+        );
     }
 
     #[test]
     fn test_predicate_in() {
-        let pred = Predicate::in_list(
-            "name",
-            vec![
-                Value::text("Alice".to_string()),
-                Value::text("Bob".to_string()),
-            ],
+        assert_pred(
+            &Predicate::in_list("name", vec![txt("Alice"), txt("Bob")]),
+            &[txt("Alice"), txt("Bob")],
+            &[txt("Charlie")],
         );
-        assert!(pred.evaluate(&Value::text("Alice".to_string())));
-        assert!(pred.evaluate(&Value::text("Bob".to_string())));
-        assert!(!pred.evaluate(&Value::text("Charlie".to_string())));
     }
 
     #[test]
     fn test_predicate_not_in() {
-        let pred = Predicate::not_in("name", vec![Value::text("Alice".to_string())]);
-        assert!(!pred.evaluate(&Value::text("Alice".to_string())));
-        assert!(pred.evaluate(&Value::text("Bob".to_string())));
+        assert_pred(
+            &Predicate::not_in("name", vec![txt("Alice")]),
+            &[txt("Bob")],
+            &[txt("Alice")],
+        );
     }
 
     #[test]
     fn test_predicate_like() {
-        // % matches any sequence
-        let pred = Predicate::like("email", "%@example.com");
-        assert!(pred.evaluate(&Value::text("alice@example.com".to_string())));
-        assert!(pred.evaluate(&Value::text("bob@example.com".to_string())));
-        assert!(!pred.evaluate(&Value::text("alice@gmail.com".to_string())));
-
-        // _ matches single char
-        let pred2 = Predicate::like("name", "A_ice");
-        assert!(pred2.evaluate(&Value::text("Alice".to_string())));
-        assert!(!pred2.evaluate(&Value::text("Alicia".to_string())));
-
-        // Combined
-        let pred3 = Predicate::like("email", "a%@%.com");
-        assert!(pred3.evaluate(&Value::text("alice@example.com".to_string())));
+        assert_pred(
+            &Predicate::like("email", "%@example.com"),
+            &[txt("alice@example.com"), txt("bob@example.com")],
+            &[txt("alice@gmail.com")],
+        );
+        assert_pred(
+            &Predicate::like("name", "A_ice"),
+            &[txt("Alice")],
+            &[txt("Alicia")],
+        );
+        assert!(Predicate::like("email", "a%@%.com").evaluate(&txt("alice@example.com")));
     }
 
     #[test]
     fn test_predicate_is_null() {
-        let pred = Predicate::is_null("nullable");
-        assert!(pred.evaluate(&Value::Null));
-        assert!(!pred.evaluate(&Value::Integer(0)));
+        assert_pred(&Predicate::is_null("nullable"), &[Value::Null], &[Value::Integer(0)]);
     }
 
     #[test]
     fn test_predicate_is_not_null() {
-        let pred = Predicate::is_not_null("name");
-        assert!(pred.evaluate(&Value::text("Alice".to_string())));
-        assert!(!pred.evaluate(&Value::Null));
+        assert_pred(&Predicate::is_not_null("name"), &[txt("Alice")], &[Value::Null]);
     }
 
     #[test]
     fn test_predicate_contains() {
-        let pred = Predicate::contains("email", Value::text("@example".to_string()));
-        assert!(pred.evaluate(&Value::text("alice@example.com".to_string())));
-        assert!(!pred.evaluate(&Value::text("alice@gmail.com".to_string())));
+        assert_pred(
+            &Predicate::contains("email", txt("@example")),
+            &[txt("alice@example.com")],
+            &[txt("alice@gmail.com")],
+        );
     }
 
     #[test]
     fn test_predicate_starts_with() {
-        let pred = Predicate::starts_with("name", "Al");
-        assert!(pred.evaluate(&Value::text("Alice".to_string())));
-        assert!(pred.evaluate(&Value::text("Albert".to_string())));
-        assert!(!pred.evaluate(&Value::text("Bob".to_string())));
+        assert_pred(
+            &Predicate::starts_with("name", "Al"),
+            &[txt("Alice"), txt("Albert")],
+            &[txt("Bob")],
+        );
     }
 
     #[test]
     fn test_predicate_ends_with() {
-        let pred = Predicate::ends_with("email", ".com");
-        assert!(pred.evaluate(&Value::text("alice@example.com".to_string())));
-        assert!(!pred.evaluate(&Value::text("alice@example.org".to_string())));
+        assert_pred(
+            &Predicate::ends_with("email", ".com"),
+            &[txt("alice@example.com")],
+            &[txt("alice@example.org")],
+        );
     }
 
     #[test]
     fn test_filter_evaluate() {
         let row = make_row();
-
-        // Simple equality
-        let filter = Filter::eq("name", Value::text("Alice".to_string()));
-        assert!(filter.evaluate(&row));
-
-        // Comparison
-        let filter = Filter::gt("age", Value::Integer(20));
-        assert!(filter.evaluate(&row));
+        assert!(Filter::eq("name", txt("Alice")).evaluate(&row));
+        assert!(Filter::gt("age", Value::Integer(20)).evaluate(&row));
     }
 
     #[test]
     fn test_filter_and() {
         let row = make_row();
-
-        let filter = Filter::and(vec![
-            Filter::eq("name", Value::text("Alice".to_string())),
+        assert!(Filter::and(vec![
+            Filter::eq("name", txt("Alice")),
             Filter::gt("age", Value::Integer(20)),
-        ]);
-        assert!(filter.evaluate(&row));
-
-        let filter = Filter::and(vec![
-            Filter::eq("name", Value::text("Alice".to_string())),
-            Filter::gt("age", Value::Integer(30)), // Alice is 25, fails
-        ]);
-        assert!(!filter.evaluate(&row));
+        ])
+        .evaluate(&row));
+        assert!(!Filter::and(vec![
+            Filter::eq("name", txt("Alice")),
+            Filter::gt("age", Value::Integer(30)),
+        ])
+        .evaluate(&row));
     }
 
     #[test]
     fn test_filter_or() {
         let row = make_row();
-
-        let filter = Filter::or(vec![
-            Filter::eq("name", Value::text("Bob".to_string())), // Fails
-            Filter::gt("age", Value::Integer(20)),              // Passes
-        ]);
-        assert!(filter.evaluate(&row));
-
-        let filter = Filter::or(vec![
-            Filter::eq("name", Value::text("Bob".to_string())),
+        assert!(Filter::or(vec![
+            Filter::eq("name", txt("Bob")),
+            Filter::gt("age", Value::Integer(20)),
+        ])
+        .evaluate(&row));
+        assert!(!Filter::or(vec![
+            Filter::eq("name", txt("Bob")),
             Filter::lt("age", Value::Integer(20)),
-        ]);
-        assert!(!filter.evaluate(&row));
+        ])
+        .evaluate(&row));
     }
 
     #[test]
     fn test_filter_not() {
         let row = make_row();
-
-        let filter = Filter::not(Filter::eq("name", Value::text("Bob".to_string())));
-        assert!(filter.evaluate(&row)); // Alice != Bob
-
-        let filter = Filter::not(Filter::eq("name", Value::text("Alice".to_string())));
-        assert!(!filter.evaluate(&row));
+        assert!(Filter::not(Filter::eq("name", txt("Bob"))).evaluate(&row));
+        assert!(!Filter::not(Filter::eq("name", txt("Alice"))).evaluate(&row));
     }
 
     #[test]
     fn test_filter_chain() {
         let row = make_row();
-
-        let filter = Filter::eq("name", Value::text("Alice".to_string()))
+        let filter = Filter::eq("name", txt("Alice"))
             .and_filter(Filter::gt("age", Value::Integer(20)))
             .and_filter(Filter::lt("age", Value::Integer(30)));
-
         assert!(filter.evaluate(&row));
     }
 
     #[test]
     fn test_filter_referenced_columns() {
         let filter = Filter::and(vec![
-            Filter::eq("name", Value::text("Alice".to_string())),
+            Filter::eq("name", txt("Alice")),
             Filter::or(vec![
                 Filter::gt("age", Value::Integer(20)),
                 Filter::lt("score", Value::Float(100.0)),
             ]),
         ]);
-
         let columns = filter.referenced_columns();
         assert!(columns.contains(&"name"));
         assert!(columns.contains(&"age"));
@@ -767,28 +755,21 @@ mod tests {
 
     #[test]
     fn test_cross_type_comparison() {
-        // Integer vs Float
-        let pred = Predicate::lt("value", Value::Float(30.5));
-        assert!(pred.evaluate(&Value::Integer(30)));
-        assert!(!pred.evaluate(&Value::Integer(31)));
+        assert_pred(
+            &Predicate::lt("value", Value::Float(30.5)),
+            &[Value::Integer(30)],
+            &[Value::Integer(31)],
+        );
     }
 
     #[test]
     fn test_like_edge_cases() {
-        // Empty pattern
-        let pred = Predicate::like("text", "");
-        assert!(pred.evaluate(&Value::text("".to_string())));
-        assert!(!pred.evaluate(&Value::text("a".to_string())));
-
-        // Only %
-        let pred = Predicate::like("text", "%");
-        assert!(pred.evaluate(&Value::text("anything".to_string())));
-        assert!(pred.evaluate(&Value::text("".to_string())));
-
-        // Multiple %
-        let pred = Predicate::like("text", "a%b%c");
-        assert!(pred.evaluate(&Value::text("abc".to_string())));
-        assert!(pred.evaluate(&Value::text("aXXbYYc".to_string())));
-        assert!(!pred.evaluate(&Value::text("ab".to_string())));
+        assert_pred(&Predicate::like("text", ""), &[txt("")], &[txt("a")]);
+        assert_pred(&Predicate::like("text", "%"), &[txt("anything"), txt("")], &[]);
+        assert_pred(
+            &Predicate::like("text", "a%b%c"),
+            &[txt("abc"), txt("aXXbYYc")],
+            &[txt("ab")],
+        );
     }
 }

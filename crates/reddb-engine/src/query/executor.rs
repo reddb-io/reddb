@@ -507,130 +507,84 @@ impl QueryExecutor for MemoryExecutor {
 mod tests {
     use super::*;
 
+    fn emp_row(id: i64, name: &str, age: i64, dept: &str) -> Row {
+        Row::new(vec![
+            Value::Integer(id),
+            Value::text(name.to_string()),
+            Value::Integer(age),
+            Value::text(dept.to_string()),
+        ])
+    }
+
     fn create_test_executor() -> MemoryExecutor {
         let mut executor = MemoryExecutor::new();
-
-        let columns = vec![
-            "id".to_string(),
-            "name".to_string(),
-            "age".to_string(),
-            "department".to_string(),
-        ];
-
-        let rows = vec![
-            Row::new(vec![
-                Value::Integer(1),
-                Value::text("Alice".to_string()),
-                Value::Integer(30),
-                Value::text("Engineering".to_string()),
-            ]),
-            Row::new(vec![
-                Value::Integer(2),
-                Value::text("Bob".to_string()),
-                Value::Integer(25),
-                Value::text("Sales".to_string()),
-            ]),
-            Row::new(vec![
-                Value::Integer(3),
-                Value::text("Charlie".to_string()),
-                Value::Integer(35),
-                Value::text("Engineering".to_string()),
-            ]),
-            Row::new(vec![
-                Value::Integer(4),
-                Value::text("Diana".to_string()),
-                Value::Integer(28),
-                Value::text("HR".to_string()),
-            ]),
-            Row::new(vec![
-                Value::Integer(5),
-                Value::text("Eve".to_string()),
-                Value::Integer(32),
-                Value::text("Engineering".to_string()),
-            ]),
-        ];
-
+        let columns = ["id", "name", "age", "department"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let rows = [
+            (1, "Alice", 30, "Engineering"),
+            (2, "Bob", 25, "Sales"),
+            (3, "Charlie", 35, "Engineering"),
+            (4, "Diana", 28, "HR"),
+            (5, "Eve", 32, "Engineering"),
+        ]
+        .into_iter()
+        .map(|(id, name, age, dept)| emp_row(id, name, age, dept))
+        .collect();
         executor.add_table("employees", columns, rows);
         executor
     }
 
+    fn exec(plan: QueryPlan) -> QueryResult {
+        create_test_executor().execute(&plan).unwrap()
+    }
+
+    fn eng_filter() -> Filter {
+        Filter::eq("department", Value::text("Engineering".to_string()))
+    }
+
     #[test]
     fn test_simple_select() {
-        let executor = create_test_executor();
-
-        let plan = QueryPlan::new("employees");
-        let result = executor.execute(&plan).unwrap();
-
+        let result = exec(QueryPlan::new("employees"));
         assert_eq!(result.len(), 5);
         assert_eq!(result.columns.len(), 4);
     }
 
     #[test]
     fn test_select_columns() {
-        let executor = create_test_executor();
-
-        let plan = QueryPlan::new("employees").select(vec!["name".to_string(), "age".to_string()]);
-
-        let result = executor.execute(&plan).unwrap();
-
+        let result = exec(
+            QueryPlan::new("employees").select(vec!["name".to_string(), "age".to_string()]),
+        );
         assert_eq!(result.columns, vec!["name", "age"]);
         assert_eq!(result.rows[0].len(), 2);
     }
 
     #[test]
     fn test_filter_eq() {
-        let executor = create_test_executor();
-
-        let plan = QueryPlan::new("employees").filter(Filter::eq(
-            "department",
-            Value::text("Engineering".to_string()),
-        ));
-
-        let result = executor.execute(&plan).unwrap();
-
-        assert_eq!(result.len(), 3); // Alice, Charlie, Eve
+        assert_eq!(exec(QueryPlan::new("employees").filter(eng_filter())).len(), 3);
     }
 
     #[test]
     fn test_filter_gt() {
-        let executor = create_test_executor();
-
-        let plan = QueryPlan::new("employees").filter(Filter::gt("age", Value::Integer(30)));
-
-        let result = executor.execute(&plan).unwrap();
-
-        assert_eq!(result.len(), 2); // Charlie (35), Eve (32)
+        let result = exec(QueryPlan::new("employees").filter(Filter::gt("age", Value::Integer(30))));
+        assert_eq!(result.len(), 2);
     }
 
     #[test]
     fn test_filter_and() {
-        let executor = create_test_executor();
-
-        let plan = QueryPlan::new("employees")
-            .filter(Filter::eq(
-                "department",
-                Value::text("Engineering".to_string()),
-            ))
-            .filter(Filter::ge("age", Value::Integer(30)));
-
-        let result = executor.execute(&plan).unwrap();
-
-        assert_eq!(result.len(), 3); // Alice (30), Charlie (35), Eve (32)
+        let result = exec(
+            QueryPlan::new("employees")
+                .filter(eng_filter())
+                .filter(Filter::ge("age", Value::Integer(30))),
+        );
+        assert_eq!(result.len(), 3);
     }
 
     #[test]
     fn test_order_by() {
-        let executor = create_test_executor();
-
-        let plan = QueryPlan::new("employees").order_by(OrderBy::new().asc("age"));
-
-        let result = executor.execute(&plan).unwrap();
-
-        // Should be ordered: Bob (25), Diana (28), Alice (30), Eve (32), Charlie (35)
-        assert_eq!(
-            result.get_value(0, "name"),
-            Some(&Value::text("Bob".to_string()))
-        );
+        let result = exec(QueryPlan::new("employees").order_by(OrderBy::new().asc("age")));
+        assert_eq!(result.get_value(0, "name"), Some(&Value::text("Bob".to_string())));
         assert_eq!(
             result.get_value(4, "name"),
             Some(&Value::text("Charlie".to_string()))
@@ -639,58 +593,38 @@ mod tests {
 
     #[test]
     fn test_order_by_desc() {
-        let executor = create_test_executor();
-
-        let plan = QueryPlan::new("employees").order_by(OrderBy::new().desc("age"));
-
-        let result = executor.execute(&plan).unwrap();
-
+        let result = exec(QueryPlan::new("employees").order_by(OrderBy::new().desc("age")));
         assert_eq!(
             result.get_value(0, "name"),
             Some(&Value::text("Charlie".to_string()))
         );
-        assert_eq!(
-            result.get_value(4, "name"),
-            Some(&Value::text("Bob".to_string()))
-        );
+        assert_eq!(result.get_value(4, "name"), Some(&Value::text("Bob".to_string())));
     }
 
     #[test]
     fn test_limit() {
-        let executor = create_test_executor();
-
-        let plan = QueryPlan::new("employees").limit(2);
-
-        let result = executor.execute(&plan).unwrap();
-
-        assert_eq!(result.len(), 2);
+        assert_eq!(exec(QueryPlan::new("employees").limit(2)).len(), 2);
     }
 
     #[test]
     fn test_offset() {
-        let executor = create_test_executor();
-
-        let plan = QueryPlan::new("employees")
-            .order_by(OrderBy::new().asc("id"))
-            .offset(2);
-
-        let result = executor.execute(&plan).unwrap();
-
-        assert_eq!(result.len(), 3); // Skip first 2
+        let result = exec(
+            QueryPlan::new("employees")
+                .order_by(OrderBy::new().asc("id"))
+                .offset(2),
+        );
+        assert_eq!(result.len(), 3);
         assert_eq!(result.get_value(0, "id"), Some(&Value::Integer(3)));
     }
 
     #[test]
     fn test_limit_offset() {
-        let executor = create_test_executor();
-
-        let plan = QueryPlan::new("employees")
-            .order_by(OrderBy::new().asc("id"))
-            .offset(1)
-            .limit(2);
-
-        let result = executor.execute(&plan).unwrap();
-
+        let result = exec(
+            QueryPlan::new("employees")
+                .order_by(OrderBy::new().asc("id"))
+                .offset(1)
+                .limit(2),
+        );
         assert_eq!(result.len(), 2);
         assert_eq!(result.get_value(0, "id"), Some(&Value::Integer(2)));
         assert_eq!(result.get_value(1, "id"), Some(&Value::Integer(3)));
@@ -699,75 +633,50 @@ mod tests {
     #[test]
     fn test_count() {
         let executor = create_test_executor();
-
-        let count = executor.count("employees", None).unwrap();
-        assert_eq!(count, 5);
-
-        let filter = Filter::eq("department", Value::text("Engineering".to_string()));
-        let count = executor.count("employees", Some(&filter)).unwrap();
-        assert_eq!(count, 3);
+        assert_eq!(executor.count("employees", None).unwrap(), 5);
+        assert_eq!(executor.count("employees", Some(&eng_filter())).unwrap(), 3);
     }
 
     #[test]
     fn test_total_count() {
-        let executor = create_test_executor();
-
-        let plan = QueryPlan::new("employees").limit(2).with_total_count();
-
-        let result = executor.execute(&plan).unwrap();
-
+        let result = exec(QueryPlan::new("employees").limit(2).with_total_count());
         assert_eq!(result.len(), 2);
         assert_eq!(result.total_count, Some(5));
     }
 
     #[test]
     fn test_table_not_found() {
-        let executor = create_test_executor();
-
-        let plan = QueryPlan::new("nonexistent");
-        let result = executor.execute(&plan);
-
+        let result = create_test_executor().execute(&QueryPlan::new("nonexistent"));
         assert!(matches!(result, Err(QueryError::TableNotFound(_))));
     }
 
     #[test]
     fn test_column_not_found() {
-        let executor = create_test_executor();
-
         let plan =
             QueryPlan::new("employees").select(vec!["name".to_string(), "nonexistent".to_string()]);
-
-        let result = executor.execute(&plan);
-
+        let result = create_test_executor().execute(&plan);
         assert!(matches!(result, Err(QueryError::ColumnNotFound(_))));
     }
 
     #[test]
     fn test_query_builder() {
-        let executor = create_test_executor();
-
         let query = Query::select("employees")
             .columns(vec!["name", "age"])
             .filter(Filter::gt("age", Value::Integer(28)))
             .order_by_desc("age")
             .limit(3);
-
-        let result = executor.execute(&query.plan()).unwrap();
-
+        let result = exec(query.plan());
         assert_eq!(result.columns, vec!["name", "age"]);
         assert_eq!(result.len(), 3);
     }
 
     #[test]
     fn test_row_view() {
-        let executor = create_test_executor();
-
-        let plan = QueryPlan::new("employees")
-            .order_by(OrderBy::new().asc("id"))
-            .limit(1);
-
-        let result = executor.execute(&plan).unwrap();
-
+        let result = exec(
+            QueryPlan::new("employees")
+                .order_by(OrderBy::new().asc("id"))
+                .limit(1),
+        );
         for row in result.iter_rows() {
             assert_eq!(row.get("name"), Some(&Value::text("Alice".to_string())));
             assert_eq!(row.get("age"), Some(&Value::Integer(30)));
@@ -776,17 +685,7 @@ mod tests {
 
     #[test]
     fn test_stats() {
-        let executor = create_test_executor();
-
-        let plan = QueryPlan::new("employees")
-            .filter(Filter::eq(
-                "department",
-                Value::text("Engineering".to_string()),
-            ))
-            .limit(2);
-
-        let result = executor.execute(&plan).unwrap();
-
+        let result = exec(QueryPlan::new("employees").filter(eng_filter()).limit(2));
         assert_eq!(result.stats.rows_scanned, 5);
         assert_eq!(result.stats.rows_matched, 3);
         assert_eq!(result.stats.rows_returned, 2);
@@ -795,24 +694,13 @@ mod tests {
     #[test]
     fn test_insert() {
         let mut executor = create_test_executor();
-
-        let new_row = Row::new(vec![
-            Value::Integer(6),
-            Value::text("Frank".to_string()),
-            Value::Integer(40),
-            Value::text("Legal".to_string()),
-        ]);
-
-        assert!(executor.insert("employees", new_row));
-
-        let count = executor.count("employees", None).unwrap();
-        assert_eq!(count, 6);
+        assert!(executor.insert("employees", emp_row(6, "Frank", 40, "Legal")));
+        assert_eq!(executor.count("employees", None).unwrap(), 6);
     }
 
     #[test]
     fn test_table_exists() {
         let executor = create_test_executor();
-
         assert!(executor.table_exists("employees"));
         assert!(!executor.table_exists("nonexistent"));
     }
@@ -820,10 +708,10 @@ mod tests {
     #[test]
     fn test_table_columns() {
         let executor = create_test_executor();
-
-        let columns = executor.table_columns("employees").unwrap();
-        assert_eq!(columns, vec!["id", "name", "age", "department"]);
-
+        assert_eq!(
+            executor.table_columns("employees").unwrap(),
+            vec!["id", "name", "age", "department"]
+        );
         assert!(executor.table_columns("nonexistent").is_none());
     }
 }

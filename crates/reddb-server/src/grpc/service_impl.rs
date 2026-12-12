@@ -372,7 +372,7 @@ async fn prepare_wal_pull(
     };
     let await_timeout_ms = open.await_timeout_ms.clamp(1, 30_000);
     let mut current_lsn = primary.current_logical_lsn();
-    let mut oldest_available_lsn = oldest_available_lsn(&primary);
+    let mut oldest_available_lsn = self::oldest_available_lsn(&primary);
     let installed_snapshot_token = open.installed_snapshot_token;
     let replica_id = open.replica_id;
     let mut partial_resync = false;
@@ -425,7 +425,7 @@ async fn prepare_wal_pull(
         let timeout = std::time::Duration::from_millis(await_timeout_ms);
         primary.await_logical_lsn_after(since_lsn, timeout).await;
         current_lsn = primary.current_logical_lsn();
-        oldest_available_lsn = oldest_available_lsn(&primary);
+        oldest_available_lsn = self::oldest_available_lsn(&primary);
     }
 
     let partial_resync_count = primary.partial_resync_count();
@@ -656,13 +656,13 @@ impl GrpcRuntime {
             Status::failed_precondition("this instance is not a replication primary")
         })
     }
-    fn index_name_op<F>(
-        &self,
+    fn index_name_op<'a, F>(
+        &'a self,
         request: Request<IndexNameRequest>,
         op: F,
     ) -> Result<Response<PayloadReply>, Status>
     where
-        F: FnOnce(&AdminUseCases<'_, RedDBRuntime>, &str) -> RedDBResult<crate::PhysicalIndexState>,
+        F: FnOnce(&AdminUseCases<'a, RedDBRuntime>, &str) -> RedDBResult<crate::PhysicalIndexState>,
     {
         let raw = request.into_inner().name;
         let name = require_non_empty_name(&raw, "index name")?;
@@ -670,14 +670,14 @@ impl GrpcRuntime {
         ok_payload(crate::presentation::admin_json::index_json(&index))
     }
 
-    fn graph_projection_name_op<F>(
-        &self,
+    fn graph_projection_name_op<'a, F>(
+        &'a self,
         request: Request<IndexNameRequest>,
         op: F,
     ) -> Result<Response<PayloadReply>, Status>
     where
         F: FnOnce(
-            &AdminUseCases<'_, RedDBRuntime>,
+            &AdminUseCases<'a, RedDBRuntime>,
             &str,
         ) -> RedDBResult<crate::PhysicalGraphProjection>,
     {
@@ -687,14 +687,14 @@ impl GrpcRuntime {
         ok_payload(crate::presentation::admin_json::graph_projection_json(&projection))
     }
 
-    fn analytics_job_op<F>(
-        &self,
+    fn analytics_job_op<'a, F>(
+        &'a self,
         request: Request<JsonPayloadRequest>,
         op: F,
     ) -> Result<Response<PayloadReply>, Status>
     where
         F: FnOnce(
-            &AdminUseCases<'_, RedDBRuntime>,
+            &AdminUseCases<'a, RedDBRuntime>,
             String,
             Option<String>,
             BTreeMap<String, String>,
@@ -2802,12 +2802,13 @@ impl RedDb for GrpcRuntime {
                         .slot_snapshots()
                         .into_iter()
                         .map(|slot| {
+                            let confirmed_lsn = slot.confirmed_lsn();
                             let mut slot_json = Map::from([
                                 ("id".into(), JsonValue::String(slot.replica_id)),
                                 ("restart_lsn".into(), JsonValue::Number(slot.restart_lsn as f64)),
                                 (
                                     "confirmed_lsn".into(),
-                                    JsonValue::Number(slot.confirmed_lsn() as f64),
+                                    JsonValue::Number(confirmed_lsn as f64),
                                 ),
                                 (
                                     "invalidated".into(),

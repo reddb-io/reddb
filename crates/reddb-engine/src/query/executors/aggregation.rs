@@ -267,6 +267,18 @@ impl Aggregator for AvgAggregator {
 // MIN Aggregator
 // ============================================================================
 
+fn update_extreme(slot: &mut Option<Value>, value: Option<&Value>, ord: std::cmp::Ordering) {
+    let Some(v) = value.filter(|v| !matches!(v, Value::Null)) else {
+        return;
+    };
+    if slot
+        .as_ref()
+        .is_none_or(|current| total_compare_values(v, current) == ord)
+    {
+        *slot = Some(v.clone());
+    }
+}
+
 /// MIN aggregator
 #[derive(Debug, Clone, Default)]
 pub struct MinAggregator {
@@ -281,19 +293,7 @@ impl MinAggregator {
 
 impl Aggregator for MinAggregator {
     fn accumulate(&mut self, value: Option<&Value>) {
-        if let Some(v) = value {
-            if matches!(v, Value::Null) {
-                return;
-            }
-            match &self.min {
-                None => self.min = Some(v.clone()),
-                Some(current) => {
-                    if total_compare_values(v, current) == std::cmp::Ordering::Less {
-                        self.min = Some(v.clone());
-                    }
-                }
-            }
-        }
+        update_extreme(&mut self.min, value, std::cmp::Ordering::Less);
     }
 
     fn finalize(&self) -> Value {
@@ -313,10 +313,6 @@ impl Aggregator for MinAggregator {
     }
 }
 
-// ============================================================================
-// MAX Aggregator
-// ============================================================================
-
 /// MAX aggregator
 #[derive(Debug, Clone, Default)]
 pub struct MaxAggregator {
@@ -331,19 +327,7 @@ impl MaxAggregator {
 
 impl Aggregator for MaxAggregator {
     fn accumulate(&mut self, value: Option<&Value>) {
-        if let Some(v) = value {
-            if matches!(v, Value::Null) {
-                return;
-            }
-            match &self.max {
-                None => self.max = Some(v.clone()),
-                Some(current) => {
-                    if total_compare_values(v, current) == std::cmp::Ordering::Greater {
-                        self.max = Some(v.clone());
-                    }
-                }
-            }
-        }
+        update_extreme(&mut self.max, value, std::cmp::Ordering::Greater);
     }
 
     fn finalize(&self) -> Value {
@@ -462,6 +446,15 @@ impl Aggregator for GroupConcatAggregator {
 // STDDEV Aggregator (Population Standard Deviation)
 // ============================================================================
 
+fn population_variance(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    Some(values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n)
+}
+
 /// Standard deviation aggregator
 #[derive(Debug, Clone, Default)]
 pub struct StdDevAggregator {
@@ -476,23 +469,13 @@ impl StdDevAggregator {
 
 impl Aggregator for StdDevAggregator {
     fn accumulate(&mut self, value: Option<&Value>) {
-        if let Some(v) = value {
-            if let Some(n) = value_to_number(v) {
-                self.values.push(n);
-            }
+        if let Some(n) = value.and_then(value_to_number) {
+            self.values.push(n);
         }
     }
 
     fn finalize(&self) -> Value {
-        if self.values.is_empty() {
-            return Value::Null;
-        }
-
-        let n = self.values.len() as f64;
-        let mean = self.values.iter().sum::<f64>() / n;
-        let variance = self.values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
-
-        Value::Float(variance.sqrt())
+        population_variance(&self.values).map_or(Value::Null, |v| Value::Float(v.sqrt()))
     }
 
     fn reset(&mut self) {
@@ -508,10 +491,6 @@ impl Aggregator for StdDevAggregator {
     }
 }
 
-// ============================================================================
-// VARIANCE Aggregator
-// ============================================================================
-
 /// Variance aggregator
 #[derive(Debug, Clone, Default)]
 pub struct VarianceAggregator {
@@ -526,23 +505,13 @@ impl VarianceAggregator {
 
 impl Aggregator for VarianceAggregator {
     fn accumulate(&mut self, value: Option<&Value>) {
-        if let Some(v) = value {
-            if let Some(n) = value_to_number(v) {
-                self.values.push(n);
-            }
+        if let Some(n) = value.and_then(value_to_number) {
+            self.values.push(n);
         }
     }
 
     fn finalize(&self) -> Value {
-        if self.values.is_empty() {
-            return Value::Null;
-        }
-
-        let n = self.values.len() as f64;
-        let mean = self.values.iter().sum::<f64>() / n;
-        let variance = self.values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
-
-        Value::Float(variance)
+        population_variance(&self.values).map_or(Value::Null, Value::Float)
     }
 
     fn reset(&mut self) {
@@ -864,108 +833,105 @@ mod tests {
     use super::*;
 
     fn make_binding(pairs: &[(&str, Value)]) -> Binding {
-        if pairs.is_empty() {
+        let Some((first, rest)) = pairs.split_first() else {
             return Binding::empty();
+        };
+        rest.iter().fold(
+            Binding::one(Var::new(first.0), first.1.clone()),
+            |acc, (k, v)| {
+                let next = Binding::one(Var::new(k), v.clone());
+                acc.merge(&next).unwrap_or(acc)
+            },
+        )
+    }
+
+    fn run_agg(mut agg: impl Aggregator, vals: &[Option<Value>]) -> Value {
+        for v in vals {
+            agg.accumulate(v.as_ref());
         }
-
-        let mut result = Binding::one(Var::new(pairs[0].0), pairs[0].1.clone());
-
-        for (k, v) in pairs.iter().skip(1) {
-            let next = Binding::one(Var::new(k), v.clone());
-            result = result.merge(&next).unwrap_or(result);
-        }
-
-        result
+        agg.finalize()
     }
 
     #[test]
     fn test_count() {
-        let mut counter = CountAggregator::count_all();
-        counter.accumulate(Some(&Value::Integer(1)));
-        counter.accumulate(Some(&Value::Integer(2)));
-        counter.accumulate(None);
-        counter.accumulate(Some(&Value::Null));
-
-        assert_eq!(counter.finalize(), Value::Integer(4));
+        let vals = [
+            Some(Value::Integer(1)),
+            Some(Value::Integer(2)),
+            None,
+            Some(Value::Null),
+        ];
+        assert_eq!(run_agg(CountAggregator::count_all(), &vals), Value::Integer(4));
     }
 
     #[test]
     fn test_count_column() {
-        let mut counter = CountAggregator::count_column();
-        counter.accumulate(Some(&Value::Integer(1)));
-        counter.accumulate(None);
-        counter.accumulate(Some(&Value::Null));
-        counter.accumulate(Some(&Value::Integer(2)));
-
-        assert_eq!(counter.finalize(), Value::Integer(2)); // Only non-null values
+        let vals = [
+            Some(Value::Integer(1)),
+            None,
+            Some(Value::Null),
+            Some(Value::Integer(2)),
+        ];
+        assert_eq!(
+            run_agg(CountAggregator::count_column(), &vals),
+            Value::Integer(2)
+        );
     }
 
     #[test]
     fn test_sum() {
-        let mut sum = SumAggregator::new();
-        sum.accumulate(Some(&Value::Integer(10)));
-        sum.accumulate(Some(&Value::Float(5.5)));
-        sum.accumulate(Some(&Value::Integer(4)));
-
-        assert_eq!(sum.finalize(), Value::Float(19.5));
+        let vals = [
+            Some(Value::Integer(10)),
+            Some(Value::Float(5.5)),
+            Some(Value::Integer(4)),
+        ];
+        assert_eq!(run_agg(SumAggregator::new(), &vals), Value::Float(19.5));
     }
 
     #[test]
     fn test_avg() {
-        let mut avg = AvgAggregator::new();
-        avg.accumulate(Some(&Value::Integer(10)));
-        avg.accumulate(Some(&Value::Integer(20)));
-        avg.accumulate(Some(&Value::Integer(30)));
-
-        assert_eq!(avg.finalize(), Value::Float(20.0));
+        let vals = [
+            Some(Value::Integer(10)),
+            Some(Value::Integer(20)),
+            Some(Value::Integer(30)),
+        ];
+        assert_eq!(run_agg(AvgAggregator::new(), &vals), Value::Float(20.0));
     }
 
     #[test]
     fn test_min_max() {
-        let mut min = MinAggregator::new();
-        let mut max = MaxAggregator::new();
-
-        for val in [5, 2, 8, 1, 9] {
-            min.accumulate(Some(&Value::Integer(val)));
-            max.accumulate(Some(&Value::Integer(val)));
-        }
-
-        assert_eq!(min.finalize(), Value::Integer(1));
-        assert_eq!(max.finalize(), Value::Integer(9));
+        let vals: Vec<_> = [5, 2, 8, 1, 9].into_iter().map(|v| Some(Value::Integer(v))).collect();
+        assert_eq!(run_agg(MinAggregator::new(), &vals), Value::Integer(1));
+        assert_eq!(run_agg(MaxAggregator::new(), &vals), Value::Integer(9));
     }
 
     #[test]
     fn test_count_distinct() {
-        let mut distinct = CountDistinctAggregator::new();
-        distinct.accumulate(Some(&Value::String("a".to_string())));
-        distinct.accumulate(Some(&Value::String("b".to_string())));
-        distinct.accumulate(Some(&Value::String("a".to_string())));
-        distinct.accumulate(Some(&Value::String("c".to_string())));
-
-        assert_eq!(distinct.finalize(), Value::Integer(3));
+        let vals: Vec<_> = ["a", "b", "a", "c"]
+            .into_iter()
+            .map(|s| Some(Value::String(s.to_string())))
+            .collect();
+        assert_eq!(
+            run_agg(CountDistinctAggregator::new(), &vals),
+            Value::Integer(3)
+        );
     }
 
     #[test]
     fn test_group_by() {
-        let bindings = vec![
+        let bindings: Vec<_> = [
+            ("Sales", 50000),
+            ("Sales", 60000),
+            ("Engineering", 80000),
+            ("Engineering", 90000),
+        ]
+        .into_iter()
+        .map(|(d, s)| {
             make_binding(&[
-                ("dept", Value::String("Sales".to_string())),
-                ("salary", Value::Integer(50000)),
-            ]),
-            make_binding(&[
-                ("dept", Value::String("Sales".to_string())),
-                ("salary", Value::Integer(60000)),
-            ]),
-            make_binding(&[
-                ("dept", Value::String("Engineering".to_string())),
-                ("salary", Value::Integer(80000)),
-            ]),
-            make_binding(&[
-                ("dept", Value::String("Engineering".to_string())),
-                ("salary", Value::Integer(90000)),
-            ]),
-        ];
-
+                ("dept", Value::String(d.to_string())),
+                ("salary", Value::Integer(s)),
+            ])
+        })
+        .collect();
         let aggs = vec![
             AggregationDef {
                 source_var: Var::new("salary"),
@@ -978,28 +944,19 @@ mod tests {
                 aggregator: Box::new(CountAggregator::count_all()),
             },
         ];
-
         let results = execute_group_by(bindings, &[Var::new("dept")], &aggs);
-
         assert_eq!(results.len(), 2);
-
-        // Find Sales result
         let sales = results
             .iter()
             .find(|b| b.get(&Var::new("dept")) == Some(&Value::String("Sales".to_string())))
             .expect("Sales group not found");
-
         assert_eq!(sales.get(&Var::new("total")), Some(&Value::Integer(110000)));
         assert_eq!(sales.get(&Var::new("count")), Some(&Value::Integer(2)));
     }
 
     #[test]
     fn test_percentile() {
-        let mut p50 = PercentileAggregator::median();
-        for v in [1, 2, 3, 4, 5, 6, 7, 8, 9] {
-            p50.accumulate(Some(&Value::Integer(v)));
-        }
-        // Median of 1-9 is 5
-        assert_eq!(p50.finalize(), Value::Float(5.0));
+        let vals: Vec<_> = (1..=9).map(|v| Some(Value::Integer(v))).collect();
+        assert_eq!(run_agg(PercentileAggregator::median(), &vals), Value::Float(5.0));
     }
 }

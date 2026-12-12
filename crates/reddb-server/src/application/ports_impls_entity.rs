@@ -552,7 +552,7 @@ impl RedDBRuntime {
 
         // Retain MVCC history for VCS and transactional graph contracts.
         let patch_versions = epoch.is_some() || self.needs_constraint_publication(&collection);
-        let mut replaced_entity = patch_versions.then(|| entity.clone());
+        let replaced_entity = patch_versions.then(|| entity.clone());
 
         let db = self.db();
         let store = db.store();

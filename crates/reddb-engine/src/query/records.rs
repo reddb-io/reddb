@@ -84,20 +84,16 @@ fn sys_schema_with_row_columns(
         // Legacy unprefixed envelope aliases only when NOT declared by the user
         // table (declared columns `collection`, `kind`, `tenant`, `created_at`,
         // `updated_at` always take precedence!).
-        if !schema.iter().any(|name| name == "collection") {
-            out.push(sys_key_collection());
-        }
-        if !schema.iter().any(|name| name == "kind") {
-            out.push(sys_key_kind());
-        }
-        if !schema.iter().any(|name| name == "tenant") {
-            out.push(sys_key_tenant());
-        }
-        if !schema.iter().any(|name| name == "created_at") {
-            out.push(sys_key_created_at());
-        }
-        if !schema.iter().any(|name| name == "updated_at") {
-            out.push(sys_key_updated_at());
+        for (name, key) in [
+            ("collection", sys_key_collection()),
+            ("kind", sys_key_kind()),
+            ("tenant", sys_key_tenant()),
+            ("created_at", sys_key_created_at()),
+            ("updated_at", sys_key_updated_at()),
+        ] {
+            if !schema.iter().any(|col| col == name) {
+                out.push(key);
+            }
         }
         let arc = std::sync::Arc::new(out);
         *slot = Some((Arc::clone(schema), Arc::clone(&arc)));
@@ -276,7 +272,7 @@ pub fn runtime_table_record_lean(entity: UnifiedEntity) -> Option<UnifiedRecord>
     let kind = public_row_kind(&row).to_string();
     // Capture the document body before `named` is consumed below.
     let doc_body = document_row_body_bytes(&row);
-    if let Some(named) = row.named {
+    let (mut record, expand_body) = if let Some(named) = row.named {
         let mut record = UnifiedRecord::with_capacity(6 + named.len());
         // `set_owned` consumes the already-heap-allocated String key
         // instead of `&str → String` clone. For SELECT * on a wide
@@ -284,50 +280,33 @@ pub fn runtime_table_record_lean(entity: UnifiedEntity) -> Option<UnifiedRecord>
         for (key, value) in *named {
             record.set_owned(key, value);
         }
-        apply_public_row_envelope_parts(
-            &mut record,
-            logical_id,
-            Value::text(collection),
-            Value::text(kind),
-            tenant,
-            created_at,
-            updated_at,
-        );
-        // Lean SELECT * over a single-source document — expand body fields.
-        fill_document_body_fields(&mut record, None, doc_body.as_deref());
-        Some(record)
+        (record, true)
     } else if let Some(ref schema) = row.schema {
         let mut record = UnifiedRecord::with_capacity(11 + schema.len());
         for (name, value) in schema.iter().zip(row.columns) {
             record.set(name, value);
         }
-        apply_public_row_envelope_parts(
-            &mut record,
-            logical_id,
-            Value::text(collection),
-            Value::text(kind),
-            tenant,
-            created_at,
-            updated_at,
-        );
-        fill_document_body_fields(&mut record, None, doc_body.as_deref());
-        Some(record)
+        (record, true)
     } else {
         let mut record = UnifiedRecord::with_capacity(11 + row.columns.len());
         for (i, value) in row.columns.into_iter().enumerate() {
             record.set(&format!("c{i}"), value);
         }
-        apply_public_row_envelope_parts(
-            &mut record,
-            logical_id,
-            Value::text(collection),
-            Value::text(kind),
-            tenant,
-            created_at,
-            updated_at,
-        );
-        Some(record)
+        (record, false)
+    };
+    apply_public_row_envelope_parts(
+        &mut record,
+        logical_id,
+        Value::text(collection),
+        Value::text(kind),
+        tenant,
+        created_at,
+        updated_at,
+    );
+    if expand_body {
+        fill_document_body_fields(&mut record, None, doc_body.as_deref());
     }
+    Some(record)
 }
 
 pub fn runtime_table_record_lean_in_collection(
@@ -400,10 +379,54 @@ pub fn fill_document_body_fields(
     }
 }
 
+fn timeseries_table_record(
+    entity: &UnifiedEntity,
+    ts: &crate::storage::entity::TimeSeriesData,
+) -> UnifiedRecord {
+    let mut record = UnifiedRecord::with_capacity(12 + ts.tags.len());
+    record.set_arc(
+        sys_key_rid(),
+        Value::UnsignedInteger(entity.logical_id().raw()),
+    );
+    record.set(
+        "red_collection",
+        Value::text(entity.kind.collection().to_string()),
+    );
+    record.set(
+        "red_kind",
+        Value::text(entity.kind.storage_type().to_string()),
+    );
+    record.set_arc(
+        sys_key_created_at(),
+        Value::UnsignedInteger(entity.created_at),
+    );
+    record.set_arc(
+        sys_key_updated_at(),
+        Value::UnsignedInteger(entity.updated_at),
+    );
+    record.set(
+        "red_sequence_id",
+        Value::UnsignedInteger(entity.sequence_id),
+    );
+    record.set_arc(
+        sys_key_red_entity_type(),
+        Value::text("timeseries".to_string()),
+    );
+    record.set(
+        "red_capabilities",
+        Value::text("document,timeseries,metric,temporal".to_string()),
+    );
+    append_timeseries_record_fields(&mut record, ts);
+    record
+}
+
 pub fn runtime_table_record_from_entity(entity: UnifiedEntity) -> Option<UnifiedRecord> {
     // Issue #414: surface graph/vector/queue/etc. entities in SELECT scans.
     if !matches!(entity.data, EntityData::Row(_) | EntityData::TimeSeries(_)) {
         return runtime_any_record_from_entity(entity);
+    }
+    if let EntityData::TimeSeries(ref ts) = entity.data {
+        return Some(timeseries_table_record(&entity, ts));
     }
     let logical_id = entity.logical_id().raw();
     match entity.data {
@@ -448,40 +471,6 @@ pub fn runtime_table_record_from_entity(entity: UnifiedEntity) -> Option<Unified
             // SELECT * over a single-source document: expand fields from the body.
             fill_document_body_fields(&mut record, None, doc_body.as_deref());
 
-            Some(record)
-        }
-        EntityData::TimeSeries(ts) => {
-            let mut record = UnifiedRecord::with_capacity(12 + ts.tags.len());
-            record.set_arc(sys_key_rid(), Value::UnsignedInteger(logical_id));
-            record.set(
-                "red_collection",
-                Value::text(entity.kind.collection().to_string()),
-            );
-            record.set(
-                "red_kind",
-                Value::text(entity.kind.storage_type().to_string()),
-            );
-            record.set_arc(
-                sys_key_created_at(),
-                Value::UnsignedInteger(entity.created_at),
-            );
-            record.set_arc(
-                sys_key_updated_at(),
-                Value::UnsignedInteger(entity.updated_at),
-            );
-            record.set(
-                "red_sequence_id",
-                Value::UnsignedInteger(entity.sequence_id),
-            );
-            record.set_arc(
-                sys_key_red_entity_type(),
-                Value::text("timeseries".to_string()),
-            );
-            record.set(
-                "red_capabilities",
-                Value::text("document,timeseries,metric,temporal".to_string()),
-            );
-            append_timeseries_record_fields(&mut record, &ts);
             Some(record)
         }
         _ => None,
@@ -532,43 +521,7 @@ pub fn runtime_table_record_from_entity_ref_with_schema(
 
             Some(record)
         }
-        EntityData::TimeSeries(ts) => {
-            let mut record = UnifiedRecord::with_capacity(12 + ts.tags.len());
-            record.set_arc(
-                sys_key_rid(),
-                Value::UnsignedInteger(entity.logical_id().raw()),
-            );
-            record.set(
-                "red_collection",
-                Value::text(entity.kind.collection().to_string()),
-            );
-            record.set(
-                "red_kind",
-                Value::text(entity.kind.storage_type().to_string()),
-            );
-            record.set_arc(
-                sys_key_created_at(),
-                Value::UnsignedInteger(entity.created_at),
-            );
-            record.set_arc(
-                sys_key_updated_at(),
-                Value::UnsignedInteger(entity.updated_at),
-            );
-            record.set(
-                "red_sequence_id",
-                Value::UnsignedInteger(entity.sequence_id),
-            );
-            record.set_arc(
-                sys_key_red_entity_type(),
-                Value::text("timeseries".to_string()),
-            );
-            record.set(
-                "red_capabilities",
-                Value::text("document,timeseries,metric,temporal".to_string()),
-            );
-            append_timeseries_record_fields(&mut record, ts);
-            Some(record)
-        }
+        EntityData::TimeSeries(ts) => Some(timeseries_table_record(entity, ts)),
         _ => None,
     }
 }
@@ -589,73 +542,28 @@ pub fn runtime_table_record_from_entity_projected(
     if !matches!(entity.data, EntityData::Row(_) | EntityData::TimeSeries(_)) {
         return runtime_any_record_from_entity(entity);
     }
-    let logical_id = entity.logical_id().raw();
-
-    match entity.data {
+    match &entity.data {
         EntityData::Row(row) => {
-            // Capture the document body before `named` is consumed below.
-            let doc_body = document_row_body_bytes(&row);
-            let mut record = UnifiedRecord::with_capacity(6 + columns.len());
-            let collection = entity.kind.collection().to_string();
-            let tenant = runtime_row_tenant_value(&row);
-            let kind = public_row_kind(&row).to_string();
-
-            if let Some(named) = row.named {
-                // Named path (single-insert entities): O(1) HashMap lookup per column.
-                for col in columns {
-                    if let Some(value) = named.get(col) {
-                        record.set(col, value.clone());
-                    }
-                }
-            } else if let Some(ref schema) = row.schema {
-                // Columnar path (bulk-insert entities): resolve column name → index
-                // in schema, then access row.columns[idx]. O(n_schema * n_projected)
-                // but n_projected is small (explicit SELECT list).
-                for col in columns {
-                    if let Some(idx) = schema.iter().position(|s| s == col) {
-                        if let Some(value) = row.columns.get(idx) {
-                            record.set(col, value.clone());
-                        }
-                    }
-                }
-            } else {
-                // Positional-only (no schema, no names): map c0/c1/... or fallback
-                for col in columns {
-                    if let Some(idx) = col.strip_prefix('c').and_then(|s| s.parse::<usize>().ok()) {
-                        if let Some(value) = row.columns.get(idx) {
-                            record.set(col, value.clone());
-                        }
-                    }
-                }
-            }
-            apply_public_row_envelope_parts(
+            let mut record = projected_row_fields(&entity, row, columns);
+            fill_document_body_fields(
                 &mut record,
-                logical_id,
-                Value::text(collection),
-                Value::text(kind),
-                tenant,
-                entity.created_at,
-                entity.updated_at,
+                Some(columns),
+                document_row_body_bytes(row).as_deref(),
             );
-
-            // Single-source document: offset-read just the projected fields
-            // from the body.
-            fill_document_body_fields(&mut record, Some(columns), doc_body.as_deref());
-
             Some(record)
         }
         EntityData::TimeSeries(ts) => {
             let mut record = UnifiedRecord::new();
-            record.set_arc(sys_key_rid(), Value::UnsignedInteger(logical_id));
-
+            record.set_arc(
+                sys_key_rid(),
+                Value::UnsignedInteger(entity.logical_id().raw()),
+            );
             for col in columns {
                 match col.as_str() {
                     "metric" => record.set("metric", Value::text(ts.metric.clone())),
-                    "timestamp_ns" => {
-                        record.set("timestamp_ns", Value::UnsignedInteger(ts.timestamp_ns))
+                    "timestamp_ns" | "timestamp" | "time" => {
+                        record.set(col, Value::UnsignedInteger(ts.timestamp_ns))
                     }
-                    "timestamp" => record.set("timestamp", Value::UnsignedInteger(ts.timestamp_ns)),
-                    "time" => record.set("time", Value::UnsignedInteger(ts.timestamp_ns)),
                     "value" => record.set("value", Value::Float(ts.value)),
                     "tags" if !ts.tags.is_empty() => {
                         record.set("tags", timeseries_tags_value(&ts.tags));
@@ -667,7 +575,6 @@ pub fn runtime_table_record_from_entity_projected(
                     }
                 }
             }
-
             Some(record)
         }
         _ => None,
@@ -803,147 +710,18 @@ fn projected_row_fields(
 
 #[inline(never)]
 pub fn runtime_any_record_from_entity(entity: UnifiedEntity) -> Option<UnifiedRecord> {
-    let identity_entity = entity.clone();
-    let kind = entity.kind.clone();
-    let collection = kind.collection().to_string();
-    let storage_type = kind.storage_type().to_string();
-    let entity_id = entity.logical_id().raw();
-    let created_at = entity.created_at;
-    let updated_at = entity.updated_at;
-    let sequence_id = entity.sequence_id;
-
-    let (entity_type, capabilities, mut record) = match (kind, entity.data) {
-        (EntityKind::TableRow { row_id, .. }, EntityData::Row(row)) => {
-            let capabilities = runtime_row_capabilities(&row);
-            let entity_type = runtime_row_entity_type(&row);
-            let doc_body = document_row_body_bytes(&row);
-            let mut record = UnifiedRecord::new();
-            record.set_arc(sys_key_row_id(), Value::UnsignedInteger(row_id));
-            if let Some(named) = row.named {
-                for (key, value) in *named {
-                    record.set(&key, value);
-                }
-            } else {
-                for (index, value) in row.columns.into_iter().enumerate() {
-                    record.set(&format!("c{index}"), value);
-                }
-            }
-            fill_document_body_fields(&mut record, None, doc_body.as_deref());
-            (entity_type, capabilities, record)
-        }
-        (EntityKind::GraphNode(node), EntityData::Node(node_data)) => {
-            let mut record = UnifiedRecord::new();
-            record.set("label", Value::text(node.label));
-            record.set("node_type", Value::text(node.node_type));
-            for (key, value) in node_data.properties {
-                record.set(&key, value);
-            }
-            set_public_graph_envelope(&mut record, &identity_entity, "node");
-            (
-                "graph_node",
-                runtime_record_capability_list(["graph", "graph_node"]),
-                record,
-            )
-        }
-        (EntityKind::GraphEdge(edge_kind), EntityData::Edge(edge)) => {
-            let mut record = UnifiedRecord::new();
-            record.set("label", Value::text(edge_kind.label));
-            record.set("from_rid", graph_endpoint_rid_value(&edge_kind.from_node));
-            record.set("to_rid", graph_endpoint_rid_value(&edge_kind.to_node));
-            record.set("weight", Value::Float(edge.weight as f64));
-            for (key, value) in edge.properties {
-                record.set(&key, value);
-            }
-            set_public_graph_envelope(&mut record, &identity_entity, "edge");
-            (
-                "graph_edge",
-                runtime_record_capability_list(["graph", "graph_edge"]),
-                record,
-            )
-        }
-        (EntityKind::Vector { .. }, EntityData::Vector(vector)) => {
-            let mut record = UnifiedRecord::new();
-            record.set(
-                "dimension",
-                Value::UnsignedInteger(vector.dense.len() as u64),
-            );
-            if let Some(content) = vector.content {
-                record.set("content", Value::text(content));
-            }
-            (
-                "vector",
-                runtime_record_capability_list(["vector", "similarity", "embedding"]),
-                record,
-            )
-        }
-        (EntityKind::TimeSeriesPoint(_), EntityData::TimeSeries(ts)) => {
-            let mut record = UnifiedRecord::new();
-            append_timeseries_record_fields(&mut record, &ts);
-            (
-                "timeseries",
-                runtime_record_capability_list(["document", "timeseries", "metric", "temporal"]),
-                record,
-            )
-        }
-        (EntityKind::QueueMessage { position, .. }, EntityData::QueueMessage(msg)) => {
-            // Phase 2.5.5 RLS universal: queue messages surface their
-            // `payload` Value, priority, attempts, ack state, and
-            // position so policies like
-            // `USING (payload.tenant = CURRENT_TENANT())` can reach
-            // the JSON payload via the dotted-path resolver.
-            let mut record = UnifiedRecord::new();
-            record.set("position", Value::UnsignedInteger(position));
-            record.set("payload", msg.payload);
-            record.set("attempts", Value::UnsignedInteger(msg.attempts as u64));
-            record.set("acked", Value::Boolean(msg.acked));
-            if let Some(priority) = msg.priority {
-                record.set("priority", Value::Integer(priority as i64));
-            }
-            (
-                "queue_message",
-                runtime_record_capability_list(["document", "queue", "message"]),
-                record,
-            )
-        }
-        _ => return None,
-    };
-
-    if let EntityData::Row(row) = &identity_entity.data {
-        set_public_row_envelope(&mut record, &identity_entity, row);
-    } else if matches!(
-        identity_entity.data,
-        EntityData::Node(_) | EntityData::Edge(_)
-    ) {
-        set_runtime_entity_metadata(&mut record, entity_type, capabilities);
-        apply_runtime_identity_hints(&mut record, &identity_entity);
-    } else {
-        // #1369 — every entity model exposes its entity-id as `rid`
-        // (vector / time-series / queue rows). `rid` is mandatory for
-        // every model, never optional.
-        record.set_arc(sys_key_rid(), Value::UnsignedInteger(entity_id));
-        record.set_arc(sys_key_red_collection(), Value::text(collection));
-        record.set_arc(sys_key_red_kind(), Value::text(storage_type));
-        record.set_arc_if_absent(sys_key_created_at(), Value::UnsignedInteger(created_at));
-        record.set_arc_if_absent(sys_key_updated_at(), Value::UnsignedInteger(updated_at));
-        record.set_arc(
-            sys_key_red_sequence_id(),
-            Value::UnsignedInteger(sequence_id),
-        );
-        set_runtime_entity_metadata(&mut record, entity_type, capabilities);
-        apply_runtime_identity_hints(&mut record, &identity_entity);
-    }
-
-    Some(record)
+    runtime_any_record_inner(&entity, false)
 }
 
 pub fn runtime_any_record_from_entity_ref(entity: &UnifiedEntity) -> Option<UnifiedRecord> {
+    runtime_any_record_inner(entity, true)
+}
+
+fn runtime_any_record_inner(entity: &UnifiedEntity, use_row_schema: bool) -> Option<UnifiedRecord> {
     let kind = &entity.kind;
     let collection = kind.collection().to_string();
     let storage_type = kind.storage_type().to_string();
     let entity_id = entity.logical_id().raw();
-    let created_at = entity.created_at;
-    let updated_at = entity.updated_at;
-    let sequence_id = entity.sequence_id;
 
     let (entity_type, capabilities, mut record) = match (kind, &entity.data) {
         (EntityKind::TableRow { row_id, .. }, EntityData::Row(row)) => {
@@ -956,7 +734,7 @@ pub fn runtime_any_record_from_entity_ref(entity: &UnifiedEntity) -> Option<Unif
                 for (key, value) in named.iter() {
                     record.set(key, value.clone());
                 }
-            } else if let Some(schema) = row.schema.as_ref() {
+            } else if let Some(schema) = use_row_schema.then_some(row.schema.as_ref()).flatten() {
                 for (name, value) in schema.iter().zip(row.columns.iter()) {
                     record.set(name, value.clone());
                 }
@@ -1027,6 +805,9 @@ pub fn runtime_any_record_from_entity_ref(entity: &UnifiedEntity) -> Option<Unif
             )
         }
         (EntityKind::QueueMessage { position, .. }, EntityData::QueueMessage(msg)) => {
+            // Phase 2.5.5 RLS universal: queue messages surface their
+            // `payload` Value, priority, attempts, ack state, and position so
+            // policies can reach the JSON payload via dotted-path resolution.
             let mut record = UnifiedRecord::new();
             record.set("position", Value::UnsignedInteger(*position));
             record.set("payload", msg.payload.clone());
@@ -1056,11 +837,17 @@ pub fn runtime_any_record_from_entity_ref(entity: &UnifiedEntity) -> Option<Unif
         record.set_arc(sys_key_rid(), Value::UnsignedInteger(entity_id));
         record.set_arc(sys_key_red_collection(), Value::text(collection));
         record.set_arc(sys_key_red_kind(), Value::text(storage_type));
-        record.set_arc_if_absent(sys_key_created_at(), Value::UnsignedInteger(created_at));
-        record.set_arc_if_absent(sys_key_updated_at(), Value::UnsignedInteger(updated_at));
+        record.set_arc_if_absent(
+            sys_key_created_at(),
+            Value::UnsignedInteger(entity.created_at),
+        );
+        record.set_arc_if_absent(
+            sys_key_updated_at(),
+            Value::UnsignedInteger(entity.updated_at),
+        );
         record.set_arc(
             sys_key_red_sequence_id(),
-            Value::UnsignedInteger(sequence_id),
+            Value::UnsignedInteger(entity.sequence_id),
         );
         set_runtime_entity_metadata(&mut record, entity_type, capabilities);
         apply_runtime_identity_hints(&mut record, entity);
@@ -1208,48 +995,30 @@ pub fn runtime_entity_type_and_capabilities(
 
 pub fn apply_runtime_identity_hints(record: &mut UnifiedRecord, entity: &UnifiedEntity) {
     for cross_ref in entity.cross_refs() {
-        let value = match cross_ref.ref_type {
-            RefType::VectorToRow | RefType::NodeToRow => Some(Value::RowRef(
-                cross_ref.target_collection.as_str().into(),
-                cross_ref.target.raw(),
-            )),
-            RefType::VectorToNode | RefType::RowToNode => Some(Value::NodeRef(format!(
-                "{}:{}",
-                cross_ref.target_collection, cross_ref.target
-            ))),
-            RefType::RowToEdge | RefType::EdgeToVector => Some(Value::EdgeRef(format!(
-                "{}:{}",
-                cross_ref.target_collection, cross_ref.target
-            ))),
-            _ => Some(Value::text(format!(
-                "{}:{}",
-                cross_ref.target_collection, cross_ref.target
-            ))),
-        };
-
-        if let Some(value) = value {
-            let link_key: std::sync::Arc<str> = std::sync::Arc::from("_linked_identity");
-            match cross_ref.ref_type {
-                RefType::VectorToRow | RefType::NodeToRow => {
-                    record.set_arc(std::sync::Arc::from("_source_row"), value.clone());
-                    record.overflow_entry_or_insert(link_key, value);
-                }
-                RefType::VectorToNode | RefType::RowToNode => {
-                    record.set_arc(std::sync::Arc::from("_source_node"), value.clone());
-                    record.overflow_entry_or_insert(link_key, value);
-                }
-                RefType::RowToEdge | RefType::EdgeToVector => {
-                    record.set_arc(std::sync::Arc::from("_source_edge"), value.clone());
-                    record.overflow_entry_or_insert(link_key, value);
-                }
-                _ => {
-                    record.overflow_entry_or_insert(
-                        std::sync::Arc::from("_source_entity"),
-                        value.clone(),
-                    );
-                    record.overflow_entry_or_insert(link_key, value);
-                }
+        let qualified = || format!("{}:{}", cross_ref.target_collection, cross_ref.target);
+        let (source_key, overwrite, value) = match cross_ref.ref_type {
+            RefType::VectorToRow | RefType::NodeToRow => (
+                "_source_row",
+                true,
+                Value::RowRef(
+                    cross_ref.target_collection.as_str().into(),
+                    cross_ref.target.raw(),
+                ),
+            ),
+            RefType::VectorToNode | RefType::RowToNode => {
+                ("_source_node", true, Value::NodeRef(qualified()))
             }
+            RefType::RowToEdge | RefType::EdgeToVector => {
+                ("_source_edge", true, Value::EdgeRef(qualified()))
+            }
+            _ => ("_source_entity", false, Value::text(qualified())),
+        };
+        let key: std::sync::Arc<str> = std::sync::Arc::from(source_key);
+        if overwrite {
+            record.set_arc(key, value.clone());
+        } else {
+            record.overflow_entry_or_insert(key, value.clone());
         }
+        record.overflow_entry_or_insert(std::sync::Arc::from("_linked_identity"), value);
     }
 }

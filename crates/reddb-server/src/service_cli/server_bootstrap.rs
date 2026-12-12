@@ -242,7 +242,11 @@ pub fn transport_set(config: &ServerCommandConfig) -> TransportSet {
         return TransportSet::default();
     };
     let mut descriptors = Vec::new();
-    let mut add = |kind: TransportKind, addr: &Option<String>, explicit: bool, role: TransportRole| {
+    let push_desc = |descriptors: &mut Vec<TransportDescriptor>,
+                     kind: TransportKind,
+                     addr: &Option<String>,
+                     explicit: bool,
+                     role: TransportRole| {
         if let Some(bind_addr) = addr.clone() {
             descriptors.push(TransportDescriptor::new(kind, bind_addr, explicit, role));
         }
@@ -253,40 +257,38 @@ pub fn transport_set(config: &ServerCommandConfig) -> TransportSet {
             (TransportKind::WireTls, &config.wire_tls_bind_addr, true),
             (TransportKind::Postgres, &config.pg_bind_addr, true),
         ] {
-            if let Some(bind_addr) = addr.clone() {
-                descriptors.push(TransportDescriptor::new(kind, bind_addr, explicit, TransportRole::Secondary));
-            }
+            push_desc(descriptors, kind, addr, explicit, TransportRole::Secondary);
         }
     };
 
     match shape {
-        ServerShape::Router => add(TransportKind::Router, &config.router_bind_addr, config.router_bind_explicit, TransportRole::Primary),
+        ServerShape::Router => push_desc(&mut descriptors, TransportKind::Router, &config.router_bind_addr, config.router_bind_explicit, TransportRole::Primary),
         ServerShape::Dual => {
-            add(TransportKind::Http, &config.http_bind_addr, config.http_bind_explicit, TransportRole::Secondary);
-            add(TransportKind::Grpc, &config.grpc_bind_addr, config.grpc_bind_explicit, TransportRole::Primary);
+            push_desc(&mut descriptors, TransportKind::Http, &config.http_bind_addr, config.http_bind_explicit, TransportRole::Secondary);
+            push_desc(&mut descriptors, TransportKind::Grpc, &config.grpc_bind_addr, config.grpc_bind_explicit, TransportRole::Primary);
             add_wire_family(&mut descriptors);
-            add(TransportKind::Https, &config.http_tls_bind_addr, true, TransportRole::Secondary);
-            add(TransportKind::GrpcTls, &config.grpc_tls_bind_addr, true, TransportRole::Secondary);
+            push_desc(&mut descriptors, TransportKind::Https, &config.http_tls_bind_addr, true, TransportRole::Secondary);
+            push_desc(&mut descriptors, TransportKind::GrpcTls, &config.grpc_tls_bind_addr, true, TransportRole::Secondary);
         }
         ServerShape::Grpc => {
-            add(TransportKind::Grpc, &config.grpc_bind_addr, config.grpc_bind_explicit, TransportRole::Primary);
+            push_desc(&mut descriptors, TransportKind::Grpc, &config.grpc_bind_addr, config.grpc_bind_explicit, TransportRole::Primary);
             add_wire_family(&mut descriptors);
-            add(TransportKind::GrpcTls, &config.grpc_tls_bind_addr, true, TransportRole::Secondary);
+            push_desc(&mut descriptors, TransportKind::GrpcTls, &config.grpc_tls_bind_addr, true, TransportRole::Secondary);
         }
         ServerShape::Http => {
-            add(TransportKind::Http, &config.http_bind_addr, config.http_bind_explicit, TransportRole::Primary);
+            push_desc(&mut descriptors, TransportKind::Http, &config.http_bind_addr, config.http_bind_explicit, TransportRole::Primary);
             add_wire_family(&mut descriptors);
-            add(TransportKind::Https, &config.http_tls_bind_addr, true, TransportRole::Secondary);
+            push_desc(&mut descriptors, TransportKind::Https, &config.http_tls_bind_addr, true, TransportRole::Secondary);
         }
         ServerShape::Wire => {
-            add(TransportKind::Wire, &config.wire_bind_addr, config.wire_bind_explicit, TransportRole::Primary);
-            add(TransportKind::Postgres, &config.pg_bind_addr, true, TransportRole::Secondary);
+            push_desc(&mut descriptors, TransportKind::Wire, &config.wire_bind_addr, config.wire_bind_explicit, TransportRole::Primary);
+            push_desc(&mut descriptors, TransportKind::Postgres, &config.pg_bind_addr, true, TransportRole::Secondary);
         }
         ServerShape::WireTls => {
-            add(TransportKind::WireTls, &config.wire_tls_bind_addr, true, TransportRole::Primary);
-            add(TransportKind::Postgres, &config.pg_bind_addr, true, TransportRole::Secondary);
+            push_desc(&mut descriptors, TransportKind::WireTls, &config.wire_tls_bind_addr, true, TransportRole::Primary);
+            push_desc(&mut descriptors, TransportKind::Postgres, &config.pg_bind_addr, true, TransportRole::Secondary);
         }
-        ServerShape::Postgres => add(TransportKind::Postgres, &config.pg_bind_addr, true, TransportRole::Primary),
+        ServerShape::Postgres => push_desc(&mut descriptors, TransportKind::Postgres, &config.pg_bind_addr, true, TransportRole::Primary),
     }
     TransportSet::new(descriptors)
 }

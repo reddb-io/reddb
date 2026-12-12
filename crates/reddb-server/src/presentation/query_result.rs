@@ -404,7 +404,7 @@ pub(crate) fn tagged_summary(result: &RuntimeQueryResult) -> JsonValue {
         .result
         .records
         .first()
-        .map(|first| first.column_names().into_iter().map(str::to_string).collect())
+        .map(|first| first.column_names().into_iter().map(|c| c.to_string()).collect())
         .unwrap_or_default();
     columns.sort();
 

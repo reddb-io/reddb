@@ -10,7 +10,7 @@ impl RedDBServer {
     pub(crate) fn handle_admin_status(&self) -> HttpResponse {
         let lifecycle = self.runtime.lifecycle();
         let phase = lifecycle.phase();
-        let now_ms = crate::auth::now_ms();
+        let now_ms = crate::auth::now_ms() as u64;
         let uptime_secs = (now_ms.saturating_sub(lifecycle.started_at_ms()) as f64) / 1000.0;
         let read_only = self.runtime.write_gate().is_read_only();
         let role = match self.runtime.write_gate().role() {
@@ -180,7 +180,7 @@ impl RedDBServer {
 
         let lifecycle = self.runtime.lifecycle();
         let phase = lifecycle.phase();
-        let now_ms = crate::auth::now_ms();
+        let now_ms = crate::auth::now_ms() as u64;
         let uptime_secs = (now_ms.saturating_sub(lifecycle.started_at_ms()) as f64) / 1000.0;
 
         let role_view = match self.runtime.write_gate().role() {

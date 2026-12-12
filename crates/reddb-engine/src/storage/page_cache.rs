@@ -1150,45 +1150,78 @@ impl Default for PageCache {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::sync::{mpsc, Arc, Barrier};
+    use std::thread::LocalKey;
+    use std::time::{Duration, Instant};
+
     use super::*;
     use crate::storage::page::PageType;
 
+    type HookSlot = LocalKey<RefCell<Option<Box<dyn FnOnce()>>>>;
+
     thread_local! {
-        static SLOT_LOOKUP_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-            const { std::cell::RefCell::new(None) };
-        static EVICT_TAKE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-            const { std::cell::RefCell::new(None) };
-        static INSERT_PUBLISH_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-            const { std::cell::RefCell::new(None) };
+        static SLOT_LOOKUP_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        static EVICT_TAKE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        static INSERT_PUBLISH_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    fn run_hook(slot: &'static HookSlot) {
+        if let Some(hook) = slot.with(|cell| cell.borrow_mut().take()) {
+            hook();
+        }
     }
 
     pub(super) fn after_slot_lookup() {
-        let hook = SLOT_LOOKUP_HOOK.with(|slot| slot.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook();
-        }
+        run_hook(&SLOT_LOOKUP_HOOK);
     }
 
     pub(super) fn before_evict_take() {
-        let hook = EVICT_TAKE_HOOK.with(|slot| slot.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook();
-        }
+        run_hook(&EVICT_TAKE_HOOK);
     }
 
     pub(super) fn after_insert_publish() {
-        let hook = INSERT_PUBLISH_HOOK.with(|slot| slot.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook();
+        run_hook(&INSERT_PUBLISH_HOOK);
+    }
+
+    fn make_page(id: u32) -> Page {
+        Page::new(PageType::BTreeLeaf, id)
+    }
+
+    fn seeded_shard(cap: usize) -> Arc<PageCacheShard> {
+        let cache = Arc::new(PageCacheShard::new(cap));
+        for i in 0..cap as u32 {
+            cache.insert(i, make_page(i));
         }
+        cache
+    }
+
+    fn spawn_paused_at<T: Send + 'static>(
+        hook: &'static HookSlot,
+        cache: &Arc<PageCacheShard>,
+        action: impl FnOnce(Arc<PageCacheShard>) -> T + Send + 'static,
+    ) -> (std::thread::JoinHandle<T>, mpsc::Sender<()>) {
+        let (hit_tx, hit_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let worker_cache = Arc::clone(cache);
+        let handle = std::thread::spawn(move || {
+            hook.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    hit_tx.send(()).expect("notify hook");
+                    resume_rx.recv_timeout(Duration::from_secs(5)).expect("resume worker");
+                }));
+            });
+            action(worker_cache)
+        });
+        hit_rx.recv_timeout(Duration::from_secs(5)).expect("worker reached hook");
+        (handle, resume_tx)
     }
 
     #[test]
     fn cache_publish_read_miss_does_not_replace_a_newer_dirty_image() {
         let cache = PageCacheShard::new(2);
-        let mut delayed_read = make_page(0);
+        let (mut delayed_read, mut current) = (make_page(0), make_page(0));
         delayed_read.as_bytes_mut()[100] = 0x11;
-        let mut current = make_page(0);
         current.as_bytes_mut()[100] = 0x22;
         cache.insert_dirty(0, current);
         cache.insert_if_absent(0, delayed_read);
@@ -1198,46 +1231,21 @@ mod tests {
 
     #[test]
     fn cache_publish_dirty_image_before_eviction_is_possible() {
-        use std::sync::{mpsc, Arc};
-        use std::time::Duration;
-        let cache = Arc::new(PageCacheShard::new(2));
-        cache.insert(0, make_page(0));
-        cache.insert(1, make_page(1));
-        let (published, publication_done) = mpsc::channel();
-        let (resume, resumed) = mpsc::channel();
-        let writer_cache = Arc::clone(&cache);
-        let writer = std::thread::spawn(move || {
-            INSERT_PUBLISH_HOOK.with(|slot| {
-                *slot.borrow_mut() = Some(Box::new(move || {
-                    published.send(()).expect("notify image publication");
-                    resumed
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("resume writer");
-                }));
-            });
+        let cache = seeded_shard(2);
+        let (writer, resume) = spawn_paused_at(&INSERT_PUBLISH_HOOK, &cache, |c| {
             let mut page = make_page(2);
             page.as_bytes_mut()[100] = 0x42;
-            writer_cache.insert_dirty(2, page)
+            c.insert_dirty(2, page)
         });
-        publication_done
-            .recv_timeout(Duration::from_secs(5))
-            .expect("writer published page 2");
-        let evicted = [
-            cache.insert_if_absent(3, make_page(3)),
-            cache.insert_if_absent(4, make_page(4)),
-        ];
+        let evicted = [cache.insert_if_absent(3, make_page(3)), cache.insert_if_absent(4, make_page(4))];
         resume.send(()).expect("resume after read pressure");
         assert!(writer.join().expect("writer finishes").is_none());
         let image = evicted
             .into_iter()
             .flatten()
-            .find(|page| page.page_id() == 2)
+            .find(|p| p.page_id() == 2)
             .expect("concurrent disk reads must preserve the new dirty image for writeback");
         assert_eq!(image.as_bytes()[100], 0x42);
-    }
-
-    fn make_page(id: u32) -> Page {
-        Page::new(PageType::BTreeLeaf, id)
     }
 
     #[test]
@@ -1249,29 +1257,8 @@ mod tests {
 
     #[test]
     fn cache_hit_cannot_return_a_replacement_page_after_slot_reuse() {
-        use std::sync::{mpsc, Arc};
-        use std::time::Duration;
-
-        let cache = Arc::new(PageCacheShard::new(2));
-        cache.insert(0, make_page(0));
-        cache.insert(1, make_page(1));
-        let (looked_up, lookup_done) = mpsc::channel();
-        let (resume, resumed) = mpsc::channel();
-        let reader_cache = Arc::clone(&cache);
-        let reader = std::thread::spawn(move || {
-            SLOT_LOOKUP_HOOK.with(|slot| {
-                *slot.borrow_mut() = Some(Box::new(move || {
-                    looked_up.send(()).expect("notify slot lookup");
-                    resumed
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("resume reader after eviction");
-                }));
-            });
-            reader_cache.get(0)
-        });
-        lookup_done
-            .recv_timeout(Duration::from_secs(5))
-            .expect("reader resolved original page slot");
+        let cache = seeded_shard(2);
+        let (reader, resume) = spawn_paused_at(&SLOT_LOOKUP_HOOK, &cache, |c| c.get(0));
         cache.insert(2, make_page(2));
         assert!(!cache.contains(0), "fixture must evict the original page");
         resume.send(()).expect("resume original page reader");
@@ -1279,7 +1266,7 @@ mod tests {
         assert!(
             observed.is_none(),
             "evicted page 0 became a hit for replacement page {:?}",
-            observed.map(|page| page.page_id())
+            observed.map(|p| p.page_id())
         );
         assert_eq!(cache.get(2).expect("replacement retained").page_id(), 2);
         assert_eq!(cache.stats().misses, 1);
@@ -1287,52 +1274,16 @@ mod tests {
 
     #[test]
     fn cache_slot_reuse_preserves_replacement_pins_and_dirty_state() {
-        use std::sync::{mpsc, Arc};
-        use std::time::Duration;
         #[derive(Clone, Copy, Debug)]
-        enum Action {
-            Pin,
-            Unpin,
-            MarkDirty,
-            MarkClean,
-        }
-        for action in [
-            Action::Pin,
-            Action::Unpin,
-            Action::MarkDirty,
-            Action::MarkClean,
-        ] {
-            let cache = Arc::new(PageCacheShard::new(2));
-            cache.insert(0, make_page(0));
-            cache.insert(1, make_page(1));
-            let (looked_up, lookup_done) = mpsc::channel();
-            let (resume, resumed) = mpsc::channel();
-            let worker_cache = Arc::clone(&cache);
-            let worker = std::thread::spawn(move || {
-                SLOT_LOOKUP_HOOK.with(|slot| {
-                    *slot.borrow_mut() = Some(Box::new(move || {
-                        looked_up.send(()).expect("notify lookup");
-                        resumed
-                            .recv_timeout(Duration::from_secs(5))
-                            .expect("resume stale lookup");
-                    }));
-                });
-                match action {
-                    Action::Pin => worker_cache.pin(0),
-                    Action::Unpin => worker_cache.unpin(0),
-                    Action::MarkDirty => {
-                        worker_cache.mark_dirty(0);
-                        false
-                    }
-                    Action::MarkClean => {
-                        worker_cache.mark_clean(0);
-                        false
-                    }
-                }
+        enum Action { Pin, Unpin, MarkDirty, MarkClean }
+        for action in [Action::Pin, Action::Unpin, Action::MarkDirty, Action::MarkClean] {
+            let cache = seeded_shard(2);
+            let (worker, resume) = spawn_paused_at(&SLOT_LOOKUP_HOOK, &cache, move |c| match action {
+                Action::Pin => c.pin(0),
+                Action::Unpin => c.unpin(0),
+                Action::MarkDirty => { c.mark_dirty(0); false }
+                Action::MarkClean => { c.mark_clean(0); false }
             });
-            lookup_done
-                .recv_timeout(Duration::from_secs(5))
-                .expect("lookup original slot");
             cache.insert(2, make_page(2));
             if matches!(action, Action::Unpin) {
                 assert!(cache.pin(2));
@@ -1341,68 +1292,32 @@ mod tests {
                 cache.mark_dirty(2);
             }
             resume.send(()).expect("resume worker");
-            let changed = worker.join().expect("worker finishes");
-            assert!(!changed, "{action:?} targeted a replacement page");
+            assert!(!worker.join().expect("worker finishes"), "{action:?} targeted a replacement page");
             let index = cache_read(&cache.index);
             let entries = cache_read(&cache.entries);
             let entry = entries[index[&2]].as_ref().expect("replacement");
-            assert_eq!(
-                entry.pin_count,
-                usize::from(matches!(action, Action::Unpin)),
-                "{action:?}"
-            );
-            assert_eq!(
-                entry.dirty,
-                matches!(action, Action::MarkClean),
-                "{action:?}"
-            );
+            assert_eq!(entry.pin_count, usize::from(matches!(action, Action::Unpin)), "{action:?}");
+            assert_eq!(entry.dirty, matches!(action, Action::MarkClean), "{action:?}");
         }
     }
 
     #[test]
     fn cache_eviction_rechecks_pins_and_dirty_writes_before_removing_a_candidate() {
-        use std::sync::{mpsc, Arc};
-        use std::time::Duration;
         for pin in [false, true] {
-            let cache = Arc::new(PageCacheShard::new(2));
-            cache.insert(0, make_page(0));
-            cache.insert(1, make_page(1));
-            let (selected, selection_done) = mpsc::channel();
-            let (resume, resumed) = mpsc::channel();
-            let writer_cache = Arc::clone(&cache);
-            let writer = std::thread::spawn(move || {
-                EVICT_TAKE_HOOK.with(|slot| {
-                    *slot.borrow_mut() = Some(Box::new(move || {
-                        selected.send(()).expect("notify candidate");
-                        resumed
-                            .recv_timeout(Duration::from_secs(5))
-                            .expect("resume eviction");
-                    }));
-                });
-                writer_cache.insert(2, make_page(2))
-            });
-            selection_done
-                .recv_timeout(Duration::from_secs(5))
-                .expect("selected page 0");
+            let cache = seeded_shard(2);
+            let (writer, resume) = spawn_paused_at(&EVICT_TAKE_HOOK, &cache, |c| c.insert(2, make_page(2)));
             if pin {
                 assert!(cache.pin(0));
             } else {
                 cache.mark_dirty(0);
             }
             resume.send(()).expect("resume selected eviction");
-            let writeback = writer
-                .join()
-                .expect("eviction must respect a concurrent pin");
+            let writeback = writer.join().expect("eviction must respect a concurrent pin");
             if pin {
                 assert!(cache.contains(0), "pinned candidate was evicted");
                 assert!(writeback.is_none());
             } else {
-                assert_eq!(
-                    writeback
-                        .expect("new dirty image must be written back")
-                        .page_id(),
-                    0
-                );
+                assert_eq!(writeback.expect("new dirty image must be written back").page_id(), 0);
                 assert_eq!(cache.stats().writebacks, 1);
             }
         }
@@ -1410,14 +1325,12 @@ mod tests {
 
     #[test]
     fn cache_concurrent_same_page_insertions_do_not_retain_unindexed_slots() {
-        use std::sync::{Arc, Barrier};
         let cache = Arc::new(PageCacheShard::new(4));
         for cycle in 0..100 {
             let start = Arc::new(Barrier::new(4));
             let workers: Vec<_> = (0..4)
                 .map(|_| {
-                    let cache = Arc::clone(&cache);
-                    let start = Arc::clone(&start);
+                    let (cache, start) = (Arc::clone(&cache), Arc::clone(&start));
                     std::thread::spawn(move || {
                         start.wait();
                         for round in 0..2000 {
@@ -1433,37 +1346,19 @@ mod tests {
             let index = cache_read(&cache.index);
             let entries = cache_read(&cache.entries);
             assert!(index.len() <= cache.capacity());
-            assert!(
-                entries.len() <= cache.capacity(),
-                "retained slot metadata grew past capacity"
-            );
-            assert_eq!(
-                entries.iter().filter(|entry| entry.is_some()).count(),
-                index.len(),
-                "unindexed pages retained"
-            );
-            assert_eq!(
-                cache_lock(&cache.fifo).len(),
-                index.len(),
-                "duplicate FIFO identities retained"
-            );
-            assert_eq!(
-                cache_lock(&cache.free_slots).len(),
-                entries.len() - index.len(),
-                "unused slots lost at cycle {cycle}"
-            );
+            assert!(entries.len() <= cache.capacity(), "retained slot metadata grew past capacity");
+            assert_eq!(entries.iter().filter(|e| e.is_some()).count(), index.len(), "unindexed pages retained");
+            assert_eq!(cache_lock(&cache.fifo).len(), index.len(), "duplicate FIFO identities retained");
+            assert_eq!(cache_lock(&cache.free_slots).len(), entries.len() - index.len(), "unused slots lost at cycle {cycle}");
         }
     }
 
     #[test]
     fn cache_key_identity_remains_independent_of_the_payload_header() {
-        // Cache callers, including the existing concurrency workload, may reuse
-        // a page image under distinct keys. Slot ownership is the index identity.
         let cache = PageCacheShard::new(2);
         cache.insert(42, make_page(0));
         assert_eq!(cache.get(42).expect("requested cache key").page_id(), 0);
-        assert!(cache.pin(42));
-        assert!(cache.unpin(42));
+        assert!(cache.pin(42) && cache.unpin(42));
         cache.mark_dirty(42);
         assert_eq!(cache.dirty_count(), 1);
         cache.mark_clean(42);
@@ -1473,140 +1368,75 @@ mod tests {
     #[test]
     fn test_cache_basic() {
         let cache = PageCacheShard::new(100);
-
-        assert!(cache.is_empty());
-        assert_eq!(cache.capacity(), 100);
-
-        // Insert
+        assert!(cache.is_empty() && cache.capacity() == 100);
         cache.insert(1, make_page(1));
         assert_eq!(cache.len(), 1);
-        assert!(cache.contains(1));
-
-        // Get
-        let page = cache.get(1);
-        assert!(page.is_some());
-
-        // Miss
-        let page = cache.get(999);
-        assert!(page.is_none());
+        assert!(cache.contains(1) && cache.get(1).is_some() && cache.get(999).is_none());
     }
 
     #[test]
     fn test_cache_eviction() {
-        let cache = PageCacheShard::new(4);
-
-        // Fill cache
-        for i in 0..4 {
-            cache.insert(i, make_page(i));
-        }
-
+        let cache = seeded_shard(4);
         assert_eq!(cache.len(), 4);
-
-        // Insert one more, should trigger eviction
         cache.insert(100, make_page(100));
-
-        // One of the original pages should be evicted
         assert_eq!(cache.len(), 4);
         assert!(cache.contains(100));
     }
 
     #[test]
     fn test_cache_sieve_visited() {
-        let cache = PageCacheShard::new(4);
-
-        // Fill cache
-        for i in 0..4 {
-            cache.insert(i, make_page(i));
-        }
-
-        // Access page 0 (marks as visited)
+        let cache = seeded_shard(4);
         cache.get(0);
-
-        // Insert new page, should evict non-visited first
         cache.insert(100, make_page(100));
-
-        // Page 0 should still be there (was visited)
-        assert!(cache.contains(0));
-        assert!(cache.contains(100));
+        assert!(cache.contains(0) && cache.contains(100));
     }
 
     #[test]
     fn test_cache_dirty() {
         let cache = PageCacheShard::new(100);
-
         cache.insert(1, make_page(1));
         cache.mark_dirty(1);
-
         let dirty = cache.flush_dirty();
-        assert_eq!(dirty.len(), 1);
-        assert_eq!(dirty[0].0, 1);
-
-        // Should be clean now
-        let dirty = cache.flush_dirty();
-        assert_eq!(dirty.len(), 0);
+        assert_eq!((dirty.len(), dirty[0].0), (1, 1));
+        assert!(cache.flush_dirty().is_empty());
     }
 
     #[test]
     fn test_cache_pin() {
         let cache = PageCacheShard::new(2);
-
         cache.insert(1, make_page(1));
         cache.insert(2, make_page(2));
-
-        // Pin page 1
         assert!(cache.pin(1));
-
-        // Fill cache to trigger eviction
         cache.insert(3, make_page(3));
-
-        // Page 1 should still be there (pinned)
-        assert!(cache.contains(1));
-
-        // Unpin
-        assert!(cache.unpin(1));
+        assert!(cache.contains(1) && cache.unpin(1));
     }
 
     #[test]
     fn test_cache_remove() {
         let cache = PageCacheShard::new(100);
-
         cache.insert(1, make_page(1));
-        assert!(cache.contains(1));
-
-        let removed = cache.remove(1);
-        assert!(removed.is_some());
-        assert!(!cache.contains(1));
+        assert!(cache.contains(1) && cache.remove(1).is_some() && !cache.contains(1));
     }
 
     #[test]
     fn test_cache_stats() {
         let cache = PageCacheShard::new(100);
-
         cache.insert(1, make_page(1));
-
-        // Hit
         cache.get(1);
         cache.get(1);
-
-        // Miss
         cache.get(999);
-
         let stats = cache.stats();
-        assert_eq!(stats.hits, 2);
-        assert_eq!(stats.misses, 1);
+        assert_eq!((stats.hits, stats.misses), (2, 1));
         assert!((stats.hit_rate() - 0.666).abs() < 0.01);
     }
 
     #[test]
     fn test_cache_clear() {
         let cache = PageCacheShard::new(100);
-
         for i in 0..50 {
             cache.insert(i, make_page(i));
         }
-
         assert_eq!(cache.len(), 50);
-
         cache.clear();
         assert!(cache.is_empty());
     }
@@ -1614,82 +1444,49 @@ mod tests {
     #[test]
     fn test_cache_update_existing() {
         let cache = PageCacheShard::new(100);
-
-        let mut page1 = make_page(1);
-        page1.as_bytes_mut()[100] = 0xAA;
-        cache.insert(1, page1);
-
-        let mut page1_updated = make_page(1);
-        page1_updated.as_bytes_mut()[100] = 0xBB;
-        cache.insert(1, page1_updated);
-
-        // Should still only have one entry
+        for byte in [0xAA, 0xBB] {
+            let mut page = make_page(1);
+            page.as_bytes_mut()[100] = byte;
+            cache.insert(1, page);
+        }
         assert_eq!(cache.len(), 1);
-
-        // Should have updated value
-        let retrieved = cache.get(1).unwrap();
-        assert_eq!(retrieved.as_bytes()[100], 0xBB);
+        assert_eq!(cache.get(1).unwrap().as_bytes()[100], 0xBB);
     }
 
     #[test]
     fn test_cache_recovers_after_index_lock_poisoning() {
-        let cache = std::sync::Arc::new(PageCacheShard::new(8));
-        let poison_target = std::sync::Arc::clone(&cache);
+        let cache = Arc::new(PageCacheShard::new(8));
+        let target = Arc::clone(&cache);
         let _ = std::thread::spawn(move || {
-            let _guard = poison_target
-                .index
-                .write()
-                .expect("index lock should be acquired");
+            let _guard = target.index.write().expect("index lock");
             panic!("poison index lock");
         })
         .join();
-
         cache.insert(1, make_page(1));
-        assert!(cache.contains(1));
-        assert!(cache.get(1).is_some());
+        assert!(cache.contains(1) && cache.get(1).is_some());
     }
 
     #[test]
     fn test_cache_recovers_after_stats_lock_poisoning() {
-        let cache = std::sync::Arc::new(PageCacheShard::new(8));
-        // Stats are lock-free atomics and cannot poison; verify stats remain
-        // consistent even after a structural lock (`fifo`) is poisoned.
-        let poison_target = std::sync::Arc::clone(&cache);
+        let cache = Arc::new(PageCacheShard::new(8));
+        let target = Arc::clone(&cache);
         let _ = std::thread::spawn(move || {
-            let _guard = poison_target
-                .fifo
-                .lock()
-                .expect("fifo lock should be acquired");
+            let _guard = target.fifo.lock().expect("fifo lock");
             panic!("poison fifo lock");
         })
         .join();
-
         assert!(cache.get(999).is_none());
         assert_eq!(cache.stats().misses, 1);
         cache.reset_stats();
         assert_eq!(cache.stats().misses, 0);
     }
 
-    /// ADR 0033: the SIEVE `visited`/`tag` metadata lives in its own
-    /// cache-line-packed, line-aligned arrays — separate from the
-    /// lock-protected `CacheEntry`. Assert the line types are exactly
-    /// one 64-byte line and 64-byte aligned (so the boxed backing
-    /// buffers start on a line boundary and never false-share), and
-    /// that `CacheEntry` no longer carries the visited bit.
     #[test]
     fn test_metadata_layout_is_cache_line_packed() {
-        assert_eq!(std::mem::align_of::<VisitedLine>(), CACHE_LINE);
-        assert_eq!(std::mem::size_of::<VisitedLine>(), CACHE_LINE);
-        assert_eq!(std::mem::align_of::<TagLine>(), CACHE_LINE);
-        assert_eq!(std::mem::size_of::<TagLine>(), CACHE_LINE);
-
-        // The metadata arrays are distinct allocations from `entries`.
+        assert_eq!((std::mem::align_of::<VisitedLine>(), std::mem::size_of::<VisitedLine>()), (CACHE_LINE, CACHE_LINE));
+        assert_eq!((std::mem::align_of::<TagLine>(), std::mem::size_of::<TagLine>()), (CACHE_LINE, CACHE_LINE));
         let meta = ShardMeta::new(200);
-        // Densely packed: 64 visited bits per line, 16 tags per line.
-        assert_eq!(meta.visited.len(), 200usize.div_ceil(64));
-        assert_eq!(meta.tag.len(), 200usize.div_ceil(16));
-
-        // occupy/vacate round-trip through the tag array.
+        assert_eq!((meta.visited.len(), meta.tag.len()), (200usize.div_ceil(64), 200usize.div_ceil(16)));
         meta.occupy(5, 42);
         assert_eq!(meta.tag(5), 42);
         assert!(!meta.is_visited(5));
@@ -1700,54 +1497,27 @@ mod tests {
         assert!(!meta.is_visited(5));
     }
 
-    /// ADR 0033: a cache hit sets the SIEVE `visited` bit on the
-    /// separate metadata array (no write-lock upgrade), and that bit
-    /// drives eviction exactly as before — a hit page survives one
-    /// eviction sweep while an un-hit page is evicted first.
     #[test]
     fn test_hit_sets_visited_and_preserves_sieve_policy() {
-        let cache = PageCacheShard::new(4);
-        for i in 0..4 {
-            cache.insert(i, make_page(i));
-        }
-
-        // Hit pages 0 and 1 (lock-free visited mark via metadata array).
-        assert!(cache.get(0).is_some());
-        assert!(cache.get(1).is_some());
-
-        // Insert two more: SIEVE evicts the un-hit 2 and 3 first.
+        let cache = seeded_shard(4);
+        assert!(cache.get(0).is_some() && cache.get(1).is_some());
         cache.insert(10, make_page(10));
         cache.insert(11, make_page(11));
-
-        assert!(cache.contains(0), "hit page 0 must survive");
-        assert!(cache.contains(1), "hit page 1 must survive");
-        assert!(cache.contains(10));
-        assert!(cache.contains(11));
-        assert!(!cache.contains(2));
-        assert!(!cache.contains(3));
+        assert!(cache.contains(0) && cache.contains(1) && cache.contains(10) && cache.contains(11));
+        assert!(!cache.contains(2) && !cache.contains(3));
     }
 
-    /// ADR 0033 acceptance: under concurrent hits + eviction, no pinned
-    /// page is ever evicted, and dirty pages are never silently lost —
-    /// every dirty page that leaves the cache is returned for
-    /// writeback. Stress/loom-style: many threads hammer hits while
-    /// other threads drive insertions (and thus the eviction hand).
     #[test]
     fn test_concurrent_hits_never_evict_pinned_or_lose_dirty() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::Arc;
-
         const CAP: u32 = 64;
-        const PINNED: u32 = 8; // pages 0..8 stay pinned for the whole run
-        const DIRTY: u32 = 8; // pages 8..16 are dirty
+        const PINNED: u32 = 8;
+        const DIRTY: u32 = 8;
         const HITTERS: usize = 6;
         const INSERTERS: usize = 4;
         const ROUNDS: usize = 4_000;
 
-        let cache = Arc::new(PageCacheShard::new(CAP as usize));
-        for i in 0..CAP {
-            cache.insert(i, make_page(i));
-        }
+        let cache = seeded_shard(CAP as usize);
         for p in 0..PINNED {
             assert!(cache.pin(p), "pin {p}");
         }
@@ -1755,93 +1525,53 @@ mod tests {
             cache.mark_dirty(p);
         }
 
-        // Count dirty pages handed back by insert() so we can prove no
-        // dirty data is silently dropped.
         let dirty_written_back = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-
-        // Hitters: loop on the lock-free visited path until signalled.
-        let mut hitters = Vec::with_capacity(HITTERS);
-        for h in 0..HITTERS {
-            let cache = Arc::clone(&cache);
-            let stop = Arc::clone(&stop);
-            hitters.push(std::thread::spawn(move || {
-                let mut id = (h as u32) % CAP;
-                while !stop.load(Ordering::Relaxed) {
-                    let _ = cache.get(id);
-                    id = (id + 1) % CAP;
-                }
-            }));
-        }
-
-        // Inserters: bounded churn that drives the eviction hand.
-        let mut inserters = Vec::with_capacity(INSERTERS);
-        for w in 0..INSERTERS {
-            let cache = Arc::clone(&cache);
-            let dirty_written_back = Arc::clone(&dirty_written_back);
-            inserters.push(std::thread::spawn(move || {
-                let base = 1_000 + (w as u32) * 1_000_000;
-                for i in 0..ROUNDS {
-                    let id = base + i as u32;
-                    if cache.insert(id, make_page(id)).is_some() {
-                        // insert only returns Some for a dirty victim.
-                        dirty_written_back.fetch_add(1, Ordering::Relaxed);
+        let hitters: Vec<_> = (0..HITTERS)
+            .map(|h| {
+                let (cache, stop) = (Arc::clone(&cache), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let mut id = (h as u32) % CAP;
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = cache.get(id);
+                        id = (id + 1) % CAP;
                     }
-                    // Invariant checked mid-storm: pinned pages are
-                    // never evicted.
-                    for p in 0..PINNED {
-                        assert!(
-                            cache.contains(p),
-                            "pinned page {p} was evicted under concurrency"
-                        );
+                })
+            })
+            .collect();
+        let inserters: Vec<_> = (0..INSERTERS)
+            .map(|w| {
+                let (cache, dirty_written_back) = (Arc::clone(&cache), Arc::clone(&dirty_written_back));
+                std::thread::spawn(move || {
+                    let base = 1_000 + (w as u32) * 1_000_000;
+                    for i in 0..ROUNDS {
+                        let id = base + i as u32;
+                        if cache.insert(id, make_page(id)).is_some() {
+                            dirty_written_back.fetch_add(1, Ordering::Relaxed);
+                        }
+                        for p in 0..PINNED {
+                            assert!(cache.contains(p), "pinned page {p} was evicted under concurrency");
+                        }
                     }
-                }
-            }));
-        }
+                })
+            })
+            .collect();
 
-        // Inserters finish their bounded work; then stop the hitters.
         for h in inserters {
-            h.join()
-                .expect("inserter thread panicked (invariant broke)");
+            h.join().expect("inserter thread panicked");
         }
         stop.store(true, Ordering::Relaxed);
         for h in hitters {
-            h.join().expect("hitter thread panicked (invariant broke)");
+            h.join().expect("hitter thread panicked");
         }
-
-        // Pinned pages survived the entire storm.
         for p in 0..PINNED {
             assert!(cache.contains(p), "pinned page {p} missing after storm");
         }
-
-        // Dirty accounting: a dirty page still in the cache, plus any
-        // dirty victims handed back for writeback, must conserve the
-        // original dirty set — no dirty page silently vanished.
-        let dirty_resident = (PINNED..PINNED + DIRTY)
-            .filter(|&p| cache.contains(p))
-            .count();
-        assert!(
-            dirty_resident + dirty_written_back.load(Ordering::Relaxed) >= DIRTY as usize,
-            "dirty pages lost: resident={dirty_resident} written_back={}",
-            dirty_written_back.load(Ordering::Relaxed)
-        );
-
-        // Note: we deliberately do NOT assert `len <= CAP`. The
-        // pre-existing fine-grained-lock `insert` checks length and
-        // evicts in separate steps, so concurrent inserters can
-        // transiently push a shard past capacity. ShardMeta's bounds
-        // guards make that overflow safe (over-capacity slots report
-        // "not visited" / TAG_EMPTY and drain first); enforcing a hard
-        // cap is out of scope for this lock-free-hit change.
+        let dirty_resident = (PINNED..PINNED + DIRTY).filter(|&p| cache.contains(p)).count();
+        let written_back = dirty_written_back.load(Ordering::Relaxed);
+        assert!(dirty_resident + written_back >= DIRTY as usize, "dirty pages lost: resident={dirty_resident} written_back={written_back}");
     }
 
-    /// Legacy single-lock baseline used as a regression check for the
-    /// sharded `PageCache`. Mirrors the pre-shard cache shape: a single
-    /// `RwLock<HashMap<u32, Page>>` so every mutation serializes on one
-    /// writer. We only need the surface used by the concurrency test
-    /// (`insert` / `get`); keeping it minimal avoids accidentally
-    /// drifting toward the sharded design and silently flattening the
-    /// regression signal.
     mod legacy_baseline {
         use super::Page;
         use std::collections::HashMap;
@@ -1853,48 +1583,35 @@ mod tests {
 
         impl LegacyPageCache {
             pub fn new(_capacity: usize) -> Self {
-                Self {
-                    entries: RwLock::new(HashMap::new()),
-                }
+                Self { entries: RwLock::new(HashMap::new()) }
             }
-
             pub fn insert(&self, page_id: u32, page: Page) {
-                let mut entries = self.entries.write().unwrap();
-                entries.insert(page_id, page);
+                self.entries.write().unwrap().insert(page_id, page);
             }
-
             pub fn get(&self, page_id: u32) -> Option<Page> {
-                let entries = self.entries.read().unwrap();
-                entries.get(&page_id).cloned()
+                self.entries.read().unwrap().get(&page_id).cloned()
             }
         }
     }
 
-    /// Workload shared by both the sharded and legacy runs of the
-    /// concurrency property test below. Each worker churns through its
-    /// own disjoint `page_id` range so any contention seen between
-    /// workers is purely lock-induced, not data-induced.
-    fn run_workload<F>(workers: usize, ops_per_worker: usize, run: F) -> std::time::Duration
+    fn run_workload<F>(workers: usize, ops_per_worker: usize, run: F) -> Duration
     where
         F: Fn(u32, &Page) + Send + Sync + 'static + Clone,
     {
-        use std::sync::Arc;
-        use std::time::Instant;
-
         let run = Arc::new(run);
         let start = Instant::now();
-        let mut handles = Vec::with_capacity(workers);
-        for w in 0..workers {
-            let run = Arc::clone(&run);
-            handles.push(std::thread::spawn(move || {
-                let base = (w as u32) * 1_000_000;
-                let page = make_page(0);
-                for i in 0..ops_per_worker {
-                    let id = base + (i as u32);
-                    run(id, &page);
-                }
-            }));
-        }
+        let handles: Vec<_> = (0..workers)
+            .map(|w| {
+                let run = Arc::clone(&run);
+                std::thread::spawn(move || {
+                    let base = (w as u32) * 1_000_000;
+                    let page = make_page(0);
+                    for i in 0..ops_per_worker {
+                        run(base + (i as u32), &page);
+                    }
+                })
+            })
+            .collect();
         for h in handles {
             h.join().unwrap();
         }
@@ -1903,73 +1620,34 @@ mod tests {
 
     #[test]
     fn test_sharded_cache_scales_concurrently() {
-        // Property: with disjoint page_id ranges, 10 workers should
-        // beat 1 worker by a meaningful factor on the sharded cache,
-        // and the sharded cache should beat the legacy single-lock
-        // baseline at 10 workers (since the baseline serializes every
-        // mutation through one global RwLock).
-        //
-        // We assert "sub-linear scaling" in a deliberately loose form
-        // (parallel < 7x serial) so CI flakiness on busy runners
-        // doesn't false-positive. The legacy comparison is the
-        // stronger regression signal.
-        use std::sync::Arc;
-
         const WORKERS: usize = 10;
         const OPS: usize = 5_000;
         const CAPACITY: usize = 200_000;
 
-        // Sharded: 1 worker baseline.
-        let sharded = Arc::new(PageCache::new(CAPACITY));
-        let s1 = Arc::clone(&sharded);
-        let sharded_serial = run_workload(1, OPS * WORKERS, move |id, page| {
-            s1.insert(id, page.clone());
+        let s1 = Arc::new(PageCache::new(CAPACITY));
+        let sharded_serial = run_workload(1, OPS * WORKERS, move |id, p| {
+            s1.insert(id, p.clone());
             let _ = s1.get(id);
         });
-
-        // Sharded: WORKERS parallel.
-        let sharded = Arc::new(PageCache::new(CAPACITY));
-        let s2 = Arc::clone(&sharded);
-        let sharded_parallel = run_workload(WORKERS, OPS, move |id, page| {
-            s2.insert(id, page.clone());
+        let s2 = Arc::new(PageCache::new(CAPACITY));
+        let sharded_parallel = run_workload(WORKERS, OPS, move |id, p| {
+            s2.insert(id, p.clone());
             let _ = s2.get(id);
         });
-
-        // Legacy: WORKERS parallel.
-        let legacy = Arc::new(legacy_baseline::LegacyPageCache::new(CAPACITY));
-        let l2 = Arc::clone(&legacy);
-        let legacy_parallel = run_workload(WORKERS, OPS, move |id, page| {
-            l2.insert(id, page.clone());
+        let l2 = Arc::new(legacy_baseline::LegacyPageCache::new(CAPACITY));
+        let legacy_parallel = run_workload(WORKERS, OPS, move |id, p| {
+            l2.insert(id, p.clone());
             let _ = l2.get(id);
         });
 
-        eprintln!(
-            "page_cache concurrency: sharded 1w={:?} sharded {}w={:?} legacy {}w={:?}",
-            sharded_serial, WORKERS, sharded_parallel, WORKERS, legacy_parallel
-        );
-
-        // Sub-linear scaling: parallel must not be worse than ~7x the
-        // serial run. Linear (no scaling) would be ~10x.
+        eprintln!("page_cache concurrency: sharded 1w={sharded_serial:?} sharded {WORKERS}w={sharded_parallel:?} legacy {WORKERS}w={legacy_parallel:?}");
         assert!(
             sharded_parallel.as_nanos() < sharded_serial.as_nanos() * 7,
-            "sharded cache did not scale: 1w={:?} {}w={:?}",
-            sharded_serial,
-            WORKERS,
-            sharded_parallel
+            "sharded cache did not scale: 1w={sharded_serial:?} {WORKERS}w={sharded_parallel:?}"
         );
-
-        // Regression check: sharded must beat the legacy single-lock
-        // baseline at WORKERS workers. We give the legacy a generous
-        // 1.2x cushion so a noisy CI box doesn't flip the assertion
-        // when both designs are within noise (would itself indicate a
-        // sharding regression worth investigating).
         assert!(
             sharded_parallel.as_nanos() * 12 < legacy_parallel.as_nanos() * 10,
-            "sharded cache did not beat legacy baseline: sharded {}w={:?} legacy {}w={:?}",
-            WORKERS,
-            sharded_parallel,
-            WORKERS,
-            legacy_parallel
+            "sharded cache did not beat legacy baseline: sharded {WORKERS}w={sharded_parallel:?} legacy {WORKERS}w={legacy_parallel:?}"
         );
     }
 }

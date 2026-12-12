@@ -483,16 +483,20 @@ fn now_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn range_slot_bounds(range: &RangeOwnership) -> (u16, u16) {
-    let slot_start = match range.bounds().lower() {
+fn bounds_slot_span(bounds: &crate::cluster::RangeBounds) -> (u16, u16) {
+    let slot_start = match bounds.lower() {
         RangeBound::Key(bytes) if bytes.len() >= 2 => u16::from_be_bytes([bytes[0], bytes[1]]),
         _ => 0,
     };
-    let slot_end = match range.bounds().upper() {
+    let slot_end = match bounds.upper() {
         RangeBound::Key(bytes) if bytes.len() >= 2 => u16::from_be_bytes([bytes[0], bytes[1]]),
         _ => PRODUCTION_HASH_SLOT_COUNT,
     };
     (slot_start, slot_end)
+}
+
+fn range_slot_bounds(range: &RangeOwnership) -> (u16, u16) {
+    bounds_slot_span(range.bounds())
 }
 
 fn serialize_to_crate_json<T: Serialize>(value: &T) -> Option<crate::json::Value> {
@@ -1271,7 +1275,7 @@ impl LiveClusterCoordinator {
             }
             let owner_id = node_id_from_identity(range.owner());
             let owner_peer = peers_map.get(&owner_id);
-            let (slot_start, slot_end) = range_slot_bounds(range);
+            let (slot_start, slot_end) = bounds_slot_span(range.bounds());
             ranges.push(ClusterTopologyRange {
                 collection: coll_name.to_string(),
                 range_id: range.range_id().value(),
@@ -1576,7 +1580,7 @@ impl LiveClusterCoordinator {
                     if slot >= slot_start && slot < slot_end {
                         seq += 1;
                         records.push(build_change_record(
-                            store,
+                            &store,
                             format_version,
                             term,
                             seq,
@@ -1998,7 +2002,7 @@ impl LiveClusterCoordinator {
         let db = runtime.db();
         let store = db.store();
         let to_delete = collect_range_entity_ids(
-            store,
+            &store,
             collection,
             &shard_col,
             time_bucket,
@@ -2006,7 +2010,7 @@ impl LiveClusterCoordinator {
             slot_end,
             |_| true,
         );
-        delete_range_entity_ids(store, collection, &to_delete)
+        delete_range_entity_ids(&store, collection, &to_delete)
     }
 
     /// Scan all placed collections and evict any local rows belonging to ranges
@@ -4859,7 +4863,7 @@ impl LiveClusterCoordinator {
                 let range_lsn = self.next_range_lsn(&coll_name, range_id.value());
                 highest_lsn = highest_lsn.max(range_lsn);
                 records.push(build_change_record(
-                    store,
+                    &store,
                     format_version,
                     term,
                     range_lsn,
@@ -5793,7 +5797,7 @@ impl LiveClusterCoordinator {
                 let range_lsn = self.next_range_lsn(&coll_name, rinfo.range_id.value());
                 per_range_highest[target_idx] = per_range_highest[target_idx].max(range_lsn);
                 per_range_records[target_idx].push(build_change_record(
-                    store,
+                    &store,
                     format_version,
                     term,
                     range_lsn,
@@ -7648,7 +7652,7 @@ fn evict_range_if_unowned_impl(
     let to_delete = {
         let cat = catalog.read();
         collect_range_entity_ids(
-            store,
+            &store,
             collection,
             shard_col,
             time_bucket,
@@ -7660,7 +7664,7 @@ fn evict_range_if_unowned_impl(
             },
         )
     };
-    let evicted = delete_range_entity_ids(store, collection, &to_delete);
+    let evicted = delete_range_entity_ids(&store, collection, &to_delete);
     if evicted > 0 {
         counter.fetch_add(evicted as u64, Ordering::Relaxed);
     }

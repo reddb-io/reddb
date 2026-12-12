@@ -718,7 +718,7 @@ impl RedDBServer {
     fn health_ready_response(&self, probe: &str) -> HttpResponse {
         let lifecycle = self.runtime.lifecycle();
         let phase = lifecycle.phase();
-        let since_secs = (crate::auth::now_ms().saturating_sub(lifecycle.started_at_ms()) as f64)
+        let since_secs = ((crate::auth::now_ms() as u64).saturating_sub(lifecycle.started_at_ms()) as f64)
             / 1000.0;
         let JsonValue::Object(mut object) = crate::json!({
             "probe": probe,

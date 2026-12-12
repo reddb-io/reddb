@@ -2008,6 +2008,7 @@ fn persist_bootstrap_state(
         .db()
         .store()
         .try_set_config_tree("", &crate::serde_json::Value::Object(tree))
+        .map(|_| ())
         .map_err(|error| error.to_string())
 }
 

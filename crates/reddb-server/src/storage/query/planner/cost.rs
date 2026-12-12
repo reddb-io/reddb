@@ -357,7 +357,7 @@ impl CostEstimator {
     /// structures already live in `super::histogram`; this method is
     /// where we finally consume them on the hot planner path.
     fn filter_selectivity(&self, filter: &AstFilter, table: Option<&str>) -> f64 {
-        let resolve_col = |field: &FieldRef| table.and_then(|t| column_name_for_table(field, t).map(|c| (t, c)));
+        let resolve_col = |field: &FieldRef| table.and_then(move |t| column_name_for_table(field, t).map(|c| (t, c)));
         match filter {
             AstFilter::Compare { field, op, value } => {
                 let col = resolve_col(field);

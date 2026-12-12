@@ -364,7 +364,7 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                 "hybrid_fusion",
                 None,
                 details,
-                estimate,
+                estimate.clone(),
                 vec![
                     logical_plan_node_with_catalog(db, query.structured.as_ref()),
                     logical_plan_node_with_catalog(db, &QueryExpr::Vector(query.vector.clone())),

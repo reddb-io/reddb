@@ -25,7 +25,7 @@ fn stamp_mvcc(entity: &mut UnifiedEntity, xmin: Option<u64>, branch: Option<u64>
 }
 
 fn save_graph_in_runtime(
-    runtime: &crate::runtime::Runtime,
+    runtime: &crate::runtime::RedDBRuntime,
     store: &UnifiedStore,
     collection: &str,
     xmin: Option<u64>,

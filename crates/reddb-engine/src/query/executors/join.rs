@@ -685,168 +685,111 @@ mod tests {
     use super::*;
 
     fn make_binding(pairs: &[(&str, &str)]) -> Binding {
-        // Build the binding using Binding::one and then merge
-        if pairs.is_empty() {
+        let Some((first, rest)) = pairs.split_first() else {
             return Binding::empty();
+        };
+        rest.iter().fold(
+            Binding::one(Var::new(first.0), Value::String(first.1.to_string())),
+            |acc, (k, v)| {
+                let next = Binding::one(Var::new(k), Value::String(v.to_string()));
+                acc.merge(&next).unwrap_or(acc)
+            },
+        )
+    }
+
+    fn rows(cols: (&str, &str), items: &[(&str, &str)]) -> Vec<Binding> {
+        items
+            .iter()
+            .map(|&(a, b)| make_binding(&[(cols.0, a), (cols.1, b)]))
+            .collect()
+    }
+
+    fn eq_cond(l: &str, r: &str) -> JoinCondition {
+        JoinCondition::Eq(Var::new(l), Var::new(r))
+    }
+
+    fn has_str(results: &[Binding], col: &str, val: &str) -> bool {
+        results
+            .iter()
+            .any(|b| b.get(&Var::new(col)) == Some(&Value::String(val.to_string())))
+    }
+
+    fn stats(left: usize, right: usize, sorted: bool) -> JoinStats {
+        JoinStats {
+            left_cardinality: left,
+            right_cardinality: right,
+            left_sorted: sorted,
+            right_sorted: sorted,
+            condition_selectivity: 1.0,
         }
-
-        let mut result = Binding::one(Var::new(pairs[0].0), Value::String(pairs[0].1.to_string()));
-
-        for (k, v) in pairs.iter().skip(1) {
-            let next = Binding::one(Var::new(k), Value::String(v.to_string()));
-            result = result.merge(&next).unwrap_or(result);
-        }
-
-        result
     }
 
     #[test]
     fn test_inner_join() {
-        let left = vec![
-            make_binding(&[("id", "1"), ("name", "Alice")]),
-            make_binding(&[("id", "2"), ("name", "Bob")]),
-            make_binding(&[("id", "3"), ("name", "Charlie")]),
-        ];
-
-        let right = vec![
-            make_binding(&[("user_id", "1"), ("score", "100")]),
-            make_binding(&[("user_id", "2"), ("score", "90")]),
-            make_binding(&[("user_id", "4"), ("score", "80")]),
-        ];
-
-        let condition = JoinCondition::Eq(Var::new("id"), Var::new("user_id"));
-        let results = execute_join(left, right, condition, JoinType::Inner, None);
-
+        let left = rows(("id", "name"), &[("1", "Alice"), ("2", "Bob"), ("3", "Charlie")]);
+        let right = rows(("user_id", "score"), &[("1", "100"), ("2", "90"), ("4", "80")]);
+        let results = execute_join(left, right, eq_cond("id", "user_id"), JoinType::Inner, None);
         assert_eq!(results.len(), 2);
-        assert!(results
-            .iter()
-            .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Alice".to_string()))));
-        assert!(results
-            .iter()
-            .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Bob".to_string()))));
+        assert!(has_str(&results, "name", "Alice"));
+        assert!(has_str(&results, "name", "Bob"));
     }
 
     #[test]
     fn test_left_join() {
-        let left = vec![
-            make_binding(&[("id", "1"), ("name", "Alice")]),
-            make_binding(&[("id", "2"), ("name", "Bob")]),
-            make_binding(&[("id", "3"), ("name", "Charlie")]),
-        ];
-
-        let right = vec![make_binding(&[("user_id", "1"), ("score", "100")])];
-
-        let condition = JoinCondition::Eq(Var::new("id"), Var::new("user_id"));
-        let results = execute_join(left, right, condition, JoinType::Left, None);
-
-        assert_eq!(results.len(), 3); // All left rows
-        assert!(results
-            .iter()
-            .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Charlie".to_string()))));
+        let left = rows(("id", "name"), &[("1", "Alice"), ("2", "Bob"), ("3", "Charlie")]);
+        let right = rows(("user_id", "score"), &[("1", "100")]);
+        let results = execute_join(left, right, eq_cond("id", "user_id"), JoinType::Left, None);
+        assert_eq!(results.len(), 3);
+        assert!(has_str(&results, "name", "Charlie"));
     }
 
     #[test]
     fn test_right_join() {
-        let left = vec![make_binding(&[("id", "1"), ("name", "Alice")])];
-
-        let right = vec![
-            make_binding(&[("user_id", "1"), ("score", "100")]),
-            make_binding(&[("user_id", "2"), ("score", "90")]),
-            make_binding(&[("user_id", "3"), ("score", "80")]),
-        ];
-
-        let condition = JoinCondition::Eq(Var::new("id"), Var::new("user_id"));
-        let results = execute_join(left, right, condition, JoinType::Right, None);
-
-        assert_eq!(results.len(), 3); // All right rows
+        let left = rows(("id", "name"), &[("1", "Alice")]);
+        let right = rows(("user_id", "score"), &[("1", "100"), ("2", "90"), ("3", "80")]);
+        let results = execute_join(left, right, eq_cond("id", "user_id"), JoinType::Right, None);
+        assert_eq!(results.len(), 3);
     }
 
     #[test]
     fn test_cross_join() {
         let left = vec![make_binding(&[("a", "1")]), make_binding(&[("a", "2")])];
-
-        let right = vec![
-            make_binding(&[("b", "x")]),
-            make_binding(&[("b", "y")]),
-            make_binding(&[("b", "z")]),
-        ];
-
+        let right = ["x", "y", "z"]
+            .into_iter()
+            .map(|v| make_binding(&[("b", v)]))
+            .collect();
         let results = execute_join(left, right, JoinCondition::None, JoinType::Cross, None);
-
-        assert_eq!(results.len(), 6); // 2 * 3 = 6
+        assert_eq!(results.len(), 6);
     }
 
     #[test]
     fn test_merge_join() {
-        let left = vec![
-            make_binding(&[("id", "1"), ("name", "Alice")]),
-            make_binding(&[("id", "2"), ("name", "Bob")]),
-        ];
-
-        let right = vec![
-            make_binding(&[("id", "1"), ("dept", "Eng")]),
-            make_binding(&[("id", "2"), ("dept", "Sales")]),
-        ];
-
-        let condition = JoinCondition::Eq(Var::new("id"), Var::new("id"));
-        let stats = JoinStats {
-            left_cardinality: 2,
-            right_cardinality: 2,
-            left_sorted: true,
-            right_sorted: true,
-            condition_selectivity: 1.0,
-        };
-
-        let results = execute_join(left, right, condition, JoinType::Inner, Some(stats));
+        let left = rows(("id", "name"), &[("1", "Alice"), ("2", "Bob")]);
+        let right = rows(("id", "dept"), &[("1", "Eng"), ("2", "Sales")]);
+        let results = execute_join(
+            left,
+            right,
+            eq_cond("id", "id"),
+            JoinType::Inner,
+            Some(stats(2, 2, true)),
+        );
         assert_eq!(results.len(), 2);
     }
 
     #[test]
     fn test_strategy_selection() {
-        // Small tables -> nested loop
-        let stats = JoinStats {
-            left_cardinality: 10,
-            right_cardinality: 10,
-            left_sorted: false,
-            right_sorted: false,
-            condition_selectivity: 1.0,
-        };
-        assert_eq!(
-            choose_strategy(&stats, &JoinCondition::Eq(Var::new("a"), Var::new("b"))),
-            JoinStrategy::NestedLoop
-        );
-
-        // Large tables -> hash join
-        let stats = JoinStats {
-            left_cardinality: 10000,
-            right_cardinality: 10000,
-            left_sorted: false,
-            right_sorted: false,
-            condition_selectivity: 1.0,
-        };
-        assert_eq!(
-            choose_strategy(&stats, &JoinCondition::Eq(Var::new("a"), Var::new("b"))),
-            JoinStrategy::Hash
-        );
-
-        // Sorted tables -> merge join
-        let stats = JoinStats {
-            left_cardinality: 1000,
-            right_cardinality: 1000,
-            left_sorted: true,
-            right_sorted: true,
-            condition_selectivity: 1.0,
-        };
-        assert_eq!(
-            choose_strategy(&stats, &JoinCondition::Eq(Var::new("a"), Var::new("b"))),
-            JoinStrategy::Merge
-        );
+        let cond = eq_cond("a", "b");
+        for (s, expected) in [
+            (stats(10, 10, false), JoinStrategy::NestedLoop),
+            (stats(10000, 10000, false), JoinStrategy::Hash),
+            (stats(1000, 1000, true), JoinStrategy::Merge),
+        ] {
+            assert_eq!(choose_strategy(&s, &cond), expected);
+        }
     }
 
     // ===================== borrowed probe-key equivalence (#2013) ============
 
-    /// Bind `k` to the given value (or leave `k` unbound when `None`), plus a
-    /// side-local tag var so merged rows stay distinguishable and never conflict.
     fn key_row(k: Option<Value>, tag_var: &str, tag: &str) -> Binding {
         let row = Binding::one(Var::new(tag_var), Value::String(tag.to_string()));
         match k {
@@ -857,16 +800,6 @@ mod tests {
         }
     }
 
-    fn left_row(k: Option<Value>, tag: &str) -> Binding {
-        key_row(k, "lt", tag)
-    }
-
-    fn right_row(k: Option<Value>, tag: &str) -> Binding {
-        key_row(k, "rt", tag)
-    }
-
-    /// Order-independent fingerprint of a joined row (`Binding` is backed by a
-    /// `HashMap`, so its `Debug` order is not stable).
     fn fingerprint(binding: &Binding) -> String {
         let field = |name: &str| match binding.get(&Var::new(name)) {
             Some(value) => format!("{value:?}"),
@@ -875,11 +808,8 @@ mod tests {
         format!("lt={} rt={} k={}", field("lt"), field("rt"), field("k"))
     }
 
-    /// Reference semantics for an inner equi-join: every (left, right) pair
-    /// whose *owned* join keys compare equal. This is deliberately independent
-    /// of the hash table under test.
     fn reference_inner_matches(left: &[Binding], right: &[Binding], keys: &[Var]) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
+        let mut out = Vec::new();
         for l in left {
             for r in right {
                 if extract_key(l, keys) == extract_key(r, keys) {
@@ -891,81 +821,53 @@ mod tests {
         out
     }
 
-    /// An absent column and an explicit `NULL` hash to the same bucket, so the
-    /// probe path *must* resolve the collision by element-wise equality — which
-    /// keeps them distinct, exactly as the old owned-`HashKey` map did.
     #[test]
     fn null_and_absent_keys_collide_in_hash_but_stay_distinct_in_equality() {
         let keys = [Var::new("k")];
-        let null_row = left_row(Some(Value::Null), "null");
-        let absent_row = left_row(None, "absent");
-
+        let null_row = key_row(Some(Value::Null), "lt", "null");
+        let absent_row = key_row(None, "lt", "absent");
         let state = RandomState::new();
         assert_eq!(
             key_hash(&state, &null_row, &keys),
             key_hash(&state, &absent_row, &keys),
             "NULL and an absent column are expected to share a hash bucket"
         );
-        assert!(key_matches(
-            &extract_key(&null_row, &keys),
-            &null_row,
-            &keys
-        ));
-        assert!(!key_matches(
-            &extract_key(&null_row, &keys),
-            &absent_row,
-            &keys
-        ));
-        assert!(!key_matches(
-            &extract_key(&absent_row, &keys),
-            &null_row,
-            &keys
-        ));
+        assert!(key_matches(&extract_key(&null_row, &keys), &null_row, &keys));
+        assert!(!key_matches(&extract_key(&null_row, &keys), &absent_row, &keys));
+        assert!(!key_matches(&extract_key(&absent_row, &keys), &null_row, &keys));
     }
 
-    /// The borrowed probe key produces exactly the matches the owned key does —
-    /// over string keys, explicit `NULL`s, absent columns, and rows that share a
-    /// hash bucket while holding different values.
     #[test]
     fn hash_join_matches_are_identical_to_the_owned_key_reference() {
         let left = vec![
-            left_row(Some(Value::String("a".into())), "L-a"),
-            left_row(Some(Value::Integer(1)), "L-1"),
-            left_row(Some(Value::Null), "L-null"),
-            left_row(None, "L-absent"),
-            left_row(Some(Value::String("a".into())), "L-a2"),
+            key_row(Some(Value::String("a".into())), "lt", "L-a"),
+            key_row(Some(Value::Integer(1)), "lt", "L-1"),
+            key_row(Some(Value::Null), "lt", "L-null"),
+            key_row(None, "lt", "L-absent"),
+            key_row(Some(Value::String("a".into())), "lt", "L-a2"),
         ];
         let right = vec![
-            right_row(Some(Value::String("a".into())), "R-a"),
-            right_row(Some(Value::Null), "R-null"),
-            right_row(None, "R-absent"),
-            right_row(Some(Value::Boolean(true)), "R-true"),
-            right_row(Some(Value::Integer(1)), "R-1"),
-            right_row(Some(Value::Integer(1)), "R-1b"),
+            key_row(Some(Value::String("a".into())), "rt", "R-a"),
+            key_row(Some(Value::Null), "rt", "R-null"),
+            key_row(None, "rt", "R-absent"),
+            key_row(Some(Value::Boolean(true)), "rt", "R-true"),
+            key_row(Some(Value::Integer(1)), "rt", "R-1"),
+            key_row(Some(Value::Integer(1)), "rt", "R-1b"),
         ];
         let keys = [Var::new("k")];
-        let condition = JoinCondition::Eq(Var::new("k"), Var::new("k"));
-
-        // Cover both build-side choices: `left` is the smaller side (built), the
-        // swapped call builds on the right input, and equal-size inputs exercise
-        // the `<=` tie rule.
+        let condition = eq_cond("k", "k");
         for (l, r) in [
             (left.clone(), right.clone()),
             (right.clone(), left.clone()),
             (left.clone(), right[..left.len()].to_vec()),
         ] {
             let expected = reference_inner_matches(&l, &r, &keys);
-
             let mut actual: Vec<String> = hash_join(l, r, &condition, JoinType::Inner)
                 .iter()
                 .map(fingerprint)
                 .collect();
             actual.sort();
-
-            assert_eq!(
-                actual, expected,
-                "hash join diverged from the owned-key reference"
-            );
+            assert_eq!(actual, expected, "hash join diverged from the owned-key reference");
         }
     }
 }
