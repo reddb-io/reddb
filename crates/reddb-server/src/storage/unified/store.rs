@@ -32,6 +32,8 @@ use super::context_index::ContextIndex;
 use super::entity::{EmbeddingSlot, TimeSeriesPointKind};
 use super::entity::{CrossRef, EntityData, EntityId, EntityKind, RefType, RowData, UnifiedEntity};
 use super::manager::{ManagerConfig, ManagerStats, SegmentManager};
+#[cfg(test)]
+use super::metadata::MetadataValue;
 use super::metadata::{Metadata, MetadataFilter};
 use crate::api::{DurabilityMode, GroupCommitOptions};
 use crate::physical::ManifestEvent;
