@@ -328,6 +328,10 @@ test('the guides and route lab identify the bundled browser engine', async () =>
       await page.goto(url + path)
       assert.ok((await page.locator('body').innerText()).includes('RedDB ' + version), path)
     }
+    const serverVersion = process.env.REDDB_SERVER_VERSION || version
+    await page.goto(url + 'guide/server/')
+    assert.ok((await page.locator('body').innerText()).includes('ghcr.io/reddb-io/reddb:' + serverVersion))
+    assert.ok(await page.locator(`a[href*="/blob/v${serverVersion}/"]`).count())
   } finally { await page.close() }
 })
 
@@ -1695,8 +1699,9 @@ test('download, restore into a copy, cancel and confirm deletion of only the cho
   await page.getByRole('button', { name: 'Download backup' }).click()
   const saved = await download
   assert.equal(saved.suggestedFilename(), original + '.rdb')
+  await page.getByText('Backup downloaded.').waitFor()
   const stats = page.locator('.db-stats')
-  assert.ok(await stats.getByText('User collections').isVisible())
+  await stats.getByText('User collections').waitFor()
   assert.match(await stats.innerText(), /Data file\s+[\d.,]+ MiB/)
   assert.match(await stats.innerText(), /User collections\s+[1-9]\d*/)
   const file = await saved.path()
