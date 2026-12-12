@@ -1,0 +1,65 @@
+{
+  "native": [
+    {
+      "key_bytes": 8,
+      "flag": 0,
+      "stored_cell_bytes": 562,
+      "decoded_payload_bytes": 561,
+      "cells": 7936
+    },
+    {
+      "key_bytes": 8,
+      "flag": 0,
+      "stored_cell_bytes": 560,
+      "decoded_payload_bytes": 559,
+      "cells": 254
+    },
+    {
+      "key_bytes": 8,
+      "flag": 0,
+      "stored_cell_bytes": 561,
+      "decoded_payload_bytes": 560,
+      "cells": 2
+    }
+  ],
+  "text": [
+    {
+      "key_bytes": 8,
+      "flag": 2,
+      "stored_cell_bytes": 141,
+      "decoded_payload_bytes": 1121,
+      "cells": 7936
+    },
+    {
+      "key_bytes": 8,
+      "flag": 2,
+      "stored_cell_bytes": 145,
+      "decoded_payload_bytes": 1119,
+      "cells": 254
+    },
+    {
+      "key_bytes": 8,
+      "flag": 2,
+      "stored_cell_bytes": 140,
+      "decoded_payload_bytes": 1120,
+      "cells": 2
+    }
+  ],
+  "native_reencoded_with_existing_lz4": [
+    {
+      "cells": 254,
+      "encoded": 125,
+      "raw": 560
+    },
+    {
+      "cells": 2,
+      "encoded": 124,
+      "raw": 561
+    },
+    {
+      "cells": 7936,
+      "encoded": 125,
+      "raw": 562
+    }
+  ]
+}
