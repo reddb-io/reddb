@@ -220,6 +220,27 @@ pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) 
         Ok(decoded) => decoded,
         Err(err) => return make_error(err.to_string().as_bytes()),
     };
+    if let Some(cluster) = runtime.cluster_coordinator() {
+        if !crate::cluster::live_coordinator::in_cluster_local_exec() {
+            return match cluster.execute_cluster_bulk_insert(
+                decoded.collection,
+                decoded.columns,
+                decoded.rows,
+                false,
+                None,
+                0,
+            ) {
+                Ok(count) => {
+                    let payload = encode_bulk_ok_count_payload(count);
+                    build_legacy_bulk_ok_frame(&payload)
+                }
+                Err(crate::api::RedDBError::MovedRedirect(moved)) => {
+                    make_error(format!("MOVED {}", moved.owner_addr).as_bytes())
+                }
+                Err(e) => make_error(format!("bulk insert: {e}").as_bytes()),
+            };
+        }
+    }
     let collection = decoded.collection;
     let column_names = std::sync::Arc::new(decoded.columns);
     let mut rows: Vec<Vec<reddb_types::Value>> = Vec::with_capacity(decoded.rows.len());
@@ -261,6 +282,27 @@ pub(crate) fn handle_bulk_insert_binary_prevalidated(
         Ok(decoded) => decoded,
         Err(err) => return make_error(err.to_string().as_bytes()),
     };
+    if let Some(cluster) = runtime.cluster_coordinator() {
+        if !crate::cluster::live_coordinator::in_cluster_local_exec() {
+            return match cluster.execute_cluster_bulk_insert(
+                decoded.collection,
+                decoded.columns,
+                decoded.rows,
+                true,
+                None,
+                0,
+            ) {
+                Ok(count) => {
+                    let payload = encode_bulk_ok_count_payload(count);
+                    build_legacy_bulk_ok_frame(&payload)
+                }
+                Err(crate::api::RedDBError::MovedRedirect(moved)) => {
+                    make_error(format!("MOVED {}", moved.owner_addr).as_bytes())
+                }
+                Err(e) => make_error(format!("prevalidated bulk insert: {e}").as_bytes()),
+            };
+        }
+    }
     let collection = decoded.collection;
     let schema = std::sync::Arc::new(decoded.columns);
     let mut rows: Vec<Vec<reddb_types::Value>> = Vec::with_capacity(decoded.rows.len());

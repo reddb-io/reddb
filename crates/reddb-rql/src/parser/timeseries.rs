@@ -351,6 +351,7 @@ impl<'a> Parser<'a> {
     ///   CREATE HYPERTABLE metrics
     ///     TIME_COLUMN ts
     ///     CHUNK_INTERVAL '1d'
+    ///     [SPACE_COLUMN host | PARTITION BY HASH (host)]
     ///     [TTL '90d']
     ///     [RETENTION 90 DAYS]          -- collection-level TTL (ms)
     ///
@@ -365,6 +366,7 @@ impl<'a> Parser<'a> {
         let mut time_column: Option<String> = None;
         let mut chunk_interval_ns: Option<u64> = None;
         let mut ttl_ns: Option<u64> = None;
+        let mut space_column: Option<String> = None;
         let mut retention_ms = None;
         let mut columnar = true;
 
@@ -373,6 +375,14 @@ impl<'a> Parser<'a> {
                 time_column = Some(self.expect_ident()?);
             } else if self.consume_ident_ci("CHUNK_INTERVAL")? {
                 chunk_interval_ns = Some(self.parse_duration_ns_literal("CHUNK_INTERVAL")?);
+            } else if self.consume_ident_ci("SPACE_COLUMN")? {
+                space_column = Some(self.expect_column_ident()?);
+            } else if self.consume(&Token::Partition)? {
+                self.expect(Token::By)?;
+                self.expect(Token::Hash)?;
+                self.expect(Token::LParen)?;
+                space_column = Some(self.expect_column_ident()?);
+                self.expect(Token::RParen)?;
             } else if self.consume_ident_ci("NO")? {
                 if !self.consume_ident_ci("COLUMNAR")? {
                     return Err(ParseError::expected(
@@ -418,6 +428,7 @@ impl<'a> Parser<'a> {
                 time_column,
                 chunk_interval_ns,
                 default_ttl_ns: ttl_ns,
+                space_column,
             }),
             session_key: None,
             session_gap_ms: None,
@@ -697,6 +708,30 @@ mod tests {
         assert_eq!(hypertable.time_column, "ts");
         assert_eq!(hypertable.chunk_interval_ns, 30 * 60 * 1_000_000_000);
         assert_eq!(hypertable.default_ttl_ns, Some(10 * 1_000_000_000));
+        assert_eq!(hypertable.space_column, None);
+
+        let query = parse_query(
+            "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' SPACE_COLUMN host",
+        )
+        .unwrap();
+        let QueryExpr::CreateTimeSeries(timeseries) = query else {
+            panic!("expected hypertable with space_column");
+        };
+        assert_eq!(
+            timeseries.hypertable.unwrap().space_column.as_deref(),
+            Some("host")
+        );
+
+        let query = parse_query(
+            "CREATE HYPERTABLE telemetry TIME_COLUMN ts CHUNK_INTERVAL '1h' PARTITION BY HASH (device_id) TTL '7d'",
+        )
+        .unwrap();
+        let QueryExpr::CreateTimeSeries(timeseries) = query else {
+            panic!("expected hypertable with partition by hash");
+        };
+        let ht = timeseries.hypertable.unwrap();
+        assert_eq!(ht.space_column.as_deref(), Some("device_id"));
+        assert_eq!(ht.default_ttl_ns, Some(7 * 86_400 * 1_000_000_000));
 
         let query = parse_query(
             "CREATE HYPERTABLE cold_events TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR",

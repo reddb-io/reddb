@@ -8,12 +8,13 @@ use reddb_grpc_proto::supervisor::red_db_supervisor_server::{
     RedDbSupervisor, RedDbSupervisorServer,
 };
 use reddb_grpc_proto::supervisor::{
-    ClusterDdlSyncReply, ClusterDdlSyncRequest, ClusterForwardReply, ClusterForwardRequest,
-    ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterTopologyReply, ClusterTopologyRequest,
-    SupervisorControlPlaneProposal, SupervisorControlPlaneReply, SupervisorHeartbeatReply,
-    SupervisorHeartbeatRequest, SupervisorSignalFrame, SupervisorSignalReply,
-    SupervisorStatusReply, SupervisorStatusRequest, SupervisorSwitchoverReply,
-    SupervisorSwitchoverRequest, SupervisorVoteReply, SupervisorVoteRequest,
+    ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
+    ClusterForwardReply, ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest,
+    ClusterTopologyReply, ClusterTopologyRequest, SupervisorControlPlaneProposal,
+    SupervisorControlPlaneReply, SupervisorHeartbeatReply, SupervisorHeartbeatRequest,
+    SupervisorSignalFrame, SupervisorSignalReply, SupervisorStatusReply, SupervisorStatusRequest,
+    SupervisorSwitchoverReply, SupervisorSwitchoverRequest, SupervisorVoteReply,
+    SupervisorVoteRequest,
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
@@ -163,6 +164,26 @@ impl RedDbSupervisor for GrpcSupervisorService {
         let reply = tokio::task::spawn_blocking(move || coord.handle_forward_query(req))
             .await
             .map_err(|err| Status::internal(format!("forward_query task failed: {err}")))?;
+        Ok(Response::new(reply))
+    }
+
+    async fn forward_bulk_insert(
+        &self,
+        request: Request<ClusterBulkForwardRequest>,
+    ) -> Result<Response<ClusterBulkForwardReply>, Status> {
+        self.ensure_running()?;
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let req = request.into_inner();
+        let reply = tokio::task::spawn_blocking(move || coord.handle_forward_bulk_insert(req))
+            .await
+            .map_err(|err| Status::internal(format!("forward_bulk_insert task failed: {err}")))?;
         Ok(Response::new(reply))
     }
 

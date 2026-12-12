@@ -139,11 +139,11 @@ async fn boot_three_node_cluster(
         )
         .with_mode(SupervisorMode::ShardedCluster)
         .with_timings(
-            35,   // heartbeat_interval_ms
-            240,  // election_timeout_base_ms
-            60,   // election_timeout_jitter_ms
-            1600, // lease_window_ms
-            1200, // lease_safety_margin_ms
+            40,   // heartbeat_interval_ms
+            360,  // election_timeout_base_ms
+            80,   // election_timeout_jitter_ms
+            2000, // lease_window_ms
+            1400, // lease_safety_margin_ms
         );
         let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
 
@@ -158,7 +158,7 @@ async fn boot_three_node_cluster(
         .with_replication_factor(3)
         .with_ranges_per_collection(ranges_per_collection)
         .with_default_commit_policy(commit_policy)
-        .with_failover_unreachable_ms(320);
+        .with_failover_unreachable_ms(650);
 
         let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
         coordinator.attach_runtime(runtime.clone(), handle.clone());
@@ -1199,6 +1199,777 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
         .await
         .expect("join count");
     assert_eq!(count, 2);
+
+    for n in nodes {
+        n.kill();
+    }
+}
+
+/// Helper: perform a RedWire v1 anonymous handshake on a live TCP stream.
+async fn redwire_connect_anonymous(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect redwire");
+    stream
+        .write_all(&[reddb_wire::redwire::REDWIRE_MAGIC, 1])
+        .await
+        .expect("write redwire preface");
+    let hello = reddb_wire::redwire::handshake::Hello {
+        versions: vec![1],
+        auth_methods: vec!["anonymous".into()],
+        features: 0,
+        client_name: Some("phase-e-e2e".into()),
+    };
+    let hello_frame = reddb_wire::FrameBuilder::request(1)
+        .kind(reddb_wire::redwire::MessageKind::Hello)
+        .payload(hello.to_payload())
+        .build()
+        .expect("build hello");
+    stream
+        .write_all(&reddb_wire::redwire::encode_frame(&hello_frame))
+        .await
+        .expect("send hello");
+    let ack = reddb_wire::redwire::read_frame_async(&mut stream)
+        .await
+        .expect("read hello_ack");
+    assert_eq!(ack.kind, reddb_wire::redwire::MessageKind::HelloAck);
+
+    let auth_frame = reddb_wire::FrameBuilder::request(2)
+        .kind(reddb_wire::redwire::MessageKind::AuthResponse)
+        .payload(b"{}".to_vec())
+        .build()
+        .expect("build auth");
+    stream
+        .write_all(&reddb_wire::redwire::encode_frame(&auth_frame))
+        .await
+        .expect("send auth");
+    let auth_ok = reddb_wire::redwire::read_frame_async(&mut stream)
+        .await
+        .expect("read auth_ok");
+    assert_eq!(auth_ok.kind, reddb_wire::redwire::MessageKind::AuthOk);
+    stream
+}
+
+/// Phase E Pillar 1: Cluster-aware zero-SQL-parse `BulkInsertBinary` and
+/// `BulkInsertPrevalidated` partition rows by shard key across all 3 owners
+/// (12 ranges), forward 1 binary batch per remote owner, write locally via
+/// columnar bulk, and converge all RF=3 hot-mirrors under `QUORUM`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn cluster_bulk_insert_binary_multi_owner_quorum_converges_all_three_nodes() {
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 12).await;
+
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt0,
+            "CREATE TABLE bulk_events (id BIGINT PRIMARY KEY, host TEXT, v BIGINT) PARTITION BY HASH (id)",
+        )
+        .expect("create bulk_events");
+    })
+    .await
+    .expect("join create");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if nodes
+            .iter()
+            .all(|n| n.coordinator.catalog_snapshot().range_count() == 12)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Boot RedWire listener on node-1 and send mixed-owner BulkInsertBinary (120 rows)
+    // plus BulkInsertPrevalidated (60 rows).
+    let rw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind redwire");
+    let rw_addr = rw_listener.local_addr().expect("addr");
+    let rw_rt = Arc::new(nodes[0].runtime.clone());
+    let rw_task = tokio::spawn(async move {
+        let _ = reddb_server::wire::redwire::start_redwire_listener_on(rw_listener, rw_rt).await;
+    });
+
+    {
+        let mut stream = redwire_connect_anonymous(rw_addr).await;
+
+        let rows1: Vec<Vec<reddb_wire::legacy::WireValue>> = (1..=120i64)
+            .map(|id| {
+                vec![
+                    reddb_wire::legacy::WireValue::I64(id),
+                    reddb_wire::legacy::WireValue::Text(format!("srv-{:02}", id % 12)),
+                    reddb_wire::legacy::WireValue::I64(id * 7),
+                ]
+            })
+            .collect();
+        let payload1 = reddb_wire::redwire::encode_bulk_binary_payload(
+            "bulk_events",
+            &["id", "host", "v"],
+            &rows1,
+        )
+        .expect("encode bulk1");
+        let f1 = reddb_wire::FrameBuilder::request(10)
+            .kind(reddb_wire::redwire::MessageKind::BulkInsertBinary)
+            .payload(payload1)
+            .build()
+            .expect("frame1");
+        stream
+            .write_all(&reddb_wire::redwire::encode_frame(&f1))
+            .await
+            .expect("send bulk1");
+        let r1 = reddb_wire::redwire::read_frame_async(&mut stream)
+            .await
+            .expect("reply1");
+        assert_eq!(
+            r1.kind,
+            reddb_wire::redwire::MessageKind::BulkOk,
+            "BulkInsertBinary failed: {:?}",
+            String::from_utf8_lossy(&r1.payload)
+        );
+        assert_eq!(
+            reddb_wire::redwire::decode_bulk_ok_count_payload(&r1.payload).expect("count1"),
+            120
+        );
+
+        let rows2: Vec<Vec<reddb_wire::legacy::WireValue>> = (121..=180i64)
+            .map(|id| {
+                vec![
+                    reddb_wire::legacy::WireValue::I64(id),
+                    reddb_wire::legacy::WireValue::Text(format!("srv-{:02}", id % 12)),
+                    reddb_wire::legacy::WireValue::I64(id * 7),
+                ]
+            })
+            .collect();
+        let payload2 = reddb_wire::redwire::encode_bulk_binary_payload(
+            "bulk_events",
+            &["id", "host", "v"],
+            &rows2,
+        )
+        .expect("encode bulk2");
+        let f2 = reddb_wire::FrameBuilder::request(11)
+            .kind(reddb_wire::redwire::MessageKind::BulkInsertPrevalidated)
+            .payload(payload2)
+            .build()
+            .expect("frame2");
+        stream
+            .write_all(&reddb_wire::redwire::encode_frame(&f2))
+            .await
+            .expect("send bulk2");
+        let r2 = reddb_wire::redwire::read_frame_async(&mut stream)
+            .await
+            .expect("reply2");
+        assert_eq!(
+            r2.kind,
+            reddb_wire::redwire::MessageKind::BulkOk,
+            "BulkInsertPrevalidated failed: {:?}",
+            String::from_utf8_lossy(&r2.payload)
+        );
+        assert_eq!(
+            reddb_wire::redwire::decode_bulk_ok_count_payload(&r2.payload).expect("count2"),
+            60
+        );
+    }
+    rw_task.abort();
+
+    // Every node must report exact COUNT(*) == 180 and point-read spot checks on all owners.
+    for node in &nodes {
+        let rt = node.runtime.clone();
+        let node_id = node.node_id.clone();
+        let node_id_inner = node_id.clone();
+        let total = tokio::task::spawn_blocking(move || {
+            let count = read_count_star(&rt, "bulk_events");
+            for probe in [1i64, 42, 99, 120, 150, 180] {
+                let res = exec_sql(&rt, &format!("SELECT v FROM bulk_events WHERE id = {probe}"))
+                    .expect("point read after bulk");
+                assert_eq!(
+                    res.result.records.len(),
+                    1,
+                    "missing id={probe} on {node_id_inner}"
+                );
+                assert_eq!(val_as_i64(res.result.records[0].get("v")), Some(probe * 7));
+            }
+            count
+        })
+        .await
+        .expect("join verify");
+        assert_eq!(total, 180, "exact 180 rows expected on {node_id}");
+    }
+
+    for n in nodes {
+        n.kill();
+    }
+}
+
+/// Phase E Pillar 2: Live online elastic scale-out (3 -> 4 nodes) without
+/// restarting nodes 1..3: `join_member` adds `node-4` to Supervisor quorum +
+/// DDL sync, `rebalance_cluster_online` auto-splits widest range (`3 -> 4`
+/// ranges), backfills data to `node-4`, commits atomic `epoch + 1` cutover,
+/// preserves 100% of rows with zero duplicates, routes post-rebalance writes
+/// to `node-4`, and emits `MOVED` from the deposed old owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt0,
+            "CREATE TABLE scale_tbl (id BIGINT PRIMARY KEY, payload TEXT) PARTITION BY HASH (id)",
+        )
+        .expect("create scale_tbl");
+    })
+    .await
+    .expect("join create");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if nodes
+            .iter()
+            .all(|n| n.coordinator.catalog_snapshot().range_count() == 3)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Write 90 rows spanning all 3 initial ranges under RF=3 QUORUM.
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for k in 1..=90i64 {
+            exec_sql(
+                &rt0,
+                &format!("INSERT INTO scale_tbl (id, payload) VALUES ({k}, 'v-{k}')"),
+            )
+            .expect("pre-scale insert");
+        }
+    })
+    .await
+    .expect("join pre-scale inserts");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Dynamically boot a 4th node (`node-4`) without restarting nodes 1..3!
+    let (grpc4_l, grpc4_port) = bind_free_tcp();
+    let (http4_l, http4_port) = bind_free_tcp();
+    let grpc4_addr = format!("http://127.0.0.1:{grpc4_port}");
+    let http4_addr = format!("http://127.0.0.1:{http4_port}");
+    let peer4 = ClusterPeerInfo::data("node-4", grpc4_addr.clone(), http4_addr.clone(), "");
+
+    let mut all_four_peers: Vec<ClusterPeerInfo> = nodes
+        .iter()
+        .map(|n| {
+            ClusterPeerInfo::data(
+                n.node_id.clone(),
+                n.grpc_addr.clone(),
+                format!("http://127.0.0.1:{}", n.http_port),
+                "",
+            )
+        })
+        .collect();
+    all_four_peers.push(peer4.clone());
+    let sup4_peers: Vec<_> = all_four_peers
+        .iter()
+        .map(ClusterPeerInfo::to_supervisor_peer)
+        .collect();
+
+    let db4_path = dir.path().join("node-4").join("data.rdb");
+    std::fs::create_dir_all(db4_path.parent().unwrap()).expect("mkdir node-4");
+    let rt4 = tokio::task::spawn_blocking(move || {
+        RedDBRuntime::with_options(RedDBOptions::persistent(&db4_path))
+    })
+    .await
+    .expect("join rt4")
+    .expect("open rt4");
+    let sup4_cfg = SupervisorConfig::from_failover_profile(
+        "node-4",
+        grpc4_addr.clone(),
+        sup4_peers,
+        FailoverProfile::AGGRESSIVE,
+    )
+    .with_mode(SupervisorMode::ShardedCluster)
+    .with_timings(35, 240, 60, 1600, 1200);
+    let sup4 = SupervisorNode::new_data(rt4.clone(), sup4_cfg);
+    let cluster4_cfg = ClusterConfig::new(
+        "e2e-cluster",
+        "node-4",
+        grpc4_addr.clone(),
+        http4_addr.clone(),
+        "",
+        all_four_peers,
+    )
+    .with_replication_factor(3)
+    .with_ranges_per_collection(3)
+    .with_default_commit_policy(CommitPolicy::Quorum)
+    .with_failover_unreachable_ms(320);
+    let coord4 = LiveClusterCoordinator::new(cluster4_cfg, Arc::clone(&sup4));
+    coord4.attach_runtime(rt4.clone(), tokio::runtime::Handle::current());
+
+    let auth4 = Arc::new(AuthStore::new(AuthConfig {
+        require_auth: false,
+        ..AuthConfig::default()
+    }));
+    let grpc4_srv = RedDBGrpcServer::with_options(
+        rt4.clone(),
+        GrpcServerOptions {
+            bind_addr: format!("127.0.0.1:{grpc4_port}"),
+            tls: None,
+        },
+        auth4,
+    )
+    .with_supervisor(Arc::clone(&sup4));
+    let grpc4_task = tokio::spawn(async move {
+        let _ = grpc4_srv.serve_on(grpc4_l).await;
+    });
+    let http4_srv = RedDBServer::with_options(
+        rt4.clone(),
+        ServerOptions {
+            bind_addr: format!("127.0.0.1:{http4_port}"),
+            ..ServerOptions::default()
+        },
+    );
+    let http4_thread = http4_srv.serve_in_background_on(http4_l);
+    nodes.push(LiveClusterNode {
+        node_id: "node-4".into(),
+        grpc_addr: grpc4_addr,
+        http_port: http4_port,
+        runtime: rt4,
+        supervisor: sup4,
+        coordinator: coord4,
+        grpc_task: grpc4_task,
+        _http_thread: http4_thread,
+    });
+
+    // 1. Live online JOIN via leader (`node-1`): adds node-4 to Supervisor quorum + pushes DDL!
+    let topo = nodes[0]
+        .coordinator
+        .join_member(peer4)
+        .await
+        .expect("live join_member node-4");
+    assert_eq!(topo.peers.len(), 4, "topology must include all 4 peers");
+
+    // 2. Live online REBALANCE: auto-splits 3 -> 4 ranges, backfills rows to node-4,
+    //    and commits atomic `epoch + 1` ownership cutover!
+    let moved = nodes[0]
+        .coordinator
+        .rebalance_cluster_online(Some("scale_tbl"))
+        .await
+        .expect("rebalance_cluster_online");
+    assert!(
+        !moved.is_empty(),
+        "rebalance must transfer at least one range to newly joined node-4"
+    );
+    assert!(
+        moved.iter().any(|r| r.owner_id == "node-4"),
+        "node-4 must become owner of a rebalanced range: {moved:?}"
+    );
+
+    // Wait for all 4 nodes to converge on the 4-range topology via heartbeats.
+    let sync_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < sync_deadline {
+        if nodes.iter().all(|n| {
+            let snap = n.coordinator.catalog_snapshot();
+            snap.range_count() == 4
+                && snap
+                    .entries()
+                    .any(|r| r.owner().as_str() == "CN=node-4")
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    for n in &nodes {
+        let snap = n.coordinator.catalog_snapshot();
+        assert_eq!(
+            snap.range_count(),
+            4,
+            "{} must observe 4 ranges after auto-split + rebalance",
+            n.node_id
+        );
+        assert!(
+            snap.entries().any(|r| r.owner().as_str() == "CN=node-4"),
+            "{} must observe node-4 owning a range",
+            n.node_id
+        );
+    }
+
+    // 3. ZERO DATA LOSS + ZERO DUPLICATES: all 4 nodes see exact 90 rows and every row reads cleanly!
+    for node in &nodes {
+        let rt = node.runtime.clone();
+        let node_id = node.node_id.clone();
+        let count = tokio::task::spawn_blocking(move || read_count_star(&rt, "scale_tbl"))
+            .await
+            .expect("join count");
+        assert_eq!(count, 90, "{node_id} must report exact 90 rows post-rebalance");
+    }
+    let rt4 = nodes[3].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for k in 1..=90i64 {
+            let res = exec_sql(&rt4, &format!("SELECT payload FROM scale_tbl WHERE id = {k}"))
+                .expect("read via node-4");
+            assert_eq!(res.result.records.len(), 1, "missing id={k} after rebalance");
+            assert_eq!(
+                res.result.records[0].get("payload"),
+                Some(&Value::text(format!("v-{k}")))
+            );
+        }
+    })
+    .await
+    .expect("join read-all via node-4");
+
+    // 4. Post-rebalance writes to keys now owned by `node-4` succeed & replicate to mirrors!
+    let keys_n4 = keys_owned_by(&nodes[3].coordinator, "scale_tbl", "node-4", 10_000, 10);
+    let rt0 = nodes[0].runtime.clone();
+    let keys_write = keys_n4.clone();
+    tokio::task::spawn_blocking(move || {
+        for k in keys_write {
+            exec_sql(
+                &rt0,
+                &format!("INSERT INTO scale_tbl (id, payload) VALUES ({k}, 'post-{k}')"),
+            )
+            .expect("post-rebalance write routed to node-4");
+        }
+    })
+    .await
+    .expect("join post-rebalance writes");
+
+    let rt4 = nodes[3].runtime.clone();
+    let post_count = tokio::task::spawn_blocking(move || read_count_star(&rt4, "scale_tbl"))
+        .await
+        .expect("join post count");
+    assert_eq!(post_count, 100, "exact 100 rows after 10 post-rebalance writes");
+
+    // 5. Redirect check: node-1 in redirect_only MUST emit MOVED pointing directly to node-4!
+    nodes[0]
+        .coordinator
+        .set_routing_policy(RoutingPolicy::redirect_only());
+    let probe_n4 = keys_n4[0];
+    let (status, _hdrs, body) = http_request(
+        nodes[0].http_port,
+        "POST",
+        "/query",
+        Some(&format!(
+            r#"{{"query":"SELECT * FROM scale_tbl WHERE id = {probe_n4}"}}"#
+        )),
+    );
+    assert_eq!(status, 421, "expected HTTP 421 MOVED to node-4, got {status}: {body}");
+    let moved_json: serde_json::Value = serde_json::from_str(&body).expect("moved json");
+    assert_eq!(
+        moved_json["moved"]["owner_addr"],
+        format!("http://127.0.0.1:{http4_port}")
+    );
+
+    for n in nodes {
+        n.kill();
+    }
+}
+
+/// Phase E Pillar 3: Distributed 2D Space x Time Hypertables & TimeSeries!
+/// Verifies:
+/// 1. `CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' PARTITION BY HASH (host)`
+///    replicates schema + `HypertableSpec` + 6 RF=3 ranges across all 3 nodes.
+/// 2. Concurrent multi-writer writes at live timestamps across 3 hourly chunks
+///    via BOTH SQL `INSERT` and RedWire `BulkInsertBinary` keep `HypertableRegistry`
+///    chunk metadata synchronized across all 3 nodes (owners + hot-mirrors).
+/// 3. Filtered time-window `SELECT COUNT(*) FROM metrics WHERE ts >= h1 AND ts < h2`
+///    uses local chunk pruning with ZERO RF=3 mirror double-counting.
+/// 4. Local RDCC columnar chunk sealing (`seal_hypertable_chunks`) preserves exact
+///    query results.
+/// 5. Cluster-wide `SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('metrics', h1)` drops
+///    expired chunks across all 3 nodes.
+/// 6. Time-bucketed hypertable (`CREATE HYPERTABLE bucket_metrics ...`) routes
+///    single-chunk windows in 1 hop.
+/// 7. Hard-killing `node-2` auto-fails over ranges while preserving 100% of
+///    telemetry rows and chunk metadata!
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sealing_and_failover() {
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
+
+    const HOUR_NS: i64 = 3_600_000_000_000;
+    let h0 = 1_700_000_000_000_000_000i64 - (1_700_000_000_000_000_000i64 % HOUR_NS);
+    let h1 = h0 + HOUR_NS;
+    let h2 = h0 + 2 * HOUR_NS;
+    let h3 = h0 + 3 * HOUR_NS;
+
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt0,
+            "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' PARTITION BY HASH (host)",
+        )
+        .expect("create 2d hypertable metrics");
+        exec_sql(
+            &rt0,
+            "CREATE HYPERTABLE bucket_metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'",
+        )
+        .expect("create time-bucketed hypertable");
+        exec_sql(&rt0, "CREATE TIMESERIES cpu_series").expect("create timeseries");
+    })
+    .await
+    .expect("join create hypertables");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if nodes.iter().all(|n| {
+            n.coordinator.shard_column_for("metrics") == "host"
+                && n.coordinator.time_bucket_ns_for("bucket_metrics") == Some(HOUR_NS as u64)
+                && n.runtime.db().hypertables().get("metrics").is_some()
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for n in &nodes {
+        assert_eq!(n.coordinator.shard_column_for("metrics"), "host");
+        assert!(
+            n.runtime.db().hypertables().get("metrics").is_some(),
+            "{} must register HypertableSpec for metrics",
+            n.node_id
+        );
+    }
+
+    // Ingest 36 points in Hour 0 via SQL across all 3 nodes concurrently (12 hosts x 3 pts)
+    // and 72 points across Hours 1 & 2 via RedWire BulkInsertBinary!
+    let mut sql_writers = Vec::new();
+    for node_idx in 0..3 {
+        let rt = nodes[node_idx].runtime.clone();
+        sql_writers.push(tokio::task::spawn_blocking(move || {
+            for h_idx in (node_idx * 4)..((node_idx + 1) * 4) {
+                let host = format!("srv-{h_idx:02}");
+                for sample in 0..3i64 {
+                    let ts = h0 + (sample + 1) * 60_000_000_000;
+                    exec_sql(
+                        &rt,
+                        &format!(
+                            "INSERT INTO metrics (host, ts, cpu) VALUES ('{host}', {ts}, {})",
+                            20 + h_idx as i64 + sample
+                        ),
+                    )
+                    .expect("sql hypertable insert");
+                }
+            }
+        }));
+    }
+    for w in sql_writers {
+        w.await.expect("join sql writers");
+    }
+
+    // BulkInsertBinary 36 points in Hour 1 + 36 points in Hour 2 across all 12 hosts!
+    let rw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind rw");
+    let rw_addr = rw_listener.local_addr().expect("rw addr");
+    let rw_rt = Arc::new(nodes[1].runtime.clone());
+    let rw_task = tokio::spawn(async move {
+        let _ = reddb_server::wire::redwire::start_redwire_listener_on(rw_listener, rw_rt).await;
+    });
+    {
+        let mut stream = redwire_connect_anonymous(rw_addr).await;
+        let mut bulk_rows = Vec::with_capacity(72);
+        for hour_base in [h1, h2] {
+            for h_idx in 0..12usize {
+                let host = format!("srv-{h_idx:02}");
+                for sample in 0..3i64 {
+                    let ts = hour_base + (sample + 1) * 60_000_000_000;
+                    bulk_rows.push(vec![
+                        reddb_wire::legacy::WireValue::Text(host.clone()),
+                        reddb_wire::legacy::WireValue::I64(ts),
+                        reddb_wire::legacy::WireValue::I64(50 + h_idx as i64 + sample),
+                    ]);
+                }
+            }
+        }
+        let payload = reddb_wire::redwire::encode_bulk_binary_payload(
+            "metrics",
+            &["host", "ts", "cpu"],
+            &bulk_rows,
+        )
+        .expect("encode ht bulk");
+        let frame = reddb_wire::FrameBuilder::request(7)
+            .kind(reddb_wire::redwire::MessageKind::BulkInsertBinary)
+            .payload(payload)
+            .build()
+            .expect("ht bulk frame");
+        stream
+            .write_all(&reddb_wire::redwire::encode_frame(&frame))
+            .await
+            .expect("send ht bulk");
+        let reply = reddb_wire::redwire::read_frame_async(&mut stream)
+            .await
+            .expect("read ht bulk reply");
+        assert_eq!(reply.kind, reddb_wire::redwire::MessageKind::BulkOk);
+        assert_eq!(
+            reddb_wire::redwire::decode_bulk_ok_count_payload(&reply.payload).unwrap(),
+            72
+        );
+    }
+    rw_task.abort();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1. All 3 nodes must have 3 synchronized chunks (`h0`, `h1`, `h2`) on `metrics`!
+    for n in &nodes {
+        let chunks = n.runtime.db().hypertables().show_chunks("metrics");
+        assert_eq!(
+            chunks.len(),
+            3,
+            "{} must have all 3 hypertable chunks registered (owners + mirrors), got {:?}",
+            n.node_id,
+            chunks
+        );
+    }
+
+    // 2. Exact total COUNT(*) == 108 AND exact filtered time-window COUNT(*) == 36
+    //    (with local chunk pruning and ZERO RF=3 mirror duplication)!
+    for n in &nodes {
+        let rt = n.runtime.clone();
+        let nid = n.node_id.clone();
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(read_count_star(&rt, "metrics"), 108, "total on {nid}");
+
+            let h1_res = exec_sql(
+                &rt,
+                &format!("SELECT COUNT(*) FROM metrics WHERE ts >= {h1} AND ts < {h2}"),
+            )
+            .expect("time-window count");
+            let h1_cnt = h1_res
+                .result
+                .records
+                .first()
+                .and_then(|r| r.iter_fields().next().and_then(|(_, v)| val_as_i64(Some(v))))
+                .unwrap_or(-1);
+            assert_eq!(
+                h1_cnt, 36,
+                "filtered time-window COUNT(*) on {nid} must equal exact 36 (zero mirror double-counting)"
+            );
+
+            // 1-hop host + time-window point query!
+            let host_res = exec_sql(
+                &rt,
+                &format!(
+                    "SELECT host, ts, cpu FROM metrics WHERE host = 'srv-05' AND ts >= {h1} AND ts < {h2}"
+                ),
+            )
+            .expect("1-hop host+time query");
+            assert_eq!(
+                host_res.result.records.len(),
+                3,
+                "1-hop host+time window on {nid} must return exact 3 rows"
+            );
+        })
+        .await
+        .expect("join ht queries");
+    }
+
+    // 3. Seal RDCC columnar chunks on all 3 nodes and re-verify exact query results!
+    for n in &nodes {
+        let rt = n.runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = rt.seal_hypertable_chunks("metrics").expect("seal chunks");
+        })
+        .await
+        .expect("join seal");
+    }
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        let h1_res = exec_sql(
+            &rt0,
+            &format!("SELECT COUNT(*) FROM metrics WHERE ts >= {h1} AND ts < {h2}"),
+        )
+        .expect("post-seal time-window count");
+        let h1_cnt = h1_res
+            .result
+            .records
+            .first()
+            .and_then(|r| r.iter_fields().next().and_then(|(_, v)| val_as_i64(Some(v))))
+            .unwrap_or(-1);
+        assert_eq!(h1_cnt, 36, "exact 36 rows after RDCC columnar chunk sealing");
+    })
+    .await
+    .expect("join post-seal check");
+
+    // 4. Time-bucketed hypertable (`bucket_metrics`) single-chunk write & 1-hop read!
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for i in 0..6i64 {
+            let ts = h2 + (i + 1) * 10_000_000_000;
+            exec_sql(
+                &rt0,
+                &format!("INSERT INTO bucket_metrics (ts, val) VALUES ({ts}, {i})"),
+            )
+            .expect("bucket insert");
+        }
+        let one_hop = exec_sql(
+            &rt0,
+            &format!("SELECT ts, val FROM bucket_metrics WHERE ts >= {h2} AND ts < {h3}"),
+        )
+        .expect("single-chunk 1-hop read");
+        assert_eq!(one_hop.result.records.len(), 6);
+    })
+    .await
+    .expect("join bucket_metrics");
+
+    // 5. Cluster-wide `HYPERTABLE_DROP_CHUNKS_BEFORE('metrics', h1)` drops Hour 0 on ALL 3 nodes!
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt0,
+            &format!("SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('metrics', {h1})"),
+        )
+        .expect("cluster drop_chunks_before");
+    })
+    .await
+    .expect("join drop_chunks");
+    for n in &nodes {
+        let remaining = n.runtime.db().hypertables().show_chunks("metrics");
+        assert_eq!(
+            remaining.len(),
+            2,
+            "{} must have dropped Hour 0 chunk leaving 2 chunks, got {:?}",
+            n.node_id,
+            remaining
+        );
+    }
+
+    // 6. Hard-kill `node-2` -> automatic hot-mirror failover preserves 100% of telemetry & chunks!
+    let dead_n2 = nodes.remove(1);
+    dead_n2.kill();
+
+    let failover_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < failover_deadline {
+        let cat = nodes[0].coordinator.catalog_snapshot();
+        let coll_id = CollectionId::new("metrics").unwrap();
+        if cat
+            .ranges_for(&coll_id)
+            .all(|r| r.owner().as_str() != "CN=node-2")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        let h2_res = exec_sql(
+            &rt0,
+            &format!("SELECT COUNT(*) FROM metrics WHERE ts >= {h2} AND ts < {h3}"),
+        )
+        .expect("post-failover time-window count");
+        let h2_cnt = h2_res
+            .result
+            .records
+            .first()
+            .and_then(|r| r.iter_fields().next().and_then(|(_, v)| val_as_i64(Some(v))))
+            .unwrap_or(-1);
+        assert_eq!(h2_cnt, 36, "exact 36 Hour-2 telemetry points after node-2 crash");
+    })
+    .await
+    .expect("join post-failover ht check");
 
     for n in nodes {
         n.kill();

@@ -49,6 +49,9 @@ service RedDbSupervisor {
   // Idempotent DDL schema synchronization across cluster data members so every
   // range owner and hot-mirror has the collection schema contract installed.
   rpc ReplicateRangeDdl(ClusterDdlSyncRequest) returns (ClusterDdlSyncReply);
+
+  // Zero-SQL-parse binary bulk insert forwarding to the owning cluster node.
+  rpc ForwardBulkInsert(ClusterBulkForwardRequest) returns (ClusterBulkForwardReply);
 }
 
 message SupervisorVoteRequest {
@@ -287,4 +290,19 @@ message ClusterDdlSyncRequest {
 message ClusterDdlSyncReply {
   bool ok = 1;
   string error = 2;
+}
+
+message ClusterBulkForwardRequest {
+  string collection = 1;
+  bytes bulk_binary_payload = 2;
+  bool prevalidated = 3;
+  string commit_policy = 4;
+  uint32 hop = 5;
+}
+
+message ClusterBulkForwardReply {
+  bool ok = 1;
+  uint64 inserted = 2;
+  string error = 3;
+  bytes moved_json = 4;
 }

@@ -323,11 +323,8 @@ impl CdcBuffer {
         entity_kind: &str,
         changed_columns: Option<Vec<String>>,
     ) -> u64 {
-        // LSN assignment is lock-free — multiple emitters each get a
-        // unique monotonic LSN without waiting on any other emitter.
-        let event_lsn = self.next_lsn.fetch_add(1, Ordering::AcqRel) + 1;
         if self.max_size == 0 {
-            return event_lsn;
+            return self.next_lsn.fetch_add(1, Ordering::AcqRel) + 1;
         }
 
         let timestamp = SystemTime::now()
@@ -336,10 +333,11 @@ impl CdcBuffer {
             .as_millis() as u64;
         let changed_columns = changed_columns.map(Vec::into_boxed_slice);
 
-        // Short-hold ring push. Under heavy contention parking_lot
-        // spins a few times before parking, so typical hold time is
-        // a couple hundred nanoseconds.
+        // Allocate the LSN under the ring mutex so `state.events` is strictly
+        // sorted by `lsn` even under concurrent writers, enabling O(log N)
+        // binary-search `poll()` instead of scanning the entire ring buffer.
         let mut state = self.state.lock();
+        let event_lsn = self.next_lsn.fetch_add(1, Ordering::AcqRel) + 1;
         let (collection_id, overflow_collection) = match state.intern_id(collection) {
             Ok(id) => (id, None),
             Err(s) => (CDC_STR_OVERFLOW, Some(s)),
@@ -397,12 +395,9 @@ impl CdcBuffer {
             return Vec::new();
         }
 
-        let first_lsn = self.next_lsn.fetch_add(count as u64, Ordering::AcqRel) + 1;
-        let lsns = (0..count)
-            .map(|idx| first_lsn + idx as u64)
-            .collect::<Vec<_>>();
         if self.max_size == 0 {
-            return lsns;
+            let first_lsn = self.next_lsn.fetch_add(count as u64, Ordering::AcqRel) + 1;
+            return (0..count).map(|idx| first_lsn + idx as u64).collect();
         }
 
         let timestamp = SystemTime::now()
@@ -413,6 +408,10 @@ impl CdcBuffer {
         let skip = count.saturating_sub(self.max_size);
         let kept = count - skip;
         let mut state = self.state.lock();
+        let first_lsn = self.next_lsn.fetch_add(count as u64, Ordering::AcqRel) + 1;
+        let lsns = (0..count)
+            .map(|idx| first_lsn + idx as u64)
+            .collect::<Vec<_>>();
         let (collection_id, overflow_collection) = match state.intern_id(collection) {
             Ok(id) => (id, None),
             Err(s) => (CDC_STR_OVERFLOW, Some(s)),
@@ -466,26 +465,27 @@ impl CdcBuffer {
         before: Option<JsonValue>,
         after: Option<JsonValue>,
     ) -> u64 {
-        let event_lsn = self.next_lsn.fetch_add(1, Ordering::AcqRel) + 1;
         if self.max_size == 0 {
-            return event_lsn;
+            return self.next_lsn.fetch_add(1, Ordering::AcqRel) + 1;
         }
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let kv = KvWatchEvent {
+        let mut kv = KvWatchEvent {
             collection: collection.to_string(),
             key: key.to_string(),
             op: operation,
             before,
             after,
-            lsn: event_lsn,
+            lsn: 0,
             committed_at: timestamp,
             dropped_event_count: 0,
         };
 
         let mut state = self.state.lock();
+        let event_lsn = self.next_lsn.fetch_add(1, Ordering::AcqRel) + 1;
+        kv.lsn = event_lsn;
         let (collection_id, overflow_collection) = match state.intern_id(collection) {
             Ok(id) => (id, None),
             Err(s) => (CDC_STR_OVERFLOW, Some(s)),
@@ -514,16 +514,31 @@ impl CdcBuffer {
         event_lsn
     }
 
-    /// Poll for events since a given LSN.
+    /// Poll for events since a given LSN in O(log N) via binary search over
+    /// the strictly LSN-ordered ring slices (O(1) fast path when already caught up).
     pub fn poll(&self, since_lsn: u64, max_count: usize) -> Vec<ChangeEvent> {
+        if max_count == 0 {
+            return Vec::new();
+        }
         let state = self.state.lock();
-        state
-            .events
-            .iter()
-            .filter(|e| e.lsn > since_lsn)
-            .take(max_count)
-            .map(|e| e.to_public(&state))
-            .collect()
+        if state.events.is_empty()
+            || state.events.back().is_some_and(|last| last.lsn <= since_lsn)
+        {
+            return Vec::new();
+        }
+        let (front, back) = state.events.as_slices();
+        let start_idx = if front.last().is_some_and(|e| e.lsn <= since_lsn) {
+            front.len() + back.partition_point(|e| e.lsn <= since_lsn)
+        } else {
+            front.partition_point(|e| e.lsn <= since_lsn)
+        };
+        let available = state.events.len().saturating_sub(start_idx);
+        let take = available.min(max_count);
+        let mut out = Vec::with_capacity(take);
+        for event in state.events.iter().skip(start_idx).take(take) {
+            out.push(event.to_public(&state));
+        }
+        out
     }
 
     /// Get the current (latest) LSN.
@@ -741,5 +756,58 @@ mod tests {
         let decoded = ChangeRecord::decode(legacy).expect("decode legacy record");
         assert_eq!(decoded.term, crate::replication::DEFAULT_REPLICATION_TERM);
         assert_eq!(decoded.lsn, 9);
+    }
+
+    #[test]
+    fn test_cdc_poll_binary_search_wrapped_ring_and_concurrent_monotonicity() {
+        use std::sync::Arc;
+        use std::thread;
+
+        // Exercise ring wrap-around (`front` + `back` slices non-empty) across 25,000 events.
+        let buf = Arc::new(CdcBuffer::new(4096));
+        for batch in 0..500u64 {
+            let ids = (0usize..50).map(|j| batch * 50 + j as u64);
+            buf.emit_batch_same_collection(ChangeOperation::Insert, "metrics", "table", ids);
+        }
+        assert_eq!(buf.current_lsn(), 25_000);
+        // Caught-up O(1) fast path
+        assert!(buf.poll(25_000, 100).is_empty());
+        // Tail slice lookup
+        let tail = buf.poll(24_995, 100);
+        assert_eq!(
+            tail.iter().map(|e| e.lsn).collect::<Vec<_>>(),
+            vec![24_996, 24_997, 24_998, 24_999, 25_000]
+        );
+        // Full retained window from older cursor (crossing ring wrap boundary)
+        let oldest = buf.oldest_lsn().expect("oldest");
+        assert_eq!(oldest, 25_000 - 4096 + 1);
+        let head = buf.poll(oldest - 1, 10);
+        assert_eq!(head.len(), 10);
+        assert_eq!(head[0].lsn, oldest);
+        assert_eq!(head[9].lsn, oldest + 9);
+
+        // Concurrent multi-thread writers must preserve strict ascending LSN order in ring.
+        let conc = Arc::new(CdcBuffer::new(10_000));
+        let mut handles = Vec::new();
+        for t in 0..8u64 {
+            let b = Arc::clone(&conc);
+            handles.push(thread::spawn(move || {
+                for i in 0..200u64 {
+                    b.emit(ChangeOperation::Insert, "t", t * 1000 + i, "table");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("join emitter");
+        }
+        let all = conc.poll(0, 10_000);
+        assert_eq!(all.len(), 1600);
+        for win in all.windows(2) {
+            assert_eq!(
+                win[0].lsn + 1,
+                win[1].lsn,
+                "ring buffer must stay strictly LSN-ordered under concurrent emitters"
+            );
+        }
     }
 }
