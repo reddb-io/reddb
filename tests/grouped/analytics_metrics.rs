@@ -4,7 +4,7 @@
 //! original test files in `tests/` and include them here so test names
 //! remain scoped by their source file while link count stays small.
 
-#![allow(dead_code, unexpected_cfgs)]
+#![allow(unexpected_cfgs)]
 
 #[path = "../support/mod.rs"]
 mod support;

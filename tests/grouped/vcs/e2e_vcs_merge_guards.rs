@@ -2,7 +2,6 @@
 //! divergent branches, model-specific behavior and recovery.
 
 #[path = "../../support/prometheus.rs"]
-#[allow(dead_code)]
 mod prometheus;
 
 use reddb::application::{

@@ -22,7 +22,6 @@ async fn connect_uds(uds_path: String) -> Result<UnixStream, ConnectError> {
 // Dummy type that will allow us to compile and match trait bounds
 // but is never used.
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
 type UnixStream = tokio::io::DuplexStream;
 
 #[cfg(target_os = "windows")]

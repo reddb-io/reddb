@@ -157,7 +157,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
     /// Attach the runtime-shared Prometheus counters. Called by the
     /// production wiring (slice 12 of issue #527); lifecycle unit
     /// tests omit it.
-    #[allow(dead_code)]
     pub(crate) fn with_telemetry(mut self, telemetry: Arc<QueueTelemetryCounters>) -> Self {
         self.telemetry = Some(telemetry);
         self

@@ -1,6 +1,5 @@
 //! Atomic TxCommitBatch WAL recovery for explicit table transactions.
 
-#[allow(dead_code)]
 mod support;
 
 use std::path::{Path, PathBuf};

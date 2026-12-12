@@ -175,9 +175,7 @@ pub(crate) struct RowStream {
     /// Total rows emitted so far.
     row_count: u64,
     /// Largest number of records ever resident in a single in-flight chunk.
-    /// Observability surface for the bounded-memory tests; the value is
-    /// written on the hot path but only read under `cfg(test)`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     peak_buffered: usize,
     /// Set once the source drains or errors.
     terminal: Option<StreamTerminal>,
@@ -205,6 +203,7 @@ impl RowStream {
             high_water_mark: high_water_mark.max(1),
             source,
             row_count: 0,
+            #[cfg(test)]
             peak_buffered: 0,
             terminal: None,
             arena: None,
@@ -231,6 +230,7 @@ impl RowStream {
             high_water_mark: high_water_mark.max(1),
             source: Box::new(records.into_iter().map(Ok)),
             row_count: 0,
+            #[cfg(test)]
             peak_buffered: 0,
             terminal: None,
             arena: None,
@@ -294,7 +294,10 @@ impl RowStream {
                 }
             }
         }
-        self.peak_buffered = self.peak_buffered.max(records.len());
+        #[cfg(test)]
+        {
+            self.peak_buffered = self.peak_buffered.max(records.len());
+        }
         self.row_count += records.len() as u64;
         if records.is_empty() {
             // Either we errored with nothing buffered, or the source was

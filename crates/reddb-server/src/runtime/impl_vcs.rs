@@ -2039,7 +2039,3 @@ fn coalesce_modifications(
     });
     out
 }
-
-// Unused-import guards for stubs that reference types via `_`.
-#[allow(dead_code)]
-fn _touch_types(_: BTreeSet<()>) {}

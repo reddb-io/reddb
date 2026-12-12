@@ -1,22 +1,18 @@
 //! Test-only OPFS fixture; never linked into the application WASM artifact.
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
 #[path = "../../reddb-engine/tests/support/aggregation.rs"]
 mod aggregation;
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
 #[path = "../../reddb-engine/tests/support/record_projection.rs"]
 mod record_projection;
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
 #[path = "../../reddb-engine/tests/support/record_ordering.rs"]
 mod record_ordering;
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
 #[path = "../../reddb-engine/tests/support/record_filters.rs"]
 mod record_filters;
 
@@ -35,12 +31,10 @@ pub fn run_record_filter_fixture(
 }
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
 #[path = "../../reddb-engine/tests/support/catalog.rs"]
 mod catalog;
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
 #[path = "../../reddb-engine/tests/support/enforcement.rs"]
 mod enforcement;
 
@@ -116,7 +110,6 @@ pub fn run_btree_fixture(
 }
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
 #[path = "../../reddb-engine/tests/support/record_corpus.rs"]
 mod record_corpus;
 

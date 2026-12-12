@@ -6,7 +6,6 @@
 //! a trait so subsequent slices (#88, #89, #90) plug in their own
 //! parsers without touching the harness internals.
 
-#![allow(dead_code)]
 
 use std::fmt::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};

@@ -77,7 +77,6 @@
 //! a tiny inline copy of the generator lives in the test module
 //! because src cannot depend on the test crate's support tree.
 
-#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::fmt;

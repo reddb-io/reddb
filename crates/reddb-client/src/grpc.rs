@@ -50,15 +50,6 @@ pub struct GrpcClient {
     /// Serializes endpoint dialing and topology publication. No synchronous
     /// topology lock is held while a new endpoint is being connected.
     topology_update: AsyncMutex<()>,
-    /// Round-robin counter for replica selection. Wraps cleanly
-    /// (`Relaxed` is fine — exact ordering doesn't matter; spreading
-    /// load across replicas does).
-    ///
-    /// Retained as a fallback for the all-equal-weight cold-start
-    /// path; the primary selection logic now lives in
-    /// [`crate::router::HealthAwareRouter`].
-    #[allow(dead_code)]
-    next_replica: AtomicUsize,
     /// `?route=primary` opt-out. When true, every operation hits the
     /// primary regardless of method type.
     force_primary: bool,
@@ -249,7 +240,6 @@ impl GrpcClient {
             }),
             seed_endpoint,
             topology_update: AsyncMutex::new(()),
-            next_replica: AtomicUsize::new(0),
             force_primary: true,
             pool_size,
             router,
@@ -300,7 +290,6 @@ impl GrpcClient {
             }),
             seed_endpoint,
             topology_update: AsyncMutex::new(()),
-            next_replica: AtomicUsize::new(0),
             force_primary,
             pool_size,
             router,

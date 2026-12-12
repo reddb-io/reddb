@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 #[path = "grouped/mvcc_transactions/docs_transaction_guarantees.rs"]
 mod docs_transaction_guarantees;
 

@@ -15,7 +15,6 @@
 //! types parameterise on this crate's `ConnStringLimits` rather
 //! than the SQL parser's `ParserLimits`.
 
-#![allow(dead_code)]
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 

@@ -25,7 +25,6 @@
 //!    (and the replica fetcher) see the boundary explicitly instead
 //!    of having to infer it from a flurry of inserts.
 
-#[allow(dead_code)]
 mod support;
 
 use std::sync::Arc;

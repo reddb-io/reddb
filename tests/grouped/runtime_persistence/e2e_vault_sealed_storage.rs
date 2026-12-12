@@ -1,5 +1,4 @@
 #[path = "../../support/mod.rs"]
-#[allow(dead_code)]
 mod support;
 
 use reddb::runtime::RuntimeQueryResult;

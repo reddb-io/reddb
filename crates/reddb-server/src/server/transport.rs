@@ -279,7 +279,6 @@ impl HttpResponse {
     /// the only callers that can reach this method are ones who
     /// routed through `HeaderEscapeGuard::header_value`. There is no
     /// raw-string overload by design (#176 / ADR 0010).
-    #[allow(dead_code)]
     pub(crate) fn with_header(mut self, name: &'static str, value: http::HeaderValue) -> Self {
         self.extra_headers.push((name, value));
         self
