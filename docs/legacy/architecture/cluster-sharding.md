@@ -1,37 +1,47 @@
 # Cluster Sharding
 
-This page documents RedDB's cluster sharding contract as it exists in the
-cluster control-plane code today. It is intentionally narrower than a production
-claim: the Docker and Helm `cluster` profiles provide stable pod identity,
-discovery, and `REDDB_STORAGE_PRESET=cluster`, while the full distributed
-runtime that wires this model into every request path is still maturing.
+This page documents RedDB's live multi-writer cluster sharding contract as
+shipped in `crates/reddb-server/src/cluster/` and wired into `RedDBRuntime`,
+HTTP, RedWire, and `RedDbSupervisor` gRPC.
 
 The implementation lives under `crates/reddb-server/src/cluster/`, especially:
 
+- `live_coordinator.rs` for live multi-writer request interception, 16-bit
+  node-prefixed `EntityId` isolation, any-node forwarding, binary bulk
+  routing, coalesced `RDCB` binary+zstd hot-mirror shipping, bounded
+  scatter-gather & two-phase partial-state aggregations, online `join`/split/
+  rebalance (`BackfillRange`), automatic unowned-range eviction, automatic
+  RF=3 self-healing (`reconcile_cluster_health`), and range-level backup/restore.
 - `ownership.rs` for collection range ownership, epochs, catalog versions, and
   the per-range public write gate.
-- `slot.rs` for the hash-slot primitive: the fixed slot count, the
-  `shard_key -> hash -> slot` function, and the slot-to-range-key encoding.
-- `routing.rs` for any-node routing, forwarding, and redirect hints.
-- `cross_range.rs` for first-cut cross-range transaction and read behavior.
-- `placement.rs` and `move_range.rs` for planning rebalancing, hotspot relief,
-  range split, copy, catch-up, and cutover.
+- `slot.rs` for the hash-slot primitive: the fixed 16,384-slot map, the
+  `shard_key -> BLAKE3 -> slot` function, and the slot-to-range-key encoding.
+- `routing.rs` for any-node routing, forwarding, and `MOVED` redirect hints.
+- `cross_range.rs` for cross-range transaction guardrails and read fanout
+  contracts.
+- `placement.rs`, `move_range.rs`, and `hot_mirror_failover.rs` for rebalance
+  planning, range splits, and zero-RPO hot-mirror failover.
+- `erasure.rs` and `archive_recovery.rs` for cold-tier `GF(2^8)` systematic
+  Cauchy Reed-Solomon `k+m` erasure coding and checksum/watermark-verified
+  `ArchivedRangeReplica` disaster recovery.
 
 ## Current Status
 
 | Capability | Status |
 |---|---|
-| Range ownership catalog | Landed as a pure control-plane model |
-| Hash and ordered collection sharding modes | Landed in the catalog model |
-| Fixed hash-slot primitive (16,384 slots) | Landed in `slot.rs` |
-| Any-node routing decisions | Landed as pure routing decisions |
-| Public write fencing by owner epoch | Landed in the catalog model |
-| Cross-range write transaction guardrails | Landed as pure planning decisions |
-| Explicit, budgeted best-effort read fanout plan | Landed as pure planning decisions |
-| Consistent cross-range read watermark contract | Landed as pure planning decisions |
-| Weighted placement and hotspot-aware rebalance plan | Landed as pure planning decisions |
-| Full transport/storage integration for cluster mode | In progress |
-| Distributed SQL planner and merge executor | Roadmap |
+| Range ownership catalog replicated via `FileControlPlaneLog` | **Shipped** (`ownership.rs`, `live_coordinator.rs`, `supervisor.rs`) |
+| Hash and ordered collection sharding modes (`PARTITION BY HASH (...)`) | **Shipped** (`Hash` live default; `Ordered` catalog mode supported) |
+| Fixed hash-slot primitive (16,384 slots) wired on read/write/bulk paths | **Shipped** (`slot.rs`, `live_coordinator.rs`) |
+| Any-node point routing, binary bulk forwarding & `MOVED` redirects | **Shipped** (`ForwardQuery`, `ForwardBulkInsert`, HTTP `421`, RedWire `0x31`) |
+| Public write fencing by `(range_id, term, ownership_epoch)` | **Shipped** (`LogicalChangeApplier::apply_fenced`) |
+| Coalesced binary + zstd (`RDCB`) RF=3 hot-mirror replication | **Shipped** (`ReplicateRangeBatch`, `change_record.rs`) |
+| Automatic per-range hot-mirror failover, RF=3 self-healing & crash-rejoin catch-up | **Shipped** (`hot_mirror_failover.rs`, `BackfillRange`, `reconcile_cluster_health`) |
+| Elastic `POST /cluster/join` (`auto_rebalance` default), split & unowned eviction | **Shipped** (`admin_ops.route.rs`, `live_coordinator.rs`) |
+| 2D Space×Time Hypertable sharding (`PARTITION BY HASH` + local time chunks) | **Shipped** (`live_coordinator.rs`) |
+| Bounded scatter-gather reads & two-phase partial-state metrics aggregations | **Shipped** (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `ORDER BY`, `OFFSET`, `LIMIT`) |
+| Cold-tier Reed-Solomon `k+m` `ArchiveReplica` & physical range backup/restore | **Shipped** (`erasure.rs`, `archive_recovery.rs`, `/cluster/range/backup`, `/cluster/range/restore`) |
+| Cross-range write transaction guardrail (`WriteTransactionReject::CrossRange`) | **Shipped** |
+| Dedicated `SHARD BY` SQL alias (alongside `PARTITION BY HASH (...)`) | Planned ergonomic syntax sugar |
 | Automatic cluster-wide result cache invalidation | Roadmap |
 
 ## Unit Of Sharding
@@ -172,13 +182,12 @@ splits and moves. The user-facing routing example reads, in full hash mode:
 tenant_id='acme' -> hash -> slot 9381 -> range [8192, 12288) -> shard group -> owner
 ```
 
-This slot layer is shipped as a pure primitive in `slot.rs` and consumed by the
-ownership and topology models. It is not yet wired into a finished cluster
-serving path, and there is still no public `SHARD BY` DDL that lets a user
-declare the shard key — see [Not Yet Promised](#not-yet-promised). The full
-slot-map and cross-shard contract is specified in
-[ADR 0055](../../../.red/adr/0055-cluster-slot-map-and-cross-shard-operations.md)
-(status: proposed).
+This slot layer is shipped in `slot.rs` and wired live into
+`LiveClusterCoordinator` for tables (`PARTITION BY HASH (<col>)`), 2D Space×Time
+Hypertables (`CREATE HYPERTABLE ... TIME_COLUMN <ts> CHUNK_INTERVAL '...'
+PARTITION BY HASH (<space_col>)`), KV, and binary bulk ingestion. A dedicated
+`SHARD BY` SQL syntax alias remains planned ergonomic sugar; see
+[ADR 0055](../../../.red/adr/0055-cluster-slot-map-and-cross-shard-operations.md).
 
 ## Who Chooses The Mode
 
@@ -259,7 +268,7 @@ The current contract is deliberately conservative.
 | Write transaction touching multiple writers | Rejected as unsupported; there is no hidden two-phase commit |
 | Best-effort multi-key read | Requires explicit fanout when it crosses owners, enforces owner/range/target budgets, and is not a global snapshot |
 | Consistent multi-key read | Requires a global safe watermark covering every touched range |
-| Distributed SQL plan, shard execution, and merge | Roadmap |
+| Distributed two-phase metrics aggregations (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `ORDER BY`, `OFFSET`, `LIMIT`) | Shipped via per-owner partial-state merge with zero RF=3 double-counting |
 
 This means cross-writer ACID is not part of the current cluster contract. If an
 application needs a business workflow that spans writers, the first expected
@@ -335,13 +344,13 @@ The cluster sharding model is designed around these properties:
 
 ## Not Yet Promised
 
-Do not claim these as production behavior until the runtime work lands:
+Do not claim these as shipped production behavior until dedicated work lands:
 
-- A public `SHARD BY` DDL surface for declaring the shard key. The hash-slot and
-  ownership primitives exist, but parsing/wiring `SHARD BY` is not implemented.
-- Full multi-writer serving in the container/Helm `cluster` profile.
-- Distributed SQL planning with shard-local subplans and coordinator merge.
+- A dedicated `SHARD BY` SQL alias (use `PARTITION BY HASH (<col>)` today).
+- Automated age/size policy scheduling for cold-tier Reed-Solomon archival
+  (operator/API triggers via `POST /cluster/range/backup` and
+  `POST /cluster/range/restore` are shipped today).
 - Automatic cluster-wide result cache invalidation.
-- Transparent ACID transactions across multiple range owners.
-- Global secondary indexes or cross-shard uniqueness without compensating
-  writes.
+- Transparent ACID transactions (2PC) across multiple range owners.
+- Cross-shard SQL `JOIN`s or global secondary indexes / global cross-shard
+  uniqueness constraints without compensating writes.

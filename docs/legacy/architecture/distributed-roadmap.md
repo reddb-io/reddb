@@ -1,130 +1,137 @@
-# Distributed Roadmap
+# Distributed Architecture & Roadmap
 
-RedDB today is single-node or primary-replica at runtime, with
-WAL-based replication + quorum semantics. Distributed query,
-automatic failover, and productive cluster sharding are on the
-roadmap; this page is the honest state-of-the-art and what we're
-building toward.
+RedDB ships **single-node**, **primary-replica HA**, and **multi-writer sharded
+cluster** runtimes. This page documents the verified state of the distributed
+engine in production code today and the explicit scope that remains on the
+roadmap.
 
-## What exists today
+## What ships today
 
-* **WAL replication** — primary writes to WAL; replicas pull and
-  apply. Async by default, sync via quorum policy. See
-  `src/replication/primary.rs`, `replica.rs`, `quorum.rs`.
-* **Quorum policies** — `Async`, `Sync { min_replicas }`,
-  `Regions { required }`. Wired through the commit path.
-* **Cluster sharding control plane** — a range ownership catalog, hash/ordered
-  collection sharding modes, owner epochs, stale-version rejection, any-node
-  routing decisions, and cross-range guardrails. See
-  [Cluster Sharding](./cluster-sharding.md).
-* **Fixed hash-slot primitive** — `slot.rs` ships the production 16,384-slot
-  map and the stable `shard_key -> hash -> slot -> range-key` function, so
-  hash-mode ranges are slot spans rather than `hash(key) % node_count`. The
-  primitive is consumed by the ownership/topology models but not yet wired into
-  a serving path, and there is no public `SHARD BY` DDL yet.
-* **Serialisable batches** — the `ColumnBatch` format introduced in
-  B1 is explicitly laid out so a future network layer can ship
-  batches between nodes without re-serialising.
-* **Cluster control-plane model** — ADR 0037 defines versioned
-  shard/range ownership, ADR 0045 defines range-oriented cluster file
-  layout, and ADR 0052 defines control-plane consensus boundaries.
-* **Pure cluster decision layers** — `crates/reddb-server/src/cluster/`
-  contains pure ownership, topology, routing, placement, move-range,
-  and cross-range planning models. These are not yet wired into the
-  production query/write runtime.
+* **Primary-replica WAL replication & quorum policies** — primary writes to WAL;
+  replicas stream and apply with `CommitPolicy::Local`, `Quorum`, `AckN`,
+  `RemoteWal`, and `All`, plus automatic Raft-equivalent Supervisor failover and
+  standalone Witness voting nodes (`--role witness`, ADR 0030 / ADR 0052). See
+  `crates/reddb-server/src/replication/supervisor.rs` and `logical.rs`.
+* **Durable control-plane consensus log** — `SupervisorNode` persists
+  `FileLastVoteStore`, `FileTermStore`, `FileWatermarkStore`, and
+  `FileControlPlaneLog` (`MembershipChange`, `OwnershipTransition`,
+  `LeaderConfiguration`) replicated across voting quorum over `RedDbSupervisor`
+  gRPC without ever putting user data in the consensus log (ADR 0052).
+* **Live multi-writer sharded cluster (`LiveClusterCoordinator`)** —
+  `crates/reddb-server/src/cluster/live_coordinator.rs` mounts the 16,384-slot
+  BLAKE3 hash-slot ownership catalog (`ShardOwnershipCatalog`) directly onto
+  `RedDBRuntime`, HTTP, RedWire, and gRPC:
+  * **16-bit node-prefixed `EntityId`s** prevent ID collisions across concurrent
+    multi-writer nodes.
+  * **Any-node routing** forwards safe single-key reads, writes, and binary bulk
+    inserts over pooled HTTP/2 channels (`ForwardQuery` / `ForwardBulkInsert`)
+    or emits typed `MOVED` redirects (`421` + `X-RedDB-Moved` / RedWire `0x31`)
+    under `RoutingPolicy::redirect_only()`.
+  * **Owner-side epoch fencing & hot-mirror replication** — every range write is
+    fenced by `RangeAuthority` `(range_id, term, ownership_epoch)` inside
+    `LogicalChangeApplier::apply_fenced` and shipped to `RF-1` hot mirrors via
+    coalesced compact binary + opportunistic zstd (`RDCB`) `ReplicateRangeBatch`
+    frames.
+  * **2D Space×Time Hypertable sharding** — `CREATE HYPERTABLE ... TIME_COLUMN
+    ts CHUNK_INTERVAL '1h' PARTITION BY HASH (space_col)` shards horizontally by
+    space key across cluster writers while preserving local event-time chunk
+    pruning on every node.
+  * **Bounded scatter-gather reads & two-phase partial-state aggregations** —
+    executes `COUNT(*)`, `COUNT(col)`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`,
+    `ORDER BY`, `OFFSET`, and `LIMIT` across participating range owners with
+    zero RF=3 mirror double-counting.
+  * **Online elastic scaling, unowned eviction & automatic self-healing** —
+    one-call `POST /cluster/join` (`auto_rebalance` enabled by default for data
+    nodes), `POST /cluster/split`, and `POST /cluster/rebalance` move ranges
+    online via fenced binary `BackfillRange` snapshots; nodes leaving a range's
+    replica set evict unowned rows asynchronously; the Supervisor leader's
+    background `reconcile_cluster_health` loop automatically repairs
+    under-replicated ranges and catches up restarted/lagging hot mirrors with
+    zero deleted-row resurrection.
+  * **Cold-tier Reed-Solomon `k+m` erasure coding & physical range
+    backup/restore** — pure-Rust `GF(2^8)` systematic Cauchy Reed-Solomon
+    (`crates/reddb-server/src/cluster/erasure.rs`) plus live `ArchivedRangeReplica`
+    recovery (`archive_recovery.rs`), `StoreArchiveShard` / `FetchArchiveShard` /
+    `DeleteArchiveShard` / `ExportRangeArchive` RPCs, and
+    `POST /cluster/range/backup` + `POST /cluster/range/restore` cut cold
+    storage overhead from `3.0x` (RF=3) to `1.5x` (`2+1` / `4+2`) while
+    surviving up to `m` simultaneous node losses or silent on-disk bit-rot
+    (detected via per-shard CRC32) and enabling isolated single-range repair.
 
-## What's missing
+## Capability status matrix
 
 | Capability | Status |
 |------------|--------|
-| Sharding model | Proposed in ADR 0055: shard key -> hash -> slot -> shard group -> owner |
-| Partition routing across nodes | Pure catalog/routing model exists; runtime integration missing |
-| Distributed query execution | Pure cross-range read/write planning exists; executor/coordinator missing |
-| Automatic failover | Control-plane consensus boundary accepted in ADR 0052; runtime log/leader integration missing |
-| Cross-region replication | Async log-shipping works; needs tooling |
-| Control-plane catalog consensus | Designed; durable replicated control-plane log missing |
+| Fixed 16,384 hash-slot map & ownership catalog (ADR 0037 / ADR 0055) | **Shipped** (`slot.rs`, `ownership.rs`, `live_coordinator.rs`) |
+| Durable Raft-equivalent control-plane consensus & Witness nodes (ADR 0052) | **Shipped** (`supervisor.rs`, `FileControlPlaneLog`) |
+| Any-node point routing, binary bulk forwarding & `MOVED` redirects | **Shipped** (`ForwardQuery`, `ForwardBulkInsert`, `ClusterClient`, `ClusterRedWireClient`) |
+| Per-range RF=3 hot-mirror replication (`RDCB` binary+zstd) & automatic failover | **Shipped** (`ReplicateRangeBatch`, `hot_mirror_failover.rs`) |
+| Distributed scatter-gather reads & two-phase partial-state metrics aggregations | **Shipped** (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `ORDER BY`, `OFFSET`, `LIMIT`) |
+| Online `join` + `auto_rebalance`, range split, unowned-row eviction & self-healing | **Shipped** (`BackfillRange`, `reconcile_cluster_health`) |
+| Cold-tier Reed-Solomon `k+m` erasure archives & isolated range backup/restore | **Shipped** (`erasure.rs`, `archive_recovery.rs`, `/cluster/range/backup`, `/cluster/range/restore`) |
+| Cross-range write transaction guardrail (`WriteTransactionReject::CrossRange`) | **Shipped** (explicitly rejected; no hidden 2PC) |
+| Dedicated `SHARD BY` SQL alias (alongside `PARTITION BY HASH (...)`) | Planned ergonomic syntax sugar |
+| Per-range mutable hot-tier `.rdb` files (ADR 0045 hot-tier split) | Roadmap (today hot-tier shares one `.rdb` per node; cold shards are per-range directories) |
+| Automated age/size-triggered cold-tier erasure sealing & object-storage offload | Roadmap (manual/API trigger shipped today) |
+| Automatic cluster-wide result cache invalidation | Roadmap |
+| Cross-region async cluster replication tooling | Roadmap |
 
-## Target architecture
+## Architecture
 
 ```
-              ┌──────────────────────────────┐
-              │       Coordinator node       │
-              │ planner + slot/range router  │
-              └──────────────┬───────────────┘
-                             │
-                 cluster slot map / catalog
-                             │
-      ┌──────────────────────┼──────────────────────┐
-      ▼                      ▼                      ▼
-┌──────────────┐       ┌──────────────┐       ┌──────────────┐
-│ Shard group A│       │ Shard group B│       │ Shard group C│
-│ owner + reps │       │ owner + reps │       │ owner + reps │
-└──────────────┘       └──────────────┘       └──────────────┘
+              ┌─────────────────────────────────────┐
+              │    Any Cluster Data Node / Router   │
+              │  planner + 16,384-slot catalog map  │
+              └──────────────────┬──────────────────┘
+                                 │
+          Supervisor Control Plane (FileControlPlaneLog)
+         membership · ownership epochs · archive manifests
+                                 │
+      ┌──────────────────────────┼──────────────────────────┐
+      ▼                          ▼                          ▼
+┌────────────────┐       ┌────────────────┐       ┌────────────────┐
+│  Shard Group A │       │  Shard Group B │       │  Shard Group C │
+│  owner + RF-1  │       │  owner + RF-1  │       │  owner + RF-1  │
+│  hot mirrors   │       │  hot mirrors   │       │  hot mirrors   │
+│  + RS cold dir │       │  + RS cold dir │       │  + RS cold dir │
+└────────────────┘       └────────────────┘       └────────────────┘
 ```
 
-User-facing sharding and internal placement are intentionally separate:
+User-facing sharding and internal placement remain strictly separated:
 
 | Layer | Who chooses it | Example |
 |-------|----------------|---------|
-| Logical shard key | User DDL or explicit collection-kind default | `SHARD BY tenant_id`, primary key, document id |
-| Shard key mode | RedDB default, with advanced opt-in modes later | Hash by default; ordered only when locality/scans justify it |
-| Hash slot / range span | RedDB control plane | slot `9381` in range `[8192, 12288)` |
-| Shard group / owner node | RedDB control plane | shard group B, current owner `node-b` |
-
-For the normal hash path, a user writes `SHARD BY tenant_id`; RedDB maps each
-`tenant_id` to a stable hash slot, groups contiguous slots into catalog ranges,
-and moves or splits those ranges as the cluster rebalances. The user does not
-pick physical ranges, and RedDB does not use `hash(key) % node_count`.
+| Logical shard key | User DDL (`PARTITION BY HASH (col)`) or collection-kind default | `PARTITION BY HASH (db_id)`, primary key, document id |
+| Shard key mode | RedDB default (`Hash`); `Ordered` catalog mode supported | Hash by default for hotspot resistance |
+| Hash slot / range span | RedDB control plane (16,384 slots) | slot `9381` in range `[8192, 12288)` |
+| Range owner & hot mirrors | RedDB Supervisor control plane | owner `node-2`, hot mirrors `["node-3", "node-1"]`, `epoch = 2` |
+| Cold archive shards | RedDB Reed-Solomon `k+m` placement | `2+1` or `4+2` shards in `archive_shards/<coll>/range_<id>/` |
 
 Query flow:
 
-1. Client sends SQL to any node (acts as coordinator).
-2. Planner extracts the shard key when possible.
-3. Hash-mode collections route `shard key -> hash -> slot -> shard
-   group -> owner`.
-4. Single-shard reads/writes execute on one shard group.
-5. Explicit bounded cross-shard reads scatter to participating shard
-   groups, collect partial results, and merge/sort/limit at the
-   coordinator.
-
-## Pre-requisites the TS/CH parity sprint lays down
-
-* **`ColumnBatch` as the wire format** — B1 already designed to be
-  zero-copy-ish: columns are contiguous buffers, schema is an
-  `Arc<Schema>` a network layer can serialise with a preamble.
-* **Projections** (B5) — pre-aggregated state lives adjacent to a
-  shard/range's data; the coordinator merges `AggregateResult`s, not raw
-  rows.
-* **Partition pruning** (B7) — tells the coordinator which shard/ranges
-  can be skipped entirely for a given predicate.
-* **Parallel aggregate with partial-state merge** (B6) — the
-  per-thread merge logic translates directly to per-shard merge.
-
-## Phasing
-
-| Phase | Content | Estimate |
-|-------|---------|----------|
-| D1 | DDL shard key surface + slot map projected from the ownership catalog | 1 sprint |
-| D2 | Single-shard router: point read/write to owner, stale-route redirect, routing cache | 1 sprint |
-| D3 | Bounded distributed scan: fan-out sub-plans, collect batches, local merge | 2 sprints |
-| D4 | Distributed aggregate: ship partial state, merge at coordinator, cache partials | 1 sprint |
-| D5 | Control-plane catalog log: durable consensus for membership and ownership transitions | 2 sprints |
-| D6 | Auto-failover: ownership lease, commit watermark check, replica promotion | 1 sprint |
-
-Total: ~1 trimester of focused work **after** the TS/CH parity
-cycle closes. No commits to a ship date — this page is honest about
-the gap so callers can plan.
+1. Client sends SQL, KV, or binary bulk traffic to any data node (or directly to
+   the owning node using a topology-aware client).
+2. Coordinator extracts the shard key when present and resolves
+   `shard key -> BLAKE3 -> slot (0..16,383) -> range -> owner`.
+3. Single-shard point reads/writes execute locally on the owner or forward over
+   pooled HTTP/2 (max 1 hop) — or return a typed `MOVED` redirect when
+   redirect-only mode is enabled.
+4. Bounded cross-shard reads scatter concurrently to participating range owners,
+   filter each leg strictly to locally owned slot spans (zero RF=3 mirror
+   double-counting), compute partial aggregate state locally when aggregating,
+   and merge/sort/offset/limit at the coordinator.
 
 ## Non-goals
 
-* Multi-leader writes — stays single-leader per shard/range. We avoid the
-  conflict-resolution tarpit.
-* Global secondary indexes — indexes stay shard-local in the first
-  cluster cut.
-* Cross-shard joins — not exposed until the planner and memory budgets
-  can enforce a safe distributed join contract.
-* ACID across shard groups — each write transaction remains
-  single-writer. Cross-shard atomicity arrives via explicit APIs or
-  saga patterns first; 2PC only if data supports it.
-* Timestamp-only sharding for logs/timeseries — use tenant/id plus a
-  bucket; timestamp-only creates hot newest ranges.
+* **Multi-leader writes on the same range** — every range stays single-writer
+  per ownership epoch to avoid conflict-resolution anomalies.
+* **Global secondary indexes** — indexes stay shard-local.
+* **Cross-shard joins** — deferred until distributed join memory/spill budgets
+  are specified and proven.
+* **Hidden 2PC ACID across shard groups** — write transactions spanning multiple
+  range owners are rejected with `WriteTransactionReject::CrossRange`; use
+  co-located shard keys or explicit application sagas.
+* **Timestamp-only sharding for high-throughput metrics/logs** — use 2D
+  Space×Time Hypertables (`PARTITION BY HASH (tenant_or_db_id)` + `TIME_COLUMN`)
+  so concurrent ingestion fans out across every cluster writer instead of
+  hot-spotting the newest time range.

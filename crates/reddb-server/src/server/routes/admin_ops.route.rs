@@ -197,6 +197,20 @@ const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
         admin_cluster_rebalance,
     ),
     RouteEntry::with_aliases(
+        "admin.cluster.range.backup",
+        RouteMethod::Post,
+        "/cluster/range/backup",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/range/backup"),
+        admin_cluster_range_backup,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.range.restore",
+        RouteMethod::Post,
+        "/cluster/range/restore",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/range/restore"),
+        admin_cluster_range_restore,
+    ),
+    RouteEntry::with_aliases(
         "admin.blob_cache.flush_namespace",
         RouteMethod::Post,
         "/admin/blob_cache/flush_namespace",
@@ -809,6 +823,189 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
             ))
         }
         Err(err) => Some(json_error(500, &err.to_string())),
+    }
+}
+
+fn admin_cluster_range_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let body: serde_json::Value = match serde_json::from_slice(req.body) {
+        Ok(v) => v,
+        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+    };
+    let collection = body
+        .get("collection")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let range_id = body
+        .get("range_id")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if collection.is_empty() || range_id == 0 {
+        return Some(json_error(
+            400,
+            "cluster range backup requires `collection` and `range_id` > 0",
+        ));
+    }
+    let archive_id = body
+        .get("archive_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let path_opt = body.get("path").and_then(serde_json::Value::as_str);
+    let mode = body
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(if path_opt.is_some() { "file" } else { "erasure" });
+
+    if mode.eq_ignore_ascii_case("file") {
+        let Some(path) = path_opt.filter(|p| !p.trim().is_empty()) else {
+            return Some(json_error(
+                400,
+                "cluster range file backup requires a non-empty `path`",
+            ));
+        };
+        return match coord.backup_range_to_file_blocking(
+            collection,
+            range_id,
+            std::path::Path::new(path),
+            archive_id,
+        ) {
+            Ok(outcome) => {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "mode": "file",
+                    "backup": outcome,
+                });
+                Some(json_response(
+                    200,
+                    crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+                ))
+            }
+            Err(err) => Some(json_error(400, &err.to_string())),
+        };
+    }
+
+    let data_shards = body
+        .get("data_shards")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(2)
+        .min(254) as u8;
+    let parity_shards = body
+        .get("parity_shards")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1)
+        .min(254) as u8;
+    match coord.seal_range_to_erasure_archive_blocking(
+        collection,
+        range_id,
+        data_shards,
+        parity_shards,
+        archive_id,
+    ) {
+        Ok(manifest) => {
+            let rf3_equivalent_bytes = manifest.compressed_bytes_len.saturating_mul(3);
+            let amplification = if manifest.compressed_bytes_len > 0 {
+                manifest.total_erasure_bytes as f64 / manifest.compressed_bytes_len as f64
+            } else {
+                0.0
+            };
+            let payload = serde_json::json!({
+                "ok": true,
+                "mode": "erasure",
+                "manifest": manifest,
+                "rf3_equivalent_bytes": rf3_equivalent_bytes,
+                "storage_amplification_ratio": amplification,
+            });
+            Some(json_response(
+                200,
+                crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+            ))
+        }
+        Err(err) => Some(json_error(400, &err.to_string())),
+    }
+}
+
+fn admin_cluster_range_restore(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let body: serde_json::Value = match serde_json::from_slice(req.body) {
+        Ok(v) => v,
+        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+    };
+    let target_node_id = body
+        .get("target_node_id")
+        .and_then(serde_json::Value::as_str);
+    let repair_all_replicas = body
+        .get("repair_all_replicas")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let promote_target_as_owner = body
+        .get("promote_target_as_owner")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let force_with_rpo_evidence = body
+        .get("force_with_rpo_evidence")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let reason = body.get("reason").and_then(serde_json::Value::as_str);
+
+    let outcome = if let Some(path) = body
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        coord.restore_range_from_file_blocking(
+            std::path::Path::new(path),
+            target_node_id,
+            repair_all_replicas,
+            promote_target_as_owner,
+            force_with_rpo_evidence,
+            reason,
+        )
+    } else if let Some(archive_id) = body
+        .get("archive_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        coord.restore_range_from_erasure_archive_blocking(
+            archive_id,
+            target_node_id,
+            repair_all_replicas,
+            promote_target_as_owner,
+            force_with_rpo_evidence,
+            reason,
+        )
+    } else {
+        return Some(json_error(
+            400,
+            "cluster range restore requires either `archive_id` (erasure archive) or `path` (physical range backup file)",
+        ));
+    };
+
+    match outcome {
+        Ok(restored) => {
+            let payload = serde_json::json!({
+                "ok": true,
+                "restore": restored,
+            });
+            Some(json_response(
+                200,
+                crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+            ))
+        }
+        Err(err) => Some(json_error(400, &err.to_string())),
     }
 }
 

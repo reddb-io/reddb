@@ -196,3 +196,28 @@ event with the operation, status, request byte count, and error. Return a short
 explanation to the client and keep sample bodies and labels out of the log
 event. A raw log hypertable can use the same partition lifecycle to retain and
 query those events.
+
+## Cluster 2D Space×Time Sharding & Cold-Tier Erasure Archival
+
+In multi-writer sharded clusters (`LiveClusterCoordinator`), hypertables avoid
+timestamp-only write hotspots by combining horizontal hash sharding on the space
+dimension (`CREATE HYPERTABLE ... TIME_COLUMN <ts> CHUNK_INTERVAL '...'
+PARTITION BY HASH (<space_col>)`) with local event-time chunking and pruning on
+every owning node:
+
+- **Multi-writer ingestion:** concurrent telemetry batches fan out across all
+  cluster range owners by hashing the space key (e.g. `tenant_id` or `db_id`)
+  into the 16,384-slot map, replicating per-range deltas to `RF-1` hot mirrors
+  via coalesced binary + zstd (`RDCB`) batches.
+- **Distributed metrics aggregations:** `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`,
+  `GROUP BY`, `ORDER BY`, `OFFSET`, and `LIMIT` execute as two-phase
+  partial-state queries across range owners (applying local time-chunk pruning
+  on each node and merging exact partial states at the coordinator with zero
+  RF=3 double-counting).
+- **Cold-tier Reed-Solomon `k+m` archival:** immutable sealed ranges can be
+  archived into `GF(2^8)` systematic Cauchy Reed-Solomon shards (`2+1`, `4+2`,
+  etc.) via `POST /cluster/range/backup` (`crates/reddb-server/src/cluster/erasure.rs`),
+  cutting cold storage amplification from `3.0x` (RF=3) to `1.5x` while
+  surviving up to `m` simultaneous node losses or silent on-disk shard bit-rot
+  (detected via per-shard CRC32) and restoring via `ArchivedRangeReplica`
+  (`POST /cluster/range/restore`).

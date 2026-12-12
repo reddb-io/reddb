@@ -23,8 +23,11 @@ use reddb_file::{
 };
 use reddb_grpc_proto::supervisor::red_db_supervisor_client::RedDbSupervisorClient;
 use reddb_grpc_proto::supervisor::{
-    ClusterBackfillRangeReply, ClusterBackfillRangeRequest, ClusterBulkForwardReply,
-    ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest, ClusterForwardReply,
+    ClusterArchiveShardDeleteReply, ClusterArchiveShardDeleteRequest,
+    ClusterArchiveShardFetchReply, ClusterArchiveShardFetchRequest, ClusterArchiveShardStoreReply,
+    ClusterArchiveShardStoreRequest, ClusterBackfillRangeReply, ClusterBackfillRangeRequest,
+    ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
+    ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest, ClusterForwardReply,
     ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterTopologyReply,
     ClusterTopologyRequest, SupervisorControlPlaneEntry, SupervisorControlPlaneProposal,
     SupervisorControlPlaneReply, SupervisorHeartbeatReply, SupervisorHeartbeatRequest,
@@ -729,32 +732,81 @@ impl SupervisorNode {
             kind: u32::from(kind.as_u8()),
             payload,
         };
-        if self.is_control_leader() {
-            return Ok(self.handle_propose_control_plane_entry(proposal).await);
-        }
         let timeout = Duration::from_millis(3_000);
-        let mut target_addr = self.leader_addr().unwrap_or_default();
-        if target_addr.is_empty() {
-            // Try any remote data peer if leader_addr isn't learned yet.
-            target_addr = self
-                .remote_peers()
-                .into_iter()
-                .find(|p| matches!(p.kind, MemberKind::Data))
-                .map(|p| p.addr)
-                .unwrap_or_default();
+        let mut last_reply: Option<SupervisorControlPlaneReply> = None;
+        let mut last_err: Option<String> = None;
+        let mut hint_addr = String::new();
+
+        for attempt in 0..5usize {
+            if self.is_control_leader() {
+                let reply = self.handle_propose_control_plane_entry(proposal.clone()).await;
+                if reply.committed {
+                    return Ok(reply);
+                }
+                let is_not_leader = reply.error.contains("not leader");
+                if !reply.leader_addr.is_empty() && reply.leader_addr != self.config.advertise_addr {
+                    hint_addr = reply.leader_addr.clone();
+                }
+                last_reply = Some(reply);
+                if !is_not_leader {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                continue;
+            }
+
+            let mut target_addr = if !hint_addr.is_empty() {
+                std::mem::take(&mut hint_addr)
+            } else {
+                self.leader_addr().unwrap_or_default()
+            };
+            if target_addr.is_empty() || target_addr == self.config.advertise_addr {
+                let data_peers: Vec<String> = self
+                    .remote_peers()
+                    .into_iter()
+                    .filter(|p| matches!(p.kind, MemberKind::Data))
+                    .map(|p| p.addr)
+                    .collect();
+                if !data_peers.is_empty() {
+                    target_addr = data_peers[attempt % data_peers.len()].clone();
+                }
+            }
+            if target_addr.is_empty() {
+                last_err = Some("no supervisor leader reachable".into());
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                continue;
+            }
+
+            match self
+                .send_propose_control_plane_rpc(&target_addr, proposal.clone(), timeout)
+                .await
+            {
+                Ok(reply) => {
+                    if reply.committed {
+                        return Ok(reply);
+                    }
+                    let is_not_leader = reply.error.contains("not leader");
+                    if !reply.leader_addr.is_empty() && reply.leader_addr != target_addr {
+                        hint_addr = reply.leader_addr.clone();
+                    }
+                    last_reply = Some(reply);
+                    if !is_not_leader && hint_addr.is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+            }
         }
-        if target_addr.is_empty() {
-            return Err("no supervisor leader reachable".into());
+
+        if let Some(reply) = last_reply {
+            Ok(reply)
+        } else {
+            Err(last_err.unwrap_or_else(|| "no supervisor leader reachable".into()))
         }
-        let reply = self
-            .send_propose_control_plane_rpc(&target_addr, proposal.clone(), timeout)
-            .await?;
-        if !reply.committed && !reply.leader_addr.is_empty() && reply.leader_addr != target_addr {
-            return self
-                .send_propose_control_plane_rpc(&reply.leader_addr, proposal, timeout)
-                .await;
-        }
-        Ok(reply)
     }
 
     pub fn current_term(&self) -> u64 {
@@ -846,6 +898,7 @@ impl SupervisorNode {
                 let _ = runtime
                     .adopt_replication_term(new_term)
                     .map_err(|err| err.to_string())?;
+                self.tracker.lock().last_leader_contact = Instant::now();
                 Ok(())
             }
             SupervisorProfileInner::Witness { .. } => {
@@ -978,6 +1031,32 @@ impl SupervisorNode {
         // Raft §5.4.1 log up-to-date check: a data voter never grants its vote
         // to a candidate whose log is behind its own applied/committed frontier.
         let required_lsn = watermark.max(self.local_applied_lsn());
+
+        // Active writer-lease protection (Raft §6 / lease-protected leader):
+        // an actively serving Primary holding an unexpired quorum lease MUST
+        // refuse competing votes (both dry-run pre-votes and real votes) so a
+        // simultaneous election cannot depose a live leased Primary or open a
+        // dual-Primary window. Planned `CoordinatedSwitchover` fences the lease
+        // and demotes the Primary first; a partitioned Primary self-fences once
+        // its lease expires and immediately resumes normal voting.
+        if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
+            if self.config.mode != SupervisorMode::ShardedCluster
+                && matches!(runtime.replication_role(), ReplicationRole::Primary)
+                && !runtime.write_gate().is_read_only()
+                && !self.config.peers.is_empty()
+                && self.config.self_fence_on_quorum_loss
+                && runtime.supervisor_lease_remaining_ms() > 0
+            {
+                return SupervisorVoteReply {
+                    granted: false,
+                    refusal_reason: "leader_alive".to_string(),
+                    voter_term: self.current_term(),
+                    voter_watermark: required_lsn,
+                    voted_for: String::new(),
+                    voter_id: self.config.node_id.clone(),
+                };
+            }
+        }
 
         // Raft §9.6 pre-vote leader-liveness guard: a healthy primary (holding
         // a valid lease), a follower, OR a witness that recently heard from a
@@ -2257,6 +2336,119 @@ impl SupervisorNode {
         }
     }
 
+    pub async fn send_store_archive_shard_rpc(
+        &self,
+        addr: &str,
+        req: ClusterArchiveShardStoreRequest,
+        timeout: Duration,
+    ) -> Result<ClusterArchiveShardStoreReply, String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let max_msg = crate::transport::grpc_max_message_bytes();
+        let mut client = RedDbSupervisorClient::new(channel)
+            .max_decoding_message_size(max_msg)
+            .max_encoding_message_size(max_msg);
+        match tokio::time::timeout(
+            timeout,
+            client.store_archive_shard(self.decorate_outbound(req)),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) => {
+                self.evict_peer_channel(addr);
+                Err(err.to_string())
+            }
+            Err(_) => {
+                self.evict_peer_channel(addr);
+                Err("store_archive_shard timeout".to_string())
+            }
+        }
+    }
+
+    pub async fn send_fetch_archive_shard_rpc(
+        &self,
+        addr: &str,
+        req: ClusterArchiveShardFetchRequest,
+        timeout: Duration,
+    ) -> Result<ClusterArchiveShardFetchReply, String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let max_msg = crate::transport::grpc_max_message_bytes();
+        let mut client = RedDbSupervisorClient::new(channel)
+            .max_decoding_message_size(max_msg)
+            .max_encoding_message_size(max_msg);
+        match tokio::time::timeout(
+            timeout,
+            client.fetch_archive_shard(self.decorate_outbound(req)),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) => {
+                self.evict_peer_channel(addr);
+                Err(err.to_string())
+            }
+            Err(_) => {
+                self.evict_peer_channel(addr);
+                Err("fetch_archive_shard timeout".to_string())
+            }
+        }
+    }
+
+    pub async fn send_delete_archive_shard_rpc(
+        &self,
+        addr: &str,
+        req: ClusterArchiveShardDeleteRequest,
+        timeout: Duration,
+    ) -> Result<ClusterArchiveShardDeleteReply, String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let mut client = RedDbSupervisorClient::new(channel);
+        match tokio::time::timeout(
+            timeout,
+            client.delete_archive_shard(self.decorate_outbound(req)),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) => {
+                self.evict_peer_channel(addr);
+                Err(err.to_string())
+            }
+            Err(_) => {
+                self.evict_peer_channel(addr);
+                Err("delete_archive_shard timeout".to_string())
+            }
+        }
+    }
+
+    pub async fn send_export_range_archive_rpc(
+        &self,
+        addr: &str,
+        req: ClusterExportRangeArchiveRequest,
+        timeout: Duration,
+    ) -> Result<ClusterExportRangeArchiveReply, String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let max_msg = crate::transport::grpc_max_message_bytes();
+        let mut client = RedDbSupervisorClient::new(channel)
+            .max_decoding_message_size(max_msg)
+            .max_encoding_message_size(max_msg);
+        match tokio::time::timeout(
+            timeout,
+            client.export_range_archive(self.decorate_outbound(req)),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) => {
+                self.evict_peer_channel(addr);
+                Err(err.to_string())
+            }
+            Err(_) => {
+                self.evict_peer_channel(addr);
+                Err("export_range_archive timeout".to_string())
+            }
+        }
+    }
+
     pub async fn send_get_cluster_topology_rpc(
         &self,
         addr: &str,
@@ -2702,6 +2894,51 @@ mod tests {
         assert!(!reply.granted);
         assert_eq!(reply.refusal_reason, "already_voted");
         assert_eq!(reply.voted_for, "replica-a");
+    }
+
+    #[test]
+    fn leased_primary_refuses_competing_real_vote_until_lease_expires() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_path = dir.path().join("primary.rdb");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&data_path)
+                .with_replica_loop_enabled(false)
+                .with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary runtime");
+        let cfg = SupervisorConfig::from_failover_profile(
+            "primary-a",
+            "http://127.0.0.1:5001",
+            vec![SupervisorPeer::data("replica-b", "http://127.0.0.1:5002")],
+            FailoverProfile::AGGRESSIVE,
+        );
+        let sup = SupervisorNode::new_data(runtime.clone(), cfg);
+
+        // With an active unexpired quorum lease, a competing real RequestVote
+        // MUST be refused so a simultaneous election cannot create dual-Primary.
+        runtime.renew_supervisor_lease(Instant::now() + Duration::from_secs(5));
+        let refused = sup.handle_request_vote(SupervisorVoteRequest {
+            candidate_id: "replica-b".into(),
+            term: 2,
+            last_log_lsn: 100,
+            dry_run: false,
+            candidate_addr: "http://127.0.0.1:5002".into(),
+        });
+        assert!(!refused.granted);
+        assert_eq!(refused.refusal_reason, "leader_alive");
+
+        // Once the lease expires / self-fences (e.g., partition or switchover),
+        // the node resumes normal voting cleanly.
+        runtime.fence_supervisor_lease_loss();
+        let granted = sup.handle_request_vote(SupervisorVoteRequest {
+            candidate_id: "replica-b".into(),
+            term: 2,
+            last_log_lsn: 100,
+            dry_run: false,
+            candidate_addr: "http://127.0.0.1:5002".into(),
+        });
+        assert!(granted.granted);
+        assert_eq!(granted.voted_for, "replica-b");
     }
 
     #[test]

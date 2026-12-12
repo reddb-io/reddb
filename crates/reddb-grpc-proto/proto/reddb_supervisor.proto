@@ -56,6 +56,20 @@ service RedDbSupervisor {
   // Ask a range's owner (or live hot-mirror) to stream a fenced range snapshot
   // to a joining, rebalanced, or recovering replica node.
   rpc BackfillRange(ClusterBackfillRangeRequest) returns (ClusterBackfillRangeReply);
+
+  // Store one Reed-Solomon erasure-coded cold-tier archive shard on a data node
+  // under its local `archive_shards/` directory (ADR 0045 / ADR 0086).
+  rpc StoreArchiveShard(ClusterArchiveShardStoreRequest) returns (ClusterArchiveShardStoreReply);
+
+  // Fetch one stored Reed-Solomon erasure shard by `(collection, range_id, archive_id, shard_index)`.
+  rpc FetchArchiveShard(ClusterArchiveShardFetchRequest) returns (ClusterArchiveShardFetchReply);
+
+  // Delete one stored Reed-Solomon erasure shard during archive retention/GC.
+  rpc DeleteArchiveShard(ClusterArchiveShardDeleteRequest) returns (ClusterArchiveShardDeleteReply);
+
+  // Capture a fenced, checksummed zstd-compressed binary snapshot of one range
+  // from its owner or hot mirror for physical backup or cold-tier erasure sealing.
+  rpc ExportRangeArchive(ClusterExportRangeArchiveRequest) returns (ClusterExportRangeArchiveReply);
 }
 
 message SupervisorVoteRequest {
@@ -336,4 +350,65 @@ message ClusterBackfillRangeReply {
   uint64 records_sent = 2;
   uint64 snapshot_lsn = 3;
   string error = 4;
+}
+
+message ClusterArchiveShardStoreRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  string archive_id = 3;
+  uint32 shard_index = 4;
+  bytes shard_file_bytes = 5;
+}
+
+message ClusterArchiveShardStoreReply {
+  bool ok = 1;
+  uint64 bytes_written = 2;
+  string local_path = 3;
+  string error = 4;
+}
+
+message ClusterArchiveShardFetchRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  string archive_id = 3;
+  uint32 shard_index = 4;
+}
+
+message ClusterArchiveShardFetchReply {
+  bool ok = 1;
+  bool found = 2;
+  bytes shard_file_bytes = 3;
+  string error = 4;
+}
+
+message ClusterArchiveShardDeleteRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  string archive_id = 3;
+  uint32 shard_index = 4;
+}
+
+message ClusterArchiveShardDeleteReply {
+  bool ok = 1;
+  bool deleted = 2;
+  string error = 4;
+}
+
+message ClusterExportRangeArchiveRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+}
+
+message ClusterExportRangeArchiveReply {
+  bool ok = 1;
+  uint64 records_count = 2;
+  uint64 watermark_term = 3;
+  uint64 watermark_lsn = 4;
+  uint64 ownership_epoch = 5;
+  uint32 raw_crc32 = 6;
+  uint64 raw_bytes_len = 7;
+  bytes compressed_payload = 8;
+  string shard_column = 9;
+  string ddl_sql = 10;
+  string error = 11;
 }
