@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
@@ -512,4 +514,89 @@ test("the Helm chart's appVersion is synced, not hand-maintained", () => {
     version,
     "Chart.yaml appVersion must match the workspace version, or helm pulls a tag that was never published",
   );
+});
+
+test("wait-for-npm-package tolerates npm CDN propagation lag and isolates per-attempt cache", () => {
+  const script = read("scripts/wait-for-npm-package.sh");
+  const workflow = read(".github/workflows/release.yml");
+  const verifyJob = workflowJob(workflow, "verify-published-sdk");
+
+  // Regression guard for v1.55.0 release run 48960562965 where npm CDN took
+  // slightly over 2 minutes to propagate freshly published packages and the
+  // old 12x10s (110s) budget timed out on client-bun and verify-published-sdk.
+  const defaultAttempts = Number(script.match(/WAIT_NPM_MAX_ATTEMPTS:-(\d+)/)?.[1] ?? "0");
+  assert.ok(
+    defaultAttempts >= 30,
+    `wait-for-npm-package.sh must allow >= 30 attempts (~5+ min) for npm CDN propagation, got ${defaultAttempts}`,
+  );
+  assert.match(script, /--cache "\$attempt_cache"/, "each poll must use an isolated cache dir");
+  assert.match(verifyJob, /timeout-minutes:\s*12/, "verify-published-sdk needs headroom for CDN propagation");
+  assert.match(verifyJob, /for install_attempt in 1 2 3;/, "verify-published-sdk must retry transient CDN skew on npm install");
+
+  // Behavioral test: execute the script with a fake `npm` binary in PATH.
+  // Skip only if bash is unavailable on the host.
+  const bashCheck = spawnSync("bash", ["--version"], { encoding: "utf8" });
+  if (bashCheck.status !== 0) {
+    return;
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wait-npm-test-"));
+  try {
+    const fakeBin = path.join(tmpDir, "bin");
+    fs.mkdirSync(fakeBin, { recursive: true });
+    const counterFile = path.join(tmpDir, "calls.txt");
+    const fakeNpm = path.join(fakeBin, "npm");
+    fs.writeFileSync(
+      fakeNpm,
+      [
+        "#!/usr/bin/env bash",
+        'set -euo pipefail',
+        'count=0',
+        'if [[ -f "$FAKE_NPM_COUNTER" ]]; then count="$(cat "$FAKE_NPM_COUNTER")"; fi',
+        'count=$((count + 1))',
+        'printf "%s" "$count" > "$FAKE_NPM_COUNTER"',
+        'if (( count < FAKE_NPM_READY_AT )); then',
+        '  exit 1',
+        'fi',
+        'printf "%s\\n" "$FAKE_NPM_RETURN_VERSION"',
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const envBase = {
+      ...process.env,
+      PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ""}`,
+      FAKE_NPM_COUNTER: counterFile,
+      WAIT_NPM_MAX_ATTEMPTS: "5",
+      WAIT_NPM_SLEEP_SECS: "0",
+    };
+
+    // Case 1: package appears on attempt 3 -> must succeed.
+    fs.rmSync(counterFile, { force: true });
+    const okRes = spawnSync(
+      "bash",
+      [path.join(repoRoot, "scripts/wait-for-npm-package.sh"), "1.56.0", "@reddb-io/client"],
+      {
+        encoding: "utf8",
+        env: { ...envBase, FAKE_NPM_READY_AT: "3", FAKE_NPM_RETURN_VERSION: "1.56.0" },
+      },
+    );
+    assert.equal(okRes.status, 0, `expected wait-for-npm-package.sh to succeed on attempt 3: ${okRes.stderr}`);
+    assert.equal(fs.readFileSync(counterFile, "utf8").trim(), "3");
+
+    // Case 2: registry keeps serving stale version -> must fail cleanly after max attempts.
+    fs.rmSync(counterFile, { force: true });
+    const failRes = spawnSync(
+      "bash",
+      [path.join(repoRoot, "scripts/wait-for-npm-package.sh"), "1.56.0", "@reddb-io/client"],
+      {
+        encoding: "utf8",
+        env: { ...envBase, FAKE_NPM_READY_AT: "1", FAKE_NPM_RETURN_VERSION: "1.55.0" },
+      },
+    );
+    assert.equal(failRes.status, 1, "expected non-zero exit when version never matches");
+    assert.match(failRes.stderr, /after 5 checks/);
+    assert.equal(fs.readFileSync(counterFile, "utf8").trim(), "5");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

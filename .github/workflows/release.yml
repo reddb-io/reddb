@@ -1110,7 +1110,7 @@ jobs:
     needs: [plan, platforms, publish-js-driver]
     runs-on: ${{ matrix.os }}
     permissions: {contents: read}
-    timeout-minutes: 10
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.platforms.outputs.matrix_native) }}
@@ -1127,7 +1127,20 @@ jobs:
           platform_package="$(node -p '"@reddb-io/red-" + process.platform + "-" + process.arch')"
           bash scripts/wait-for-npm-package.sh "$VERSION" @reddb-io/sdk "$platform_package"
           consumer="$(mktemp -d)"
-          npm install --prefix "$consumer" --prefer-online --include=optional --ignore-scripts --no-audit --no-fund "@reddb-io/sdk@$VERSION"
+          for install_attempt in 1 2 3; do
+            install_cache="$(mktemp -d)"
+            if npm install --prefix "$consumer" --cache "$install_cache" --prefer-online --include=optional --ignore-scripts --no-audit --no-fund "@reddb-io/sdk@$VERSION"; then
+              rm -rf "$install_cache"
+              break
+            fi
+            rm -rf "$install_cache"
+            if (( install_attempt == 3 )); then
+              echo "npm install failed for @reddb-io/sdk@$VERSION after 3 attempts" >&2
+              exit 1
+            fi
+            echo "Retrying npm install after transient registry propagation lag (attempt ${install_attempt}/3)"
+            sleep 10
+          done
           cp scripts/test-published-sdk.mjs "$consumer/"
           node "$consumer/test-published-sdk.mjs" "$VERSION"
 
