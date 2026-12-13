@@ -405,8 +405,11 @@ does not bound its completion time.
   The topology protobuf and RedWire redirect encoding are unchanged.
 - For hash routing use the collection, slot interval `[slot_start, slot_end)`,
   `range_id`, `owner_id`, owner endpoint for the transport, and
-  `ownership_epoch`. Refresh the collection on a newer catalog version or
-  redirect. Do not regress an epoch or combine ranges from different snapshots.
+  `ownership_epoch`. Refresh on redirects, endpoint failure and periodically.
+  The root `catalog_version` is not a unique revision of the response.
+  Adding a peer or moving one range may leave it unchanged. Compare the
+  member list and individual range epochs and versions even on a tie.
+  Do not regress an epoch or combine ranges from different snapshots.
   Hot mirrors are replication targets. The supervisor leader coordinates
   placement. Neither role establishes which member accepts a range write.
 - On HTTP 421 with `code=MOVED`, consume the `moved` hint, refresh topology
@@ -417,6 +420,15 @@ does not bound its completion time.
 - Primary/Replica keeps its own discovery and promotion protocol. A sharded
   supervisor election does not promote a database-wide Primary. Clients
   must select the appropriate routing mode explicitly.
+
+Client regression case from a six-to-seven member expansion, with hash slots
+9557 through 10921 for `clientes/8`. A cache keyed solely on the root version
+would keep sending writes to node-6 after the transfer.
+
+| Peers | Root catalog version | Range version | Ownership epoch | Owner |
+| --- | --- | --- | --- | --- |
+| 6 | 4 | 2 | 2 | node-6 |
+| 7 | 4 | 4 | 3 | node-7 |
 
 ## Properties
 
