@@ -1464,11 +1464,8 @@ mod tests {
 
     #[test]
     fn rest_kv_index_applies_snapshot_before_projecting_values() {
-        use crate::runtime::execution_context::{CurrentSnapshotGuard, SnapshotContext};
-        use crate::storage::transaction::snapshot::{Snapshot, SnapshotManager};
+        use crate::runtime::execution_context::CurrentSnapshotGuard;
         use crate::storage::{EntityData, EntityId, RowData, UnifiedEntity};
-        use std::collections::HashSet;
-        use std::sync::Arc;
 
         let server = make_server();
         server
@@ -1481,11 +1478,18 @@ mod tests {
         let db = server.runtime.db();
         let store = db.store();
         let manager = store.get_collection("snapshots").expect("manager");
+        let tx = server.runtime.snapshot_manager();
+        let original = tx.begin();
+        tx.commit(original);
+        let pending = tx.begin();
+        let (snapshot, _retention) = server.runtime.native_read_snapshot().unwrap();
+        let replacement = tx.begin();
+        tx.commit(replacement);
         for (id, key, value, xmin, xmax) in [
-            (1000, "changed", "old", 3, 12),
-            (1001, "deleted", "old", 3, 12),
-            (1002, "changed", "new", 12, 0),
-            (1003, "pending", "uncommitted", 4, 0),
+            (1000, "changed", "old", original, replacement),
+            (1001, "deleted", "old", original, replacement),
+            (1002, "changed", "new", replacement, 0),
+            (1003, "pending", "uncommitted", pending, 0),
         ] {
             let mut entity =
                 UnifiedEntity::table_row(EntityId::new(id), "snapshots", id, Vec::new());
@@ -1499,18 +1503,7 @@ mod tests {
             manager.force_seal().expect("seal version");
         }
         {
-            let _snapshot = CurrentSnapshotGuard::install(SnapshotContext {
-                branch: None,
-                snapshot: Snapshot {
-                    xid: 10,
-                    in_progress: HashSet::from([4]),
-                },
-                manager: Arc::new(SnapshotManager::new()),
-                own_xids: HashSet::new(),
-                requires_index_fallback: false,
-                hidden_writers_only: false,
-                serializable_reader: None,
-            });
+            let _snapshot = CurrentSnapshotGuard::install(snapshot);
             for key in ["changed", "deleted"] {
                 assert_eq!(
                     kv_response(&server, "snapshots", key)
@@ -1521,6 +1514,7 @@ mod tests {
             }
             assert_eq!(server.handle_get_kv("snapshots", "pending").status, 404);
         }
+        tx.rollback(pending);
         assert_eq!(
             kv_response(&server, "snapshots", "changed")
                 .get("value")
