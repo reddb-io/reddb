@@ -792,7 +792,10 @@ mod tests {
                 }
             });
             let ids: Vec<_> = (0..8)
-                .map(|k| scope.spawn(move || store.write_keyed_row("keys", row(k), None, None).unwrap()))
+                .map(|k| {
+                    let store = &store;
+                    scope.spawn(move || store.write_keyed_row("keys", row(k), None, None).unwrap())
+                })
                 .collect::<Vec<_>>()
                 .into_iter()
                 .map(|w| w.join().unwrap())
