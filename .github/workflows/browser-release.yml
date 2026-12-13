@@ -53,6 +53,11 @@ jobs:
           node portable.mjs
           bun portable.mjs
           deno run --no-lock --node-modules-dir=manual --allow-read=node_modules portable.mjs
+      - name: Check offline note conflicts and the precompiled engine in workerd
+        working-directory: packages/browser
+        run: |
+          node --test test/offline-notes.test.mjs
+          pnpm exec workerd test examples/edge/test.capnp
       - name: Verify browser compatibility and the embedded engines
         working-directory: packages/browser
         env:
