@@ -17,7 +17,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use reddb::server::RedDBServer;
+use reddb::server::{HttpLimitsResolved, RedDBServer};
 use reddb::storage::wal::{WalReader, WalRecord};
 use reddb::{RedDBOptions, RedDBRuntime};
 
@@ -28,10 +28,16 @@ fn isolated_runtime(tag: &str) -> (support::TempDataDir, RedDBRuntime) {
     (dir, rt)
 }
 
+const CONCURRENT_RETRIES: usize = 8;
+
 fn spawn_server(tag: &str) -> (support::TempDataDir, String) {
     std::env::remove_var("RED_ADMIN_TOKEN");
     let (dir, rt) = isolated_runtime(tag);
-    let server = RedDBServer::new(rt);
+    // Even on small runners all retries must reach the idempotency check.
+    let mut limits = HttpLimitsResolved::builtin_defaults();
+    limits.max_handlers = limits.max_handlers.max(CONCURRENT_RETRIES + 1);
+    limits.max_inflight_per_principal = limits.max_inflight_per_principal.max(CONCURRENT_RETRIES);
+    let server = RedDBServer::new(rt).with_http_limits(limits);
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
@@ -208,7 +214,7 @@ fn batch_idempotency_key_replay_does_not_re_execute() {
 #[test]
 fn concurrent_retries_with_one_key_commit_once() {
     let (_dir, addr) = spawn_server("concurrent-idem");
-    let workers = 8;
+    let workers = CONCURRENT_RETRIES;
     let barrier = Arc::new(Barrier::new(workers));
     let mut handles = Vec::new();
     for id in 0..workers {
