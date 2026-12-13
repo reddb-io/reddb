@@ -16,7 +16,7 @@
  * mTLS / OAuth land in subsequent PRs.
  */
 
-import { RedDBError } from './protocol.js'
+import { RedDBError } from './core/errors.js'
 import { normalizeQueryResult } from './core/result.js'
 import { decodeTopology } from './core/topology.js'
 
