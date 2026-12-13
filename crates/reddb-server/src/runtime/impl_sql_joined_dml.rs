@@ -123,14 +123,8 @@ impl JoinedRelations {
             (true, false) => Ok(Side::Target),
             (false, true) => Ok(Side::Source),
             (true, true) => Err(query_error!("column reference '{column}' is ambiguous")),
-            (false, false) => Err(query_error!(
-                "unknown column '{}'",
-                if table.is_empty() {
-                    column.to_owned()
-                } else {
-                    format!("{table}.{column}")
-                }
-            )),
+            (false, false) if table.is_empty() => Err(query_error!("unknown column '{column}'")),
+            (false, false) => Err(query_error!("unknown column '{table}.{column}'")),
         }
     }
 

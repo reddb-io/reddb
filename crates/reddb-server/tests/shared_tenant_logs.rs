@@ -10,6 +10,7 @@ use reddb_server::replication::primary::LogicalWalSpool;
 use reddb_server::server::RedDBServer;
 use reddb_server::storage::engine::BTree;
 use reddb_server::{RedDBOptions, RedDBRuntime, ReplicationConfig, StorageDeployPreset};
+use reddb_wire::auth::{bearer_authorization_value, AUTHORIZATION_HEADER};
 use serde_json::{json, Value};
 
 const SCHEMA: &str = include_str!("../examples/shared-logs.sql");
@@ -413,7 +414,7 @@ fn query(server: &RedDBServer, token: &str, sql: &str) -> (u16, Value) {
             .http_status_as_error(false)
             .build()
             .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {token}"))
+            .header(AUTHORIZATION_HEADER, bearer_authorization_value(token))
             .header("connection", "close")
             .send(json!({"query": sql}).to_string())
             .unwrap();

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use reddb_wire::auth::{bearer_authorization_value, AUTHORIZATION_HEADER};
 use serde_json::Value as SerdeValue;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -86,7 +87,7 @@ impl ClusterRedWireClient {
                 let url = format!("{seed}/cluster/topology");
                 let mut req = agent.get(&url);
                 if let Some(tok) = &token {
-                    req = req.header("Authorization", &format!("Bearer {tok}"));
+                    req = req.header(AUTHORIZATION_HEADER, bearer_authorization_value(tok));
                 }
                 match req.call() {
                     Ok(mut resp) if resp.status().as_u16() == 200 => {
