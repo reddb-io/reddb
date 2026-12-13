@@ -208,6 +208,10 @@ impl RedDBRuntime {
         self.stage_logical_record(record, defer)
     }
 
+    #[cfg(target_family = "wasm")]
+    fn capture_publication(&self, _record: &mut ChangeRecord) {}
+
+    #[cfg(not(target_family = "wasm"))]
     fn capture_publication(&self, record: &mut ChangeRecord) {
         if self.primary_replication().is_none() || record.collection.is_empty() {
             return;

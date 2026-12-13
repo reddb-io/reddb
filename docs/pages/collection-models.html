@@ -1,6 +1,6 @@
 <h1>Collection models</h1>
 <p class="lead">A collection is a named set of data. Its model determines how records are organized and which operations you can run. For example, <code>flight_network</code> uses the <code>graph</code> model to connect airports by directed flight legs.</p>
-<p>Use an empty tutorial database on RedDB server 1.51.0 for the declarations below. To run queries against prepared collections, jump to the <a href="#browser-examples">airport examples in your browser</a>.</p>
+<p>Use an empty tutorial database on RedDB server {{serverVersion}} for the declarations below. To run queries against prepared collections, jump to the <a href="#browser-examples">airport examples in your browser</a>.</p>
 <h2 id="catalog">Inspect the catalog</h2>
 <p>The <code>model</code> column identifies the collection contract. For a table, <code>DESCRIBE flight_airport_points</code> in the airport sample shows each column and its type, including <code>GEOPOINT</code> for <code>position</code>. See the <a href="{{page:types}}">column type reference</a> for the values each type accepts. The catalog can also report <code>mixed</code>, for example for an older collection containing both rows and vectors without a declared model. To find those collections, add <code>AND model = 'mixed'</code> before <code>ORDER BY</code>.</p>
 <pre><code class="language-sql">SELECT name, model FROM red.collections WHERE internal = false ORDER BY name;</code></pre>
@@ -14,7 +14,7 @@ SELECT city FROM airports WHERE code = 'LIS';</code></pre>
 INSERT INTO guides DOCUMENT VALUES ({"airport":"LIS","arrival":{"meeting_point":"Blue desk"}});
 SELECT * FROM guides;</code></pre>
 <h2 id="keys">Key–value, config and vault</h2>
-<p>A <strong>KV</strong> collection maps a key to a value, such as an ISO code to a country name. <strong>Config</strong> gives application settings named keys and dedicated get/put operations. A <strong>vault</strong> holds secrets such as a provider credential. The vault example requires a server started with an enabled, unsealed auth vault and a principal authorized to manage secrets. Use a disposable value when trying it. <a href="https://github.com/reddb-io/reddb/blob/v1.51.0/docs/legacy/deployment/first-boot.md">Vault first boot</a>.</p>
+<p>A <strong>KV</strong> collection maps a key to a value, such as an ISO code to a country name. <strong>Config</strong> gives application settings named keys and dedicated get/put operations. A <strong>vault</strong> holds secrets such as a provider credential. The vault example requires a server started with an enabled, unsealed auth vault and a principal authorized to manage secrets. Use a disposable value when trying it. <a href="https://github.com/reddb-io/reddb/blob/v{{serverVersion}}/docs/legacy/deployment/first-boot.md">Vault first boot</a>.</p>
 <pre><code class="language-sql">CREATE KV countries;
 INSERT INTO countries KV (key, value) VALUES ('PT', 'Portugal');
 SELECT value FROM countries WHERE key = 'PT';</code></pre>

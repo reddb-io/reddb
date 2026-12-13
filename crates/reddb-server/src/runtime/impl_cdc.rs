@@ -5,6 +5,17 @@ use crate::runtime::impl_core::current_connection_id;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl RedDBRuntime {
+    // Embedded WASM has local CDC but no PostgreSQL publication transport.
+    #[cfg(target_family = "wasm")]
+    pub(super) fn published_old_key(
+        &self,
+        _collection: &str,
+        _fields: &[(String, reddb_types::Value)],
+    ) -> RedDBResult<Option<Vec<(String, String)>>> {
+        Ok(None)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn published_old_key(
         &self,
         collection: &str,

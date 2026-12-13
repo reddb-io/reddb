@@ -13,6 +13,10 @@ import { sections, families, examples, exampleFor, graphActions } from './catalo
 const repo = fileURLToPath(new URL('../../', import.meta.url))
 const docs = resolve(repo, 'docs')
 const output = resolve(process.argv[2] ?? resolve(repo, 'dist/docs'))
+const { version: browserVersion } = JSON.parse(await readFile(resolve(repo, 'packages/browser/package.json'), 'utf8'))
+// A manual docs rebuild can run ahead of the published server.
+const serverVersion = process.env.REDDB_SERVER_VERSION || browserVersion
+if (!/^\d+\.\d+\.\d+$/.test(serverVersion)) throw new Error('Invalid RedDB server version')
 const archive = 'https://github.com/reddb-io/reddb/blob/f1106b7a210585016b21074b297acd1ff86eea21/docs/legacy/'
 const layout = await readFile(resolve(docs, 'layout.html'), 'utf8')
 const reader = await readFile(resolve(docs, 'reader.html'), 'utf8')
@@ -95,6 +99,8 @@ for (const page of pages) {
   let article
   if (page.file) {
     article = (await readFile(resolve(docs, 'pages', page.file + '.html'), 'utf8'))
+      .replaceAll('{{browserVersion}}', escape(browserVersion))
+      .replaceAll('{{serverVersion}}', serverVersion)
       .replace(/{{page:([\w/-]+)}}/g, (_, id) => href(pagePath(id)))
       .replace('{{footerNotices}}', footerNotices)
       .replace(/{{example:(\w+)}}/g, (_, id) => example(id))
@@ -146,7 +152,7 @@ for (const page of pages) {
       : id === 'secrets' ? 'Try masking a query result. The encrypted column types described below require the RedDB server.'
       : id === 'locale' ? 'Compare the COUNTRY2, COUNTRY3 and CURRENCY columns for four airports. <a href="../#airport-country-codes">Try the typed insert</a> to see how RedDB stores lowercase input.'
       : id === 'coordinates' ? 'Load the airport map and select a marker to read its native GEOPOINT in the drawer. The first coordinate is latitude and the second is longitude.'
-      : id === 'temperature' ? 'Try a numerical unit conversion. The native TEMPERATURE type below requires a newer engine than the browser package.'
+      : id === 'temperature' ? 'Cast 20 °C to a TEMPERATURE and read its value in Fahrenheit. The query returns 68.'
       : 'Try this SQL alongside the type reference.'
     article = '<h1>' + escape(page.title) + '</h1>' + md.parse(introduction) + '<p class="companion">' + note + '</p>'
       + example(id) + md.parse(reference).replaceAll('<table>', '<div class="table-scroll"><table>').replaceAll('</table>', '</table></div>')

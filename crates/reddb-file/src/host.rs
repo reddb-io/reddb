@@ -3,9 +3,10 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::RwLock;
 
+use crate::AtomicU64;
 use sha2::{Digest, Sha256};
 
 #[cfg(not(target_os = "wasi"))]
@@ -268,6 +269,8 @@ fn foreign_owner(metadata: &fs::Metadata) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
+    #[cfg(target_os = "espidf")]
+    let euid = u32::from(euid);
     owner_mismatch(metadata.uid(), euid)
 }
 

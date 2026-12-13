@@ -1,13 +1,14 @@
 use reddb_mcu::{
     file::{
-        decode_database_header, paged_superblock_slot_generation, OpenMode, StdVfs, Vfs,
-        FILE_CAPABILITY_TEMPERATURE, PAGED_SUPERBLOCK_SLOT_COUNT, PAGED_SUPERBLOCK_SLOT_SIZE,
+        decode_published_database_header, paged_superblock_slot_generation, OpenMode, StdVfs, Vfs,
+        FILE_CAPABILITY_COMPACT_VALUES, FILE_CAPABILITY_TEMPERATURE, PAGED_SUPERBLOCK_SLOT_COUNT,
+        PAGED_SUPERBLOCK_SLOT_SIZE,
     },
     types::{Temperature, TemperatureUnit, Value},
     Database, PICO_2,
 };
 
-fn assert_temperature_capability(path: &std::path::Path) {
+fn assert_required_capabilities(path: &std::path::Path) {
     let bytes = std::fs::read(path).expect("read MCU database");
     for copy_index in 0..PAGED_SUPERBLOCK_SLOT_COUNT {
         let start = copy_index * PAGED_SUPERBLOCK_SLOT_SIZE;
@@ -16,11 +17,12 @@ fn assert_temperature_capability(path: &std::path::Path) {
             paged_superblock_slot_generation(slot, copy_index).is_some(),
             "superblock copy {copy_index} must be valid"
         );
-        let header = decode_database_header(slot).expect("decode MCU superblock");
-        assert_ne!(
-            header.required_capabilities & FILE_CAPABILITY_TEMPERATURE,
-            0,
-            "superblock copy {copy_index} must require the temperature codec"
+        let header = decode_published_database_header(slot).expect("decode MCU superblock");
+        let expected = FILE_CAPABILITY_COMPACT_VALUES | FILE_CAPABILITY_TEMPERATURE;
+        assert_eq!(
+            header.required_capabilities & expected,
+            expected,
+            "superblock copy {copy_index} must require both the dictionary and temperature codecs"
         );
     }
 }
@@ -40,6 +42,7 @@ fn package_uses_canonical_sql_and_rdb() {
             1_000,
         )
         .expect("canonical DDL");
+    assert_required_capabilities(&path);
     database
         .query(
             "INSERT INTO samples VALUES \
@@ -50,7 +53,7 @@ fn package_uses_canonical_sql_and_rdb() {
         )
         .expect("canonical INSERT");
     drop(database.into_inner());
-    assert_temperature_capability(&path);
+    assert_required_capabilities(&path);
 
     let file = StdVfs
         .open(&path, OpenMode::create_keep())

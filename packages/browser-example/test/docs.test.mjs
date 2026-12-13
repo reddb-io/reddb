@@ -320,6 +320,21 @@ test('navbar search opens the matching heading from the landing, reader and mobi
   } finally { await page.close() }
 })
 
+test('the guides and route lab identify the bundled browser engine', async () => {
+  const { version } = JSON.parse(await readFile(new URL('../../browser/package.json', import.meta.url), 'utf8'))
+  const page = await browser.newPage()
+  try {
+    for (const path of ['guide/getting-started/', 'guide/drivers/', 'reference/directed-path-edges/']) {
+      await page.goto(url + path)
+      assert.ok((await page.locator('body').innerText()).includes('RedDB ' + version), path)
+    }
+    const serverVersion = process.env.REDDB_SERVER_VERSION || version
+    await page.goto(url + 'guide/server/')
+    assert.ok((await page.locator('body').innerText()).includes('ghcr.io/reddb-io/reddb:' + serverVersion))
+    assert.ok(await page.locator(`a[href*="/blob/v${serverVersion}/"]`).count())
+  } finally { await page.close() }
+})
+
 test('published reference pages execute their own examples, including stored and scalar SQL', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   const paths = ['', 'lab/', 'guide/getting-started/', 'guide/collection-models/', 'types/', 'types/flight-fares/', 'algorithms/']
@@ -342,6 +357,7 @@ test('published reference pages execute their own examples, including stored and
         assert.equal(values.length, 1)
         assert.ok(Math.abs(Number(values[0]) - 1839.55) < 0.01, values[0])
       }
+      if (path === 'types/temperature/') assert.deepEqual(values, ['68'])
       if (path === 'types/locale/') assert.deepEqual(values, [
         'GIG', 'BR', 'BRA', 'BRL', 'GRU', 'BR', 'BRA', 'BRL',
         'LHR', 'GB', 'GBR', 'GBP', 'MCO', 'US', 'USA', 'USD',
@@ -1683,8 +1699,9 @@ test('download, restore into a copy, cancel and confirm deletion of only the cho
   await page.getByRole('button', { name: 'Download backup' }).click()
   const saved = await download
   assert.equal(saved.suggestedFilename(), original + '.rdb')
+  await page.getByText('Backup downloaded.').waitFor()
   const stats = page.locator('.db-stats')
-  assert.ok(await stats.getByText('User collections').isVisible())
+  await stats.getByText('User collections').waitFor()
   assert.match(await stats.innerText(), /Data file\s+[\d.,]+ MiB/)
   assert.match(await stats.innerText(), /User collections\s+[1-9]\d*/)
   const file = await saved.path()

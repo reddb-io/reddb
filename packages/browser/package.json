@@ -1,6 +1,6 @@
 {
   "name": "@reddb-io/browser",
-  "version": "0.9.1-directed-path.1",
+  "version": "1.56.1",
   "private": false,
   "type": "module",
   "description": "The RedDB embedded Rust engine for browser applications, with local SQL, multimodel queries and offline OPFS persistence.",
@@ -9,6 +9,15 @@
       "types": "./src/index.d.ts",
       "import": "./src/index.js"
     },
+    "./portable": {
+      "types": "./src/portable.d.ts",
+      "import": "./src/portable.js"
+    },
+    "./sync": {
+      "types": "./src/sync.d.ts",
+      "import": "./src/sync.js"
+    },
+    "./engine.wasm": "./src/wasm/reddb_ffi.wasm",
     "./worker": "./src/worker.js",
     "./package.json": "./package.json"
   },
@@ -24,7 +33,8 @@
     "@bjorn3/browser_wasi_shim": "0.4.2",
     "playwright": "1.61.1",
     "typescript": "7.0.2",
-    "vite": "8.3.5"
+    "vite": "8.3.5",
+    "workerd": "1.20261210.1"
   },
   "license": "BUSL-1.1",
   "repository": {
@@ -41,7 +51,6 @@
     "LICENSE"
   ],
   "publishConfig": {
-    "access": "public",
-    "tag": "next"
+    "access": "public"
   }
 }

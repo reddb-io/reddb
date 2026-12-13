@@ -185,9 +185,11 @@ Commit before switching databases; the closed handle's pending changes are disca
 npm add @reddb-io/browser
 ```
 
-The package contains JS, TypeScript declarations, the Worker and `.wasm`; there
-are no install scripts or native executables. Browser releases use independent
-`browser-v…` tags and the `latest` npm channel.
+The package contains JS, TypeScript declarations, the Worker and both WASM
+engines. It has no install scripts or native executables. Stable releases use
+the same version as RedDB and publish the Chromium-tested package to npm.
+Call `await db.invoke('version')` on an `openEmbedded()` session to check the
+running engine version.
 
 ## Vite, including React, Vue and Svelte applications
 

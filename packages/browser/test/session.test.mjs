@@ -8,8 +8,9 @@ import { dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium, firefox, webkit } from 'playwright'
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
-const prefix = '/packages/browser/src/'
+const workspace = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
+const root = resolve(process.env.REDDB_BROWSER_DIST || resolve(workspace, 'packages/browser'))
+const prefix = '/src/'
 const assets = ['/', ...['index.js', 'protocol.js', 'worker.js', 'wasm/reddb_wasm.js', 'wasm/reddb_wasm_bg.wasm', 'wasm/embedded-host.js', 'wasm/embedded-driver.js', 'wasm/reddb_ffi.wasm'].map(name => prefix + name)]
 const browsers = { chromium, firefox }
 const selected = (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox').split(',').filter(name => browsers[name])
@@ -34,6 +35,10 @@ before(async () => {
       }))
     }
     if (url.pathname === '/') return response.writeHead(200, { 'Content-Type': 'text/html' }).end('<!doctype html><title>RedDB sessions</title>')
+    if (url.pathname === '/offline-notes.js') {
+      const example = await readFile(new URL('../examples/offline-notes.js', import.meta.url))
+      return response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(example)
+    }
     if (url.pathname === '/offline.js') return response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(`
 const assets = ${JSON.stringify(assets)}
 self.addEventListener('install', event => event.waitUntil(caches.open('session-test').then(cache => cache.addAll(assets))))
@@ -47,6 +52,9 @@ self.addEventListener('fetch', event => event.respondWith(caches.open('session-t
       if (url.pathname === prefix + 'worker.js' && url.searchParams.has('slow-clock')) body = Buffer.from(body.toString() + `
 let elapsed = 0
 Object.defineProperty(performance, 'now', { value: () => elapsed += 1250 })
+`)
+      if (url.pathname === prefix + 'worker.js' && url.searchParams.has('quota')) body = Buffer.from(body.toString() + `
+FileSystemSyncAccessHandle.prototype.write = () => { throw new DOMException('Test disk full', 'QuotaExceededError') }
 `)
       if (url.pathname === prefix + 'worker.js' && url.searchParams.has('faults')) body = Buffer.from(body.toString() + `
 const originalWrite = FileSystemSyncAccessHandle.prototype.write
@@ -70,6 +78,94 @@ after(async () => {
 })
 
 const providerBrowsers = { chromium, firefox, webkit }
+for (const name of selected) test(`${name}: pending offline draft survives an OPFS reopen`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    await page.evaluate(async () => {
+      const { connect } = await import('/src/index.js')
+      const { prepareNotes, syncNote } = await import('/offline-notes.js')
+      const db = await connect('file:///drafts.rdb')
+      await prepareNotes(db)
+      await syncNote(db, { query: async () => ({ rows: [{ id: 'one', revision: 'v1', body: 'first' }] }) }, 'one')
+      window.localNotes = db
+    })
+    await page.context().setOffline(true)
+    await page.evaluate(async () => {
+      const { editNote, readNote } = await import('/offline-notes.js')
+      const db = window.localNotes
+      await editNote(db, await readNote(db, 'one'), 'offline')
+      await db.close()
+    })
+    await page.context().setOffline(false)
+    await page.reload()
+    const row = await page.evaluate(async () => {
+      const { connect } = await import('/src/index.js')
+      const { notes } = await import('/offline-notes.js')
+      const db = await connect('file:///drafts.rdb')
+      try {
+        const drafts = notes(db)
+        return { ...await drafts.read('one'), pending: await drafts.pending() }
+      }
+      finally { await db.close() }
+    })
+    assert.equal(row.body, 'offline')
+    assert.deepEqual(row.pending, ['one'])
+    assert.equal(row.base_rev, 'v1')
+    assert.notEqual(row.revision, row.base_rev)
+  } finally { await browser.close() }
+})
+
+for (const name of (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox,webkit').split(',')) {
+  test(`${name}: probe the packed runtime and storage before choosing a database`, async t => {
+    const browser = await providerBrowsers[name].launch()
+    try {
+      const page = await browser.newPage()
+      await page.goto(origin)
+      const result = await page.evaluate(async prefix => {
+        const { connect, probeBrowser } = await import(prefix + 'index.js')
+        const available = await probeBrowser()
+        let saved, quota, residue = []
+        if (available.persistent) {
+          const uri = 'file:///probe-test.rdb'
+          const db = await connect(uri)
+          try {
+            await db.query('CREATE TABLE items (id INTEGER)')
+            await db.query('INSERT INTO items (id) VALUES (42)')
+            quota = await probeBrowser({ worker: new Worker(prefix + 'worker.js?quota', { type: 'module' }) })
+          } finally { await db.close() }
+          const reopened = await connect(uri)
+          try { saved = (await reopened.query('SELECT id FROM items')).rows[0].id }
+          finally { await reopened.close() }
+          const root = await navigator.storage.getDirectory()
+          for await (const file of root.keys()) if (file.startsWith('reddb-probe-')) residue.push(file)
+        }
+        Object.defineProperty(navigator, 'storage', { value: undefined })
+        const limited = await probeBrowser()
+        let denied, answer
+        try { await connect('file:///probe-test.rdb') } catch (error) { denied = error.code }
+        const memory = await connect('memory://')
+        try { answer = (await memory.query('SELECT 42 AS n')).rows[0].n }
+        finally { await memory.close() }
+        return { available, saved, quota, residue, limited, denied, answer }
+      }, prefix)
+      t.diagnostic(`${name} probe result ${JSON.stringify(result.available)}`)
+      if (name === 'webkit' && !result.available.persistent) {
+        assert.ok(['STORAGE_UNSUPPORTED', 'STORAGE_DENIED'].includes(result.available.reason))
+      } else {
+        assert.deepEqual(result.available, { memory: true, persistent: true, reason: null })
+        assert.equal(result.saved, 42)
+        assert.equal(result.quota.reason, 'STORAGE_QUOTA')
+        assert.deepEqual(result.residue, [])
+      }
+      assert.deepEqual(result.limited, { memory: true, persistent: false, reason: 'STORAGE_UNSUPPORTED' })
+      assert.equal(result.denied, 'STORAGE_UNSUPPORTED')
+      assert.equal(result.answer, 42)
+    } finally { await browser.close() }
+  })
+}
+
 for (const name of (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox').split(',').filter(name => providerBrowsers[name])) test(`${name}: AUTO EMBED batches rows through the browser provider transport`, async () => {
   const browser = await providerBrowsers[name].launch()
   try {
@@ -423,6 +519,7 @@ for (const name of selected) test(`${name}: native embedded RPC commits survive 
       const worker = new Worker(prefix + 'worker.js', { type: 'module' })
       const options = { name: 'direct-embedded' }
       const db = await openEmbedded({ ...options, create: true, worker })
+      const { version } = await db.invoke('version')
       let busy
       try { await openEmbedded(options) } catch (error) { busy = error.code }
       await db.query('CREATE TABLE items (id INTEGER, label TEXT)')
@@ -436,13 +533,41 @@ for (const name of selected) test(`${name}: native embedded RPC commits survive 
       await navigator.locks.request('reddb-browser:' + options.name, () => {})
       const next = await openEmbedded(options)
       try {
-        return { busy, projected, recovered: await next.query('SELECT COUNT(*) AS n FROM items') }
+        return { version, busy, projected, recovered: await next.query('SELECT COUNT(*) AS n FROM items') }
       } finally { await next.close() }
     }, prefix)
+    const manifest = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'))
+    const engine = JSON.parse(await readFile(resolve(workspace, 'package.json'), 'utf8'))
+    assert.equal(manifest.name, '@reddb-io/browser')
+    assert.equal(manifest.version, engine.version)
+    assert.equal(result.version, engine.version)
     assert.equal(result.busy, 'FILE_BUSY')
     assert.deepEqual(result.projected.columns, ['b.label', 'a.id'])
     assert.deepEqual(result.projected.rows, [['committed', 7]])
     assert.deepEqual(result.recovered.rows, [[1]])
+  } finally { await browser.close() }
+})
+
+for (const name of selected) test(`${name}: embedded GROUP BY at the native radix threshold`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const [plain, ordered] = await page.evaluate(async prefix => {
+      const { openEmbedded } = await import(prefix + 'index.js')
+      const db = await openEmbedded({ memoryBudgetBytes: 512 * 1024 * 1024 })
+      try {
+        await db.query('CREATE TABLE events (bucket INTEGER, amount INTEGER)')
+        // At 65,536 rows the native ordered and unordered plans both spawn workers.
+        const values = Array(512).fill('(1,3),(2,5)').join(',')
+        for (let i = 0; i < 64; i++) await db.query('INSERT INTO events (bucket, amount) VALUES ' + values)
+        const sql = 'SELECT bucket, COUNT(*) AS n, SUM(amount) AS total FROM events GROUP BY bucket'
+        return [(await db.query(sql)).rows, (await db.query(sql + ' ORDER BY bucket')).rows]
+      } finally { await db.close() }
+    }, prefix)
+    const expected = [[1, 32768, 98304], [2, 32768, 163840]]
+    assert.deepEqual(plain.sort((a, b) => a[0] - b[0]), expected)
+    assert.deepEqual(ordered, expected)
   } finally { await browser.close() }
 })
 

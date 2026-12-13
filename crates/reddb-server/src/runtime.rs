@@ -1628,8 +1628,10 @@ struct RuntimeInner {
     integrity_tombstones_state: std::sync::atomic::AtomicU8,
     /// Fast-path atomic gate (`false` in standalone / primary-replica) so
     /// non-clustered queries skip the cluster-coordinator read lock entirely.
+    #[cfg(not(target_family = "wasm"))]
     has_cluster_coordinator: std::sync::atomic::AtomicBool,
     /// Optional live multi-writer sharded cluster coordinator (Phase C).
+    #[cfg(not(target_family = "wasm"))]
     cluster_coordinator:
         parking_lot::RwLock<Option<Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>>>,
     /// Exclusive claim on `RedDBOptions::scratch_dir`; released last.
@@ -1712,6 +1714,7 @@ impl RedDBRuntime {
     }
 
     /// Attach a live sharded cluster coordinator to this runtime (Phase C).
+    #[cfg(not(target_family = "wasm"))]
     pub fn attach_cluster_coordinator(
         &self,
         coordinator: Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>,
@@ -1736,6 +1739,7 @@ impl RedDBRuntime {
     /// Detach the live sharded cluster coordinator on shutdown, breaking the
     /// `RedDBRuntime <-> LiveClusterCoordinator` reference cycle so file locks
     /// and storage handles release cleanly.
+    #[cfg(not(target_family = "wasm"))]
     pub fn detach_cluster_coordinator(&self) {
         self.inner
             .has_cluster_coordinator
@@ -1745,6 +1749,7 @@ impl RedDBRuntime {
 
     /// Return the attached live sharded cluster coordinator, if running in
     /// multi-writer cluster mode.
+    #[cfg(not(target_family = "wasm"))]
     #[inline]
     pub fn cluster_coordinator(
         &self,

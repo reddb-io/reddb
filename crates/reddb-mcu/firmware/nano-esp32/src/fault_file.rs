@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
+    time::{Duration, Instant},
 };
 
 const NVS_NAMESPACE: &CStr = c"reddb";
@@ -72,11 +73,16 @@ impl FaultControl {
 pub struct ResetOnceFile {
     inner: FixedCapacityFile,
     fault: FaultControl,
+    last_yield: Instant,
 }
 
 impl ResetOnceFile {
     pub fn new(inner: FixedCapacityFile, fault: FaultControl) -> Self {
-        Self { inner, fault }
+        Self {
+            inner,
+            fault,
+            last_yield: Instant::now(),
+        }
     }
 
     pub fn capacity(&self) -> u64 {
@@ -127,6 +133,7 @@ impl VfsFile for ResetOnceFile {
         Ok(Self {
             inner: self.inner.try_clone()?,
             fault: self.fault.clone(),
+            last_yield: self.last_yield,
         })
     }
 
@@ -152,7 +159,14 @@ impl VfsFile for ResetOnceFile {
     }
 
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.inner.read(bytes)
+        let read = self.inner.read(bytes)?;
+        // Database::open scans every record before the SQL callback can yield.
+        // Let the FreeRTOS idle task run after releasing the file lock.
+        if self.last_yield.elapsed() >= Duration::from_millis(250) {
+            unsafe { sys::vTaskDelay(1) };
+            self.last_yield = Instant::now();
+        }
+        Ok(read)
     }
 
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {

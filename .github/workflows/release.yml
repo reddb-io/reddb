@@ -637,10 +637,80 @@ jobs:
     if: ${{ !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
     permissions: {contents: read}
     uses: ./.github/workflows/driver-release-tests.yml
+    with:
+      version: ${{ needs.plan.outputs.package_version }}
+
+  browser:
+    needs: plan
+    if: ${{ !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
+    permissions: {contents: read}
+    uses: ./.github/workflows/browser-release.yml
+    with:
+      version: ${{ needs.plan.outputs.package_version }}
+
+  nano:
+    needs: plan
+    if: ${{ !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
+    permissions: {contents: read}
+    uses: ./.github/workflows/nano-release.yml
+    with:
+      version: ${{ needs.plan.outputs.package_version }}
+
+  documentation:
+    name: Build and test the release site and playground
+    needs: [plan, browser]
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/build-docs
+        with:
+          version: ${{ needs.plan.outputs.package_version }}
+        env:
+          DOCSEARCH_APP_ID: ${{ vars.DOCSEARCH_APP_ID }}
+          DOCSEARCH_SEARCH_KEY: ${{ vars.DOCSEARCH_SEARCH_KEY }}
+          DOCSEARCH_INDEX: ${{ vars.DOCSEARCH_INDEX }}
+      - name: Archive the tested site
+        env:
+          VERSION: ${{ needs.plan.outputs.package_version }}
+        run: tar -czf "$RUNNER_TEMP/reddb-docs-$VERSION.tar.gz" -C dist/docs .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: docs-site
+          path: ${{ runner.temp }}/reddb-docs-${{ needs.plan.outputs.package_version }}.tar.gz
+          if-no-files-found: error
+
+  wasm-cluster:
+    name: Verify two offline WASM clients against three native members
+    needs: [platforms, build, browser]
+    if: needs.platforms.outputs.linux_x64 == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: linux-x86_64
+          path: ${{ runner.temp }}/native
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: browser-package
+          path: ${{ runner.temp }}/browser
+      - name: Exercise offline edits and explicit conflict resolution
+        env:
+          REDDB_WASM_CLUSTER_BIN: ${{ runner.temp }}/native/red-linux-x86_64
+        run: |
+          chmod +x "$REDDB_WASM_CLUSTER_BIN"
+          tar -xzf "$RUNNER_TEMP/browser/"*.tgz -C packages/browser --strip-components=1 package/src
+          node --test packages/browser/test/offline-notes.test.mjs
 
   publish-github:
     name: GitHub Release
-    needs: [plan, build, artifact-sizes, platforms, driver-tests]
+    needs: [plan, build, artifact-sizes, platforms, driver-tests, browser, nano, documentation, wasm-cluster]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -648,7 +718,13 @@ jobs:
       attestations: write
       artifact-metadata: write
     if: |-
-      ${{ !inputs.build_only && always() && !cancelled() && (!inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable')) && needs.plan.result == 'success' && needs.build.result == 'success' && needs['driver-tests'].result == 'success' && needs['artifact-sizes'].result != 'cancelled' }}
+      ${{ !inputs.build_only && always() && !cancelled() && !inputs.preview_platforms &&
+          needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' &&
+          needs.plan.result == 'success' && needs.build.result == 'success' &&
+          needs.browser.result == 'success' && needs.nano.result == 'success' &&
+          needs.documentation.result == 'success' &&
+          (needs.platforms.outputs.linux_x64 == 'false' || needs['wasm-cluster'].result == 'success') &&
+          needs['driver-tests'].result == 'success' && needs['artifact-sizes'].result != 'cancelled' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -696,7 +772,8 @@ jobs:
           set -euo pipefail
           (
             cd release
-            find . -maxdepth 1 -type f \( -name 'red-*' -o -name 'red_client-*' -o -name 'reddb-node-*' -o -name 'reddb-ffi-*' \) ! -name '*.sha256' -print0 \
+            test -s "reddb-nano-esp32-${{ needs.plan.outputs.package_version }}.tar.gz"
+            find . -maxdepth 1 -type f \( -name 'red-*' -o -name 'red_client-*' -o -name 'reddb-node-*' -o -name 'reddb-ffi-*' -o -name 'reddb-io-browser-*.tgz' -o -name 'reddb-nano-esp32-*.tar.gz' -o -name 'reddb-docs-*.tar.gz' \) ! -name '*.sha256' -print0 \
               | sort -z \
               | xargs -0 sha256sum \
               | sed 's#  \./#  #'
@@ -795,6 +872,7 @@ jobs:
           pnpm add @reddb-io/cli    # CLI launcher (\`red\` binary wrapper)
           pnpm add @reddb-io/sdk    # Node/TS driver package (native protocol + spawn)
           pnpm add @reddb-io/client # Thin remote-only client
+          pnpm add @reddb-io/browser # Embedded WebAssembly engine
           \`\`\`
 
           **Prebuilt binaries:**
@@ -876,6 +954,7 @@ jobs:
           - \`reddb-ffi-<platform>.tar.gz\`: version-matched shared embedded engine ABI and C header for native language drivers.
           - \`checksums.txt\` / \`SHA256SUMS\`: aggregate SHA-256 manifest for release binaries and SBOMs.
           - \`red-${TAG}.spdx.json\` / \`red-${TAG}.cyclonedx.json\`: source SBOMs for the release.
+          - \`reddb-nano-esp32-${TAG#v}.tar.gz\` contains the experimental Nano ESP32 telemetry and recovery firmware, ELF, partition layout and instructions. The merged image replaces flash contents.
           - \`artifact-sizes.md\`: non-blocking size report from the release workflow, not an installer input.
           MARKDOWN
           echo "---- composed body ----"
@@ -1126,16 +1205,18 @@ jobs:
         run: |
           platform_package="$(node -p '"@reddb-io/red-" + process.platform + "-" + process.arch')"
           bash scripts/wait-for-npm-package.sh "$VERSION" @reddb-io/sdk "$platform_package"
-          consumer="$(mktemp -d)"
+          # npm can exit successfully while omitting an optional package during registry propagation.
           for install_attempt in 1 2 3; do
+            consumer="$(mktemp -d)"
             install_cache="$(mktemp -d)"
-            if npm install --prefix "$consumer" --cache "$install_cache" --prefer-online --include=optional --ignore-scripts --no-audit --no-fund "@reddb-io/sdk@$VERSION"; then
+            if npm install --prefix "$consumer" --cache "$install_cache" --prefer-online --include=optional --ignore-scripts --no-audit --no-fund "@reddb-io/sdk@$VERSION" &&
+              [[ -f "$consumer/node_modules/$platform_package/reddb.node" ]]; then
               rm -rf "$install_cache"
               break
             fi
             rm -rf "$install_cache"
             if (( install_attempt == 3 )); then
-              echo "npm install failed for @reddb-io/sdk@$VERSION after 3 attempts" >&2
+              echo "Failed to install @reddb-io/sdk@$VERSION with $platform_package after 3 attempts" >&2
               exit 1
             fi
             echo "Retrying npm install after transient registry propagation lag (attempt ${install_attempt}/3)"
@@ -1143,6 +1224,69 @@ jobs:
           done
           cp scripts/test-published-sdk.mjs "$consumer/"
           node "$consumer/test-published-sdk.mjs" "$VERSION"
+
+  publish-browser:
+    name: Publish @reddb-io/browser (npm)
+    needs: [plan, publish-github, verify-release-assets]
+    if: ${{ !inputs.build_only && !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: browser-package
+      - name: Publish the tested tarball and verify its integrity
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.plan.outputs.package_version }}
+        run: |
+          archive="reddb-io-browser-$VERSION.tgz"
+          integrity="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
+          tag=latest
+          if [[ "$VERSION" == *-* ]]; then tag=next; fi
+          npm publish "$archive" --tag "$tag" --access public --provenance
+          for attempt in $(seq 1 30); do
+            if [[ "$(npm view "@reddb-io/browser@$VERSION" dist.integrity --prefer-online)" == "$integrity" ]]; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo '::error::Registry integrity does not match the tested Browser package'
+          exit 1
+
+  publish-docs:
+    name: Deploy the tested release site via main
+    needs: [plan, publish-browser, publish-npm, verify-published-sdk, publish-bun-client, publish-mcp, publish-docker, publish-client-image]
+    if: ${{ !inputs.build_only && !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch and wait for the protected Pages deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          run_id=$(gh api -X POST -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/docs.yml/dispatches" \
+            -f ref=main -f "inputs[release_tag]=$TAG" --jq .workflow_run_id)
+          [[ "$run_id" =~ ^[0-9]+$ ]]
+          echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id"
+          while true; do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq '.conclusion // "pending"')
+            [[ "$result" == pending ]] || break
+            sleep 15
+          done
+          [[ "$result" == success ]]
 
   publish-js-client:
     name: Publish @reddb-io/client (npm)
