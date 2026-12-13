@@ -441,6 +441,9 @@ fn browser_ws_edge_has_no_mtls_path() {
     }
 }
 
+// Leave time for a durable password grant to be exchanged during browser login.
+const SHORT_TTL_SECS: u64 = 5;
+
 #[test]
 fn credential_worker_process() {
     let Some(dir) = std::env::var_os("REDDB_TEST_CREDENTIAL_WORKER") else {
@@ -467,12 +470,13 @@ fn credential_worker_process() {
     }
     let runtime = RedDBRuntime::with_options(opts).unwrap();
     let short = dir.ends_with("expiry");
+    let ttl = if short { SHORT_TTL_SECS } else { 3600 };
     let store = Arc::new(
         AuthStore::with_vault_passphrase(
             AuthConfig {
                 enabled: true,
                 require_auth: true,
-                session_ttl_secs: if short { 1 } else { 3600 },
+                session_ttl_secs: ttl,
                 ..Default::default()
             },
             runtime.db().store().pager().unwrap().clone(),
@@ -490,12 +494,12 @@ fn credential_worker_process() {
     }
     let mut cfg = BrowserTokenConfig::new(SECRET);
     if short {
-        cfg.refresh_ttl_secs = 1;
+        cfg.refresh_ttl_secs = SHORT_TTL_SECS as i64;
     }
     let server = RedDBServer::new(runtime)
         .with_auth(Arc::clone(&store))
         .with_browser_token_authority(Arc::new(BrowserTokenAuthority::new(cfg).unwrap()));
-    assert_eq!(store.session_ttl_secs(), if short { 1 } else { 3600 });
+    assert_eq!(store.session_ttl_secs(), ttl);
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = server.serve_in_background_on(listener);
@@ -650,8 +654,9 @@ async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
     assert_eq!(whoami(cold.1, &west).status, 200);
     assert_eq!(rotate(cold.1, &west_cookie).status, 200);
     let (short_session, short_cookie) = login_pair(cold.1, "east");
+    assert_eq!(whoami(cold.1, &short_session).status, 200);
     drop(cold);
-    std::thread::sleep(Duration::from_millis(1100));
+    std::thread::sleep(Duration::from_secs(SHORT_TTL_SECS));
     let last = worker(tmp.path(), "last", false);
     assert_eq!(whoami(last.1, &short_session).status, 401);
     assert_eq!(rotate(last.1, &short_cookie).status, 401);

@@ -990,11 +990,12 @@ impl RedDBRuntime {
                             })
                         }),
                     );
+                    // An auth.session_ttl_secs row overrides the embedding host's AuthConfig.
+                    // Leave it absent until an operator explicitly sets it.
                     store.set_config_tree(
                         "auth",
                         &crate::json!({
                             "enabled": false,
-                            "session_ttl_secs": 3600,
                             "require_auth": false
                         }),
                     );

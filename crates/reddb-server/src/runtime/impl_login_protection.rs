@@ -394,6 +394,32 @@ mod tests {
     }
 
     #[test]
+    fn fresh_boot_uses_the_host_session_ttl_until_explicitly_overridden() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            session_ttl_secs: 120,
+            ..AuthConfig::default()
+        }));
+        runtime.set_auth_store(Arc::clone(&auth));
+        let key = crate::auth::login_config::SESSION_TTL_KEY;
+        assert_eq!(
+            effective(&auth, key),
+            ("120".to_string(), SettingSource::Default)
+        );
+        assert_eq!(auth.session_ttl_secs(), 120);
+
+        runtime
+            .execute_query("SET CONFIG auth.session_ttl_secs = 3600")
+            .unwrap();
+        assert_eq!(
+            effective(&auth, key),
+            ("3600".to_string(), SettingSource::Config)
+        );
+        assert_eq!(auth.session_ttl_secs(), 3600);
+    }
+
+    #[test]
     fn session_ttl_is_read_from_config() {
         let (runtime, auth) = runtime_with_auth();
         auth.create_user("alice", "pw", Role::Read).unwrap();
