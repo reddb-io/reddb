@@ -628,6 +628,78 @@ fn capability_fence_preserves_result_cache_storage_profile() {
 }
 
 #[test]
+fn partial_writeback_persists_only_the_budget_and_fences_failures() {
+    use reddb_engine::storage::{
+        page::{PageType, PAGE_SIZE},
+        pager::{Pager, PagerConfig, WalBarrier},
+    };
+    use std::cell::Cell;
+
+    struct Barrier(Cell<u64>);
+    impl WalBarrier for Barrier {
+        fn flush_until(&self, lsn: u64) -> std::io::Result<()> {
+            self.0.set(lsn);
+            Ok(())
+        }
+        fn unpublished_reservation(&self, _: u32) -> bool {
+            true
+        }
+    }
+    let open = || {
+        let pager = Pager::open_owned(
+            pager::MemoryFile::default(),
+            "partial.rdb".into(),
+            PagerConfig::default(),
+            Barrier(Cell::new(0)),
+            true,
+        )
+        .unwrap();
+        for _ in 0..3 {
+            let mut page = pager.allocate_page(PageType::BTreeLeaf).unwrap();
+            page.set_lsn(42);
+            pager.write_page(page.page_id(), page).unwrap();
+        }
+        pager
+            .with_file(|f| f.operations.borrow_mut().clear())
+            .unwrap();
+        pager
+    };
+    let pager = open();
+    assert_eq!(pager.flush_some_dirty(0).unwrap(), 0);
+    assert_eq!(pager.flush_some_dirty(2).unwrap(), 2);
+    assert_eq!(pager.wal_barrier().0.get(), 42);
+    assert_eq!(pager.dirty_page_count(), 1);
+    pager
+        .with_file(|f| {
+            let ops = f.operations.borrow();
+            assert_eq!(ops.last(), Some(&pager::Operation::Sync));
+            for op in &*ops {
+                if let pager::Operation::Write(offset, _) = op {
+                    assert!(
+                        *offset
+                            >= u64::from(reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE)
+                                * PAGE_SIZE as u64
+                    );
+                }
+            }
+        })
+        .unwrap();
+    assert_eq!(pager.flush_some_dirty(2).unwrap(), 1);
+    assert_eq!(pager.flush_some_dirty(2).unwrap(), 0);
+    pager.sync().unwrap();
+
+    for fault in [1, 2] {
+        let pager = open();
+        pager.with_file(|f| f.fail_at = Some(fault)).unwrap();
+        assert!(pager.flush_some_dirty(1).is_err());
+        assert!(
+            pager.sync().is_err(),
+            "failed write or sync must fence publication"
+        );
+    }
+}
+
+#[test]
 fn pager_records_ownership_before_allocator_changes_and_fences_errors() {
     use reddb_engine::storage::{
         page::PageType,
