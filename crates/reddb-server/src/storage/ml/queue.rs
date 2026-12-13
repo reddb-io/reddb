@@ -134,7 +134,6 @@ struct QueueState {
 #[derive(Clone)]
 pub struct MlJobQueue {
     shared: Arc<Shared>,
-    worker_fn: MlWorkFn,
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
@@ -224,11 +223,6 @@ impl MlJobQueue {
         }
 
         let workers = Arc::new(Mutex::new(Vec::with_capacity(worker_count.max(1))));
-        let queue = MlJobQueue {
-            shared: Arc::clone(&shared),
-            worker_fn: Arc::clone(&worker_fn),
-            workers: Arc::clone(&workers),
-        };
         for _ in 0..worker_count.max(1) {
             let shared_w = Arc::clone(&shared);
             let worker_fn_w = Arc::clone(&worker_fn);
@@ -237,7 +231,7 @@ impl MlJobQueue {
                 guard.push(handle);
             }
         }
-        queue
+        MlJobQueue { shared, workers }
     }
 
     /// Enqueue a new job. Returns the assigned id so the caller can

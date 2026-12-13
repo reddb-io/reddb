@@ -596,7 +596,6 @@ struct StoredChunk {
     content: String,
     source: ChunkSource,
     entity_type: Option<EntityType>,
-    entity_id: Option<String>,
     keywords: Vec<String>,
 }
 
@@ -620,7 +619,6 @@ impl InMemoryRetriever {
             content: content.to_string(),
             source,
             entity_type,
-            entity_id: None,
             keywords,
         });
     }

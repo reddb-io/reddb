@@ -173,8 +173,6 @@ impl Default for SpillConfig {
 /// Information about a tracked memory segment
 #[derive(Debug)]
 struct SegmentInfo {
-    /// Segment name/identifier
-    name: String,
     /// Current size in bytes
     size: AtomicUsize,
     /// Access count (weighted by recency)
@@ -190,9 +188,8 @@ struct SegmentInfo {
 }
 
 impl SegmentInfo {
-    fn new(name: String, size: usize) -> Self {
+    fn new(size: usize) -> Self {
         Self {
-            name,
             size: AtomicUsize::new(size),
             access_score: AtomicU64::new(100), // Initial score
             access_count: AtomicU64::new(0),
@@ -357,7 +354,7 @@ impl SpillManager {
 
     /// Register a memory segment for tracking
     pub fn register_segment(&self, name: &str, size: usize) {
-        let info = SegmentInfo::new(name.to_string(), size);
+        let info = SegmentInfo::new(size);
 
         {
             let mut segments = recover_write_guard(&self.segments);

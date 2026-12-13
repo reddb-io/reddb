@@ -26,7 +26,6 @@ struct VirtualTableSpec {
     kind: VirtualTableKind,
     public: &'static str,
     internal: &'static str,
-    columns: &'static [&'static str],
 }
 
 macro_rules! define_virtual_tables {
@@ -45,7 +44,6 @@ macro_rules! define_virtual_tables {
                     kind: VirtualTableKind::$variant,
                     public: $public,
                     internal: $internal,
-                    columns: &[$($col),*],
                 },
             )+
         ];
