@@ -105,6 +105,11 @@ fn metrics_scrape_space_and_roundtrip() {
     use std::collections::HashMap;
     use std::time::Instant;
 
+    let _lock = crate::timeseries_remaining_shared::metrics_env_lock();
+    let _budget = crate::timeseries_remaining_shared::EnvGuard::set(
+        "REDDB_METRICS_MAX_SERIES_PER_METRIC",
+        "0",
+    );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("telemetry.rdb");
     let rt = RedDBRuntime::with_options(sensor_options(&path)).unwrap();

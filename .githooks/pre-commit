@@ -18,4 +18,5 @@ then
     exit 0
 fi
 
-exec cargo test --locked --test grouped_analytics_metrics metrics_scrape -- --nocapture --test-threads=1
+exec cargo test --locked --test grouped_analytics_metrics -- --nocapture --test-threads=1 \
+    metrics_scrape e2e_metrics_cardinality_budget prometheus_query_range_returns_step_aligned_matrix

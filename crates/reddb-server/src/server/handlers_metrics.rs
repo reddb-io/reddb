@@ -2518,10 +2518,11 @@ fn decode_metric_batch(
         };
         tags.insert("__reddb_kind".to_string(), kind.to_string());
 
-        let series_key = metrics_series_key(&metric, &tags);
-        let budget_key = format!("{tenant}\n{namespace}\n{metric}");
-        let is_new_series = !known_series.contains(&series_key);
-        if let Some(budget) = series_budget.filter(|_| is_new_series) {
+        // Sorting and formatting the label set is only needed for admission control.
+        let candidate = series_budget.map(|limit| (limit, metrics_series_key(&metric, &tags)));
+        if let Some((budget, series_key)) = candidate.filter(|(_, key)| !known_series.contains(key))
+        {
+            let budget_key = format!("{tenant}\n{namespace}\n{metric}");
             let current = match admitted_counts.get(&budget_key).copied() {
                 Some(count) => count,
                 None => {
@@ -2547,10 +2548,11 @@ fn decode_metric_batch(
             known_series.insert(series_key);
         }
 
-        if !series.samples.is_empty() {
+        let sample_count = series.samples.len();
+        if sample_count > 0 {
             accepted_series += 1;
         }
-        for sample in series.samples {
+        for (index, sample) in series.samples.into_iter().enumerate() {
             if sample.timestamp < 0 {
                 return Err(RedDBError::Query(
                     "remote_write sample timestamp must be non-negative".to_string(),
@@ -2580,7 +2582,12 @@ fn decode_metric_batch(
                     series_id: None,
                     timestamp_ns,
                     value: sample.value,
-                    tags: tags.clone(),
+                    // A typical scrape has just one sample per label set.
+                    tags: if index + 1 == sample_count {
+                        std::mem::take(&mut tags)
+                    } else {
+                        tags.clone()
+                    },
                     fields: HashMap::new(),
                 })),
             );
