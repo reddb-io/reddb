@@ -382,12 +382,13 @@ async fn postgres_extended_execute_with_max_rows_suspends_portal() {
             vec![Some(b"3".to_vec())]
         ]
     );
-    assert_eq!(decode_command_complete(&frames[7].1), "SELECT 3");
+    // CommandComplete counts just the final Execute after suspension.
+    assert_eq!(decode_command_complete(&frames[7].1), "SELECT 1");
     pg.terminate().await;
 }
 
 #[tokio::test]
-async fn postgres_extended_execute_emits_row_description_without_describe() {
+async fn postgres_extended_execute_skips_known_row_description_without_describe() {
     let (addr, _server) = start_server().await;
     let mut pg = PgClient::connect(addr).await;
     pg.parse("", "SELECT $1::int", &[PgOid::Int4.as_u32()])
@@ -395,11 +396,9 @@ async fn postgres_extended_execute_emits_row_description_without_describe() {
     pg.bind("", "", &[0], &[Some(b"42")], &[]).await;
     pg.execute("", 0).await;
     let frames = pg.sync().await;
-    assert_eq!(tags(&frames), b"12TDCZ");
-    assert_eq!(
-        decode_data_row(&frames[3].1)[0].as_deref(),
-        Some(b"42".as_slice())
-    );
+    assert_eq!(tags(&frames), b"12DCZ");
+    assert_eq!(data_rows(&frames), vec![vec![Some(b"42".to_vec())]]);
+    assert_eq!(decode_command_complete(&frames[3].1), "SELECT 1");
     pg.terminate().await;
 }
 
@@ -427,11 +426,24 @@ async fn postgres_extended_repeated_execute_reuses_prepared_shape() {
     pg.execute("repeated_portal", 0).await;
     pg.execute("repeated_portal", 0).await;
     let frames = pg.sync().await;
-    assert_eq!(tags(&frames), b"12TDCTDCZ");
-    assert_eq!(
-        data_rows(&frames),
-        vec![vec![Some(b"42".to_vec())], vec![Some(b"42".to_vec())]]
-    );
+    assert_eq!(tags(&frames), b"12TDCCZ");
+    assert_eq!(data_rows(&frames), vec![vec![Some(b"42".to_vec())]]);
+    assert_eq!(decode_command_complete(&frames[4].1), "SELECT 1");
+    assert_eq!(decode_command_complete(&frames[5].1), "SELECT 0");
+
+    // Sync ends the implicit transaction. A fresh Bind can reuse the statement.
+    pg.bind(
+        "repeated_portal",
+        "repeated_stmt",
+        &[0],
+        &[Some(b"42")],
+        &[],
+    )
+    .await;
+    pg.execute("repeated_portal", 0).await;
+    let rebound = pg.sync().await;
+    assert_eq!(tags(&rebound), b"2TDCZ");
+    assert_eq!(data_rows(&rebound), data_rows(&frames));
     pg.terminate().await;
 }
 
@@ -450,13 +462,25 @@ async fn postgres_extended_execute_rejects_stale_ddl_epoch() {
         .await;
     assert_eq!(tags(&pg.sync().await), b"12Z");
 
-    pg.query("CREATE INDEX pg_ext_epoch_id ON pg_ext_epoch (id) USING HASH")
+    pg.execute("epoch_portal", 0).await;
+    let expired = pg.sync().await;
+    assert_eq!(tags(&expired), b"EZ");
+    assert_eq!(
+        decode_error_message(&expired[0].1).as_deref(),
+        Some("portal \"epoch_portal\" does not exist")
+    );
+
+    let ddl = pg
+        .query("CREATE INDEX pg_ext_epoch_id ON pg_ext_epoch (id) USING HASH")
+        .await;
+    assert_no_error(&ddl, "create index");
+    pg.bind("epoch_portal", "epoch_stmt", &[0], &[Some(b"1")], &[])
         .await;
     pg.execute("epoch_portal", 0).await;
     let stale = pg.sync().await;
-    assert_eq!(tags(&stale), b"EZ");
+    assert_eq!(tags(&stale), b"2EZ");
     assert_eq!(
-        decode_error_message(&stale[0].1).as_deref(),
+        decode_error_message(&stale[1].1).as_deref(),
         Some("prepared_needs_replan")
     );
     pg.terminate().await;
