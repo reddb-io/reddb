@@ -493,8 +493,9 @@ fn credential_worker_process() {
         cfg.refresh_ttl_secs = 1;
     }
     let server = RedDBServer::new(runtime)
-        .with_auth(store)
+        .with_auth(Arc::clone(&store))
         .with_browser_token_authority(Arc::new(BrowserTokenAuthority::new(cfg).unwrap()));
+    assert_eq!(store.session_ttl_secs(), if short { 1 } else { 3600 });
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = server.serve_in_background_on(listener);
