@@ -560,6 +560,7 @@ impl RedDBRuntime {
     pub(super) fn persist_update_chunk(
         &self,
         applied: &[AppliedEntityMutation],
+        checkpoint: super::memory_admission::CheckpointRequest,
     ) -> RedDBResult<()> {
         // A single update can share a WAL append with other callers. A
         // multi-row chunk uses the statement's own capture, preserving writes
@@ -571,7 +572,7 @@ impl RedDBRuntime {
         } else if applied.is_empty() || UnifiedStore::deferred_store_wal_capture_active() {
             self.persist_applied_entity_mutations(applied)?;
         } else {
-            self.with_deferred_store_wal_for_dml_chunk(|| {
+            self.with_deferred_store_wal(true, checkpoint, || {
                 self.persist_applied_entity_mutations(applied)
             })?;
         }

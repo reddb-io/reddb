@@ -5,6 +5,12 @@ use crate::storage::memory_pools::MemoryPool;
 use crate::storage::unified::entity::UnifiedEntity;
 use reddb_types::Value;
 
+pub(super) enum CheckpointRequest {
+    Statement,
+    Growth(u64),
+    BetweenUpdateChunks,
+}
+
 #[cfg(not(target_family = "wasm"))]
 // Keep each replica's publication well inside the mutation journal, leaving
 // room for a large statement and writes between maintenance ticks.
@@ -282,7 +288,7 @@ impl crate::RedDBRuntime {
     ) -> RedDBResult<MemoryReservation<'_>> {
         let reservation = self.try_reserve_memory_growth(growth_bytes);
         if pool == MemoryPool::SegmentArena {
-            self.drain_committed_writes_under_pressure(growth_bytes)?;
+            self.checkpoint_when_due(CheckpointRequest::Growth(growth_bytes))?;
         }
         if let Some(reservation) = reservation {
             return Ok(reservation);
@@ -331,29 +337,17 @@ impl crate::RedDBRuntime {
     /// shared ceiling by starting at three quarters of the resident arena share.
     /// A checkpoint is also taken here when a large collection's changes are
     /// about to outgrow a delta.
-    /// Before an autocommit statement: a checkpoint may be due by memory or
-    /// by write volume.
-    pub(super) fn checkpoint_before_statement(&self) -> RedDBResult<()> {
-        self.checkpoint_when_due(0, true)
-    }
-
-    /// While a statement admits the growth of its own rows: by memory only.
-    /// By volume there too, one UPDATE of 24,000 rows took six checkpoints
-    /// between its chunks: 24 s instead of 10.6, with every other writer
-    /// held through each of them.
-    pub(super) fn drain_committed_writes_under_pressure(
-        &self,
-        growth_bytes: u64,
-    ) -> RedDBResult<()> {
-        self.checkpoint_when_due(growth_bytes, false)
-    }
-
-    fn checkpoint_when_due(&self, growth_bytes: u64, by_volume: bool) -> RedDBResult<()> {
+    pub(super) fn checkpoint_when_due(&self, request: CheckpointRequest) -> RedDBResult<()> {
+        let (growth_bytes, by_volume) = match request {
+            CheckpointRequest::Growth(bytes) => (bytes, false),
+            CheckpointRequest::Statement | CheckpointRequest::BetweenUpdateChunks => (0, true),
+        };
         let store = self.inner.db.snapshot().store();
+        let publishing = store.vault_publication_lock.is_owned_by_current_thread();
         if self.inner.db.snapshot().options().read_only
             || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
             || !store.is_paged()
-            || store.vault_publication_lock.is_owned_by_current_thread()
+            || (publishing && !matches!(request, CheckpointRequest::BetweenUpdateChunks))
             || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
             || self.current_xid().is_some()
         {
@@ -363,12 +357,15 @@ impl crate::RedDBRuntime {
             .config()
             .resident_memory_bytes_max
             .map(|limit| limit.saturating_sub(limit / 4));
-        let memory = threshold.is_some_and(|threshold| {
-            self.memory_accounting()
-                .used_bytes(MemoryPool::SegmentArena)
-                .saturating_add(growth_bytes)
-                >= threshold
-        });
+        // Under the statement fence only the volume trigger may run. Memory
+        // pressure would require a non-deferrable checkpoint.
+        let memory = !publishing
+            && threshold.is_some_and(|threshold| {
+                self.memory_accounting()
+                    .used_bytes(MemoryPool::SegmentArena)
+                    .saturating_add(growth_bytes)
+                    >= threshold
+            });
         // By volume too: see `collection_outgrowing_its_delta`.
         let outgrowing = if memory || !by_volume {
             None

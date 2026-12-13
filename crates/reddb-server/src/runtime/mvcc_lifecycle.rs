@@ -19,6 +19,7 @@
 //! call-site edits.
 
 use super::execution_context::current_connection_id;
+use super::memory_admission::CheckpointRequest;
 use super::*;
 
 thread_local! {
@@ -26,7 +27,6 @@ thread_local! {
     static GRAPH_INSERT_WRITER: std::cell::Cell<Option<(usize, u64, u64)>> = const { std::cell::Cell::new(None) };
     static DML_CAPTURE_OWNER: std::cell::Cell<Option<(usize, u64, bool)>> = const { std::cell::Cell::new(None) };
     static DML_CAPTURE_GRAPH_WRITER: std::cell::RefCell<Option<GraphInsertWriter>> = const { std::cell::RefCell::new(None) };
-    static CHUNKS_CHECKPOINT_BY_VOLUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct GraphInsertWriter {
@@ -419,7 +419,7 @@ impl RedDBRuntime {
             });
             return result;
         }
-        self.checkpoint_before_statement()?;
+        self.checkpoint_when_due(CheckpointRequest::Statement)?;
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
         let mut writer = GraphInsertWriter::begin(self);
@@ -624,48 +624,20 @@ impl RedDBRuntime {
         capture_autocommit_events: bool,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        self.with_deferred_store_wal(capture_autocommit_events, true, f)
+        self.with_deferred_store_wal(capture_autocommit_events, CheckpointRequest::Statement, f)
     }
 
-    /// One chunk of a statement that is already running. The statement took
-    /// its checkpoint by volume, if one was due, before it began; between its
-    /// chunks only memory can ask for another, unless the statement said the
-    /// collection is one a checkpoint should not be left to copy.
-    pub(crate) fn with_deferred_store_wal_for_dml_chunk<T>(
-        &self,
-        f: impl FnOnce() -> RedDBResult<T>,
-    ) -> RedDBResult<T> {
-        let by_volume = CHUNKS_CHECKPOINT_BY_VOLUME.with(|allowed| allowed.get());
-        self.with_deferred_store_wal(true, by_volume, f)
-    }
-
-    /// Decide, for the chunks a statement is about to write, whether a
-    /// checkpoint by volume may come between them. Holds until dropped.
-    pub(crate) fn chunk_checkpoints_for(&self, collection: &str, rows: usize) -> ChunkCheckpoints {
-        let allowed = self
-            .inner
-            .db
-            .snapshot()
-            .store()
-            .chunks_checkpoint_by_volume(collection, rows);
-        ChunkCheckpoints(CHUNKS_CHECKPOINT_BY_VOLUME.with(|slot| slot.replace(allowed)))
-    }
-
-    fn with_deferred_store_wal<T>(
+    pub(super) fn with_deferred_store_wal<T>(
         &self,
         capture_autocommit_events: bool,
-        by_volume: bool,
+        checkpoint: CheckpointRequest,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         let conn_id = current_connection_id();
         if self.inner.transaction_state.in_transaction(conn_id) {
             return self.with_deferred_store_wal_if_transaction(f);
         }
-        if by_volume {
-            self.checkpoint_before_statement()?;
-        } else {
-            self.drain_committed_writes_under_pressure(0)?;
-        }
+        self.checkpoint_when_due(checkpoint)?;
         if !capture_autocommit_events {
             return f();
         }
@@ -1520,14 +1492,5 @@ impl RedDBRuntime {
         self.inner
             .transaction_state
             .own_xids(current_connection_id())
-    }
-}
-
-/// The answer of [`RedDBRuntime::chunk_checkpoints_for`], in force while it lives.
-pub(crate) struct ChunkCheckpoints(bool);
-
-impl Drop for ChunkCheckpoints {
-    fn drop(&mut self) {
-        CHUNKS_CHECKPOINT_BY_VOLUME.with(|slot| slot.set(self.0));
     }
 }

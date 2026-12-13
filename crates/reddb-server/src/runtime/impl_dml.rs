@@ -2966,8 +2966,10 @@ impl RedDBRuntime {
             // Final cooperative checkpoint before the first durable chunk.
             // Cancellation after this point cannot safely abort a prefix.
             _durable_publication = Some(super::query_budget::begin_durable_publication()?);
-            let _chunk_checkpoints = self.chunk_checkpoints_for(&query.table, prepared.len());
+            use super::memory_admission::CheckpointRequest;
             let store = self.inner.db.snapshot().store();
+            let by_volume = store.chunks_checkpoint_by_volume(&query.table, prepared.len())
+                && !store.vault_publication_lock.is_owned_by_current_thread();
             let multi_chunk_autocommit = check_autocommit_predecessors
                 && prepared.len() > UPDATE_APPLY_CHUNK_SIZE
                 && prepared.iter().any(|item| item.autocommit_update.is_some());
@@ -3005,7 +3007,16 @@ impl RedDBRuntime {
                         )?;
                     }
                 }
-                self.persist_update_chunk(chunk)?;
+                // Between durable chunks the previous capture has finished. Keep
+                // the statement's predecessor fence through the checkpoint.
+                let checkpoint = if !by_volume {
+                    CheckpointRequest::Growth(0)
+                } else if published == 0 {
+                    CheckpointRequest::Statement
+                } else {
+                    CheckpointRequest::BetweenUpdateChunks
+                };
+                self.persist_update_chunk(chunk, checkpoint)?;
                 published += chunk.len();
             }
             Ok(())
