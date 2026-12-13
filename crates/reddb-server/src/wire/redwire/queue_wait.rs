@@ -14,8 +14,6 @@
 //! multiplexing so a wait can coexist with other streams on the same
 //! connection.
 
-#[cfg(test)]
-use crate::serde_json;
 use crate::serde_json::Value as JsonValue;
 pub use reddb_wire::redwire::queue::{
     QueueWaitOpenRequest, QueueWaitParseError, WAIT_CANCELLED_CODE, WAIT_EXCEEDS_CAP_CODE,
@@ -87,6 +85,7 @@ pub fn build_queue_wait_error_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serde_json;
     use reddb_wire::redwire::MessageKind;
 
     #[test]
