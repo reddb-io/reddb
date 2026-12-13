@@ -252,6 +252,13 @@ impl WalWriter<StdVfs> {
     pub fn open_preallocated<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         Self::open_preallocated_with_vfs(StdVfs, path)
     }
+
+    pub(crate) fn rename_to(&mut self, path: &Path) -> io::Result<()> {
+        std::fs::rename(&self.path, path)?;
+        // Buffered growth and truncation reopen the same WAL by name.
+        self.path = path.to_path_buf();
+        Ok(())
+    }
 }
 
 impl<V: Vfs> WalWriter<V> {
@@ -1219,6 +1226,24 @@ mod tests {
         assert_eq!(records.len(), 3);
         assert_eq!(records[0], WalRecord::Begin { tx_id: 1 });
         assert_eq!(records[2], WalRecord::Commit { tx_id: 1 });
+    }
+
+    #[test]
+    fn published_wal_grows_and_truncates_only_at_its_new_path() {
+        let (_tmp, temporary) = temp_wal("retained_tmp");
+        let (_dest, path) = temp_wal("retained_live");
+        let mut writer = WalWriter::open_preallocated(&temporary).unwrap();
+        writer.rename_to(&path).unwrap();
+        let record = WalRecord::TxCommitBatch {
+            tx_id: 1,
+            actions: vec![vec![42; reddb_file::PREALLOC_WAL_INITIAL_BYTES as usize]],
+        };
+        writer.append_bytes(&record.encode()).unwrap();
+        writer.sync().unwrap();
+        assert_eq!(read_records(&path), [record]);
+        writer.truncate().unwrap();
+        assert!(read_records(&path).is_empty());
+        assert!(!temporary.exists());
     }
 
     #[test]

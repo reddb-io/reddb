@@ -1638,7 +1638,7 @@ impl StoreCommitCoordinator {
             if std::env::var_os("REDDB_TEST_EXIT_BEFORE_RUNTIME_WAL_RENAME").is_some() {
                 std::process::exit(211);
             }
-            std::fs::rename(&temporary, &self.wal_path)?;
+            retained.rename_to(&self.wal_path)?;
             #[cfg(test)]
             if std::env::var_os("REDDB_TEST_EXIT_AFTER_RUNTIME_WAL_RENAME").is_some() {
                 std::process::exit(212);
