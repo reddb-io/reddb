@@ -15,7 +15,9 @@ and query the `.rdb` produced by this package.
 Stable RedDB releases build the [Nano ESP32 firmware](firmware/nano-esp32/README.md)
 for `xtensa-esp32s3-espidf` from its standalone locked workspace. The versioned
 `reddb-nano-esp32-<version>.tar.gz` contains the experimental recovery workload.
-The release runs the host flash/reboot tests and cross-build. The latest committed
+The host tests and cross-build gate only the firmware upload. Use the
+[Web Serial installer](https://docs.reddb.io/guide/nano-esp32/) on a dedicated
+test board. Installation replaces the entire flash. The latest committed
 full-system emulator receipt covers RedDB 1.33.5 with Espressif `esp-emu` 0.51.0.
 The Pico 2 target has no Rust `std`, so it still needs the `no_std + alloc` slice.
 Physical flash layout, sparse pieces, wear accounting and power-cut behavior

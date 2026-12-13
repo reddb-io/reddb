@@ -239,13 +239,14 @@ test("verify-release-assets gates every npm publish on the binary contract (#418
   assert.match(script, /BINS=\(red red_client\)/);
   assert.match(
     script,
-    /EXTRA_ASSETS=\(\s+checksums\.txt\s+SHA256SUMS\s+"reddb-io-browser-\$\{TAG#v\}\.tgz"\s+"reddb-nano-esp32-\$\{TAG#v\}\.tar\.gz"\s+"reddb-docs-\$\{TAG#v\}\.tar\.gz"\s+"red-\$\{TAG\}\.spdx\.json"\s+"red-\$\{TAG\}\.cyclonedx\.json"\s+\)/,
+    /EXTRA_ASSETS=\(\s+checksums\.txt\s+SHA256SUMS\s+"reddb-io-browser-\$\{TAG#v\}\.tgz"\s+"reddb-docs-\$\{TAG#v\}\.tar\.gz"\s+"red-\$\{TAG\}\.spdx\.json"\s+"red-\$\{TAG\}\.cyclonedx\.json"\s+\)/,
   );
   assert.match(script, /gh release view "\$TAG" --repo "\$REPO" --json assets/);
 
   assert.match(workflow, /verify-release-assets:/);
   assert.match(workflow, /-name 'reddb-io-browser-\*\.tgz'/);
-  assert.match(workflow, /-name 'reddb-nano-esp32-\*\.tar\.gz'/);
+  assert.doesNotMatch(script, /reddb-nano-esp32/);
+  assert.match(workflow, /gh release upload "\$TAG".*"\$archive" "\$archive.sha256"/);
   assert.match(workflow, /-name 'reddb-docs-\*\.tar\.gz'/);
   assert.match(workflow, /bash scripts\/verify-release-assets\.sh "\$RELEASE_TAG"/);
   for (const job of [

@@ -710,7 +710,7 @@ jobs:
 
   publish-github:
     name: GitHub Release
-    needs: [plan, build, artifact-sizes, platforms, driver-tests, browser, nano, documentation, wasm-cluster]
+    needs: [plan, build, artifact-sizes, platforms, driver-tests, browser, documentation, wasm-cluster]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -721,7 +721,7 @@ jobs:
       ${{ !inputs.build_only && always() && !cancelled() && !inputs.preview_platforms &&
           needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' &&
           needs.plan.result == 'success' && needs.build.result == 'success' &&
-          needs.browser.result == 'success' && needs.nano.result == 'success' &&
+          needs.browser.result == 'success' &&
           needs.documentation.result == 'success' &&
           (needs.platforms.outputs.linux_x64 == 'false' || needs['wasm-cluster'].result == 'success') &&
           needs['driver-tests'].result == 'success' && needs['artifact-sizes'].result != 'cancelled' }}
@@ -761,6 +761,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: release
+          pattern: '!nano-esp32-firmware'
           merge-multiple: true
 
       - name: Add SBOMs to release assets
@@ -772,8 +773,7 @@ jobs:
           set -euo pipefail
           (
             cd release
-            test -s "reddb-nano-esp32-${{ needs.plan.outputs.package_version }}.tar.gz"
-            find . -maxdepth 1 -type f \( -name 'red-*' -o -name 'red_client-*' -o -name 'reddb-node-*' -o -name 'reddb-ffi-*' -o -name 'reddb-io-browser-*.tgz' -o -name 'reddb-nano-esp32-*.tar.gz' -o -name 'reddb-docs-*.tar.gz' \) ! -name '*.sha256' -print0 \
+            find . -maxdepth 1 -type f \( -name 'red-*' -o -name 'red_client-*' -o -name 'reddb-node-*' -o -name 'reddb-ffi-*' -o -name 'reddb-io-browser-*.tgz' -o -name 'reddb-docs-*.tar.gz' \) ! -name '*.sha256' -print0 \
               | sort -z \
               | xargs -0 sha256sum \
               | sed 's#  \./#  #'
@@ -954,7 +954,7 @@ jobs:
           - \`reddb-ffi-<platform>.tar.gz\`: version-matched shared embedded engine ABI and C header for native language drivers.
           - \`checksums.txt\` / \`SHA256SUMS\`: aggregate SHA-256 manifest for release binaries and SBOMs.
           - \`red-${TAG}.spdx.json\` / \`red-${TAG}.cyclonedx.json\`: source SBOMs for the release.
-          - \`reddb-nano-esp32-${TAG#v}.tar.gz\` contains the experimental Nano ESP32 telemetry and recovery firmware, ELF, partition layout and instructions. The merged image replaces flash contents.
+          - [Nano ESP32 installer](https://docs.reddb.io/guide/nano-esp32/). Experimental recovery firmware ships separately when available as \`reddb-nano-esp32-${TAG#v}.tar.gz\` with its own \`.sha256\` file. The image replaces flash contents.
           - \`artifact-sizes.md\`: non-blocking size report from the release workflow, not an installer input.
           MARKDOWN
           echo "---- composed body ----"
@@ -969,6 +969,35 @@ jobs:
           prerelease: ${{ needs.plan.outputs.github_prerelease }}
           files: release/*
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-nano:
+    name: Attach optional Nano ESP32 firmware
+    needs: [plan, publish-github, nano]
+    if: ${{ !inputs.build_only && needs.nano.outputs.artifact != '' }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nano-esp32-firmware
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: reddb-nano-esp32-${{ needs.plan.outputs.package_version }}.tar.gz
+      - name: Upload firmware and its independent checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          archive="reddb-nano-esp32-${TAG#v}.tar.gz"
+          test -s "$archive"
+          sha256sum "$archive" > "$archive.sha256"
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$archive" "$archive.sha256"
 
   verify-release-assets:
     # Gate every npm publish on the GitHub Release carrying the binary

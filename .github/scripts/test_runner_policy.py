@@ -1,14 +1,17 @@
 """Exercise the workflow cost boundary and the real release plan/conditions."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
 import yaml
+from stage_nano import stage
 
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())
@@ -89,7 +92,7 @@ class RunnerPolicy(unittest.TestCase):
 const fs = require('node:fs');
 const vm = require('node:vm');
 const jobs = JSON.parse(fs.readFileSync(0, 'utf8'));
-const outputs = {should_skip:'false', release_channel:'stable', enabled_build:'true', publish_cargo:'true', linux_x64:'true', docker_platforms:'linux/amd64,linux/arm64'};
+const outputs = {artifact:'123', should_skip:'false', release_channel:'stable', enabled_build:'true', publish_cargo:'true', linux_x64:'true', docker_platforms:'linux/amd64,linux/arm64'};
 const needs = Object.fromEntries(Object.keys(jobs).map(name => [name, {result:'success', outputs}]));
 const results = {};
 for (const build_only of [false, true]) {
@@ -105,6 +108,9 @@ results.failedDocs = vm.runInNewContext(jobs['publish-github'].if.slice(3, -2),
   {inputs:{build_only:false, preview_platforms:false}, needs, always:()=>true, cancelled:()=>false});
 needs.documentation.result = 'success';
 needs.nano.result = 'failure';
+needs.nano.outputs.artifact = '';
+results.missingFirmware = vm.runInNewContext(jobs['publish-nano'].if.slice(3, -2),
+  {inputs:{build_only:false}, needs});
 results.failedNano = vm.runInNewContext(jobs['publish-github'].if.slice(3, -2),
   {inputs:{build_only:false, preview_platforms:false}, needs, always:()=>true, cancelled:()=>false});
 needs.nano.result = 'success';
@@ -122,7 +128,9 @@ process.stdout.write(JSON.stringify(results));
         self.assertTrue(modes['false']['publish-browser'])
         self.assertTrue(modes['false']['publish-docs'])
         self.assertFalse(modes['failedDocs'])
-        self.assertFalse(modes['failedNano'])
+        self.assertTrue(modes['failedNano'])
+        self.assertFalse(modes['missingFirmware'])
+        self.assertTrue(modes['false']['publish-nano'])
         self.assertFalse(modes['failedCluster'])
         self.assertTrue(modes['false']['publish-docker'])
         self.assertTrue(modes['false']['publish-cargo'])
@@ -178,6 +186,31 @@ npm() {
             self.assertNotEqual(prepare('v1.2.3').returncode, 0)
             self.assertFalse(page.exists())
 
+    def test_nano_pages_only_stages_a_matching_verified_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / 'reddb-nano-esp32-1.2.3.tar.gz'
+            checksum = root / (archive.name + '.sha256')
+            image = bytearray(16 * 1024 * 1024)
+            for offset in (0, 0x10000):
+                image[offset] = 0xe9
+                image[offset + 12] = 9
+            stamp = b'REDB_MCU_VERSION 1.2.3\n'
+            image[0x10100:0x10100 + len(stamp)] = stamp
+            with tarfile.open(archive, 'w:gz') as package:
+                entry = tarfile.TarInfo('build/reddb-mcu-nano-esp32.bin')
+                entry.size = len(image)
+                package.addfile(entry, io.BytesIO(image))
+            checksum.write_text('bad digest')
+            with self.assertRaisesRegex(ValueError, 'checksum'):
+                stage(archive, '1.2.3', root)
+            checksum.write_text(f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n')
+            with self.assertRaisesRegex(ValueError, 'version'):
+                stage(archive, '1.2.30', root)
+            self.assertFalse(list(root.glob('*.bin')))
+            self.assertEqual(stage(archive, '1.2.3', root)['sha256'], hashlib.sha256(image).hexdigest())
+            self.assertEqual((root / '1.2.3.bin').read_bytes(), image)
+
     def test_driver_and_addon_builds_gate_every_registry(self):
         jobs = RELEASE['jobs']
         github = jobs['publish-github']
@@ -186,8 +219,13 @@ npm() {
         self.assertIn('browser', github['needs'])
         self.assertIn("needs.browser.result == 'success'", github['if'])
         self.assertEqual(jobs['nano']['uses'], './.github/workflows/nano-release.yml')
-        self.assertIn('nano', github['needs'])
-        self.assertIn("needs.nano.result == 'success'", github['if'])
+        self.assertNotIn('nano', github['needs'])
+        self.assertNotIn('needs.nano', github['if'])
+        self.assertIn('!nano-esp32-firmware', [s.get('with', {}).get('pattern') for s in github['steps']])
+        self.assertEqual(jobs['publish-nano']['needs'], ['plan', 'publish-github', 'nano'])
+        self.assertTrue(jobs['publish-nano']['continue-on-error'])
+        for job, policy in jobs.items():
+            self.assertNotIn('publish-nano', policy.get('needs', []), job)
         self.assertIn('documentation', github['needs'])
         self.assertEqual(jobs['documentation']['needs'], ['plan', 'browser'])
         self.assertTrue({'publish-browser', 'publish-docker', 'publish-bun-client',

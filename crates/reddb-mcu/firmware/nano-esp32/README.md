@@ -5,8 +5,10 @@ ESP32-S3. It mounts a wear-levelled FAT partition and preallocates one
 contiguous `data.rdb` before the RedDB pager starts. The board controls
 preallocation and stores the canonical RedDB `.rdb` format.
 
-Stable GitHub releases include `reddb-nano-esp32-<version>.tar.gz`.
-Verify the archive against the release's `SHA256SUMS` before extracting it.
+The [Web Serial installer](https://docs.reddb.io/guide/nano-esp32/) offers
+verified stable firmware in supported desktop browsers. Stable builds attach
+`reddb-nano-esp32-<version>.tar.gz` separately when the MCU tests and build pass.
+For a manual install, verify the archive against its companion `.sha256` file.
 It contains the merged image and ELF under `build/`, the partition table
 and this guide. The firmware prints `REDB_MCU_VERSION <version>` on boot.
 

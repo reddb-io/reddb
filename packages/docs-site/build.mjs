@@ -33,6 +33,7 @@ const pages = [
   { path: 'guide/drivers', file: 'drivers', section: 'drivers', title: 'Language drivers', summary: 'Find your language binding and check its deployment coverage.' },
   { path: 'guide/postgresql', file: 'postgresql', section: 'drivers', title: 'PostgreSQL connections', summary: 'Connect with postgres://, psql and pgx. Configure verified TLS and SCRAM.' },
   { path: 'guide/embedded', file: 'deploy-embedded', section: 'deployment', title: 'Embedded', summary: 'Open RedDB in memory or in a persistent file inside your application.' },
+  { path: 'guide/nano-esp32', file: 'nano-esp32', section: 'deployment', title: 'Arduino Nano ESP32', summary: 'Install the experimental RedDB recovery firmware over USB with Web Serial.' },
   { path: 'guide/server', file: 'deploy-server', section: 'deployment', title: 'Server and read replicas', summary: 'Start a container, mount a volume and configure a primary and read replica.' },
   { path: 'guide/cluster', file: 'deploy-cluster', section: 'deployment', title: 'Cluster', summary: 'Configure cluster members and understand range ownership.' },
   { path: 'guide/serverless', file: 'deploy-serverless', section: 'deployment', title: 'Serverless', summary: 'Understand cold start, remote storage and writer leases.' },
@@ -171,6 +172,9 @@ for (const page of pages) {
     density: page.path ? 'comfortable' : 'spacious', searchConfig,
     pageStyles: page.path ? '' : '<link rel="stylesheet" href="./hero.css"><link rel="stylesheet" href="./landing.css">',
     legacy: page.path ? '' : '<script src="./legacy-links.js" defer></script>' }
+  if (page.file === 'nano-esp32') {
+    values.pageStyles = '<link rel="stylesheet" href="./installer.css"><script type="module" src="./installer.js"></script>'
+  }
   const dest = resolve(output, page.path, 'index.html')
   await mkdir(dirname(dest), { recursive: true })
   const html = layout.replace(/{{(\w+)}}/g, (_, key) => values[key])
@@ -198,6 +202,10 @@ for (const page of pages.filter(page => page.path.startsWith('guide/'))) {
 
 await writeSearchIndex(searchPages, output)
 await cp(resolve(docs, 'site'), output, { recursive: true })
+const nano = resolve(output, 'guide/nano-esp32')
+await cp(fileURLToPath(import.meta.resolve('esptool-js/bundle.js')), resolve(nano, 'esptool.js'))
+await cp(fileURLToPath(import.meta.resolve('esptool-js/LICENSE')), resolve(nano, 'esptool-LICENSE.txt'))
+await writeFile(resolve(nano, 'firmware.json'), '[]\n')
 await cp(resolve(repo, 'packages/browser-example/dist'), resolve(output, 'browser'), { recursive: true })
 // Use this build's assets, even if output still contains files from an older build.
 const lab = 'types/flight-fares/'
