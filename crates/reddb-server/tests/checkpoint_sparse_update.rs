@@ -450,7 +450,16 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
         );
     }
     rt.checkpoint().expect("baseline checkpoint");
+    let pages = || {
+        reddb_server::storage::engine::BTree::with_root(
+            rt.db().store().pager().unwrap().clone(),
+            collection_root(&rt, "retained_payload"),
+        )
+        .retired_pages()
+        .expect("walk retained_payload tree")
+    };
     let root_before = collection_root(&rt, "retained_payload");
+    let before = pages();
     set_current_connection_id(941);
     exec(&rt, "BEGIN");
     exec(&rt, "UPDATE retained_payload SET n=9999 WHERE id=3999");
@@ -460,7 +469,20 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
         .unwrap();
     assert_eq!(changed.affected_rows, 1100);
     rt.checkpoint().expect("checkpoint with pending writer");
-    assert_eq!(collection_root(&rt, "retained_payload"), root_before);
+    // An incremental batch may split the root. The previous root must remain
+    // reachable and the unchanged majority of the tree must stay in place.
+    let after: std::collections::HashSet<_> = pages().into_iter().collect();
+    let reused = before.iter().filter(|id| after.contains(id)).count();
+    assert!(
+        after.contains(&root_before),
+        "lost root {root_before}, reused {reused}/{}",
+        before.len()
+    );
+    assert!(
+        reused > before.len() / 2,
+        "reused {reused}/{} pages",
+        before.len()
+    );
     set_current_connection_id(941);
     exec(&rt, "ROLLBACK");
     set_current_connection_id(0);
