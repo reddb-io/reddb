@@ -175,6 +175,10 @@ pub(crate) enum CompactPostings {
     #[default]
     Empty,
     One(EntityId),
+    #[expect(
+        clippy::box_collection,
+        reason = "Keep singleton secondary-index postings inline in 16 bytes"
+    )]
     Many(Box<Vec<EntityId>>),
 }
 

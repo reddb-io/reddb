@@ -94,6 +94,10 @@ pub struct UnifiedRecord {
     values: Vec<Value>,
     /// Late-arriving / out-of-schema columns. Lazily allocated and boxed so
     /// schema-backed scan records pay 8 B inline instead of 48 B.
+    #[expect(
+        clippy::box_collection,
+        reason = "Keep schema-backed records to one pointer of overflow storage"
+    )]
     overflow: Option<Box<HashMap<Arc<str>, Value>>>,
     /// Matched nodes (for graph data)
     pub nodes: HashMap<String, MatchedNode>,
