@@ -454,7 +454,7 @@ fn server_flags() -> Vec<FlagSchema> {
         opt "wire-tls-cert" => "Path to TLS certificate PEM for wire TLS",
         opt "wire-tls-key" => "Path to TLS private key PEM for wire TLS",
         opt "pg-bind" => "PostgreSQL wire protocol bind address (enables psql / JDBC / DBeaver clients)",
-        opt "role", 'r' in ["standalone", "primary", "replica", "witness", "cluster-member"] = "standalone" => "Replication role",
+        opt "role", 'r' in ["standalone", "primary", "replica", "witness", "cluster-member"] => "Replication role (defaults to REDDB_NODE_ROLE or the topology default)",
         @extend storage_validation_flags(),
         opt "primary-addr" => "Primary gRPC address for replica mode",
         bool "read-only" => "Open the database in read-only mode",

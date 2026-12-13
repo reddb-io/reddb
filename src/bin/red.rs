@@ -2795,6 +2795,17 @@ fn open_local_pitr(flags: &HashMap<String, FlagValue>) -> reddb::storage::wal::P
     reddb::storage::wal::PointInTimeRecovery::new(backend, snapshot_prefix, wal_prefix)
 }
 
+fn local_file_path(input: &str) -> &str {
+    let path = input.strip_prefix("file://").unwrap_or(input);
+    #[cfg(windows)]
+    if let [b'/', drive, b':', b'/', ..] = path.as_bytes() {
+        if drive.is_ascii_alphabetic() {
+            return &path[1..];
+        }
+    }
+    path
+}
+
 /// Canonicalize a `file://` URI (or a bare path) to an absolute
 /// `file:///…` target. A relative path is resolved against the current
 /// working directory and then lexically normalized (`.`/`..` segments
@@ -2808,13 +2819,13 @@ fn open_local_pitr(flags: &HashMap<String, FlagValue>) -> reddb::storage::wal::P
 fn canonicalize_file_uri(input: &str) -> Result<String, String> {
     use std::path::{Component, Path, PathBuf};
 
-    let path_part = input.strip_prefix("file://").unwrap_or(input);
+    let path_part = local_file_path(input);
     if path_part.is_empty() {
         return Err("file:// URI has no path".to_string());
     }
 
     let raw = Path::new(path_part);
-    let absolute = if raw.is_absolute() {
+    let absolute = if raw.has_root() {
         raw.to_path_buf()
     } else {
         let cwd = std::env::current_dir().map_err(|e| format!("resolve current directory: {e}"))?;
@@ -2837,6 +2848,12 @@ fn canonicalize_file_uri(input: &str) -> Result<String, String> {
     let rendered = normalized
         .to_str()
         .ok_or_else(|| "resolved path is not valid UTF-8".to_string())?;
+    #[cfg(windows)]
+    let rendered = rendered.replace('\\', "/");
+    #[cfg(windows)]
+    if !rendered.starts_with('/') {
+        return Ok(format!("file:///{rendered}"));
+    }
     Ok(format!("file://{rendered}"))
 }
 
@@ -3026,12 +3043,9 @@ fn run_ui_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
     let (target_label, backend) = match target {
         reddb::server::ui_bridge::UiTarget::File => {
             let file_uri = or_fail_error(canonicalize_file_uri(&uri), "ui", json_mode);
-            let db_path = file_uri
-                .strip_prefix("file://")
-                .unwrap_or(&file_uri)
-                .to_string();
+            let db_path = local_file_path(&file_uri);
             let runtime = or_fail_error(
-                reddb::RedDBRuntime::with_options(reddb::api::RedDBOptions::persistent(&db_path))
+                reddb::RedDBRuntime::with_options(reddb::api::RedDBOptions::persistent(db_path))
                     .map_err(|err| format!("open {db_path}: {err}")),
                 "ui",
                 json_mode,
@@ -6754,9 +6768,16 @@ mod tests {
                 ("REDDB_PRIMARY_ADDR", "http://primary:55055"),
             ],
             || {
-                let cfg = build_server_config(&HashMap::new(), None).unwrap();
+                let cfg =
+                    build_server_config(&parse_cmd("server", &["server"]).flags, None).unwrap();
                 assert_eq!(cfg.role, "replica");
                 assert_eq!(cfg.primary_addr.as_deref(), Some("http://primary:55055"));
+
+                let flags = parse_cmd("server", &["server", "--role", "standalone"]).flags;
+                assert_eq!(
+                    build_server_config(&flags, None).unwrap().role,
+                    "standalone"
+                );
             },
         );
 
@@ -6824,6 +6845,7 @@ mod tests {
             || {
                 let cfg =
                     build_server_config(&parse_cmd("server", &["server"]).flags, None).unwrap();
+                assert_eq!(cfg.role, "standalone");
                 assert_eq!(
                     cfg.path.as_deref(),
                     Some(std::path::Path::new("/data/data.rdb"))
@@ -6932,11 +6954,22 @@ mod tests {
             rel.starts_with("file:///") && rel.ends_with("/relative.rdb"),
             "{rel}"
         );
-        assert_eq!(rel, format!("file://{}/relative.rdb", cwd.display()));
         assert_eq!(
-            canonicalize_file_uri("./data/x.rdb").expect("canonicalizes"),
-            format!("file://{}/data/x.rdb", cwd.display())
+            std::path::Path::new(local_file_path(&rel)),
+            cwd.join("relative.rdb")
         );
+        let nested = canonicalize_file_uri("./data/x.rdb").expect("canonicalizes");
+        assert_eq!(
+            std::path::Path::new(local_file_path(&nested)),
+            cwd.join("data/x.rdb")
+        );
+        #[cfg(windows)]
+        for path in [r"D:\data\red.rdb", "file:///D:/data/red.rdb"] {
+            assert_eq!(
+                canonicalize_file_uri(path).unwrap(),
+                "file:///D:/data/red.rdb"
+            );
+        }
         for input in [
             "file:///var/lib/reddb/data.rdb",
             "file:///var/lib/../lib/./reddb/data.rdb",
