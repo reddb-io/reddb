@@ -1088,17 +1088,16 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "writer child failed: {status}");
             if torn {
-                let wal = std::fs::read_dir(dir.path())
-                    .unwrap()
-                    .map(|e| e.unwrap().path())
-                    .filter(|f| {
-                        f.file_name()
-                            .is_some_and(|n| n.to_string_lossy().contains("wal"))
-                    })
-                    .max_by_key(|f| std::fs::metadata(f).unwrap().len())
-                    .expect("the store's WAL");
+                let wal = reddb_file::layout::unified_wal_path(&path);
+                let mut records = crate::storage::wal::WalReader::open(&wal).unwrap().iter();
+                for record in records.by_ref() {
+                    record.expect("complete WAL before injecting a torn write");
+                }
+                // Cut the last frame, not the zero-filled reserve after the logical end.
+                let end = records.next_record_lsn();
+                drop(records);
                 let file = std::fs::OpenOptions::new().write(true).open(&wal).unwrap();
-                file.set_len(file.metadata().unwrap().len() - 7).unwrap();
+                file.set_len(end - 7).unwrap();
             }
             let rows = {
                 let rt = open_bounded(&path, 256);
