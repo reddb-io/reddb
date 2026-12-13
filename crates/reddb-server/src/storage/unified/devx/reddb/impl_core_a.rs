@@ -1805,7 +1805,19 @@ impl RedDB {
         let query_allowed = if self.options.mode == StorageMode::Persistent && !embedded_single_file
         {
             let authority = self.physical_authority_status();
-            (authority.native_bootstrap_ready || authority.sidecar_loaded_from.is_some())
+            // The native registry is a bounded sample. A complete internal record
+            // can supply the omitted entries only for the same healthy generation.
+            let sampled_registry = report.state == HealthState::Healthy
+                && authority.native_registry_complete == Some(false)
+                && authority.native_catalog_complete == Some(true)
+                && authority.native_recovery_complete == Some(true)
+                && authority.preference == "internal_record"
+                && authority.native_header_repair_policy.as_deref() == Some("in_sync")
+                && authority.native_sequence.is_some()
+                && authority.native_sequence == authority.metadata_sequence;
+            (authority.native_bootstrap_ready
+                || authority.sidecar_loaded_from.is_some()
+                || sampled_registry)
                 && report.allows_serving_traffic()
         } else {
             report.allows_serving_traffic()
