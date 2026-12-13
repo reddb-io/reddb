@@ -25,6 +25,21 @@ pub(super) struct CheckpointWalBatch {
     incomplete: bool,
 }
 
+pub(super) fn checkpoint_row_id(record: &[u8]) -> std::io::Result<Option<EntityId>> {
+    let frame = reddb_file::decode_native_entity_record_frame(record)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+    let entity = frame.map_or(record, |frame| frame.entity);
+    let mut position = 0;
+    let id = read_varu64(entity, &mut position).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid checkpoint WAL entity ID",
+        )
+    })?;
+    // Table names are either inline (0) or interned in the RER2 vocabulary (6).
+    Ok(matches!(entity.get(position), Some(0 | 6)).then(|| EntityId::new(id)))
+}
+
 impl CheckpointWalBatch {
     pub(super) fn encode(
         tx_id: u64,
@@ -101,20 +116,9 @@ impl CheckpointWalBatch {
             if batch.incomplete {
                 return Ok(());
             }
-            let frame = reddb_file::decode_native_entity_record_frame(record).map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-            })?;
-            let entity = frame.map_or(record, |frame| frame.entity);
-            let mut position = 0;
-            let id = read_varu64(entity, &mut position).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid checkpoint WAL entity ID",
-                )
-            })?;
-            if entity.get(position) != Some(&0) {
+            let Some(id) = checkpoint_row_id(record)? else {
                 return Ok(());
-            }
+            };
             let bytes = collection.len().saturating_add(192);
             if batch.rows.len() == ROW_REFERENCES_MAX
                 || batch.bytes.saturating_add(bytes) > REFERENCE_BATCH_BYTES_MAX
@@ -125,7 +129,7 @@ impl CheckpointWalBatch {
             }
             batch.rows.push(CheckpointWalRow {
                 collection: collection.to_owned(),
-                id: EntityId::new(id),
+                id,
                 reference: WalRowReference {
                     generation,
                     offset: action_offset + offset as u64,

@@ -729,21 +729,10 @@ impl DurableRows {
     }
 
     fn remember(&mut self, collection: &str, record: Vec<u8>, limit: usize) {
-        let frame = match reddb_file::decode_native_entity_record_frame(&record) {
-            Ok(frame) => frame,
-            Err(_) => return,
-        };
-        let entity = frame.map_or(record.as_slice(), |frame| frame.entity);
-        let mut position = 0;
-        let Ok(id) = read_varu64(entity, &mut position) else {
+        let Ok(Some(id)) = super::checkpoint_wal::checkpoint_row_id(&record) else {
             return;
         };
-        // The existing entity codec's table-row discriminator follows its ID.
-        // Other models keep their existing inline/checkpoint paths.
-        if entity.get(position) != Some(&0) {
-            return;
-        }
-        let key = (collection.to_owned(), EntityId::new(id));
+        let key = (collection.to_owned(), id);
         let standalone_bytes = record
             .capacity()
             .saturating_add(2 * (collection.len() + 128));
@@ -894,19 +883,17 @@ impl UnifiedStore {
             let limit = limit / 2;
             for action in actions {
                 match action {
-                    StoreWalAction::UpsertEntityRecord { collection, record } => {
-                        if !skip_row_retention {
-                            retained.remember(&collection, record, limit);
-                        }
+                    StoreWalAction::UpsertEntityRecord { collection, record }
+                        if !skip_row_retention =>
+                    {
+                        retained.remember(&collection, record, limit);
                     }
                     StoreWalAction::BulkUpsertEntityRecords {
                         collection,
                         records,
-                    } => {
-                        if !skip_row_retention {
-                            for record in records {
-                                retained.remember(&collection, record, limit);
-                            }
+                    } if !skip_row_retention => {
+                        for record in records {
+                            retained.remember(&collection, record, limit);
                         }
                     }
                     StoreWalAction::DeleteEntityRecord {
@@ -1394,6 +1381,34 @@ mod tests {
         entity.created_at = 0;
         entity.updated_at = 0;
         UnifiedStore::serialize_entity_record(&entity, None, STORE_VERSION_V11)
+    }
+
+    #[test]
+    fn retained_rows_accept_inline_and_interned_table_names() {
+        let mut entity = UnifiedEntity::table_row(EntityId::new(7), "rows", 7, vec![]);
+        entity.data = EntityData::Row(RowData::with_names(
+            vec![Value::Integer(19)],
+            vec!["n".into()],
+        ));
+        let inline = reddb_engine::storage::metadata_codec::serialize_entity_record(
+            &entity,
+            None,
+            STORE_VERSION_V11,
+        );
+        let paged = UnifiedStore::serialize_entity_record(&entity, None, STORE_VERSION_V11);
+        assert!(paged.starts_with(b"RER2"));
+        let StoreWalAction::UpsertEntityRecord { record, .. } =
+            StoreWalAction::upsert_entity("rows", &entity, None, STORE_VERSION_V11)
+        else {
+            panic!("expected a single upsert")
+        };
+        assert_eq!(record, paged);
+        let mut retained = DurableRows::default();
+        let key = ("rows".into(), entity.id);
+        for image in [inline, paged] {
+            retained.remember("rows", image.clone(), 8192);
+            assert_eq!(retained.rows.get(&key), Some(&image));
+        }
     }
 
     #[test]

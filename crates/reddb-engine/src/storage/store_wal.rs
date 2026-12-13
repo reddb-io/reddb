@@ -72,7 +72,7 @@ impl StoreWalAction {
     ) -> Self {
         Self::UpsertEntityRecord {
             collection: Self::canonical_name(collection),
-            record: super::metadata_codec::serialize_entity_record(
+            record: super::metadata_codec::serialize_paged_entity_record(
                 entity,
                 metadata,
                 format_version,
