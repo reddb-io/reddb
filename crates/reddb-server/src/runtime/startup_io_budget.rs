@@ -149,6 +149,9 @@ fn compare_sparse_startup(path: &std::path::Path, options: RedDBOptions, profile
     prepared.flush().expect("publish prepared roots");
     drop(prepared);
 
+    // A writable boot can publish derived state. Run the child before each
+    // in-process measurement so the compact and sparse opens have the same setup.
+    measure_fresh_process(path, profile, "compact");
     let (small, small_read_bytes) = measure_pager_read_bytes(|| {
         let start = Instant::now();
         let runtime = RedDBRuntime::with_options(options.clone()).expect("open compact file");
@@ -161,7 +164,6 @@ fn compare_sparse_startup(path: &std::path::Path, options: RedDBOptions, profile
         runtime
     });
     drop(small);
-    measure_fresh_process(path, profile, "compact");
 
     let allocated_bytes_before = allocated_bytes(&path);
     let file = std::fs::OpenOptions::new()
