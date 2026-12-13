@@ -41,6 +41,7 @@ use super::ai::ner::{
 };
 use super::statement_frame::{EffectiveScope, ReadFrame};
 use super::RedDBRuntime;
+use crate::utils::partial_top_k;
 use crate::api::{RedDBError, RedDBResult};
 use crate::application::SearchContextInput;
 use crate::storage::unified::entity::{EntityData, EntityKind, UnifiedEntity};
@@ -804,41 +805,6 @@ pub fn match_schema(
             .map(|(k, v)| (k, v.into_iter().collect()))
             .collect(),
     })
-}
-
-/// Keep the top `k` items under `cmp` without a full O(n log n) sort when it
-/// pays off. Output is **bit-identical** to `items.sort_by(cmp);
-/// items.truncate(k)` for any input: the small-`n` branch performs exactly
-/// that stable sort, and the quickselect branch appends the original index as
-/// the final tie-break, making the comparator a strict total order so the
-/// unstable partition/sort reproduces the stable sort's first `k` elements
-/// (including the caller's own tie-breaks and any NaN/None fallback baked into
-/// `cmp`). Mirrors `join_filter::ordering::top_k_records_by_order_by_with_db`.
-fn partial_top_k<T: Clone>(
-    items: &mut Vec<T>,
-    k: usize,
-    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
-) {
-    let n = items.len();
-    if k == 0 {
-        items.clear();
-        return;
-    }
-    // Quickselect only beats a full sort with headroom (n > 2k); below that,
-    // reproduce the original stable sort + truncate verbatim.
-    if n <= k.saturating_mul(2) {
-        items.sort_by(|a, b| cmp(a, b));
-        items.truncate(k);
-        return;
-    }
-    let mut idxs: Vec<usize> = (0..n).collect();
-    idxs.select_nth_unstable_by(k - 1, |&a, &b| {
-        cmp(&items[a], &items[b]).then_with(|| a.cmp(&b))
-    });
-    idxs.truncate(k);
-    idxs.sort_by(|&a, &b| cmp(&items[a], &items[b]).then_with(|| a.cmp(&b)));
-    let orig = std::mem::take(items);
-    *items = idxs.into_iter().map(|i| orig[i].clone()).collect();
 }
 
 // ---------------------------------------------------------------------------
