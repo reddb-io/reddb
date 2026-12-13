@@ -4302,12 +4302,15 @@ mod checkpoint_work_tests {
                     manager.update(row(id, 9)).expect("update version");
                 }
                 let entity = manager.get(EntityId::new(id)).expect("changed entity");
-                actions.push(StoreWalAction::upsert_entity(
-                    "rows",
-                    &entity,
-                    None,
-                    store.format_version(),
-                ));
+                // Sparse publication verifies the exact paged image against the WAL.
+                actions.push(StoreWalAction::UpsertEntityRecord {
+                    collection: "rows".to_owned(),
+                    record: UnifiedStore::serialize_entity_record(
+                        &entity,
+                        None,
+                        store.format_version(),
+                    ),
+                });
             }
             let references = store
                 .commit
@@ -4534,8 +4537,12 @@ mod checkpoint_work_tests {
                 .push(((id as u64).to_be_bytes().to_vec(), vec![42; 4096 - 8]))
                 .unwrap();
         }
-        assert!(pager.dirty_page_count() > 0);
+        let before = pager.dirty_page_count();
         builder.flush().unwrap();
+        // Splits and index pages can push the tree past the partial flush budget.
+        assert!(pager.dirty_page_count() < before / 2);
+        assert_eq!(pager.manifest_page_id().unwrap(), root);
+        pager.sync().unwrap();
         assert_eq!(pager.dirty_page_count(), 0);
         assert_eq!(pager.manifest_page_id().unwrap(), root);
         assert_eq!(
