@@ -943,6 +943,7 @@ pub struct LiveClusterCoordinator {
     known_ddl_sqls: RwLock<BTreeMap<String, (String, String)>>,
     peers: RwLock<BTreeMap<String, ClusterPeerInfo>>,
     failure_domains: FailureDomains,
+    managed: managed::Reconciliation,
     routing_policy: RwLock<RoutingPolicy>,
     forward_coordinator: ForwardCoordinator,
     /// Last committed `FileControlPlaneLog` entry index materialized locally.
@@ -1032,6 +1033,7 @@ impl LiveClusterCoordinator {
             known_ddl_sqls: RwLock::new(BTreeMap::new()),
             peers: RwLock::new(peer_map),
             failure_domains: FailureDomains::from_env(),
+            managed: managed::Reconciliation::default(),
             routing_policy,
             forward_coordinator,
             applied_cp_index: AtomicU64::new(0),
@@ -1525,6 +1527,9 @@ impl LiveClusterCoordinator {
                     crate::json::Value::String(p.redwire_addr.clone()),
                 );
                 m.insert("is_witness".into(), crate::json::Value::Bool(p.is_witness));
+                if self.supervisor.inventory_id().is_some() {
+                    self.describe_placement(&p.node_id, &mut m);
+                }
                 crate::json::Value::Object(m)
             })
             .collect();
@@ -1602,6 +1607,9 @@ impl LiveClusterCoordinator {
             "node_id".into(),
             crate::json::Value::String(self.config.node_id.clone()),
         );
+        if self.supervisor.inventory_id().is_some() {
+            self.describe_membership(&mut root);
+        }
         root.insert(
             "slot_count".into(),
             crate::json::Value::Integer(i64::from(PRODUCTION_HASH_SLOT_COUNT)),
@@ -2715,6 +2723,9 @@ impl LiveClusterCoordinator {
 
         let ranges: Vec<RangeOwnership> = self.catalog.read().entries().cloned().collect();
         if ranges.is_empty() {
+            if self.supervisor.inventory_id().is_some() {
+                self.reconcile_membership(&live_set).await;
+            }
             return;
         }
 
@@ -2940,6 +2951,9 @@ impl LiveClusterCoordinator {
         //    and hot-range online auto-split (bounded so background policy work
         //    never competes with crash recovery or hot-path writes).
         if repairs_this_pass == 0 && self.supervisor.is_control_leader() {
+            if self.supervisor.inventory_id().is_some() {
+                self.reconcile_membership(&live_set).await;
+            }
             self.reconcile_tiering_and_auto_split(&live_set, &local_wms, &peer_wms)
                 .await;
         }

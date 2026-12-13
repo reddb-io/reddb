@@ -3,6 +3,8 @@
 use super::*;
 use crate::replication::supervisor::SupervisorConfig;
 
+type Object = crate::json::Map<String, crate::json::Value>;
+
 impl ClusterConfig {
     pub(crate) fn prepare_inventory(&self, sup: &mut SupervisorConfig) -> Result<String, String> {
         let voters = std::env::var("REDDB_CLUSTER_VOTERS").map_err(|e| e.to_string())?;
@@ -97,6 +99,14 @@ impl ClusterConfig {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Reconciliation {
+    next_probe: AtomicU64,
+    cursor: AtomicU64,
+    stable_since: AtomicU64,
+    next_balance: AtomicU64,
+}
+
 impl LiveClusterCoordinator {
     pub(crate) fn ready_to_route(&self) -> bool {
         self.supervisor.inventory_id().is_none()
@@ -119,6 +129,95 @@ impl LiveClusterCoordinator {
             return Err("peer is not an authorized data-only member".into());
         }
         Ok(())
+    }
+
+    pub(super) fn describe_placement(&self, id: &str, object: &mut Object) {
+        use crate::json::Value;
+        object.insert(
+            "control_voter".into(),
+            Value::Bool(self.supervisor.is_voter(id)),
+        );
+        if let Some(host) = self.failure_domains.host(id) {
+            object.insert("host_id".into(), Value::String(host.to_string()));
+        }
+        if let Some(disk) = self.failure_domains.disk(id) {
+            object.insert("disk_id".into(), Value::String(disk.to_string()));
+        }
+    }
+
+    pub(super) fn describe_membership(&self, object: &mut Object) {
+        use crate::json::Value;
+        let peers = self.peers.read();
+        let pending = self
+            .config
+            .peers
+            .iter()
+            .filter(|p| !peers.contains_key(&p.node_id))
+            .map(|p| Value::String(p.node_id.clone()))
+            .collect();
+        object.insert("pending_members".into(), Value::Array(pending));
+        object.insert(
+            "admitted".into(),
+            Value::Bool(peers.contains_key(&self.config.node_id)),
+        );
+        object.insert(
+            "lease_valid".into(),
+            Value::Bool(self.supervisor.has_valid_cluster_lease()),
+        );
+    }
+
+    /// Called by the single-flight repair pass, never from the heartbeat task.
+    pub(super) async fn reconcile_membership(self: &Arc<Self>, live: &BTreeSet<String>) {
+        if !self.supervisor.has_valid_cluster_lease() || self.supervisor.is_stopped() {
+            return;
+        }
+        let now = self.booted_at.elapsed().as_millis() as u64;
+        let state = &self.managed;
+        if now >= state.next_probe.load(Ordering::Relaxed) {
+            state.next_probe.store(now + 1000, Ordering::Relaxed);
+            let pending = {
+                let peers = self.peers.read();
+                self.config
+                    .peers
+                    .iter()
+                    .filter(|p| !peers.contains_key(&p.node_id))
+                    .collect::<Vec<_>>()
+            };
+            if !pending.is_empty() {
+                let idx = state.cursor.fetch_add(1, Ordering::Relaxed) as usize % pending.len();
+                let peer = pending[idx];
+                if self
+                    .join_member_with_options(peer.clone(), false)
+                    .await
+                    .is_ok()
+                {
+                    tracing::info!(node_id = %peer.node_id, "cluster member admitted");
+                    state.stable_since.store(0, Ordering::Relaxed);
+                    state.next_balance.store(0, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+        // Repair missing copies first. Avoid handing an owner back to a flapping pod.
+        if live.len() != self.peers.read().len() {
+            state.stable_since.store(0, Ordering::Relaxed);
+            state.next_balance.store(0, Ordering::Relaxed);
+            return;
+        }
+        let since = state.stable_since.load(Ordering::Relaxed);
+        if since == 0 {
+            state.stable_since.store(now, Ordering::Relaxed);
+            return;
+        }
+        if now.saturating_sub(since) < self.config.failover_unreachable_ms
+            || now < state.next_balance.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        state.next_balance.store(now + 10_000, Ordering::Relaxed);
+        if let Err(error) = self.rebalance_cluster_online(None).await {
+            tracing::warn!(%error, "automatic cluster rebalance deferred");
+        }
     }
 }
 
