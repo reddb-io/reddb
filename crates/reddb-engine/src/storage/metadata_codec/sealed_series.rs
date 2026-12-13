@@ -279,7 +279,12 @@ fn scalar_series(entity: UnifiedEntity) -> Option<(BlockGroup, Option<u64>)> {
 fn entity_kind(frame: &NativeEntityRecordFrame<'_>) -> Option<u8> {
     // The kind byte follows the variable-length entity ID.
     let id_end = frame.entity.iter().position(|byte| byte & 0x80 == 0)?;
-    frame.entity.get(id_end + 1).copied()
+    // Table rows use tag 0 for inline names and 6 for interned names.
+    // Both need the same grouping policy during packing and recovery.
+    match frame.entity.get(id_end + 1) {
+        Some(6) => Some(0),
+        tag => tag.copied(),
+    }
 }
 
 /// Pack a bounded checkpoint write batch without changing its keys or entity
