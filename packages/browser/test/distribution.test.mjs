@@ -235,8 +235,12 @@ test('installed package matches the native embedded SDK across collection models
   })
   const stdio = await readFile(resolve(root, 'crates/reddb-server/src/rpc_stdio.rs'), 'utf8')
   const catalog = stdio.match(/const STDIO_METHOD_CATALOG:[\s\S]*?= &\[([\s\S]*?)\];/)[1]
-  const methods = [...catalog.matchAll(/(?:stdio|cache)_method\(\s*"([^"]+)"/g)].map(match => match[1])
+  const sync = await readFile(resolve(root, 'crates/reddb-wire/src/sync.rs'), 'utf8')
+  const rowV1 = sync.match(/pub const ROW_V1: &str = "([^"]+)"/)[1]
+  const methods = [...catalog.matchAll(/^\s*\w+\(\s*([^,)\s]+)/gm)]
+    .map(([, method]) => method === 'reddb_wire::sync::ROW_V1' ? rowV1 : JSON.parse(method))
   assert.deepEqual(expected.methods.filter(method => !method.startsWith('auth.')), methods.filter(method => method !== 'close').sort())
+  assert.equal(expected.sync, 'synced')
   assert.equal(expected.get, 5)
   assert.deepEqual(expected.cursor, [4, 2, false])
   assert.equal(expected.closedCursor, 'CURSOR_NOT_FOUND')

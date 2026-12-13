@@ -42,6 +42,10 @@ export async function exerciseEmbedded(open) {
   }
   try {
     observations.health = (await rpc('health')).ok
+    const server = { id: 'flight', revision: '1', body: 'GIG' }
+    observations.sync = await rpc('sync.row.v1', {
+      drafts: 'parity_drafts', id: server.id, server, draft: { ...server, base_rev: server.revision },
+    })
     await rpc('checkpoint')
     observations.protocol = (await rpc('version')).protocol
     await query('CREATE TABLE parity_rows (n INTEGER)')
