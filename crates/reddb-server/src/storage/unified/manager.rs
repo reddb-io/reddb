@@ -251,9 +251,8 @@ mod tests {
             (
                 "runtime/graph_dsl.rs",
                 include_str!("../../runtime/graph_dsl.rs"),
-                1,
-                "remaining legacy debt: unused edge-property helper; search expansion \
-                 now uses snapshot visitors and RLS-gated hydration",
+                0,
+                "graph expansion uses snapshot visitors and RLS-gated hydration",
             ),
             (
                 "runtime/graph_tvf.rs",

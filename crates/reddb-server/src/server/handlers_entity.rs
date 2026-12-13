@@ -1708,10 +1708,11 @@ mod tests {
             "replay must return the committed body byte-for-byte"
         );
 
-        let scan_text = scan_body(&server, "events");
-        assert!(
-            scan_text.contains("\"name\":\"first\"") && !scan_text.contains("\"name\":\"second\""),
-            "{scan_text}"
+        let page: serde_json::Value = serde_json::from_str(&scan_body(&server, "events")).unwrap();
+        assert_eq!(page["total"], 1);
+        assert_eq!(
+            page["items"][0]["data"]["columns"],
+            serde_json::json!([1, "first"])
         );
     }
 

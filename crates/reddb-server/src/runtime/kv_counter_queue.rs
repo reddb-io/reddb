@@ -28,7 +28,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn replicated_counter_queue_flushes_at_eight_and_returns_each_receipt() {
+    fn replicated_counter_queue_flushes_at_batch_limit_and_returns_each_receipt() {
         let runtime = RedDBRuntime::with_options(
             crate::RedDBOptions::in_memory()
                 .with_replication(crate::replication::ReplicationConfig::primary()),
@@ -38,6 +38,11 @@ mod tests {
         let base = runtime.primary_logical_head_lsn();
         let row = runtime.inner.rmw_locks.lock_for("counts", "hot");
         let gate = row.lock();
+        // Fill all but eight slots without spawning a thread per slot.
+        let limit = reddb_file::PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT;
+        let waiters = &row.counter_waiters.get_or_init(Default::default).1;
+        let (queued, replies): (Vec<_>, Vec<_>) = (8..limit).map(|_| mpsc::channel()).unzip();
+        *waiters.pending.lock() = queued;
         let mut writers = Vec::new();
         for _ in 0..9 {
             let rt = runtime.clone();
@@ -71,6 +76,12 @@ mod tests {
             assert_eq!(value, index as i64 + 1);
             assert_eq!(lsn, base + index as u64 + 1);
             assert_eq!(head, if index < 8 { base } else { base + 8 });
+        }
+        for reply in replies {
+            reply
+                .try_recv()
+                .expect("batch released")
+                .expect("published");
         }
         assert_eq!(runtime.primary_logical_head_lsn(), base + 9);
     }
