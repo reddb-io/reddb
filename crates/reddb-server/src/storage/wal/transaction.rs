@@ -27,8 +27,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use parking_lot::Mutex;
-#[cfg(test)]
-use parking_lot::MutexGuard;
 
 use super::append_coordinator::WalAppendCoordinator;
 use super::record::WalRecord;
@@ -368,17 +366,6 @@ impl TransactionManager {
         })
     }
 
-    #[cfg(test)]
-    fn wal_writer(&self) -> Result<MutexGuard<'_, WalWriter>, TxError> {
-        // parking_lot::Mutex does not poison on panic, so this is
-        // infallible. We keep the `Result` return type to avoid
-        // touching every call site, but the error variant is now
-        // unreachable in normal operation. Tests that previously
-        // poisoned the std::sync::Mutex deliberately have been
-        // adjusted to assert the new non-poisoning behaviour.
-        Ok(self.wal.lock())
-    }
-
     fn active_transactions_write(&self) -> RwLockWriteGuard<'_, Vec<u64>> {
         self.active_transactions
             .write()
@@ -590,7 +577,7 @@ mod tests {
     fn read_only_commit_fast_path_and_subsequent_write_commit() {
         let f = TxFixture::new("ro_fast_path");
         let page_id = f.alloc_page(None);
-        let durable_before = f.tm.wal_writer().unwrap().durable_lsn();
+        let durable_before = f.tm.wal.lock().durable_lsn();
         let size_before = std::fs::metadata(&f.wal_path).unwrap().len();
         assert_eq!(size_before, reddb_file::WAL_FILE_HEADER_BYTES as u64);
 
@@ -601,7 +588,7 @@ mod tests {
             assert!(!f.tm.active_transactions().contains(&id));
         }
         assert_eq!(
-            f.tm.wal_writer().unwrap().durable_lsn(),
+            f.tm.wal.lock().durable_lsn(),
             durable_before,
             "RO commit must not advance durable_lsn"
         );

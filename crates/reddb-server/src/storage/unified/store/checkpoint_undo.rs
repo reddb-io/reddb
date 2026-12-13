@@ -342,15 +342,18 @@ mod tests {
                     std::fs::read(&wal_path).unwrap(),
                     std::fs::read(&path).unwrap(),
                 );
-                let (image_offset, original_image) = WalReader::open(&wal_path)
-                    .unwrap()
-                    .iter()
+                let mut records = WalReader::open(&wal_path).unwrap().iter();
+                let (image_offset, original_image) = records
+                    .by_ref()
                     .filter_map(|i| match i.unwrap() {
                         (off, img @ WalRecord::FullPageImage { .. }) => Some((off, img)),
                         _ => None,
                     })
                     .last()
                     .unwrap();
+                // V4 reserves a zero tail after the last complete frame.
+                let logical_end = usize::try_from(records.next_record_lsn()).unwrap();
+                drop(records);
                 for corruption in 0..6 {
                     let mut image = original_image.clone();
                     if let WalRecord::FullPageImage {
@@ -374,6 +377,7 @@ mod tests {
                     }
                     let mut invalid_wal = baseline_wal.clone();
                     if corruption == 5 {
+                        invalid_wal.truncate(logical_end);
                         invalid_wal.extend(image.encode());
                     } else {
                         let off = usize::try_from(image_offset).unwrap();
@@ -404,7 +408,7 @@ mod tests {
                     let twal = reddb_file::layout::unified_wal_path(&tpath);
                     std::fs::create_dir_all(twal.parent().unwrap()).unwrap();
                     std::fs::write(&tpath, &baseline_pages).unwrap();
-                    let mut torn = baseline_wal.clone();
+                    let mut torn = baseline_wal[..logical_end].to_vec();
                     torn.extend_from_slice(tail);
                     std::fs::write(&twal, &torn).unwrap();
                     assert_gen2_rows(&UnifiedStore::open_with_config(&tpath, config()).unwrap());
