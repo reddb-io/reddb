@@ -13,7 +13,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 ARG REDDB_CARGO_FEATURES=""
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends protobuf-compiler \
+    && apt-get install -y --no-install-recommends protobuf-compiler curl \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -41,7 +41,18 @@ RUN CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,-z,pack-rel
     && mkdir -p /image/data/red /image/etc/reddb \
     && touch /image/data/red/.keep /image/etc/reddb/.keep
 
+# The S3 transport invokes curl. Keep its runtime dependencies out of local-only images.
+RUN mkdir -p /image/transport && case ",$(echo "$REDDB_CARGO_FEATURES" | tr ' ' ',')," in \
+    *,backend-s3,*) \
+        mkdir -p /image/transport/usr/bin /image/transport/usr/lib && \
+        cp /usr/bin/curl /image/transport/usr/bin/ && \
+        ldd /usr/bin/curl | awk '$2 == "=>" && $3 ~ /^\// && $1 !~ /^(libc|libm|libpthread|libdl|libresolv|librt|libgcc_s)\.so/ {print $3}' \
+        | xargs cp -L -t /image/transport/usr/lib/ ;; \
+    esac
+
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+
+COPY --from=builder /image/transport/ /
 
 COPY --from=builder --chown=nonroot:nonroot /app/target/release/red /usr/local/bin/red
 COPY --from=builder --chown=nonroot:nonroot /image/data /data
