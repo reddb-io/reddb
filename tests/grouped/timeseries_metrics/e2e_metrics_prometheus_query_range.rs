@@ -601,6 +601,8 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
 
 #[test]
 fn prometheus_retention_retires_affected_sealed_batches() {
+    use reddb::storage::engine::PageType;
+
     const WRITER_PATH: &str = "REDDB_SEALED_RETENTION_TEST_WRITER_PATH";
     const CLOCK: &str = "REDDB_SEALED_RETENTION_TEST_CLOCK";
     const QUERY: &str = r#"temperature_c{room="lab"}"#;
@@ -659,6 +661,10 @@ fn prometheus_retention_retires_affected_sealed_batches() {
         pager
             .validate_owned_pages(&mixed_pages)
             .expect("mixed batch owns its pages");
+        for &id in &mixed_pages {
+            let page = pager.read_page(id).expect("sealed page");
+            assert_eq!(page.page_type().unwrap(), PageType::ColumnBlock);
+        }
 
         let (status, response) = query_range(&rt, QUERY, &expired_seconds, &expired_seconds, "1s");
         assert_eq!(status, 200, "{response}");
@@ -680,11 +686,24 @@ fn prometheus_retention_retires_affected_sealed_batches() {
         assert_eq!(archive_locations(&rt), batches[1..]);
         rt.checkpoint().expect("checkpoint retention outcome");
         rt.checkpoint().expect("release published retirements");
-        for page in mixed_pages {
+        let (pending, published) = pager.deferred_reclamation_pages().unwrap();
+        for id in mixed_pages {
             assert!(
-                pager.validate_owned_pages(&[page]).is_err(),
-                "page {page} is still allocated"
+                !pending.contains(&id) && !published.contains(&id),
+                "sealed page {id} is still awaiting retirement"
             );
+            if pager.validate_owned_pages(&[id]).is_ok() {
+                // The checkpoint can immediately reuse a released page for a tree.
+                let page = pager.read_page(id).expect("reused page");
+                let kind = page.page_type().unwrap();
+                assert!(
+                    matches!(
+                        kind,
+                        PageType::BTreeLeaf | PageType::NativeMeta | PageType::FreelistTrunk
+                    ),
+                    "sealed page {id} must be free or reused, got {kind:?}"
+                );
+            }
         }
         return;
     }
