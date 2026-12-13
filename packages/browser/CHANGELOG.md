@@ -1,5 +1,11 @@
 # @reddb-io/browser
 
+## 1.57.1
+
+### Patch Changes
+
+- [#3364](https://github.com/reddb-io/reddb/pull/3364) [`c5de10b`](https://github.com/reddb-io/reddb/commit/c5de10ba27983bfe51bec504d29749ad6e9ebaa7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Build the embedded WebAssembly engine without the native cluster coordinator. Native cluster members continue to schedule incremental checkpoints.
+
 ## 1.57.0
 
 ### Minor Changes
