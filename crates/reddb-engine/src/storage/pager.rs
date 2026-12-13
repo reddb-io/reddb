@@ -1967,6 +1967,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     ///    `header.page_count` + `header.freelist_head` to **both** superblock slots.
     /// 4. Evict `[new_page_count..old_page_count)` from cache and shrink the file via
     ///    `set_len` + `sync_all`.
+    ///
     /// Order in-memory free pages so subsequent `allocate_page()` calls pop the
     /// lowest page IDs first (used by `VACUUM FULL` to evacuate high pages so
     /// `truncate_trailing_free_pages()` can physically shrink the `.rdb` file).

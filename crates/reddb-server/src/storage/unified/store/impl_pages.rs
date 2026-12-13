@@ -881,9 +881,9 @@ impl UnifiedStore {
         let mut proofs = reddb_file::page_proof::CatalogProofs::new();
         if publishes_proofs {
             let mut ordered_live: Vec<(&String, &Arc<BTree>)> = live.iter().collect();
-            ordered_live.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            ordered_live.sort_unstable_by_key(|(a, _)| *a);
             let mut ordered_keys: Vec<(&String, &PublishedKeyIndex)> = keys.iter().collect();
-            ordered_keys.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            ordered_keys.sort_unstable_by_key(|(a, _)| *a);
             for tree in ordered_live
                 .into_iter()
                 .map(|(_, tree)| tree)
@@ -3457,7 +3457,7 @@ impl UnifiedStore {
                     .then_with(|| a_name.cmp(b_name))
             });
         } else {
-            ordered_collections.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            ordered_collections.sort_unstable_by_key(|(a, _)| *a);
         }
         let existing_keys = matches!(repack_scope, RepackScope::HighPagesAtOrAbove(_))
             .then(|| self.key_indices.read());
