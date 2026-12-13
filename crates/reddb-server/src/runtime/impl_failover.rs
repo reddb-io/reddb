@@ -7,6 +7,7 @@ use super::*;
 use crate::replication::fence::{FileTermStore, SharedTermStore, TermFence};
 use crate::replication::primary::PrimaryReplication;
 use crate::replication::quorum::QuorumCoordinator;
+#[cfg(any(windows, test))]
 use crate::replication::swap_db::ExclusiveSwapError;
 use crate::replication::ReplicationRole;
 
