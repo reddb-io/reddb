@@ -4527,9 +4527,9 @@ mod checkpoint_work_tests {
     #[test]
     fn large_tree_drains_dirty_pages_without_advancing_the_catalog() {
         let directory = tempfile::tempdir().unwrap();
-        let store = UnifiedStore::open(directory.path().join("data.rdb")).unwrap();
-        let pager = store.pager.as_ref().unwrap();
-        let mut builder = CheckpointTreeBuilder::new(pager, store.format_version(), None).unwrap();
+        let path = directory.path().join("data.rdb");
+        let pager = Arc::new(Pager::open(&path, PagerConfig::default()).unwrap());
+        let mut builder = CheckpointTreeBuilder::new(&pager, STORE_VERSION_CURRENT, None).unwrap();
         let root = pager.manifest_page_id().unwrap();
         let rows = CHECKPOINT_WRITEBACK_BYTES / 4096;
         for id in 0..rows {
@@ -4537,10 +4537,9 @@ mod checkpoint_work_tests {
                 .push(((id as u64).to_be_bytes().to_vec(), vec![42; 4096 - 8]))
                 .unwrap();
         }
-        let before = pager.dirty_page_count();
+        assert!(pager.dirty_page_count() > 0);
         builder.flush().unwrap();
-        // Splits and index pages can push the tree past the partial flush budget.
-        assert!(pager.dirty_page_count() < before / 2);
+        assert_eq!(pager.dirty_page_count(), 0);
         assert_eq!(pager.manifest_page_id().unwrap(), root);
         pager.sync().unwrap();
         assert_eq!(pager.dirty_page_count(), 0);
