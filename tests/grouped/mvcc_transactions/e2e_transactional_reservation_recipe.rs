@@ -3,6 +3,9 @@
 //! Expressed through public SQL: combines `UPDATE ... CLAIM`, an
 //! application-owned idempotency table, and queue work inside one transaction.
 
+#[path = "../../support/torn_commit.rs"]
+mod torn_commit;
+
 use crate::support::{self, exec, in_memory_runtime, text};
 use reddb::api::DurabilityMode;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -166,23 +169,6 @@ fn contains_bytes(haystack: &[u8], needle: &str) -> bool {
         .any(|w| w == needle.as_bytes())
 }
 
-fn commit_batch_span_containing(wal_path: &Path, needle: &str) -> (u64, u64) {
-    let records: Vec<_> = WalReader::open(wal_path)
-        .expect("wal opens")
-        .iter()
-        .collect::<std::io::Result<Vec<_>>>()
-        .expect("wal records decode");
-    let index = records
-        .iter()
-        .position(|(_, r)| matches!(r, WalRecord::TxCommitBatch { actions, .. } if actions.iter().any(|a| contains_bytes(a, needle))))
-        .unwrap_or_else(|| panic!("missing commit batch containing {needle}"));
-    let end = records
-        .get(index + 1)
-        .map(|(lsn, _)| *lsn)
-        .unwrap_or_else(|| std::fs::metadata(wal_path).expect("wal metadata").len());
-    (records[index].0, end)
-}
-
 fn batch_entity_payload_contains_text(actions: &[Vec<u8>], needle: &str) -> bool {
     actions.iter().any(|bytes| {
         match StoreWalAction::decode(bytes).expect("store WAL action decodes") {
@@ -206,43 +192,6 @@ fn batch_mutates_collection(actions: &[Vec<u8>], expected: &str) -> bool {
                 if collection == expected
         )
     })
-}
-
-/// Drop the last byte of one WAL record (and any later records) to simulate a torn commit batch.
-fn tear_wal_record_at(path: &Path, record_start: u64, record_end: u64) {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .expect("open wal");
-    let len = file.metadata().expect("wal metadata").len();
-    assert!(record_end <= len && record_end > reddb_file::WAL_FILE_HEADER_BYTES as u64);
-    file.set_len(record_end - 1).expect("truncate wal");
-    file.sync_all().expect("sync truncated wal");
-    drop(file);
-
-    let mut saw_torn_record = false;
-    for item in WalReader::open(path).expect("truncated wal opens").iter() {
-        match item {
-            Ok((lsn, _)) => assert!(
-                lsn < record_start,
-                "the selected commit batch remained complete after truncation"
-            ),
-            Err(error) => {
-                assert_eq!(
-                    error.kind(),
-                    std::io::ErrorKind::UnexpectedEof,
-                    "truncated commit batch must decode as an incomplete WAL tail: {error}"
-                );
-                saw_torn_record = true;
-                break;
-            }
-        }
-    }
-    assert!(
-        saw_torn_record,
-        "truncated WAL must expose an incomplete tail"
-    );
 }
 
 #[test]
@@ -404,10 +353,9 @@ fn torn_reservation_commit_batch_recovers_none_of_the_three_effects() {
         );
         clear_current_connection_id();
     }
-    let (start, end) = commit_batch_span_containing(&wal_path, "reserve-crash");
     std::fs::copy(&stable_db_image, db.path()).expect("restore stable db image");
     let _ = std::fs::remove_file(&stable_db_image);
-    tear_wal_record_at(&wal_path, start, end);
+    torn_commit::tear_commit_batch(&wal_path, "reserve-crash");
     {
         let rt = persistent_runtime(&db);
         set_current_connection_id(145609);
