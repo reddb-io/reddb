@@ -917,15 +917,18 @@ mod checkpoint_cut_test {
             let (ready, cut) = mpsc::channel();
             let (resume, proceed) = mpsc::channel();
             let worker = db.clone();
-            let handle = thread::spawn(move || {
-                CUT.set(Some((ready, proceed)));
-                assert!(worker.checkpoint_cluster_delta().unwrap());
-                let copies = take_republished_collections();
-                assert!(
-                    !copies.iter().any(|s| s.starts_with("changes:")),
-                    "{copies:?}"
-                );
-            });
+            let handle = thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    CUT.set(Some((ready, proceed)));
+                    assert!(worker.checkpoint_cluster_delta().unwrap());
+                    let copies = take_republished_collections();
+                    assert!(
+                        !copies.iter().any(|s| s.starts_with("changes:")),
+                        "{copies:?}"
+                    );
+                })
+                .unwrap();
             cut.recv_timeout(Duration::from_secs(60))
                 .expect("published delta");
             db.execute_query("INSERT INTO changes (id) VALUES (-1)")

@@ -1220,7 +1220,10 @@ impl RedDBRuntime {
             let mut retry_checkpoint = std::time::Instant::now();
             let mut allocator_pressure = super::allocator_pressure::AllocatorPressure::default();
             runtime.spawn_weak_ticker(
-                std::thread::Builder::new().name("reddb-maintenance".into()),
+                std::thread::Builder::new()
+                    .name("reddb-maintenance".into())
+                    // A checkpoint can descend through the paged tree and its proofs.
+                    .stack_size(8 * 1024 * 1024),
                 std::time::Duration::from_millis(200),
                 move |rt| {
                     if last_work.elapsed() >= work_interval {

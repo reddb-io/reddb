@@ -10194,6 +10194,57 @@ mod tests {
     }
 
     #[test]
+    fn kv_put_uses_the_key_to_select_the_compressed_third_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(dir.path().join("kv.rdb"))
+                .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                .unwrap(),
+        )
+        .unwrap();
+        let (coord, _, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let policy = serde_json::from_value(serde_json::json!({
+            "collection": "kv", "replication_factor": 3, "compress_third_replica": true
+        }))
+        .unwrap();
+        coord.apply_catalog_event(ClusterCatalogEvent::SetTieringPolicy { policy });
+        let store = db.db().store();
+        assert!(store
+            .checkpoint_compression
+            .set(Box::new(move |name| coord.third_replica_rows(name)))
+            .is_ok());
+        db.execute_query(r#"CREATE KV "kv""#).unwrap();
+        let payload = "sensor-reading:".repeat(80);
+        for upper in [false, true] {
+            let key = (0..1000)
+                .map(|n| format!("item{n}"))
+                .find(|key| (hash_shard_key_to_slot(key.as_bytes()).value() >= 8192) == upper)
+                .unwrap();
+            db.execute_query(&format!(r#"KV PUT "kv".{key} = '{payload}'"#))
+                .unwrap();
+        }
+        db.checkpoint().unwrap();
+        let tree = store.get_or_create_btree("kv").unwrap();
+        let mut cursor = tree.cursor_first().unwrap();
+        let mut lengths = Vec::new();
+        while let Some((_, bytes)) = cursor.next().unwrap() {
+            let (entity, _) =
+                UnifiedStore::deserialize_entity_record(&bytes, store.format_version()).unwrap();
+            let row = entity.data.as_row().unwrap();
+            let key = row.get_field("key").unwrap().display_string();
+            let upper = hash_shard_key_to_slot(key.as_bytes()).value() >= 8192;
+            assert_eq!(row.get_field("value"), Some(&Value::text(payload.clone())));
+            lengths.push((upper, bytes.len()));
+        }
+        lengths.sort_unstable();
+        assert_eq!(lengths.len(), 2);
+        assert!(
+            matches!(lengths[..], [(false, 1200..), (true, ..=255)]),
+            "{lengths:?}"
+        );
+    }
+
+    #[test]
     fn compressed_third_replica_selects_by_range_and_reopens_without_a_coordinator() {
         use reddb_file::native_value::ReplicaCompression::{Dense, Fast};
 
