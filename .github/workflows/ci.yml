@@ -662,19 +662,25 @@ jobs:
     # Individual durations are
     # visible in the matrix; a shard above 2x the median is the signal to
     # revisit the assignment.
-    name: Test Suite ${{ matrix.shard == 'unit' && 'unit' || format('shard ({0}/4)', matrix.shard) }}
+    name: Test Suite ${{ matrix.shard == 'unit' && format('unit ({0}/2)', matrix.part) || format('shard ({0}/4)', matrix.shard) }}
     needs:
       - gate
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
     runs-on: ubuntu-24.04
-    # The unit lane runs to completion (no fail-fast) and takes about 28 min on
-    # a quiet runner; a busy shared runner is 1.6x slower.
+    # Split the serial crash matrices across two runners. Preserve their
+    # exclusive CPU reservations and the per-test timeouts in the ci profile.
     timeout-minutes: ${{ matrix.shard == 'unit' && 60 || 20 }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [unit, 1, 2, 3, 4]
+        include:
+          - { shard: unit, part: 1 }
+          - { shard: unit, part: 2 }
+          - { shard: 1 }
+          - { shard: 2 }
+          - { shard: 3 }
+          - { shard: 4 }
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
@@ -723,9 +729,9 @@ jobs:
         if: matrix.shard == 'unit'
         env:
           RUST_MIN_STACK: "8388608"
-        run: cargo nextest run --workspace --locked --profile ci -E 'not kind(test)'
+        run: cargo nextest run --workspace --locked --profile ci -E 'not kind(test)' --partition count:${{ matrix.part }}/2
       - name: Qualify bounded MCU flash profiles
-        if: matrix.shard == 'unit'
+        if: matrix.shard == 'unit' && matrix.part == 1
         run: cargo nextest run --locked -p reddb-io-mcu --features host-flash-model --profile ci
       - name: Run integration-test shard
         if: matrix.shard != 'unit'
