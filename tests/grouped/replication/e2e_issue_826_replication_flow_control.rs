@@ -46,6 +46,9 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
                 "INSERT INTO issue_826_flow (id, name) VALUES ({id}, 'r{id}')"
             ))
             .expect("insert row");
+        if runtime.refresh_replication_flow_control() {
+            break;
+        }
     }
 
     let (status, metrics) = get(runtime.clone(), "/metrics");
