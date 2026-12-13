@@ -116,8 +116,8 @@ impl Drop for VisitorInsert {
     }
 }
 
-pub use reddb_engine::transaction::read::SnapshotContext;
 use reddb_engine::transaction::read::record_serializable_read;
+pub use reddb_engine::transaction::read::SnapshotContext;
 
 /// Install a connection id on the current thread for the duration of a
 /// statement. The Transaction State module is keyed
