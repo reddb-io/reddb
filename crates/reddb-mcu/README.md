@@ -1,7 +1,7 @@
 # reddb-io-mcu
 
 Experimental embedded integration package for RedDB. It composes board-owned byte I/O
-with the canonical RedDB SQL/RQL parser, local executor, pager, B-tree, RER1
+with the canonical RedDB SQL/RQL parser, local executor, pager, B-tree, paged
 records and `.rdb` layout.
 
 The board supplies a `VfsFile`; `Database<F>` supplies bounded paged SQL with a
@@ -12,12 +12,12 @@ rejected before execution. Files with catalog extensions this writer cannot
 preserve are rejected before mutation. A same-version canonical server can open
 and query the `.rdb` produced by this package.
 
-The package cross-compiles and links the Nano ESP32's dual-core
-`xtensa-esp32s3-espidf` firmware. The latest committed full-system receipt uses
-Espressif `esp-emu` 0.51.0; this preview repeats the host flash/reboot tests and
-the ESP32-S3 build, but does not claim a new emulator run. It also does not
-claim that the graph cross-compiles for every Arduino or the Pico SDK: the Pico
-2 target has no Rust `std`, so it still needs the `no_std + alloc` slice.
+Stable RedDB releases build the [Nano ESP32 firmware](firmware/nano-esp32/README.md)
+for `xtensa-esp32s3-espidf` from its standalone locked workspace. The versioned
+`reddb-nano-esp32-<version>.tar.gz` contains the experimental recovery workload.
+The release runs the host flash/reboot tests and cross-build. The latest committed
+full-system emulator receipt covers RedDB 1.33.5 with Espressif `esp-emu` 0.51.0.
+The Pico 2 target has no Rust `std`, so it still needs the `no_std + alloc` slice.
 Physical flash layout, sparse pieces, wear accounting and power-cut behavior
 belong in the concrete board `VfsFile`, never in the SQL engine or `.rdb`
 format. Flash adapters must implement `VfsFile::reserve` so capacity exhaustion
@@ -49,9 +49,7 @@ second process boot opens `state=Existing` and queries the same 43,200 rows
 without reinsertion or gateway. The ESP-IDF allocator prefers PSRAM for general
 heap allocations; every measured phase enforces at least 32 KiB of internal
 heap and 512 KiB of PSRAM headroom. The observed minima were 79,824 internal
-bytes and 8,224,572 PSRAM bytes on upstream `main` commit `65863978d`. The
-current preview firmware rebuild uses 3,858,384 of the 4,194,304-byte app
-partition (91.99%).
+bytes and 8,224,572 PSRAM bytes on upstream `main` commit `65863978d`.
 Physical Nano ESP32 execution and electrical power-cut testing remain separate
 qualification boundaries.
 

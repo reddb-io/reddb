@@ -648,6 +648,14 @@ jobs:
     with:
       version: ${{ needs.plan.outputs.package_version }}
 
+  nano:
+    needs: plan
+    if: ${{ !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
+    permissions: {contents: read}
+    uses: ./.github/workflows/nano-release.yml
+    with:
+      version: ${{ needs.plan.outputs.package_version }}
+
   documentation:
     name: Build and test the release site and playground
     needs: [plan, browser]
@@ -702,7 +710,7 @@ jobs:
 
   publish-github:
     name: GitHub Release
-    needs: [plan, build, artifact-sizes, platforms, driver-tests, browser, documentation, wasm-cluster]
+    needs: [plan, build, artifact-sizes, platforms, driver-tests, browser, nano, documentation, wasm-cluster]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -713,7 +721,8 @@ jobs:
       ${{ !inputs.build_only && always() && !cancelled() && !inputs.preview_platforms &&
           needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' &&
           needs.plan.result == 'success' && needs.build.result == 'success' &&
-          needs.browser.result == 'success' && needs.documentation.result == 'success' &&
+          needs.browser.result == 'success' && needs.nano.result == 'success' &&
+          needs.documentation.result == 'success' &&
           (needs.platforms.outputs.linux_x64 == 'false' || needs['wasm-cluster'].result == 'success') &&
           needs['driver-tests'].result == 'success' && needs['artifact-sizes'].result != 'cancelled' }}
     steps:
@@ -763,7 +772,8 @@ jobs:
           set -euo pipefail
           (
             cd release
-            find . -maxdepth 1 -type f \( -name 'red-*' -o -name 'red_client-*' -o -name 'reddb-node-*' -o -name 'reddb-ffi-*' -o -name 'reddb-io-browser-*.tgz' -o -name 'reddb-docs-*.tar.gz' \) ! -name '*.sha256' -print0 \
+            test -s "reddb-nano-esp32-${{ needs.plan.outputs.package_version }}.tar.gz"
+            find . -maxdepth 1 -type f \( -name 'red-*' -o -name 'red_client-*' -o -name 'reddb-node-*' -o -name 'reddb-ffi-*' -o -name 'reddb-io-browser-*.tgz' -o -name 'reddb-nano-esp32-*.tar.gz' -o -name 'reddb-docs-*.tar.gz' \) ! -name '*.sha256' -print0 \
               | sort -z \
               | xargs -0 sha256sum \
               | sed 's#  \./#  #'
@@ -944,6 +954,7 @@ jobs:
           - \`reddb-ffi-<platform>.tar.gz\`: version-matched shared embedded engine ABI and C header for native language drivers.
           - \`checksums.txt\` / \`SHA256SUMS\`: aggregate SHA-256 manifest for release binaries and SBOMs.
           - \`red-${TAG}.spdx.json\` / \`red-${TAG}.cyclonedx.json\`: source SBOMs for the release.
+          - \`reddb-nano-esp32-${TAG#v}.tar.gz\` contains the experimental Nano ESP32 telemetry and recovery firmware, ELF, partition layout and instructions. The merged image replaces flash contents.
           - \`artifact-sizes.md\`: non-blocking size report from the release workflow, not an installer input.
           MARKDOWN
           echo "---- composed body ----"

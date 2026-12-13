@@ -22,6 +22,7 @@
  *   - Cargo.toml                      (engine crate)
  *   - Cargo.lock                      (workspace package versions)
  *   - crates/reddb-* Cargo.toml       (publishable workspace crates)
+ *   - crates/reddb-mcu/firmware/nano-esp32 (standalone firmware and path packages)
  *   - drivers/js/package.json         (@reddb-io/sdk npm)
  *   - packages/browser/package.json   (@reddb-io/browser npm)
  *   - drivers/js-client/package.json  (@reddb-io/client npm — optional, Lane T #136)
@@ -98,6 +99,11 @@ const targets = [
   {
     label: 'crates/reddb-mcu/Cargo.toml',
     file: path.join(root, 'crates', 'reddb-mcu', 'Cargo.toml'),
+    type: 'cargo-toml',
+  },
+  {
+    label: 'crates/reddb-mcu/firmware/nano-esp32/Cargo.toml',
+    file: path.join(root, 'crates', 'reddb-mcu', 'firmware', 'nano-esp32', 'Cargo.toml'),
     type: 'cargo-toml',
   },
   {
@@ -243,6 +249,14 @@ syncCargoLock(path.join(root, 'Cargo.lock'), [
   'reddb-io-client',
   'reddb-io-client-connector',
 ])
+syncCargoLock(path.join(root, 'crates', 'reddb-mcu', 'firmware', 'nano-esp32', 'Cargo.lock'), [
+  'reddb-mcu-nano-esp32',
+  'reddb-io-mcu',
+  'reddb-io-engine',
+  'reddb-io-file',
+  'reddb-io-rql',
+  'reddb-io-types',
+])
 syncCargoLock(path.join(root, 'drivers', 'node', 'Cargo.lock'), [
   'reddb-io',
   'reddb-io-types',
@@ -297,6 +311,8 @@ const stageList = [
   'crates/reddb-rql/Cargo.toml',
   'crates/reddb-engine/Cargo.toml',
   'crates/reddb-mcu/Cargo.toml',
+  'crates/reddb-mcu/firmware/nano-esp32/Cargo.toml',
+  'crates/reddb-mcu/firmware/nano-esp32/Cargo.lock',
   'crates/reddb-wire/Cargo.toml',
   'crates/reddb-tonic/Cargo.toml',
   'crates/reddb-tonic-prost/Cargo.toml',

@@ -42,7 +42,9 @@ and write a one-line summary. Commit the generated
      on that immutable tag. The synchronized manifests and changelog were
      already generated in the release PR by `pnpm release:version`.
 5. `.github/workflows/release.yml` builds the selected binaries, runs the
-   driver tests (including a Python wheel) and tests the Browser npm tarball.
+   driver tests (including a Python wheel), tests the Browser npm tarball and
+   builds the Nano ESP32 firmware from the same release version. The MCU host
+   recovery tests and locked ESP32-S3 cross-build must pass before publication.
    The documentation and playground must pass with that same tarball before
    the GitHub Release is created. The release then publishes to npm, crates.io
    and GHCR. PyPI upload remains disabled.
@@ -366,10 +368,16 @@ before uploading it. The npm packager verifies its SHA-256 checksum and copies
 it into the matching `@reddb-io/red-*` package as `reddb.node`. The cross-compiled
 `-static` musl packages use the `red` subprocess.
 
-Each stable release includes `reddb-io-browser-X.Y.Z.tgz` and the tested
-`reddb-docs-X.Y.Z.tar.gz` site archive. Pages verifies the archive against
-`SHA256SUMS` before extracting it. Both archives, the binaries and the SBOMs
-are covered by the two aggregate SHA-256 manifests.
+Each stable release includes `reddb-io-browser-X.Y.Z.tgz`, the tested
+`reddb-docs-X.Y.Z.tar.gz` site archive and `reddb-nano-esp32-X.Y.Z.tar.gz`.
+Pages verifies the site archive against `SHA256SUMS` before extracting it.
+Both aggregate SHA-256 manifests cover the three archives, binaries and SBOMs.
+
+To rehearse the Nano build without publishing, run
+`gh workflow run ci.yml --ref <branch> -f nano_only=true`. The
+`nano-esp32-firmware` artifact contains a tarball with the merged image, ELF,
+partition table and recovery test instructions. Use a dedicated test board.
+The image can replace existing flash data and deliberately triggers a reset.
 
 - `checksums.txt` is the installer-facing contract. Automatic installers should
   fetch this manifest and verify the selected binary before execution.
@@ -425,6 +433,7 @@ The release workflow enforces the contract automatically:
   blocks every Node-side publish at the gate.
 - `scripts/verify-release-assets.sh` queries `gh release view --json
   assets`, asserts that each required binary, native addon, shared ABI archive,
+  Browser package, documentation archive, Nano firmware archive,
   `checksums.txt`, `SHA256SUMS`, `red-vX.Y.Z.spdx.json`, and
   `red-vX.Y.Z.cyclonedx.json` are present, and exits 1 with the explicit
   missing list on failure. Run it locally against any past tag to audit:

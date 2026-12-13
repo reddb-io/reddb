@@ -106,6 +106,11 @@ rebuilding. The release waits for the deployment result.
 The extended browser and interoperability suites remain in `browser.yml`.
 Compatibility runtime behavior checks run in `grpc-runtime-checks.yml`.
 
+Full CI and stable releases also call `nano-release.yml`. To exercise just
+the MCU host tests and the Nano ESP32 cross-build, dispatch `ci.yml` with
+`nano_only=true`. The stable release requires the versioned firmware archive
+before creating the GitHub release. Its checksum is included in `SHA256SUMS`.
+
 ## Platform switches
 
 Multiplatform workflows declare `ENABLE_*` variables in their top-level `env`.
