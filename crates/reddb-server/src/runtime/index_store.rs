@@ -1708,14 +1708,15 @@ impl IndexStore {
         })
     }
 
-    /// Whether any insert is currently in its index-publication window on
-    /// `collection` (fast lock-free-on-miss check for multi-row fast reads).
-    pub(crate) fn has_pending_insert_publications(&self, collection: &str) -> bool {
-        let Some(state) = self.collection_mutations.read().get(collection).cloned() else {
-            return false;
-        };
-        let pending = !state.inserting.lock().is_empty();
-        pending
+    /// Fast reads cannot answer misses or partial results while entries are still being published.
+    pub(crate) fn has_pending_index_publications(&self, collection: &str) -> bool {
+        let states = self.collection_mutations.read();
+        states
+            .get(UNSCOPED_MUTATION)
+            .is_some_and(|state| state.active.load(Ordering::SeqCst) != 0)
+            || states.get(collection).is_some_and(|state| {
+                state.active.load(Ordering::SeqCst) != 0 || !state.inserting.lock().is_empty()
+            })
     }
 
     /// Changes whenever a mutation of `collection` starts or finishes.

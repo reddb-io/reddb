@@ -947,7 +947,7 @@ impl RedDBRuntime {
         if fallback
             || ((!plan.is_unique_index || records.is_empty())
                 && (!snap_mgr.is_idle_for_point_read()
-                    || idx_store.indexed_mutation_active_for(&plan.table)))
+                    || idx_store.has_pending_index_publications(&plan.table)))
             || idx_store.indexed_mutation_generation_for(&plan.table) != gen_before
         {
             return None;
@@ -1042,8 +1042,7 @@ impl RedDBRuntime {
         if fallback
             || ((!plan.is_unique_index || records.len() < sorted_ints.len())
                 && (!snap_mgr.is_idle_for_point_read()
-                    || idx_store.indexed_mutation_active_for(&plan.table)
-                    || idx_store.has_pending_insert_publications(&plan.table)))
+                    || idx_store.has_pending_index_publications(&plan.table)))
             || idx_store.indexed_mutation_generation_for(&plan.table) != gen_before
         {
             return None;
@@ -1335,8 +1334,7 @@ impl RedDBRuntime {
         let idx_store = self.index_store_ref();
         let snap_mgr = self.snapshot_manager();
         if !snap_mgr.is_idle_for_point_read()
-            || idx_store.indexed_mutation_active_for(&plan.table)
-            || idx_store.has_pending_insert_publications(&plan.table)
+            || idx_store.has_pending_index_publications(&plan.table)
         {
             return None;
         }
@@ -1515,8 +1513,7 @@ impl RedDBRuntime {
 
         let records = materialize_range_winners(&manager, plan, &winners, need)?;
         if !snap_mgr.is_idle_for_point_read()
-            || idx_store.indexed_mutation_active_for(&plan.table)
-            || idx_store.has_pending_insert_publications(&plan.table)
+            || idx_store.has_pending_index_publications(&plan.table)
             || idx_store.indexed_mutation_generation_for(&plan.table) != gen_before
         {
             return None;
