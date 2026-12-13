@@ -187,8 +187,37 @@ function exportBackup() {
   return backup
 }
 
+// Some WebViews expose OPFS but deny access or provide only asynchronous handles.
+async function probeStorage() {
+  if (!navigator.locks?.request || !navigator.storage?.getDirectory ||
+      !globalThis.FileSystemFileHandle?.prototype.createSyncAccessHandle) return 'STORAGE_UNSUPPORTED'
+  const name = 'reddb-probe-' + crypto.randomUUID()
+  try {
+    return await navigator.locks.request(name, async () => {
+      const root = await navigator.storage.getDirectory()
+      const file = await root.getFileHandle(name, { create: true })
+      try {
+        const handle = await file.createSyncAccessHandle()
+        try {
+          const byte = new Uint8Array(1)
+          if (synchronous(handle.write(Uint8Array.of(42), { at: 0 })) !== 1) return 'STORAGE_IO'
+          synchronous(handle.flush())
+          if (synchronous(handle.read(byte, { at: 0 })) !== 1 || byte[0] !== 42) return 'STORAGE_IO'
+          return null
+        } finally { synchronous(handle.close()) }
+      } finally { await root.removeEntry(name) }
+    })
+  } catch (failure) {
+    if (failure.code === 'STORAGE_UNSUPPORTED' || failure.name === 'NotSupportedError') return 'STORAGE_UNSUPPORTED'
+    if (failure.name === 'NotAllowedError' || failure.name === 'SecurityError') return 'STORAGE_DENIED'
+    if (failure.name === 'QuotaExceededError') return 'STORAGE_QUOTA'
+    throw failure
+  }
+}
+
 async function execute(method, params) {
   if (method === 'initialize' || method === 'info') return initialize()
+  if (method === 'probeStorage') return probeStorage()
   if (method === 'openEmbedded') {
     if (embedded || artifact || database) throw error('INVALID_ARGUMENT', 'This worker already owns a database')
     if (params.name !== undefined) return open(params.name, 'embedded', params.create, {

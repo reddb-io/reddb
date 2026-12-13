@@ -9,6 +9,11 @@
       "types": "./src/index.d.ts",
       "import": "./src/index.js"
     },
+    "./portable": {
+      "types": "./src/portable.d.ts",
+      "import": "./src/portable.js"
+    },
+    "./engine.wasm": "./src/wasm/reddb_ffi.wasm",
     "./worker": "./src/worker.js",
     "./package.json": "./package.json"
   },

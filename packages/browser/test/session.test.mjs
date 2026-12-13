@@ -49,6 +49,9 @@ self.addEventListener('fetch', event => event.respondWith(caches.open('session-t
 let elapsed = 0
 Object.defineProperty(performance, 'now', { value: () => elapsed += 1250 })
 `)
+      if (url.pathname === prefix + 'worker.js' && url.searchParams.has('quota')) body = Buffer.from(body.toString() + `
+FileSystemSyncAccessHandle.prototype.write = () => { throw new DOMException('Test disk full', 'QuotaExceededError') }
+`)
       if (url.pathname === prefix + 'worker.js' && url.searchParams.has('faults')) body = Buffer.from(body.toString() + `
 const originalWrite = FileSystemSyncAccessHandle.prototype.write
 const originalClose = FileSystemSyncAccessHandle.prototype.close
@@ -71,6 +74,54 @@ after(async () => {
 })
 
 const providerBrowsers = { chromium, firefox, webkit }
+for (const name of (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox,webkit').split(',')) {
+  test(`${name}: probe the packed runtime and storage before choosing a database`, async () => {
+    const browser = await providerBrowsers[name].launch()
+    try {
+      const page = await browser.newPage()
+      await page.goto(origin)
+      const result = await page.evaluate(async prefix => {
+        const { connect, probeBrowser } = await import(prefix + 'index.js')
+        const available = await probeBrowser()
+        let saved, quota, residue = []
+        if (available.persistent) {
+          const uri = 'file:///probe-test.rdb'
+          const db = await connect(uri)
+          try {
+            await db.query('CREATE TABLE items (id INTEGER)')
+            await db.query('INSERT INTO items (id) VALUES (42)')
+            quota = await probeBrowser({ worker: new Worker(prefix + 'worker.js?quota', { type: 'module' }) })
+          } finally { await db.close() }
+          const reopened = await connect(uri)
+          try { saved = (await reopened.query('SELECT id FROM items')).rows[0].id }
+          finally { await reopened.close() }
+          const root = await navigator.storage.getDirectory()
+          for await (const file of root.keys()) if (file.startsWith('reddb-probe-')) residue.push(file)
+        }
+        Object.defineProperty(navigator, 'storage', { value: undefined })
+        const limited = await probeBrowser()
+        let denied, answer
+        try { await connect('file:///probe-test.rdb') } catch (error) { denied = error.code }
+        const memory = await connect('memory://')
+        try { answer = (await memory.query('SELECT 42 AS n')).rows[0].n }
+        finally { await memory.close() }
+        return { available, saved, quota, residue, limited, denied, answer }
+      }, prefix)
+      if (name === 'webkit' && !result.available.persistent) {
+        assert.ok(['STORAGE_UNSUPPORTED', 'STORAGE_DENIED'].includes(result.available.reason))
+      } else {
+        assert.deepEqual(result.available, { memory: true, persistent: true, reason: null })
+        assert.equal(result.saved, 42)
+        assert.equal(result.quota.reason, 'STORAGE_QUOTA')
+        assert.deepEqual(result.residue, [])
+      }
+      assert.deepEqual(result.limited, { memory: true, persistent: false, reason: 'STORAGE_UNSUPPORTED' })
+      assert.equal(result.denied, 'STORAGE_UNSUPPORTED')
+      assert.equal(result.answer, 42)
+    } finally { await browser.close() }
+  })
+}
+
 for (const name of (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox').split(',').filter(name => providerBrowsers[name])) test(`${name}: AUTO EMBED batches rows through the browser provider transport`, async () => {
   const browser = await providerBrowsers[name].launch()
   try {
