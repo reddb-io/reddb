@@ -108,9 +108,11 @@ try {
 }
 ```
 
-Node.js, Bun and Deno load the bundled engine from the package. Give Deno
-read permission for the installed package. Each call creates an isolated
-in-memory database. There is no OPFS, native addon, provider access or
+Node.js, Bun and Deno compile the bundled engine once per loaded SDK module,
+even for concurrent connections. Give Deno read permission for the installed
+package. Each call creates an isolated in-memory database. Calling `db.close()`
+releases the SDK's reference to that instance so its memory can be collected
+even if you keep the closed handle. There is no OPFS, native addon, provider access or
 background Worker. Queries execute on the calling thread. Move expensive
 queries to a dedicated worker in latency-sensitive applications.
 
