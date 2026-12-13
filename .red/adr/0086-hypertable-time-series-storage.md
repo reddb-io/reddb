@@ -126,12 +126,31 @@ range queries across reopen.
 ## Native sealed scalar history
 
 A paged checkpoint that builds a primary tree can pack up to eight consecutive
-scalar samples from the same series and event day into one LZ4 block. This
-native layout reuses the leaf's shared-value dictionary. The index still
+scalar samples from the same series and event day into one LZ4 block.
+For interleaved RedDB remote-write metrics, adjacent samples on the same
+event day can also share a block across metrics and histogram buckets.
+They must have the same nonempty `__tenant_id`, `__namespace`,
+`organization_id`, `database_id`, `environment`, `park` and `instance`.
+Missing dimensions and interned series keep the original per-series grouping.
+This compression key never participates in lookups or access control.
+
+The native layout reuses the leaf's shared-value dictionary. The index still
 stores each sample's physical key, with only a selector in its value cell.
 The block stores the complete portable record for every selected sample,
 including its MVCC state and exact float bits. Oversized records and groups
 that do not save space keep their ordinary encoding.
+
+The `metrics_scrape_space_and_roundtrip` test measures the growth of a
+checkpointed `.rdb` relative to an empty checkpoint, excluding WAL and
+replication. It checks every recovered point and caps growth at 192 bytes
+per sample for its 64 scrapes of 48 histogram series. It reports HTTP
+ingestion throughput and p95 separately from the final checkpoint.
+Run `cargo test --locked --test grouped_analytics_metrics metrics_scrape -- --nocapture --test-threads=1`
+locally. The versioned pre-commit hook runs this test for relevant paths
+when `core.hooksPath` is set to `.githooks`. The manual performance gate
+runs it in release mode. On a quiet runner, set `REDDB_METRICS_SCRAPE_MIN_SPS`
+to an integer floor calibrated with repeated runs on that machine and build
+profile to block a throughput regression.
 
 The published root is authoritative. The regular page-retirement protocol
 returns the replaced tree's pages to the allocator after a later publication
