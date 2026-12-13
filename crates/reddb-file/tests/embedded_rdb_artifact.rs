@@ -184,7 +184,7 @@ fn warm_append_crash_preserves_snapshot_and_published_wal() {
             std::env::var_os("REDDB_EMBEDDED_RDB_CRASH_CHILD_PATH").expect("child path"),
         );
         let point = std::env::var_os("REDDB_EMBEDDED_RDB_CRASH_AT").expect("crash point");
-        std::env::remove_var("REDDB_EMBEDDED_RDB_CRASH_AT");
+        std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", "disarmed");
         let _writer = reddb_file::EmbeddedRdbWriterLock::acquire(&path).expect("writer fence");
         EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"warm".to_vec()]).expect("warm child cache");
         std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", point);
@@ -821,7 +821,12 @@ fn windows_writer_validates_under_an_uninterrupted_share_reservation() {
 
     let too_large = vec![0; warm.manifest.wal_region_bytes as usize + 1];
     EmbeddedRdbArtifact::append_wal_payloads(&path, &[too_large]).expect_err("WAL full");
+    // Capacity rejection precedes I/O, so the reservation must still exclude writes.
+    assert_eq!(write().expect_err("protected after WAL full").raw_os_error(), Some(32));
+    assert_eq!(EmbeddedRdbArtifact::open_strict_manifest(&path).expect("root"), warm);
+    drop(writer);
     rot_bit(&alias, offset);
+    let writer = reddb_file::EmbeddedRdbWriterLock::acquire(&path).expect("reacquire");
     assert!(append().is_err());
     assert_eq!(EmbeddedRdbArtifact::open_strict_manifest(&path).expect("root"), warm);
     rot_bit(&alias, offset);

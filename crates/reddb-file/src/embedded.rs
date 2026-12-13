@@ -829,18 +829,13 @@ fn crash_inject(point: &str) {
     let _ = point;
     #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     {
-        #[cfg(test)]
-        let configured = std::env::var(CRASH_INJECT_ENV).ok();
-        #[cfg(not(test))]
-        let configured = {
-            static CONFIGURED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-            CONFIGURED
-                .get_or_init(|| std::env::var(CRASH_INJECT_ENV).ok())
-                .as_deref()
-        };
-        #[cfg(test)]
-        let configured = configured.as_deref();
-        if configured == Some(point) || crate::buggify!(CRASH_INJECT_ENV, point) {
+        // Cache the opt-in, not the point: a crash drill may arm it after warming the WAL.
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = cfg!(test)
+            || *ENABLED.get_or_init(|| std::env::var_os(CRASH_INJECT_ENV).is_some());
+        if (enabled && std::env::var(CRASH_INJECT_ENV).as_deref() == Ok(point))
+            || crate::buggify!(CRASH_INJECT_ENV, point)
+        {
             std::process::exit(173);
         }
     }
