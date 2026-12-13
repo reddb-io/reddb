@@ -365,6 +365,9 @@ struct SupervisorTracker {
 /// and the background election/heartbeat/lease loop.
 pub struct SupervisorNode {
     config: SupervisorConfig,
+    // Managed clusters use only the fixed bootstrap set for elections and
+    // quorum. Additional data peers still receive the complete control log.
+    inventory_id: Option<String>,
     profile: SupervisorProfileInner,
     tracker: Mutex<SupervisorTracker>,
     /// Optional weak reference to the attached live sharded cluster coordinator
@@ -394,6 +397,14 @@ impl SupervisorNode {
     /// artifacts under `reddb_file`'s canonical `primary_replica_root` beside
     /// the runtime's data path (surviving snapshot/rebootstrap swaps).
     pub fn new_data(runtime: RedDBRuntime, config: SupervisorConfig) -> Arc<Self> {
+        Self::new_data_with_inventory(runtime, config, None)
+    }
+
+    pub(crate) fn new_data_with_inventory(
+        runtime: RedDBRuntime,
+        config: SupervisorConfig,
+        inventory_id: Option<String>,
+    ) -> Arc<Self> {
         let data_path = runtime.db().options().data_path.clone().unwrap_or_else(|| {
             reddb_file::host::temp_dir().join(format!(
                 "reddb-supervisor-{}-{}.rdb",
@@ -426,7 +437,7 @@ impl SupervisorNode {
             .map(|s| s.commit_index)
             .unwrap_or(0);
         let (initial_leader_id, initial_leader_addr, is_control_leader) =
-            if config.mode == SupervisorMode::ShardedCluster {
+            if config.mode == SupervisorMode::ShardedCluster && inventory_id.is_none() {
                 // Deterministic initial Supervisor leader at bootstrap: lowest
                 // lexicographic data `node_id`. Higher-term heartbeats or Raft
                 // elections immediately supersede this if a cluster is already live.
@@ -466,7 +477,9 @@ impl SupervisorNode {
                 }
             };
         let now = Instant::now();
-        let initial_cluster_lease = if config.mode == SupervisorMode::ShardedCluster {
+        let initial_cluster_lease = if config.mode == SupervisorMode::ShardedCluster
+            && inventory_id.is_none()
+        {
             Some(now + Duration::from_millis(config.lease_window_ms.max(config.lease_safety_margin_ms)))
         } else {
             None
@@ -481,6 +494,7 @@ impl SupervisorNode {
 
         Arc::new(Self {
             config,
+            inventory_id,
             profile: SupervisorProfileInner::Data {
                 runtime,
                 voter,
@@ -552,6 +566,7 @@ impl SupervisorNode {
 
         Ok(Arc::new(Self {
             config,
+            inventory_id: None,
             profile: SupervisorProfileInner::Witness {
                 witness,
                 term_store,
@@ -588,6 +603,14 @@ impl SupervisorNode {
         &self.config
     }
 
+    pub(crate) fn inventory_id(&self) -> Option<&str> {
+        self.inventory_id.as_deref()
+    }
+
+    pub(crate) fn is_voter(&self, id: &str) -> bool {
+        self.inventory_id.is_none() || self.config.peers.iter().any(|p| p.id == id)
+    }
+
     /// Return all remote peers (static startup config + dynamically joined
     /// members), deduplicated by `node_id` and excluding `self`.
     pub fn remote_peers(&self) -> Vec<SupervisorPeer> {
@@ -622,7 +645,7 @@ impl SupervisorNode {
                 dyn_peers.push(peer.clone());
             }
         }
-        {
+        if self.inventory_id.is_none() {
             let mut tracker = self.tracker.lock();
             tracker.peer_last_seen.insert(peer.id, Instant::now());
         }
@@ -991,6 +1014,10 @@ impl SupervisorNode {
         &self,
         metadata: &tonic::metadata::MetadataMap,
     ) -> Result<(), String> {
+        let inventory = metadata.get("x-reddb-inventory").map(|v| v.as_bytes());
+        if inventory != self.inventory_id().map(str::as_bytes) {
+            return Err("cluster inventory mismatch".into());
+        }
         let Some(expected) = &self.config.shared_secret else {
             return Ok(());
         };
@@ -1009,6 +1036,9 @@ impl SupervisorNode {
 
     fn decorate_outbound<T>(&self, message: T) -> Request<T> {
         let mut req = self.outbound_auth.request(message);
+        if let Some(id) = self.inventory_id() {
+            req.metadata_mut().insert("x-reddb-inventory", id.parse().expect("hex digest"));
+        }
         if let Some(secret) = &self.config.shared_secret {
             if let Ok(mut value) =
                 tonic::metadata::MetadataValue::try_from(format!("Bearer {secret}"))
@@ -1027,6 +1057,14 @@ impl SupervisorNode {
     /// Handle inbound `RedDbSupervisor::RequestVote` (supports both `dry_run`
     /// pre-vote and real durable vote).
     pub fn handle_request_vote(&self, req: SupervisorVoteRequest) -> SupervisorVoteReply {
+        if !self.is_voter(self.node_id()) || !self.is_voter(&req.candidate_id) {
+            return SupervisorVoteReply {
+                voter_id: self.config.node_id.clone(),
+                voter_term: self.current_term(),
+                refusal_reason: "not_voter".into(),
+                ..Default::default()
+            };
+        }
         let watermark = self.current_watermark();
         // Raft §5.4.1 log up-to-date check: a data voter never grants its vote
         // to a candidate whose log is behind its own applied/committed frontier.
@@ -1193,7 +1231,7 @@ impl SupervisorNode {
         let local_term = self.current_term();
         let local_applied = self.local_applied_lsn();
 
-        if req.term < local_term {
+        if req.term < local_term || !self.is_voter(&req.leader_id) {
             let (known_leader_id, known_leader_addr) = {
                 let tracker = self.tracker.lock();
                 (
@@ -1687,6 +1725,9 @@ impl SupervisorNode {
     }
 
     fn voting_members(&self) -> Vec<Member> {
+        if self.inventory_id.is_some() {
+            return self.config.peers.iter().map(SupervisorPeer::to_member).collect();
+        }
         let remotes = self.remote_peers();
         let mut members = Vec::with_capacity(remotes.len() + 1);
         let self_member = match self.profile() {
@@ -1950,7 +1991,11 @@ impl SupervisorNode {
             leader_addr: self.config.advertise_addr.clone(),
             term,
             commit_watermark: watermark,
-            lease_duration_ms: self.config.lease_window_ms,
+            lease_duration_ms: if self.inventory_id.is_some() && !self.has_valid_cluster_lease() {
+                0
+            } else {
+                self.config.lease_window_ms
+            },
             control_plane_commit_index: cp_state.commit_index,
             control_plane_entries: cp_entries,
             leader_head_lsn: head_lsn,
@@ -1978,6 +2023,10 @@ impl SupervisorNode {
                 if let Ok(ref reply) = res {
                     // Always record liveness and range watermarks even if
                     // `broadcast_heartbeat_once` already returned after quorum_grace!
+                    if node.inventory_id.is_some() && (!reply.accepted || reply.peer_id != peer.id) {
+                        let _ = tx_peer.send((peer, res));
+                        return;
+                    }
                     let mut tracker = node.tracker.lock();
                     let responder_id = if reply.peer_id.is_empty() {
                         peer.id.clone()
@@ -2001,7 +2050,7 @@ impl SupervisorNode {
         drop(tx);
 
         let needed = quorum_threshold(&self.voting_members());
-        let mut acks = 1usize; // self
+        let mut acks = usize::from(self.is_voter(self.node_id()));
         let mut reachable = 0u32;
         let mut higher_term: Option<(u64, String)> = None;
         let mut lease_renewed_early = false;
@@ -2025,9 +2074,12 @@ impl SupervisorNode {
                 Ok(None) | Err(_) => break,
             };
             completed += 1;
-            if let (_peer, Ok(reply)) = received {
+            if let (peer, Ok(reply)) = received {
+                if self.inventory_id.is_some() && reply.peer_id != peer.id {
+                    continue;
+                }
                 reachable += 1;
-                if reply.accepted {
+                if reply.accepted && self.is_voter(&peer.id) {
                     acks += 1;
                     // Renew the primary/cluster lease the instant majority acks
                     // arrive — never wait for a dead peer's TCP connect timeout
@@ -2086,6 +2138,9 @@ impl SupervisorNode {
     /// Execute one full Pre-Vote -> Durable Self-Vote -> Vote -> Hot-Promote
     /// election round driven by [`ElectionCoordinator::run`].
     pub async fn run_election_round(self: &Arc<Self>) -> ElectionOutcome {
+        if !self.is_voter(self.node_id()) {
+            return ElectionOutcome::NotElectable;
+        }
         let SupervisorProfileInner::Data { runtime, .. } = &self.profile else {
             return ElectionOutcome::NotElectable;
         };
@@ -2469,6 +2524,33 @@ impl SupervisorNode {
         }
     }
 
+    /// Probe only preconfigured endpoints. A legacy peer (no inventory echo)
+    /// or a different process behind a recycled DNS address cannot be admitted.
+    pub(crate) async fn matches_inventory(&self, peer: &SupervisorPeer) -> bool {
+        let Some(expected) = self.inventory_id() else {
+            return false;
+        };
+        let timeout = Duration::from_millis(750);
+        let status = async {
+            let channel = self.peer_channel(&peer.addr, timeout).await.ok()?;
+            let mut client = RedDbSupervisorClient::new(channel);
+            let reply = client
+                .supervisor_status(self.decorate_outbound(Default::default()))
+                .await
+                .ok()?;
+            let digest = reply.metadata().get("x-reddb-inventory")?;
+            let status = reply.get_ref();
+            Some(digest.as_bytes() == expected.as_bytes()
+                && status.node_id == peer.id
+                && status.profile == "data")
+        };
+        let matched = matches!(tokio::time::timeout(timeout, status).await, Ok(Some(true)));
+        if !matched {
+            self.evict_peer_channel(&peer.addr);
+        }
+        matched
+    }
+
     pub async fn send_get_cluster_topology_rpc(
         &self,
         addr: &str,
@@ -2532,7 +2614,8 @@ impl GrpcElectionTransport {
         if self.prefetched.contains_key(&key) {
             return;
         }
-        let peers = self.node.remote_peers();
+        let mut peers = self.node.remote_peers();
+        peers.retain(|peer| self.node.is_voter(&peer.id));
         let needed = quorum_threshold(&self.node.voting_members());
         let node = Arc::clone(&self.node);
         let rpc_timeout = self.rpc_timeout;
@@ -2552,7 +2635,11 @@ impl GrpcElectionTransport {
                 let r = proto_req.clone();
                 set.spawn(async move {
                     let decision = match n.send_request_vote_rpc(&peer.addr, r, rpc_timeout).await {
-                        Ok(reply) if reply.granted => VoteDecision::Granted,
+                        Ok(reply) if reply.granted
+                            && (n.inventory_id.is_none() || reply.voter_id == peer.id) =>
+                        {
+                            VoteDecision::Granted
+                        }
                         Ok(reply) => {
                             if reply.voter_term > req_term {
                                 let _ = n.adopt_term(reply.voter_term);
@@ -2879,6 +2966,40 @@ mod tests {
             peers[3],
             SupervisorPeer::witness("w2", "http://127.0.0.1:5004")
         );
+    }
+
+    #[tokio::test]
+    async fn managed_members_start_fenced_and_workers_never_vote() {
+        let dir = tempfile::tempdir().unwrap();
+        for id in ["a", "worker"] {
+            let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(
+                dir.path().join(format!("{id}.rdb")),
+            ))
+            .unwrap();
+            let config = SupervisorConfig::from_failover_profile(
+                id,
+                format!("http://{id}:5001"),
+                ["a", "b", "c"]
+                    .map(|v| SupervisorPeer::data(v, format!("http://{v}:5001")))
+                    .into(),
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            let node = SupervisorNode::new_data_with_inventory(runtime, config, Some("abc".into()));
+            assert!(!node.has_valid_cluster_lease());
+            assert!(!node.is_control_leader());
+            assert!(node.verify_inbound_auth(&Default::default()).is_err());
+            assert!(node.verify_inbound_auth(node.decorate_outbound(()).metadata()).is_ok());
+            node.add_dynamic_peer(SupervisorPeer::data("worker", "http://worker:5001"));
+            assert_eq!(node.voting_members().len(), 3);
+            assert!(!node.is_voter("worker"));
+            let vote = node.handle_request_vote(SupervisorVoteRequest {
+                candidate_id: if id == "a" { "worker" } else { "a" }.into(),
+                ..Default::default()
+            });
+            assert!(!vote.granted);
+            assert_eq!(vote.refusal_reason, "not_voter");
+        }
     }
 
     #[tokio::test]

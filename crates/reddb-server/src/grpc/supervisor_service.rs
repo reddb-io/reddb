@@ -132,7 +132,11 @@ impl RedDbSupervisor for GrpcSupervisorService {
         if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
             return Err(Status::permission_denied(err));
         }
-        Ok(Response::new(self.node.handle_status()))
+        let mut response = Response::new(self.node.handle_status());
+        if let Some(id) = self.node.inventory_id() {
+            response.metadata_mut().insert("x-reddb-inventory", id.parse().expect("hex digest"));
+        }
+        Ok(response)
     }
 
     async fn get_cluster_topology(
