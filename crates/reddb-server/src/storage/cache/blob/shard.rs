@@ -72,6 +72,7 @@ impl Shard {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn get(
         &mut self,
         key: &BlobCacheKey,
@@ -166,6 +167,7 @@ impl Shard {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn contains(
         &mut self,
         key: &BlobCacheKey,

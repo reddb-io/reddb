@@ -156,6 +156,7 @@ pub(crate) enum CommandShape {
     Structured,
 }
 
+#[cfg(test)]
 impl CommandShape {
     pub(crate) const fn is_declared(self) -> bool {
         true
