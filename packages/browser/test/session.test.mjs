@@ -726,7 +726,9 @@ for (const name of selected) test(`${name}: edited fares reopen offline and the 
     await page.goto(origin)
     await page.evaluate(async prefix => {
       const { connect } = await import(prefix + 'index.js')
-      window.fares = await connect('file:///fare-lab.rdb')
+      // Firefox reports the supplied worker's relative URL to Playwright.
+      const worker = new Worker(prefix + 'worker.js', { type: 'module' })
+      window.fares = await connect('file:///fare-lab.rdb', { worker })
       const cache = fares.cache('fares')
       window.getFare = async () => {
         const hit = await cache.get('GIG-LHR')

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 // WASI reads new Date().getTime() in the database Worker, outside the page clock.
 // Leave performance.now(), scheduling and the service worker on their real clocks.
 export async function controlWorkerClock(page, script) {
-  const workers = page.workers().filter(worker => new URL(worker.url()).pathname.endsWith('/' + script))
+  const workers = page.workers().filter(worker => new URL(worker.url(), page.url()).pathname.endsWith('/' + script))
   assert.equal(workers.length, 1, 'Expected one active ' + script)
   const clock = await workers[0].evaluateHandle(() => {
     let now = Date.UTC(2030, 0, 1)
