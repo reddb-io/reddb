@@ -4,4 +4,4 @@ expression: "fmt_parse_error(\"SELECT * FROM t WHERE EXISTS\")"
 ---
 input: "SELECT * FROM t WHERE EXISTS"
 kind:  Syntax
-error: Parse error at 1:29: Unexpected token: EOF (expected: =, <>, <, <=, >, >=)
+error: Parse error at 1:29: Unexpected token: EOF (expected: ()

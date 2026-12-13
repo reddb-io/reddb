@@ -39,14 +39,13 @@ impl<'a> Parser<'a> {
         loop {
             columns.push(self.parse_index_column_path()?);
             let _ = self.consume(&Token::Asc)? || self.consume(&Token::Desc)?;
-            if self.consume(&Token::Nulls)? || self.consume_ident_ci("NULLS")? {
-                if !self.consume(&Token::First)?
-                    && !self.consume(&Token::Last)?
-                    && !self.consume_ident_ci("FIRST")?
-                    && !self.consume_ident_ci("LAST")?
-                {
-                    return Err(self.expected(vec!["FIRST", "LAST"]));
-                }
+            if (self.consume(&Token::Nulls)? || self.consume_ident_ci("NULLS")?)
+                && !self.consume(&Token::First)?
+                && !self.consume(&Token::Last)?
+                && !self.consume_ident_ci("FIRST")?
+                && !self.consume_ident_ci("LAST")?
+            {
+                return Err(self.expected(vec!["FIRST", "LAST"]));
             }
             if !self.consume(&Token::Comma)? {
                 break;

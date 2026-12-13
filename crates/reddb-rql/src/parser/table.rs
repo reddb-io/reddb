@@ -929,17 +929,21 @@ impl<'a> Parser<'a> {
         &mut self,
         allow_bare_alias: bool,
     ) -> Result<(SelectItem, Projection), ParseError> {
+        let starts_with_from = matches!(self.peek(), Token::From);
+        let number_end =
+            matches!(self.peek(), Token::Integer(_) | Token::Float(_)).then_some(self.current.end);
         let expr = self.parse_expr()?;
         self.reject_syntax_if(
             contains_nested_aggregate(&expr)
                 && !is_plain_aggregate_expr(&expr)
                 && !is_computed_array_aggregate(&expr)
-                && !conditional_max_condition(&expr)
-                    .is_some_and(|condition| !contains_nested_aggregate(condition)),
+                && conditional_max_condition(&expr).is_none_or(contains_nested_aggregate),
             "aggregate function is not valid inside another expression",
         )?;
         let alias = if self.consume(&Token::As)?
             || (allow_bare_alias
+                && !starts_with_from
+                && number_end != Some(self.position())
                 && matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_))
                 && !self.is_clause_keyword()
                 && !matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("FETCH")))

@@ -12,9 +12,7 @@ parse_error_snaps! {
     subq_in_eof_after_lparen => "SELECT * FROM t WHERE id IN (",
     subq_in_unterminated_inner => "SELECT * FROM t WHERE id IN (SELECT id FROM u",
     subq_not_in_subquery => "SELECT * FROM t WHERE id NOT IN (SELECT id FROM u)",
-    subq_exists_basic => "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u)",
     subq_exists_eof_after_keyword => "SELECT * FROM t WHERE EXISTS",
-    subq_not_exists_basic => "SELECT * FROM t WHERE NOT EXISTS (SELECT 1 FROM u)",
     subq_scalar_eq_unterminated => "SELECT * FROM t WHERE x = (SELECT",
     subq_from_eof_after_lparen => "SELECT * FROM (",
     subq_from_inner_not_select => "SELECT * FROM (DELETE FROM t) AS x",
@@ -147,4 +145,14 @@ fn happy_scalar_subquery_after_subquery_ast_lands() {
 #[test]
 fn happy_scalar_lt_subquery_after_subquery_ast_lands() {
     assert_table_where_contains_subquery("SELECT * FROM t WHERE x < (SELECT MAX(y) FROM u)");
+}
+
+#[test]
+fn subq_exists_basic() {
+    assert_table_where_contains_subquery("SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u)");
+}
+
+#[test]
+fn subq_not_exists_basic() {
+    assert_table_where_contains_subquery("SELECT * FROM t WHERE NOT EXISTS (SELECT 1 FROM u)");
 }
