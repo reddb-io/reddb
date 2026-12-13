@@ -40,10 +40,12 @@ use crate::runtime::{
 use crate::storage::unified::devx::refs::{NodeRef, TableRef};
 use crate::storage::unified::{Metadata, MetadataValue};
 use crate::storage::{EntityData, EntityId, UnifiedEntity};
+use crate::transport::ingress_connection::IngressConnection;
 use prost::Message;
 use reddb_types::Value;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::metadata::MetadataMap;
+use tonic::transport::server::{Connected, TcpConnectInfo};
 use tonic::{Request, Response, Status};
 
 // gRPC protobuf types and tonic stubs live in the standalone
@@ -71,7 +73,6 @@ use proto::{
 pub(crate) mod catalog_dispatch;
 pub(crate) mod control_support;
 mod entity_ops;
-mod ingress_connection;
 mod input_support;
 pub(crate) mod scan_json;
 pub mod supervisor_service;
@@ -83,6 +84,14 @@ use self::control_support::*;
 use self::entity_ops::*;
 use self::input_support::*;
 use self::scan_json::*;
+
+impl Connected for IngressConnection {
+    type ConnectInfo = TcpConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.stream.connect_info()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct GrpcServerOptions {
@@ -334,7 +343,7 @@ impl RedDBGrpcServer {
         let telemetry = Arc::clone(self.runtime.node_load_telemetry());
         telemetry.listen(ConnectionTransport::Grpc);
         let incoming = incoming.map(move |item| {
-            item.map(|stream| ingress_connection::GrpcConnection {
+            item.map(|stream| IngressConnection {
                 stream,
                 _connection: telemetry.accept(ConnectionTransport::Grpc),
             })

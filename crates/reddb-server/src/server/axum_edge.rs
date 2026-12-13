@@ -47,6 +47,7 @@ use super::transport::{
 use super::RedDBServer;
 use crate::runtime::node_load_telemetry::ConnectionTransport;
 use crate::transport::execution_admission::ExecutionAdmissionError;
+use crate::transport::ingress_connection::IngressConnection;
 use crate::transport::overload::{problem_json, OverloadReason, OverloadSnapshot};
 
 /// Bounded buffer between the sync streaming producer (running on the
@@ -247,10 +248,12 @@ impl RedDBServer {
             let acceptor = acceptor.clone();
             let service =
                 TowerToHyperService::new(router.clone().layer(axum::Extension(peer.ip())));
-            let connection = telemetry.accept(ConnectionTransport::Https);
+            let stream = IngressConnection {
+                stream,
+                _connection: telemetry.accept(ConnectionTransport::Https),
+            };
             let telemetry = Arc::clone(telemetry);
             tokio::spawn(async move {
-                let _connection = connection;
                 // A peer that opens a socket and then stalls mid-handshake
                 // used to pin this task forever: `accept` has no deadline of
                 // its own, and nothing downstream had started yet, so no
@@ -260,7 +263,11 @@ impl RedDBServer {
                 match accepted {
                     Ok(Ok(tls_stream)) => {
                         let io = TokioIo::new(tls_stream);
-                        if let Err(err) = connection_builder().serve_connection(io, service).await {
+                        // Hand the live TLS stream to axum after a successful /redwire upgrade.
+                        if let Err(err) = connection_builder()
+                            .serve_connection_with_upgrades(io, service)
+                            .await
+                        {
                             tracing::debug!(target: "reddb::http_tls", error = %err, "connection closed with error");
                         }
                     }

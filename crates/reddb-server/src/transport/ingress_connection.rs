@@ -4,25 +4,16 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tonic::transport::server::{Connected, TcpConnectInfo};
 
 use crate::runtime::node_load_telemetry::ConnectionGuard;
 
-/// Keep the metrics guard with the socket through TLS negotiation and every RPC.
-pub(super) struct GrpcConnection {
-    pub(super) stream: TcpStream,
-    pub(super) _connection: ConnectionGuard,
+/// Keep the metrics guard with the socket through TLS, RPCs and HTTP upgrades.
+pub(crate) struct IngressConnection {
+    pub(crate) stream: TcpStream,
+    pub(crate) _connection: ConnectionGuard,
 }
 
-impl Connected for GrpcConnection {
-    type ConnectInfo = TcpConnectInfo;
-
-    fn connect_info(&self) -> Self::ConnectInfo {
-        self.stream.connect_info()
-    }
-}
-
-impl AsyncRead for GrpcConnection {
+impl AsyncRead for IngressConnection {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -32,7 +23,7 @@ impl AsyncRead for GrpcConnection {
     }
 }
 
-impl AsyncWrite for GrpcConnection {
+impl AsyncWrite for IngressConnection {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
