@@ -2,6 +2,9 @@ use super::*;
 use parking_lot::RwLock;
 
 const CHECKPOINT_BATCH_BYTES: usize = 1024 * 1024;
+// Spread large tree writes over the build instead of pushing the entire
+// collection to the device just before publishing the catalog.
+const CHECKPOINT_WRITEBACK_BYTES: usize = 16 * CHECKPOINT_BATCH_BYTES;
 pub(super) const CHECKPOINT_BATCH_ROWS: usize = 512;
 
 /// A checkpoint that held writers for at least this long logs where the time
@@ -99,6 +102,7 @@ struct CheckpointTreeBuilder<'a> {
     row_blocks: Option<&'a reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
     records: Vec<(Vec<u8>, Vec<u8>)>,
     bytes: usize,
+    bytes_since_writeback: usize,
 }
 
 impl<'a> CheckpointTreeBuilder<'a> {
@@ -120,6 +124,7 @@ impl<'a> CheckpointTreeBuilder<'a> {
             row_blocks,
             records: Vec::new(),
             bytes: 0,
+            bytes_since_writeback: 0,
         })
     }
 
@@ -152,6 +157,15 @@ impl<'a> CheckpointTreeBuilder<'a> {
         self.tree
             .bulk_insert_sorted(&self.records)
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        self.bytes_since_writeback = self.bytes_since_writeback.saturating_add(self.bytes);
+        if self.bytes_since_writeback >= CHECKPOINT_WRITEBACK_BYTES {
+            // Encoded bytes exclude slack and index pages. Allow up to twice
+            // that budget, leaving the remaining pages for the final sync.
+            self.pager
+                .flush_some_dirty(2 * CHECKPOINT_WRITEBACK_BYTES / reddb_file::PAGED_PAGE_SIZE)
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            self.bytes_since_writeback = 0;
+        }
         #[cfg(test)]
         checkpoint_overlap::after_primary_batch(&self.records);
         self.records.clear();
@@ -399,7 +413,9 @@ fn switch_paged_catalog(
         );
     }
     // Publish only after all children, data pages and proof paths are durable.
+    let started = std::time::Instant::now();
     pager.sync()?;
+    let sync_ms = started.elapsed().as_millis() as u64;
     #[cfg(test)]
     checkpoint_overlap::pause_catalog_publication();
     #[cfg(test)]
@@ -410,6 +426,10 @@ fn switch_paged_catalog(
         page_id: root,
         digest,
     })?;
+    let publish_ms = (started.elapsed().as_millis() as u64).saturating_sub(sync_ms);
+    if sync_ms + publish_ms >= CHECKPOINT_PHASES_REPORTED_FROM_MS {
+        tracing::info!(sync_ms, publish_ms, "checkpoint catalog barriers");
+    }
     #[cfg(test)]
     if std::env::var_os("REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PUBLICATION").is_some() {
         std::process::exit(198);
@@ -4534,6 +4554,32 @@ mod checkpoint_work_tests {
         drop(cursor);
         store.persist().unwrap();
         assert!(store.retired_btrees.lock().is_empty());
+    }
+
+    #[test]
+    fn large_tree_drains_dirty_pages_without_advancing_the_catalog() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data.rdb");
+        let pager = Arc::new(Pager::open(&path, PagerConfig::default()).unwrap());
+        let mut builder = CheckpointTreeBuilder::new(&pager, STORE_VERSION_CURRENT, None).unwrap();
+        let root = pager.manifest_page_id().unwrap();
+        let rows = CHECKPOINT_WRITEBACK_BYTES / 4096;
+        for id in 0..rows {
+            builder
+                .push(((id as u64).to_be_bytes().to_vec(), vec![42; 4096 - 8]))
+                .unwrap();
+        }
+        assert!(pager.dirty_page_count() > 0);
+        builder.flush().unwrap();
+        assert_eq!(pager.dirty_page_count(), 0);
+        assert_eq!(pager.manifest_page_id().unwrap(), root);
+        pager.sync().unwrap();
+        assert_eq!(pager.dirty_page_count(), 0);
+        assert_eq!(pager.manifest_page_id().unwrap(), root);
+        assert_eq!(
+            builder.tree.get(&0u64.to_be_bytes()).unwrap().unwrap(),
+            vec![42; 4096 - 8]
+        );
     }
 
     #[test]

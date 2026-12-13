@@ -165,6 +165,10 @@ pub(super) struct WalRowReferences {
 }
 
 impl WalRowReferences {
+    pub(super) fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
     pub(super) fn memory_bytes(&self) -> usize {
         self.bytes
     }

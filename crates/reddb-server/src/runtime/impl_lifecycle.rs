@@ -1207,6 +1207,7 @@ impl RedDBRuntime {
         {
             let work_interval = std::time::Duration::from_secs(60);
             let mut last_work = std::time::Instant::now();
+            let mut retry_checkpoint = std::time::Instant::now();
             let mut allocator_pressure = super::allocator_pressure::AllocatorPressure::default();
             runtime.spawn_weak_ticker(
                 std::thread::Builder::new().name("reddb-maintenance".into()),
@@ -1217,6 +1218,18 @@ impl RedDBRuntime {
                         last_work = std::time::Instant::now();
                     }
                     rt.try_reclaim_history_tick();
+                    if rt
+                        .inner
+                        .has_cluster_coordinator
+                        .load(AtomicOrdering::Acquire)
+                        && std::time::Instant::now() >= retry_checkpoint
+                    {
+                        if let Err(error) = rt.checkpoint_cluster_delta() {
+                            tracing::warn!(%error, "cluster background checkpoint failed");
+                            retry_checkpoint =
+                                std::time::Instant::now() + std::time::Duration::from_secs(30);
+                        }
+                    }
                     allocator_pressure.tick();
                 },
             );
