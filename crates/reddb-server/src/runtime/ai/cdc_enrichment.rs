@@ -699,8 +699,7 @@ fn row_text_field(data: &EntityData, field: &str) -> Option<String> {
     let EntityData::Row(row) = data else {
         return None;
     };
-    let named = row.named.as_ref()?;
-    match named.get(field) {
+    match row.get_field(field) {
         Some(Value::Text(text)) => Some(text.to_string()),
         Some(Value::Url(url)) => Some(url.clone()),
         _ => None,
@@ -807,11 +806,10 @@ fn combine_embed_text(data: &EntityData, fields: &[String]) -> Option<String> {
     let EntityData::Row(row) = data else {
         return None;
     };
-    let named = row.named.as_ref()?;
-    let texts: Vec<String> = fields
+    let texts: Vec<&str> = fields
         .iter()
-        .filter_map(|field| match named.get(field) {
-            Some(Value::Text(t)) if !t.is_empty() => Some(t.to_string()),
+        .filter_map(|field| match row.get_field(field) {
+            Some(Value::Text(t)) if !t.is_empty() => Some(t.as_ref()),
             _ => None,
         })
         .collect();
