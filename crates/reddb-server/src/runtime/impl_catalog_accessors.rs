@@ -887,10 +887,14 @@ mod checkpoint_cut_test {
         use crate::storage::unified::store::{take_republished_collections, DELTA_CHECKPOINT_ROWS};
         const CHILD: &str = "REDDB_TEST_CLUSTER_DELTA_PATH";
         let options = |path: &Path| {
-            RedDBOptions::persistent(path).with_durability_mode(DurabilityMode::WalDurableGrouped)
+            RedDBOptions::persistent(path)
+                .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                .unwrap()
+                .with_durability_mode(DurabilityMode::WalDurableGrouped)
         };
         if let Some(path) = std::env::var_os(CHILD) {
             let db = RedDBRuntime::with_options(options(Path::new(&path))).unwrap();
+            assert!(db.db().is_paged());
             db.execute_query("CREATE TABLE changes (id INTEGER PRIMARY KEY)")
                 .unwrap();
             db.execute_query("INSERT INTO changes (id) VALUES (0)")
