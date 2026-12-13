@@ -26,7 +26,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
+#[cfg(test)]
+use parking_lot::MutexGuard;
 
 use super::append_coordinator::WalAppendCoordinator;
 use super::record::WalRecord;
@@ -366,6 +368,7 @@ impl TransactionManager {
         })
     }
 
+    #[cfg(test)]
     fn wal_writer(&self) -> Result<MutexGuard<'_, WalWriter>, TxError> {
         // parking_lot::Mutex does not poison on panic, so this is
         // infallible. We keep the `Result` return type to avoid

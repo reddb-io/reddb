@@ -103,6 +103,7 @@ impl ExecutionAdmission {
 
     /// Acquire the worker reserved for small latency-sensitive probes. Bulk
     /// work cannot occupy the final host slot when at least two slots exist.
+    #[cfg(test)]
     pub(crate) async fn acquire_latency(&self) -> Result<ExecutionPermit, ExecutionAdmissionError> {
         self.acquire_inner(true).await
     }

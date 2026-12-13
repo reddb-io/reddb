@@ -51,8 +51,6 @@ pub mod metadata;
 pub mod segment;
 pub mod segment_codec;
 pub mod store;
-pub mod tokenization;
-pub(super) mod visibility_map;
 
 pub use column_block::{read_column_block, write_column_block, ColumnBlockError, ColumnInput};
 pub use devx::{NativeHeaderRepairPolicy, QueryResultItem, RedDB, SimilarResult};

@@ -264,10 +264,7 @@ impl ContinuousAggregateEngine {
     pub fn register(&self, spec: ContinuousAggregateSpec) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.specs.insert(spec.name.clone(), spec.clone());
-        guard
-            .states
-            .entry(spec.name.clone())
-            .or_insert_with(ContinuousAggregateState::new);
+        guard.states.entry(spec.name.clone()).or_default();
     }
 
     pub fn drop_aggregate(&self, name: &str) {
@@ -321,25 +318,17 @@ impl ContinuousAggregateEngine {
 
         // Apply.
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let state = guard
-            .states
-            .entry(name.to_string())
-            .or_insert_with(ContinuousAggregateState::new);
+        let state = guard.states.entry(name.to_string()).or_default();
 
         for point in points {
             if point.ts_ns < start_bucket || point.ts_ns >= end_bucket {
                 continue; // callback may return out-of-window rows; ignore
             }
             let bucket_start = spec.bucket_start(point.ts_ns);
-            let row = state
-                .buckets
-                .entry(bucket_start)
-                .or_insert_with(HashMap::new);
+            let row = state.buckets.entry(bucket_start).or_default();
             for col in &spec.columns {
                 if let Some(value) = point.values.get(&col.alias) {
-                    row.entry(col.alias.clone())
-                        .or_insert_with(BucketState::new)
-                        .observe(*value);
+                    row.entry(col.alias.clone()).or_default().observe(*value);
                 }
             }
         }

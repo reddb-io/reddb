@@ -425,8 +425,8 @@ pub(super) fn aggregate_materialized_records(
                     db,
                     record,
                     predicate,
-                    table.unwrap_or_default(),
-                    alias.unwrap_or_default(),
+                    &query.table,
+                    query.alias.as_deref().unwrap_or(&query.table),
                     &regex_cache,
                 )? {
                     continue;
@@ -2449,10 +2449,10 @@ impl FastNumericGroupState {
             self.counts[i] += other.counts[i];
         }
         if let (Some(dst), Some(src)) = (self.extra.as_mut(), other.extra) {
-            for (d, s) in dst.0.iter_mut().zip(src.0.into_iter()) {
+            for (d, s) in dst.0.iter_mut().zip(src.0) {
                 *d += s;
             }
-            for (d, s) in dst.1.iter_mut().zip(src.1.into_iter()) {
+            for (d, s) in dst.1.iter_mut().zip(src.1) {
                 *d += s;
             }
         }
@@ -2505,7 +2505,7 @@ impl RadixScatterAccumulator {
         if self.unsupported_value {
             return;
         }
-        for (dst, mut src) in self.partitions.iter_mut().zip(other.partitions.into_iter()) {
+        for (dst, mut src) in self.partitions.iter_mut().zip(other.partitions) {
             dst.append(&mut src);
         }
     }
@@ -2679,7 +2679,7 @@ fn try_execute_parallel_single_col_numeric_aggs(
     // (< 65,536 rows): avoids 2-stage radix scatter allocations, parallel dispatch,
     // per-row Cow wrapping, and per-row schema string comparisons.
     if !use_radix && numeric_slots <= INLINE_NUMERIC_SLOTS {
-        if let (Some(ref row_schema_arc), Some(g_idx_u16)) =
+        if let (Some(row_schema_arc), Some(g_idx_u16)) =
             (schema_cols.as_ref(), group_accessor.schema_idx)
         {
             let g_idx = g_idx_u16 as usize;

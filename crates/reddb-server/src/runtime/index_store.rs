@@ -3231,7 +3231,7 @@ impl IndexStore {
                     return Ok(());
                 }
                 all_in_growing = true;
-                let growing_ref = &*growing;
+                let growing_ref = growing;
                 self.delete_batch_from_refs(collection, &relevant, ids.len(), move || {
                     ids.iter()
                         .filter_map(move |&id| growing_ref.get_ref(id).map(|entity| (id, entity)))

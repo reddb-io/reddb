@@ -610,8 +610,9 @@ mod write_adapter {
                 // Hoist the existing-row check for single-column unique-indexed rules
                 // out of the per-row loop (1 read lock instead of N x 6 locks).
                 if let Some(slot) = single_slot {
-                    if has_existing_rows && has_unique_target[key_index] {
-                        if self
+                    if has_existing_rows
+                        && has_unique_target[key_index]
+                        && self
                             .runtime
                             .unique_conflict_for_columnar_column(
                                 self.collection,
@@ -620,9 +621,8 @@ mod write_adapter {
                                 rows,
                             )?
                             .is_some()
-                        {
-                            return Err(row_uniqueness_error(rule, self.collection).into());
-                        }
+                    {
+                        return Err(row_uniqueness_error(rule, self.collection).into());
                     }
                 }
                 // Monotonic i64 fast path: zero allocation & zero SipHash while

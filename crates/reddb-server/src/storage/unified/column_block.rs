@@ -139,10 +139,10 @@ pub enum ColumnBlockError {
     Truncated,
     /// Leading magic was not `RDCC`.
     #[error("bad column block magic: {0:?}")]
-    BadMagic([u8; 4]),
+    BadMagic([u8; COLUMN_BLOCK_MAGIC.len()]),
     /// Trailing magic was not `RDCC` (block was clipped or corrupt).
     #[error("bad column block tail magic: {0:?}")]
-    BadTailMagic([u8; 4]),
+    BadTailMagic([u8; COLUMN_BLOCK_MAGIC.len()]),
     /// `format_version` is newer than this build understands.
     #[error("unsupported column block version: {0}")]
     UnsupportedVersion(u16),

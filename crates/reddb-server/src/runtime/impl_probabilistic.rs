@@ -30,7 +30,7 @@ fn probabilistic_select_result(
     let mut result = UnifiedResult::with_columns(fields.iter().map(|(k, _)| (*k).into()).collect());
     let mut record = UnifiedRecord::new();
     for (k, v) in fields {
-        record.set(*k, v.clone());
+        record.set(k, v.clone());
     }
     result.push(record);
     RuntimeQueryResult {

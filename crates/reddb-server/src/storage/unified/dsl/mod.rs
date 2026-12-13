@@ -50,12 +50,10 @@ mod tests;
 // Re-exports
 pub use builders::TextSearchBuilder;
 pub use builders::{
-    CrossModalWeights, GraphPatternDsl, GraphQueryBuilder, GraphStartPoint, HybridQueryBuilder,
-    JoinPhase, JoinStep, KvQueryBuilder, NodePatternDsl, QueryWeights, RefQueryBuilder,
-    ScanQueryBuilder, SortOrder, TableQueryBuilder, ThreeWayJoinBuilder, TraversalDirection,
-    TraversalStep, VectorQueryBuilder,
+    GraphQueryBuilder, HybridQueryBuilder, KvQueryBuilder, RefQueryBuilder, ScanQueryBuilder,
+    SortOrder, TableQueryBuilder, ThreeWayJoinBuilder, TraversalDirection, VectorQueryBuilder,
 };
-pub use filters::{Filter, FilterAcceptor, FilterOp, FilterValue, WhereClause};
+pub use filters::{Filter, FilterOp, FilterValue, WhereClause};
 pub use helpers::{apply_filters, cosine_similarity};
 pub(crate) use helpers::{calculate_entity_similarity, extract_searchable_text};
 pub use types::{MatchComponents, QueryResult, ScoredMatch};

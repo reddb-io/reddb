@@ -122,7 +122,7 @@ fn split_trailing_int_eq_literal(query: &str) -> Option<(String, Value)> {
         return None;
     }
     // Reject `!=`, `<=`, `>=`, `<>`
-    let before_eq = before_num[..before_num.len() - 1].as_bytes();
+    let before_eq = &before_num.as_bytes()[..before_num.len() - 1];
     if matches!(before_eq.last(), Some(b'!' | b'<' | b'>' | b'=')) {
         return None;
     }
@@ -1493,7 +1493,7 @@ impl RedDBRuntime {
                     return None;
                 }
                 let desc = *descending;
-                let tie_asc = plan.tie_break.map_or(true, |(_, asc)| asc);
+                let tie_asc = plan.tie_break.is_none_or(|(_, asc)| asc);
                 let cmp = |a: &(Value, Option<Value>, crate::storage::unified::EntityId),
                            b: &(Value, Option<Value>, crate::storage::unified::EntityId)| {
                     compare_range_winner(a, b, desc, tie_asc)

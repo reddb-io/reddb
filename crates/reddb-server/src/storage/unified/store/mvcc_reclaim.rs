@@ -293,6 +293,7 @@ impl UnifiedStore {
     /// A busy checkpoint leaves the cursor untouched. Work is bounded by
     /// inspected positions, reclaimed versions and decoded bytes. Generation
     /// pins never survive the tick and force unrelated appends to copy history.
+    #[cfg(test)]
     pub(crate) fn reclaim_mvcc_tick(
         &self,
         cursor: &mut MvccReclaimCursor,

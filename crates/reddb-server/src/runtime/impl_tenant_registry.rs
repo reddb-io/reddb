@@ -442,12 +442,10 @@ impl RedDBRuntime {
         };
         self.inner.index_store.register(descriptor.clone());
         drop(topology_guard);
-        if persist {
-            if self.persist_runtime_index_descriptor(descriptor).is_err() {
-                let _guard = topology_lock.write();
-                self.inner.index_store.drop_index(&index_name, table);
-                return;
-            }
+        if persist && self.persist_runtime_index_descriptor(descriptor).is_err() {
+            let _guard = topology_lock.write();
+            self.inner.index_store.drop_index(&index_name, table);
+            return;
         }
         self.invalidate_plan_cache();
     }

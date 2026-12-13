@@ -360,7 +360,7 @@ pub fn main_help_text() -> String {
     for cmd in all_commands() {
         let _ = writeln!(out, "  {:<14} {}", cmd.name, cmd.summary);
     }
-    let _ = writeln!(out, "  {:<14} {}", "help", "Show help for a command");
+    let _ = writeln!(out, "  {:<14} Show help for a command", "help");
     out.push_str("\nGlobal flags:\n");
     for (label, desc) in [
         ("-h, --help", "Show help"),

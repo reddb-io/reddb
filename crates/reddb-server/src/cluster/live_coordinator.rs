@@ -2723,29 +2723,28 @@ impl LiveClusterCoordinator {
                         }
                     }
                 };
-                if should_heal {
-                    if self
+                if should_heal
+                    && self
                         .backfill_range_from_source(&coll_name, rid, &owner_id, &rep_id)
                         .await
                         .is_ok()
-                    {
-                        self.lag_first_seen.lock().remove(&lag_key);
-                        self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
-                        repairs_this_pass += 1;
-                        if rep_lsn > 0 {
-                            active_lag_heals_this_pass += 1;
-                        }
-                        tracing::info!(
-                            target: "reddb::cluster",
-                            collection = %coll_name,
-                            range_id = rid,
-                            owner = %owner_id,
-                            replica = %rep_id,
-                            owner_lsn,
-                            replica_lsn = rep_lsn,
-                            "self-healing caught up lagging hot-mirror replica"
-                        );
+                {
+                    self.lag_first_seen.lock().remove(&lag_key);
+                    self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
+                    repairs_this_pass += 1;
+                    if rep_lsn > 0 {
+                        active_lag_heals_this_pass += 1;
                     }
+                    tracing::info!(
+                        target: "reddb::cluster",
+                        collection = %coll_name,
+                        range_id = rid,
+                        owner = %owner_id,
+                        replica = %rep_id,
+                        owner_lsn,
+                        replica_lsn = rep_lsn,
+                        "self-healing caught up lagging hot-mirror replica"
+                    );
                 }
             }
         }
@@ -3458,7 +3457,7 @@ impl LiveClusterCoordinator {
         // Distribute all `k + m` shards in parallel to distinct data nodes.
         let mut set = JoinSet::new();
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2);
-        for (shard, peer) in shards.into_iter().zip(target_peers.into_iter()) {
+        for (shard, peer) in shards.into_iter().zip(target_peers) {
             let coord = Arc::clone(self);
             let coll = collection.to_string();
             let aid = archive_id.clone();
@@ -7717,12 +7716,10 @@ where
     };
 
     let classified = match &bound_expr {
-        QueryExpr::TransactionControl(ctrl) => match ctrl {
-            reddb_rql::ast::TxnControl::Commit | reddb_rql::ast::TxnControl::Rollback => {
-                ClusterStatement::TxnEnd
-            }
-            _ => ClusterStatement::LocalOnly,
-        },
+        QueryExpr::TransactionControl(
+            reddb_rql::ast::TxnControl::Commit | reddb_rql::ast::TxnControl::Rollback,
+        ) => ClusterStatement::TxnEnd,
+        QueryExpr::TransactionControl(_) => ClusterStatement::LocalOnly,
         QueryExpr::CreateTable(ct) => {
             let shard_col = ct
                 .partition_by

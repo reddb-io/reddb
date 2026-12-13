@@ -181,7 +181,7 @@ fn cors_allow_origin() -> Option<String> {
     #[cfg(not(test))]
     {
         static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        return CACHED.get_or_init(resolve_cors_allow_origin).clone();
+        CACHED.get_or_init(resolve_cors_allow_origin).clone()
     }
     #[cfg(test)]
     {

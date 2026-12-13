@@ -166,6 +166,7 @@ fn analyze_schema_collection(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn analyze_entity_fields(
     table: &str,
     entities: &[(EntityId, Vec<(String, Value)>)],
@@ -375,6 +376,7 @@ pub(crate) fn load_persisted_stats(
     loaded
 }
 
+#[cfg(test)]
 fn analyze_column(
     column: &str,
     entities: &[(EntityId, Vec<(String, Value)>)],
@@ -543,6 +545,7 @@ fn analyze_column_values(
     analyzer.finish()
 }
 
+#[cfg(test)]
 fn average_row_size(entities: &[(EntityId, Vec<(String, Value)>)]) -> u64 {
     if entities.is_empty() {
         return 0;
@@ -592,6 +595,7 @@ fn for_each_entity_field(entity: &UnifiedEntity, mut visit: impl FnMut(&str, &Va
     }
 }
 
+#[cfg(test)]
 fn field_value<'a>(fields: &'a [(String, Value)], column: &str) -> Option<&'a Value> {
     fields
         .iter()

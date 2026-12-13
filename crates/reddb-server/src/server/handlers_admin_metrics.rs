@@ -693,15 +693,9 @@ impl RedDBServer {
                 "Operator-pinned cap on the primary DB file size.", v);
         }
         for (name, val) in [
-            (
-                "reddb_limit_connections",
-                limits.max_connections.map(|v| v as u64),
-            ),
-            ("reddb_limit_qps", limits.max_qps.map(|v| v as u64)),
-            (
-                "reddb_limit_batch_size",
-                limits.max_batch_size.map(|v| v as u64),
-            ),
+            ("reddb_limit_connections", limits.max_connections),
+            ("reddb_limit_qps", limits.max_qps),
+            ("reddb_limit_batch_size", limits.max_batch_size),
             ("reddb_limit_memory_bytes", limits.max_memory_bytes),
         ] {
             if let Some(v) = val {

@@ -96,7 +96,7 @@ pub(crate) fn summary_frame(
 
 /// Takes the result by value so the pre-serialized JSON fast path can
 /// move the string instead of cloning it on every scan reply.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) fn proto_reply(
     result: RuntimeQueryResult,
     entity_types: &Option<Vec<String>>,

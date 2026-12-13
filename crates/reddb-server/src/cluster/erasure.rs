@@ -88,8 +88,8 @@ fn mul_slice_xor(dst: &mut [u8], src: &[u8], coeff: u8) {
     }
     let log_c = GF.log[coeff as usize] as usize;
     let mut mul_tbl = [0u8; 256];
-    for x in 1..=255usize {
-        mul_tbl[x] = GF.exp[log_c + GF.log[x] as usize];
+    for (entry, &log) in mul_tbl[1..].iter_mut().zip(&GF.log[1..]) {
+        *entry = GF.exp[log_c + log as usize];
     }
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d ^= mul_tbl[s as usize];
@@ -478,8 +478,8 @@ pub fn decode_erasure_shards(
 
     let mut sub_matrix = vec![vec![0u8; k]; k];
     for (row_pos, &(shard_idx, _)) in selected.iter().enumerate() {
-        for col in 0..k {
-            sub_matrix[row_pos][col] = generator_entry(k, shard_idx, col);
+        for (col, cell) in sub_matrix[row_pos].iter_mut().enumerate() {
+            *cell = generator_entry(k, shard_idx, col);
         }
     }
     let inv = invert_gf_matrix(sub_matrix)?;
@@ -493,14 +493,13 @@ pub fn decode_erasure_shards(
 
     let mut payload = Vec::with_capacity(k * expected_shard_len);
     let mut scratch = vec![0u8; expected_shard_len];
-    for data_col in 0..k {
+    for (data_col, row) in inv.iter().enumerate() {
         if let Some(intact) = present_data.get(&data_col) {
             payload.extend_from_slice(intact);
             continue;
         }
         scratch.fill(0);
-        for (src_pos, &(_, shard)) in selected.iter().enumerate() {
-            let coeff = inv[data_col][src_pos];
+        for (&coeff, &(_, shard)) in row.iter().zip(&selected) {
             mul_slice_xor(&mut scratch, &shard.bytes, coeff);
         }
         payload.extend_from_slice(&scratch);

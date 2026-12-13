@@ -1458,6 +1458,7 @@ impl RedDBRuntime {
         self.inner.transaction_state.snapshot_manager()
     }
 
+    #[cfg(test)]
     pub(crate) fn mvcc_vacuum_cutoff_xid(&self) -> crate::storage::transaction::snapshot::Xid {
         self.mvcc_cutoff_xid(true)
     }

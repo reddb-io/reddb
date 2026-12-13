@@ -2332,8 +2332,8 @@ fn try_execute_direct_table_join_aggregate(
                 }) = item
                 {
                     if let Some(first_expr) = expr_args.first() {
-                        if !matches!(first_expr, Expr::Column { .. })
-                            && !(func == "COUNT" && matches!(args.as_slice(), [Projection::All]))
+                        if !(matches!(first_expr, Expr::Column { .. })
+                            || func == "COUNT" && matches!(args.as_slice(), [Projection::All]))
                         {
                             return Ok(None);
                         }

@@ -337,7 +337,7 @@ impl BrowserTokenAuthority {
         session: &str,
     ) -> Result<IssuedTokens, BrowserTokenError> {
         let (owner, key) = session_keys(session).ok_or(BrowserTokenError::Revoked)?;
-        self.replace_owned(identity, now, &owner, &key, None)
+        self.replace_owned(identity, now, owner, &key, None)
     }
 
     pub(crate) fn rotate(

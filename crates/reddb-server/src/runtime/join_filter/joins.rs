@@ -859,7 +859,6 @@ pub(crate) fn execute_runtime_indexed_join(
                         if let Some(n) = try_value_as_join_i64(&left_val) {
                             probe_chain(n, true)?;
                         } else if !left_val.is_null() {
-                            drop(probe_chain);
                             for idx in 0..right_records.len() {
                                 crate::runtime::function_budget::charge(1)?;
                                 emit_match(idx, true);

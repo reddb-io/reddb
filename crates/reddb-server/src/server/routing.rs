@@ -79,6 +79,7 @@ fn warn_deprecated_catalog_endpoint(endpoint: &'static str) {
 }
 
 impl RedDBServer {
+    #[cfg(test)]
     pub(crate) fn try_route_streaming<W: std::io::Write>(
         &self,
         request: &HttpRequest,
