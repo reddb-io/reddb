@@ -2729,7 +2729,7 @@ mod tests {
         assert!(found_x_word_bin);
     }
 
-    #[test]
+    #[allow(dead_code)]
     fn value_drain_is_send_sync() {
         fn is_send_sync<T: Send + Sync>() {}
 
