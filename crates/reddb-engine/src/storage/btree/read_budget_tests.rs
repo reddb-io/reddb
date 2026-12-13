@@ -1127,7 +1127,7 @@ fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phas
     let mut max_keys = 0;
     for op in 0..ops {
         let r = rng.below(100);
-        let (ins, del) = if (op / phase) % 2 == 0 {
+        let (ins, del) = if (op / phase).is_multiple_of(2) {
             (85, 100)
         } else {
             (25, 85)
@@ -1357,7 +1357,7 @@ fn legacy_state_fuzz(seed: u64, ops: usize, injections: usize, stale_prev: bool)
             );
         }
         let r = rng.below(100);
-        let (ins, del) = if (op / phase) % 2 == 0 {
+        let (ins, del) = if (op / phase).is_multiple_of(2) {
             (85, 100)
         } else {
             (20, 85)

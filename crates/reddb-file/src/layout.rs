@@ -256,18 +256,19 @@ impl TieredLayoutPaths {
         ] {
             push_parent(&mut dirs, p);
         }
-        for opt in [
-            self.snapshot_dir.as_ref(),
-            self.index_dir.as_ref(),
-            self.cache_dir.as_ref(),
-            self.blob_dir.as_ref(),
-            self.metrics_dir.as_ref(),
-            self.logs_dir.as_ref(),
-        ] {
-            if let Some(path) = opt {
-                dirs.push(path.clone());
-            }
-        }
+        dirs.extend(
+            [
+                &self.snapshot_dir,
+                &self.index_dir,
+                &self.cache_dir,
+                &self.blob_dir,
+                &self.metrics_dir,
+                &self.logs_dir,
+            ]
+            .into_iter()
+            .flatten()
+            .cloned(),
+        );
         for log in [&self.audit_log_destination, &self.slow_log_destination] {
             if let Some(path) = log.file_path() {
                 push_parent(&mut dirs, path);
