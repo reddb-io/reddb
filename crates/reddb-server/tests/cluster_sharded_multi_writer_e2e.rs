@@ -15,7 +15,6 @@
 //!    `WriteTransactionReject::CrossRange`.
 
 extern crate reddb_server as reddb;
-#[allow(dead_code)]
 #[path = "../../../tests/support/prometheus.rs"]
 mod prometheus;
 
@@ -279,24 +278,20 @@ async fn remote_write_quorum_survives_owner_loss_and_preserves_tenant() {
         .iter()
         .position(|n| first_owner == format!("CN={}", n.node_id))
         .unwrap();
-    let rt = nodes[index].runtime.clone();
-    tokio::task::spawn_blocking(move || {
+    let write = |rt: RedDBRuntime, timestamp| {
         let request = prometheus::WriteRequest {
             timeseries: vec![prometheus::TimeSeries {
                 labels: vec![label("__name__", "up"), label("database_id", "orders")],
-                samples: vec![sample(42.0, 1_704_067_200_000)],
+                samples: vec![sample(42.0, timestamp)],
             }],
         };
-        let (status, body) = post_remote_write_with_headers(
-            rt,
-            "telemetry",
-            &request,
-            &[("X-RedDB-Tenant", "south")],
-        );
-        assert_eq!(status, 204, "{body}");
-    })
-    .await
-    .unwrap();
+        post_remote_write_with_headers(rt, "telemetry", &request, &[("X-RedDB-Tenant", "south")])
+    };
+    let rt = nodes[index].runtime.clone();
+    let (status, body) = tokio::task::spawn_blocking(move || write(rt, 1_704_067_200_000))
+        .await
+        .unwrap();
+    assert_eq!(status, 204, "{body}");
     nodes.remove(index).kill();
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -308,19 +303,17 @@ async fn remote_write_quorum_survives_owner_loss_and_preserves_tenant() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let (promoted, _) = owner(&nodes[0]).unwrap();
-    let rt = nodes
+    let index = nodes
         .iter()
-        .find(|n| promoted == format!("CN={}", n.node_id))
-        .unwrap()
-        .runtime
-        .clone();
+        .position(|n| promoted == format!("CN={}", n.node_id))
+        .unwrap();
+    let rt = nodes[index].runtime.clone();
     tokio::task::spawn_blocking(move || {
+        let selector = prometheus::encode_query_value(r#"up{database_id="orders"}"#);
+        let path =
+            format!("/api/v1/query_range?query={selector}&start=1704067200&end=1704067260&step=60");
         let read = |tenant: &str| {
-            let (status, body) = get_with_headers(
-                rt.clone(),
-                "/api/v1/query_range?query=up&start=1704067200&end=1704067260&step=60",
-                &[("X-RedDB-Tenant", tenant)],
-            );
+            let (status, body) = get_with_headers(rt.clone(), &path, &[("X-RedDB-Tenant", tenant)]);
             assert_eq!(status, 200, "{body}");
             serde_json::from_str::<serde_json::Value>(&body).unwrap()["data"]["result"].clone()
         };
@@ -329,12 +322,29 @@ async fn remote_write_quorum_survives_owner_loss_and_preserves_tenant() {
         assert_eq!(series[0]["values"][0][1], "42", "{series}");
         assert_eq!(series[0]["metric"]["database_id"], "orders");
         assert_eq!(read_count_star(&rt, "telemetry"), 1);
+        let (status, body) = prometheus::get(rt, &path);
+        assert_eq!(status, 200, "{body}");
+        let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(data["data"]["result"], serde_json::json!([]));
     })
     .await
     .unwrap();
-    for node in nodes {
-        node.kill();
+    // Losing the other survivor must fence the promoted owner before storage.
+    nodes.remove(1 - index).kill();
+    let last = nodes.pop().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while last.supervisor.has_valid_cluster_lease() {
+        assert!(Instant::now() < deadline, "isolated owner kept its lease");
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    let rt = last.runtime.clone();
+    let (status, body) = tokio::task::spawn_blocking(move || write(rt, 1_704_067_260_000))
+        .await
+        .unwrap();
+    assert!(!matches!(status, 200..=299), "{status} {body}");
+    let store = last.runtime.db().store();
+    assert_eq!(store.get_collection("telemetry").unwrap().count(), 1);
+    last.kill();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -375,11 +385,13 @@ async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
             let headers = [("X-RedDB-Tenant", "south"), ("X-RedDB-Namespace", "prod")];
             let (status, body) =
                 post_remote_write_with_headers(rt.clone(), "telemetry", &request, &headers);
-            assert_eq!(status, 204, "{body}");
+            assert_eq!(status, 204, "ingress {index}: {body}");
             let mut invalid = request;
             invalid.timeseries[0].samples = vec![sample(2.0, 1_704_067_300_000), sample(1.0, -1)];
             let (status, body) =
-                post_remote_write_with_headers(rt, "telemetry", &invalid, &headers);
+                post_remote_write_with_headers(rt.clone(), "telemetry", &invalid, &headers);
+            assert_eq!(status, 400, "{body}");
+            let (status, body) = prometheus::post_remote_write(rt, "telemetry", &invalid);
             assert_eq!(status, 400, "{body}");
         })
         .await

@@ -90,7 +90,9 @@ use crate::cluster::routing::{
     RoutingPolicy,
 };
 use crate::cluster::slot::{hash_shard_key_to_slot, HashSlot, PRODUCTION_HASH_SLOT_COUNT};
-use crate::replication::logical::{ApplyMode, LogicalApplyError, LogicalChangeApplier};
+use crate::replication::logical::{
+    ApplyMode, LogicalApplyError, LogicalChangeApplier, RANGE_METRICS_FORMAT, RANGE_METRICS_KIND,
+};
 use crate::replication::supervisor::{SupervisorNode, SupervisorPeer};
 use crate::replication::CommitPolicy;
 use crate::runtime::{RedDBRuntime, RuntimeQueryResult};
@@ -2355,8 +2357,8 @@ impl LiveClusterCoordinator {
                     {
                         let slot = hash_shard_key_to_slot(&ent_key).value();
                         if slot >= wire_cur.slot_start && slot < wire_cur.slot_end {
-                            let entity_bytes =
-                                UnifiedStore::serialize_entity(entity, format_version);
+                            let (entity_kind, entity_bytes) =
+                                snapshot_entity(entity, format_version);
                             let metadata = store.get_metadata(collection, entity.id).map(|m| {
                                 crate::replication::cdc::server_json_to_wire_json(
                                     crate::application::entity::metadata_to_json(&m),
@@ -2370,7 +2372,7 @@ impl LiveClusterCoordinator {
                                 operation: ChangeOperation::Insert,
                                 collection: collection.to_string(),
                                 entity_id: entity.id.raw(),
-                                entity_kind: "row".to_string(),
+                                entity_kind,
                                 entity_bytes: Some(entity_bytes),
                                 metadata,
                                 publication: None,
@@ -3439,13 +3441,14 @@ impl LiveClusterCoordinator {
                     {
                         let slot = hash_shard_key_to_slot(&ent_key).value();
                         if slot >= wire_cur.slot_start && slot < wire_cur.slot_end {
-                            let entity_bytes =
-                                UnifiedStore::serialize_entity(entity, format_version);
-                            let metadata = store.get_metadata(&req.collection, entity.id).map(|m| {
-                                crate::replication::cdc::server_json_to_wire_json(
-                                    crate::application::entity::metadata_to_json(&m),
-                                )
-                            });
+                            let (entity_kind, entity_bytes) =
+                                snapshot_entity(entity, format_version);
+                            let metadata =
+                                store.get_metadata(&req.collection, entity.id).map(|m| {
+                                    crate::replication::cdc::server_json_to_wire_json(
+                                        crate::application::entity::metadata_to_json(&m),
+                                    )
+                                });
                             seq += 1;
                             records.push(ChangeRecord {
                                 term,
@@ -3454,7 +3457,7 @@ impl LiveClusterCoordinator {
                                 operation: ChangeOperation::Insert,
                                 collection: req.collection.clone(),
                                 entity_id: entity.id.raw(),
-                                entity_kind: "row".to_string(),
+                                entity_kind,
                                 entity_bytes: Some(entity_bytes),
                                 metadata,
                                 publication: None,
@@ -5446,9 +5449,14 @@ impl LiveClusterCoordinator {
                 }
                 let range_lsn = self.next_range_lsn(&coll_name, range_id.value());
                 highest_lsn = highest_lsn.max(range_lsn);
+                let version = if entity_kind == RANGE_METRICS_KIND {
+                    RANGE_METRICS_FORMAT
+                } else {
+                    format_version
+                };
                 let entity_bytes = entity_opt
                     .as_ref()
-                    .map(|e| UnifiedStore::serialize_entity(e, format_version));
+                    .map(|e| UnifiedStore::serialize_entity(e, version));
                 let metadata = store
                     .get_metadata(&coll_name, EntityId::new(entity_id))
                     .map(|m| {
@@ -5524,7 +5532,14 @@ impl LiveClusterCoordinator {
                             MirrorShipOutcome::Fenced(msg) => {
                                 fenced_msg = Some(msg);
                             }
-                            MirrorShipOutcome::Failed(_) => {}
+                            MirrorShipOutcome::Failed(error) => {
+                                tracing::warn!(
+                                    collection = %coll_name,
+                                    range_id = range_id.value(),
+                                    %error,
+                                    "range write was not acknowledged by a mirror"
+                                );
+                            }
                         }
                     }
                 }
@@ -7299,9 +7314,13 @@ impl LiveClusterCoordinator {
             // concurrent writers or truncate a large Prometheus request.
             let ids = runtime.insert_cluster_metrics(collection, write)?;
             let count = ids.len() as u64;
-            let changes = ids
-                .into_iter()
-                .map(|id| (ChangeOperation::Insert, id.raw(), "timeseries".to_string()));
+            let changes = ids.into_iter().map(|id| {
+                (
+                    ChangeOperation::Insert,
+                    id.raw(),
+                    RANGE_METRICS_KIND.to_string(),
+                )
+            });
             Ok((count, changes))
         })
     }
@@ -8802,6 +8821,24 @@ fn value_as_u64_ns(val: &Value) -> Option<u64> {
         Value::UnsignedInteger(n) => Some(*n),
         _ => None,
     }
+}
+
+fn snapshot_entity(
+    entity: &crate::storage::UnifiedEntity,
+    format_version: u32,
+) -> (String, Vec<u8>) {
+    let (kind, version) = match &entity.data {
+        crate::storage::EntityData::TimeSeries(point)
+            if point.tags.contains_key("__reddb_kind") =>
+        {
+            (RANGE_METRICS_KIND, RANGE_METRICS_FORMAT)
+        }
+        _ => ("row", format_version),
+    };
+    (
+        kind.to_string(),
+        UnifiedStore::serialize_entity(entity, version),
+    )
 }
 
 // A remote_write request has exactly one authenticated tenant and namespace.

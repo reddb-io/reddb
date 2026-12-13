@@ -128,7 +128,18 @@ pub struct ChangeRecord {
     pub ownership_epoch: Option<u64>,
 }
 
+/// Internal range payload with a fixed native time series codec.
+pub const RANGE_METRICS_KIND: &str = "timeseries:v14";
+
 impl ChangeRecord {
+    fn wire_kind(&self) -> &'static str {
+        if self.range_id.is_some() && self.entity_kind == RANGE_METRICS_KIND {
+            RANGE_METRICS_KIND
+        } else {
+            public_item_kind(&self.entity_kind)
+        }
+    }
+
     /// Older peers reject the new operation before applying any member.
     pub fn for_transaction(lsn: u64, timestamp: u64, records: Vec<ChangeRecord>) -> Self {
         let mut record = Self::for_refresh(
@@ -194,7 +205,7 @@ impl ChangeRecord {
         object.insert("rid".to_string(), JsonValue::Number(self.entity_id.into()));
         object.insert(
             "kind".to_string(),
-            JsonValue::String(public_item_kind(&self.entity_kind).to_string()),
+            JsonValue::String(self.wire_kind().to_string()),
         );
         if let Some(bytes) = &self.entity_bytes {
             object.insert(
@@ -353,7 +364,7 @@ impl ChangeRecord {
         if self.ownership_epoch.is_some() {
             flags |= BIN_FLAG_OWNERSHIP_EPOCH;
         }
-        let kind_norm = public_item_kind(&self.entity_kind);
+        let kind_norm = self.wire_kind();
         if kind_norm != "row" {
             flags |= BIN_FLAG_CUSTOM_KIND;
         }
@@ -893,6 +904,17 @@ mod tests {
         assert_eq!(decoded.range_id, Some(7));
         assert_eq!(decoded.ownership_epoch, Some(3));
         assert_eq!(decoded.term, 5);
+    }
+
+    #[test]
+    fn range_metrics_preserve_their_codec_in_both_transports() {
+        let mut record = stamped(5, 7, 3);
+        record.entity_kind = RANGE_METRICS_KIND.to_owned();
+        let json = ChangeRecord::decode(&record.encode()).unwrap();
+        let binary = ChangeRecord::decode_binary(&record.encode_binary()).unwrap();
+        assert_eq!(json.entity_kind, RANGE_METRICS_KIND);
+        assert_eq!(binary.entity_kind, RANGE_METRICS_KIND);
+        assert_eq!(public_item_kind(&record.entity_kind), "item");
     }
 
     #[test]
