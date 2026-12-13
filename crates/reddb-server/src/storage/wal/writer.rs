@@ -1072,8 +1072,14 @@ mod tests {
         assert_eq!(w.last_sync_method, None, "durable WAL needs no extra sync");
         w.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
         w.sync().unwrap();
-        assert_eq!(w.last_sync_method, Some(WalSyncMethod::Data));
-        assert_eq!(w.last_synced_size, synced_size);
+        if w.current_lsn() <= synced_size {
+            assert_eq!(w.last_sync_method, Some(WalSyncMethod::Data));
+            assert_eq!(w.last_synced_size, synced_size);
+        } else {
+            // Filesystems without preallocation must persist the new file length.
+            assert_eq!(w.last_sync_method, Some(WalSyncMethod::All));
+            assert_eq!(w.last_synced_size, w.current_lsn());
+        }
         assert_eq!(w.durable_lsn(), w.current_lsn());
     }
 
