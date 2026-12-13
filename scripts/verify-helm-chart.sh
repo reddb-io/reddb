@@ -80,7 +80,13 @@ assert_grep 'name: RED_BACKEND' "${TMP}/serverless.yaml"
 assert_grep 'name: RED_LEASE_REQUIRED' "${TMP}/serverless.yaml"
 
 assert_grep 'name: smoke-reddb-cluster' "${TMP}/cluster.yaml"
+assert_grep 'name: REDDB_NODE_ID' "${TMP}/cluster.yaml"
 assert_grep 'name: REDDB_CLUSTER_PEERS' "${TMP}/cluster.yaml"
+for i in 0 1 2; do
+  node="smoke-reddb-cluster-${i}"
+  host="${node}.smoke-reddb-cluster-headless.reddb-test.svc.cluster.local"
+  assert_grep "${node}=grpc=http://${host}:55055;http=http://${host}:5000;wire=${host}:5050" "${TMP}/cluster.yaml"
+done
 assert_grep 'value: "cluster"' "${TMP}/cluster.yaml"
 assert_grep 'name: RED_CLUSTER_HA_INTENT' "${TMP}/cluster.yaml"
 
@@ -120,6 +126,11 @@ COMPOSE_VAULT="${ROOT}/examples/docker-compose.vault.yml"
 # Match the Compose env-assignment form (`KEY:`) so the contract check ignores
 # the explanatory header comment, which names these vars in prose.
 assert_grep 'REDDB_NODE_ROLE: cluster-member' "${COMPOSE_CLUSTER}"
+for i in 0 1 2; do
+  node="cluster-${i}"
+  assert_grep "REDDB_NODE_ID: ${node}" "${COMPOSE_CLUSTER}"
+  assert_grep "${node}=grpc=http://${node}:55055;http=http://${node}:5000;wire=${node}:5050" "${COMPOSE_CLUSTER}"
+done
 assert_not_grep 'REDDB_USERNAME:' "${COMPOSE_CLUSTER}"
 assert_not_grep 'REDDB_PASSWORD:' "${COMPOSE_CLUSTER}"
 assert_not_grep 'REDDB_PRESET:' "${COMPOSE_CLUSTER}"

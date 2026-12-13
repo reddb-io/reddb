@@ -11,7 +11,7 @@ x-reddb-cluster-env: &reddb-cluster-env
   REDDB_REPLICA_COUNT: "3"
   REDDB_VAULT: "false"
   RED_CLUSTER_HA_INTENT: declared
-  REDDB_CLUSTER_PEERS: cluster-0:55055,cluster-1:55055,cluster-2:55055
+  REDDB_CLUSTER_PEERS: cluster-0=grpc=http://cluster-0:55055;http=http://cluster-0:5000;wire=cluster-0:5050,cluster-1=grpc=http://cluster-1:55055;http=http://cluster-1:5000;wire=cluster-1:5050,cluster-2=grpc=http://cluster-2:55055;http=http://cluster-2:5000;wire=cluster-2:5050
   REDDB_CONFIG_FILE: /etc/reddb/config.json
 
 services:
@@ -31,7 +31,7 @@ services:
     environment:
       <<: *reddb-cluster-env
       REDDB_NODE_ROLE: cluster-member
-      REDDB_CLUSTER_NODE_ID: cluster-0
+      REDDB_NODE_ID: cluster-0
     healthcheck:
       test: ["CMD", "/usr/local/bin/red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 5s
@@ -55,7 +55,7 @@ services:
     environment:
       <<: *reddb-cluster-env
       REDDB_NODE_ROLE: cluster-member
-      REDDB_CLUSTER_NODE_ID: cluster-1
+      REDDB_NODE_ID: cluster-1
     depends_on:
       cluster-0:
         condition: service_healthy
@@ -82,7 +82,7 @@ services:
     environment:
       <<: *reddb-cluster-env
       REDDB_NODE_ROLE: cluster-member
-      REDDB_CLUSTER_NODE_ID: cluster-2
+      REDDB_NODE_ID: cluster-2
     depends_on:
       cluster-0:
         condition: service_healthy

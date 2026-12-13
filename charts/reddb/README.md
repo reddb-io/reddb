@@ -158,11 +158,12 @@ Replicas wait for the primary HTTP health endpoint before starting
 
 ## Cluster
 
-Cluster mode renders stable StatefulSet identities and `REDDB_CLUSTER_PEERS`.
-The current `red` CLI does not expose a distinct `cluster` process role, so the
-pods run `red server --role standalone` with `REDDB_STORAGE_PRESET=cluster` and
-`RED_CLUSTER_HA_INTENT=declared`. Treat this as the Kubernetes contract for the
-cluster supervisor and range ownership runtime as those pieces mature.
+Cluster pods run `red server` with `REDDB_NODE_ROLE=cluster-member` and
+`REDDB_STORAGE_PRESET=cluster`. The pod name supplies `REDDB_NODE_ID`. Each
+entry in `REDDB_CLUSTER_PEERS` maps that identity to gRPC, HTTP and wire
+addresses on the headless service. To override discovery, set
+`cluster.discovery.staticPeers` to named peer entries such as
+`node-0=grpc=http://node-0:55055;http=http://node-0:5000;wire=node-0:5050`.
 
 ### Cluster bootstrap contract
 
