@@ -5,6 +5,12 @@ use crate::storage::memory_pools::MemoryPool;
 use crate::storage::unified::entity::UnifiedEntity;
 use reddb_types::Value;
 
+#[cfg(not(target_family = "wasm"))]
+// Keep each replica's publication well inside the mutation journal, leaving
+// room for a large statement and writes between maintenance ticks.
+pub(super) const CLUSTER_DELTA_ROWS: usize =
+    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 4;
+
 /// Reservations stay charged until a sample taken after their operation finishes.
 /// The mutex serializes sampling and admission, never the mutation itself.
 #[derive(Debug, Default)]
@@ -418,13 +424,13 @@ impl crate::RedDBRuntime {
     /// Run on the runtime's single maintenance worker. Enter through normal
     /// checkpoint admission, with no statement, range or publication lock held.
     #[cfg(not(target_family = "wasm"))]
-    pub(super) fn checkpoint_cluster_delta(&self) -> RedDBResult<bool> {
+    pub(super) fn checkpoint_cluster_delta(&self, threshold: usize) -> RedDBResult<bool> {
         let db = self.db();
         if self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
             || db.options().read_only
             || db.options().auto_checkpoint_pages == 0
             || !self.reader_deferral_available()
-            || !db.store().cluster_delta_due()
+            || !db.store().cluster_delta_due(threshold)
         {
             return Ok(false);
         }
