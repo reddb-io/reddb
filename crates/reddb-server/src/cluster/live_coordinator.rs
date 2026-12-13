@@ -5468,11 +5468,9 @@ impl LiveClusterCoordinator {
             let mut inserted_ids = Vec::new();
             let mut highest_lsn = 0u64;
             for (operation, entity_id, entity_kind) in changes {
-                let entity_opt = if operation == ChangeOperation::Delete {
-                    None
-                } else {
-                    store.get(&coll_name, EntityId::new(entity_id))
-                };
+                let entity_opt =
+                    mirror_change_entity(&store, &coll_name, operation, entity_id, &entity_kind)?;
+                let entity_id = entity_opt.as_ref().map_or(entity_id, |e| e.id.raw());
                 // Filter out concurrent writes to OTHER ranges of the same
                 // collection on this node so range streams never cross-contaminate.
                 if let Some(ref entity) = entity_opt {
@@ -7125,11 +7123,14 @@ impl LiveClusterCoordinator {
                 if event.collection != coll_name {
                     continue;
                 }
-                let entity_opt = if event.operation == ChangeOperation::Delete {
-                    None
-                } else {
-                    store.get(&coll_name, EntityId::new(event.entity_id))
-                };
+                let entity_opt = mirror_change_entity(
+                    &store,
+                    &coll_name,
+                    event.operation,
+                    event.entity_id,
+                    &event.entity_kind,
+                )?;
+                let entity_id = entity_opt.as_ref().map_or(event.entity_id, |e| e.id.raw());
                 let target_idx = if let Some(ref entity) = entity_opt {
                     let Some(ent_key) = extract_entity_shard_key_for_collection(
                         entity,
@@ -7157,7 +7158,7 @@ impl LiveClusterCoordinator {
                     .as_ref()
                     .map(|e| UnifiedStore::serialize_entity(e, format_version));
                 let metadata = store
-                    .get_metadata(&coll_name, EntityId::new(event.entity_id))
+                    .get_metadata(&coll_name, EntityId::new(entity_id))
                     .map(|m| {
                         crate::replication::cdc::server_json_to_wire_json(
                             crate::application::entity::metadata_to_json(&m),
@@ -7169,7 +7170,7 @@ impl LiveClusterCoordinator {
                     timestamp,
                     operation: event.operation,
                     collection: coll_name.clone(),
-                    entity_id: event.entity_id,
+                    entity_id,
                     entity_kind: event.entity_kind,
                     entity_bytes,
                     metadata,
@@ -8827,6 +8828,31 @@ fn value_as_u64_ns(val: &Value) -> Option<u64> {
         Value::Integer(n) | Value::BigInt(n) | Value::Timestamp(n) if *n >= 0 => Some(*n as u64),
         Value::UnsignedInteger(n) => Some(*n),
         _ => None,
+    }
+}
+
+fn mirror_change_entity(
+    store: &UnifiedStore,
+    collection: &str,
+    operation: ChangeOperation,
+    entity_id: u64,
+    kind: &str,
+) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
+    let id = EntityId::new(entity_id);
+    match operation {
+        ChangeOperation::Delete => Ok(None),
+        // Public CDC uses a stable logical ID. After an MVCC update, fetching
+        // that physical ID would ship the retired predecessor to both mirrors.
+        ChangeOperation::Update if matches!(kind, "row" | "table") => store
+            .try_get_table_row_by_logical_id(collection, id)?
+            .filter(|row| row.xmax == 0)
+            .map(Some)
+            .ok_or_else(|| {
+                RedDBError::Internal(format!(
+                    "no live row for mirror update of {collection}/{entity_id}"
+                ))
+            }),
+        _ => Ok(store.get(collection, id)),
     }
 }
 
@@ -10798,6 +10824,40 @@ mod tests {
         });
 
         (coord, r0, r1)
+    }
+
+    #[test]
+    fn mirror_upsert_ships_the_live_successor_of_the_public_cdc_id() {
+        let db = RedDBRuntime::in_memory().unwrap();
+        db.execute_query("CREATE TABLE events (id BIGINT PRIMARY KEY, payload TEXT)")
+            .unwrap();
+        db.execute_query("INSERT INTO events (id, payload) VALUES (7, 'initial')")
+            .unwrap();
+        let cursor = db.cdc_current_lsn();
+        db.execute_query(
+            "INSERT INTO events (id, payload) VALUES (7, 'updated') \
+             ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload",
+        )
+        .unwrap();
+        let event = db
+            .cdc_poll(cursor, 16)
+            .into_iter()
+            .find(|e| e.collection == "events")
+            .unwrap();
+        assert_eq!(event.operation, ChangeOperation::Update);
+        let store = db.db().store();
+        let row = mirror_change_entity(
+            &store,
+            &event.collection,
+            event.operation,
+            event.entity_id,
+            &event.entity_kind,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(row.logical_id().raw(), event.entity_id);
+        assert_ne!(row.id.raw(), event.entity_id);
+        assert_eq!(row.xmax, 0);
     }
 
     #[test]
