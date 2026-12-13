@@ -68,6 +68,27 @@ test("the MCU package is versioned, qualified and published after its engine dep
   assert.doesNotMatch(read("crates/reddb-mcu/Cargo.toml"), /^publish = false$/m);
 });
 
+test("Nano ESP32 firmware ships the canonical version from the locked project", () => {
+  const dir = "crates/reddb-mcu/firmware/nano-esp32";
+  const version = JSON.parse(read("package.json")).version;
+  const sync = read("scripts/sync-version.js");
+  for (const file of ["Cargo.toml", "Cargo.lock"]) {
+    assert.ok(sync.includes(`'${dir}/${file}'`), `version commit must stage ${file}`);
+  }
+  assert.equal(read(`${dir}/Cargo.toml`).match(/^version = "(.+)"$/m)?.[1], version);
+  const entries = read(`${dir}/Cargo.lock`).split("[[package]]");
+  for (const name of ["reddb-mcu-nano-esp32", "reddb-io-mcu", "reddb-io-engine", "reddb-io-file", "reddb-io-rql", "reddb-io-types"]) {
+    const entry = entries.find(block => block.includes(`name = "${name}"`));
+    assert.equal(entry?.match(/^version = "(.+)"$/m)?.[1], version, name);
+  }
+  const workflow = read(".github/workflows/nano-release.yml");
+  assert.ok(workflow.includes(`working-directory: ${dir}`));
+  assert.match(workflow, /cargo \+esp build --locked --release/);
+  assert.match(workflow, /--chip esp32s3 --partition-table partitions\.csv/);
+  assert.match(workflow, /reddb-nano-esp32-\$VERSION\.tar\.gz/);
+  assert.match(workflow, /if-no-files-found: error/);
+});
+
 /**
  * Regex source matching `uses: <repo>@<tag>` in either of the forms the
  * workflows may use: the bare tag, or a commit SHA pinned with the tag kept in

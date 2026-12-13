@@ -104,6 +104,10 @@ needs.documentation.result = 'failure';
 results.failedDocs = vm.runInNewContext(jobs['publish-github'].if.slice(3, -2),
   {inputs:{build_only:false, preview_platforms:false}, needs, always:()=>true, cancelled:()=>false});
 needs.documentation.result = 'success';
+needs.nano.result = 'failure';
+results.failedNano = vm.runInNewContext(jobs['publish-github'].if.slice(3, -2),
+  {inputs:{build_only:false, preview_platforms:false}, needs, always:()=>true, cancelled:()=>false});
+needs.nano.result = 'success';
 needs['wasm-cluster'].result = 'failure';
 results.failedCluster = vm.runInNewContext(jobs['publish-github'].if.slice(3, -2),
   {inputs:{build_only:false, preview_platforms:false}, needs, always:()=>true, cancelled:()=>false});
@@ -118,6 +122,7 @@ process.stdout.write(JSON.stringify(results));
         self.assertTrue(modes['false']['publish-browser'])
         self.assertTrue(modes['false']['publish-docs'])
         self.assertFalse(modes['failedDocs'])
+        self.assertFalse(modes['failedNano'])
         self.assertFalse(modes['failedCluster'])
         self.assertTrue(modes['false']['publish-docker'])
         self.assertTrue(modes['false']['publish-cargo'])
@@ -180,11 +185,14 @@ npm() {
         self.assertEqual(jobs['browser']['uses'], './.github/workflows/browser-release.yml')
         self.assertIn('browser', github['needs'])
         self.assertIn("needs.browser.result == 'success'", github['if'])
+        self.assertEqual(jobs['nano']['uses'], './.github/workflows/nano-release.yml')
+        self.assertIn('nano', github['needs'])
+        self.assertIn("needs.nano.result == 'success'", github['if'])
         self.assertIn('documentation', github['needs'])
         self.assertEqual(jobs['documentation']['needs'], ['plan', 'browser'])
         self.assertTrue({'publish-browser', 'publish-docker', 'publish-bun-client',
                          'verify-published-sdk'} <= set(jobs['publish-docs']['needs']))
-        for workflow in ('driver-tests', 'browser'):
+        for workflow in ('driver-tests', 'browser', 'nano'):
             self.assertEqual(jobs[workflow]['with']['version'], '${{ needs.plan.outputs.package_version }}')
         self.assertIn('driver-tests', github['needs'])
         self.assertIn("needs['driver-tests'].result == 'success'", github['if'])

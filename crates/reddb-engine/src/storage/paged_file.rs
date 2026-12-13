@@ -1,4 +1,4 @@
-//! Exclusive-owner table storage over the canonical pager, B-tree and RER1 codec.
+//! Exclusive-owner table storage over the canonical pager, B-tree and paged record codec.
 //! Schemas use the canonical physical metadata document; SQL stays above this layer.
 use super::{
     btree::BTree,
