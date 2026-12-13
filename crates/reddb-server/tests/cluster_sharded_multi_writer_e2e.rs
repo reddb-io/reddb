@@ -386,11 +386,14 @@ async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
             let (status, body) =
                 post_remote_write_with_headers(rt.clone(), "telemetry", &request, &headers);
             assert_eq!(status, 204, "ingress {index}: {body}");
+            // Each POST drops its own HTTP runtime. A cached forwarding
+            // channel must still reach the owner on the next request.
             let mut invalid = request;
             invalid.timeseries[0].samples = vec![sample(2.0, 1_704_067_300_000), sample(1.0, -1)];
             let (status, body) =
                 post_remote_write_with_headers(rt.clone(), "telemetry", &invalid, &headers);
-            assert_eq!(status, 400, "{body}");
+            assert_eq!(status, 400, "ingress {index}: {body}");
+            assert!(body.contains("timestamp must be non-negative"), "{body}");
             let (status, body) = prometheus::post_remote_write(rt, "telemetry", &invalid);
             assert_eq!(status, 400, "{body}");
         })
