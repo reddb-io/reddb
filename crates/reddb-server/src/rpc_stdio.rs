@@ -822,7 +822,7 @@ fn dispatch_method(
             Ok(query_result_to_json(&qr))
         }
 
-        reddb_wire::sync::ROW_V1 => sync::reconcile(runtime, session, params),
+        "sync.row.v1" => sync::reconcile(runtime, session, params),
 
         "prepare" => {
             let sql = req_str(params, "sql")?;
